@@ -545,7 +545,18 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
     authority on what the step uses; everything else stays executable and
     comes back through ``request_tools``.
 
-    Returns the set of names deferred — empty when the set already fits, when
+    WHAT THE AGENT WAS HANDED STAYS.  A fit that is not the per-action door
+    (``turn_protect`` False: request_tools, and the attach a turn's own words
+    cause) protects what was just attached; those names are remembered on
+    the agent (``_hart_given_tools``) and the step rule leaves them on.  The
+    door runs again on every re-steer of one action and right after the
+    turn's attach, so without the record it took back the tool the model had
+    just asked for, and a local model could loop: ask, re-steer, gone
+    (rv_menu1's review of c5017344f, probed with real agents).  They are
+    still deferred when the room itself is short, as before.
+
+    Returns the set of names deferred — empty when nothing was deferred (the
+    set fits and no step rule applies), when
     the geometry cannot be read, when the agent has no schema, or when its
     model is not the local llama-server.  NEVER
     raises: it runs on the per-turn dispatch path, and a token optimisation may
@@ -574,6 +585,14 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
                 pass
         keep_first = ({'request_tools'} | asked
                       | set(getattr(agent, '_hart_turn_protect', None) or ()))
+        # Handed to the agent outside the per-action door: see the docstring.
+        given = set(getattr(agent, '_hart_given_tools', None) or ())
+        if asked and not turn_protect:
+            given |= asked
+            try:
+                agent._hart_given_tools = set(given)
+            except Exception:
+                pass
 
         if room is None:
             hosted = _hosted_turn_models(agent)
@@ -604,14 +623,17 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
             return (2, idx)
 
         ranked = sorted(enumerate(block), key=_rank)
-        used, kept, drop = 0, [], set()
+        used, kept, drop, by_step = 0, [], set(), set()
         for _idx, entry in ranked:
             name = ((entry.get('function') or {}).get('name')
                     if isinstance(entry, dict) else None)
-            if step_names_tools and name and _rank((_idx, entry))[0] == 2:
-                # Not named by the step, not in the leg's own set: deferred
-                # whatever the room, so the step's messages keep theirs.
+            if (step_names_tools and name and name not in given
+                    and _rank((_idx, entry))[0] == 2):
+                # Not named by the step, not in the leg's own set, not
+                # handed to the agent since: deferred whatever the room, so
+                # the step's messages keep theirs.
                 drop.add(name)
+                by_step.add(name)
                 continue
             cost = _schema_tokens({'tools': [entry]})
             if used + cost <= room:
@@ -640,11 +662,17 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
             return set()
         removed = defer_helper_schema(agent, drop)
         if removed:
+            _for_step = len(set(removed) & by_step)
             tool_logger.info(
-                "tool schema bounded to the live n_ctx: kept ~%d tok of %d "
-                "available, deferred %d tool(s) -- still executable and "
+                "tool schema %s: kept ~%d tok of %d "
+                "available, deferred %d tool(s)%s -- still executable and "
                 "re-attachable via request_tools: %s",
-                used, room, len(removed), ', '.join(sorted(removed)))
+                ("bounded to the live n_ctx" if not _for_step
+                 else "narrowed to what the step names"),
+                used, room, len(removed),
+                (f" ({_for_step} the step does not name)" if _for_step
+                 else ""),
+                ', '.join(sorted(removed)))
         return removed
     except Exception as e:
         tool_logger.warning(f"tool schema ctx-fit skipped: {e}")

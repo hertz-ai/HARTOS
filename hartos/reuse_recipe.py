@@ -11202,6 +11202,7 @@ def _attach_named_tools_for_action(user_prompt):
             # schema, and only when the schema does not fit.
             from core.agent_tools import fit_schema_to_ctx
             _protect = set(named or ()) | {SEND_TOOL}
+            _named_fns = set()
             # What the attach handed those names to, and every function the
             # completion check will demand of the current action: deferring
             # either leaves the step held to a tool its seats no longer offer
@@ -11212,7 +11213,9 @@ def _attach_named_tools_for_action(user_prompt):
                 from core.agent_tool_menu import named_function_names
                 from integrations.service_tools import (
                     service_tool_registry as _svc_registry)
-                _protect |= named_function_names(named or (), _svc_registry)
+                _named_fns = set(
+                    named_function_names(named or (), _svc_registry))
+                _protect |= _named_fns
                 _task = user_tasks.get(user_prompt)
                 _cur = getattr(_task, 'current_action', None) if _task else None
                 if _cur:
@@ -11259,7 +11262,20 @@ def _attach_named_tools_for_action(user_prompt):
             # A step whose recipe names its tools carries those, the send
             # tool and the leg's own set; the rest is deferred whatever the
             # room (fit_schema_to_ctx: the News Channel turn of 28 Nov).
-            _names_tools = bool(named)
+            # "Names a tool" means a tool these seats hold, on a schema or
+            # in a function map: a recipe's tool_name field also carries
+            # words that are no tool ('None', 'Summarize'; 274 of 1,588
+            # saved actions on the owner's desktop, rv_menu1), and those
+            # must not narrow the menu.
+            _held = set()
+            for _seat in (helper, assistant):
+                _held |= {
+                    (_e.get('function') or {}).get('name')
+                    for _e in ((getattr(_seat, 'llm_config', None) or {})
+                               .get('tools') or [])
+                    if isinstance(_e, dict)}
+                _held |= set(getattr(_seat, '_function_map', None) or {})
+            _names_tools = bool(_named_fns & _held)
             fit_schema_to_ctx(helper, protect=_protect, turn_protect=True,
                               step_names_tools=_names_tools)
             fit_schema_to_ctx(assistant, protect=_protect, turn_protect=True,
