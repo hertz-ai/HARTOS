@@ -403,6 +403,20 @@ def test_the_page_comes_before_the_crawls_progress(served, monkeypatch):
     assert '--- Progress ---' in out and 'requests' in out.split('--- Progress ---', 1)[1]
 
 
+def test_a_list_crawl_puts_each_page_before_the_batchs_progress(served, monkeypatch):
+    """rv_feed1 on 1d0025e91: the crawl tool given a ``urls`` list
+    (crawl_urls_for_agent) still began with the batch's progress, so a cut
+    that keeps the head held no story (first story at character 400 on BBC
+    World, 393 on The Verge).  Each page comes first, then the progress, as
+    in agent_page_text."""
+    monkeypatch.setattr(feed_import, 'FEEDPARSER_AVAILABLE', False)
+    served['body'] = _rss(12)
+    out = wc.crawl_urls_for_agent([FEED_URL])
+    head = out[:400]          # what a cut to its head keeps
+    assert 'Story number 1 headline' in head and 'https://news.example.org/story-1' in head, head
+    assert '--- Progress ---' in out and 'requests' in out.split('--- Progress ---', 1)[1]
+
+
 def test_fetch_feed_parses_through_the_same_reader(monkeypatch):
     """feed_import.FeedImporter.fetch_feed and the crawler read a feed body
     with one method (FeedImporter.parse)."""

@@ -1287,18 +1287,17 @@ def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
 
 def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
     """
-    Crawl multiple URLs and return combined agent-readable output.
-    Includes progress log so agent sees intermediate steps.
+    Crawl multiple URLs and return combined agent-readable output: each
+    page (or why it failed), then the batch's progress.
+
+    The pages come first for the reason agent_page_text puts one page
+    first: a reader that cuts a long tool result keeps its head.  With the
+    progress first, the first story of a crawled feed began at character
+    400 (BBC World) or 393 (The Verge), so a head cut held no story
+    (rv_feed1 on 1d0025e91, task #319).
     """
     results = crawl_urls(urls, timeout)
     parts = []
-
-    # Shared progress log (all results have the same batch progress)
-    if results and results[0].get('progress'):
-        parts.append("--- Progress ---")
-        parts.append(results[0]['progress'])
-        parts.append("--- Results ---")
-
     success_count = 0
     for r in results:
         if r['success']:
@@ -1309,6 +1308,11 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
             note = _not_searched_note(r['url'])
             parts.append(f"\n## {r['url']}\nFailed: {r['error']}"
                          + (f"\n{note}" if note else ''))
+
+    # Shared progress log (all results have the same batch progress)
+    if results and results[0].get('progress'):
+        parts.append("--- Progress ---")
+        parts.append(results[0]['progress'])
 
     header = f"Crawled {success_count}/{len(urls)} URLs successfully"
     return header + "\n" + "\n".join(parts)
