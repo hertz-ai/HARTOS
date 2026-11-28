@@ -1309,21 +1309,10 @@ def bracket_looks_like_code(blank: str) -> bool:
     return bool(blank.startswith('<') and _CODE_LIKE.fullmatch(inner) and (
         ',' in inner or '::' in inner or re.fullmatch(r'[A-Z]', inner)
         or re.search(r'[a-z][A-Z]', inner)))
-#: The element names of the HTML standard, current and obsolete (the WHATWG
-#: element index and its obsolete features), and its boolean attributes:
-#: what tells a tag of markup from words in brackets (_is_markup_tag).
-_HTML_ELEMENTS = frozenset(
-    'a abbr acronym address applet area article aside audio b base basefont bdi '
-    'bdo bgsound big blink blockquote body br button canvas caption center cite '
-    'code col colgroup data datalist dd del details dfn dialog dir div dl dt em '
-    'embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 '
-    'h5 h6 head header hgroup hr html i iframe image img input ins isindex kbd '
-    'keygen label legend li link listing main map mark marquee math menu menuitem '
-    'meta meter multicol nav nextid nobr noembed noframes noscript object ol '
-    'optgroup option output p param picture plaintext pre progress q rb rp rt rtc '
-    'ruby s samp script search section select slot small source spacer span '
-    'strike strong style sub summary sup svg table tbody td template textarea '
-    'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
+#: The element names of the HTML standard (core.constants.HTML_ELEMENTS, the
+#: one list) and its boolean attributes: what tells a tag of markup from
+#: words in brackets (_is_markup_tag).
+from core.constants import HTML_ELEMENTS as _HTML_ELEMENTS  # noqa: E402
 _HTML_BOOLEAN_ATTRIBUTES = frozenset(
     'allowfullscreen async autofocus autoplay checked compact controls declare '
     'default defer disabled formnovalidate hidden inert ismap itemscope loop '

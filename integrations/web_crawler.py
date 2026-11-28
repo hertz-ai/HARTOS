@@ -717,9 +717,28 @@ def _page_text(html: str, page_url: str) -> str:
 _FEED_SUMMARY_CHARS = 120
 
 
-#: A feed title is read as markup only when it looks like HTML: a closing
-#: tag or an entity reference (feedparser's own test).
-_LOOKS_LIKE_HTML = re.compile(r'</[A-Za-z][\w-]*\s*>|&#?\w+;')
+_CLOSE_TAG_OR_ENTITY = re.compile(r'</[A-Za-z][\w-]*\s*>|&#?\w+;')
+_TAG_NAME = re.compile(r'</?(\w+)')
+_ENTITY_NAME = re.compile(r'&(\w+);')
+#: HTML elements whose content is not words a title shows.
+_NOT_TITLE_MARKUP = frozenset(('script', 'style'))
+
+
+def _looks_like_html(text: str) -> bool:
+    """Whether a feed title is HTML, feedparser's whole test: it has a
+    closing tag or an entity reference, every tag names an HTML element
+    (core.constants.HTML_ELEMENTS) other than script and style, and every
+    named entity is an HTML one.  The first part alone (rv_feed1 on
+    c2781d728) read "impl<T> Foo for Bar</T>" as markup and dropped "<T>",
+    and "Q&A; session" lost its ';'."""
+    from html.entities import name2codepoint
+    from core.constants import HTML_ELEMENTS
+    if not _CLOSE_TAG_OR_ENTITY.search(text):
+        return False
+    if any(name.lower() not in HTML_ELEMENTS or name.lower() in _NOT_TITLE_MARKUP
+           for name in _TAG_NAME.findall(text)):
+        return False
+    return all(name in name2codepoint for name in _ENTITY_NAME.findall(text))
 
 
 def _plain(markup: str) -> str:
@@ -738,8 +757,8 @@ def _feed_title(title: str) -> str:
     the spec: read as markup every time, a programming feed's
     "std::vector<int>" lost "<int>" and "Use the <div> tag" lost "<div>"
     (rv_feed1 on 06d464676).  So a title is read as markup only when it
-    looks like HTML (_LOOKS_LIKE_HTML)."""
-    if _LOOKS_LIKE_HTML.search(title or ''):
+    looks like HTML (_looks_like_html)."""
+    if _looks_like_html(title or ''):
         return _plain(title)
     return ' '.join((title or '').split())
 

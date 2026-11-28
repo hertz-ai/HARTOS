@@ -1907,3 +1907,21 @@ MEMORY_ITEM_MAX_CHARS: int = 16000
 # hevolve_database.db 2026-09-24: human 287, guest 21, agent 285, system 1.
 # Guests are people (the desktop's own UI account is a guest).
 NON_PERSON_USER_TYPES: frozenset = frozenset({'agent', 'system'})
+
+# The element names of the HTML standard, current and obsolete (the WHATWG
+# element index and its obsolete features).  The one list for every reader
+# that tells a tag of markup from words in brackets: core.agent_tools
+# (_is_markup_tag, in what an agent writes) and integrations.web_crawler
+# (_looks_like_html, a feed's titles).
+HTML_ELEMENTS: frozenset = frozenset(
+    'a abbr acronym address applet area article aside audio b base basefont bdi '
+    'bdo bgsound big blink blockquote body br button canvas caption center cite '
+    'code col colgroup data datalist dd del details dfn dialog dir div dl dt em '
+    'embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 '
+    'h5 h6 head header hgroup hr html i iframe image img input ins isindex kbd '
+    'keygen label legend li link listing main map mark marquee math menu menuitem '
+    'meta meter multicol nav nextid nobr noembed noframes noscript object ol '
+    'optgroup option output p param picture plaintext pre progress q rb rp rt rtc '
+    'ruby s samp script search section select slot small source spacer span '
+    'strike strong style sub summary sup svg table tbody td template textarea '
+    'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())

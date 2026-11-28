@@ -348,6 +348,46 @@ def test_titles_keep_words_that_only_look_like_tags(served, monkeypatch):
     assert 'Hello world' in content, content
 
 
+@pytest.mark.parametrize('junk', [
+    '<extra/>',
+    '<?xml version="1.0"?><rss><channel></channel></rss>',
+    '<br /><b>Warning</b>: Undefined variable $x in <b>/var/www/feed.php</b>',
+])
+def test_a_whole_feed_with_junk_after_its_end_is_read_whole(served, monkeypatch, junk):
+    """rv_feed1 on c2781d728: an XML error after the root had closed (a
+    server's PHP warning, a second document appended) set stopped_early,
+    so a feed whose every item was read said "read only in part" and its
+    subscription carried 'partial'.  Nothing was lost: it is logged only."""
+    monkeypatch.setattr(feed_import, 'FEEDPARSER_AVAILABLE', False)
+    served['body'] = _rss(5) + junk
+    first = _content_block(wc.crawl_url_for_agent(FEED_URL)).split('\n', 1)[0]
+    assert first == 'Feed: Example News (5 items)', first
+    metadata, items = feed_import.read_feed(served['body'], FEED_URL)
+    assert len(items) == 5 and metadata.stopped_early == ''
+
+
+def test_titles_read_as_markup_only_when_every_tag_and_entity_is_html(served, monkeypatch):
+    """rv_feed1 on c2781d728: the "looks like HTML" rule was only the first
+    third of feedparser's test.  A closing tag or an entity is not enough:
+    every tag must be an HTML element and every entity an HTML entity, or
+    the title is plain text ("impl<T> Foo for Bar</T>" lost its words, and
+    "Q&A; session" its ';')."""
+    monkeypatch.setattr(feed_import, 'FEEDPARSER_AVAILABLE', False)
+    titles = ['Rust: impl&lt;T&gt; Foo for Bar&lt;/T&gt;',
+              'Learn the &lt;script&gt; and &lt;/script&gt; tags',
+              'Q&amp;A; session',
+              'Tom &lt;b&gt;and&lt;/b&gt; Jerry &amp;amp; friends']
+    items = ''.join(f'<item><title>{t}</title><link>https://t.example.org/{n}</link></item>'
+                    for n, t in enumerate(titles, 1))
+    served['body'] = ('<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>'
+                      f'{items}</channel></rss>')
+    content = _content_block(wc.crawl_url_for_agent(FEED_URL))
+    assert 'Rust: impl<T> Foo for Bar</T>' in content, content
+    assert 'Learn the <script> and </script> tags' in content, content
+    assert 'Q&A; session' in content, content
+    assert 'Tom and Jerry & friends' in content, content   # real HTML: read as markup
+
+
 def test_the_page_comes_before_the_crawls_progress(served, monkeypatch):
     """Task #319 (News Channel, 28 Nov 23:08 IST, request 1795887518): a
     reader that cuts a long tool result keeps its head (the wire trim keeps
