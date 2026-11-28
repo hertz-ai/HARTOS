@@ -7473,24 +7473,15 @@ def parse_link_for_crwalab(inp):
         else:
             # Website: crawl in-process, agent + UI see progress
             _publish_thinking(f"Crawling {input_url}...")
-            from integrations.web_crawler import crawl_url, _fit_for_agent
+            from integrations.web_crawler import crawl_url, agent_page_text
             result = crawl_url(input_url, timeout=30)
 
             if result['success']:
                 _publish_thinking(f"Extracted {result['word_count']} words from {input_url}")
-                # The crawl tool's own fit (crawl_url_for_agent): a row of
-                # pictures is thinned before the words are cut, and the cut
-                # never lands inside a picture link (rv_66web M1).
-                content = _fit_for_agent(result['markdown'], 8000, "\n[Content truncated]")
-                parts = []
-                if result.get('progress'):
-                    parts.append("--- Progress ---")
-                    parts.append(result['progress'])
-                    parts.append("--- Result ---")
-                parts.append(f"URL: {input_url}")
-                parts.append(f"Words extracted: {result['word_count']}")
-                parts.append(f"Content:\n{content}")
-                return "\n".join(parts)
+                # The crawl tool's own view (agent_page_text): the page
+                # fitted the same way, then the progress, so a cut keeps the
+                # page (task #319) and both tools read alike (rv_66web M1).
+                return agent_page_text(result, input_url)
             else:
                 _publish_thinking(f"Crawl failed: {result.get('error', 'unknown')}")
                 # A page that failed is answered without the crawl's

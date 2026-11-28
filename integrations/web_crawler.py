@@ -1212,41 +1212,57 @@ def crawl_urls(urls: List[str], timeout: int = 30, max_concurrent: int = 3) -> L
     return results
 
 
+def agent_page_text(result: dict, url: str) -> str:
+    """What an agent reads for a page crawl_url read: the page first, fitted
+    to the agent's window (_fit_for_agent), then the crawl's progress.
+
+    The page comes first because a reader that cuts a long tool result keeps
+    its head and tail (the wire trim).  With the progress first, the cut kept
+    "--- Progress --- crawl4ai not installed ... Fetching" and the feed's
+    last item, and the model made up two stories with links that do not
+    exist (task #319, News Channel, 28 Nov 2026 23:08 IST).  The one format
+    for the crawl tool (crawl_url_for_agent) and the data extraction tool
+    (hart_intelligence_entry), which carried a copy of it."""
+    content = _fit_for_agent(result['markdown'], 8000, "\n[Content truncated]")
+    parts = [f"URL: {url}",
+             f"Words extracted: {result['word_count']}",
+             f"Content:\n{content}"]
+    if result.get('progress'):
+        parts += ["--- Progress ---", result['progress']]
+    return "\n".join(parts)
+
+
 def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
     """
     Crawl a URL and return a string for the LangChain agent.
 
-    The agent sees every intermediate step (progress log) followed by content.
+    A page read is the page and then the crawl's progress
+    (agent_page_text); a failed read is the progress, then why it failed
+    and what to do.
     """
     result = crawl_url(url, timeout)
-    parts = []
+    if result['success']:
+        return agent_page_text(result, url)
 
-    # Intermediate progress — agent sees each step
+    parts = []
+    # Intermediate progress: the steps that led to the failure
     if result.get('progress'):
         parts.append("--- Progress ---")
         parts.append(result['progress'])
         parts.append("--- Result ---")
 
-    if result['success']:
-        # Fitted to the agent's context window
-        content = _fit_for_agent(result['markdown'], 8000, "\n[Content truncated]")
-        parts.append(f"URL: {url}")
-        parts.append(f"Words extracted: {result['word_count']}")
-        parts.append(f"Content:\n{content}")
-    else:
-        parts.append(f"FAILED: {url}")
-        parts.append(f"Error: {result['error']}")
-        # Owner rule 2026-11-09: a refusal says what to do.  Live 2026-11-16
-        # the desktop 4B crawled two page paths it made up (both 404) and the
-        # step was given up with nothing telling it why.
-        parts.append(
-            "What to do: crawl a link exactly as the search results gave it; "
-            "never guess or edit a page path. If no result link can be read, "
-            "say so plainly instead of answering from memory.")
-        note = _not_searched_note(url)
-        if note:
-            parts.append(note)
-
+    parts.append(f"FAILED: {url}")
+    parts.append(f"Error: {result['error']}")
+    # Owner rule 2026-11-09: a refusal says what to do.  Live 2026-11-16
+    # the desktop 4B crawled two page paths it made up (both 404) and the
+    # step was given up with nothing telling it why.
+    parts.append(
+        "What to do: crawl a link exactly as the search results gave it; "
+        "never guess or edit a page path. If no result link can be read, "
+        "say so plainly instead of answering from memory.")
+    note = _not_searched_note(url)
+    if note:
+        parts.append(note)
     return "\n".join(parts)
 
 

@@ -348,6 +348,21 @@ def test_titles_keep_words_that_only_look_like_tags(served, monkeypatch):
     assert 'Hello world' in content, content
 
 
+def test_the_page_comes_before_the_crawls_progress(served, monkeypatch):
+    """Task #319 (News Channel, 28 Nov 23:08 IST, request 1795887518): a
+    reader that cuts a long tool result keeps its head (the wire trim keeps
+    a message's head and tail).  With the crawl's progress first, the model
+    was shown "--- Progress --- crawl4ai not installed ... Fetching" and the
+    feed's last item, and made up two stories.  The page comes first, so a
+    head cut keeps the first stories; the progress still follows."""
+    monkeypatch.setattr(feed_import, 'FEEDPARSER_AVAILABLE', False)
+    served['body'] = _rss(12)
+    out = wc.crawl_url_for_agent(FEED_URL)
+    head = out[:400]          # what a cut to its head keeps
+    assert 'Story number 1 headline' in head and 'https://news.example.org/story-1' in head, head
+    assert '--- Progress ---' in out and 'requests' in out.split('--- Progress ---', 1)[1]
+
+
 def test_fetch_feed_parses_through_the_same_reader(monkeypatch):
     """feed_import.FeedImporter.fetch_feed and the crawler read a feed body
     with one method (FeedImporter.parse)."""

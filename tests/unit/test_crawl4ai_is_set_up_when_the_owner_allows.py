@@ -1202,7 +1202,10 @@ def test_the_langchain_tools_read_page_still_shows_the_progress(monkeypatch, hos
     """Carried over: a page that was read carries the crawl's progress, the reason in it."""
     _a_setup_that_failed(monkeypatch, host)
     answer = langchain_tool(f'{URL}, website')
-    assert answer.startswith('--- Progress ---') and 'Content:\nstatic text' in answer
+    # The page comes first and the progress after it (task #319: a reader
+    # that cuts a long result keeps its head).
+    assert 'Content:\nstatic text' in answer and '--- Progress ---' in answer
+    assert answer.index('Content:\nstatic text') < answer.index('--- Progress ---')
     _says_why(answer)
     assert answer.count('could not be set up') == 1
 
