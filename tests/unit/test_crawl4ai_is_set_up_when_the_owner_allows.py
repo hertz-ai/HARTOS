@@ -127,7 +127,8 @@ def host(monkeypatch, tmp_path):
     pi._make_private_d_drive_site = make_private
     state = types.SimpleNamespace(
         pi=pi, runs=[], d_root=d_root, pip=(True, 'ok'), chromium_rc=0,
-        release=None, embed=str(tmp_path / 'python-embed' / 'python.exe'))
+        release=None, embed=str(tmp_path / 'python-embed' / 'python.exe'),
+        installs=True)
 
     def run_pip(args, **kw):
         state.runs.append(('pip', list(args), dict(kw)))
@@ -135,6 +136,11 @@ def host(monkeypatch, tmp_path):
             state.release.wait(10)
         if isinstance(state.pip, BaseException):
             raise state.pip
+        if state.pip[0] and state.installs:
+            # What a good pip leaves behind: the package imports.
+            # ``host.installs = False`` is a pip that said ok and left
+            # nothing that imports (live 28-29 Nov 2026).
+            monkeypatch.setitem(sys.modules, args[1], types.ModuleType(args[1]))
         return state.pip
     pi._run_pip = run_pip
     pi.get_embed_python = lambda: state.embed
@@ -315,8 +321,12 @@ def test_from_source_the_package_goes_through_the_one_pip_install(monkeypatch, h
     _answer(monkeypatch, 'granted')
     monkeypatch.setattr(sys, 'frozen', False, raising=False)
     asked = []
-    monkeypatch.setattr(installer, 'pip_install',
-                        lambda packages: asked.append(packages) or {'success': True})
+
+    def pip_install(packages):
+        asked.append(packages)
+        monkeypatch.setitem(sys.modules, packages, types.ModuleType(packages))
+        return {'success': True}
+    monkeypatch.setattr(installer, 'pip_install', pip_install)
     _crawl_and_wait()
     assert asked == ['crawl4ai'] and host.of('pip') == []
     assert host.of('chromium')[0][1][0] == sys.executable
@@ -1510,3 +1520,136 @@ def test_a_prefix_before_no_drive_is_read_as_before(monkeypatch, text, said):
     drive is cut (or kept) as b1613c373 did."""
     _home(monkeypatch, 'C:', 'Users', 'Jane Doe')
     assert rm._setup_reason(text) == said
+
+
+# ── A package that does not import is not installed again (29 Nov 2026) ────
+# Live on the owner's desktop: crawl4ai 0.9.6 sat in D:\.nunba\site-packages
+# and never imported in the app.  The setup said "done" (pip and Chromium
+# both ended well), so every start of the app offered it again, and each
+# setup ran pip --target into the D: site again, deps and all: 23:06 on
+# build #8, again at 01:59 after the build #9 restart.  That pip put
+# huggingface_hub 0.28.1 back over the bundled one, which broke the voices
+# speech-accuracy had quarantined it for.  A pip --target installs again
+# whatever is already there; nothing checked that the package imports.
+
+def _on_the_d_site(host, version='0.9.6'):
+    """crawl4ai ``version`` as pip --target leaves it in the D: site."""
+    info = host.d_root / 'site-packages' / f'crawl4ai-{version}.dist-info'
+    info.mkdir(parents=True)
+    (info / 'METADATA').write_text(
+        f'Metadata-Version: 2.1\nName: crawl4ai\nVersion: {version}\n', encoding='utf-8')
+
+
+def _breaks_on_import(monkeypatch, tmp_path, error):
+    """A crawl4ai that raises ``error`` when it is imported."""
+    package = tmp_path / 'broken_site' / 'crawl4ai'
+    package.mkdir(parents=True)
+    (package / '__init__.py').write_text(f'raise {error}\n', encoding='utf-8')
+    monkeypatch.delitem(sys.modules, 'crawl4ai')
+    monkeypatch.syspath_prepend(str(package.parent))
+
+
+@pytest.mark.parametrize('error, said', [
+    (None, 'ModuleNotFoundError: import of crawl4ai halted; None in sys.modules'),
+    ("AttributeError(\"module 'huggingface_hub' has no attribute 'cached_download'\")",
+     "AttributeError: module 'huggingface_hub' has no attribute 'cached_download'"),
+    ('ImportError(r"DLL load failed while importing _rust: '
+     r'C:\Users\somebody\AppData\Local\x\_rust.pyd")',
+     'ImportError: DLL load failed while importing _rust: _rust.pyd'),
+], ids=['import-error', 'any-error', 'path-in-error'])
+def test_a_package_on_the_d_site_that_does_not_import_is_not_installed_again(
+        monkeypatch, host, tmp_path, error, said):
+    _answer(monkeypatch, 'granted')
+    _on_the_d_site(host)
+    if error:
+        _breaks_on_import(monkeypatch, tmp_path, error)
+    result = rm.runtime_tool_manager.setup_tool('crawl4ai')
+    assert host.runs == [], 'no pip, and no browser for a package that does not import'
+    assert not result.get('ready'), result
+    assert result['error'] == (
+        f'setting crawl4ai up failed: crawl4ai 0.9.6 is installed but does not import: '
+        f'{said}. Installing it again would not fix this: it needs a fix in the app. '
+        f"The whole error is in this computer's log."), result
+    assert 'somebody' not in result['error'] and 'AppData' not in result['error']
+
+
+def test_each_start_of_the_app_says_why_and_installs_nothing(monkeypatch, host):
+    """The next start: the first crawl offers the setup (the owner's yes is
+    kept), the setup finds the package on disk and stops, and the crawls
+    tell the agent why."""
+    asked = []
+    _answer(monkeypatch, 'granted', asked)
+    _on_the_d_site(host)
+    _crawl_and_wait()
+    asks = len(asked)
+    later = _crawl_and_wait('https://example.org')
+    assert host.runs == []
+    assert len(asked) == asks, 'a failed setup is not offered again in this run'
+    assert wc._setup_failed is True and wc._crawler_available is False
+    assert ('crawl4ai could not be set up on this computer, so this page is read without '
+            'JavaScript. setting crawl4ai up failed: crawl4ai 0.9.6 is installed but does '
+            'not import: ModuleNotFoundError: import of crawl4ai halted; None in sys.modules. '
+            'Installing it again would not fix this') in later['progress'], later['progress']
+
+
+def test_a_pip_that_leaves_nothing_that_imports_is_a_failed_setup(monkeypatch, host):
+    """Same run: pip said ok, crawl4ai still does not import.  It is not
+    called done, its browser is not fetched, and it is not run again."""
+    asked = []
+    _answer(monkeypatch, 'granted', asked)
+    host.installs = False
+    _crawl_and_wait()
+    asks = len(asked)
+    later = _crawl_and_wait('https://example.org')
+    assert len(host.of('pip')) == 1, host.runs
+    assert host.of('chromium') == []
+    assert len(asked) == asks
+    assert wc._setup_failed is True and wc._crawler_available is False
+    assert ('setting crawl4ai up failed: pip installed crawl4ai but it does not import: '
+            'ModuleNotFoundError: import of crawl4ai halted; None in sys.modules. Installing it '
+            'again would not fix this: it needs a fix in the app.') in later['progress'], \
+        later['progress']
+
+
+def test_a_package_on_another_site_is_still_installed_where_the_setup_installs(
+        monkeypatch, host, tmp_path):
+    """Only the folder this setup installs into counts: pip --target writes
+    there whatever is elsewhere, and without --target pip itself skips a
+    package it already has."""
+    _answer(monkeypatch, 'granted')
+    elsewhere = tmp_path / 'other_site' / 'crawl4ai-0.9.6.dist-info'
+    elsewhere.mkdir(parents=True)
+    (elsewhere / 'METADATA').write_text('Metadata-Version: 2.1\nName: crawl4ai\n'
+                                        'Version: 0.9.6\n', encoding='utf-8')
+    monkeypatch.syspath_prepend(str(elsewhere.parent))
+    result = rm.runtime_tool_manager.setup_tool('crawl4ai')
+    assert result.get('ready') is True, result
+    assert [r[0] for r in host.runs] == ['pip', 'chromium']
+
+
+def test_a_first_setup_into_a_d_site_this_run_did_not_read_imports(monkeypatch, host):
+    """The app reads the D: site at its start (Nunba's
+    tts.package_installer.ensure_user_site_on_path); a setup that made the
+    site and installed into it has the host read it again, so the package
+    imports in this run and the setup is not called failed."""
+    _answer(monkeypatch, 'granted')
+    monkeypatch.delitem(sys.modules, 'crawl4ai')
+    site = host.d_root / 'site-packages'
+    read = []
+
+    def run_pip(args, **kw):
+        host.runs.append(('pip', list(args), dict(kw)))
+        (site / 'crawl4ai').mkdir(parents=True)
+        (site / 'crawl4ai' / '__init__.py').write_text('', encoding='utf-8')
+        return True, 'ok'
+
+    def ensure_user_site_on_path():
+        read.append(str(site))
+        if str(site) not in sys.path:
+            monkeypatch.syspath_prepend(str(site))
+    host.pi._run_pip = run_pip
+    host.pi.ensure_user_site_on_path = ensure_user_site_on_path
+    result = rm.runtime_tool_manager.setup_tool('crawl4ai')
+    assert result.get('ready') is True and not result.get('error'), result
+    assert read == [str(site)]
+    assert [r[0] for r in host.runs] == ['pip', 'chromium']

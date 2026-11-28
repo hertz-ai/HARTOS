@@ -143,10 +143,14 @@ def _check_available() -> bool:
 
 
 def _crawl4ai_importable() -> bool:
+    """Any error counts as no: a crawl4ai whose dependency is the wrong
+    version raises AttributeError or RuntimeError on import, and that must
+    not break the crawl that asked.  The setup says why
+    (runtime_manager._pip_import_error)."""
     try:
         import crawl4ai  # noqa: F401
         return True
-    except ImportError:
+    except Exception:
         return False
 
 

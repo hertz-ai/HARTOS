@@ -104,13 +104,41 @@ def _pip_setup_target(folder):
             os.path.join(_D_DRIVE_ROOT, folder) if folder else None)
 
 
-def _pip_importable(package: str) -> bool:
+def _pip_import_error(package: str) -> str:
+    """'' when ``package`` imports here; else why not, as the error's type
+    and first line.  Any error counts: a package whose dependency is the
+    wrong version raises AttributeError or RuntimeError on import, not
+    ImportError, and that must reach the caller as a reason, not escape."""
     import importlib
     try:
         importlib.import_module(package)
-        return True
-    except ImportError:
-        return False
+        return ''
+    except Exception as e:
+        first = (str(e).strip().splitlines() or [''])[0]
+        return f'{type(e).__name__}: {first}' if first else type(e).__name__
+
+
+def _pip_importable(package: str) -> bool:
+    return not _pip_import_error(package)
+
+
+def _pip_installed_version(package: str, site) -> str:
+    """The version of ``package`` already in ``site``, the folder a pip
+    --target setup installs into; '' when it is not there or there is no
+    such folder.  Without --target pip itself skips a package it has; with
+    it pip installs the package and every dependency again over what is
+    there."""
+    if not site:
+        return ''
+    from importlib import metadata
+    want = re.sub(r'[-_.]+', '-', package).lower()
+    try:
+        for dist in metadata.distributions(path=[str(site)]):
+            if re.sub(r'[-_.]+', '-', dist.metadata.get('Name') or '').lower() == want:
+                return dist.version or 'of an unknown version'
+    except Exception as e:
+        logger.warning(f"could not read what {site} holds: {type(e).__name__}: {e}")
+    return ''
 
 
 class PipSetupFailed(RuntimeError):
@@ -214,6 +242,36 @@ def _pip_failed(tool_name: str, what: str, output) -> PipSetupFailed:
     reason = _setup_reason(output)
     return PipSetupFailed(what + (f': {reason}. ' if reason else ' (its output is in the log). ')
                           + _PIP_REMEDY.format(tool=tool_name))
+
+
+#: What a setup says when its package is there and does not import: the
+#: internet and the disk are not the cause, and another pip would not help.
+_NOT_IMPORTABLE_REMEDY = ("Installing it again would not fix this: it needs a fix in the app. "
+                          "The whole error is in this computer's log.")
+
+
+def _not_importable(what: str, why: str) -> PipSetupFailed:
+    """A package that is installed and does not import, said as what is
+    wrong (``why`` held to _setup_reason's rule) and what to do."""
+    reason = _setup_reason(why)
+    return PipSetupFailed(what + (f': {reason}. ' if reason else ' (its error is in the log). ')
+                          + _NOT_IMPORTABLE_REMEDY)
+
+
+def _read_the_site_again() -> None:
+    """After a pip into the private D: site: the frozen host's own rule
+    puts that site on sys.path (tts.package_installer
+    .ensure_user_site_on_path, after the C: site).  The host ran it at the
+    app's start, so a site this setup made was not on the path, and what
+    was installed into it could not import until a restart."""
+    try:
+        from tts.package_installer import ensure_user_site_on_path  # type: ignore
+    except ImportError:
+        return
+    try:
+        ensure_user_site_on_path()
+    except Exception as e:
+        logger.warning(f"the D: site was not put on the path again: {type(e).__name__}: {e}")
 
 
 def setup_error(tool_name: str, error) -> str:
@@ -346,7 +404,14 @@ def _install_pip_tool_locked(tool_name: str, config: Dict) -> bool:
     """install_pip_tool's steps, under its per-tool lock.  A package that
     already imports (an earlier setup's pip step) is not installed again:
     only its prepare step is missing, and a second copy on another drive
-    would be shadowed by the first anyway."""
+    would be shadowed by the first anyway.
+
+    Nor is a package that is in the setup's folder and does not import, and
+    a pip that leaves the package unable to import is a failed setup.  Live
+    28-29 Nov 2026: crawl4ai 0.9.6 sat in D:\\.nunba\\site-packages and
+    never imported in the app; each setup said done, so every start of the
+    app ran pip --target into the D: site again, dependencies and all, and
+    put back the huggingface_hub that broke the bundled voices."""
     import importlib
     importlib.invalidate_caches()   # what another setup just installed is seen
     ready = config.get('pip_ready')
@@ -357,12 +422,25 @@ def _install_pip_tool_locked(tool_name: str, config: Dict) -> bool:
     module_args = config.get('pip_prepare')
     env_name, folder = config.get('pip_prepare_dir') or (None, None)
     site, prepare_dir = _pip_setup_target(folder)
-    if _pip_importable(package):
+    why = _pip_import_error(package)
+    if not why:
         logger.info(f"{tool_name} setup: package present, running its prepare step only")
         return _pip_prepare(tool_name, module_args, env_name, prepare_dir) if module_args else True
+    installed = _pip_installed_version(package, site)
+    if installed:
+        logger.warning(f"{tool_name} setup: {package} {installed} is in {site} and does not "
+                       f"import ({why}); not installing it again")
+        raise _not_importable(f'{package} {installed} is installed but does not import', why)
     logger.info(f"{tool_name} setup: installing into {site or 'the user site'}")
     if not _pip_install(tool_name, package, site):
         return False
+    if site:
+        _read_the_site_again()
+    importlib.invalidate_caches()
+    why = _pip_import_error(package)
+    if why:
+        logger.warning(f"{tool_name} setup: pip installed {package} but it does not import: {why}")
+        raise _not_importable(f'pip installed {package} but it does not import', why)
     return _pip_prepare(tool_name, module_args, env_name, prepare_dir) if module_args else True
 
 
