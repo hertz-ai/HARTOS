@@ -553,7 +553,11 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
     turn's attach, so without the record it took back the tool the model had
     just asked for, and a local model could loop: ask, re-steer, gone
     (rv_menu1's review of c5017344f, probed with real agents).  They are
-    still deferred when the room itself is short, as before.
+    still deferred when the room itself is short, as before.  The record is
+    never cleared, as the parent never took such a tool back except for
+    room, and it holds everything a request attached, which the loose
+    matcher of request_tools makes wider than what was asked for (one
+    "delegate to specialist" handed over six tools, rv_menu1 on d8cdfd618).
 
     Returns the set of names deferred — empty when nothing was deferred (the
     set fits and no step rule applies), when

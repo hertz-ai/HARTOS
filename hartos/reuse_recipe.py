@@ -11267,13 +11267,10 @@ def _attach_named_tools_for_action(user_prompt):
             # words that are no tool ('None', 'Summarize'; 274 of 1,588
             # saved actions on the owner's desktop, rv_menu1), and those
             # must not narrow the menu.
+            from core.agent_tool_menu import helper_tool_names
             _held = set()
             for _seat in (helper, assistant):
-                _held |= {
-                    (_e.get('function') or {}).get('name')
-                    for _e in ((getattr(_seat, 'llm_config', None) or {})
-                               .get('tools') or [])
-                    if isinstance(_e, dict)}
+                _held |= helper_tool_names(_seat)
                 _held |= set(getattr(_seat, '_function_map', None) or {})
             _names_tools = bool(_named_fns & _held)
             fit_schema_to_ctx(helper, protect=_protect, turn_protect=True,
