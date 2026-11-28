@@ -54,13 +54,14 @@ def route():
         'ChatInstructor': _Agent('ChatInstructor'),
     }
     src = open(SRC, encoding='utf-8').read()
+    app = MagicMock()
     ns = {
         'user_id': 'u1', 'prompt_id': 'p1', 'user_prompt': 'u1_p1',
         'request_id_list': {'u1_p1': 'r1'},
         'assistant': agents['Assistant'], 'helper': agents['Helper'],
         'executor': agents['Executor'], 'verify': agents['StatusVerifier'],
         'chat_instructor': agents['ChatInstructor'],
-        'current_app': MagicMock(),
+        'current_app': app,
         '_agent_that_executes': rr._agent_that_executes,      # the real rule
         'retrieve_json': lambda text: None,
         'user_tasks': {'u1_p1': SimpleNamespace(current_action=1)},
@@ -87,6 +88,7 @@ def route():
             agents=list(agents.values()))
         return select(agents['Assistant'], group)
     run.agents = agents
+    run.log = app.logger
     return run
 
 
@@ -104,6 +106,14 @@ def test_the_second_live_shape_too(route):
 
 def test_a_call_with_no_text_at_all_is_routed_not_crashed(route):
     assert route(None, call='ask_person') is route.agents['Assistant']
+    route.log.error.assert_not_called()
+
+
+def test_no_text_and_a_call_nobody_holds_does_not_raise_either(route):
+    """It fell to the selector's except ("Error in state_transition") and
+    came back as the Assistant by accident (review of fc288c876)."""
+    route(None, call='no_such_tool')
+    route.log.error.assert_not_called()
 
 
 def test_a_call_the_helper_holds_still_goes_to_the_helper(route):

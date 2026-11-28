@@ -4145,6 +4145,12 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             return None
         try:
             request_id = f'{request_id_list[user_prompt]}'
+            # The last message's text, read once.  A message that proposes a
+            # call can carry no text at all (content None): every rule below
+            # reads this, so none of them raises on it (review of fc288c876).
+            _last_text = messages[-1].get("content")
+            if not isinstance(_last_text, str):
+                _last_text = ""
             # A tool call routes to the agent whose function_map actually holds
             # the function — autogen's own func_call_filter rule
             # (groupchat.py _prepare_and_select_agents: agents that
@@ -4173,7 +4179,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
 
             # An agent mention decides the next speaker for a message that
             # proposes no call some agent holds.
-            content_lower = (messages[-1].get("content") or "").lower()
+            content_lower = _last_text.lower()
 
             # Define a mapping of agent mentions to their respective agent objects
             agent_mapping = {
@@ -4204,7 +4210,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # 2026-09-05: 21 parse-fails on one Auto Research turn, action never
             # advanced).  Same fix the sibling parse site below carries (#95).
             try:
-                last_json = retrieve_json(messages[-1]["content"])
+                last_json = retrieve_json(_last_text)
 
                 if isinstance(last_json, dict) and last_json:
                     # Session-qualified, like the sibling "Retrieved
@@ -4309,21 +4315,21 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             publish_intermediate_thoughts_to_user(last_speaker, messages)
 
             # Check for specific agent mentions
-            if re.search(r"@statusverifier", messages[-1]["content"].lower()):
+            if re.search(r"@statusverifier", _last_text.lower()):
                 current_app.logger.info("String contains @StatusVerifier returning StatusVerifier")
                 return verify
 
-            if re.search(r"@helper", messages[-1]["content"].lower()):
+            if re.search(r"@helper", _last_text.lower()):
                 current_app.logger.info("String contains @Helper returning Helper")
                 return helper
 
-            if re.search(r"@executor", messages[-1]["content"].lower()):
+            if re.search(r"@executor", _last_text.lower()):
                 current_app.logger.info("String contains @Executor returning Executor")
                 return executor
 
             # Default speaker selection logic
             current_app.logger.info(
-                f'Inside state_transition with message :10 {messages[-1]["content"][:10]} & last_speaker {last_speaker.name}')
+                f'Inside state_transition with message :10 {_last_text[:10]} & last_speaker {last_speaker.name}')
 
             # Helper is deliberately NOT routed here: its turn falls through,
             # so a message2userfinal it writes (its prompt's rule 9: push
@@ -4338,7 +4344,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 return assistant
 
             # Check for user messages
-            if 'message2userfinal' in messages[-1]["content"].lower():
+            if 'message2userfinal' in _last_text.lower():
                 current_app.logger.info('GOT message2userfinal in message')
                 # Check if this is directed to an agent and not the user
                 # Use the same agent mapping as before
@@ -4356,7 +4362,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                     # Canonical multi-strategy parse (json/repair/ast/regex)
                     # instead of naive re.search + json.loads, which fails on the
                     # exact malformed-JSON case retrieve_json survives (#95 Gate-1).
-                    json_obj = retrieve_json(messages[-1]["content"])
+                    json_obj = retrieve_json(_last_text)
                     if json_obj:
                         try:
                             _reuse_speaker_says_to_user(user_id, messages[-1], prompt_id)
@@ -4367,11 +4373,11 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 current_app.logger.info('The last speaker was function returning assistant')
                 return assistant
 
-            if 'exitcode:' in messages[-1]["content"]:
+            if 'exitcode:' in _last_text:
                 current_app.logger.info('Got exitcode in text returning assistant')
                 return assistant
 
-            if 'TERMINATE' in messages[-1]["content"].upper():
+            if 'TERMINATE' in _last_text.upper():
                 current_app.logger.info('TERMINATING BECAUSE OF TERMINATE')
                 return None
 
