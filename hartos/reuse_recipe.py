@@ -4145,8 +4145,35 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             return None
         try:
             request_id = f'{request_id_list[user_prompt]}'
-            # Check for specific agent mentions FIRST - this should take precedence
-            content_lower = messages[-1]["content"].lower()
+            # A tool call routes to the agent whose function_map actually holds
+            # the function — autogen's own func_call_filter rule
+            # (groupchat.py _prepare_and_select_agents: agents that
+            # can_execute_function(funcs)).  A custom speaker_selection_method
+            # returns BEFORE that filter runs, so it must be applied here;
+            # hardcoding one executor sent google_search to an agent whose map
+            # lacked it -> "Function google_search not found", the tool never
+            # ran and the turn fell back to a knowledge-cutoff answer (live
+            # 2026-09-05 01:25).  register_dual puts service-tool execution on
+            # the executor and core-tool execution on the assistant, so which
+            # agent runs a call is per-tool; ask, don't assume.  An early
+            # return, so allow_repeat_speaker is not applied (a tool whose
+            # executor IS the proposer still runs).
+            # This comes BEFORE the mention rule below.  A message that
+            # proposes a call and also says "@Helper" went to Helper, who
+            # held neither function: "Error: Function get_user_id not
+            # found" and "Function ask_person not found" (live 29 Nov
+            # 01:59, News Channel; 4 requests of the turn lost).  Who can
+            # run a call is a fact about the function maps; a name in the
+            # text beside it does not change it.
+            _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
+            if _ag is not None:
+                current_app.logger.info(
+                    f"reuse: tool_call {_funcs} -> {_ag.name} (holds the function)")
+                return _ag
+
+            # An agent mention decides the next speaker for a message that
+            # proposes no call some agent holds.
+            content_lower = (messages[-1].get("content") or "").lower()
 
             # Define a mapping of agent mentions to their respective agent objects
             agent_mapping = {
@@ -4162,25 +4189,6 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 if mention.lower() in content_lower:
                     current_app.logger.info(f"Detected mention of {mention} - directing message to appropriate agent")
                     return agent
-
-            # A tool call routes to the agent whose function_map actually holds
-            # the function — autogen's own func_call_filter rule
-            # (groupchat.py _prepare_and_select_agents: agents that
-            # can_execute_function(funcs)).  A custom speaker_selection_method
-            # returns BEFORE that filter runs, so it must be applied here;
-            # hardcoding one executor sent google_search to an agent whose map
-            # lacked it -> "Function google_search not found", the tool never
-            # ran and the turn fell back to a knowledge-cutoff answer (live
-            # 2026-09-05 01:25).  register_dual puts service-tool execution on
-            # the executor and core-tool execution on the assistant, so which
-            # agent runs a call is per-tool; ask, don't assume.  An early
-            # return, so allow_repeat_speaker is not applied (a tool whose
-            # executor IS the proposer still runs).
-            _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
-            if _ag is not None:
-                current_app.logger.info(
-                    f"reuse: tool_call {_funcs} -> {_ag.name} (holds the function)")
-                return _ag
 
             # Check for messages directed to the user
 
