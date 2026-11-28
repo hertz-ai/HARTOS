@@ -102,7 +102,8 @@ def _wait():
 def _answer(monkeypatch, answer, asked=None):
     from integrations.agent_engine import capability_setup
 
-    def ask(capability, *, reason):
+    def ask(capability, *, reason, items=None):
+        # ``items``: what the setup downloads, on the card since df1d31411.
         if asked is not None:
             asked.append((capability, reason))
         return answer
@@ -195,7 +196,7 @@ def test_a_declined_setup_installs_nothing(monkeypatch, host):
 def test_a_card_that_cannot_be_asked_installs_nothing_and_fails_no_crawl(monkeypatch, host):
     from integrations.agent_engine import capability_setup
 
-    def ask(capability, *, reason):
+    def ask(capability, *, reason, items=None):
         raise RuntimeError('no card service')
     monkeypatch.setattr(capability_setup, 'ask_owner_for_setup', ask)
     result = _crawl_and_wait()
