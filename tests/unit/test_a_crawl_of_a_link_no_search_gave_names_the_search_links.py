@@ -202,6 +202,23 @@ def test_several_pages_get_the_note_per_failed_page(monkeypatch):
     assert out.count('This link was not in the search results') == 1, out
 
 
+def test_a_list_crawl_with_a_failed_page_says_what_to_do_once(monkeypatch):
+    """rv_feed1 on c4209c97a (it was so before): a failed page inside a list
+    crawl said only "Failed: <error>", while the one-page failure carries the
+    "What to do" line the owner's 2026-11-09 rule asks for (a refusal says
+    what to do).  The list says it once, after the pages, and only when a
+    page failed."""
+    _fresh(monkeypatch)
+    _remember('req-1', [GIVEN])
+    monkeypatch.setattr(wc, 'crawl_urls', lambda urls, timeout=30: [
+        {'success': False, 'url': u, 'error': '404'} for u in urls])
+    out = wc.crawl_urls_for_agent([GIVEN, EDITED])
+    assert out.count('What to do:') == 1, out
+    monkeypatch.setattr(wc, 'crawl_urls', lambda urls, timeout=30: [
+        {'success': True, 'url': u, 'markdown': 'page text', 'word_count': 2} for u in urls])
+    assert 'What to do:' not in wc.crawl_urls_for_agent([GIVEN]), 'a list that read every page'
+
+
 def test_the_search_keeps_the_links_it_gave_for_this_request(monkeypatch):
     _fresh(monkeypatch, request_id='req-9')
     _rig_search(monkeypatch, [[

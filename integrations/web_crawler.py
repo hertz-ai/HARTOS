@@ -1251,6 +1251,16 @@ def agent_page_text(result: dict, url: str) -> str:
     return "\n".join(parts)
 
 
+#: What an agent is told to do when a page could not be read.  Owner rule
+#: 2026-11-09: a refusal says what to do.  Live 2026-11-16 the desktop 4B
+#: crawled two page paths it made up (both 404) and the step was given up
+#: with nothing telling it why.  The one-page and the list crawl say it.
+_WHAT_TO_DO_ON_A_FAILED_READ = (
+    "What to do: crawl a link exactly as the search results gave it; "
+    "never guess or edit a page path. If no result link can be read, "
+    "say so plainly instead of answering from memory.")
+
+
 def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
     """
     Crawl a URL and return a string for the LangChain agent.
@@ -1272,13 +1282,7 @@ def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
 
     parts.append(f"FAILED: {url}")
     parts.append(f"Error: {result['error']}")
-    # Owner rule 2026-11-09: a refusal says what to do.  Live 2026-11-16
-    # the desktop 4B crawled two page paths it made up (both 404) and the
-    # step was given up with nothing telling it why.
-    parts.append(
-        "What to do: crawl a link exactly as the search results gave it; "
-        "never guess or edit a page path. If no result link can be read, "
-        "say so plainly instead of answering from memory.")
+    parts.append(_WHAT_TO_DO_ON_A_FAILED_READ)
     note = _not_searched_note(url)
     if note:
         parts.append(note)
@@ -1308,6 +1312,10 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
             note = _not_searched_note(r['url'])
             parts.append(f"\n## {r['url']}\nFailed: {r['error']}"
                          + (f"\n{note}" if note else ''))
+    # Said once, after the pages, when one failed (rv_feed1 on c4209c97a:
+    # the list said only "Failed: <error>").
+    if success_count < len(results):
+        parts.append(_WHAT_TO_DO_ON_A_FAILED_READ)
 
     # Shared progress log (all results have the same batch progress)
     if results and results[0].get('progress'):
