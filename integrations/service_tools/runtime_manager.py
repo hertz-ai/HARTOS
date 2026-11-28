@@ -742,8 +742,10 @@ class RuntimeToolManager:
         if not capability:
             return 'granted'
         from integrations.agent_engine.capability_setup import ask_owner_for_setup
+        from .model_catalog import setup_plan
         return ask_owner_for_setup(
-            capability, reason=config.get('consent_reason') or f'Set {tool_name} up here?')
+            capability, reason=config.get('consent_reason') or f'Set {tool_name} up here?',
+            items=setup_plan(tool_name))
 
     def start_tool(self, tool_name: str) -> Dict:
         """Start a tool that's already downloaded."""

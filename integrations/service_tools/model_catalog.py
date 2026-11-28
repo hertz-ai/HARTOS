@@ -644,6 +644,66 @@ def model_weight_provenance(file_name: str) -> Optional[str]:
     return row[1] if row else None
 
 
+def setup_plan(name: str) -> List[Dict[str, Any]]:
+    """What setting ``name`` up fetches onto this computer, for the owner's consent card.
+
+    Owner 2026-11-28: "do let user know what are all needed to setup so that user is aware of what
+    gets downloaded and setup, this shd be model agnostic for any model that gets set up".
+
+    ``name`` is a catalog model id, or a runtime tool row (runtime_manager.TOOL_CONFIGS, which
+    names its catalog row by ``catalog_id``).  Each item is ``{'what', 'bytes', 'measured'}``:
+    ``bytes`` is None when nothing on record gives the size (the card then says the size is not
+    known; a guess is never shown as one), and ``measured`` is True only for a size that came from
+    a real file (MODEL_WEIGHT_BYTES' provenance).  Built only from what the catalog row and the tool
+    row already hold: nothing is read from the network and nothing is downloaded.  Never raises;
+    an unknown name gives an empty plan.
+    """
+    items: List[Dict[str, Any]] = []
+    try:
+        try:
+            from .runtime_manager import TOOL_CONFIGS
+        except Exception:
+            TOOL_CONFIGS = {}
+        row = TOOL_CONFIGS.get(name) or {}
+        catalog_id = row.get('catalog_id') if row else name
+        entry = get_catalog().get(catalog_id) if catalog_id else None
+        if entry is not None:
+            files = [f for f in (entry.files or {}).values() if isinstance(f, str) and f]
+            for f in files:
+                prov = model_weight_provenance(f) or ''
+                items.append({'what': f, 'bytes': model_weight_bytes(f),
+                              'measured': prov.lower().startswith('measured')})
+            if not files:
+                # 'local' and 'api' name no place a download comes from.
+                where = ('' if entry.source in ('local', 'api')
+                         else SOURCES.get(entry.source, entry.source or ''))
+                items.append({
+                    'what': f"{entry.name} model files" + (f" ({where})" if where else ''),
+                    'bytes': int(entry.disk_gb * _GIB) if entry.disk_gb else None,
+                    'measured': False})
+        if row.get('hf_repo_id') and entry is None:
+            items.append({'what': f"Model files from {row['hf_repo_id']}", 'bytes': None,
+                          'measured': False})
+        if row.get('repo_url'):
+            items.append({'what': f"Program code from {row['repo_url']}", 'bytes': None,
+                          'measured': False})
+        if row.get('git_prepare'):
+            items.append({'what': 'Its own Python environment and the files its setup '
+                                  'script fetches', 'bytes': None, 'measured': False})
+        if row.get('pip_package'):
+            items.append({'what': f"Python package {row['pip_package']}", 'bytes': None,
+                          'measured': False})
+        if row.get('pip_prepare'):
+            items.append({'what': 'Then: ' + ' '.join(str(p) for p in row['pip_prepare']),
+                          'bytes': None, 'measured': False})
+        if row.get('npm_project'):
+            items.append({'what': 'Node packages for ' + os.path.basename(str(row['npm_project'])),
+                          'bytes': row.get('npm_min_free_bytes'), 'measured': False})
+    except Exception as e:
+        logger.debug("setup plan for %s not built: %s", name, e)
+    return items
+
+
 # ── Is a downloaded weight file complete? ONE rule, beside the table ─────
 #
 # Nunba wrote it first, in LlamaInstaller.get_model_path (+ _is_gguf_complete):
