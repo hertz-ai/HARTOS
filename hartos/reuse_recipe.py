@@ -10735,14 +10735,26 @@ def _saved_action_without_values(action):
     (constants.NO_TOOL_STEP_RECORD) is not a step and is left out, so the
     model is shown no step for it, in the dispatch and in the prompt's
     recipe alike: shown, its "action completed" read as "the reply is
-    already done" (live 2026-11-28 12:36:59)."""
+    already done" (live 2026-11-28 12:36:59).
+
+    The same call back to back, which reads alike once its values are
+    gone, is shown once: the News Channel's "combine" action saved seven
+    crawls in a row (prompts/1795883185646_0_3.json), and every replay was
+    told "crawl4ai_crawl(url)" seven times, 1,351 characters of a turn left
+    about 1,000 tokens (29 Nov 2026 01:59 IST).  A call repeated around
+    another (write, read, write) is kept as saved."""
     if not isinstance(action, dict) or action.get('recipe_source') != _TRACE_RECIPE_SOURCE:
         return action
     from core.constants import NO_TOOL_STEP_RECORD
-    return dict(action, recipe=[
-        _step_without_values(s) for s in (action.get('recipe') or [])
-        if not (isinstance(s, dict) and s.get('steps') == NO_TOOL_STEP_RECORD
-                and not s.get('tool_name'))])
+    shown = []
+    for s in action.get('recipe') or []:
+        if (isinstance(s, dict) and s.get('steps') == NO_TOOL_STEP_RECORD
+                and not s.get('tool_name')):
+            continue
+        s = _step_without_values(s)
+        if not shown or s != shown[-1]:
+            shown.append(s)
+    return dict(action, recipe=shown)
 
 
 def _build_reuse_action_message(user_prompt, action_id, user_words=None):
