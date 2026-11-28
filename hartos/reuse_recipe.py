@@ -11256,8 +11256,14 @@ def _attach_named_tools_for_action(user_prompt):
             # parent's "move her to flash cards" never reaches it (hartos-16).
             if 'move_person_to_flow' in (getattr(assistant, '_function_map', None) or {}):
                 _protect.add('move_person_to_flow')
-            fit_schema_to_ctx(helper, protect=_protect, turn_protect=True)
-            fit_schema_to_ctx(assistant, protect=_protect, turn_protect=True)
+            # A step whose recipe names its tools carries those, the send
+            # tool and the leg's own set; the rest is deferred whatever the
+            # room (fit_schema_to_ctx: the News Channel turn of 28 Nov).
+            _names_tools = bool(named)
+            fit_schema_to_ctx(helper, protect=_protect, turn_protect=True,
+                              step_names_tools=_names_tools)
+            fit_schema_to_ctx(assistant, protect=_protect, turn_protect=True,
+                              step_names_tools=_names_tools)
 
         # Gate on the set this actually mutates, not on the tags sibling the
         # inline version tested.  Both are written on adjacent lines at

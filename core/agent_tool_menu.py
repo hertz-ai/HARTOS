@@ -460,7 +460,8 @@ def _hosted_turn_models(agent):
     return hosted_models(cfg.get('config_list') if isinstance(cfg, dict) else None)
 
 
-def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
+def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
+                      step_names_tools=False):
     """Defer tool schemas from ``agent`` until they fit the LIVE n_ctx.
 
     The budget half of :func:`defer_helper_schema`.  That function answers
@@ -530,6 +531,20 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
       4. everything else, in the order the agent already holds it (stable, so
          two turns with the same geometry prune the same way).
 
+    A STEP THAT NAMES ITS TOOLS (``step_names_tools=True``, the per-action
+    door when the step's own recipe names at least one tool) keeps groups 1
+    to 3 and defers group 4 whether or not it fits.  The room above is what
+    the schema MAY take, measured against a fixed floor for the messages; it
+    says nothing of what this step's messages need.  Live 28 Nov 2026, build
+    #8, News Channel agent, request 1795887518 (hartos-3b's RCA #319): the
+    crawl step named one tool ("Tier-1 named attach: action 1 names
+    ['crawl4ai_crawl'] -> 1 tools") and was sent 54, about 6.3k tokens of a
+    12,288 window, because 54 fit under the 8,704 room.  The wire trim then
+    cut the step's own crawl result to its 64-token floor, and the model
+    wrote three stories with links that do not exist.  The recipe is the
+    authority on what the step uses; everything else stays executable and
+    comes back through ``request_tools``.
+
     Returns the set of names deferred — empty when the set already fits, when
     the geometry cannot be read, when the agent has no schema, or when its
     model is not the local llama-server.  NEVER
@@ -593,6 +608,11 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
         for _idx, entry in ranked:
             name = ((entry.get('function') or {}).get('name')
                     if isinstance(entry, dict) else None)
+            if step_names_tools and name and _rank((_idx, entry))[0] == 2:
+                # Not named by the step, not in the leg's own set: deferred
+                # whatever the room, so the step's messages keep theirs.
+                drop.add(name)
+                continue
             cost = _schema_tokens({'tools': [entry]})
             if used + cost <= room:
                 used += cost
