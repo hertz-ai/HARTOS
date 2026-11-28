@@ -1653,3 +1653,46 @@ def test_a_first_setup_into_a_d_site_this_run_did_not_read_imports(monkeypatch, 
     assert result.get('ready') is True and not result.get('error'), result
     assert read == [str(site)]
     assert [r[0] for r in host.runs] == ['pip', 'chromium']
+
+
+
+# -- Review of d004480ca (rv_feed1, 29 Nov 2026) ---------------------------
+# 1. A package whole in the D: site was judged before the host read the
+#    site, so "No module named 'crawl4ai'" was answered as broken at every
+#    start; the site is read first.  2. With no private D: site the host's
+#    pip runner still names a --target, its own user site
+#    (tts.package_installer._run_pip), so pip installed crawl4ai again at
+#    every start; that folder is where the package is looked for.
+
+def test_a_whole_package_on_a_d_site_this_run_did_not_read_is_used_not_refused(
+        monkeypatch, host):
+    _answer(monkeypatch, 'granted')
+    monkeypatch.delitem(sys.modules, 'crawl4ai')
+    site = host.d_root / 'site-packages'
+    _on_the_d_site(host)
+    (site / 'crawl4ai').mkdir()
+    (site / 'crawl4ai' / '__init__.py').write_text('', encoding='utf-8')
+
+    def ensure_user_site_on_path():
+        if str(site) not in sys.path:
+            monkeypatch.syspath_prepend(str(site))
+    host.pi.ensure_user_site_on_path = ensure_user_site_on_path
+    result = rm.runtime_tool_manager.setup_tool('crawl4ai')
+    assert result.get('ready') is True and not result.get('error'), result
+    assert [r[0] for r in host.runs] == ['chromium'], 'no pip: the package was there'
+
+
+def test_without_a_d_site_the_hosts_own_pip_target_is_where_it_is_looked_for(
+        monkeypatch, host, tmp_path):
+    _answer(monkeypatch, 'granted')
+    host.pi.private_ok = False
+    home_site = tmp_path / 'home' / '.nunba' / 'site-packages'
+    info = home_site / 'crawl4ai-0.9.6.dist-info'
+    info.mkdir(parents=True)
+    (info / 'METADATA').write_text('Metadata-Version: 2.1\nName: crawl4ai\n'
+                                   'Version: 0.9.6\n', encoding='utf-8')
+    host.pi.get_user_site_packages = lambda: str(home_site)
+    result = rm.runtime_tool_manager.setup_tool('crawl4ai')
+    assert host.runs == [], 'pip --target into the home site would install it all again'
+    assert result['error'].startswith(
+        'setting crawl4ai up failed: crawl4ai 0.9.6 is installed but does not import: '), result

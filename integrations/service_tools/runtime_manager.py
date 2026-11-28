@@ -122,12 +122,31 @@ def _pip_importable(package: str) -> bool:
     return not _pip_import_error(package)
 
 
+def _pip_target_folder(site):
+    """The folder a pip setup writes into: ``site`` (the private D: site)
+    when there is one; else, in a frozen host, the host's own user site,
+    which its pip runner always names with --target
+    (tts.package_installer._run_pip); else None, pip's own default, where
+    pip itself skips a package it already has.  Review of d004480ca: with
+    no private D: site the check looked at no folder, and every start of
+    the app ran pip --target into the home site again."""
+    if site:
+        return site
+    if not getattr(sys, 'frozen', False):
+        return None
+    try:
+        from tts.package_installer import get_user_site_packages  # type: ignore
+        return get_user_site_packages()
+    except Exception as e:
+        logger.debug(f"no host user site to look in: {type(e).__name__}: {e}")
+        return None
+
+
 def _pip_installed_version(package: str, site) -> str:
     """The version of ``package`` already in ``site``, the folder a pip
-    --target setup installs into; '' when it is not there or there is no
-    such folder.  Without --target pip itself skips a package it has; with
-    it pip installs the package and every dependency again over what is
-    there."""
+    --target setup installs into (_pip_target_folder); '' when it is not
+    there or there is no such folder.  pip --target installs the package
+    and every dependency again over what is there."""
     if not site:
         return ''
     from importlib import metadata
@@ -422,20 +441,29 @@ def _install_pip_tool_locked(tool_name: str, config: Dict) -> bool:
     module_args = config.get('pip_prepare')
     env_name, folder = config.get('pip_prepare_dir') or (None, None)
     site, prepare_dir = _pip_setup_target(folder)
+    if site:
+        # The host put this site on sys.path at the app's start, and only
+        # if it existed then; read it again before anything in it is judged
+        # (review of d004480ca: a whole crawl4ai in a site the run had not
+        # read was answered "does not import" at every start).
+        _read_the_site_again()
+        importlib.invalidate_caches()
+        if ready and ready():
+            logger.info(f"{tool_name} setup: set up once its folder is read, nothing to install")
+            return True
     why = _pip_import_error(package)
     if not why:
         logger.info(f"{tool_name} setup: package present, running its prepare step only")
         return _pip_prepare(tool_name, module_args, env_name, prepare_dir) if module_args else True
-    installed = _pip_installed_version(package, site)
+    target = _pip_target_folder(site)
+    installed = _pip_installed_version(package, target)
     if installed:
-        logger.warning(f"{tool_name} setup: {package} {installed} is in {site} and does not "
+        logger.warning(f"{tool_name} setup: {package} {installed} is in {target} and does not "
                        f"import ({why}); not installing it again")
         raise _not_importable(f'{package} {installed} is installed but does not import', why)
     logger.info(f"{tool_name} setup: installing into {site or 'the user site'}")
     if not _pip_install(tool_name, package, site):
         return False
-    if site:
-        _read_the_site_again()
     importlib.invalidate_caches()
     why = _pip_import_error(package)
     if why:
