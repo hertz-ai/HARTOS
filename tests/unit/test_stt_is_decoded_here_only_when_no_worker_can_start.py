@@ -26,6 +26,9 @@ class _Tool:
     def is_alive(self):
         return True
 
+    def stop(self):
+        self.seen.setdefault('stops', []).append(1)
+
     def call(self, req):
         self.seen['worker'].append(req.get('audio_path'))
         self.seen['ops'].append(req.get('op'))
@@ -141,3 +144,39 @@ def test_a_stream_chunk_whose_start_may_pass_is_not_decoded_here(stt):
     assert wt._stt_call({'op': 'transcribe', 'audio_path': 'c1.wav'}) == held
     assert wt._stt_call({'op': 'transcribe', 'audio_path': 'c2.wav'})['text'] == 'say ball'
     assert stt['here'] == [] and stt['worker'] == ['c1.wav', 'c2.wav']
+
+
+# ── rv_stt2 F1 and F2 ───────────────────────────────────────────────────
+
+def test_a_worker_that_starts_after_speech_moved_here_is_stopped(stt, monkeypatch):
+    """A request already waiting on the worker when another's start failed:
+    its own start then works.  Its answer is used, and that late worker is
+    stopped, so it holds no second model beside the one in this process."""
+    def _late_call(req):
+        # while this request waited, another one found no worker can start
+        monkeypatch.setattr(wt, '_stt_worker_cannot_start', 'start timed out')
+        stt['worker'].append(req.get('audio_path'))
+        return {'raw_json': HEARD, 'text': 'say ball'}
+    monkeypatch.setattr(wt._stt_tool, 'call', _late_call)
+    assert wt._stt_call({'op': 'transcribe', 'audio_path': 'w.wav'})['text'] == 'say ball'
+    assert stt.get('stops') == [1]
+    # and from now on nothing reaches a worker
+    assert wt.whisper_transcribe('a.wav') == HEARD
+    assert stt['worker'] == ['w.wav'] and stt['here'] == [('a.wav', None)]
+
+
+def test_a_worker_that_answers_normally_is_never_stopped(stt):
+    stt['answers'] = [{'raw_json': HEARD, 'text': 'say ball'}]
+    wt._stt_call({'op': 'transcribe', 'audio_path': 'a.wav'})
+    assert 'stops' not in stt
+
+
+def test_the_size_is_decided_once_for_the_process_that_holds_the_model(stt, monkeypatch):
+    asked = []
+    monkeypatch.setattr(wt, '_stt_worker_size', None)
+    monkeypatch.setattr(wt, 'faster_whisper_model_size',
+                        lambda: asked.append(1) or 'small')
+    monkeypatch.setattr(wt, '_stt_worker_cannot_start', 'exited with code 0')
+    for n in range(5):
+        wt._stt_call({'op': 'transcribe', 'audio_path': f'c{n}.wav'})
+    assert len(asked) == 1, 'resolved again on every request'

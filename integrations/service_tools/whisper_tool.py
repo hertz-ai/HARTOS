@@ -795,10 +795,12 @@ def _fits_one_decode_window(audio) -> bool:
         return False
 
 
-#: What the VAD last said, [audio path, seconds of speech]: the decode asks
+#: What the VAD last said, (audio path, seconds of speech): the decode asks
 #: it (_faster_whisper_transcribe) and the post-filter reads the same answer
 #: for the same clip instead of running the VAD a second time (_no_speech_in).
-_vad_said = [None, None]
+#: One tuple, replaced whole and read once, so a reader never pairs one
+#: clip's path with another's seconds.
+_vad_said = (None, None)
 
 
 def _no_speech_in(audio_path) -> bool:
@@ -815,8 +817,9 @@ def _no_speech_in(audio_path) -> bool:
     or openai-whisper alone), where the choice is that or no guard.  Fails
     open like the line it replaces: a clip the VAD cannot read is not
     called empty."""
-    if _vad_said[0] == audio_path and _vad_said[1] is not None:
-        return _vad_said[1] <= 0
+    said_of, seconds = _vad_said
+    if said_of == audio_path and seconds is not None:
+        return seconds <= 0
     try:
         return _speech_in(audio_path)[1] <= 0
     except ImportError:
@@ -889,12 +892,12 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # 0.16-0.47 on noise, each followed by a long decode).  A window with
     # speech is decoded with a bound that grows with its speech seconds.
     # A VAD that cannot run leaves the decode as it was.
-    global _vad_failure_warned
+    global _vad_failure_warned, _vad_said
     source = audio_path
     speech_seconds = None
     try:
         audio, speech_seconds = _speech_in(audio_path)
-        _vad_said[:] = [audio_path, speech_seconds]
+        _vad_said = (audio_path, speech_seconds)
     except Exception as e:
         # Said once per process: without the VAD every window, room noise
         # included, is decoded with no bound, and the log must say why.
@@ -1806,7 +1809,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
 
 def _transcribe_impl(audio_path: str, language: str = None,
                      model_size: Optional[str] = None) -> str:
-    """Transcribe audio — runs inside the worker subprocess.
+    """Transcribe audio — runs inside the worker subprocess (or in the
+    parent, where no worker could be started: _stt_call).
 
     The ONE place every engine's result is post-filtered.  Both callers reach
     STT through here (`whisper_transcribe` for files, `_transcribe_buffer` for
@@ -1868,10 +1872,11 @@ def _stt_call(req: dict) -> dict:
     matches that size before the spawn books it.
 
     It is also the one place that decides WHERE a request is answered.  On
-    the worker, always, except in a build where no worker can start
-    (_worker_cannot_start: cx_Freeze on macOS).  There this process answers
-    it with the worker's own handler (_synthesize: the same engines and
-    post-filter), and no worker is started again.  The rule sat in
+    the worker, always, except where no worker could be started
+    (_worker_cannot_start: cx_Freeze on macOS, a missing package, a start
+    that ran out of its time).  There this process answers it with the
+    worker's own handler (_synthesize: the same engines and post-filter),
+    and no worker is started again until the app restarts.  The rule sat in
     whisper_transcribe alone (db59d1ec3), so after one such failure the
     file route decoded in the app while the always-on stream and the
     language detect went on starting a worker: two Whispers again (review
@@ -1885,14 +1890,33 @@ def _stt_call(req: dict) -> dict:
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
+            if (_stt_worker_cannot_start is not None
+                    and not result.get('start_failed')):
+                # This request was already waiting on the worker when
+                # another one's start failed and moved STT into this
+                # process; its own start then worked.  Its answer is good,
+                # but the worker it started would hold a second model
+                # beside the one here until its idle stop (review of
+                # 8681582db, rv_stt2, F1: 2 starts, 2 models).
+                logger.info("STT: stopping a worker that started after "
+                            "speech moved into this process")
+                try:
+                    _stt_tool.stop()
+                except Exception:
+                    logger.warning("STT: the late worker did not stop",
+                                   exc_info=True)
             return result
         _stt_worker_cannot_start = str(
             result.get('cause') or result.get('error') or 'unknown')
         logger.warning(
-            "STT: the worker cannot start in this build (%s); speech is "
-            "decoded in this process from now on, and no worker is started "
-            "again until the app restarts", _stt_worker_cannot_start)
-    req.setdefault('model_size', faster_whisper_model_size())
+            "STT: no worker could be started (%s); speech is decoded in "
+            "this process from now on, and no worker is started again "
+            "until the app restarts", _stt_worker_cannot_start)
+    # One size for the life of whoever holds the model, the worker or this
+    # process (review rv_stt2, F2: it was resolved again on every request).
+    if _stt_worker_size is None:
+        _stt_worker_size = faster_whisper_model_size()
+    req.setdefault('model_size', _stt_worker_size)
     try:
         return _synthesize(None, req)
     except Exception as e:
@@ -1974,7 +1998,8 @@ def _audit_transcript(audio_path: str, raw: str, language: Optional[str]) -> Non
 
 
 def _detect_language_impl(audio_path: str, model_size: Optional[str] = None) -> str:
-    """Language detection — runs inside the worker subprocess.
+    """Language detection — runs inside the worker subprocess (or in the
+    parent, where no worker could be started: _stt_call).
 
     Returns JSON string with 'language' and 'probability' keys.
     """
@@ -2026,7 +2051,8 @@ def _detect_language_impl(audio_path: str, model_size: Optional[str] = None) -> 
 
 
 def whisper_detect_language(audio_path: str) -> str:
-    """Detect the language of an audio file (subprocess-isolated)."""
+    """Detect the language of an audio file, on the STT worker (in this
+    process only where no worker could be started: _stt_call)."""
     result = _stt_call({
         'op': 'detect_language',
         'audio_path': audio_path,

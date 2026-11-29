@@ -387,7 +387,7 @@ def _impl_with_vad(path, text, vad):
         if isinstance(vad, Exception):
             raise vad
         return object(), vad
-    wt._vad_said[:] = [None, None]
+    wt._vad_said = (None, None)
     with patch.object(wt, '_speech_in', side_effect=_vad), \
          patch.object(wt, '_run_engine_chain',
                       return_value=json.dumps({'text': text, 'language': 'en'})):
@@ -410,21 +410,21 @@ def test_a_loud_sound_the_vad_hears_no_speech_in_is_dropped():
 
 def test_the_vad_is_not_asked_twice_about_one_clip():
     p = _wav_path(_tone(16000 * 2, 6000))
-    wt._vad_said[:] = [p, 1.1]      # what the decode's own check left
+    wt._vad_said = (p, 1.1)      # what the decode's own check left
     with patch.object(wt, '_speech_in',
                       side_effect=AssertionError('asked again')), \
          patch.object(wt, '_run_engine_chain',
                       return_value=json.dumps({'text': 'say ball', 'language': 'en'})):
         out = json.loads(wt._transcribe_impl(p))
     assert out['text'] == 'say ball'
-    wt._vad_said[:] = [None, None]
+    wt._vad_said = (None, None)
 
 
 def test_what_the_vad_said_of_another_clip_is_not_used():
     p = _wav_path(_tone(16000 * 2, 6000))
-    wt._vad_said[:] = ['some other clip.wav', 0.0]
+    wt._vad_said = ('some other clip.wav', 0.0)
     out, asked = _impl_with_vad(p, 'say ball', 0.9)
-    wt._vad_said[:] = [None, None]
+    wt._vad_said = (None, None)
     assert out['text'] == 'say ball'
 
 
