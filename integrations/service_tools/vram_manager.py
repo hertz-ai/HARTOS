@@ -49,8 +49,10 @@ SPEED_PROBE_WINDOW_S = 600.0
 #: gated by typical_rtf instead (the median, after MIN_RUNS_FOR_SPEED runs): the minimum let one
 #: slow run turn the live face off for good, since no later run could replace it.
 RTF_SAMPLES = 5
-#: Over a mode's measured CUDA peak: activations beyond the steady peak and the CUDA context --
-#: the same 0.3 GB get_effective_budget allows over a measured model size.
+#: Over a mode's measured CUDA peak (torch's allocated peak): activations beyond the steady peak --
+#: the same 0.3 GB get_effective_budget allows over a measured model size.  It does NOT cover the
+#: whole CUDA context: the face process measured 0.971-0.989 GB against a 0.535 GB peak, so the
+#: 'gpu' mode is also floored at the budget's min_vram (_suggest_measured_mode).
 MODE_HEADROOM_GB = 0.3
 #: The key the per-mode measurements live under in vram_measured.json.  The old loader keeps only
 #: numeric values, so a file with this key stays readable by it (and its model-only records by us).
@@ -1186,8 +1188,9 @@ class VRAMManager:
         """The best of the model's modes that fits the free VRAM now and meets ``need``.
 
         Every mode needs CUDA (these engines are CUDA-only: Metal never qualifies).  A mode
-        fits when the free VRAM covers its measured peak + MODE_HEADROOM_GB; an unmeasured mode
-        is tried only if it is 'gpu' (by the model's budget) -- an offload mode is never guessed
+        fits when the free VRAM covers its measured peak + MODE_HEADROOM_GB, and 'gpu' also needs
+        the budget's min_vram (can_fit's floor, which _start_sidecar gates a 'gpu' start on); an
+        unmeasured mode is tried only if it is 'gpu' (by the model's budget) -- an offload mode is never guessed
         small or fast enough.  'live' also needs the measured speed >= LIVE_RTF (an unmeasured
         'gpu' passes: its first run measures it).  Reads only the memo (detect_gpu /
         get_free_vram): no new GPU read.  Nothing fits: 'cpu_only', and the turn is heard.
@@ -1195,6 +1198,7 @@ class VRAMManager:
         if not self.detect_gpu().get("cuda_available"):
             return "cpu_only"
         free = self.free_vram_for(tool_name)
+        min_vram, model_size = self.get_effective_budget(tool_name) or (0.0, 0.0)
         for mode in MODE_LADDER[tool_name]:
             peak, rtf = self.mode_measurement(tool_name, mode)
             if mode == 'gpu':
@@ -1202,9 +1206,16 @@ class VRAMManager:
             if peak is None:
                 if mode != 'gpu':
                     continue
-                needed = (self.get_effective_budget(tool_name) or (0.0, 0.0))[1]
+                needed = model_size
             else:
                 needed = peak + MODE_HEADROOM_GB
+            if mode == 'gpu':
+                # _start_sidecar refuses a 'gpu' start below can_fit's floor (the budget's
+                # min_vram: the whole process, CUDA context included); the CUDA peak leaves the
+                # context out.  So 'gpu' needs at least that floor here, and the ladder never picks
+                # a start the start then refuses (critic review, 29 Nov: 0.835-1.0 GB free picked
+                # 'gpu', the start said "won't fit", and the setup counted as failed for 10 min).
+                needed = max(needed, min_vram)
             if free < needed:
                 continue
             if need == 'live' and rtf is not None and rtf < LIVE_RTF:

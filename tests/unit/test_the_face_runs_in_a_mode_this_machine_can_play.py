@@ -123,7 +123,8 @@ def _this_laptop(vm):
 
 @pytest.mark.parametrize('free,live,later', [
     (2.0, 'gpu', 'gpu'),                                # room: the full face
-    (0.83, 'cpu_only', 'cpu_audio'),                    # gpu needs 0.535 + 0.3 = 0.835: no room
+    (0.83, 'cpu_only', 'cpu_audio'),                    # gpu needs the budget's 1.0 (whole process)
+    (0.90, 'cpu_only', 'cpu_audio'),                    # over peak + 0.3, under the 1.0 floor
     (0.76, 'cpu_only', 'cpu_audio'),                    # cpu_audio fits (0.75); not real time
     (0.60, 'cpu_only', 'cpu_audio_ft_int8'),            # only int8 fits (0.572)
     (0.40, 'cpu_only', 'cpu_only'),                     # nothing fits
@@ -133,6 +134,28 @@ def test_this_laptop_measured(vm, free, live, later):
     vm.state['free'] = free
     assert vm.suggest_offload_mode('avatarforcing', need='live') == live
     assert vm.suggest_offload_mode('avatarforcing', need='async') == later
+
+
+@pytest.mark.parametrize('free', [0.80, 0.84, 0.90, 0.95, 0.99, 1.0, 1.2, 2.0])
+def test_a_gpu_face_the_ladder_picks_is_one_the_start_lets_run(vm, free):
+    """Critic review, 29 Nov: with 0.835-1.0 GB free the ladder picked 'gpu' by the CUDA peak
+    (0.535 + 0.3) and _start_sidecar's can_fit (the budget's 1.0 GB: the whole process, CUDA context
+    included) refused that start, so it counted as a failed setup for 10 min.  One answer for both."""
+    _this_laptop(vm)
+    vm.state['free'] = free
+    for need in ('live', 'async'):
+        picked = vm.suggest_offload_mode('avatarforcing', need=need)
+        assert picked != 'gpu' or vm.can_fit('avatarforcing'), (need, free, picked)
+        assert (picked == 'gpu') == (free >= 1.0), (need, free, picked)  # this laptop: fast gpu
+
+
+def test_a_measured_peak_over_the_budget_still_decides(vm):
+    """The budget is a floor, never a cap: a machine whose face really needs more waits for it."""
+    vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.9, rtf=1.5)
+    vm.state['free'] = 1.1
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'  # needs 0.9 + 0.3
+    vm.state['free'] = 1.25
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'
 
 
 def test_a_machine_whose_offload_is_real_time_gets_it_live(vm):
