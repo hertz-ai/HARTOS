@@ -1635,6 +1635,7 @@ class ToolWorker:
                     'cause': cause,
                     'transient': True,
                     'held_back': True,
+                    'start_failed': True,
                     'retry_at': round(retry_at, 1),
                 }
         try:
@@ -1650,12 +1651,16 @@ class ToolWorker:
                 from hartos.ai_key_vault import gated_weights_failure
                 answer = gated_weights_failure(gated, voice=self.tool_name)
                 answer['cause'] = _start_cause(e)
+                answer['start_failed'] = True
                 self._end_start_wait()
                 return answer
             # 'cause': what the child died of, for whoever asked (see
             # _start_cause).  'error' keeps its words.
+            # 'start_failed': no worker is running, said as a field so a
+            # caller need not read the words.  A crash or an error of a
+            # worker that DID start never carries it.
             answer = {'error': f'{self.tool_name} worker startup failed: {e}',
-                      'cause': _start_cause(e)}
+                      'cause': _start_cause(e), 'start_failed': True}
             if _passing_start_failure(e):
                 # The same flag a crash mid-request carries: try again
                 # later, the voice is not broken.  Later, not on the next
