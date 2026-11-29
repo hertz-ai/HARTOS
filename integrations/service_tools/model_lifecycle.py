@@ -2317,6 +2317,12 @@ class ModelLifecycleManager:
                         f"room for did not take the GPU)")
             if self._restart_rtm_tool(name, e.get('device', 'gpu')):
                 restarted.append(name)
+            else:
+                # No room yet (the failed load may still hold memory): back in the queue, to be
+                # restored as soon as there is room (review rv_face5 R10: it was dropped).
+                logger.info(f"Swap undo: '{name}' not restarted yet; it stays queued")
+                with self._lock:
+                    self._swap_queue.append(dict(e, undone=True))
         return restarted
 
     def ensure_inference_headroom(self, needed_gb: float = 1.0,
@@ -2401,14 +2407,16 @@ class ModelLifecycleManager:
             with self._lock:
                 # Check if the model that caused the eviction has become idle
                 displacer = self._models.get(evicted_for)
-                if (displacer is not None
+                if entry.get('undone'):
+                    pass  # its displacer's load did not take the GPU: restore once there is room
+                elif (displacer is not None
                         and displacer.last_access_time < entry.get('timestamp', 0)):
                     # A record from before the swap: the displacer is still starting (its own
                     # record is written when its load returns), so its old IDLE / UNLOADED is
                     # not "idle now" (review rv_face5 M2: the face came back mid-load).  A load
                     # that fails gives the evicted model back through undo_swap.
                     continue
-                if displacer and displacer.priority in (
+                elif displacer and displacer.priority in (
                         ModelPriority.IDLE, ModelPriority.EVICTABLE):
                     pass  # Displacer is idle — consider restoring
                 elif displacer and displacer.device == ModelDevice.UNLOADED:

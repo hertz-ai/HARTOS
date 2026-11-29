@@ -324,6 +324,9 @@ class ModelOrchestrator:
         # fit or the load fails (undo_swap); and the person is told once the load is on the GPU
         # (review rv_face5 M1: never before the outcome).
         moved = []
+        # Any swap made for this load (the yield above or the generic one below) is given back on
+        # every exit where the load does not end on the GPU (review rv_face5 G1).
+        undo_owed = False
         if fit != 'gpu' and cs['gpu_available'] and entry.supports_gpu and entry.vram_gb > 0:
             yielders = self.rows_yielding_to(entry)
             freed = sum(o.vram_gb or 0.0 for o in yielders)
@@ -333,14 +336,15 @@ class ModelOrchestrator:
                 if len(moved) < len(yielders):
                     logger.info(f"The GPU was not taken from "
                                 f"{', '.join(o.id for o in yielders if o not in moved)} for "
-                                f"{model_id} (in use); {model_id} loads where it fits now")
+                                f"{model_id}; {model_id} loads where it fits now")
                 if moved:
+                    undo_owed = True
                     cs = self._get_compute_state()
                     fit = entry.matches_compute(
                         cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
                     if fit != 'gpu':
-                        self._undo_swap(entry, moved, f'the GPU still does not fit it ({fit})')
-                        moved = []
+                        self._undo_swap(entry, f'the GPU still does not fit it ({fit})')
+                        undo_owed, moved = False, []
         if fit == 'impossible':
             holder = self.gpu_yielded_to(entry)
             if holder is not None:
@@ -352,6 +356,7 @@ class ModelOrchestrator:
             if cs['gpu_available'] and entry.vram_gb > 0:
                 swapped = self._attempt_swap(entry, cs)
                 if swapped:
+                    undo_owed = True
                     cs = self._get_compute_state()
                     fit = entry.matches_compute(
                         cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
@@ -359,21 +364,38 @@ class ModelOrchestrator:
             if fit == 'impossible':
                 logger.error(f"Cannot load {model_id}: insufficient compute "
                              f"(need {entry.vram_gb}GB VRAM or {entry.ram_gb}GB RAM)")
+                if undo_owed:
+                    self._undo_swap(entry, 'it still does not fit')
                 self._catalog.mark_error(model_id, 'Insufficient compute')
                 return None
 
         logger.info(f"Loading {model_id} ({entry.model_type}) in {fit} mode...")
 
         # Allocate VRAM BEFORE load so other models see the reservation.
-        # Rolled back on failure.
+        # Rolled back on failure.  A booking that stood before this load (a worker the loader
+        # stops and respawns, as Nunba's STT loader does, releasing it) is not this load's to
+        # judge "ran on the CPU" by (review rv_face5 follow-up).
+        pre_booked = self._still_booked(entry)
         if not self._register_vram(entry, fit):
             logger.warning(f"Skipping {model_id}: VRAM full")
-            if moved:
-                self._undo_swap(entry, moved, 'its VRAM could not be booked')
+            if undo_owed:
+                self._undo_swap(entry, 'its VRAM could not be booked')
             return None
         try:
             success = self._dispatch_load(entry, fit)
             if success:
+                if (fit == 'gpu' and entry.vram_gb > 0 and not pre_booked
+                        and not self._still_booked(entry)):
+                    # The loader ran it on the CPU and gave its GPU booking back (the phonetic
+                    # loader does when this torch has no CUDA): record what it runs on, give back
+                    # any swap made for it, and tell no one the GPU was rerouted (review rv_face5
+                    # R9: the face was cut and the notice said phonetic used the GPU).
+                    logger.info(f"{model_id} runs on the CPU here: its loader gave its GPU "
+                                f"booking back")
+                    fit = 'cpu'
+                    if undo_owed:
+                        self._undo_swap(entry, 'it runs on the CPU here')
+                    undo_owed, moved = False, []
                 self._catalog.mark_loaded(model_id, device=fit)
                 self._register_lifecycle(entry)
                 self._register_service_tool(entry)
@@ -382,8 +404,8 @@ class ModelOrchestrator:
                     self._tell_rerouted(entry, moved)
                 return entry
             else:
-                if moved:
-                    self._undo_swap(entry, moved, 'its load failed')
+                if undo_owed:
+                    self._undo_swap(entry, 'its load failed')
                 self._release_vram(entry)
                 # A loader that recorded a failed setup on the row
                 # (mark_setup_failed) has said why; mark_error would wipe
@@ -393,19 +415,28 @@ class ModelOrchestrator:
                     self._catalog.mark_error(model_id, 'Loader returned failure')
                 return None
         except Exception as e:
-            if moved:
-                self._undo_swap(entry, moved, 'its load failed')
+            if undo_owed:
+                self._undo_swap(entry, 'its load failed')
             self._release_vram(entry)
             logger.error(f"Failed to load {model_id}: {e}")
             self._catalog.mark_error(model_id, str(e))
             return None
 
-    def _undo_swap(self, entry: ModelEntry, moved: List[ModelEntry], why: str) -> None:
-        """Give back the rows swapped out for ``entry`` (ModelLifecycleManager.undo_swap)."""
-        logger.info(f"Giving {', '.join(o.id for o in moved)} back: {why} for {entry.id}")
+    def _still_booked(self, entry: ModelEntry) -> bool:
+        """True while ``entry``'s GPU booking (_register_vram) stands; a loader that ran it on the
+        CPU gives it back.  True when the ledger cannot be read."""
+        try:
+            from integrations.service_tools.vram_manager import vram_manager
+            return self._vram_key(entry) in vram_manager.get_allocations()
+        except Exception:
+            return True
+
+    def _undo_swap(self, entry: ModelEntry, why: str) -> None:
+        """Give back what any swap evicted for ``entry`` (ModelLifecycleManager.undo_swap)."""
         try:
             from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
-            get_model_lifecycle_manager().undo_swap(entry.id)
+            back = get_model_lifecycle_manager().undo_swap(entry.id)
+            logger.info(f"Swap for {entry.id} undone ({why}); restarted: {back or 'none'}")
         except Exception:
             logger.exception(f"undo of the swap for {entry.id} failed")
 

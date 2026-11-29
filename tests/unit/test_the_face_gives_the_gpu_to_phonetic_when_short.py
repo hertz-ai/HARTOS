@@ -80,9 +80,22 @@ def world(tmp_path, monkeypatch):
     mlm._restart_rtm_tool = lambda name, mode: restarts.append((name, mode)) or True
     monkeypatch.setattr(vm_mod.vram_manager, 'get_free_vram', lambda: gpu['free'])
     monkeypatch.setattr(ml, 'get_model_lifecycle_manager', lambda: mlm)
+    # The GPU booking ledger: _register_vram books, a loader that runs on the CPU gives its booking
+    # back (the phonetic loader, when torch has no CUDA); the REAL _still_booked reads it through
+    # vram_manager.get_allocations (review rv_face5 T2).
+    booked, released = set(), set()
+
+    def register_vram(entry, fit):  # keyed as production keys it (_vram_key; review rv_face5 T3)
+        if fit == 'gpu' and entry.vram_gb > 0:
+            booked.add(orch._vram_key(entry))
+            released.discard(orch._vram_key(entry))
+        return True
+    orch._register_vram = register_vram
+    monkeypatch.setattr(vm_mod.vram_manager, 'get_allocations',
+                        lambda: {k: 1.0 for k in booked - released})
     return {'cat': cat, 'orch': orch, 'gpu': gpu, 'events': events, 'refreshes': refreshes,
             'face': cat.get(FACE), 'phon': cat.get(PHON), 'mlm': mlm, 'notices': notices,
-            'restarts': restarts}
+            'restarts': restarts, 'released': released, 'booked': booked}
 
 
 def _on(w, mid, device='gpu'):
@@ -141,6 +154,99 @@ def test_the_face_is_given_back_when_the_phonetic_load_fails(world):
     assert world['orch'].load(PHON) is None
     assert world['restarts'] == [('avatarforcing', 'gpu')]
     assert list(world['mlm']._swap_queue) == [] and world['notices'] == []
+
+
+def test_a_phonetic_model_that_runs_on_the_cpu_cuts_no_face(world):
+    """Review rv_face5 R9: torch without CUDA runs the phonetic model on the CPU, its loader gives
+    the GPU booking back and returns True.  It is recorded on the CPU, the face comes back, and
+    nobody is told the GPU was rerouted."""
+    _on(world, FACE)
+    world['gpu']['free'] = world['phon'].vram_gb - 0.5
+    real_load = world['orch']._dispatch_load
+
+    def runs_on_cpu(entry, fit):
+        ok = real_load(entry, fit)
+        world['released'].add(entry.id)
+        return ok
+    world['orch']._dispatch_load = runs_on_cpu
+    assert world['orch'].load(PHON) is world['phon']
+    assert world['cat'].get(PHON).device == 'cpu'
+    assert world['restarts'] == [('avatarforcing', 'gpu')]
+    assert list(world['mlm']._swap_queue) == [] and world['notices'] == []
+
+
+def test_a_reload_whose_loader_respawns_its_worker_stays_on_the_gpu(world):
+    """Review rv_face5 follow-up: Nunba's STT loader stops a running worker so it respawns at the
+    chosen size, which releases a booking that stood BEFORE this load; that is not "ran on the
+    CPU".  The row stays 'gpu'."""
+    world['gpu']['free'] = 6.0
+    world['booked'].add(PHON)  # its worker already running and booked
+    real_load = world['orch']._dispatch_load
+
+    def stop_and_respawn(entry, fit):
+        world['released'].add(entry.id)  # ToolWorker.stop() releases the key
+        return real_load(entry, fit)
+    world['orch']._dispatch_load = stop_and_respawn
+    assert world['orch'].load(PHON) is world['phon']
+    assert world['cat'].get(PHON).device == 'gpu'
+
+
+def test_the_face_comes_back_through_the_real_lifecycle_record(world):
+    """Review rv_face5 T1: the come-back depends on the stamp the REAL _register_lifecycle writes
+    after the swap (notify_access), not on a hand-written record."""
+    orch = world['orch']
+    orch._register_lifecycle = mo.ModelOrchestrator._register_lifecycle.__get__(orch)
+    _on(world, FACE)
+    world['gpu']['free'] = world['phon'].vram_gb - 0.5
+    orch.load(PHON)
+    rec = world['mlm']._models[orch._lifecycle_name(world['phon'])]
+    assert rec.last_access_time >= world['mlm']._swap_queue[0]['timestamp']
+    rec.priority = ml.ModelPriority.IDLE  # phonetic has gone idle
+    world['gpu']['free'] = 1.5
+    world['mlm']._process_swap_queue()
+    assert world['restarts'] == [('avatarforcing', 'gpu')]
+
+
+def test_a_generic_swap_is_given_back_when_its_load_fails(world, monkeypatch):
+    """Review rv_face5 G1: the stale-record guard holds every queue entry, so a generic swap
+    (a GPU-only row, no yield rule) followed by a failed load is undone at once, not left for the
+    needed model's next use."""
+    import dataclasses
+    gpu_only = dataclasses.replace(world['face'], id='video_gen-gpu-only', supports_cpu=False,
+                                   supports_cpu_offload=False, gpu_yields_to=[], vram_gb=2.0)
+    world['cat'].register(gpu_only, persist=False)
+    _on(world, FACE)  # the swap's candidate: an idle GPU face record
+    world['mlm']._models['avatarforcing'] = ml.ModelState(
+        name='avatarforcing', model_type='video_gen', device=ml.ModelDevice.GPU,
+        priority=ml.ModelPriority.WARM)
+    world['gpu']['free'] = 0.5
+    real_unload = world['mlm']._do_unload
+
+    def unload_and_free(name):
+        real_unload(name)
+        world['gpu']['free'] = 3.0
+    world['mlm']._do_unload = unload_and_free
+    world['orch']._dispatch_load = lambda entry, fit: False
+    assert world['orch'].load('video_gen-gpu-only') is None
+    assert world['restarts'] == [('avatarforcing', 'gpu')]
+    assert list(world['mlm']._swap_queue) == []
+
+
+def test_an_undo_that_cannot_restart_yet_keeps_the_face_queued(world):
+    """Review rv_face5 R10: the failed load can still hold memory, so the undo's restart fails;
+    the entry stays (marked undone) and the next tick with room restores it."""
+    _on(world, FACE)
+    world['gpu']['free'] = world['phon'].vram_gb - 0.5
+    world['orch']._dispatch_load = lambda entry, fit: False
+    tries = []
+    world['mlm']._restart_rtm_tool = lambda name, mode: (tries.append(name), len(tries) > 1)[1]
+    world['orch'].load(PHON)
+    assert tries == ['avatarforcing']
+    assert [(q['name'], q.get('undone')) for q in world['mlm']._swap_queue] == [
+        ('avatarforcing', True)]
+    world['gpu']['free'] = 1.5  # room again
+    world['mlm']._process_swap_queue()
+    assert tries == ['avatarforcing', 'avatarforcing'] and list(world['mlm']._swap_queue) == []
 
 
 def test_the_face_is_not_restored_while_phonetic_is_still_starting(world):
@@ -219,6 +325,7 @@ def test_with_room_the_face_loads_beside_the_phonetic_model(world):
     world['gpu']['free'] = 3.0
     assert world['orch'].load(FACE) is world['face']
     assert world['events'] == [('load', FACE, 'gpu')]
+    assert world['cat'].get(FACE).device == 'gpu'  # its booking stands under its own key
 
 
 def test_a_phonetic_model_on_the_cpu_is_never_in_the_face_s_way(world):
