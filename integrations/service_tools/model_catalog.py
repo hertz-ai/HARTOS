@@ -837,6 +837,12 @@ class ModelEntry:
     auto_load: bool = False
     pinned: bool = False
     purposes: List[str] = field(default_factory=list)  # e.g. ['draft', 'main', 'caption']
+    # Model TYPES this row gives the GPU up to when the two do not fit on it together: such a row
+    # takes the GPU from this one (only if that makes it fit), and this one never takes the GPU from
+    # such a row (model_orchestrator.load).  With room, both run.  Data, so a pair needs no code
+    # (owner 2026-11-29: "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH
+    # MORE VRAM WE COULD BRING THEM UP SIMULTANEOUSLY").
+    gpu_yields_to: List[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """Serialize to JSON-safe dict (excludes runtime state).  A setup

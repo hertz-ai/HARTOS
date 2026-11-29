@@ -408,6 +408,23 @@ def _record_last_run(port) -> None:
         logger.debug(f"{TOOL}: last run not measured: {e}")
 
 
+def _gpu_given_up_to() -> Optional[str]:
+    """The id of a model on the GPU that the face gives the GPU up to (its catalog row's
+    gpu_yields_to, the orchestrator's own gpu_yielded_to), or None.  The live orchestrator only:
+    with none in this process, or no row, nothing is given up."""
+    try:
+        from . import model_orchestrator
+        from .runtime_manager import TOOL_CONFIGS
+        orch = getattr(model_orchestrator, '_orchestrator_instance', None)
+        row_id = (TOOL_CONFIGS.get(TOOL) or {}).get('catalog_id')
+        entry = orch._catalog.get(row_id) if orch is not None and row_id else None
+        holder = orch.gpu_yielded_to(entry) if entry is not None else None
+        return holder.id if holder is not None else None
+    except Exception as e:
+        logger.debug(f"{TOOL}: GPU yield rule not read: {e}")
+        return None
+
+
 def _can_run_here(rtm) -> bool:
     """An NVIDIA GPU with room for the model: the engine is CUDA-only (a Mac's Metal, which
     the VRAM advisor also calls 'gpu', cannot run it)."""
@@ -584,8 +601,12 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None) -> Optional
         return None
     port = rtm.get_tool_port(TOOL)
     if not port and not _can_run_here(rtm):
-        # nothing to set up here; no portrait lookup either
-        _say(request_id, f"not running, and it cannot run here now ({_room_report(rtm)})")
+        # nothing to set up here; no portrait lookup either.  With room the face runs beside a
+        # model it gives the GPU up to; short of room it never takes it from one (the catalog
+        # row's gpu_yields_to, the orchestrator's rule; owner 2026-11-29).
+        holder = _gpu_given_up_to()
+        _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
+             if holder else f"not running, and it cannot run here now ({_room_report(rtm)})")
         return None
     face = _portrait(avatar_id)
     if not face:

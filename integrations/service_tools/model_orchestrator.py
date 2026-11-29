@@ -310,6 +310,40 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+        # A row gives the GPU up to the model types it lists (ModelEntry.gpu_yields_to, data on the
+        # rows) only when the two do not fit on it together: with room, both run (owner 2026-11-29:
+        # "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH MORE VRAM WE
+        # COULD BRING THEM UP SIMULTANEOUSLY").  Short of room, the row it yields to takes the GPU
+        # from it, before any swap and only if that makes the GPU fit (a row that can also run on
+        # the CPU is answered 'cpu', not 'impossible', when the GPU is short); and such a row never
+        # takes the GPU from the row it yields to.
+        if fit != 'gpu' and cs['gpu_available'] and entry.supports_gpu and entry.vram_gb > 0:
+            yielders = self.rows_yielding_to(entry)
+            freed = sum(o.vram_gb or 0.0 for o in yielders)
+            if yielders and entry.matches_compute(
+                    cs['vram_free_gb'] + freed, cs['ram_free_gb'], True) == 'gpu':
+                for other in yielders:
+                    logger.info(f"Unloading {other.id}: {model_id} ({entry.model_type}) fits the "
+                                f"GPU only without it, and it gives the GPU up to that type")
+                    self.unload(other.id)
+                try:
+                    # Forced: a row in an offload mode booked no VRAM, so its unload leaves the
+                    # cached reading "current" for up to its TTL, and the re-read would still see
+                    # the old free memory (review rv4: the face cut, phonetic on the CPU anyway).
+                    from integrations.service_tools.vram_manager import vram_manager
+                    vram_manager.refresh_gpu_info(force=True)
+                except Exception:
+                    logger.exception("load: GPU reading after a yield not refreshed")
+                cs = self._get_compute_state()
+                fit = entry.matches_compute(
+                    cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+        if fit == 'impossible':
+            holder = self.gpu_yielded_to(entry)
+            if holder is not None:
+                logger.info(f"Not loading {model_id}: no room for it beside {holder.id} "
+                            f"({holder.model_type}) on the GPU, which it gives the GPU up to")
+                self._catalog.mark_error(model_id, f'No GPU room beside {holder.id}')
+                return None
         if fit == 'impossible':
             if cs['gpu_available'] and entry.vram_gb > 0:
                 swapped = self._attempt_swap(entry, cs)
@@ -353,6 +387,29 @@ class ModelOrchestrator:
             logger.error(f"Failed to load {model_id}: {e}")
             self._catalog.mark_error(model_id, str(e))
             return None
+
+    #: Where a loaded row holds GPU memory (ModelEntry.device).
+    _ON_GPU = ('gpu', 'cpu_offload')
+
+    def rows_yielding_to(self, entry: ModelEntry) -> List[ModelEntry]:
+        """The rows on the GPU that give it up to ``entry``'s model type (their gpu_yields_to)."""
+        return [o for o in self._catalog.list_all()
+                if o.loaded and o.device in self._ON_GPU and o.id != entry.id
+                and str(entry.model_type) in [str(t) for t in (o.gpu_yields_to or [])]]
+
+    def gpu_yielded_to(self, entry: ModelEntry) -> Optional[ModelEntry]:
+        """The row on the GPU whose model type ``entry`` gives the GPU up to (its gpu_yields_to),
+        or None.  Short of room, ``entry`` never takes the GPU from that row (load(), and a caller
+        that starts the model itself: the face's reply path).  A row that runs on the CPU holds
+        no GPU memory, so it is never in the way."""
+        yields = [str(t) for t in (getattr(entry, 'gpu_yields_to', None) or [])]
+        if not yields:
+            return None
+        for other in self._catalog.list_all():
+            if (other.loaded and other.device in self._ON_GPU and other.id != entry.id
+                    and str(other.model_type) in yields):
+                return other
+        return None
 
     def unload(self, model_id: str) -> bool:
         """Unload a model and release its resources."""
