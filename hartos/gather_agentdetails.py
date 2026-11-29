@@ -64,6 +64,7 @@ Memory:
   - get_chat_history            chat history for a date range
   - search_visual_history       search past camera/screen descriptions
   - send_message_to_roles       ask another person's agent, answered from its notes (delivers no message)
+  - ask_agent                   ask another agent on this computer by its name (e.g. Story Narrator) and use its answer
 
 Media generation:
   - text_2_image                generate an image from a text prompt

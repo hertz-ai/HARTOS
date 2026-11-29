@@ -5307,6 +5307,18 @@ def build_core_tool_closures(ctx):
     except Exception as e:
         tool_logger.warning("ask_person tool not registered: %s", e)
 
+    # Another agent's part of the work, asked by its name and answered into
+    # this turn (owner 2026-11-29: agents compose; the podcast uses Story
+    # Narrator): integrations.agentic_router.ask_agent_tool.  Not on the main
+    # leg's always-on set: a step that names ask_agent gets it
+    # (attach_for_names, in CREATE and REUSE).
+    try:
+        from integrations.agentic_router import ask_agent_tool
+        _name, _desc, _ask_agent = ask_agent_tool(user_id, prompt_id)
+        tools.append((_name, _desc, log_tool_execution(_ask_agent)))
+    except Exception as e:
+        tool_logger.warning("ask_agent tool not registered: %s", e)
+
     return tools
 
 
