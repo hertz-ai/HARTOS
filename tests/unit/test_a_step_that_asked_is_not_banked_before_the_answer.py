@@ -348,3 +348,98 @@ def test_reuse_reads_an_answered_card_the_same_way(selector):
                                          {'child_day': 'Busy'}) + s.group.messages[1:3]
     assert s.lh.window_asked(answered, 1, []) is False
     assert s.lh.window_asked(later, 1, []) is True
+
+
+# ── A freed run's step that asked waits on its first pending + no ───────────
+#
+# LIVE 2026-11-29 20:48-20:56 IST, installed build #16, a new "English Coach"
+# built on the person's own turn (a freed CREATE run, request ids
+# 1795965493 and 1795965797).  Action 3 sent the learner a sentence to say
+# back ("Perfect! Here's your next sentence: ... Your turn!"); the
+# StatusVerifier answered {"status": "pending",
+# "can_perform_without_user_input": "no", "message": "Waiting for the user
+# to p..."}, and the gate logged at 20:50:07 "[USER-INPUT-GATE] NOT flagging
+# action 3: verdict said 'no' on 'pending' ... freed run True".  The step
+# went back to the agent, which had nothing to do but ask again: the learner
+# got "I'm here and ready when you are! ..." five more times in one turn
+# (server.log SENDING DATA 20:53-20:56).  Budget Buddy's build (#326, 11-29
+# 13:52-14:11) took the same exception and re-posted its asking step three
+# times over 1191 s.
+#
+# The owner's 2026-11-04 freedom ("the verifier used to flip to "yes" on its
+# own so that it can progress autonomously when the creator has given it
+# freedom") is for a step that asked the person nothing (Reel Studio step 2);
+# it stays.  Owner 2026-11-29: "creation enforces if a step can't
+# autonomously continue" and a real question keeps waiting.  A step whose
+# question is out (step_open_question) on the person's own turn is held at
+# once; a daemon turn has nobody to ask and keeps retrying first.
+
+COACH_STEP = "get_data_by_key: Retrieve the user's reply."
+COACH_ASK = ('Perfect! Here\'s your next sentence: "She has been working here '
+             'for five years." Your turn!')
+
+
+@pytest.fixture
+def freed(test_user_id, test_prompt_id, mock_flask_app, sample_config_json,
+          monkeypatch):
+    """The REAL state_transition of a freed run (create_agents
+    autonomous=True, as chat() builds every CREATE run), on the person's own
+    request id, with the step's group log registered."""
+    from tests.unit.test_create_gate_stops_the_chat import _built_selector
+    from hartos.threadlocal import thread_local_data
+    import hartos.lifecycle_hooks as lh
+    previous_rid = thread_local_data.get_request_id()
+    thread_local_data.set_request_id('1795965493')
+    try:
+        with _built_selector(test_user_id, test_prompt_id, autonomous=True) as built:
+            log = [{'role': 'user', 'name': 'ChatInstructor',
+                    'content': f'Execute Action 1: {COACH_STEP} ,Latest User message: '}]
+            group = SimpleNamespace(messages=log, agents=[])
+            monkeypatch.setattr(lh, 'get_registered_groupchat', lambda _up: group)
+            lh.force_state_through_valid_path(built.up, 1, lh.ActionState.IN_PROGRESS,
+                                              'test')
+            built.group, built.lh, built.thread = group, lh, thread_local_data
+            yield built
+    finally:
+        thread_local_data.set_request_id(previous_rid or '')
+
+
+def _waiting(gate='no'):
+    return {'role': 'user', 'name': 'StatusVerifier', 'content': json.dumps({
+        'status': 'pending', 'action': COACH_STEP, 'action_id': 1,
+        'message': 'Waiting for the user to provide their reply.',
+        'can_perform_without_user_input': gate})}
+
+
+def test_a_freed_step_whose_question_is_out_waits_at_its_first_pending_no(freed):
+    s = freed
+    s.group.messages += _send('coach1', COACH_ASK)
+    s.group.messages.append(_waiting())
+    chosen = s.select(s.verify, s.group)
+    assert chosen is None, (
+        'the step asked the learner and the verifier said it needs her, but '
+        'the freed run handed it back to the agent (live 20:50:07, then five '
+        f'"I\'m here and ready" nudges); got {chosen!r}')
+    assert s.task._needs_user_input_action_id == 1, 'the step was not held for her reply'
+
+
+def test_a_freed_step_that_asked_nothing_still_goes_back_to_the_agent(freed):
+    """Owner 2026-11-04 kept: a step with no question out is the agent's."""
+    s = freed
+    s.group.messages += _send('note1', 'Saved your sentence list.', expects_reply=False)
+    s.group.messages.append(_waiting())
+    chosen = s.select(s.verify, s.group)
+    assert getattr(s.task, '_needs_user_input_action_id', None) is None
+    assert chosen is s.assistant
+
+
+def test_a_daemon_turns_freed_step_that_asked_still_retries_first(freed):
+    """A daemon goal turn has nobody to answer: retry first, then ask
+    (owner 2026-11-05), as before."""
+    s = freed
+    s.thread.set_request_id('daemon_goal_turn')
+    s.group.messages += _send('coach2', COACH_ASK)
+    s.group.messages.append(_waiting())
+    chosen = s.select(s.verify, s.group)
+    assert getattr(s.task, '_needs_user_input_action_id', None) is None
+    assert chosen is s.assistant

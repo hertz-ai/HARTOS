@@ -4624,6 +4624,19 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
     `no` (the step has asked the person, _completed_verdict_still_waits) is
     still the gate's on every run.
 
+    The freedom is for a step that asked nothing.  A freed step whose
+    question is already out to the person (step_open_question) on her own
+    turn waits at its first `pending` + `no`, as it would at the attempts
+    bound anyway: handed back, the agent has nothing to do but ask again.
+    Live 2026-11-29 on build #16, an English Coach built on the person's
+    turn: action 3 sent the learner a sentence, the gate logged "NOT
+    flagging action 3 ... freed run True" at 20:50:07, and the learner got
+    "I'm here and ready when you are!" five more times in that turn; Budget
+    Buddy (#326) re-posted its asking step three times over 1191 s.  Owner
+    2026-11-29: creation enforces a step that cannot continue on its own,
+    and a real question keeps waiting.  A daemon turn has nobody to answer
+    (_a_persons_turn) and still retries first.
+
     Only an action that still has work left can be waiting on the USER.  A
     TERMINAL action is over — nothing the user types can change its outcome — so
     flagging one blocks the build on a question that can never resolve.
@@ -4664,7 +4677,9 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
     """
     if not autonomy_needs_user(gate_value):
         return False
-    if autonomous and status == 'pending':
+    if (autonomous and status == 'pending'
+            and not (_a_persons_turn()
+                     and step_open_question(user_prompt, action_id) is not None)):
         return False
     try:
         if is_terminal_state(get_action_state(user_prompt, action_id)):
@@ -4674,6 +4689,19 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
         # previous behaviour (block), which is the safe side of this gate.
         return True
     return True
+
+
+def _a_persons_turn() -> bool:
+    """Whether the turn in flight is a person's (someone can answer the
+    step's question): not a daemon or flywheel dispatch, by the one request
+    discriminator (dispatch.is_current_request_autonomous).  An unreadable
+    request kind degrades to the person's side, the interactive one.  Read
+    by _should_block_on_user_input and _completed_verdict_still_waits."""
+    try:
+        from integrations.agent_engine.dispatch import is_current_request_autonomous
+        return not is_current_request_autonomous()
+    except Exception:
+        return True
 
 
 def _completed_verdict_still_waits(user_prompt, action_id, gate_value):
@@ -4711,13 +4739,8 @@ def _completed_verdict_still_waits(user_prompt, action_id, gate_value):
     _should_block_on_user_input's, downstream."""
     if not autonomy_needs_user(gate_value):
         return False
-    try:
-        from integrations.agent_engine.dispatch import is_current_request_autonomous
-        if is_current_request_autonomous():
-            return False
-    except Exception:
-        # An unreadable request kind degrades to asking, the interactive side.
-        pass
+    if not _a_persons_turn():
+        return False
     if not ledger_user_answered(user_prompt, action_id,
                                 get_current_flow(user_prompt)):
         return True
