@@ -831,7 +831,8 @@ class ModelOrchestrator:
         """
         try:
             from integrations.service_tools.model_lifecycle import (
-                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority)
+                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority,
+                carry_crash_state)
             mlm = get_model_lifecycle_manager()
             device = (ModelDevice.GPU if entry.device == 'gpu'
                       else ModelDevice.CPU if entry.device in ('cpu', 'cpu_offload')
@@ -903,11 +904,13 @@ class ModelOrchestrator:
                 # The row's own idle timeout (0: no idle sweep).  Every record
                 # got a flat 300 s, whatever its row said (review of
                 # 5ecf725e8).  A row that names none keeps the default.
+                # A (re)start is not recovery: the crash record stays (review rv_58b).
+                carry_crash_state(_was, mlm._models[offload_name])
                 _idle_s = getattr(entry, 'idle_timeout_s', None)
                 if _idle_s is not None:
                     mlm._models[offload_name].idle_timeout_s = float(_idle_s)
             if hasattr(mlm, 'notify_access'):
-                mlm.notify_access(offload_name)
+                mlm.notify_access(offload_name, proves_health=False)
             _policy = ('pinned' if _pinned
                        else 'pressure_evict_only' if _pressure_evict_only
                        else 'default_idle_evict')

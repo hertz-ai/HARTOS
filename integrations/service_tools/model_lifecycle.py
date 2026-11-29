@@ -188,6 +188,22 @@ class ModelState:
         }
 
 
+#: A model's crash record: kept when its record is rebuilt on a (re)start, cleared only by a
+#: real use (notify_access).  Every start used to build a fresh record with crash_count 0, so
+#: max_crash_restarts never tripped and a sidecar that opens its port and then dies (the face
+#: does, its port before its model load) restarted forever (review rv_58b of a21ac349a).
+CRASH_STATE_FIELDS = ('crash_count', 'last_crash_time', 'last_exit_code', 'restart_backoff_s',
+                      'downgraded')
+
+
+def carry_crash_state(previous: Optional['ModelState'], state: 'ModelState') -> None:
+    """Copy ``previous``'s crash record onto the rebuilt ``state`` (nothing when there is none)."""
+    if previous is None:
+        return
+    for field_name in CRASH_STATE_FIELDS:
+        setattr(state, field_name, getattr(previous, field_name))
+
+
 # ═══════════════════════════════════════════════════════════════
 # Configuration Tables
 # ═══════════════════════════════════════════════════════════════
@@ -577,6 +593,8 @@ class ModelLifecycleManager:
 
         offload_info = CPU_OFFLOAD_TABLE.get(tool_name, (False, 0.0, 'none'))
         timeout = DEFAULT_IDLE_TIMEOUTS.get(tool_name, 300.0)
+        with self._lock:
+            previous = self._models.get(tool_name)
 
         # Override timeout from env
         env_timeout = os.environ.get(
@@ -622,6 +640,7 @@ class ModelLifecycleManager:
                 vram_gb=vram_gb,
                 ram_gb=ram_gb,
             )
+            carry_crash_state(previous, state)
             # Apply persisted-from-previous-boot hints so warm-start
             # preference survives restart.  This is the J211 fix for
             # the cold-load penalty after Nunba is killed + relaunched.
@@ -810,11 +829,14 @@ class ModelLifecycleManager:
                     state.active_inference_count = max(
                         0, state.active_inference_count - 1)
 
-    def notify_access(self, tool_name: str):
+    def notify_access(self, tool_name: str, proves_health: bool = True):
         """Lightweight access notification. Updates timestamps + counters.
 
         Also resets crash count on successful access — confirms recovery.
-        """
+        ``proves_health`` False for a mark that is not a use (the orchestrator's
+        registration right after a start): a start is not recovery, or a
+        sidecar that opens its port and then dies would restart forever
+        (review rv_58b)."""
         with self._lock:
             state = self._models.get(tool_name)
             if state:
@@ -822,7 +844,7 @@ class ModelLifecycleManager:
                 state.access_count += 1
                 state.access_count_session += 1
                 # Successful access = process is healthy, reset crash state
-                if state.crash_count > 0:
+                if proves_health and state.crash_count > 0:
                     logger.info(f"Model {tool_name} recovered after "
                                 f"{state.crash_count} crash(es)")
                     state.crash_count = 0
