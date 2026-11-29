@@ -512,9 +512,19 @@ class ModelOrchestrator:
             return False
 
         try:
-            self._dispatch_unload(entry)
+            stopped = self._dispatch_unload(entry)
         except Exception as e:
             logger.warning(f"Unload dispatch failed for {model_id}: {e}")
+            stopped = None
+        if stopped is False:
+            # The loader says its process is still up (a stop that could not act:
+            # e.g. the caption server's port stop where the socket table cannot be
+            # read).  The row stays loaded and its VRAM booked, so nothing reads a
+            # running server as gone (review rv_capro F1).  A loader that returns
+            # nothing (every loader before this) is taken as stopped, as before.
+            logger.warning(f"Unload of {model_id}: its loader could not stop it; "
+                           f"still loaded")
+            return False
 
         self._release_vram(entry)
         self._deregister_service_tool(entry)
@@ -713,7 +723,7 @@ class ModelOrchestrator:
         # Fallback: try RuntimeToolManager for sidecar-based tools
         return self._load_generic(entry, run_mode)
 
-    def _dispatch_unload(self, entry: ModelEntry) -> None:
+    def _dispatch_unload(self, entry: ModelEntry) -> Optional[bool]:
         """Route unloading to the registered loader; a row with none was started by _load_generic
         (RuntimeToolManager.setup_tool), so it is stopped the same way: _unload_generic.
 
@@ -723,9 +733,11 @@ class ModelOrchestrator:
         commit until its process tree was killed by hand."""
         loader = self._loaders.get(entry.model_type)
         if loader:
-            loader.unload(entry)
-            return
+            # False: the loader could not stop it (unload() keeps the row loaded).
+            # None (no answer, every loader before 11-29): stopped, as before.
+            return loader.unload(entry)
         self._unload_generic(entry)
+        return None
 
     def _unload_generic(self, entry: ModelEntry) -> None:
         """The mirror of _load_generic: stop the RuntimeToolManager sidecar the row names (the same
