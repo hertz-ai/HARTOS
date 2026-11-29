@@ -1973,6 +1973,10 @@ def _stt_call(req: dict) -> dict:
             "until the app restarts", _stt_worker_cannot_start)
     # One size for the life of whoever holds the model, the worker or this
     # process (review rv_stt2, F2: it was resolved again on every request).
+    # So after a start failure the size stays what it was then, until the
+    # app restarts: a size chosen later (settings, a freed GPU) is not
+    # picked up by the in-process model, where a worker would take it at
+    # its next start.
     if _stt_worker_size is None:
         _stt_worker_size = faster_whisper_model_size()
     req.setdefault('model_size', _stt_worker_size)
@@ -3175,7 +3179,8 @@ _stt_last_notice: Optional[str] = None
 
 def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                        language: Optional[str] = None) -> tuple:
-    """Transcribe accumulated audio buffer via the subprocess STT worker.
+    """Transcribe accumulated audio buffer on the STT worker (in this
+    process only where no worker could be started: _stt_call).
 
     Returns (text, language) tuple.  ``language`` is an optional forced
     language code (from the stream's {type:config} message); None lets
@@ -3188,9 +3193,11 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
     is a leftover of the shared-buffer design of 54d568719; folding
     ``keep_buffer`` out is its own change (the window tests key on it).
 
-    Runs through `_stt_tool` so CUDA OOM or faster-whisper/CTranslate2
-    crashes on the realtime path only kill the worker subprocess — the
-    streaming WebSocket server (and the whole Nunba process) stay alive.
+    Goes through _stt_call, so with a worker a CUDA OOM or a
+    faster-whisper/CTranslate2 crash on the realtime path only kills the
+    worker subprocess — the streaming WebSocket server (and the whole Nunba
+    process) stay alive.  Where no worker could be started the decode is in
+    this process and has no such wall.
     Each answer also sets _stt_last_notice (its plain-words notice, or None).
     """
     global _stt_last_notice
@@ -3204,8 +3211,8 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
         audio_buffer.seek(0)
         audio_buffer.truncate(0)
 
-    # Write PCM to a temp WAV file — the subprocess worker reads by
-    # path (simpler than shipping raw bytes over JSON). For realtime
+    # Write PCM to a temp WAV file — the decode (the worker, or this
+    # process) reads by path (simpler than shipping raw bytes over JSON). For realtime
     # workloads this is still cheap (local disk, a few KB per chunk).
     tmp = None
     try:
