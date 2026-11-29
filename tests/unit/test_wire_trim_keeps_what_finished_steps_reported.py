@@ -306,3 +306,30 @@ def test_a_report_never_spans_an_order():
     text = R1 + '\n\n' + A2 + '\n\n' + R2 + '\n\n' + A3
     assert [text[s:e] for s, e in lol.reports_in(text)] == [R1, R2]
     assert lol.reports_in(None) == [] and lol.reports_in('') == []
+
+
+# ── room the cut pass left over ─────────────────────────────────────────
+
+def test_a_result_cut_to_its_floor_gets_the_spare_room_back(monkeypatch):
+    """Review of e443920e8 (rv_br5): the reported feed was cut first,
+    against a User turn still whole, so it went to its 64-token floor (236
+    characters); the User turn then lost its padding and about 200 tokens
+    of the budget went unused."""
+    msgs = _row9()
+    out, est_after, got = _trim(msgs, _tight(msgs), monkeypatch)
+    feed = _text(next(m for m in out if m.get('role') == 'tool'))
+    floor = lol._chars_for_tokens(_feed(), 64, 'llama')
+    assert len(feed) > 2 * floor, (
+        'the feed stayed at its floor (%d chars) with room to spare: %d '
+        'of %d tokens used' % (len(feed), est_after, got))
+    sent = '\n'.join(_text(m) for m in out)
+    for title, link in BBC + VERGE:
+        assert title in sent and link in sent
+    assert est_after <= got
+
+
+def test_room_given_back_never_takes_a_request_over(monkeypatch):
+    for extra in (0, 40, 90, 150, 400):
+        msgs = _row9()
+        out, est_after, got = _trim(msgs, _tight(msgs) + extra, monkeypatch)
+        assert est_after <= got, (extra, est_after, got)

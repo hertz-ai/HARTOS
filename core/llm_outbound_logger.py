@@ -2894,6 +2894,7 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
         return (is_protected, is_protected and not _reported(m),
                 -count_tokens_for_messages([m], model))
 
+    cut_log = []  # (index, the message before its cut, characters cut)
     for p in sorted(candidates, key=_cut_order):
         if count_tokens_for_messages(messages, model) <= budget:
             break
@@ -2935,6 +2936,49 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
         if n_cut:
             n_truncated_chars += n_cut
             messages[p_idx] = new_p
+            cut_log.append((p_idx, p, n_cut))
+
+    # ROOM GIVEN BACK.  A candidate is sized against the others as they
+    # stood when its turn came, so the first one cut goes to its floor
+    # whenever the ones after it are still whole, and once those are cut
+    # too the request can end well under its budget with the first still
+    # at its floor.  Measured 2026-11-29 on row 9's shape (rv_br5): a
+    # 3,452-character feed sent as 236 characters while about 200 tokens
+    # of the budget went unused.  Each cut message is sized again from its
+    # own whole text against what the others ended as, in the order they
+    # were cut, and the larger piece is taken only when the request still
+    # fits.  A call's arguments are left as cut.  The line that explains
+    # the pointers is added after this and is paid for first: room taken
+    # here that it needed sent the whole trim round again with less, and
+    # that round cut a report (measured on the same fixture).
+    refill_budget = budget
+    if cut_log and not _reserve:
+        refill_budget -= count_tokens_for_text(
+            ELIDED_POINTER_EXPLANATION + ' Removed earlier: ' + ' '.join(
+                dropped_pointers[-_ELIDED_LISTED_DROPS:]) + '.', model)
+    for p_idx, original, old_cut in cut_log:
+        if count_tokens_for_messages(messages, model) >= refill_budget:
+            break
+        if original.get('tool_calls'):
+            continue
+        o_text = _content_to_text(original.get('content'))
+        if not o_text.strip():
+            continue
+        others = messages[:p_idx] + messages[p_idx + 1:]
+        room = refill_budget - (count_tokens_for_messages(others, model)
+                                + _TOKENS_PER_MSG + marker_tokens)
+        if room <= count_tokens_for_messages([messages[p_idx]], model):
+            continue
+        again, new_cut = _truncate_msg_content(
+            original, _chars_for_tokens(o_text, room, model),
+            _marker_for(original), _content_to_text)
+        if new_cut >= old_cut:
+            continue
+        trial = messages[:p_idx] + [again] + messages[p_idx + 1:]
+        if count_tokens_for_messages(trial, model) > refill_budget:
+            continue
+        messages[p_idx] = again
+        n_truncated_chars += new_cut - old_cut
 
     # LAST resort: the SYSTEM message itself.  autogen.reuse builds its
     # system prompt as persona boilerplate + the whole serialized recipe —
