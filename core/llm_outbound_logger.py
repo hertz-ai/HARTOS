@@ -1837,6 +1837,18 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
         # words is off-topic (liveprobe_reuse_1).
         head_chars = keep
         tail_chars = max(0, target_chars - head_chars)
+    elif keep and reports_in(text[keep:]):
+        # A turn that carries a finished action's report (reports_in): the
+        # head keeps the marker and the words and no more, and the rest of
+        # the room goes to the turn's end, where the reports and the newest
+        # order are.  What follows the head is the oldest text in the turn,
+        # the first action's steps: with half the room it was kept while
+        # the report after it was cut (live 2026-11-29 01:59, request
+        # 1795897741 row 9).  "Oldest shd be trimmed not latest appended"
+        # (owner, 2026-10-28).  The seats' limiter already cuts a dispatch
+        # turn this way (hartos.helper _truncate_tokens).
+        tail_chars += head_chars - keep
+        head_chars = keep
     if head_chars + tail_chars >= len(text):
         return msg, 0  # nothing left to elide without cutting the head
     if callable(marker):
@@ -2173,6 +2185,36 @@ def newest_order_head(text: str):
     if start < 0:
         return None
     return start, at + len(ACTION_STEPS_SEPARATOR)
+
+
+_REPORT_RE = None  # compiled on first use
+
+
+def reports_in(text) -> list:
+    """``[(start, end), ...]`` of the reports a dispatch turn carries: the
+    verdict ``{"status": "completed", ...}`` that the next order was sent
+    right after (reuse sends "<verdict>\\n\\n<order>" as one turn).
+
+    That verdict is where a finished action's result lives on: "Top 3
+    headlines: 1. ... | <link>".  The steps after it read it, not the raw
+    tool result.  Live 2026-11-29 01:59 (News Channel, request 1795897741,
+    row 9): the combine step's request had lost action 1's report to the
+    cut, held 902 of 3,452 characters of action 2's raw result, and the
+    model wrote three stories that were in neither feed.
+
+    Only a verdict directly before an order counts; one followed by other
+    text is not read as a report."""
+    global _REPORT_RE
+    if not isinstance(text, str):
+        return []
+    if _REPORT_RE is None:
+        import re
+        from core.constants import ACTION_DISPATCH_PREFIX
+        order = re.escape(ACTION_DISPATCH_PREFIX)
+        _REPORT_RE = re.compile(
+            r'\{\s*"status"\s*:\s*"completed"(?:(?!' + order + r').)*?\}'
+            r'(?=\s*' + order + r')', re.S)
+    return [m.span() for m in _REPORT_RE.finditer(text)]
 
 
 def keep_head_cut(text: str, keep: int, tail_chars: int, marker: str) -> str:
@@ -2806,9 +2848,37 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
         if not any(m is c for c in candidates):
             candidates.append(m)
 
+    def _reported(m):
+        """A tool result that a report in view covers (reports_in): the
+        next order was sent after a verdict that carries more text than the
+        64-token floor would leave of this result.  A bare "done" verdict
+        covers nothing.  Looked for up to the next call: a report after
+        that belongs to a later result."""
+        if (m.get('role') or '') != 'tool':
+            return False
+        text = _content_to_text(m.get('content'))
+        floor_chars = _chars_for_tokens(text, 64, model)
+        at = next(i for i, x in enumerate(messages) if x is m)
+        for later in messages[at + 1:]:
+            if later.get('tool_calls'):
+                return False
+            later_text = _content_to_text(later.get('content'))
+            if any(e - s > floor_chars for s, e in reports_in(later_text)):
+                return True
+        return False
+
+    # REPORTED RAW RESULTS BEFORE THE REST.  Among the protected, a tool
+    # result whose action has since reported (_reported) is cut before the
+    # others, whatever the sizes.  Largest-first cut the turn that carried
+    # the earlier actions' reports down to its orders and left the raw
+    # result of an action that had already been summed up (live 2026-11-29
+    # 01:59, request 1795897741 row 9: 4,352 characters of reports and
+    # steps gone, 902 of a 3,452-character feed kept, and the combine step
+    # invented its stories).  The result is still read back by its pointer.
     def _cut_order(m):
         is_protected = any(m is p for p in protected)
-        return (is_protected, -count_tokens_for_messages([m], model))
+        return (is_protected, is_protected and not _reported(m),
+                -count_tokens_for_messages([m], model))
 
     for p in sorted(candidates, key=_cut_order):
         if count_tokens_for_messages(messages, model) <= budget:
