@@ -503,7 +503,9 @@ class ResourceEnforcer:
         """
         if gpu_fraction <= 0:
             # No GPU allowed in this mode.  The empty value, as it always
-            # was: it hides the GPU on Linux and has no effect on Windows
+            # was: it hides the GPU on Linux and does not on Windows, where
+            # torch still reports CUDA available (measured) though it counts
+            # zero devices (read in torch's source, review rv_stt3)
             # (core.subprocess_safe.NO_GPU says why '-1' is not written
             # here), and the restore below pops only this value, so a
             # person's own CUDA_VISIBLE_DEVICES=-1 is never erased (review

@@ -531,8 +531,8 @@ def _safe_kill_and_close(
 #: (hevolveai_supervisor).  NOT used by the resource governor, which writes
 #: into THIS process's environment in battery-saving mode: that write is
 #: inherited by every child started while it stands, and they keep it for
-#: life.  It stays the empty value it always was (no effect on Windows,
-#: hides the GPU on Linux); making it real on Windows is its own decision
+#: life.  It stays the empty value it always was (hides the GPU on Linux,
+#: does not on Windows); making it real on Windows is its own decision
 #: (rv_stt3 F2: model servers started on battery would stay on the CPU
 #: after the laptop is plugged in).
 NO_GPU = '-1'
