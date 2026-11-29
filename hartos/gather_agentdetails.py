@@ -133,6 +133,9 @@ def select_autonomous_tool_catalog() -> str:
 #: wants to say something though they can personalise the experiemnce".
 #: Measured that day: Podcast Host v2's plan wrote "When given a topic, ...",
 #: so its step 1 asked for a topic, held, and the build never finished.
+#: The things to ask for are examples, and a practice reply is one: read as a
+#: closed list, the rule told a speech or language agent's planner its drill
+#: step need not wait for the child (review of cfb330a1d, finding 1).
 #: No braces: the autonomous system message is an f-string.
 PLAN_WAYS_RULE = """
 EVERY STEP NAMES ITS WAY - if there is a will there is a way. Write each action as
@@ -145,8 +148,9 @@ steps as the tools need. Never write a step with no way, and never ask for somet
 already given or that a tool can get. A step never waits for the person to choose
 what the agent can choose itself (a topic, a theme, a style, a length): the agent
 chooses, and whatever the person says shapes that run. Ask only for what the person
-alone has and the work cannot be done without (their own details, a credential, a
-consent).
+alone has and the work cannot be done without, for example their own details, their
+own reply in a practice or a lesson (a child saying a word, a learner's sentence), a
+credential or a consent.
 """
 
 
