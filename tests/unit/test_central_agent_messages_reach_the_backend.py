@@ -279,7 +279,8 @@ def test_a_slow_backend_gets_one_copy_across_a_resend(rr, central, publisher,
     # Not resent, and not called delivered either: whether the one copy
     # arrived is not known (rv_c96a's review of c96aec1b0, finding 1).
     from hartos.lifecycle_hooks import SEND_UNCONFIRMED_REPLY, send_delivered
-    assert again == SEND_UNCONFIRMED_REPLY, again
+    assert again.startswith(SEND_UNCONFIRMED_REPLY), again
+    assert 'do not send them again' in again, again
     assert not send_delivered(again)
 
 

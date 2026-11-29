@@ -1153,6 +1153,24 @@ def _settle_send_mark(user_prompt, unique_message_key, outcome):
         _ctx_safe_log('warning', f"send mark not settled: {e!r}")
 
 
+def _clear_delivered_send_mark(user_prompt, unique_message_key):
+    """The send's timed clear: forget a DELIVERED mark, so the same words may
+    go out again later in the request.  A send still under way keeps its
+    mark (its own finally settles it), and an unconfirmed one keeps it too
+    (it may have arrived; never resent).  rv_7116's review of 7116cd7db: the
+    clear fired at 50 s while central's POST (up to 120 s) was still out, so
+    the resend posted a second copy, and a failing send's finally could then
+    drop a later send's mark."""
+    try:
+        with message_tracking_lock:
+            if user_prompt in request_id_list_sent_intermediate:
+                marks = request_id_list_sent_intermediate[user_prompt]
+                if marks.get(unique_message_key) is True:
+                    del marks[unique_message_key]
+    except Exception as e:
+        _ctx_safe_log('warning', f"send mark not cleared: {e!r}")
+
+
 def response_format_template() -> str:
     """The reply shape every prompt shows the agent -- ONE source.
 
@@ -1338,7 +1356,9 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
         return (f'{SEND_REPEAT_DELIVERED_PREFIX} with request_id: '
                 f'{original_request_id}')
     if earlier is not None:
-        return SEND_UNCONFIRMED_REPLY
+        return (f'{SEND_UNCONFIRMED_REPLY}: a send of these same words in this '
+                f'request is still under way or may have arrived, so they were '
+                f'not sent again; do not send them again')
 
     # Schedule a task to clear the tracking after the delay
     job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{int(time.time())}"
@@ -1348,7 +1368,7 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
         if scheduler.get_job(job_id) is None:
             run_time = datetime.fromtimestamp(time.time() + reset_tracking_delay)
             scheduler.add_job(
-                clear_message_tracking,
+                _clear_delivered_send_mark,
                 'date',
                 run_date=run_time,
                 id=job_id,

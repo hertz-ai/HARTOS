@@ -103,8 +103,9 @@ def _sends(publish=None, post=None, bundled=True, user_id='10202',
     faked; returns ``send()`` and a cleanup."""
     up = f'{user_id}_{prompt_id}'
     rr.request_id_list[up] = request_id
+    sched = MagicMock(get_job=lambda *_: None)
     patches = [patch.object(rr, 'is_bundled', return_value=bundled),
-               patch.object(rr, 'scheduler', MagicMock(get_job=lambda *_: None)),
+               patch.object(rr, 'scheduler', sched),
                patch('hartos.helper.media_items_for', return_value=[])]
     if publish is not None:
         patches.append(patch('core.peer_link.crossbar_publish.publish_agent_message',
@@ -120,7 +121,17 @@ def _sends(publish=None, post=None, bundled=True, user_id='10202',
         rr.request_id_list.pop(up, None)
         rr.request_id_list_sent_intermediate.pop(up, None)
 
-    return (lambda: rr.send_message_to_user1(user_id, _TEXT, '', prompt_id)), cleanup
+    def send():
+        return rr.send_message_to_user1(user_id, _TEXT, '', prompt_id)
+
+    def fire_timed_clear():
+        """The 50 s clear the send scheduled, run now (as when it fires
+        while the send is still out)."""
+        call = sched.add_job.call_args
+        call.args[0](*call.kwargs['args'])
+
+    send.fire_timed_clear = fire_timed_clear
+    return send, cleanup
 
 
 class TestARepeatIsADeliveryOnlyOnceTheFirstArrived(_BothProjectors):
@@ -181,3 +192,59 @@ class TestARepeatIsADeliveryOnlyOnceTheFirstArrived(_BothProjectors):
         self.assertEqual(len(posts), 1, 'it may have arrived: never resent')
         self.assertFalse(lh.send_delivered(repeat), (
             f'{repeat!r}: whether it arrived is not known'))
+        self.assertIn('do not send', repeat.lower(), (
+            'a refused repeat says how to proceed (owner: every refusal hints '
+            'the fix; rv_7116 nit 3)'))
+
+
+class TestTheTimedClearLeavesAnUnsettledSendAlone(_BothProjectors):
+    """rv_7116's review of 7116cd7db: the 50 s clear ran while a send was still
+    out (central's POST waits up to 120 s), so its mark went."""
+
+    def test_a_slow_central_post_is_not_posted_twice(self):
+        posts = []
+
+        def post(payload):
+            posts.append(payload)
+            send.fire_timed_clear()          # 50 s pass while the POST is out
+            return None, 'no answer in time'
+        send, cleanup = _sends(post=post, bundled=False)
+        self.addCleanup(cleanup)
+        send()
+        repeat = send()
+        self.assertEqual(len(posts), 1, 'finding 1: the resend posted a second copy')
+        self.assertFalse(lh.send_delivered(repeat))
+
+    def test_a_failed_send_never_takes_a_later_sends_mark(self):
+        publishes, replies = [], []
+
+        def publish(**_kw):
+            publishes.append(1)
+            if len(publishes) == 1:
+                send.fire_timed_clear()      # the clear fires while A is out
+                replies.append(send())       # B, same words, meanwhile
+                return False                 # ... then A fails
+            return True
+        send, cleanup = _sends(publish=publish)
+        self.addCleanup(cleanup)
+        self.assertFalse(lh.send_delivered(send()))          # A
+        self.assertFalse(lh.send_delivered(replies[0]))      # B: A was out
+        self.assertTrue(lh.send_delivered(send()))           # C: A failed
+        self.assertEqual(len(publishes), 2, (
+            'finding 2: B went out, A\'s failure dropped B\'s mark, C went '
+            'out again: the person got the words twice'))
+
+    def test_a_delivered_mark_still_clears_on_time(self):
+        """The clear's job is kept: once delivered, the same words may go out
+        again after it fires."""
+        publishes = []
+
+        def publish(**_kw):
+            publishes.append(1)
+            return True
+        send, cleanup = _sends(publish=publish)
+        self.addCleanup(cleanup)
+        send()
+        send.fire_timed_clear()
+        self.assertTrue(lh.send_delivered(send()))
+        self.assertEqual(len(publishes), 2)
