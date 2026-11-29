@@ -440,10 +440,16 @@ NUNBA_WEB_FETCH_POLICY: str = (
 # them (hartos-00's ruling on 7043d635e, finding 4).  It names the mixed case
 # because the live send that started this both told the person something and
 # ended "Ready to begin?" (agent 45620673143 action 3, 2026-10-31 17:13 IST).
+# An optional offer after finished work waits on nothing (owner 2026-11-29:
+# "If the user wants to say something though they can personalise the
+# experiemnce"): declared true, "want another one?" held a finished step and
+# was repeated on every held turn (Story Narrator v1, step 2 held four times).
+# A question the work needs still holds (send_is_ask is unchanged).
 EXPECTS_REPLY_RULE: str = (
-    "Every call sets expects_reply: true whenever the message waits for the "
-    "person's answer, even if it also tells them something; false only when "
-    "it asks nothing."
+    "Every call sets expects_reply: true whenever the work waits for the "
+    "person's answer, even if the message also tells them something; false "
+    "when it asks nothing, or only makes an optional offer the finished work "
+    "does not need (such as 'want another one?')."
 )
 
 NUNBA_BRAND_IDENTITY: str = (

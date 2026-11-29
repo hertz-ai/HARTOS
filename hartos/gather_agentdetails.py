@@ -129,6 +129,10 @@ def select_autonomous_tool_catalog() -> str:
 #: recipe for reproducability".  Measured that day: Reel Studio (342) was
 #: planned with no tool shown, got 9 steps no tool does one at a time, and
 #: CREATE stalled on step 2 asking her for clips it already had.
+#: Owner 2026-11-29: "why would a poscaster ask question to user? If the user
+#: wants to say something though they can personalise the experiemnce".
+#: Measured that day: Podcast Host v2's plan wrote "When given a topic, ...",
+#: so its step 1 asked for a topic, held, and the build never finished.
 #: No braces: the autonomous system message is an f-string.
 PLAN_WAYS_RULE = """
 EVERY STEP NAMES ITS WAY - if there is a will there is a way. Write each action as
@@ -138,7 +142,11 @@ tool does a step, name the way you know: an open-source program or library (ffmp
 OpenCV, a GitHub project) found with google_search or crawl4ai and run with
 execute_coding_task, so the commands that worked are saved and replayed. Use as few
 steps as the tools need. Never write a step with no way, and never ask for something
-already given or that a tool can get.
+already given or that a tool can get. A step never waits for the person to choose
+what the agent can choose itself (a topic, a theme, a style, a length): the agent
+chooses, and whatever the person says shapes that run. Ask only for what the person
+alone has and the work cannot be done without (their own details, a credential, a
+consent).
 """
 
 
