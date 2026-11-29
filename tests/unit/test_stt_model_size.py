@@ -257,7 +257,7 @@ def test_no_other_direct_caller_of_the_worker():
 def test_worker_dispatch_hands_the_stamped_size_to_the_engine(monkeypatch):
     seen = {}
 
-    def _impl(audio_path, language=None, model_size=None):
+    def _impl(audio_path, language=None, model_size=None, closed=False):
         seen['transcribe'] = (audio_path, language, model_size)
         return json.dumps({'text': 'hi', 'language': 'en'})
 

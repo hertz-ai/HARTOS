@@ -652,9 +652,19 @@ def _decode_on_faster_whisper(model_size: str, decode):
 # model's internal silence definition rather than inventing new numbers.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
+# How sure the model itself must be that a window it was asked about, where
+# the VAD heard no speech, holds speech (_faster_whisper_transcribe, a closed
+# utterance only).  Measured 2026-11-29 on the installed build's model (small,
+# int8, CPU, this module's decode) over the 20 room clips and Windows' 70
+# system sounds (D:/claude_scratch/66e67cad/build16_1129/stt_no_precheck.json):
+# the one real word the VAD refused ("Dog.") came back at no_speech_prob
+# 0.121, and the two texts the model wrote for alarms ("You") at 0.546 and
+# 0.592.  A measured bound, picked on those clips, not one derived from the
+# model; it is re-measured on audio it was not picked on before it ships.
+NO_SPEECH_PROB_SURE = 0.3
 
 
-def _filter_speech_text(segments) -> str:
+def _filter_speech_text(segments, no_speech_max: float = NO_SPEECH_PROB_MAX) -> str:
     """Join only the segments that are real speech; drop silence/noise.
 
     ``segments`` is an iterable of ``(text, no_speech_prob, avg_logprob)``.
@@ -662,13 +672,14 @@ def _filter_speech_text(segments) -> str:
     and openai-whisper (legacy) transcribe paths — no parallel filter.  A
     segment is kept only when BOTH signals look like speech; a missing signal
     (None) is treated as speech so we never over-drop when a backend doesn't
-    report it.
+    report it.  ``no_speech_max`` is NO_SPEECH_PROB_SURE where the VAD heard
+    no speech in the window and the model alone is asked.
     """
     kept = []
     for text, no_speech_prob, avg_logprob in segments:
         nsp = no_speech_prob if no_speech_prob is not None else 0.0
         alp = avg_logprob if avg_logprob is not None else 0.0
-        if nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN:
+        if nsp <= no_speech_max and alp >= AVG_LOGPROB_MIN:
             kept.append((text or '').strip())
     return " ".join(t for t in kept if t).strip()
 
@@ -965,12 +976,18 @@ def _second_look():
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
-                               model_size: Optional[str] = None) -> Optional[str]:
+                               model_size: Optional[str] = None,
+                               closed: bool = False) -> Optional[str]:
     """Transcribe using faster-whisper. Returns JSON string or None on failure.
 
     ``model_size`` is the size the parent decided for this worker's life
     (stamped on the request by ``_stt_call``); a caller without one gets
     the same resolver's answer.
+
+    ``closed`` is True for a finished utterance (a stream's final, an
+    uploaded clip) and False for a live interim.  A closed utterance the VAD
+    hears no speech in is still put to the model, and a segment is kept
+    only when the model is sure it is speech (NO_SPEECH_PROB_SURE).
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -1018,6 +1035,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     global _vad_failure_warned, _vad_said
     source = audio_path
     speech_seconds = None
+    # The VAD heard no speech in a closed utterance and the model alone is
+    # asked about it (owner 2026-11-29: "nothing shd be missed ... our
+    # filtering shd not make em worser than what the model allows").
+    unheard = False
     try:
         audio, speech_seconds = _speech_in(audio_path)
         _vad_said = (audio_path, speech_seconds)
@@ -1034,7 +1055,18 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                          f"{audio_path}: {e}")
     else:
         if speech_seconds <= 0:
-            return json.dumps({"text": "", "language": "unknown"})
+            # A live interim on a quiet window is never decoded: a final
+            # decides, and a quiet room is not decoded every 2 s.  Audio
+            # longer than one window keeps the refusal too: there the
+            # library's own VAD cut would find nothing to decode.  A closed
+            # utterance of one window is put to the model.  Measured
+            # 2026-11-29 on the installed model (20 room clips, 70 Windows
+            # sounds): the VAD refused "dog", which the model heard (no
+            # speech 0.121); 44 of 48 words where 43 were, and no text kept
+            # for any sound under NO_SPEECH_PROB_SURE.
+            if not (closed and _fits_one_decode_window(audio)):
+                return json.dumps({"text": "", "language": "unknown"})
+            unheard = True
         source = audio
         kwargs["max_new_tokens"] = _decode_token_bound(speech_seconds)
         if _fits_one_decode_window(audio):
@@ -1071,7 +1103,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # no_speech_prob/avg_logprob gate (vad_filter alone still lets a short
         # noise burst decode to a hallucinated phrase).  Consumed HERE: the
         # encode runs while the segments iterate.
-        text = _filter_speech_text(_counted())
+        text = _filter_speech_text(
+            _counted(), NO_SPEECH_PROB_SURE if unheard else NO_SPEECH_PROB_MAX)
         bound = kwargs.get("max_new_tokens")
         cap = _decode_emit_cap(bound) if bound else 0
         cut = [n for n in emitted.values() if cap and n >= cap]
@@ -1103,13 +1136,24 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         logger.debug(f"faster-whisper transcribe({audio_path}) gave nothing: {e}")
         return None
     _record_whisper_success()
-    return json.dumps({
+    out = {
         "text": text,
         # Nothing survived the speech gate → the window was noise/silence.
         # Report 'unknown', not the language Whisper hallucinated from the
         # noise (fixes wrong-language replies to non-speech audio).
         "language": (info.language if (text and info.language) else "unknown"),
-    })
+    }
+    if unheard and text:
+        # The model was sure of speech the VAD did not hear; the post-filter
+        # (_transcribe_impl) would drop it again on the VAD's word.
+        out[_MODEL_HEARD_SPEECH] = True
+    return json.dumps(out)
+
+
+#: The mark _faster_whisper_transcribe puts on text the model was sure of in
+#: a window the VAD heard no speech in.  Only that decode sets it, and
+#: _transcribe_impl removes it before any caller sees the result.
+_MODEL_HEARD_SPEECH = 'model_heard_speech'
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1839,7 +1883,8 @@ _stt_tool = ToolWorker(
 
 
 def _run_engine_chain(audio_path: str, language: str = None,
-                      model_size: Optional[str] = None) -> str:
+                      model_size: Optional[str] = None,
+                      closed: bool = False) -> str:
     """Try each STT engine in priority order; return the first that answers.
 
     Engine priority: faster-whisper → sherpa-onnx → openai-whisper.
@@ -1852,7 +1897,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
     # 1. Try faster-whisper (preferred — CTranslate2, 4x faster, multilingual)
     try:
         import faster_whisper  # noqa: F401
-        result = _faster_whisper_transcribe(audio_path, language, model_size)
+        result = _faster_whisper_transcribe(audio_path, language, model_size,
+                                            closed=closed)
         if result:
             return result
     except ImportError:
@@ -1934,7 +1980,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
-                     model_size: Optional[str] = None) -> str:
+                     model_size: Optional[str] = None,
+                     closed: bool = False) -> str:
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
@@ -1946,13 +1993,19 @@ def _transcribe_impl(audio_path: str, language: str = None,
 
     Returns JSON string with 'text' and 'language' keys.
     """
-    raw = _run_engine_chain(audio_path, language, model_size)
+    raw = _run_engine_chain(audio_path, language, model_size, closed=closed)
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
         return raw
     if 'text' not in payload:
         return raw                       # {"error": ...} — pass through verbatim
+    # Text the model was sure of in a window the VAD heard no speech in
+    # (_faster_whisper_transcribe, closed utterances only).  The mark is
+    # read here and never leaves: the VAD's word does not drop it again.
+    model_heard = bool(payload.pop(_MODEL_HEARD_SPEECH, False))
+    if model_heard:
+        raw = json.dumps(payload)
 
     # Energy gate, ahead of the text gates: Whisper invents fluent prose from
     # silence and scores it as confident speech, so neither
@@ -1962,7 +2015,10 @@ def _transcribe_impl(audio_path: str, language: str = None,
     # ("I'm really happy with the reaction." and three more) whose audio
     # measured 0-86 RMS against a threshold of 400.  Fails open on formats it
     # cannot decode — see _audio_is_silent.
-    if payload.get('text') and _no_speech_in(audio_path):
+    # sherpa-onnx and openai-whisper have no such mark (sherpa gives no
+    # no-speech estimate at all), so their text on such a window is dropped
+    # as before.
+    if payload.get('text') and not model_heard and _no_speech_in(audio_path):
         logger.info(
             "STT silence gate: dropped %r — the VAD hears no speech in the audio",
             (payload.get('text') or '')[:80])
@@ -2077,6 +2133,10 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
         'op': 'transcribe',
         'audio_path': audio_path,
         'language': language,
+        # An uploaded clip is a whole utterance (the phone route, Nunba's
+        # /voice/transcribe, channel voice notes): the same rule as a
+        # stream's final, so both hear the same words.
+        'closed': True,
     })
     if 'error' in result:
         return json.dumps(result)
@@ -3362,6 +3422,9 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             'op': 'transcribe',
             'audio_path': tmp.name,
             'language': language,
+            # A final (keep_buffer False) is a finished utterance; an
+            # interim is ghost text a final will replace.
+            'closed': not keep_buffer,
         })
         _stt_last_notice = None
         if 'error' in result and not result.get('raw_json'):
@@ -3751,7 +3814,8 @@ def _synthesize(_model, req: dict) -> dict:
     op = req.get('op', 'transcribe')
     model_size = req.get('model_size')     # stamped by the parent's _stt_call
     if op == 'transcribe':
-        raw = _transcribe_impl(req.get('audio_path'), req.get('language'), model_size)
+        raw = _transcribe_impl(req.get('audio_path'), req.get('language'),
+                               model_size, closed=bool(req.get('closed')))
     elif op == 'detect_language':
         raw = _detect_language_impl(req.get('audio_path'), model_size)
     else:
