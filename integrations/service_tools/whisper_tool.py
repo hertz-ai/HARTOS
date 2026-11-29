@@ -838,7 +838,66 @@ def _speech_in(audio_path):
     from faster_whisper.vad import get_speech_timestamps
     audio = decode_audio(audio_path, sampling_rate=16000)
     chunks = get_speech_timestamps(audio)
+    if not chunks:
+        # Nothing at the VAD's start threshold.  Before the window is called
+        # empty and never decoded, the VAD is asked once more at its own
+        # lower threshold (_second_look): quiet or flat speech sits between
+        # the two.
+        chunks = get_speech_timestamps(audio, _second_look())
     return audio, sum(c['end'] - c['start'] for c in chunks) / 16000.0
+
+
+#: Silero's own gap between the probability at which speech STARTS and the
+#: one at which it ENDS: faster_whisper.vad uses ``threshold - 0.15`` for
+#: ``neg_threshold`` when none is given.  It is that library's number, not a
+#: tuning of ours; the second look reads VadOptions' own value where set.
+_VAD_END_GAP = 0.15
+
+
+def _second_look():
+    """VadOptions for the second look of the speech pre-check: speech may
+    START at the probability the VAD itself treats as "still speech" (its
+    lower, ending threshold).
+
+    Why: the pre-check refuses a window the VAD hears no speech in, so it is
+    never decoded.  At the start threshold alone it refused real speech.
+    Measured 2026-11-29 on the 20 room clips (build #14, the app at 31 of
+    48 words): five clips came back empty, 13 of the 17 wrong words.  Their
+    highest VAD probability was 0.25-0.50, under the 0.5 start threshold; an
+    empty room peaks at 0.07.  With the second look three of the five are
+    heard (2.1-2.8 s of speech each: "apple", "I want the red ball." twice),
+    which the model alone transcribes right.  Two ("dog", "mama", peak 0.25)
+    are still refused.
+
+    The cost, measured the same day on Windows' 70 system sounds (decoded
+    on the CPU, int8): 19 reach the model where 8 did, so 11 more decodes of
+    sounds that are not speech.  Behind the segment gate the model wrote
+    text for one of the 11 (a ringtone: "Let me know what you think in the
+    comments down below and I'll see you in the next one."); for the other
+    ten, and for the 8 that already passed, nothing or text the gate drops.
+    Silence is refused as before and costs no decode.
+
+    That one invented sentence is not answered: on the always-on mic every
+    final is judged by the turn's model before the agent replies
+    (integrations/audio/addressee), and the judge's own question, put to
+    the local model with that sentence and three other texts Whisper
+    invents ("Thank you for watching!", "I'll see you in the next video.",
+    "You"), called all of them room talk, with and without an open
+    question (8 of 8), while "Apple." under "Can you say apple?" and
+    "Nunba, can you hear me?" were taken as said to the agent.  A file
+    upload (phone call audio, /voice/transcribe) has no such judge and
+    would return the sentence as heard.
+
+    Speech is judged by the model and the context, not by a line of ours
+    (owner 2026-11-26), and a modality is not filtered ahead of that
+    judgment (owner 2026-11-29): this moves the refusal to where the VAD
+    itself stops calling it speech."""
+    from faster_whisper.vad import VadOptions
+    first = VadOptions()
+    lower = getattr(first, 'neg_threshold', None)
+    if lower is None:
+        lower = first.threshold - _VAD_END_GAP
+    return VadOptions(threshold=lower)
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,

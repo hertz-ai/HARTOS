@@ -298,7 +298,7 @@ def test_speech_in_asks_faster_whispers_own_vad():
     audio_mod = types.ModuleType('faster_whisper.audio')
     vad_mod = types.ModuleType('faster_whisper.vad')
     audio_mod.decode_audio = lambda path, sampling_rate: ('PCM', path, sampling_rate)
-    vad_mod.get_speech_timestamps = lambda audio: [
+    vad_mod.get_speech_timestamps = lambda audio, options=None: [
         {'start': 0, 'end': 16000}, {'start': 32000, 'end': 40000}]
     pkg = types.ModuleType('faster_whisper')
     with patch.dict(sys.modules, {'faster_whisper': pkg,
@@ -307,3 +307,54 @@ def test_speech_in_asks_faster_whispers_own_vad():
         audio, seconds = wt._speech_in('/tmp/y.wav')
     assert audio == ('PCM', '/tmp/y.wav', 16000)
     assert seconds == 1.5
+
+
+# ── the second look ─────────────────────────────────────────────────────
+# Measured on build #14: five of twenty room clips were refused before any
+# decode (13 of the 17 wrong words); their VAD probability peaked at
+# 0.25-0.50, under the 0.5 start threshold.  The pre-check now asks the VAD
+# once more at its own lower threshold before it calls a window empty.
+
+def _speech_in_with(vad, neg_threshold=None):
+    """wt._speech_in on a fake faster_whisper whose VAD is ``vad(audio,
+    options)``; returns (seconds, the thresholds it was asked at)."""
+    asked = []
+
+    class VadOptions:
+        def __init__(self, threshold=0.5):
+            self.threshold, self.neg_threshold = threshold, neg_threshold
+
+    def get_speech_timestamps(audio, options=None):
+        asked.append(None if options is None else options.threshold)
+        return vad(None if options is None else options.threshold)
+    audio_mod = types.ModuleType('faster_whisper.audio')
+    vad_mod = types.ModuleType('faster_whisper.vad')
+    audio_mod.decode_audio = lambda path, sampling_rate: 'PCM'
+    vad_mod.get_speech_timestamps = get_speech_timestamps
+    vad_mod.VadOptions = VadOptions
+    with patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper'),
+                                  'faster_whisper.audio': audio_mod,
+                                  'faster_whisper.vad': vad_mod}):
+        return wt._speech_in('/tmp/y.wav')[1], asked
+
+
+def test_speech_heard_at_the_first_look_is_not_looked_at_twice():
+    seconds, asked = _speech_in_with(lambda thr: [{'start': 0, 'end': 16000}])
+    assert seconds == 1.0 and asked == [None]
+
+
+def test_quiet_speech_under_the_start_threshold_is_heard_at_the_second_look():
+    seconds, asked = _speech_in_with(
+        lambda thr: [] if thr is None else [{'start': 0, 'end': 32000}])
+    assert seconds == 2.0
+    assert asked == [None, 0.5 - wt._VAD_END_GAP]
+
+
+def test_a_window_empty_at_both_looks_is_still_empty():
+    seconds, asked = _speech_in_with(lambda thr: [])
+    assert seconds == 0.0 and len(asked) == 2
+
+
+def test_the_second_look_uses_the_vads_own_lower_threshold_where_it_names_one():
+    seconds, asked = _speech_in_with(lambda thr: [], neg_threshold=0.3)
+    assert asked == [None, 0.3]
