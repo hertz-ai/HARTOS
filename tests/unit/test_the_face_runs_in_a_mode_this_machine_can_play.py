@@ -150,11 +150,61 @@ def test_with_no_measurement_live_takes_gpu_by_the_budget_only(vm):
     assert vm.suggest_offload_mode('avatarforcing', need='async') == 'cpu_only'
 
 
+def _probe_just_closed(vm):
+    """A speed probe was opened and its window has passed: the next one is an hour away."""
+    import time
+    vm._speed_probes = {'avatarforcing': time.time() - vm_mod.SPEED_PROBE_WINDOW_S - 1}
+
+
 def test_a_gpu_measured_under_real_time_is_not_live(vm):
-    vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=0.8)
+    for r in (0.8, 0.85, 0.82):  # it usually runs under real time here
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
     vm.state['free'] = 4.0
+    _probe_just_closed(vm)
     assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'
     assert vm.suggest_offload_mode('avatarforcing', need='async') == 'gpu'
+
+
+def test_one_slow_gpu_run_never_turns_the_live_face_off_for_good(vm):
+    """Critic review 29 Nov: the minimum of the kept runs let one slow run (a face made while the
+    chat model wrote, or the cold first run after setup) skip 'gpu' for good: nothing else
+    qualified, the face was never set up again, and no later run could replace the reading."""
+    vm.state['free'] = 4.0
+    vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=0.7)  # cold first run
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # 1 run: not judged yet
+    for r in (1.3, 1.25):
+        vm.record_mode_measurement('avatarforcing', 'gpu', rtf=r)
+    assert vm.typical_rtf('avatarforcing', 'gpu') == 1.25  # median of 0.7, 1.25, 1.3
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'
+    assert vm.mode_measurement('avatarforcing', 'gpu')[1] == 0.7  # the minimum is kept as before
+
+
+def test_most_runs_slow_is_heard(vm):
+    vm.state['free'] = 4.0
+    for r in (0.7, 0.8, 1.3):
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
+    _probe_just_closed(vm)
+    assert vm.typical_rtf('avatarforcing', 'gpu') == 0.8
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'
+
+
+def test_a_slow_gpu_is_tried_again_once_an_hour_so_new_runs_can_replace_old_ones(vm, monkeypatch):
+    """Review of the typical-speed gate: without a way back the face was never run again, so its
+    slow readings could never be replaced."""
+    import time
+    vm.state['free'] = 4.0
+    for r in (0.7, 0.8, 0.75):
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
+    now = [1_000_000.0]
+    monkeypatch.setattr(time, 'time', lambda: now[0])
+    vm._speed_probes = {}
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # the probe opens
+    now[0] += 60
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # same window: setup's 2nd look
+    now[0] += vm_mod.SPEED_PROBE_WINDOW_S
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'  # window over
+    now[0] += vm_mod.SPEED_PROBE_EVERY_S
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # an hour on: again
 
 
 def test_no_cuda_is_heard_and_never_tries_a_mode(vm):

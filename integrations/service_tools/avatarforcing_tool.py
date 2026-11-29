@@ -395,7 +395,11 @@ def _record_last_run(port) -> None:
             return
         _measured_session['n'] = n
         peak = (st.get('cuda_peak_mb') or 0) / 1024.0 or None
-        rtf = (st.get('rate_fps') or 0) / STREAM_FPS or None
+        # A sidecar's first session runs cold (the warm session after setup, or a first reply:
+        # face detection, set_reference, first-run GPU work); its speed is not this machine's
+        # speed, and counted it pulled the live gate toward "heard" on every setup (review of the
+        # typical-speed gate, 29 Nov).  Its CUDA peak is still a real peak.
+        rtf = None if n == 1 else ((st.get('rate_fps') or 0) / STREAM_FPS or None)
         from .runtime_manager import runtime_tool_manager as rtm
         rtm.vram.record_mode_measurement(TOOL, mode, peak_gb=peak, rtf=rtf)
     except Exception as e:
