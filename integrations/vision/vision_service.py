@@ -1086,7 +1086,12 @@ class VisionService:
 
     def _describe_frame(
         self, user_id: str, frame_bytes: bytes,
-        prompt: str = 'describe what the user is doing in 20 words',
+        # The camera wording names no person.  Measured 2026-11-29 on the
+        # caption model the app runs: asked what "the user" is doing, it
+        # put a person into 12 of 26 pictures that show nobody, and gave 5
+        # of 9 portraits a "taking a selfie" nobody was doing; asked what it
+        # sees, it invented nobody and still named the person in all 9.
+        prompt: str = 'describe what you see in 20 words',
     ) -> Optional[str]:
         """Describe a frame using the active backend (MiniCPM or lightweight)."""
         if self._circuit_open:
