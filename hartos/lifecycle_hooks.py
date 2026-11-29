@@ -2918,15 +2918,25 @@ def sent_text(messages, call_id) -> Optional[str]:
 #: send message to user ...", "Message directed to @x agent, not sending to
 #: user", "... its delivery was not confirmed".
 SEND_DELIVERED_PREFIX = 'Message sent successfully to user'
+#: REUSE's copy's reply to a second send of the same text in the same
+#: request: it publishes nothing, because the person already got those words.
+#: Live 2026-11-30 04:25 IST (agent 351, Speech Flow 6): action 4's send was
+#: this repeat, the step found no receipt and GAVE_UP, and the turn's reply
+#: became the model's report about the turn.  On central a send whose POST
+#: got no answer in time keeps its mark too (post_agent_message says it may
+#: have arrived and must not be resent), so its repeat reads as delivered.
+SEND_REPEAT_DELIVERED_PREFIX = 'Message already sent successfully to user'
 
 
 def send_delivered(body) -> bool:
     """The send's result says the person got it: the tool's own success
-    reply and nothing else.  hartos-00's review of 476bbd5d8 (critical):
-    failure was judged by tool_reply_failed, which misses the tool's own
-    non-delivery replies, so a send that reached nobody completed the step
-    and "Failed to send message ..." was promoted as a verified success."""
-    return str(body or '').strip().startswith(SEND_DELIVERED_PREFIX)
+    reply, or its reply to a repeat of words they already got, and nothing
+    else.  hartos-00's review of 476bbd5d8 (critical): failure was judged by
+    tool_reply_failed, which misses the tool's own non-delivery replies, so a
+    send that reached nobody completed the step and "Failed to send message
+    ..." was promoted as a verified success."""
+    return str(body or '').strip().startswith(
+        (SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX))
 
 
 def delivered_text(messages, call_id, body) -> Optional[str]:

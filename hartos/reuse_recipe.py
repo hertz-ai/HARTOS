@@ -405,7 +405,7 @@ from hartos.lifecycle_hooks import (
     action_is_autonomous, action_named_tools, action_own_text,
     is_written_answer, ANSWER_KEYS, user_output_receipt,
     SEND_TOOL, send_is_ask, verdict_waits_on_person, send_delivered,
-    longest_answer,
+    SEND_REPEAT_DELIVERED_PREFIX, longest_answer,
     delivered_text, sent_text, window_asked, window_question, tool_call_names,
     recorded_answers,
     hand_goal_to_its_person,
@@ -1300,7 +1300,9 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
             unique_message_key in request_id_list_sent_intermediate[user_prompt]
     )
     if message_already_sent:
-        return f'Message already sent successfully to user with request_id: {original_request_id}'
+        # The person has these words: a delivery (lifecycle_hooks.send_delivered).
+        return (f'{SEND_REPEAT_DELIVERED_PREFIX} with request_id: '
+                f'{original_request_id}')
 
     # Use a lock to ensure thread safety when updating shared state
     with message_tracking_lock:

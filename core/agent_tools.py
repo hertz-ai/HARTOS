@@ -3962,7 +3962,9 @@ def build_core_tool_closures(ctx):
         # sent, 00:02:19 the send failed (WinError 10061), and the agent
         # waited on a question the user never saw.  Both
         # send_message_to_user1 copies return "Message sent successfully ..."
-        # or "Failed to send message ...".
+        # or "Failed to send message ..."; REUSE's also answers a repeat of
+        # words already sent this request "Message already sent successfully
+        # ..." (lifecycle_hooks.send_delivered reads both as delivered).
         result = send_message_to_user1(user_id, text, '', prompt_id)
         if isinstance(result, str) and result:
             return result
