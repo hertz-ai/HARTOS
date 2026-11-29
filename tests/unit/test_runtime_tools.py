@@ -723,11 +723,54 @@ class TestVoiceTranscription:
         resp = self._upload(client)
         assert resp.status_code == 200 and resp.get_json()['text'] == 'say ball'
 
-    def test_the_command_line_posts_the_field_the_route_reads(self):
-        src = open(os.path.join(os.path.dirname(__file__), '..', '..', 'hartos', 'hart_cli.py'),
-                   encoding='utf-8').read()
-        at = src.index("/api/voice/transcribe")
-        assert "files = {'audio':" in src[at - 400:at]
+    def _hart_voice_transcribe(self, client, tmp_path, transcribe_returns):
+        """`hart voice transcribe <wav>` run for real (click CliRunner), with
+        the request it puts on the wire replayed into the real route, so the
+        test sees what the route sees.  Nothing leaves the process."""
+        import requests
+        from urllib.parse import urlparse
+        from click.testing import CliRunner
+        from hartos.hart_cli import hart
+        wav = tmp_path / 'clip.wav'
+        wav.write_bytes(b'RIFF....WAVEfmt ' + b'\0' * 64)
+        seen = []
+
+        def replay(adapter, request, **kw):
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in ('content-length', 'host')}
+            r = client.open(urlparse(request.url).path, method=request.method,
+                            data=request.body, headers=headers)
+            seen.append((request.headers.get('Content-Type'), r.status_code))
+            resp = requests.Response()
+            resp.status_code, resp._content = r.status_code, r.get_data()
+            resp.headers['Content-Type'] = r.content_type
+            resp.url, resp.request = request.url, request
+            return resp
+
+        with patch('requests.adapters.HTTPAdapter.send', replay), \
+                patch('integrations.service_tools.whisper_tool.whisper_transcribe',
+                      return_value=json.dumps(transcribe_returns)) as heard:
+            run = CliRunner().invoke(hart, ['--server', 'http://127.0.0.1:9',
+                                            'voice', 'transcribe', str(wav)])
+        return run, heard, seen
+
+    def test_the_command_line_transcribes_a_file(self, client, tmp_path):
+        """Review of 34a3b7d12 (rv_stt3, F1): the upload went out labelled
+        application/json, the route answered 400, Whisper was never called
+        and the command exited 0.  Its only test read the source text."""
+        run, heard, seen = self._hart_voice_transcribe(
+            client, tmp_path, {'text': 'say ball', 'language': 'en'})
+        assert seen and seen[0][0].startswith('multipart/form-data'), seen
+        assert seen[0][1] == 200, seen
+        assert heard.called, 'the route never reached the transcriber'
+        assert run.exit_code == 0 and 'say ball' in run.output
+
+    def test_the_command_line_fails_when_the_transcriber_does(self, client, tmp_path):
+        run, heard, seen = self._hart_voice_transcribe(
+            client, tmp_path, {'error': 'whisper worker error: timed out',
+                               'transient': True})
+        assert seen[0][1] == 503
+        assert run.exit_code != 0 and 'whisper worker error' in run.output
 
 
 # ══════════════════════════════════════════════════════════════════
