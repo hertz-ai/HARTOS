@@ -645,28 +645,26 @@ def _register_defaults():
         ))
 
     if _kind == 'local':
-        # 0. Local Qwen3.5 0.8B — DRAFT tier first-responder for the
-        #    draft-first dispatcher. Its job is to emit an immediate standby
-        #    reply plus a JSON routing signal saying whether the request can
-        #    be handled locally or needs delegation to the 4B or the hive.
-        #    ~200-400ms on consumer GPUs. Its interactions flow through
-        #    WorldModelBridge.record_interaction so HevolveAI's continual
-        #    learner can distill expert→draft over time (the draft gets
-        #    better at knowing when to delegate vs answer directly).
+        # 0. Local DRAFT tier — first-responder for the draft-first
+        #    dispatcher. Its job is to emit an immediate standby reply plus a
+        #    JSON routing signal saying whether the request can be handled
+        #    locally or needs delegation to the expert or the hive. Its
+        #    interactions flow through WorldModelBridge.record_interaction so
+        #    HevolveAI's continual learner can distill expert→draft over time.
         #
-        #    The draft runs on port 8081 (vlm_caption) — NOT the main LLM
-        #    port 8080 where the 4B lives. Both servers stay resident so
-        #    draft-first pays real draft latency (~300ms) and normal chat
-        #    pays 4B latency (~700ms) without swapping. Nunba's
-        #    LlamaConfig.start_caption_server owns the 0.8B process and
-        #    main.py kicks it off during _deferred_platform_init.
+        #    It is served at get_local_draft_url(): the MAIN model's URL unless
+        #    HEVOLVE_DRAFT_LLM_URL names a separate draft.  It is never the 0.8B
+        #    on :8081 — that is the vision caption model only.  Owner design
+        #    (2026-11-29): a separate draft is 2B to half the main model and
+        #    only at >= 10 GB VRAM; under that the main model is the draft.
+        #    (The model_id below keeps its old name: it is a stored key.)
         from core.port_registry import get_local_llm_url, get_local_draft_url
         _local_url = get_local_llm_url()
         _draft_url = get_local_draft_url()
 
         model_registry.register(ModelBackend(
             model_id='qwen3.5-0.8b-draft',
-            display_name='Qwen3.5 0.8B (Draft)',
+            display_name='Draft tier (the main model unless a separate draft is set)',
             tier=ModelTier.DRAFT,
             config_list_entry={
                 'model': 'Qwen3.5-0.8B-Instruct',
