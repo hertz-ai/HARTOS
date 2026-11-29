@@ -435,7 +435,10 @@ class ModelLifecycleManager:
             try:
                 self._tick()
             except Exception as e:
-                logger.debug(f"Model lifecycle tick error: {e}")
+                # WARNING with the traceback: an error in phases 1-9 ends the tick before the
+                # process health check (phase 10) and the restart queue, so a crashed sidecar would
+                # go unseen; at debug it left no line in any log.
+                logger.warning(f"Model lifecycle tick error: {e}", exc_info=True)
 
     def _wd_heartbeat(self):
         """Send heartbeat to watchdog between potentially blocking phases."""
@@ -836,10 +839,23 @@ class ModelLifecycleManager:
         except Exception:
             logger.exception("_refresh_memory_state: swallowed Exception")
 
-        # Sync with RTM's actual process state
+        # Sync with RTM's actual process state.  A sidecar whose process has EXITED is left to the
+        # process health check (phase 10), which reports it, classifies the exit, releases its
+        # VRAM and catalog row and queues its restart.  Marking it unloaded here first made phase
+        # 10 skip it, with no line in any log (build #14: the face, ended with exit code 1, was
+        # never reported and its row stayed loaded, #58; review rv_58).  A process that is up but
+        # not serving its port is still recorded as unloaded here, now with a line.  Each tool on
+        # its own: one tool's error no longer ends the sync for the tools after it.
         try:
             from .runtime_manager import runtime_tool_manager, TOOL_CONFIGS
-            for tool_name in TOOL_CONFIGS:
+        except Exception:
+            logger.exception("_refresh_memory_state: RTM state unavailable")
+            TOOL_CONFIGS = {}
+        for tool_name in list(TOOL_CONFIGS):
+            try:
+                proc = runtime_tool_manager._processes.get(tool_name)
+                if proc is not None and proc.poll() is not None:
+                    continue  # exited: phase 10 reports and handles it
                 is_alive = runtime_tool_manager._is_server_alive(tool_name)
                 with self._lock:
                     state = self._models.get(tool_name)
@@ -848,8 +864,9 @@ class ModelLifecycleManager:
                         state.priority = ModelPriority.IDLE
                         state.vram_gb = 0.0
                         state.ram_gb = 0.0
-        except Exception:
-            logger.exception("_refresh_memory_state: swallowed Exception")
+                        logger.info(f"Lifecycle: '{tool_name}' is not serving; recorded as unloaded")
+            except Exception:
+                logger.exception(f"_refresh_memory_state: '{tool_name}' not synced")
 
     def _update_priorities(self):
         """Recalculate priority for every tracked model.
@@ -1220,10 +1237,16 @@ class ModelLifecycleManager:
         """
         dead_models = []
 
-        # Check RTM-managed sidecar processes
+        # Check RTM-managed sidecar processes.  Each tool is checked on its own: one tool's error
+        # used to end the scan for every tool after it, at debug level, so their deaths would go
+        # unseen with no line in any log.
         try:
             from .runtime_manager import runtime_tool_manager, TOOL_CONFIGS
-            for tool_name in TOOL_CONFIGS:
+        except Exception as e:
+            logger.warning(f"Health check RTM scan unavailable: {e}", exc_info=True)
+            TOOL_CONFIGS = {}
+        for tool_name in list(TOOL_CONFIGS):
+            try:
                 with self._lock:
                     state = self._models.get(tool_name)
                     if not state or state.device == ModelDevice.UNLOADED:
@@ -1243,8 +1266,8 @@ class ModelLifecycleManager:
                 else:
                     # No process object but state says loaded — stale state
                     dead_models.append((tool_name, None, 'orphan'))
-        except Exception as e:
-            logger.debug(f"Health check RTM scan error: {e}")
+            except Exception as e:
+                logger.warning(f"Health check RTM scan error on {tool_name}: {e}", exc_info=True)
 
         # Check LLM (llama.cpp) process — not managed by RTM
         try:
