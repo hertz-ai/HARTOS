@@ -310,14 +310,16 @@ class VisionService:
             from integrations.service_tools.model_orchestrator import get_orchestrator
             from integrations.vision.lightweight_backend import Qwen08BBackend
             if isinstance(self._vision_backend, Qwen08BBackend):
-                # The 0.8B caption server is its catalog row's (vlm-qwen08b), not this
-                # pipeline's: whoever starts the server writes the row (Nunba's VLMLoader
-                # through orch.load, or this backend's standalone launch).  This write said
-                # 'cpu' (requires_gpu is False: the backend loads nothing in-process) over
-                # orch.load's 'gpu', so the face's yield could not see the row
-                # (design face_pauses_captions_on_8gb, review rv_facecap item 1).
-                return
-            if self._vision_backend is not None:
+                # The 0.8B runs in its llama-server, on the GPU wherever CUDA is (-ngl 99),
+                # not in this process: requires_gpu (False) said 'cpu' over orch.load's 'gpu'
+                # and hid the row from the face's yield (design face_pauses_captions_on_8gb,
+                # review rv_facecap item 1).  The write stays: it is also what announces
+                # "I can see" to the page (capability_update).
+                from integrations.service_tools.vram_manager import vram_manager
+                device = ('gpu' if vram_manager.detect_gpu().get('cuda_available')
+                          else 'cpu')
+                model_name_for_catalog = self._vision_backend.name
+            elif self._vision_backend is not None:
                 device = 'gpu' if self._vision_backend.requires_gpu else 'cpu'
                 model_name_for_catalog = self._vision_backend.name
             else:

@@ -1311,21 +1311,8 @@ class Qwen08BBackend(VisionBackend):
             time.sleep(1)
             if self._is_serving():
                 logger.info(f"Qwen3.5-0.8B ready on port {self._port}")
-                self._note_standalone_loaded()
                 return True
         return False
-
-    def _note_standalone_loaded(self):
-        """A server this backend launched (standalone, no Nunba) is written to its
-        catalog row here, the one writer of the row on such a node: VisionService no
-        longer writes it (the row is the server's, not the camera pipeline's)."""
-        try:
-            from integrations.service_tools.model_orchestrator import get_orchestrator
-            from integrations.service_tools.vram_manager import vram_manager
-            device = 'gpu' if vram_manager.detect_gpu().get('cuda_available') else 'cpu'
-            get_orchestrator().notify_loaded('vlm', self.name, device=device)
-        except Exception as e:
-            logger.debug(f"Qwen3.5-0.8B: catalog not told of the standalone server: {e}")
 
     def stop(self):
         """Stop the 0.8B server THIS backend launched (standalone) to free GPU

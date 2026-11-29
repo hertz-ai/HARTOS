@@ -14,9 +14,10 @@ pauses it ("pause captions during face").  Design face_pauses_captions_on_8gb
     weights' 0.5), and keeps a row an earlier build persisted in step, leaving
     every other field as it is.  gpu_yields_to ['video_gen'] waits for the
     lifecycle to unload the row through its loader (design M5).
-  * VisionService no longer writes the row: it said 'cpu' over orch.load's 'gpu'
-    (Qwen08BBackend loads nothing in-process), hiding the row from the face's
-    yield.
+  * VisionService writes the row with the SERVER's placement: it said 'cpu'
+    (Qwen08BBackend loads nothing in-process) over orch.load's 'gpu', hiding the
+    row from the face's yield.  The write itself stays: it is what announces
+    "I can see" to the page (capability_update).
 """
 from unittest.mock import MagicMock, patch
 
@@ -91,11 +92,13 @@ def _start_with(backend):
     return orch
 
 
-def test_the_camera_pipeline_does_not_write_the_caption_servers_row():
+def test_the_camera_pipeline_writes_the_caption_row_where_its_server_runs():
     from integrations.vision.lightweight_backend import Qwen08BBackend
-    orch = _start_with(Qwen08BBackend(port=59993))
-    assert not orch.notify_loaded.called, (
-        "VisionService wrote vlm-qwen08b ('cpu') over the server's own placement")
+    for cuda, want in ((True, 'gpu'), (False, 'cpu')):
+        with patch('integrations.service_tools.vram_manager.vram_manager.detect_gpu',
+                   return_value={'cuda_available': cuda}):
+            orch = _start_with(Qwen08BBackend(port=59993))
+        orch.notify_loaded.assert_called_once_with('vlm', 'qwen08b', device=want)
 
 
 def test_any_other_backend_is_still_written_by_the_camera_pipeline():
