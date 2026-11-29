@@ -281,6 +281,9 @@ def generate(ctx, buf, session, t_req, sess=None):
         if buf.cancel.is_set():  # its viewers left while it waited for the GPU
             return
         LIVE["generating"] = buf
+        # Which session this is, for /health: a reply's in-use hold (avatarforcing_tool
+        # ._hold_while_streaming) counts only its own session, never another reply's face.
+        LIVE["generating_sid"] = sess.get("sid") if sess is not None else None
         if sess is not None:  # a reply: the avatar's face speaking its TTS audio, nobody on camera
             ref = face_reference(ctx, sess["image"]) if sess["image"] else ctx["ref"]
             audio, user_audio, user_frame, T = sess["audio"], np.zeros_like(sess["audio"]), None, sess["T"]
@@ -307,6 +310,7 @@ def generate(ctx, buf, session, t_req, sess=None):
         STATE["running"] = False
         if LIVE.get("generating") is buf:
             LIVE["generating"] = None
+            LIVE["generating_sid"] = None
         GPU_RUN.release()
 
 
@@ -476,7 +480,8 @@ def make_handler(ctx):
                 return
             path = self.path.split("?")[0]
             if path == "/health":
-                return self._json({"ok": True, "ready": bool(ctx.get("ready")), "running": STATE["running"]})
+                return self._json({"ok": True, "ready": bool(ctx.get("ready")), "running": STATE["running"],
+                                   "sid": LIVE.get("generating_sid") if STATE["running"] else None})
             if path == "/stats":
                 b = STATE["blocks"]
                 steady = [x for x in b if x["t"] > 0]
