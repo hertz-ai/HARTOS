@@ -286,10 +286,11 @@ def faster_whisper_model_size() -> str:
         # next worker life finds it: before 2026-11-29 this branch started no
         # fetch, and a node whose catalog picked a bigger size stayed on the
         # floor for good (the state _download_in_background exists to end).
-        logger.info("STT: the catalog's pick '%s' is not on disk; fetching "
-                    "it in the background, this worker stays on '%s'",
-                    size, floor)
-        _download_in_background(f'faster-whisper:{size}')
+        started = _download_in_background(f'faster-whisper:{size}')
+        logger.info("STT: the catalog's pick '%s' is not on disk; this worker "
+                    "stays on '%s'%s", size, floor,
+                    "; fetching the pick in the background" if started
+                    else " (the pick's fetch is running or waiting to retry)")
         return floor
     # The floor is fetched off the request path through the one background
     # fetch (#677: a size fetched inside the request window crashes the
