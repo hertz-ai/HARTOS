@@ -123,8 +123,8 @@ def test_the_switch_gives_the_gpu_and_keeps_a_real_device():
             'an inherited empty fence still hid the GPU the switch gave'
     with patch.dict(os.environ, {'HEVOLVE_ALLOW_CUDA': '1',
                                  'CUDA_VISIBLE_DEVICES': '-1'}, clear=False):
-        assert 'CUDA_VISIBLE_DEVICES' not in _env(), \
-            'an inherited fence still hid the GPU the switch gave'
+        assert _env()['CUDA_VISIBLE_DEVICES'] == '-1', \
+            "a person's own -1 was erased"
 
 
 def test_the_owners_shares():

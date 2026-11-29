@@ -125,3 +125,40 @@ def test_should_allow_gpu_follows_flag_even_in_active():
     assert gov.should_allow('gpu') is False
     # background disk/network heavy still backs off in active (politeness)
     assert gov.should_allow('disk_heavy') is False
+
+
+# ── the governor's GPU fence touches only its own value ─────────────────
+# Review of 39d09774a (rv_stt3 F1, measured): with '-1' as the governor's
+# value, a person's own CUDA_VISIBLE_DEVICES=-1 was popped at the first mode
+# switch, and every child then saw the GPU they had hidden.
+
+def _enforcer():
+    from core import resource_governor as rg
+    return rg.ResourceEnforcer.__new__(rg.ResourceEnforcer)
+
+
+def test_a_persons_own_minus_one_survives_the_governor():
+    import os
+    from unittest.mock import patch
+    e = _enforcer()
+    with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '-1'}, clear=False):
+        try:
+            e._enforce_gpu(0.75)
+        except Exception:
+            pass     # the VRAM budget part needs a live manager; not under test
+        assert os.environ.get('CUDA_VISIBLE_DEVICES') == '-1'
+
+
+def test_the_governor_lifts_the_fence_it_wrote():
+    import os
+    from unittest.mock import patch
+    e = _enforcer()
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop('CUDA_VISIBLE_DEVICES', None)
+        e._enforce_gpu(0)
+        assert os.environ.get('CUDA_VISIBLE_DEVICES') == ''
+        try:
+            e._enforce_gpu(0.75)
+        except Exception:
+            pass
+        assert 'CUDA_VISIBLE_DEVICES' not in os.environ
