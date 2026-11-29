@@ -414,10 +414,11 @@ def _gpu_given_up_to() -> Optional[str]:
     with none in this process, or no row, nothing is given up."""
     try:
         from . import model_orchestrator
+        from .model_catalog import get_catalog
         from .runtime_manager import TOOL_CONFIGS
         orch = getattr(model_orchestrator, '_orchestrator_instance', None)
         row_id = (TOOL_CONFIGS.get(TOOL) or {}).get('catalog_id')
-        entry = orch._catalog.get(row_id) if orch is not None and row_id else None
+        entry = get_catalog().get(row_id) if orch is not None and row_id else None
         holder = orch.gpu_yielded_to(entry) if entry is not None else None
         return holder.id if holder is not None else None
     except Exception as e:
@@ -444,10 +445,9 @@ def _tell_face_off(holder_id: str, user_id=None) -> None:
 
     def _send():
         try:
-            from . import model_orchestrator
+            from .model_catalog import get_catalog
             from integrations.agent_engine.liquid_ui_service import push_agent_ui
-            orch = getattr(model_orchestrator, '_orchestrator_instance', None)
-            row = orch._catalog.get(holder_id) if orch is not None else None
+            row = get_catalog().get(holder_id)
             push_agent_ui('system', {
                 'type': 'notification',
                 'title': 'Rerouting compute',

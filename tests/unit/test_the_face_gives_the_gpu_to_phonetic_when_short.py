@@ -56,6 +56,7 @@ def world(tmp_path, monkeypatch):
     orch._dispatch_load = load
     orch._dispatch_unload = unload
     monkeypatch.setattr(mo, '_orchestrator_instance', orch)
+    monkeypatch.setattr(mc, 'get_catalog', lambda: cat)  # the one catalog, as in production
     monkeypatch.setattr(mo.time, 'sleep', lambda s: None)  # _attempt_swap's settle wait
     notices = []
     lui = importlib.import_module('integrations.agent_engine.liquid_ui_service')
@@ -279,6 +280,41 @@ def test_the_face_comes_back_when_phonetic_has_been_idle_with_room(world):
     world['gpu']['free'] = 1.5
     world['mlm']._process_swap_queue()
     assert world['restarts'] == [('avatarforcing', 'gpu')] and list(world['mlm']._swap_queue) == []
+
+
+@pytest.fixture
+def turn():
+    """This thread as user u7's request; cleared after."""
+    from hartos.threadlocal import thread_local_data as tld
+    yield tld
+    tld.set_user_id(None)
+    tld.set_request_id(None)
+
+
+def test_the_rerouting_card_goes_to_the_person_whose_turn_made_the_load(world, turn):
+    """Review hartos-91 design_d9 finding 6: with no user_id the card goes to the node's single
+    owner, which is nobody on a node with more than one person.  The real path: the speech agent's
+    turn asks ensure_loaded_async, whose worker thread now carries the turn (review rv_face5)."""
+    import threading
+    _on(world, FACE)
+    world['gpu']['free'] = world['phon'].vram_gb - 0.5
+    turn.set_user_id('u7')
+    turn.set_request_id('r-u7')
+    world['orch'].ensure_loaded_async('phonetic', caller='test')
+    for t in threading.enumerate():
+        if t.name == 'ensure_loaded_phonetic':
+            t.join(timeout=30)
+    assert world['notices'] == [('Rerouting compute', 'u7')]
+
+
+def test_a_stale_thread_user_gets_no_card(world, turn):
+    """Review rv_face5: nothing clears a pooled thread's user; outside a request (no request id,
+    which the request teardown clears) the card goes to the owner rule, not to a past person."""
+    _on(world, FACE)
+    world['gpu']['free'] = world['phon'].vram_gb - 0.5
+    turn.set_user_id('u1')  # a chat this thread served earlier
+    world['orch'].load(PHON)
+    assert world['notices'] == [('Rerouting compute', None)]
 
 
 def test_a_face_mid_reply_is_never_swapped_out(world):

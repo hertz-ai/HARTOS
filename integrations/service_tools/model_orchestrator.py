@@ -253,8 +253,16 @@ class ModelOrchestrator:
             except Exception as e:
                 logger.error(f'ensure_loaded_async: worker crashed: {e}')
 
+        # As this thread's request (hartos.threadlocal.carry, the one way to hand work to a
+        # worker): a load a turn asks for knows whose turn it is, so a notice it sends (the
+        # "Rerouting compute" card) reaches that person (review rv_face5 of design_d9 finding 6).
+        try:
+            from hartos.threadlocal import thread_local_data
+            _target = thread_local_data.carry(_worker)
+        except Exception:
+            _target = _worker
         threading.Thread(
-            target=_worker, daemon=True,
+            target=_target, daemon=True,
             name=f'ensure_loaded_{model_type}',
         ).start()
 
@@ -451,6 +459,18 @@ class ModelOrchestrator:
                         f"back when {entry.id} has been idle")
         try:
             from integrations.agent_engine.liquid_ui_service import push_agent_ui
+            # The person whose turn made the load, when it runs as a turn: with no user_id the card
+            # goes to the node's single owner, which is nobody on a node with more than one person
+            # (liquid_ui_service.agent_ui_update; review hartos-91 design_d9 finding 6).
+            # Only inside a request: nothing clears a pooled thread's user, but the request
+            # teardown clears its request id (review rv_face5: a later admin load on a thread that
+            # served u1 sent u1 the card).
+            try:
+                from hartos.threadlocal import thread_local_data
+                uid = (thread_local_data.get_user_id()
+                       if thread_local_data.get_request_id() else None)
+            except Exception:
+                uid = None
             names = ', '.join(o.name or o.id for o in moved)
             push_agent_ui('system', {
                 'type': 'notification',
@@ -458,7 +478,7 @@ class ModelOrchestrator:
                 'message': (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
                             f'It comes back once that has been idle for a while.'),
                 'severity': 'info',
-            })
+            }, user_id=str(uid) if uid else None)
         except Exception:
             logger.exception(f"the rerouting notice for {entry.id} was not shown")
 
