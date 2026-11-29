@@ -22,10 +22,13 @@ logger = logging.getLogger('hevolve_social')
 # ─── Model Tier ───
 
 class ModelTier(Enum):
-    DRAFT = "draft"        # Tiny (< 1B) models — first-responder / classifier
-                           # only. Always local. Used by draft-first dispatcher
-                           # to emit a standby reply + routing signal before
-                           # waking a heavier model.
+    DRAFT = "draft"        # First-responder / classifier tier. Always local.
+                           # Used by draft-first dispatcher to emit a standby
+                           # reply + routing signal before waking a heavier
+                           # model. Served at get_local_draft_url(): the main
+                           # model unless a separate draft (2B to half the
+                           # main, >= 10 GB VRAM) is set; never the 0.8B,
+                           # which is vision captioning only (owner 11-29).
     FAST = "fast"          # Hive compute / local models / ultrafast
     BALANCED = "balanced"  # Mid-tier API or learning models
     EXPERT = "expert"      # GPT-4, Claude, DeepSeek — slower, higher quality
@@ -612,8 +615,10 @@ def _register_defaults():
              HEVOLVE_LLM_ENDPOINT_URL / HEVOLVE_LLM_MODEL_NAME /
              HEVOLVE_LLM_API_KEY (Nunba's key vault exports exactly that) and
              nowhere else.
-      local  the node's own llama-server(s): the 0.8B draft when a draft
-             server listens, and the 4B main model.
+      local  the node's own llama-server: the main model, which also serves
+             the draft tier unless a separate draft server is set
+             (HEVOLVE_DRAFT_LLM_URL).  The 0.8B caption server is not a chat
+             model.
 
     claude-code (the copilot's subscription, the frontier tier) and the
     non-LLM media backends register in both kinds.
