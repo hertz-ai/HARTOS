@@ -456,7 +456,8 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
         # size, so the next request for the same size reuses this model
         # instead of re-running the failing CUDA load on every 2 s interim
         # window; the worker's idle restart (5 min) is when CUDA gets tried
-        # again.  A missing cuBLAS DLL does NOT land here -- ctranslate2
+        # again (where this process decodes itself, _stt_call, only an app
+        # restart does).  A missing cuBLAS DLL does NOT land here -- ctranslate2
         # loads cuBLAS at the first encode, so that one surfaces in
         # _decode_on_faster_whisper.
         logger.warning(
@@ -2172,7 +2173,8 @@ def unload_whisper():
     globals below is what frees it.  The size decided for the in-process
     model is not reset here: it holds until the app restarts.
     """
-    # 1. Stop the worker subprocess — this is the real VRAM release.
+    # 1. Stop the worker subprocess — the real VRAM release while a worker
+    #    holds the model (where this process holds it, step 2 is).
     try:
         _stt_tool.stop()
     except Exception as e:
@@ -3643,7 +3645,8 @@ class WhisperTool:
 #
 # The STT worker has no upfront load — each transcribe call lazy-
 # initializes the appropriate engine (faster-whisper / sherpa / legacy)
-# inside the subprocess. `_load` is a no-op; `_synthesize` dispatches
+# inside the subprocess (or in the parent, where no worker could be
+# started: _stt_call). `_load` is a no-op; `_synthesize` dispatches
 # on the request op so one worker handles transcribe + detect_language.
 
 def _load():
