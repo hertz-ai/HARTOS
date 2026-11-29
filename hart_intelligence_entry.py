@@ -13345,6 +13345,7 @@ def _chat_view():
             resume_build_input[_ak] = {'input': _build_input, 'label': _agent_label}
             _build_text, _build_how = _build_turn_input(
                 _build_input, prompt, user_id, prompt_id)
+            _resumed = _build_how.get('text_is_the_persons') is False
             response = recipe(user_id, _build_text, prompt_id, file_id, request_id,
                               **_build_how)
             if response in ('Agent Created Successfully',
@@ -13372,10 +13373,14 @@ def _chat_view():
             # A build that stopped or asked this person says so in its own
             # words; anything else answered its own input, not this person,
             # so they are told plainly where their agent stands (the one
-            # reply rule, shared with Phase 2: _resumed_build_reply).
+            # reply rule, shared with Phase 2: _resumed_build_reply).  A turn
+            # whose words answered a held step gets the build's own reply, as
+            # in Phase 2: the notice would say their message was not used
+            # (review of 091e56422, probe p3).
             return _chat_reply(
                 user_id, request_id,
-                _resumed_build_reply(response, user_id, prompt_id, _agent_label),
+                _resumed_build_reply(response, user_id, prompt_id, _agent_label)
+                if _resumed else response,
                 intent=['FINAL_ANSWER'],
                 req_token_count=0, res_token_count=0, history_request_id=[],
                 Agent_status='Creation Mode', prompt_id=prompt_id,

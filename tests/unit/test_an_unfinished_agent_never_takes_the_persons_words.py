@@ -354,6 +354,25 @@ class TestTheReuseRouteGivesAHeldStepThePersonsAnswer:
         assert ns['resume_build_input'][f'u1_{_PID}'] == {
             'input': _GOAL, 'label': f'"{_LABEL}"'}
 
+    def test_an_answer_the_build_took_is_never_called_unused(self):
+        """FAILS BEFORE THE FIX (review of 091e56422, rv_held finding 1, probe
+        p3).  The held step took the person's words, the build went on and
+        stopped unfinished without holding again, and the person read
+        "Messages you send before it is finished are not given to it" about
+        the message it had just used.  Phase 2 shows the build's own reply
+        then; so does this block."""
+        held = iter([True])     # held before the build ran, not after it
+        calls = []
+        ns = _names(_BUILD_CHATTER, calls,
+                    build_holds_a_step_for_the_person=lambda uid, pid: next(held, False),
+                    _flow_recipe_exists=lambda pid: False,
+                    created_json=_speech_config())
+        exec(_unfinished_agent_block(), ns)
+        text, payload = ns['_unfinished_turn']()
+        assert _build_text(calls[0]) == _TURN, calls
+        assert text == _BUILD_CHATTER, text
+        assert payload['Agent_status'] == 'Creation Mode'
+
 
 # ── Phase 2: the second message (probe c2a) and the creator's own turns ────
 
