@@ -1831,6 +1831,17 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
     tail_chars = target_chars // 2
     head_chars = target_chars - tail_chars
     keep = must_keep_head(text, msg.get('role'))
+    lead = report_lead(text, msg.get('role')) if keep else 0
+    if lead:
+        # "<verdict>\n\n<order>": the order's marker and the user's words
+        # stay whole, the verdict ahead of them is cut like any other text.
+        if callable(marker):
+            marker = marker(text)
+        new_text = _report_led_cut(text, lead, keep, target_chars, marker)
+        if len(new_text) >= len(text):
+            return msg, 0
+        return (_msg_with_text(msg, new_text),
+                len(text) - len(new_text) + len(marker))
     if keep > head_chars:
         # The words stay whole even past target_chars: a request over its
         # budget is reported by the caller; a request without the user's
@@ -1857,6 +1868,15 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
     # newest order a merged turn carries (keep_head_cut).
     new_text = (keep_head_cut(text, head_chars, tail_chars, marker) if keep
                 else _middle_cut(text, head_chars, tail_chars, marker))
+    return _msg_with_text(msg, new_text), len(text) - len(new_text) + len(marker)
+
+
+def _msg_with_text(msg: dict, new_text: str) -> dict:
+    """``msg`` with its text replaced by ``new_text``.  Multimodal-aware:
+    the text parts become ONE part holding the new text (they were joined
+    to measure it; keeping the later ones too would send their text twice),
+    image parts are kept."""
+    new_msg = dict(msg)
     if isinstance(new_msg.get('content'), list):
         new_parts = []
         replaced = False
@@ -1872,7 +1892,7 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
         new_msg['content'] = new_parts
     else:
         new_msg['content'] = new_text
-    return new_msg, len(text) - len(new_text) + len(marker)
+    return new_msg
 
 
 # ─── Pointers to what the trim elides ───────────────────────────────────
@@ -2215,6 +2235,50 @@ def reports_in(text) -> list:
             r'\{\s*"status"\s*:\s*"completed"(?:(?!' + order + r').)*?\}'
             r'(?=\s*' + order + r')', re.S)
     return [m.span() for m in _REPORT_RE.finditer(text)]
+
+
+def report_lead(text, role='user') -> int:
+    """How many leading characters of a dispatch turn are a finished
+    action's report sent ahead of the next order (reuse sends
+    "<verdict>\\n\\n<order>" as one turn): the index where that order
+    starts, or 0 when the turn does not open with a report.
+
+    must_keep_head keeps a turn whole up to its order's step list, which
+    for such a turn put the whole verdict inside the part no cut may take.
+    Review of e1af4b8f0 (rv_br5, probe_trim4, build #12's shape): a
+    2,747-character verdict stayed whole at 700 and 1,000 tokens of room,
+    the request ended at 1,551 tokens against budgets of 905 and 1,205,
+    and the system prompt was cut from 880 to 278 characters to pay for
+    it.  The order's marker and the user's words are what a turn cannot
+    lose; a report is text, and is cut from its end."""
+    if role != 'user' or not isinstance(text, str):
+        return 0
+    spans = reports_in(text)
+    if not spans or text[:spans[0][0]].strip():
+        return 0
+    from core.constants import ACTION_DISPATCH_PREFIX
+    at = text.find(ACTION_DISPATCH_PREFIX, spans[0][1])
+    return at if at > 0 and not text[spans[0][1]:at].strip() else 0
+
+
+def _report_led_cut(text: str, lead: int, keep: int, target_chars: int,
+                    marker: str) -> str:
+    """Cut a turn that opens with a report (report_lead): the order's
+    marker and words (``text[lead:keep]``) whole, and the room that is left
+    shared between the report ahead of them, kept from its start where its
+    first items are, and what follows the order (keep_head_cut).  A share
+    one side does not need goes to the other."""
+    report, body = text[:lead], text[lead:]
+    body_keep = keep - lead
+    room = max(0, target_chars - body_keep)
+    tail_want = len(body) - body_keep
+    report_room = min(len(report), max(room // 2, room - tail_want))
+    tail_room = min(tail_want, room - report_room)
+    new_report = (report if report_room >= len(report)
+                  else _middle_cut(report, report_room, 0, marker))
+    new_body = (body if tail_room >= tail_want
+                else keep_head_cut(body, body_keep, tail_room, marker))
+    return new_report + new_body
 
 
 def report_message_chars(report: str) -> int:
@@ -2787,12 +2851,52 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
     # 1795917913): action 1's verdict held 12 BBC headlines with links,
     # the combine step's request had lost that turn, and the reply was
     # three Verge stories.  Such a turn is cut like any other message the
-    # drop keeps (it joins the candidates below), never removed.
+    # drop keeps (it joins the candidates below).
+    #
+    # NEWEST FIRST, AS MANY AS FIT, AND ONLY THOSE THAT SAY SOMETHING.
+    # Keeping every such turn (e1af4b8f0) sent long runs over the budget:
+    # review by rv_br5 (probe_trim4), 6 actions with 600-character verdicts
+    # ended at 2,310 tokens against 805 and 1,405, 20 actions at 7,209,
+    # where the parent fitted 12 runs of 12; a bare "done" verdict was
+    # kept too.  So a report turn stays while its smallest form (its
+    # order's marker and words, and the cut's floor of its report) still
+    # fits beside the smallest form of what must stay anyway; the system
+    # prompt counts whole, it is never cut to make room for a report.
     carriers = [m for m in messages[start:]
                 if not m.get('tool_calls') and (m.get('role') or '') != 'tool'
                 and reports_in(_content_to_text(m.get('content')))]
-    must_stay = protected + messages[-1:] + [
-        m for m in carriers if not any(m is p for p in protected)]
+
+    def _smallest(m):
+        text = _content_to_text(m.get('content'))
+        keep = must_keep_head(text, m.get('role'))
+        head = text[report_lead(text, m.get('role')):keep] if keep else ''
+        # The cut leaves the head, its 64-token floor and its own mark.
+        return min(count_tokens_for_messages([m], model),
+                   count_tokens_for_messages(
+                       [{'role': m.get('role') or 'user', 'content': head}],
+                       model) + 64 + _pointer_tokens
+                   + count_tokens_for_text(WIRE_TRIM_MARKER, model))
+
+    base = []
+    for m in protected + messages[-1:]:
+        if not any(m is b for b in base):
+            base.append(m)
+    carrier_room = budget - sum(_smallest(m) for m in base) - (
+        count_tokens_for_messages(messages[:1], model) if has_system else 0)
+    kept_carriers = []
+    for m in reversed(carriers):
+        if any(m is b for b in base):
+            continue
+        text = _content_to_text(m.get('content'))
+        if not any(report_message_chars(text[s:e])
+                   for s, e in reports_in(text)):
+            continue   # a bare "done": nothing a later step reads
+        cost = _smallest(m)
+        if cost > carrier_room:
+            break      # this one and every older one give way
+        kept_carriers.append(m)
+        carrier_room -= cost
+    must_stay = protected + messages[-1:] + kept_carriers
     while True:
         # Leftmost message that is not the system prompt, not protected and
         # not the newest message -- the same "keep system + newest" floor --
@@ -2913,9 +3017,19 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
     # 01:59, request 1795897741 row 9: 4,352 characters of reports and
     # steps gone, 902 of a 3,452-character feed kept, and the combine step
     # invented its stories).  The result is still read back by its pointer.
+    #
+    # A REPORT TURN THE DROP KEPT IS CUT WITH THE PROTECTED, NOT BEFORE
+    # THEM.  As an unprotected candidate it went to its floor first, while
+    # the first action's saved steps and the raw results stood whole, and
+    # the report it was kept for was gone (measured on build #12's shape
+    # after the review of e1af4b8f0).
     def _cut_order(m):
-        is_protected = any(m is p for p in protected)
-        return (is_protected, is_protected and not _reported(m),
+        held = (any(m is p for p in protected)
+                or any(m is c for c in kept_carriers))
+        # The newest message last among them: it holds the newest report
+        # and the order now running, and at equal size the older report
+        # turns give way first (the candidates stand oldest first).
+        return (held, held and not _reported(m), m is messages[-1],
                 -count_tokens_for_messages([m], model))
 
     cut_log = []  # (index, the message before its cut, characters cut)

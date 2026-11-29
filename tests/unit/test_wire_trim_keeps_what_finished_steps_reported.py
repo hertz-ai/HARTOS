@@ -33,6 +33,8 @@ import json
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 import core.llm_outbound_logger as lol  # noqa: E402
@@ -381,4 +383,114 @@ def test_a_report_in_a_turn_of_its_own_is_not_dropped(monkeypatch):
         "action 1's report left the request")
     assert VERGE[0][0] in sent
     assert A3_HEAD in sent
+    assert est_after <= got
+
+
+# ── review of e1af4b8f0 (rv_br5, probe_trim4): the request still has to fit ──
+
+_BBC26 = [(f'BBC story {i:02d} about events in the world today',
+           f'https://www.bbc.co.uk/news/articles/c{i:02d}xq3qq9rno')
+          for i in range(1, 27)]
+_R1_LONG = _report(1, 'Fetch BBC RSS feed and parse headlines', _BBC26)
+
+
+def _build12():
+    """Build #12's shape with the verdict it really had: 26 items, about
+    2.7 kB, in a turn of its own ahead of action 2's order."""
+    msgs = _own_turns()
+    msgs[1] = {**msgs[1], 'content': A1}
+    msgs[4] = {**msgs[4], 'content': _R1_LONG + '\n\n' + A2}
+    return msgs
+
+
+def _room(msgs, tokens):
+    return _need(msgs[:1]) + tokens
+
+
+@pytest.mark.parametrize('room', [700, 1000])
+def test_a_long_report_in_its_own_turn_still_fits_the_window(room, monkeypatch):
+    """At 700 and 1,000 tokens of room the request ended at 1,551 tokens:
+    the whole verdict sat inside the part of its turn no cut may take."""
+    msgs = _build12()
+    system_before = msgs[0]['content']
+    out, est_after, got = _trim(msgs, _room(msgs, room), monkeypatch)
+    assert est_after <= got, f'{est_after} tokens sent against {got}'
+    sent = '\n'.join(_text(m) for m in out)
+    assert A2_HEAD in sent and A3_HEAD in sent, 'an order was cut'
+    assert _text(out[0]) == system_before, 'the system prompt paid for a report'
+
+
+def test_a_long_report_keeps_its_first_items_when_it_is_cut(monkeypatch):
+    msgs = _build12()
+    out, est_after, got = _trim(msgs, _room(msgs, 1000), monkeypatch)
+    sent = '\n'.join(_text(m) for m in out)
+    assert _BBC26[0][0] in sent and _BBC26[0][1] in sent, (
+        "action 1's report left the request whole")
+    assert VERGE[0][0] in sent
+    assert est_after <= got
+
+
+def test_a_report_ahead_of_an_order_is_not_part_of_the_protected_head():
+    turn = _R1_LONG + '\n\n' + A2
+    assert lol.report_lead(turn) == turn.index(A2_HEAD)
+    # Where the order leads the turn there is no report ahead of it.
+    assert lol.report_lead(A1 + '\n\n' + R1 + '\n\n' + A2) == 0
+    assert lol.report_lead('some words\n\n' + turn) == 0
+    assert lol.report_lead(turn, role='system') == 0
+
+
+def test_cutting_a_report_led_turn_keeps_the_order_and_the_words_whole():
+    turn = {'role': 'user', 'name': 'StatusVerifier',
+            'content': _R1_LONG + '\n\n' + A2}
+    cut, n = lol._truncate_msg_content(turn, 600, '[cut]',
+                                       lambda c: str(c or ''))
+    assert n > 0
+    assert A2_HEAD in cut['content']
+    assert cut['content'].startswith(_R1_LONG[:100])
+    assert len(cut['content']) < len(turn['content'])
+
+
+def _long_run(n, verdict_chars):
+    """A REUSE run of ``n`` actions: each a report turn with the next
+    order, a call and a raw result."""
+    msgs = [_system(), {'role': 'user', 'name': 'User', 'content': A1}]
+    for i in range(1, n + 1):
+        msgs += [_call(f'c{i}'),
+                 {'role': 'tool', 'tool_call_id': f'c{i}', 'content': _feed()}]
+        verdict = json.dumps({'status': 'completed', 'action_id': i,
+                              'message': (f'item {i}; ' * verdict_chars)[:verdict_chars]})
+        head, order = _order(i + 1, f'step {i + 1} of the run')
+        msgs.append({'role': 'user', 'name': 'StatusVerifier',
+                     'content': verdict + '\n\n' + order})
+    return msgs, head
+
+
+@pytest.mark.parametrize('n,chars,room', [(6, 600, 600), (6, 600, 1200),
+                                          (12, 600, 600), (20, 600, 600),
+                                          (20, 40, 600), (20, 600, 1200)])
+def test_a_long_run_still_fits_the_window(n, chars, room, monkeypatch):
+    """Every old report turn was kept whole: 6 actions with 600-character
+    verdicts ended at 2,310 tokens against 805, 20 actions at 7,209."""
+    msgs, newest_head = _long_run(n, chars)
+    out, est_after, got = _trim(msgs, _room(msgs, room), monkeypatch)
+    assert est_after <= got, f'{est_after} tokens sent against {got}'
+    assert newest_head in '\n'.join(_text(m) for m in out)
+
+
+def test_the_newest_reports_are_the_ones_kept(monkeypatch):
+    msgs, _ = _long_run(12, 600)
+    out, _, _ = _trim(msgs, _room(msgs, 1200), monkeypatch)
+    sent = '\n'.join(_text(m) for m in out)
+    assert 'item 12; ' in sent
+    assert 'item 1; ' not in sent
+
+
+def test_a_report_that_says_nothing_does_not_hold_its_turn(monkeypatch):
+    msgs = _own_turns()
+    msgs[4] = {**msgs[4], 'content': BARE.replace('"action_id": 2', '"action_id": 1')
+               + '\n\n' + A2}
+    whole = [msgs[0], {**msgs[1], 'content': A1}, msgs[7]]
+    out, est_after, got = _trim(msgs, _need(whole) + 64 + 100, monkeypatch)
+    assert not any(A2_HEAD in _text(m) for m in out), (
+        'a turn whose verdict said only "done" was kept')
     assert est_after <= got
