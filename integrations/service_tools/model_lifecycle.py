@@ -1824,6 +1824,44 @@ class ModelLifecycleManager:
             else:
                 restart_mode = old_device      # Same mode as before
 
+            # A model with measured modes (vram_manager.MODE_LADDER) is not put back on the
+            # generic downgrade: an OOM-class exit restarted avatarforcing in 'cpu_offload'
+            # (0.40x real time on the measuring laptop), and every live reply after it stalled
+            # with its face (critic review, 29 Nov).  For such a model:
+            #   * an OOM-class exit: no restart.  The measured pick right after it may be the
+            #     mode that just ran out, and a successful start resets crash_count, so it would
+            #     restart without end beside the LLM (review rv2).  Its next use starts it
+            #     through its setup, whose back-off bounds the tries;
+            #   * any other exit: the mode its own start would get now (the pick setup_tool and
+            #     start_tool make); 'cpu_only' is no mode it runs in, so no restart;
+            #   * a pick that cannot be read: no restart, never the old guess.
+            skip = None
+            ladder = False
+            if name != 'llm':
+                try:
+                    from .vram_manager import MODE_LADDER
+                    ladder = name in MODE_LADDER
+                except Exception:
+                    ladder = False
+            if ladder:
+                try:
+                    from .runtime_manager import TOOL_CONFIGS, runtime_tool_manager
+                    if downgrade:
+                        skip = "it ran out of memory"
+                    else:
+                        restart_mode = runtime_tool_manager.vram.suggest_offload_mode(
+                            name, need=(TOOL_CONFIGS.get(name) or {}).get('offload_need'))
+                        if restart_mode == 'cpu_only':
+                            skip = "no mode of it fits or runs fast enough here now"
+                except Exception as e:
+                    skip = f"its mode could not be chosen ({type(e).__name__}: {e})"
+            if skip:
+                logger.warning(f"Not restarting {name}: {skip}; its next use starts it")
+                with self._lock:
+                    self._restart_pending.pop(name, None)
+                self._emit_event('model.restart_skipped', {'model': name, 'reason': skip})
+                continue
+
             logger.info(f"Restarting {name} in {restart_mode} mode"
                         f" (was {old_device}, downgrade={downgrade})")
 

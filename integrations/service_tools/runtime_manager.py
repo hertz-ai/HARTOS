@@ -56,7 +56,7 @@ from typing import Dict, Optional
 from core.subprocess_safe import run_bounded
 
 from .model_storage import ModelStorageManager, NpmSetupFailed, model_storage
-from .vram_manager import VRAMManager, vram_manager
+from .vram_manager import MODE_LADDER, VRAMManager, vram_manager
 from .registry import service_tool_registry
 
 logger = logging.getLogger(__name__)
@@ -1131,6 +1131,15 @@ class RuntimeToolManager:
         # every tool in VRAM_BUDGETS.  A mode the advisor picked has already
         # been budget-checked at its own threshold; re-checking it against a
         # floor it is defined to be under is the wrong question.
+        # A model with measured modes (MODE_LADDER: CUDA-only engines) is picked 'cpu_only' when
+        # nothing it runs in fits now, and its server refuses that mode (avatarforcing_server exits
+        # 3 before announcing a port), so refuse it here, before spawning (review rv_face4).
+        if offload_mode == 'cpu_only' and tool_name in MODE_LADDER:
+            free_gb = self.vram.get_free_vram()
+            why = (f'no mode of {tool_name} can run on this machine right now: each needs CUDA, '
+                   f'room on the GPU and the speed its use asks for (GPU free {free_gb:.1f} GB)')
+            logger.info(f"Not starting {tool_name}: {why}")
+            return {'error': why, 'oom': True}
         if offload_mode == 'gpu' and not self.vram.can_fit(tool_name):
             free_gb = self.vram.get_free_vram()
             logger.warning(

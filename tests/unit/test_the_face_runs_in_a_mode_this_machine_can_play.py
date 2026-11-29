@@ -146,7 +146,8 @@ def test_a_gpu_face_the_ladder_picks_is_one_the_start_lets_run(vm, free):
     for need in ('live', 'async'):
         picked = vm.suggest_offload_mode('avatarforcing', need=need)
         assert picked != 'gpu' or vm.can_fit('avatarforcing'), (need, free, picked)
-        assert (picked == 'gpu') == (free >= 1.0), (need, free, picked)  # this laptop: fast gpu
+        floor = vm.get_effective_budget('avatarforcing')[0]  # can_fit's min_vram
+        assert (picked == 'gpu') == (free >= floor), (need, free, picked)  # this laptop: fast gpu
 
 
 def test_a_measured_peak_over_the_budget_still_decides(vm):

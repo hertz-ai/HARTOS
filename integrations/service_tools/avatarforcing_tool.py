@@ -349,6 +349,7 @@ def _room_report(rtm) -> str:
         cuda = bool((rtm.vram.detect_gpu() or {}).get('cuda_available'))
         mode = rtm.vram.suggest_offload_mode(TOOL, need='live')
         read = rtm.vram.get_free_vram()
+        floor = rtm.vram.mode_need_gb(TOOL, 'gpu')
     except Exception as e:
         return f"the GPU check failed ({type(e).__name__}: {e})"
     if getattr(rtm.vram, '_gpu_info', None) is None:
@@ -357,8 +358,9 @@ def _room_report(rtm) -> str:
         taken = getattr(rtm.vram, '_gpu_info_ts', 0) or 0
         age = f"read {time.monotonic() - taken:.0f} s ago" if taken else "age unknown"
         free = f"free {read} GB ({age})"
+    need = f"; a gpu start needs {floor:.2f} GB free" if floor else ""
     return (f"cuda={cuda}, live mode answer {mode!r} (a live face needs gpu or a mode measured at "
-            f"real time here), {free}")
+            f"real time here{need}), {free}")
 
 
 #: The engine placement a sidecar reports in /stats -> the mode it is (vram_manager.MODE_LADDER).
