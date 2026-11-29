@@ -144,13 +144,21 @@ def agent_account(record):
     return str(record.get('adopted_by') or record.get('creator_user_id') or '')
 
 
+def record_made_private(record):
+    """True when an agent record (already read) says its creator made it private: ``is_public``
+    False.  The record-level half of made_private, for a caller that holds the record (peer_reuse's
+    export gate)."""
+    return isinstance(record, dict) and record.get('is_public') is False
+
+
 def made_private(prompts_dir, prompt_id):
     """True when agent ``prompt_id``'s record on this node says its creator
     made it private (``is_public`` False, written by hart_intelligence_entry
     _stamp_agent_public from Nunba's create form).  A record that names no
     choice, a record this node does not hold, or one that cannot be read is
     not private: it is shared as before.  The one rule wherever an agent is
-    offered beyond its creator (sync_engine._agent_gate)."""
+    offered beyond its creator (sync_engine._agent_gate; peer_reuse.export_allowed
+    and build_agent_directory; the A2A agent card)."""
     if prompt_id in (None, ''):
         return False
     try:
@@ -159,4 +167,4 @@ def made_private(prompts_dir, prompt_id):
             record = json.load(f)
     except (OSError, ValueError):
         return False
-    return isinstance(record, dict) and record.get('is_public') is False
+    return record_made_private(record)

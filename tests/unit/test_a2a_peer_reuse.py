@@ -126,6 +126,7 @@ class TwoNodeHarness:
         app = Flask('node_a')
         server = A2AProtocolServer(app, PEER_URL)
         server.setup_routes()
+        self.server = server
         self.client = app.test_client()
 
         # get_recipe_prompts_dir resolves per-node: A inside a request,
@@ -243,6 +244,94 @@ class TestDiscoverAndPull:
                 f'{PEER_URL}/a2a/agents', timeout=1)
             assert listing.json()['agents'] == []
         assert not os.listdir(harness.b_dir)
+
+    @pytest.mark.parametrize('goal_linked', [False, True])
+    def test_creator_made_private_beats_broadcast_and_goal_link(
+            self, harness, goal_linked):
+        """The creator's private choice (is_public False, Nunba's create
+        form) is served to no peer and listed to none, even when the plan
+        model wrote broadcast_agent 'yes' or a hive goal links the agent
+        (review rv_1128e of e2ac6facc)."""
+        path = os.path.join(harness.a_dir, f'{PEER_PID}.json')
+        with open(path, encoding='utf-8') as f:
+            pdef = json.load(f)
+        pdef.update(broadcast_agent='yes', is_public=False)
+        with open(path, 'w', encoding='utf-8', newline='') as f:
+            f.write(json.dumps(pdef))
+        goals = dict(A_GOAL_MAP) if goal_linked else {}
+        with patch.object(peer_reuse, 'local_goal_identity_by_prompt_id',
+                          lambda: goals):
+            resp = harness.routed_get(
+                f'{PEER_URL}/a2a/{PEER_PID}_0/recipe', timeout=1)
+            assert resp.status_code == 403
+            listing = harness.routed_get(
+                f'{PEER_URL}/a2a/agents', timeout=1)
+            assert listing.json()['agents'] == []
+            assert peer_reuse.pull_recipe(PEER_URL, f'{PEER_PID}_0') is False
+        assert not os.listdir(harness.b_dir)
+
+    @staticmethod
+    def _set_record(harness, **fields):
+        path = os.path.join(harness.a_dir, f'{PEER_PID}.json')
+        with open(path, encoding='utf-8') as f:
+            pdef = json.load(f)
+        for k, v in fields.items():
+            if v is None:
+                pdef.pop(k, None)
+            else:
+                pdef[k] = v
+        with open(path, 'w', encoding='utf-8', newline='') as f:
+            f.write(json.dumps(pdef))
+
+    def test_a_private_agent_s_card_and_run_are_refused(self, harness):
+        """The agent card carries persona and recipe steps and /a2a/ is open
+        to the LAN: a private agent's card answers as an unknown agent's,
+        and message/send neither admits nor runs it (review rv_priv)."""
+        ran = []
+
+        async def executor(text, ctx):
+            ran.append(text)
+            return {'role': 'model', 'parts': [{'text': 'ran'}]}
+
+        agent_id = f'{PEER_PID}_0'
+        harness.server.register_agent(agent_id, 'Growth', 'd', [{'id': 's'}], executor)
+        card_url = f'{PEER_URL}/a2a/{agent_id}/.well-known/agent.json'
+        self._set_record(harness, broadcast_agent='yes')
+        assert harness.routed_get(card_url, timeout=1).status_code == 200
+        self._set_record(harness, is_public=False)
+        resp = harness.routed_get(card_url, timeout=1)
+        assert resp.status_code == 404
+        assert 'Growth' not in json.dumps(resp.json())
+        sent = harness.routed_post(
+            f'{PEER_URL}/a2a/{agent_id}/jsonrpc', timeout=1,
+            json={'method': 'message/send', 'id': '1', 'params': {
+                'message': {'parts': [{'kind': 'text', 'text': 'x'}]}}})
+        assert sent.status_code == 403
+        assert ran == []
+
+    def test_an_agent_that_names_no_choice_is_still_shared(self, harness):
+        """Every broadcast record so far names no is_public at all: it is
+        public, exactly as before the private gate."""
+        self._set_record(harness, broadcast_agent='yes', is_public=None)
+        with patch.object(peer_reuse, 'local_goal_identity_by_prompt_id',
+                          lambda: {}):
+            listing = harness.routed_get(
+                f'{PEER_URL}/a2a/agents', timeout=1)
+            assert [a['agent_id'] for a in listing.json()['agents']] == [
+                f'{PEER_PID}_0']
+            assert peer_reuse.pull_recipe(PEER_URL, f'{PEER_PID}_0') is True
+
+    def test_the_same_agent_made_public_is_still_shared(self, harness):
+        """The private gate refuses only is_public False: the creator's
+        public choice with broadcast_agent 'yes' is served as before."""
+        self._set_record(harness, broadcast_agent='yes', is_public=True)
+        with patch.object(peer_reuse, 'local_goal_identity_by_prompt_id',
+                          lambda: {}):
+            listing = harness.routed_get(
+                f'{PEER_URL}/a2a/agents', timeout=1)
+            assert [a['agent_id'] for a in listing.json()['agents']] == [
+                f'{PEER_PID}_0']
+            assert peer_reuse.pull_recipe(PEER_URL, f'{PEER_PID}_0') is True
 
 
 class TestDaemonSplit:
