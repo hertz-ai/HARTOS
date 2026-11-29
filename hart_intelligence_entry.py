@@ -15765,18 +15765,27 @@ def voice_transcribe():
             # 2026-11-19: tell the child's voice from the others in the room).
             # The phone sends its Bearer token here (DesktopTranscriber); with
             # no signed-in person nothing is heard.  A hint only.
+            # A clip Whisper wrote no words for is still heard while the
+            # person's agent works on speech (phonetic_tool.phones_wanted, the
+            # same check the desktop stream reads): its sounds reach the
+            # window on a line with no words (design asr_nothing_missed v3, B3).
             _speaker = None
-            if isinstance(result, dict) and str(result.get('text') or '').strip():
+            _spoken = isinstance(result, dict) and bool(str(result.get('text') or '').strip())
+            if isinstance(result, dict) and (_spoken or not result.get('error')):
                 _auth = request.headers.get('Authorization', '')
                 if _auth.startswith('Bearer '):
                     _db = None
                     try:
                         from integrations.social.auth import _get_user_from_token
                         _user, _db = _get_user_from_token(_auth[7:].strip())
+                        if _user is not None and not _spoken:
+                            from integrations.service_tools.phonetic_tool import phones_wanted
+                            if not phones_wanted(str(_user.id)):
+                                _user = None
                         if _user is not None:
                             from core.resonance_identifier import ResonanceIdentifier
                             _speaker = ResonanceIdentifier().hear_voice(
-                                str(_user.id), tmp_path, result.get('text'))
+                                str(_user.id), tmp_path, result.get('text') or '')
                     except Exception:
                         app.logger.warning('voice transcribe: speaker not told apart',
                                            exc_info=True)

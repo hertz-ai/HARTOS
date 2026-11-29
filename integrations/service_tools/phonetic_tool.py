@@ -235,6 +235,16 @@ def _is_wanted(person) -> bool:
     return at is not None and time.time() - at <= IDLE_S
 
 
+def phones_wanted(person) -> bool:
+    """True when ``person``'s current agent works on speech (want_phones) and
+    the phonetic model is loaded.  The one check both hearing routes read
+    (whisper_tool's stream finals, the phone's transcribe route): while it
+    holds, a finished utterance goes to phones() even when Whisper wrote no
+    words for it, so a soft or short child sound the word model dropped still
+    reaches the agent as sounds.  Never starts the model (ready does that)."""
+    return _is_wanted(person) and _tool.is_alive()
+
+
 def phones(person, samples) -> str:
     """The IPA the model heard in one clip of SAMPLE_RATE mono float samples,
     for a person whose current agent works on speech (want_phones), or ''

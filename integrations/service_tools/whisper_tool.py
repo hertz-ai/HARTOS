@@ -2697,12 +2697,33 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # call's speakers are told apart by the diarization sidecar instead.
         if user_id and not call_id:
             loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+    elif user_id and not call_id and _phones_wanted(user_id):
+        # A finished utterance Whisper wrote no words for still goes to the
+        # phonetic model while the person's agent works on speech: a soft or
+        # short child sound reaches the agent as sounds, on a line with no
+        # words (design asr_nothing_missed v3, B1).  Nothing is sent to the
+        # page; voiceprint.hear keeps the line only when there are sounds.
+        loop.run_in_executor(None, _hear_voice, user_id, pcm, '')
+        if notice:
+            await websocket.send(json.dumps({'notice': notice}))
     elif notice:
         # Nothing was heard, and the worker said why in plain words (the
         # voice model is still downloading).  Its own message, never a
         # transcript, so no page takes it for speech.
         await websocket.send(json.dumps({'notice': notice}))
     return bool(text)
+
+
+def _phones_wanted(user_id) -> bool:
+    """phonetic_tool.phones_wanted for this stream's person: a failure means
+    no phones, never a failed final."""
+    try:
+        from integrations.service_tools.phonetic_tool import phones_wanted
+        return phones_wanted(str(user_id))
+    except Exception:
+        logger.warning('STT stream: could not tell whether phones are wanted',
+                       exc_info=True)
+        return False
 
 
 def _hear_voice(user_id, pcm: bytes, words: str) -> None:
