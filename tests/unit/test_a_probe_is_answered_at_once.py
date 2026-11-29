@@ -84,6 +84,31 @@ def test_a_probe_from_beyond_the_lan_is_never_answered(discovery, source):
     discovery._sock.sendto.assert_not_called()
 
 
+@pytest.mark.parametrize('source', ['0.0.0.0', '255.255.255.255', '240.0.0.1', '224.0.0.251',
+                                    '192.168.0.255'])
+def test_a_probe_from_an_address_that_is_no_single_host_is_never_answered(discovery, source):
+    """Spoofed from a broadcast, multicast, reserved or unspecified address, an answer would be a
+    broadcast (review rv_lan4); 192.168.0.255 is this node's own NIC broadcast address here."""
+    discovery._broadcast_targets = ['192.168.0.255']
+    _run_recv(discovery, [(ANDROID_PROBE, (source, 1))])
+    discovery._sock.sendto.assert_not_called()
+
+
+def test_the_send_loop_stores_the_beacon_a_probe_reuses(discovery, monkeypatch):
+    """Without the store, every probe would rebuild the beacon on the receive thread (a cold build
+    took 2.9 s, review rv_lan4)."""
+    import security.node_watchdog as nw
+    discovery._build_beacon = MagicMock(return_value=b'BUILT')
+    discovery._broadcast_targets = ['192.168.0.255']
+    monkeypatch.setattr(nw, 'sleep_with_heartbeat',
+                        lambda *a, **k: setattr(discovery, '_running', False))
+    discovery._running = True
+    discovery._send_loop()
+    assert discovery._last_beacon[1] == b'BUILT'
+    discovery._answer_probe('192.168.0.120')
+    assert discovery._build_beacon.call_count == 1  # the probe reused it
+
+
 @pytest.mark.parametrize('source', ['10.1.2.3', '172.16.0.9', '192.168.1.7', '169.254.3.4',
                                     '127.0.0.1'])
 def test_a_probe_from_the_lan_is_answered(discovery, source):

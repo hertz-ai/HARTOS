@@ -501,15 +501,21 @@ class AutoDiscovery:
         return (isinstance(payload, dict) and payload.get('type') == 'hevolve-discovery'
                 and payload.get('kind') == self.PROBE_KIND)
 
-    @staticmethod
-    def _is_local_source(ip: str) -> bool:
-        """A source the timed broadcast could reach: private, link-local or loopback.  An answer to
-        any other source would leave the LAN (a node on a public IP, Linux/NixOS open UDP 6780 to
-        all, would reflect spoofed probes and hand its identity to the internet)."""
+    def _is_local_source(self, ip: str) -> bool:
+        """A single LAN host the timed broadcast could reach: private, link-local or loopback.  An
+        answer to any other source would leave the LAN (a node on a public IP, Linux/NixOS open
+        UDP 6780 to all, would reflect spoofed probes and hand its identity to the internet).  An
+        address that is no single host (unspecified, reserved, multicast, the limited broadcast, or
+        one of this node's own NIC broadcast addresses) is refused too: a probe spoofed from one
+        would turn the answer into a broadcast (review rv_lan4)."""
         import ipaddress
         try:
             addr = ipaddress.ip_address(ip)
         except ValueError:
+            return False
+        if addr.is_unspecified or addr.is_reserved or addr.is_multicast:
+            return False
+        if ip == '255.255.255.255' or ip in (self._broadcast_targets or ()):
             return False
         return addr.is_private or addr.is_link_local or addr.is_loopback
 
