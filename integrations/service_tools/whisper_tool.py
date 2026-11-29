@@ -279,7 +279,12 @@ def faster_whisper_model_size() -> str:
     if _faster_whisper_model_cached(size):
         return size
     if size != floor and _faster_whisper_model_cached(floor):
-        # The catalog's bigger pick is not on disk, but the floor is.
+        # The catalog's bigger pick is not on disk, but the floor is.  The
+        # pick is fetched off the request path, as the floor is below, so the
+        # next worker life finds it: before 2026-11-29 this branch started no
+        # fetch, and a node whose catalog picked a bigger size stayed on the
+        # floor for good (the state _download_in_background exists to end).
+        _download_in_background(f'faster-whisper:{size}')
         return floor
     # The floor is fetched off the request path through the one background
     # fetch (#677: a size fetched inside the request window crashes the
@@ -306,6 +311,25 @@ def _faster_whisper_model_cached(model_size: str) -> bool:
     except Exception as e:
         logger.debug("_faster_whisper_model_cached(%s): %s", model_size, e)
         return False
+
+
+def fetch_faster_whisper(model_size: str) -> bool:
+    """Fetch the faster-whisper repo for ``model_size`` into the local
+    HuggingFace cache and say whether it is there afterwards.
+
+    The ONE fetch of these weights: the background fetch
+    (_download_in_background) and the model page's download
+    (Nunba STTLoader.download) both call it.  Until 2026-11-29 the model
+    page's download installed the libraries and answered "complete" without
+    fetching any weights: measured on the installed build, a download of
+    stt-faster-whisper-large reported 100% in five seconds with only
+    'base' and 'small' on disk.  The answer here is read back from the
+    cache, never taken from the call returning.  huggingface_hub alone, so
+    no ctranslate2 DLLs enter the calling process.  Raises what the fetch
+    raises; the caller words the failure."""
+    from huggingface_hub import snapshot_download
+    snapshot_download(repo_id=f'Systran/faster-whisper-{model_size}')
+    return _faster_whisper_model_cached(model_size)
 
 
 def _vram_key_for_size(model_size: str) -> str:
@@ -1621,11 +1645,12 @@ def _download_in_background(model_name: str) -> bool:
         try:
             if model_name.startswith('faster-whisper:'):
                 # The faster-whisper repo the worker's WhisperModel loads
-                # from, fetched by huggingface_hub alone (no ctranslate2
-                # DLLs in the parent process).
-                from huggingface_hub import snapshot_download
-                snapshot_download(repo_id='Systran/faster-whisper-'
-                                  + model_name.split(':', 1)[1])
+                # from (fetch_faster_whisper: the one fetch of it).
+                _size = model_name.split(':', 1)[1]
+                if not fetch_faster_whisper(_size):
+                    raise RuntimeError(
+                        f"faster-whisper '{_size}' is not in the cache "
+                        f"after its fetch returned")
             else:
                 _download_model(model_name)
             with _background_lock:
