@@ -3714,13 +3714,17 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
     except Exception:
         pass
     # The time and visual Helpers hold every tool registered above; fit each
-    # to the live window, keeping what the saved actions name (CREATE's
-    # time leg was refused at 63 tools, 10,161 schema tokens of 12,288).
+    # to the live window, keeping what the flow's saved actions name (CREATE's
+    # time leg was refused at 63 tools, 10,161 schema tokens of 12,288).  The
+    # whole flow's actions, as CREATE's leg is given: the role-filtered
+    # `actions` above is empty when no action carries this role's persona,
+    # which left only the send tool kept (rv_782d's probe; a saved job names
+    # its actions by id across the flow).
     from core.agent_tool_menu import fit_background_leg
     from integrations.service_tools import service_tool_registry
-    fit_background_leg(helper1, time_agent, actions, service_tool_registry)
-    fit_background_leg(helper2, visual_agent, recipes[user_prompt]['actions'],
-                       service_tool_registry)
+    for _seat, _runner in ((helper1, time_agent), (helper2, visual_agent)):
+        fit_background_leg(_seat, _runner, recipes[user_prompt]['actions'],
+                           service_tool_registry)
 
     # MCP Integration: Load and register user-provided MCP server tools
     try:

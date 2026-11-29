@@ -21,11 +21,17 @@ import pytest
 from tests.unit.test_create_loop_end_to_end import (  # noqa: F401  (fixture)
     ACTIONS, PROMPT_ID, UP, USER_ID, create_env)
 
-#: A closure the time legs register that is NOT one of the main leg's
-#: (MAIN_LEG_CORE_TOOLS), so the fit ranks it last unless the step names it.
-NAMED = 'get_text_from_image'
-JOB_STEP = f'Read the sign in the photo with {NAMED} and send the words'
+#: A channel tool both time legs register LAST (register_channel_tools runs
+#: after the closures), outside MAIN_LEG_CORE_TOOLS: on this window the fit
+#: leaves it off unless the step's words name it (rv_782d F2: a closure
+#: registered early survived with no protection, so pinned nothing).
+NAMED = 'send_install_link'
+JOB_STEP = f"Send the app's install link to the person's phone with {NAMED}"
 N_CTX = 8192
+#: Three requests in a row; on this window the third took NAMED off when the
+#: kept set was not recorded on the Helper (rv_782d F1).
+REQUESTS = ('validate json response', 'list my upcoming meetings',
+            'post to a telegram channel')
 
 
 def _names(agent):
@@ -75,6 +81,11 @@ def test_the_time_group_a_build_makes_fits_the_window(
     _assert_fitted(helper, executor, local_window)
     assert NAMED in _names(helper), (
         'the tool the job step names was left off its own run')
+    for need in REQUESTS:
+        executor._function_map['request_tools'](need)
+        assert NAMED in _names(helper), (
+            f'request_tools({need!r}) took the job step\'s own tool off')
+        assert _tokens(helper) <= local_window
 
 
 @pytest.fixture

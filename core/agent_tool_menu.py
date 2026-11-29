@@ -1346,7 +1346,11 @@ def fit_background_leg(helper, executor, actions, registry):
     be asked back; the tools each action's words name
     (lifecycle_hooks.action_named_tools, the rule the completion check holds
     a step to) plus the send tool, kept first; then fit_schema_to_ctx, which
-    leaves the rest executable on ``executor``.  One helper because CREATE's
+    leaves the rest executable on ``executor``.  The kept set is recorded on
+    the Helper (turn_protect), so a later request_tools fit, which protects
+    only what it just attached, keeps them too; without the record the third
+    request on an 8,192 window took the job's own named tool off (rv_782d
+    F1).  One helper because CREATE's
     create_time_agents and REUSE's time and visual legs need the same three
     steps; inlined, each would carry its own copy of the protect set.  Never
     raises: a token bound may not be why a leg fails to build.  Returns the
@@ -1357,7 +1361,7 @@ def fit_background_leg(helper, executor, actions, registry):
         protect = {SEND_TOOL}
         for action in actions or ():
             protect.update(action_named_tools([helper, executor], action)[1])
-        return fit_schema_to_ctx(helper, protect=protect)
+        return fit_schema_to_ctx(helper, protect=protect, turn_protect=True)
     except Exception as e:
         tool_logger.warning(f"background leg tool fit skipped: {e}")
         return set()
