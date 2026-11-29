@@ -1770,11 +1770,14 @@ def _user_reply_is_the_evidence(user_prompt: str, action_id: int, evidence: dict
 
 def _ask_this_reply_closed(user_prompt: str, action_id: int, flow,
                            request_id) -> Optional[dict]:
-    """The ask of this action in ``flow`` that the person's reply in request
-    ``request_id`` closed, read only when no ask is open: the newest
-    answered, unabandoned ask recorded in another request, when an answer
-    from ``request_id`` is recorded in that flow (record_user_answer closes
-    the oldest open ask in the same save).  None otherwise.
+    """The ask of this action in ``flow`` that stands for the one the
+    person's reply in request ``request_id`` closed, read only when no ask is
+    open: the NEWEST answered, unabandoned ask recorded in another request,
+    when an answer from ``request_id`` is recorded in that flow.  Which ask
+    that reply closed is not kept (record_user_answer closes the oldest open
+    ask in the same save and records no link), so this is the newest answered
+    one, not necessarily that very ask; the judge needs only an earlier
+    request's ask (_user_reply_is_the_evidence).  None otherwise.
 
     CREATE records the reply when the held step resumes, before its verdict
     arrives, so by the time _user_reply_is_the_evidence reads the ask it is
@@ -4727,7 +4730,7 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
 
 def derive_completion_evidence(user_prompt: str, action_id: int,
                                waits_on_person=False,
-                               steers_spent=False) -> Optional[dict]:
+                               steers_spent=False, flow=None) -> Optional[dict]:
     """The action's own tool receipt, found by the pipeline.
 
     A completion has to cite a result from this action's dispatch window
@@ -4759,6 +4762,9 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
 
     It never raises -- it sits on the verdict path -- and a miss says what
     was looked at.
+
+    ``flow`` is the flow the step runs in; only that flow's recorded answers
+    can stand as its receipt (recorded_reply_evidence).
     """
     try:
         group_chat = get_registered_groupchat(user_prompt)
@@ -4776,7 +4782,8 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
             return (_derive_written_answer(user_prompt, action_id, group_chat)
                     or user_output_receipt(user_prompt, action_id, group_chat,
                                            waits_on_person=waits_on_person)
-                    or recorded_reply_evidence(user_prompt, action_id, group_chat))
+                    or recorded_reply_evidence(user_prompt, action_id,
+                                               group_chat, flow))
         looked = []
         # Built once for every candidate below, not once per candidate
         # (hartos-73's review of eac3fe98e: 1.28 s against the parent's
@@ -4814,7 +4821,7 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
             ', '.join(looked) or 'any list')
         # A step that asked the person is done by their answer, as REUSE
         # takes it; the gate still owes every other tool its words name.
-        return recorded_reply_evidence(user_prompt, action_id, group_chat)
+        return recorded_reply_evidence(user_prompt, action_id, group_chat, flow)
     except Exception:
         logger.warning(
             "[COMPLETION-RECEIPT] action %s in %s: the receipt search failed",
@@ -4823,13 +4830,21 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
 
 
 def recorded_reply_evidence(user_prompt: str, action_id: int,
-                            group_chat) -> Optional[dict]:
+                            group_chat, flow=None) -> Optional[dict]:
     """CREATE's user_reply receipt: the person's newest answer recorded for
-    this action (record_user_answer, the one writer), pointing at the
-    person-seat line in the group log that carries it, inside this action's
-    window, in the shape REUSE builds from its own capture
+    this action in ``flow`` (record_user_answer, the one writer), pointing at
+    the person-seat line in the group log that carries it, inside this
+    action's window, in the shape REUSE builds from its own capture
     (reuse_recipe._reuse_reply_evidence).  None when no answer with a
-    request is recorded or no such line is found.
+    request is recorded in that flow, or no such line is found.
+
+    Only ``flow``'s answers: action ids restart every flow while the ledger
+    task carries over, so action_1 of flow 1 is the task that holds flow 0's
+    answers, and the window check below cannot tell the flows apart.  Read
+    across flows, flow 0's answer completed flow 1's step 1 before it ran
+    (rv_f6b3's probe P1 on f6b37ae14).  No ``flow``, no receipt: the caller
+    (lifecycle_hook_process_verifier_response, from CREATE's verdict pickup)
+    names the flow it is in.
 
     Two builders because the reply arrives two ways (REUSE seeds it into the
     step's dispatch and keeps it in _reuse_pending_reply; CREATE posts it from
@@ -4839,7 +4854,9 @@ def recorded_reply_evidence(user_prompt: str, action_id: int,
     None: every such tool is owed, so only an asking step closes on the
     reply).  Live 2026-11-29 21:56:10 IST, agent 357 step 2: without this a
     CREATE step that asked and was answered had no receipt and gave up (#320)."""
-    entries = _recorded_answer_entries(user_prompt, action_id)
+    if flow is None:
+        return None
+    entries = _recorded_answer_entries(user_prompt, action_id, flow)
     if not entries:
         return None
     entry = entries[-1]
@@ -5359,8 +5376,18 @@ def commit_verified_action_completion(user_prompt: str, action_id: int,
         # It lands after the COMPLETED write and cannot undo it, so a refusal
         # is said at error: ledger_user_answered then reads False for a step
         # that did take its answer, and the ask stays open.
-        if not record_user_answer(user_prompt, action_id, evidence.get('reply'),
-                                  evidence.get('flow')):
+        # CREATE's receipt IS a recorded answer (recorded_reply_evidence:
+        # the create loop recorded it, with its request, on the held step's
+        # resume), so recording it again only added a second entry without
+        # its request (rv_f6b3's finding 2 on f6b37ae14).  REUSE records with
+        # no request (here and reuse_recipe's ask-only step), so a REUSE
+        # reply never matches a request-carrying record and is recorded as
+        # before.
+        _rid = str(evidence.get('request_id') or '')
+        _already = bool(_rid) and (str(evidence.get('reply') or ''), _rid) in (
+            recorded_answer_requests(user_prompt, action_id, evidence.get('flow')))
+        if not _already and not record_user_answer(
+                user_prompt, action_id, evidence.get('reply'), evidence.get('flow')):
             logger.error("[REUSE-WAIT] action %s in %s completed on the person's "
                          "reply but the answer record (and the ask's close) "
                          "was refused", action_id, user_prompt)
@@ -5372,8 +5399,13 @@ def commit_verified_action_completion(user_prompt: str, action_id: int,
     return True
 
 
-def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict, user_tasks) -> dict:
-    """4-6. Process verifier response: completed/pending/error"""
+def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict,
+                                             user_tasks, flow=None) -> dict:
+    """4-6. Process verifier response: completed/pending/error.
+
+    ``flow`` is the flow CREATE is running (create_recipe.get_current_flow),
+    so a recorded answer stands as a step's receipt only in its own flow
+    (recorded_reply_evidence); None leaves the person's answers out."""
     # isinstance before the membership test: helper.retrieve_json returns
     # json.loads(repair_json(...)), and repair_json turns model prose into a
     # LIST as readily as a dict.  On a list `'status' not in json_obj` is an
@@ -5439,7 +5471,7 @@ def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict, u
                 user_prompt, current_action_id,
                 waits_on_person=autonomy_needs_user(
                     json_obj.get('can_perform_without_user_input')),
-                steers_spent=spent) or evidence
+                steers_spent=spent, flow=flow) or evidence
         if not commit_verified_action_completion(
                 user_prompt, current_action_id, evidence,
                 "hook tracking lifecycle_hook_process_verifier_response",

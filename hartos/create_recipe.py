@@ -6016,8 +6016,11 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                 json_obj = retrieve_json(group_chat.messages[-2]["content"])
 
                 # LIFECYCLE HOOK - Check if JSON status is valid
-                hook_result = lifecycle_hook_process_verifier_response(user_prompt, json_obj,
-                                                                       user_tasks)  # 4-6. Process verifier response
+                # 4-6. Process verifier response, in the flow it belongs to: a
+                # recorded answer is a step's receipt only in its own flow.
+                hook_result = lifecycle_hook_process_verifier_response(
+                    user_prompt, json_obj, user_tasks,
+                    flow=get_current_flow(user_prompt))
 
                 if hook_result['action'] == 'gave_up':
                     # The gate refused this action's completion claims to its

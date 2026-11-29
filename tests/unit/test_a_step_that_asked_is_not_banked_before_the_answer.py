@@ -496,7 +496,7 @@ def _completes(s, evidence):
 
 def test_the_persons_recorded_answer_is_the_asking_steps_receipt(answered):
     s = answered
-    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
     assert evidence and evidence.get('kind') == 'user_reply', (
         'the step asked and the person answered in a later turn, but CREATE '
         f'found no receipt (live 21:56:10: gave up); got {evidence!r}')
@@ -509,14 +509,14 @@ def test_an_answer_from_the_asking_turn_itself_is_no_receipt(answered):
     """A retry of the asking request re-posts its words: not an answer."""
     s = answered
     s.led.tasks['action_1'].context['user_input_evidence'][-1]['request_id'] = 'msg_ask_turn'
-    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
     assert not (evidence and _completes(s, evidence))
 
 
 def test_a_daemon_turns_words_are_no_receipt(answered):
     s = answered
     s.led.tasks['action_1'].context['user_input_evidence'][-1]['request_id'] = 'daemon_goal_1'
-    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
     assert not (evidence and _completes(s, evidence))
 
 
@@ -525,5 +525,79 @@ def test_a_step_that_names_another_tool_still_owes_it(answered):
     s = answered
     s.led.tasks['action_1'].description = (
         'google_search: find a sentence, then ' + REPLY_STEP)
-    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
     assert not (evidence and _completes(s, evidence))
+
+
+# ── rv_f6b3's review of f6b37ae14 (REJECTED, forward fix) ──
+#
+# Action ids restart every flow while the ledger task carries over, so flow
+# 1's action_1 is the task that holds flow 0's answers, and the builder read
+# them all: probe P1, flow 0 answered, flow 1's step 1 dispatched and nothing
+# done, a 'completed' verdict -> COMPLETED with flow 0's words as the receipt
+# (the parent refused).
+
+def _flow_one_dispatched(s):
+    """Flow 1 starts: its action 1 is posted, and nothing has run yet."""
+    s.group.messages.append({
+        'role': 'user', 'name': 'ChatInstructor',
+        'content': 'Execute Action 1: send_message_to_user: Ask which story '
+                   'to tell tonight. ,Latest User message: '})
+
+
+def test_an_answer_from_an_earlier_flow_is_no_receipt(answered):
+    s = answered
+    _flow_one_dispatched(s)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=1)
+    assert not (evidence and _completes(s, evidence)), (
+        "flow 0's answer completed flow 1's step 1 before it ran "
+        f'(rv_f6b3 P1); got {evidence!r}')
+
+
+def test_the_same_answer_still_completes_its_own_flow(answered):
+    """Nothing lost: the asking step's own flow still closes on the answer."""
+    s = answered
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert evidence and evidence.get('kind') == 'user_reply'
+    assert evidence.get('flow') == 0
+    assert _completes(s, evidence)
+
+
+def test_without_a_flow_no_answer_stands_in(answered):
+    """A caller that names no flow gets no person's answer as a receipt."""
+    s = answered
+    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    assert not (evidence and evidence.get('kind') == 'user_reply'), evidence
+
+
+def test_the_answer_line_is_read_in_its_own_steps_window(answered):
+    """The same words posted again in a later step's window are skipped, and
+    the line in this step's window is the receipt (latest_dispatch_before;
+    rv_f6b3's mutant m2 dropped that check and survived every test)."""
+    s = answered
+    s.group.messages.append({
+        'role': 'user', 'name': 'ChatInstructor',
+        'content': 'Execute Action 2: send_message_to_user: Say goodnight. '
+                   ',Latest User message: '})
+    s.group.messages.append({'role': 'user', 'name': 'UserProxy',
+                             'content': 'The sun rise in the east'})
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert evidence and evidence.get('kind') == 'user_reply', evidence
+    assert evidence['message_index'] < len(s.group.messages) - 2, (
+        'the receipt pointed at the copy in action 2\'s window')
+    assert _completes(s, evidence)
+
+
+def test_a_completion_on_the_answer_records_it_once(answered):
+    """CREATE recorded the answer, with its request, when the held step
+    resumed; completing on it must not record a second, request-less entry
+    (rv_f6b3's finding 2)."""
+    s = answered
+    result = s.lh.lifecycle_hook_process_verifier_response(
+        s.up, {'status': 'completed', 'action_id': 1,
+               'can_perform_without_user_input': 'yes'},
+        SimpleNamespace(current_action=1), flow=0)
+    assert s.lh.get_action_state(s.up, 1) == s.lh.ActionState.COMPLETED, result
+    entries = s.led.tasks['action_1'].context['user_input_evidence']
+    assert [(e.get('answer'), e.get('request_id')) for e in entries] == [
+        ('The sun rise in the east', 'msg_reply_turn')], entries
