@@ -1331,3 +1331,33 @@ def register_request_tools(helper, executor, registry, attached_names):
             name='request_tools',
             description=REQUEST_TOOLS_DESCRIPTION)(request_tools)
     return request_tools
+
+
+def fit_background_leg(helper, executor, actions, registry):
+    """Fit a time or visual leg's Helper schema to the live window, keeping
+    the tools its ``actions`` name.  A leg built from the whole closure list
+    (unasked_tools, plus the channel tools) holds every tool on the Helper,
+    and nothing fitted it: live 2026-11-30 00:07 IST, agent 358's timed-job
+    review was refused by the llama-server, "the TOOL SCHEMA alone is 10161
+    tokens against an n_ctx of 12288 (63 tool(s))".
+
+    Three existing pieces, in the order the main legs use them:
+    request_tools (register_request_tools) so a tool left off the schema can
+    be asked back; the tools each action's words name
+    (lifecycle_hooks.action_named_tools, the rule the completion check holds
+    a step to) plus the send tool, kept first; then fit_schema_to_ctx, which
+    leaves the rest executable on ``executor``.  One helper because CREATE's
+    create_time_agents and REUSE's time and visual legs need the same three
+    steps; inlined, each would carry its own copy of the protect set.  Never
+    raises: a token bound may not be why a leg fails to build.  Returns the
+    names left off the schema."""
+    try:
+        from hartos.lifecycle_hooks import SEND_TOOL, action_named_tools
+        register_request_tools(helper, executor, registry, set())
+        protect = {SEND_TOOL}
+        for action in actions or ():
+            protect.update(action_named_tools([helper, executor], action)[1])
+        return fit_schema_to_ctx(helper, protect=protect)
+    except Exception as e:
+        tool_logger.warning(f"background leg tool fit skipped: {e}")
+        return set()

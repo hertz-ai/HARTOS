@@ -3713,6 +3713,14 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         register_channel_tools(helper2, visual_agent, _tool_ctx)
     except Exception:
         pass
+    # The time and visual Helpers hold every tool registered above; fit each
+    # to the live window, keeping what the saved actions name (CREATE's
+    # time leg was refused at 63 tools, 10,161 schema tokens of 12,288).
+    from core.agent_tool_menu import fit_background_leg
+    from integrations.service_tools import service_tool_registry
+    fit_background_leg(helper1, time_agent, actions, service_tool_registry)
+    fit_background_leg(helper2, visual_agent, recipes[user_prompt]['actions'],
+                       service_tool_registry)
 
     # MCP Integration: Load and register user-provided MCP server tools
     try:

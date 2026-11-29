@@ -3968,6 +3968,12 @@ def create_time_agents(user_id, prompt_id,role,goal,actions):
         register_channel_tools(helper1, time_agent, _tool_ctx_time)
     except Exception:
         pass
+    # Every tool registered above sits on helper1's schema; fit it to the
+    # live window, keeping what these actions name (job-review-358 was
+    # refused at 63 tools, 10,161 schema tokens of a 12,288 window).
+    from core.agent_tool_menu import fit_background_leg
+    from integrations.service_tools import service_tool_registry
+    fit_background_leg(helper1, time_agent, actions, service_tool_registry)
 
     context_handling = transform_messages.TransformMessages(
         transforms=[
