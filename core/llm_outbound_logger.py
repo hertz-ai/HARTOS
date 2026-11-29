@@ -2217,6 +2217,16 @@ def reports_in(text) -> list:
     return [m.span() for m in _REPORT_RE.finditer(text)]
 
 
+def report_message_chars(report: str) -> int:
+    """How many characters of result a report (reports_in) carries: the
+    length of its ``message`` value.  Its status, action title and id say
+    nothing a later step can use; a report that cannot be read carries 0."""
+    try:
+        return len(str(json.loads(report).get('message') or ''))
+    except Exception:
+        return 0
+
+
 def keep_head_cut(text: str, keep: int, tail_chars: int, marker: str) -> str:
     """``text``'s first ``keep`` characters whole, then ``marker``, then its
     last ``tail_chars``: the cut both the trim and the limiter make of a
@@ -2850,8 +2860,11 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
 
     def _reported(m):
         """A tool result that a report in view covers (reports_in): the
-        next order was sent after a verdict that carries more text than the
-        64-token floor would leave of this result.  A bare "done" verdict
+        next order was sent after a verdict whose message carries more text
+        than the 64-token floor would leave of this result
+        (report_message_chars: the message alone, not the verdict's title;
+        review of 060215388, a 228-character verdict whose message named
+        no item took a feed from 5 items to 1).  A bare "done" verdict
         covers nothing.  Looked for up to the next call: a report after
         that belongs to a later result."""
         if (m.get('role') or '') != 'tool':
@@ -2863,7 +2876,8 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
             if later.get('tool_calls'):
                 return False
             later_text = _content_to_text(later.get('content'))
-            if any(e - s > floor_chars for s, e in reports_in(later_text)):
+            if any(report_message_chars(later_text[s:e]) > floor_chars
+                   for s, e in reports_in(later_text)):
                 return True
         return False
 

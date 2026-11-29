@@ -200,6 +200,31 @@ def test_a_bare_verdict_covers_nothing(monkeypatch):
         'the larger turn can make the room')
 
 
+def test_a_long_title_with_no_facts_covers_nothing(monkeypatch):
+    """Review of 060215388: the verdict's length was judged whole, title
+    included.  What counts is what its message says."""
+    wordy = json.dumps({
+        'status': 'completed',
+        'action': 'Action #2: Fetch the RSS feed of the technology site named '
+                  'in the plan and parse its top headlines for the summary '
+                  'that the next action will combine with the first feed',
+        'action_id': 2,
+        'message': 'Fetched the feed successfully; it has many stories.'})
+    assert lol.report_message_chars(wordy) < 60 < len(wordy)
+    pad = ', ' + ', '.join("{'step': %d}" % i for i in range(400))
+    msgs = _row9(second_verdict=wordy, a1_steps_pad=pad)
+    feed_tokens = _need([msgs[3]])
+    budget = _need(msgs) - _need([msgs[1]]) + 260
+    out, _, _ = _trim(msgs, budget, monkeypatch)
+    feed = next(m for m in out if m.get('role') == 'tool')
+    assert _need([feed]) == feed_tokens
+
+
+def test_a_report_that_cannot_be_read_carries_nothing():
+    assert lol.report_message_chars('{"status": "completed", oops}') == 0
+    assert lol.report_message_chars(R1) > 300
+
+
 def test_a_result_not_yet_reported_is_not_cut_first(monkeypatch):
     """The verifier's own request: the result is the newest message and no
     verdict follows it yet (review of bac8f91c4: the thing the verifier must
