@@ -425,6 +425,41 @@ def _gpu_given_up_to() -> Optional[str]:
         return None
 
 
+#: Seconds between two "the face is off" notices about the same model: one per stretch, not one per
+#: turn.
+FACE_OFF_NOTICE_EVERY_S = 300.0
+_face_off_told = {}
+
+
+def _tell_face_off(holder_id: str, user_id=None) -> None:
+    """Tell the person the face is off while ``holder_id`` has the GPU (owner 11-29: "informing the
+    user saying rerouting compute from this to whatever"; review rv_face2: the turn only logged), at
+    most once per FACE_OFF_NOTICE_EVERY_S for the same model.  Sent from its own thread, never on
+    the reply's path (review rv_face5 S1: a slow push held the reply's audio), through the
+    in-process agent-UI push (liquid_ui_service.push_agent_ui, review rv_face5 M3)."""
+    now = time.monotonic()
+    if now - _face_off_told.get(holder_id, -1e9) < FACE_OFF_NOTICE_EVERY_S:
+        return
+    _face_off_told[holder_id] = now
+
+    def _send():
+        try:
+            from . import model_orchestrator
+            from integrations.agent_engine.liquid_ui_service import push_agent_ui
+            orch = getattr(model_orchestrator, '_orchestrator_instance', None)
+            row = orch._catalog.get(holder_id) if orch is not None else None
+            push_agent_ui('system', {
+                'type': 'notification',
+                'title': 'Rerouting compute',
+                'message': (f'The video face is off while {(row.name if row else None) or holder_id} '
+                            f'uses the GPU; replies are voice only until that has been idle.'),
+                'severity': 'info',
+            }, user_id=str(user_id) if user_id else None)
+        except Exception:
+            logger.exception(f"{TOOL}: the face-off notice was not shown")
+    threading.Thread(target=_send, name='avatar-face-off-notice', daemon=True).start()
+
+
 def _can_run_here(rtm) -> bool:
     """An NVIDIA GPU with room for the model: the engine is CUDA-only (a Mac's Metal, which
     the VRAM advisor also calls 'gpu', cannot run it)."""
@@ -580,7 +615,7 @@ def _not_a_video_turn(media_mode, audio_path, avatar_id) -> Optional[str]:
     return None
 
 
-def live_session(audio_path, avatar_id, media_mode, request_id=None) -> Optional[dict]:
+def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=None) -> Optional[dict]:
     """Start the live stream of one spoken reply: {'sid', 'frames', 'fps'}, or None.
 
     None, and the reply is heard as audio, unless all of these hold: a video turn
@@ -607,6 +642,8 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None) -> Optional
         holder = _gpu_given_up_to()
         _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
              if holder else f"not running, and it cannot run here now ({_room_report(rtm)})")
+        if holder:
+            _tell_face_off(holder, user_id)
         return None
     face = _portrait(avatar_id)
     if not face:
@@ -744,7 +781,7 @@ def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id
         logger.info(f"{TOOL}: request {rid} heard, not seen: the sidecar did not answer a moment "
                     f"ago ({_backoff['until'] - time.time():.0f} s of back-off left)")
         return False
-    future = _worker.submit(live_session, audio_path, avatar_id, media_mode, rid)
+    future = _worker.submit(live_session, audio_path, avatar_id, media_mode, rid, user_id)
     try:
         session = future.result(timeout=SESSION_BUDGET_S)
     except FutureTimeout:

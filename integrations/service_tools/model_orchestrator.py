@@ -314,29 +314,33 @@ class ModelOrchestrator:
         # rows) only when the two do not fit on it together: with room, both run (owner 2026-11-29:
         # "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH MORE VRAM WE
         # COULD BRING THEM UP SIMULTANEOUSLY").  Short of room, the row it yields to takes the GPU
-        # from it, before any swap and only if that makes the GPU fit (a row that can also run on
-        # the CPU is answered 'cpu', not 'impossible', when the GPU is short); and such a row never
-        # takes the GPU from the row it yields to.
+        # from it, before any other swap and only if that makes the GPU fit (a row that can also
+        # run on the CPU is answered 'cpu', not 'impossible', when the GPU is short); and such a
+        # row never takes the GPU from the row it yields to.  The taking is the lifecycle's own
+        # swap (request_swap with that row as the target), so the row comes back when the model
+        # that took its room idles (owner: "rerouting compute ... temporarily all using existing
+        # mechanisms"); never from a row a running reply holds (request_swap refuses it: a face
+        # mid-reply is not cut, review rv_face2); given straight back when the GPU still does not
+        # fit or the load fails (undo_swap); and the person is told once the load is on the GPU
+        # (review rv_face5 M1: never before the outcome).
+        moved = []
         if fit != 'gpu' and cs['gpu_available'] and entry.supports_gpu and entry.vram_gb > 0:
             yielders = self.rows_yielding_to(entry)
             freed = sum(o.vram_gb or 0.0 for o in yielders)
             if yielders and entry.matches_compute(
                     cs['vram_free_gb'] + freed, cs['ram_free_gb'], True) == 'gpu':
-                for other in yielders:
-                    logger.info(f"Unloading {other.id}: {model_id} ({entry.model_type}) fits the "
-                                f"GPU only without it, and it gives the GPU up to that type")
-                    self.unload(other.id)
-                try:
-                    # Forced: a row in an offload mode booked no VRAM, so its unload leaves the
-                    # cached reading "current" for up to its TTL, and the re-read would still see
-                    # the old free memory (review rv4: the face cut, phonetic on the CPU anyway).
-                    from integrations.service_tools.vram_manager import vram_manager
-                    vram_manager.refresh_gpu_info(force=True)
-                except Exception:
-                    logger.exception("load: GPU reading after a yield not refreshed")
-                cs = self._get_compute_state()
-                fit = entry.matches_compute(
-                    cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+                moved = [o for o in yielders if self._attempt_swap(entry, cs, evict_target=o)]
+                if len(moved) < len(yielders):
+                    logger.info(f"The GPU was not taken from "
+                                f"{', '.join(o.id for o in yielders if o not in moved)} for "
+                                f"{model_id} (in use); {model_id} loads where it fits now")
+                if moved:
+                    cs = self._get_compute_state()
+                    fit = entry.matches_compute(
+                        cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+                    if fit != 'gpu':
+                        self._undo_swap(entry, moved, f'the GPU still does not fit it ({fit})')
+                        moved = []
         if fit == 'impossible':
             holder = self.gpu_yielded_to(entry)
             if holder is not None:
@@ -364,6 +368,8 @@ class ModelOrchestrator:
         # Rolled back on failure.
         if not self._register_vram(entry, fit):
             logger.warning(f"Skipping {model_id}: VRAM full")
+            if moved:
+                self._undo_swap(entry, moved, 'its VRAM could not be booked')
             return None
         try:
             success = self._dispatch_load(entry, fit)
@@ -372,8 +378,12 @@ class ModelOrchestrator:
                 self._register_lifecycle(entry)
                 self._register_service_tool(entry)
                 logger.info(f"Loaded {model_id} on {fit}")
+                if moved:
+                    self._tell_rerouted(entry, moved)
                 return entry
             else:
+                if moved:
+                    self._undo_swap(entry, moved, 'its load failed')
                 self._release_vram(entry)
                 # A loader that recorded a failed setup on the row
                 # (mark_setup_failed) has said why; mark_error would wipe
@@ -383,10 +393,43 @@ class ModelOrchestrator:
                     self._catalog.mark_error(model_id, 'Loader returned failure')
                 return None
         except Exception as e:
+            if moved:
+                self._undo_swap(entry, moved, 'its load failed')
             self._release_vram(entry)
             logger.error(f"Failed to load {model_id}: {e}")
             self._catalog.mark_error(model_id, str(e))
             return None
+
+    def _undo_swap(self, entry: ModelEntry, moved: List[ModelEntry], why: str) -> None:
+        """Give back the rows swapped out for ``entry`` (ModelLifecycleManager.undo_swap)."""
+        logger.info(f"Giving {', '.join(o.id for o in moved)} back: {why} for {entry.id}")
+        try:
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            get_model_lifecycle_manager().undo_swap(entry.id)
+        except Exception:
+            logger.exception(f"undo of the swap for {entry.id} failed")
+
+    @staticmethod
+    def _tell_rerouted(entry: ModelEntry, moved: List[ModelEntry]) -> None:
+        """Tell the person the GPU was rerouted, once it was (owner 11-29: "informing the user
+        saying rerouting compute from this to whatever"), through the in-process agent-UI push
+        (liquid_ui_service.push_agent_ui; review rv_face5 M3).  Never raises."""
+        for other in moved:
+            logger.info(f"Swapped {other.id} out for {entry.id} ({entry.model_type}): it fits the "
+                        f"GPU only without it, and it gives the GPU up to that type; it comes "
+                        f"back when {entry.id} has been idle")
+        try:
+            from integrations.agent_engine.liquid_ui_service import push_agent_ui
+            names = ', '.join(o.name or o.id for o in moved)
+            push_agent_ui('system', {
+                'type': 'notification',
+                'title': 'Rerouting compute',
+                'message': (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
+                            f'It comes back once that has been idle for a while.'),
+                'severity': 'info',
+            })
+        except Exception:
+            logger.exception(f"the rerouting notice for {entry.id} was not shown")
 
     #: Where a loaded row holds GPU memory (ModelEntry.device).
     _ON_GPU = ('gpu', 'cpu_offload')
@@ -837,12 +880,7 @@ class ModelOrchestrator:
             device = (ModelDevice.GPU if entry.device == 'gpu'
                       else ModelDevice.CPU if entry.device in ('cpu', 'cpu_offload')
                       else ModelDevice.CPU)
-            # Map catalog names to offload table names (e.g., 'stt-whisper-large' → 'whisper')
-            offload_name = entry.id.split('-')[1] if '-' in entry.id else entry.id
-            # Use the offload table key if it exists, otherwise the catalog ID
-            from integrations.service_tools.model_lifecycle import CPU_OFFLOAD_TABLE
-            if offload_name not in CPU_OFFLOAD_TABLE:
-                offload_name = entry.id
+            offload_name = self._lifecycle_name(entry)
 
             # Eviction-policy flags. See the ModelState docstring for the
             # full rationale and the 2026-04-12 incident context.
@@ -974,8 +1012,20 @@ class ModelOrchestrator:
 
     # ── Model swapping ──────────────────────────────────────────────
 
-    def _attempt_swap(self, needed: ModelEntry, cs: dict) -> bool:
-        """Try to free GPU VRAM by evicting a lower-priority model."""
+    @staticmethod
+    def _lifecycle_name(entry: ModelEntry) -> str:
+        """The name ModelLifecycleManager tracks this row under: its offload-table key when it
+        has one (e.g., 'stt-whisper-large' → 'whisper', 'video_gen-avatarforcing' →
+        'avatarforcing'), else its catalog id."""
+        from integrations.service_tools.model_lifecycle import CPU_OFFLOAD_TABLE
+        name = entry.id.split('-')[1] if '-' in entry.id else entry.id
+        return name if name in CPU_OFFLOAD_TABLE else entry.id
+
+    def _attempt_swap(self, needed: ModelEntry, cs: dict,
+                      evict_target: Optional[ModelEntry] = None) -> bool:
+        """Try to free GPU VRAM by evicting a lower-priority model, or ``evict_target`` (a row
+        that gives the GPU up to ``needed``'s type).  Either way the evicted model is queued
+        for restoration when ``needed`` idles (ModelLifecycleManager.request_swap)."""
         try:
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
@@ -983,13 +1033,16 @@ class ModelOrchestrator:
             swapped = mlm.request_swap(
                 needed_model=needed.id,
                 needed_type='gpu',
+                evict_target=self._lifecycle_name(evict_target) if evict_target else None,
             )
             if swapped:
                 logger.info(f"Swap initiated to make room for {needed.id}")
                 time.sleep(1.0)
                 try:
+                    # Forced: a row in an offload mode booked no VRAM, so its unload leaves the
+                    # cached reading "current" for up to its TTL (review rv4).
                     from integrations.service_tools.vram_manager import vram_manager
-                    vram_manager.refresh_gpu_info()
+                    vram_manager.refresh_gpu_info(force=True)
                 except Exception:
                     logger.exception("_attempt_swap: swallowed Exception")
                 return True

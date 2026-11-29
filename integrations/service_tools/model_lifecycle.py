@@ -2255,6 +2255,12 @@ class ModelLifecycleManager:
         with self._lock:
             # Find eviction candidate: lowest priority, non-ACTIVE GPU model
             if evict_target:
+                target = self._models.get(evict_target)
+                if target is not None and target.active_inference_count > 0:
+                    # A running inference holds it (the face holds one for a whole streamed
+                    # reply): never cut it, whoever asks (review rv_face2 F2 / rv_face5 S2).
+                    logger.info(f"Swap for {needed_model} refused: '{evict_target}' is in use")
+                    return False
                 candidates = [evict_target]
             else:
                 # LLMs are owned by llama-server (separate process); evicting
@@ -2295,6 +2301,23 @@ class ModelLifecycleManager:
             'swap_queue_depth': len(self._swap_queue),
         })
         return True
+
+    def undo_swap(self, evicted_for: str) -> List[str]:
+        """Give back now what request_swap evicted for ``evicted_for`` when the load it made room
+        for failed or still did not fit (review rv_face5 M1): the same restart the swap queue
+        makes on restore, and the entries leave the queue.  Returns the names restarted."""
+        with self._lock:
+            entries = [e for e in self._swap_queue if e.get('evicted_for') == evicted_for]
+            for e in entries:
+                self._swap_queue.remove(e)
+        restarted = []
+        for e in entries:
+            name = e.get('name')
+            logger.info(f"Swap undone: restoring '{name}' (the load of '{evicted_for}' it made "
+                        f"room for did not take the GPU)")
+            if self._restart_rtm_tool(name, e.get('device', 'gpu')):
+                restarted.append(name)
+        return restarted
 
     def ensure_inference_headroom(self, needed_gb: float = 1.0,
                                    requester: str = 'tts') -> bool:
@@ -2378,6 +2401,13 @@ class ModelLifecycleManager:
             with self._lock:
                 # Check if the model that caused the eviction has become idle
                 displacer = self._models.get(evicted_for)
+                if (displacer is not None
+                        and displacer.last_access_time < entry.get('timestamp', 0)):
+                    # A record from before the swap: the displacer is still starting (its own
+                    # record is written when its load returns), so its old IDLE / UNLOADED is
+                    # not "idle now" (review rv_face5 M2: the face came back mid-load).  A load
+                    # that fails gives the evicted model back through undo_swap.
+                    continue
                 if displacer and displacer.priority in (
                         ModelPriority.IDLE, ModelPriority.EVICTABLE):
                     pass  # Displacer is idle — consider restoring
