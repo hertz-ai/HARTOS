@@ -2199,7 +2199,7 @@ def voice_transcribe(ctx, audio_file, language):
 
     try:
         with open(audio_file, 'rb') as f:
-            files = {'audio_file': (os.path.basename(audio_file), f)}
+            files = {'audio': (os.path.basename(audio_file), f)}
             data = {'language': language}
             resp = pooled_post(
                 f'{server}/api/voice/transcribe',

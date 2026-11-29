@@ -15787,6 +15787,17 @@ def voice_transcribe():
                             _db.close()
             if isinstance(result, dict) and _speaker:
                 result['speaker'] = _speaker
+            if (isinstance(result, dict) and result.get('error')
+                    and not str(result.get('text') or '').strip()):
+                # The speech worker crashed, timed out or is held back: a
+                # failure, said as one.  As a 200 the watch read it as "heard
+                # nothing" and dropped the error (RN WearDataSyncService,
+                # WearSpeechService read only "text"); the phone call path
+                # treats any non-200 as it treated the 200-with-error, and
+                # falls back.  "Nothing was said" stays a 200 with empty
+                # text, so that audio is not sent anywhere else.  Same shape
+                # as Nunba's /voice/transcribe.
+                return jsonify({**result, 'success': False}), 503
             return jsonify(result)
         finally:
             os.unlink(tmp_path)

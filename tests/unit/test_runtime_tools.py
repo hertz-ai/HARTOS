@@ -690,6 +690,45 @@ class TestVoiceTranscription:
         assert language == 'ta'
         assert not os.path.exists(path), 'the upload temp file was left behind'
 
+    def _upload(self, client):
+        import io
+        return client.post('/api/voice/transcribe', data={
+            'audio': (io.BytesIO(b'RIFF....WAVE'), 'call.wav'),
+        }, content_type='multipart/form-data', headers=PHONE)
+
+    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    def test_a_worker_failure_is_answered_as_a_failure(self, mock_transcribe, client):
+        """A 200 with an error body read as "heard nothing" on the watch."""
+        mock_transcribe.return_value = json.dumps({
+            'error': 'whisper worker error: timed out', 'transient': True,
+            'cause': 'timeout'})
+        resp = self._upload(client)
+        assert resp.status_code == 503
+        body = resp.get_json()
+        assert body['success'] is False and body['transient'] is True
+        assert body['error'].startswith('whisper worker error')
+        assert body['cause'] == 'timeout'
+
+    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    def test_nothing_said_is_still_a_200_with_empty_text(self, mock_transcribe, client):
+        """The phone reads "" as heard-nothing and sends the audio nowhere
+        else; a non-200 here would send empty speech to its cloud fallback."""
+        mock_transcribe.return_value = json.dumps({'text': '', 'language': 'en'})
+        resp = self._upload(client)
+        assert resp.status_code == 200 and resp.get_json()['text'] == ''
+
+    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    def test_words_heard_beside_a_warning_are_kept(self, mock_transcribe, client):
+        mock_transcribe.return_value = json.dumps({'text': 'say ball', 'error': 'audit line not written'})
+        resp = self._upload(client)
+        assert resp.status_code == 200 and resp.get_json()['text'] == 'say ball'
+
+    def test_the_command_line_posts_the_field_the_route_reads(self):
+        src = open(os.path.join(os.path.dirname(__file__), '..', '..', 'hartos', 'hart_cli.py'),
+                   encoding='utf-8').read()
+        at = src.index("/api/voice/transcribe")
+        assert "files = {'audio':" in src[at - 400:at]
+
 
 # ══════════════════════════════════════════════════════════════════
 # API Endpoints Tests
