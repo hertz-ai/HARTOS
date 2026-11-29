@@ -2897,6 +2897,7 @@ async def _stt_stream_handler(websocket):
     # transcription clients see ZERO behavior change.
     call_id, user_id = _parse_call_context(_ws_path(websocket))
     import asyncio
+    import functools
     # A mic that stays open (one the page opened by itself) is not
     # push-to-talk: nobody releases it, so its utterance ends at a pause, as a
     # call's does.  The stream says so in its {type:config, continuous:true}.
@@ -2912,6 +2913,33 @@ async def _stt_stream_handler(websocket):
     # (bytes, rms) of each chunk now in audio_buffer, for a stream that ends
     # at pauses: what may be dropped while nobody speaks is decided per chunk.
     held = deque()
+    # Which utterance is open (counted from 0), and the one the page was last
+    # shown words for by an interim.  An utterance it was shown words for
+    # always ends on the page: with its final's words, or, when it ends with
+    # none kept (nothing left after the gates, only the room, dropped), with
+    # {"text": "", "is_final": true}.  Without that the page kept the last
+    # interim on screen for good (rv_livemic MF-1, 2026-11-29).  Every page
+    # reader skips a final with no text (Nunba useSpeechRecognition and
+    # Demopage both guard on the text); only the live words read it.
+    shown = {'utterance': 0, 'words_for': None}
+
+    def _words_shown(utterance):
+        shown['words_for'] = utterance
+
+    def _close_utterance():
+        utterance = shown['utterance']
+        shown['utterance'] += 1
+        return utterance
+
+    async def _end_shown(utterance, sent_words):
+        if shown['words_for'] != utterance:
+            return
+        shown['words_for'] = None
+        if not sent_words:
+            try:
+                await websocket.send(json.dumps({'text': '', 'is_final': True}))
+            except Exception as e:
+                logger.debug(f"STT stream: an utterance's end was not sent: {e}")
 
     def _finalize(buf):
         nonlocal final_task
@@ -2919,14 +2947,32 @@ async def _stt_stream_handler(websocket):
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
+        utterance = _close_utterance()
 
         async def _run():
             if before:
                 await asyncio.gather(*before, return_exceptions=True)
+            sent = False
             try:
-                await _emit_final(websocket, buf, lang_now, call_id, user_id)
+                sent = await _emit_final(websocket, buf, lang_now, call_id, user_id)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
+            await _end_shown(utterance, sent)
+
+        final_task = asyncio.ensure_future(_run())
+
+    def _drop_utterance():
+        # The open utterance is dropped undecoded (only the room was held, or
+        # the page reset): its shown words come off the page, in order after
+        # anything still being decoded.
+        nonlocal final_task
+        before = [t for t in (final_task, interim_task) if t is not None]
+        utterance = _close_utterance()
+
+        async def _run():
+            if before:
+                await asyncio.gather(*before, return_exceptions=True)
+            await _end_shown(utterance, False)
 
         final_task = asyncio.ensure_future(_run())
 
@@ -2938,6 +2984,7 @@ async def _stt_stream_handler(websocket):
                 try:
                     ctrl = json.loads(message)
                     if ctrl.get('control') == 'reset':
+                        _drop_utterance()
                         audio_buffer = io.BytesIO()
                         held.clear()
                         last_transcribe_size = 0
@@ -2976,6 +3023,8 @@ async def _stt_stream_handler(websocket):
                             and all(vad.near_floor(loudest, room) for _, _, loudest, _ in held))
                         if not room_only:
                             _finalize(audio_buffer)
+                        else:
+                            _drop_utterance()
                         audio_buffer = io.BytesIO()
                         held.clear()
                         last_transcribe_size = 0
@@ -3082,6 +3131,12 @@ async def _stt_stream_handler(websocket):
                         audio_buffer.write(rest)
                         buf_size -= dropped
                         last_transcribe_size = max(0, last_transcribe_size - dropped)
+                        # Only the room is left: words an interim showed came
+                        # from it (or from speech too short to be an utterance)
+                        # and nothing will finalize them.  A voice under the
+                        # speech line is not the room, so it keeps its words.
+                        if all(vad.near_floor(h[1]) for h in held):
+                            _drop_utterance()
 
             # Interim transcription every STREAM_CHUNK_BYTES.
             #
@@ -3100,8 +3155,9 @@ async def _stt_stream_handler(websocket):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size
-                interim_task = asyncio.ensure_future(
-                    _send_interim(websocket, interim_buf, stt_lang))
+                interim_task = asyncio.ensure_future(_send_interim(
+                    websocket, interim_buf, stt_lang,
+                    on_words=functools.partial(_words_shown, shown['utterance'])))
 
     except Exception as e:
         ended_by = e
@@ -3125,10 +3181,12 @@ async def _stt_stream_handler(websocket):
             f", ended by {type(ended_by).__name__}: {ended_by}" if ended_by else '')
 
 
-async def _send_interim(websocket, interim_buf, stt_lang) -> None:
+async def _send_interim(websocket, interim_buf, stt_lang, on_words=None) -> None:
     """Decode one interim window on a thread and send its words, if any.
 
-    Runs beside the stream's reader (see _stt_stream_handler), never in it."""
+    Runs beside the stream's reader (see _stt_stream_handler), never in it.
+    ``on_words``: called once the words are sent, so the handler knows the
+    page was shown words for this utterance."""
     import asyncio
     import functools
     try:
@@ -3145,6 +3203,8 @@ async def _send_interim(websocket, interim_buf, stt_lang) -> None:
             await websocket.send(json.dumps({
                 'text': text, 'language': lang, 'is_final': False,
             }))
+            if on_words is not None:
+                on_words()
     except Exception as e:
         logger.debug(f"STT stream: an interim was not sent: {e}")
 

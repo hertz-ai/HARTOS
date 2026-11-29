@@ -97,7 +97,13 @@ class _Socket:
         self.sent.append(json.loads(payload))
 
     def finals(self):
-        return [m['text'] for m in self.sent if m.get('is_final')]
+        """The finals with words: the turns the person's words become."""
+        return [m['text'] for m in self.sent if m.get('is_final') and m.get('text')]
+
+    def ends(self):
+        """Empty finals: an utterance the page was shown words for ended
+        with none kept (rv_livemic MF-1)."""
+        return [m for m in self.sent if m.get('is_final') and not m.get('text')]
 
 
 def _serve(socket):
@@ -305,7 +311,51 @@ class AMicThatStaysOpen(unittest.TestCase):
             socket = self._speak(CONTINUOUS, *_frames(2.0, ROOM),
                                  *_frames(FRAME_MS / 1000, VOICE), *_frames(1.2, ROOM),
                                  transcribe=_stand_in(final_text=heard))
-            self.assertEqual([m for m in socket.sent if m.get('is_final')], [], heard)
+            # No words reach the person.  The page was shown the interim's
+            # words for this utterance, so its end is sent with none
+            # (rv_livemic MF-1, 2026-11-29): exactly one empty final.
+            interims = [m for m in socket.sent if not m.get('is_final') and m.get('text')]
+            finals = [m['text'] for m in socket.sent if m.get('is_final')]
+            self.assertEqual(finals, [''] if interims else [], heard)
+
+    # ── every utterance the page was shown words for ends on the page ────
+    # rv_livemic MF-1 (2026-11-29): an interim's words stayed on screen for
+    # good when the utterance ended with none kept.
+
+    def test_an_utterance_with_words_sends_no_empty_end(self):
+        socket = self._speak(CONTINUOUS, *_frames(1.0, ROOM), *_frames(3.0, VOICE),
+                             *_frames(1.2, ROOM))
+        self.assertTrue(any(not m.get('is_final') for m in socket.sent))
+        self.assertEqual(socket.finals(), [SAID])
+        # The utterance ended with words, so it needs no empty end of its own
+        # after the words were sent.
+        last_final = max(i for i, m in enumerate(socket.sent) if m.get('text') == SAID)
+        self.assertFalse(any(m.get('is_final') and not m.get('text')
+                             for m in socket.sent[last_final:]))
+
+    def test_words_the_room_showed_come_off_when_only_the_room_is_left(self):
+        # A room the transcriber hears as "Thank you." in an interim, and
+        # nothing ever spoken: the quiet trim drops it and the page is told.
+        socket = self._speak(CONTINUOUS, *_frames(20.0, ROOM),
+                             transcribe=_stand_in(final_text='', interim_text='Thank you.'))
+        interims = [m['text'] for m in socket.sent if not m.get('is_final')]
+        self.assertIn('Thank you.', interims)
+        last_interim = max(i for i, m in enumerate(socket.sent) if not m.get('is_final'))
+        ends = [i for i, m in enumerate(socket.sent) if m.get('is_final') and not m.get('text')]
+        self.assertTrue(ends, socket.sent)
+        self.assertEqual(socket.finals(), [])
+
+    def test_a_push_to_talk_release_with_no_words_ends_what_it_showed(self):
+        socket = self._speak(*_frames(3.0, VOICE), FINAL,
+                             transcribe=_stand_in(final_text='', interim_text='hel'))
+        self.assertIn('hel', [m['text'] for m in socket.sent if not m.get('is_final')])
+        self.assertEqual(socket.finals(), [])
+        self.assertEqual(len(socket.ends()), 1)
+
+    def test_an_utterance_that_showed_nothing_sends_no_end(self):
+        socket = self._speak(*_frames(3.0, VOICE), FINAL,
+                             transcribe=_stand_in(final_text='', interim_text=''))
+        self.assertEqual(socket.sent, [])
 
     def test_a_push_to_talk_mic_still_never_finalizes_on_a_pause(self):
         socket = self._speak(*_frames(1.0, ROOM), *_frames(1.5, VOICE), *_frames(1.2, ROOM))
