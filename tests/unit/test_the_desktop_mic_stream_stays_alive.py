@@ -115,7 +115,7 @@ def _serve(socket):
 
 
 def _stand_in(final_text=SAID, interim_text='hel', final_sizes=None):
-    def _transcribe(buf, keep_buffer=False, language=None):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
         if keep_buffer:
             return (interim_text, 'en')
         if final_sizes is not None:
@@ -481,7 +481,7 @@ class AMicThatStaysOpen(unittest.TestCase):
         read_when_done = []
         socket_box = []
 
-        def _slow(buf, keep_buffer=False, language=None):
+        def _slow(buf, keep_buffer=False, language=None, kind='final'):
             time.sleep(0.4)
             read_when_done.append(socket_box[0].consumed)
             return ('hel', 'en')
@@ -498,7 +498,7 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_finals_leave_in_the_order_they_were_spoken(self):
         lock, calls = threading.Lock(), []
 
-        def _transcribe(buf, keep_buffer=False, language=None):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
             if keep_buffer:
                 return ('', 'en')
             with lock:
@@ -515,7 +515,7 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_a_final_never_lands_before_the_interim_still_decoding(self):
         # rv_4594: a slow interim sent after its final put stale words back
         # on the page under the finished sentence.
-        def _transcribe(buf, keep_buffer=False, language=None):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
             if keep_buffer:
                 time.sleep(0.4)
                 return ('hel', 'en')
