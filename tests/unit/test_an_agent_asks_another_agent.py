@@ -182,6 +182,34 @@ def test_a_turn_that_gave_no_answer_says_so(node, status, body):
     assert 'once more' in out and 'yourself' in out
 
 
+def test_a_background_turns_ask_stays_background(node, monkeypatch):
+    """FAILS BEFORE THE FIX (review of d89ba714c, rv_ask F2).  A goal's or a
+    scheduled turn's ask went out with a fresh id, a person's turn: it
+    jumped the queue and made running daemons yield (steward rule
+    2026-08-09: background work stays background).  The asking turn's own
+    daemon id now rides the ask."""
+    import core.llm_outbound_logger
+    monkeypatch.setattr(core.llm_outbound_logger, 'turn_request_id',
+                        lambda unbound='': 'daemon_goal42')
+    _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
+    assert STORY in _ask('Story Narrator')
+    rid = node['posts'][0]['json']['request_id']
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    assert rid == 'daemon_goal42'
+    assert not is_genuine_user_request(rid)
+
+
+def test_a_persons_turns_ask_stays_a_persons_turn(node, monkeypatch):
+    import core.llm_outbound_logger
+    monkeypatch.setattr(core.llm_outbound_logger, 'turn_request_id',
+                        lambda unbound='': '1795936000')
+    _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
+    assert STORY in _ask('Story Narrator')
+    rid = node['posts'][0]['json']['request_id']
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    assert is_genuine_user_request(rid)
+
+
 def test_an_unknown_agent_is_refused_with_the_agents_it_may_ask(node):
     _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
     out = _ask('Weather Bot')

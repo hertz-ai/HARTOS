@@ -165,8 +165,10 @@ COMMAND_TOOLS = frozenset({'Shell_Command'})
 #: or request_tools attaches.  Review of 123078e38 (M1): Agent_Browser rode
 #: the time and visual legs' full closure list onto every agent (~386
 #: schema tokens a leg).  command_tools() still hands a coding goal only the
-#: command tools.
-ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser'})
+#: command tools.  ask_agent (integrations.agentic_router.ask_agent_tool) too:
+#: a step that names it gets it; rv_ask F1 on d89ba714c, it rode the time and
+#: visual legs at 637 schema characters a leg.
+ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser', 'ask_agent'})
 
 CREATE_LEG_EXTRA_TOOLS = frozenset({
     'create_code_shard', 'get_coding_benchmarks',

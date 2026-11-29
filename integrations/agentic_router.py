@@ -507,7 +507,7 @@ def _call_turn_reply(agent_id: str, prompt: str, context: Dict) -> Optional[str]
 
 
 def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
-                     who: str) -> Optional[str]:
+                     who: str, request_id: Optional[str] = None) -> Optional[str]:
     """What agent ``prompt_id`` answers ``prompt``, asked as ``person_id`` on
     this node's own /chat, or None (with a warning starting ``who``) when
     /chat is not reached or gives no reply.
@@ -522,14 +522,17 @@ def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
     words.  The caller has checked that the agent is complete here
     (is_complete_here, so /chat REUSEs it) and whom the turn runs as.
     Shared by a call turn (_call_turn_reply) and an agent asking another
-    (ask_agent_tool)."""
+    (ask_agent_tool).  ``request_id``, when given, is the turn's id (a
+    background turn's daemon id, so it stays background); else
+    chat_turn_request mints a person's."""
     from core.chat_client import post_chat
     from core.port_registry import get_local_backend_url
     from integrations.channels.chat_contract import (
         agent_turn_timeout, chat_turn_answer, chat_turn_request, chat_turn_result)
     payload, headers = chat_turn_request(
         person_id, prompt_id, prompt, create_agent=False, media_mode='text',
-        channel_context=channel_context)
+        channel_context=channel_context,
+        **({'request_id': request_id} if request_id else {}))
     try:
         response = post_chat(get_local_backend_url() + '/chat', payload,
                              headers=headers, timeout=agent_turn_timeout())
@@ -630,11 +633,18 @@ def ask_agent_tool(user_id, prompt_id):
                         f"it back would never finish. Do this part yourself.")
             _waiting_on_an_ask[(person, asker)] = (
                 _waiting_on_an_ask.get((person, asker), 0) + 1)
+        # A background turn's ask stays background: its daemon id rides the
+        # ask (steward rule 2026-08-09; review of d89ba714c, F2).  A
+        # person's turn's ask is a person's turn, with its own fresh id.
+        from core.chat_client import DAEMON_PREFIX
+        from core.llm_outbound_logger import turn_request_id
+        asking_id = str(turn_request_id() or '')
         try:
             reply = agent_turn_reply(
                 person, pid, request,
                 {'source_kind': 'agent', 'source_id': asker},
-                f"ask_agent: agent {asker} asking agent {pid}")
+                f"ask_agent: agent {asker} asking agent {pid}",
+                request_id=asking_id if asking_id.startswith(DAEMON_PREFIX) else None)
         finally:
             with _waiting_lock:
                 left = _waiting_on_an_ask.get((person, asker), 1) - 1
