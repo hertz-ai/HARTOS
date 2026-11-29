@@ -405,7 +405,8 @@ from hartos.lifecycle_hooks import (
     action_is_autonomous, action_named_tools, action_own_text,
     is_written_answer, ANSWER_KEYS, user_output_receipt,
     SEND_TOOL, send_is_ask, verdict_waits_on_person, send_delivered,
-    SEND_REPEAT_DELIVERED_PREFIX, longest_answer,
+    SEND_REPEAT_DELIVERED_PREFIX, SEND_DELIVERED_PREFIX, SEND_UNCONFIRMED_REPLY,
+    longest_answer,
     delivered_text, sent_text, window_asked, window_question, tool_call_names,
     recorded_answers,
     hand_goal_to_its_person,
@@ -1128,6 +1129,30 @@ def clear_message_tracking(user_prompt, unique_message_key):
         pass
 
 
+#: A send's mark while its outcome is not known yet, and once it stays
+#: unknown (central's POST got no answer in time).  True once delivered.
+_SEND_UNDER_WAY = 'under_way'
+_SEND_UNCONFIRMED = 'unconfirmed'
+
+
+def _settle_send_mark(user_prompt, unique_message_key, outcome):
+    """Record how a send of these words ended, for a repeat of them in the
+    same request: True delivered (a repeat is a delivery), None unknown (the
+    mark stays, so it is never resent, and a repeat is not called delivered),
+    False not sent (the mark goes, so the words may go out again)."""
+    if outcome is False:
+        clear_message_tracking(user_prompt, unique_message_key)
+        return
+    try:
+        with message_tracking_lock:
+            if (user_prompt in request_id_list_sent_intermediate and unique_message_key
+                    in request_id_list_sent_intermediate[user_prompt]):
+                request_id_list_sent_intermediate[user_prompt][unique_message_key] = (
+                    True if outcome else _SEND_UNCONFIRMED)
+    except Exception as e:
+        _ctx_safe_log('warning', f"send mark not settled: {e!r}")
+
+
 def response_format_template() -> str:
     """The reply shape every prompt shows the agent -- ONE source.
 
@@ -1295,23 +1320,25 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
     message_hash = get_message_hash(response, original_request_id)
     unique_message_key = f"{original_request_id}_{message_hash}"
 
-    message_already_sent = (
-            user_prompt in request_id_list_sent_intermediate and
-            unique_message_key in request_id_list_sent_intermediate[user_prompt]
-    )
-    if message_already_sent:
+    # Check and mark in one step under the lock: two overlapping sends of the
+    # same words both passed a check made outside it.  The mark holds the
+    # send's outcome so far (_settle_send_mark), and a repeat is a delivery
+    # only once the first send is confirmed delivered.  rv_c96a's review of
+    # c96aec1b0, finding 1: a repeat while the first was under way, after it
+    # failed, or after it raised read as delivered with nothing delivered.
+    with message_tracking_lock:
+        if user_prompt not in request_id_list_sent_intermediate:
+            request_id_list_sent_intermediate[user_prompt] = {}
+        _marks = request_id_list_sent_intermediate[user_prompt]
+        earlier = _marks.get(unique_message_key)
+        if earlier is None:
+            _marks[unique_message_key] = _SEND_UNDER_WAY
+    if earlier is True:
         # The person has these words: a delivery (lifecycle_hooks.send_delivered).
         return (f'{SEND_REPEAT_DELIVERED_PREFIX} with request_id: '
                 f'{original_request_id}')
-
-    # Use a lock to ensure thread safety when updating shared state
-    with message_tracking_lock:
-        # Initialize the tracking dictionary for this user_prompt if it doesn't exist
-        if user_prompt not in request_id_list_sent_intermediate:
-            request_id_list_sent_intermediate[user_prompt] = {}
-
-        # Track that we've sent a message for this specific original_request_id
-        request_id_list_sent_intermediate[user_prompt][unique_message_key] = True
+    if earlier is not None:
+        return SEND_UNCONFIRMED_REPLY
 
     # Schedule a task to clear the tracking after the delay
     job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{int(time.time())}"
@@ -1331,58 +1358,67 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
     except Exception as e:
         _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
 
-    # On the desktop the user's chat is the local topic; the cloud host below
-    # is unreachable there (Nunba gui_app.log 2026-09-26: WinError 10061,
-    # the agent's question never arrived).  One publisher for CREATE and
-    # REUSE: core.peer_link.crossbar_publish.publish_agent_message.
-    if is_bundled():
-        from core.peer_link.crossbar_publish import publish_agent_message
-        from hartos.helper import media_items_for
-        media = media_items_for(user_id, media_refs, prompt_id=prompt_id,
-                                request_id=intermediate_request_id)
-        if publish_agent_message(text=response, user_id=user_id,
-                                 request_id=intermediate_request_id,
-                                 prompt_id=prompt_id, inp=inp, media=media):
+    sent = f'{SEND_DELIVERED_PREFIX} with request_id: {original_request_id}'
+    # Settled in the finally: a send that raised (media_items_for, the
+    # publisher, the POST) sent nothing, so its mark goes.
+    outcome = False
+    try:
+        # On the desktop the user's chat is the local topic; the cloud host
+        # below is unreachable there (Nunba gui_app.log 2026-09-26: WinError
+        # 10061, the agent's question never arrived).  One publisher for
+        # CREATE and REUSE: core.peer_link.crossbar_publish.publish_agent_message.
+        if is_bundled():
+            from core.peer_link.crossbar_publish import publish_agent_message
+            from hartos.helper import media_items_for
+            media = media_items_for(user_id, media_refs, prompt_id=prompt_id,
+                                    request_id=intermediate_request_id)
+            if publish_agent_message(text=response, user_id=user_id,
+                                     request_id=intermediate_request_id,
+                                     prompt_id=prompt_id, inp=inp, media=media):
+                outcome = True
+                _ctx_safe_log(
+                    'info',
+                    f'Message published locally with request_id: {intermediate_request_id}')
+                _reuse_spoke(user_prompt)
+                return sent
             _ctx_safe_log(
-                'info',
-                f'Message published locally with request_id: {intermediate_request_id}')
-            _reuse_spoke(user_prompt)
-            return f'Message sent successfully to user with request_id: {original_request_id}'
+                'error',
+                f'Local publish to user failed for request_id: {intermediate_request_id}')
+            # Not published, so the same text may be sent again this turn.
+            return f'Failed to send message to user with request_id: {original_request_id}'
+
+        # Standalone central HARTOS: the chatbot_pipeline backend, through the
+        # one send CREATE's copy uses too (sent once, delivered only on a 2xx).
+        from hartos.helper import post_agent_message
+        delivered, why = post_agent_message(
+            {'user_id': user_id, 'message': response, 'inp': inp,
+             'request_id': intermediate_request_id, 'Agent_status': 'Reuse Mode'})
+
+        # Tool and scheduler threads call this with no Flask app context, so
+        # its logs go through _ctx_safe_log.  With current_app.logger the
+        # success log below raised after the POST, the except branch raised
+        # again, and the caller was told a message it had sent had failed:
+        # central 2026-09-14, 33 of 34 "Working outside of application
+        # context" errors.
+        if not delivered:
+            # False: it did not arrive, so a resend of the same text must go
+            # out and the mark goes (review of f1d599dd9: a 500, then a
+            # resend answered "already sent").  None (no answer in time): it
+            # may have arrived and post_agent_message says not to resend, so
+            # the mark stays, unconfirmed: a repeat is neither resent nor
+            # called delivered.
+            outcome = False if delivered is False else None
+            _ctx_safe_log('error', f"Error sending message to user: {why}")
+            return (f'Failed to send message to user with request_id: '
+                    f'{original_request_id}: {why}')
+        outcome = True
         _ctx_safe_log(
-            'error',
-            f'Local publish to user failed for request_id: {intermediate_request_id}')
-        # Not published, so the same text may be sent again this turn.
-        clear_message_tracking(user_prompt, unique_message_key)
-        return f'Failed to send message to user with request_id: {original_request_id}'
-
-    # Standalone central HARTOS: the chatbot_pipeline backend, through the
-    # one send CREATE's copy uses too (sent once, delivered only on a 2xx).
-    from hartos.helper import post_agent_message
-    delivered, why = post_agent_message(
-        {'user_id': user_id, 'message': response, 'inp': inp,
-         'request_id': intermediate_request_id, 'Agent_status': 'Reuse Mode'})
-
-    # Tool and scheduler threads call this with no Flask app context, so its
-    # logs go through _ctx_safe_log.  With current_app.logger the success log
-    # below raised after the POST, the except branch raised again, and the
-    # caller was told a message it had sent had failed: central 2026-09-14,
-    # 33 of 34 "Working outside of application context" errors.
-    if not delivered:
-        if delivered is False:
-            # It did not arrive, so a resend of the same text must go out:
-            # drop the sent mark set above.  Kept, the resend was answered
-            # "already sent" with nothing delivered (review of f1d599dd9: a
-            # 500, then a resend).  None (no answer in time) keeps the mark:
-            # it may have arrived, and post_agent_message says not to resend.
-            clear_message_tracking(user_prompt, unique_message_key)
-        _ctx_safe_log('error', f"Error sending message to user: {why}")
-        return (f'Failed to send message to user with request_id: '
-                f'{original_request_id}: {why}')
-    _ctx_safe_log(
-        'info',
-        f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
-    _reuse_spoke(user_prompt)
-    return f'Message sent successfully to user with request_id: {original_request_id}'
+            'info',
+            f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
+        _reuse_spoke(user_prompt)
+        return sent
+    finally:
+        _settle_send_mark(user_prompt, unique_message_key, outcome)
 
 
 def _reuse_speaker_says_to_user(user_id, message, prompt_id, inp=''):

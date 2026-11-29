@@ -2919,22 +2919,27 @@ def sent_text(messages, call_id) -> Optional[str]:
 #: user", "... its delivery was not confirmed".
 SEND_DELIVERED_PREFIX = 'Message sent successfully to user'
 #: REUSE's copy's reply to a second send of the same text in the same
-#: request: it publishes nothing, because the person already got those words.
-#: Live 2026-11-30 04:25 IST (agent 351, Speech Flow 6): action 4's send was
-#: this repeat, the step found no receipt and GAVE_UP, and the turn's reply
-#: became the model's report about the turn.  On central a send whose POST
-#: got no answer in time keeps its mark too (post_agent_message says it may
-#: have arrived and must not be resent), so its repeat reads as delivered.
+#: request once the first is confirmed delivered: it publishes nothing,
+#: because the person already got those words.  Live 2026-11-30 04:25 IST
+#: (agent 351, Speech Flow 6): action 4's send was this repeat, the step
+#: found no receipt and GAVE_UP, and the turn's reply became the model's
+#: report about the turn.
 SEND_REPEAT_DELIVERED_PREFIX = 'Message already sent successfully to user'
+#: The send tool's reply when it cannot say the person got the words: the
+#: send was handed on with no confirmation, or (REUSE's copy) a repeat came
+#: while the first send of the same words was still under way or its outcome
+#: stayed unknown (rv_c96a's review of c96aec1b0, finding 1).  Not a delivery.
+SEND_UNCONFIRMED_REPLY = 'Message handed to the sender; its delivery was not confirmed'
 
 
 def send_delivered(body) -> bool:
     """The send's result says the person got it: the tool's own success
-    reply, or its reply to a repeat of words they already got, and nothing
-    else.  hartos-00's review of 476bbd5d8 (critical): failure was judged by
-    tool_reply_failed, which misses the tool's own non-delivery replies, so a
-    send that reached nobody completed the step and "Failed to send message
-    ..." was promoted as a verified success."""
+    reply, or its reply to a repeat of words confirmed delivered earlier in
+    the request, and nothing else.  hartos-00's review of 476bbd5d8
+    (critical): failure was judged by tool_reply_failed, which misses the
+    tool's own non-delivery replies, so a send that reached nobody completed
+    the step and "Failed to send message ..." was promoted as a verified
+    success."""
     return str(body or '').strip().startswith(
         (SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX))
 

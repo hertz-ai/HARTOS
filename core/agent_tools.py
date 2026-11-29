@@ -3963,12 +3963,15 @@ def build_core_tool_closures(ctx):
         # waited on a question the user never saw.  Both
         # send_message_to_user1 copies return "Message sent successfully ..."
         # or "Failed to send message ..."; REUSE's also answers a repeat of
-        # words already sent this request "Message already sent successfully
-        # ..." (lifecycle_hooks.send_delivered reads both as delivered).
+        # words confirmed delivered this request "Message already sent
+        # successfully ..." (lifecycle_hooks.send_delivered reads both as
+        # delivered), and a repeat of words not confirmed yet
+        # SEND_UNCONFIRMED_REPLY.
         result = send_message_to_user1(user_id, text, '', prompt_id)
         if isinstance(result, str) and result:
             return result
-        return 'Message handed to the sender; its delivery was not confirmed'
+        from hartos.lifecycle_hooks import SEND_UNCONFIRMED_REPLY
+        return SEND_UNCONFIRMED_REPLY
 
     tools.append((
         "send_message_to_user",

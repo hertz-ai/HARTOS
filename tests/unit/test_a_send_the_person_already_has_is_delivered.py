@@ -92,6 +92,92 @@ class TestTheRepeatReplyIsADelivery(_BothProjectors):
     def test_a_send_that_reached_nobody_is_still_no_delivery(self):
         for reply in ('Failed to send message to user with request_id: r1',
                       'Message directed to @statusverifier agent, not sending to user',
-                      'Message handed to the sender; its delivery was not confirmed'):
+                      lh.SEND_UNCONFIRMED_REPLY):
             with self.subTest(reply=reply):
                 self.assertFalse(lh.send_delivered(reply))
+
+
+def _sends(publish=None, post=None, bundled=True, user_id='10202',
+           prompt_id='351', request_id='9bdfcf0c'):
+    """REUSE's send tool with its publisher (desktop) or POST (central)
+    faked; returns ``send()`` and a cleanup."""
+    up = f'{user_id}_{prompt_id}'
+    rr.request_id_list[up] = request_id
+    patches = [patch.object(rr, 'is_bundled', return_value=bundled),
+               patch.object(rr, 'scheduler', MagicMock(get_job=lambda *_: None)),
+               patch('hartos.helper.media_items_for', return_value=[])]
+    if publish is not None:
+        patches.append(patch('core.peer_link.crossbar_publish.publish_agent_message',
+                             side_effect=publish))
+    if post is not None:
+        patches.append(patch('hartos.helper.post_agent_message', side_effect=post))
+    for p in patches:
+        p.start()
+
+    def cleanup():
+        for p in reversed(patches):
+            p.stop()
+        rr.request_id_list.pop(up, None)
+        rr.request_id_list_sent_intermediate.pop(up, None)
+
+    return (lambda: rr.send_message_to_user1(user_id, _TEXT, '', prompt_id)), cleanup
+
+
+class TestARepeatIsADeliveryOnlyOnceTheFirstArrived(_BothProjectors):
+    """rv_c96a's review of c96aec1b0, finding 1: the mark was set before the
+    send ran, so a repeat while the first was under way, after it failed, or
+    after it raised read as delivered with nothing delivered."""
+
+    def test_a_repeat_while_the_first_is_under_way_is_not_a_delivery(self):
+        replies = []
+
+        def publish(**_kw):
+            replies.append(send())      # the repeat, while the first is out
+            return False                # ... and the first then fails
+        send, cleanup = _sends(publish=publish)
+        self.addCleanup(cleanup)
+        first = send()
+        self.assertFalse(lh.send_delivered(first))
+        self.assertFalse(lh.send_delivered(replies[0]), (
+            f'{replies[0]!r}: the first send had not arrived'))
+
+    def test_after_a_failed_send_the_words_go_out_again(self):
+        calls = []
+
+        def publish(**_kw):
+            calls.append(1)
+            return len(calls) > 1
+        send, cleanup = _sends(publish=publish)
+        self.addCleanup(cleanup)
+        self.assertFalse(lh.send_delivered(send()))
+        self.assertTrue(lh.send_delivered(send()))
+        self.assertEqual(len(calls), 2, 'the resend must publish')
+
+    def test_a_send_that_raised_leaves_no_mark(self):
+        calls = []
+
+        def publish(**_kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError('publisher down')
+            return True
+        send, cleanup = _sends(publish=publish)
+        self.addCleanup(cleanup)
+        with self.assertRaises(RuntimeError):
+            send()
+        self.assertTrue(lh.send_delivered(send()))
+        self.assertEqual(len(calls), 2, 'the words were never sent; send them')
+
+    def test_central_no_answer_is_neither_resent_nor_called_delivered(self):
+        posts = []
+
+        def post(payload):
+            posts.append(payload)
+            return None, 'no answer in time'
+        send, cleanup = _sends(post=post, bundled=False)
+        self.addCleanup(cleanup)
+        self.assertFalse(lh.send_delivered(send()))
+        repeat = send()
+        self.assertEqual(len(posts), 1, 'it may have arrived: never resent')
+        self.assertFalse(lh.send_delivered(repeat), (
+            f'{repeat!r}: whether it arrived is not known'))

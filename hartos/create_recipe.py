@@ -190,9 +190,11 @@ def publish_agent_thought(last_speaker, messages, user_id):
             return
         if last_speaker.name in ('UserProxy', 'User'):
             return
-        # Skip our own delivery-ack messages to avoid echo loops.
-        if ('Message already sent successfully to user with request_id' in content
-                or 'Message sent successfully to user with request_id' in content):
+        # Skip our own delivery-ack messages to avoid echo loops.  Anywhere
+        # in the text, not only at its start: an ack can sit inside a
+        # StatusVerifier JSON (so not lifecycle_hooks.send_delivered).
+        if any(f'{prefix} with request_id' in content
+               for prefix in (SEND_REPEAT_DELIVERED_PREFIX, SEND_DELIVERED_PREFIX)):
             return
         # Pull the real request_id from threadlocal — the /chat handler
         # set it via thread_local_data.set_request_id (hart_intelligence_
@@ -244,7 +246,7 @@ from agent_ledger.factory import create_production_ledger, get_or_create_ledger
 # Add to your create_recipe.py after imports
 from hartos.lifecycle_hooks import (
     get_registered_groupchat, hand_goal_to_its_person, window_question,
-    recorded_answers,
+    recorded_answers, SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX,
     stale_for_unstarted_action, settled_action_id,
     initialize_deterministic_actions,
     lifecycle_hook_track_action_assignment,
@@ -580,7 +582,8 @@ def send_message_to_user1(user_id, response, inp, prompt_id, media_refs=None):
     except (KeyError, NameError):
         session_turn = user_prompt
     request_id = send_request_id(session_turn)
-    sent = f'Message sent successfully to user with request_id: {request_id}'
+    from hartos.lifecycle_hooks import SEND_DELIVERED_PREFIX as _delivered
+    sent = f'{_delivered} with request_id: {request_id}'
     failed = f'Failed to send message to user with request_id: {request_id}'
 
     if is_bundled():
