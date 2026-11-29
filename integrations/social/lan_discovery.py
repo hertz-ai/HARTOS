@@ -67,6 +67,15 @@ class AutoDiscovery:
             ttl_seconds=int(os.environ.get('HEVOLVE_DISCOVERY_DEDUP_TTL', '3600')),
             max_size=int(os.environ.get('HEVOLVE_DISCOVERY_DEDUP_MAX', '2048')),
             name='peer_discovered_nodes')
+        # Probe answers in the last PROBE_ANSWER_EVERY_S, one entry per prober address.  The same
+        # bounded TTL cache as the dedup above: an address is answered once per window, and no more
+        # than PROBE_ANSWER_MAX addresses per window (a flood from many addresses is held to that).
+        self._probe_answered = TTLCache(ttl_seconds=self.PROBE_ANSWER_EVERY_S,
+                                        max_size=self.PROBE_ANSWER_MAX,
+                                        name='discovery_probe_answers')
+        # (monotonic time, bytes) of the beacon _send_loop last built; a probe answer reuses it
+        # while fresh, so a probe never pays _build_beacon (a code-hash walk on a dev/Linux node).
+        self._last_beacon = None
         self._sock = None
         # Cached list of broadcast addresses (one per usable IPv4 NIC).
         # Refreshed on start; iterated each beacon send.  Replaces the
@@ -446,6 +455,7 @@ class AutoDiscovery:
         while self._running:
             try:
                 beacon = self._build_beacon()
+                self._last_beacon = (time.monotonic(), beacon)
                 # Send the beacon to every usable per-NIC broadcast
                 # address (Win11 multi-NIC: Wi-Fi + Hyper-V + VMware +
                 # Docker virtuals).  A failure on one NIC must not
@@ -468,6 +478,70 @@ class AutoDiscovery:
                 continue
             sleep_with_heartbeat('auto_discovery', self._beacon_interval,
                                  stop_check=lambda: not self._running)
+
+    #: A discovery packet with this 'kind' asks "who is here"; it is answered, never admitted.
+    PROBE_KIND = 'probe'
+    #: One answer per prober address per this many seconds.
+    PROBE_ANSWER_EVERY_S = 5.0
+    #: At most this many prober addresses answered per PROBE_ANSWER_EVERY_S window.
+    PROBE_ANSWER_MAX = 256
+    #: A probe answer reuses _send_loop's last beacon while it is younger than this; other HARTOS
+    #: nodes accept a beacon up to 300 s old (_parse_beacon) and the phone ignores its timestamp.
+    PROBE_BEACON_FRESH_S = 120.0
+
+    def _is_probe(self, data: bytes) -> bool:
+        """A discovery packet that asks who is here: this protocol's magic and type, kind 'probe'."""
+        import json as _json
+        if not data.startswith(self.BEACON_MAGIC):
+            return False
+        try:
+            payload = _json.loads(data[len(self.BEACON_MAGIC):].decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return (isinstance(payload, dict) and payload.get('type') == 'hevolve-discovery'
+                and payload.get('kind') == self.PROBE_KIND)
+
+    @staticmethod
+    def _is_local_source(ip: str) -> bool:
+        """A source the timed broadcast could reach: private, link-local or loopback.  An answer to
+        any other source would leave the LAN (a node on a public IP, Linux/NixOS open UDP 6780 to
+        all, would reflect spoofed probes and hand its identity to the internet)."""
+        import ipaddress
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return addr.is_private or addr.is_link_local or addr.is_loopback
+
+    def _answer_probe(self, ip: str) -> None:
+        """Send this node's beacon to ``ip`` on the discovery port: the prober's listener, which is
+        bound to this port (its probe's own source socket closes right after sending)."""
+        if not self._is_local_source(ip):
+            return
+        answered = self._probe_answered
+        if ip in answered or len(answered) >= self.PROBE_ANSWER_MAX:
+            return
+        answered[ip] = True
+        # Nothing here may end the receive loop: it would stop admitting real beacons, unseen
+        # (both threads beat the same 'auto_discovery' heartbeat, so the sender keeps it fresh).
+        # A build that raises is the likely case, since a probe builds only when _send_loop could
+        # not store a beacon (review rv5, round 2).
+        try:
+            last = self._last_beacon
+            if last is not None and time.monotonic() - last[0] < self.PROBE_BEACON_FRESH_S:
+                beacon = last[1]
+            else:
+                beacon = self._build_beacon()
+                self._last_beacon = (time.monotonic(), beacon)
+            self._sock.sendto(beacon, (ip, self._port))
+        except OSError as e:
+            logger.info(f"AutoDiscovery: could not answer a probe from {ip}: {e}")
+            return
+        except Exception as e:
+            logger.warning(f"AutoDiscovery: answering a probe from {ip} failed: {e}",
+                           exc_info=True)
+            return
+        logger.info(f"AutoDiscovery: answered a discovery probe from {ip}")
 
     def _recv_loop(self) -> None:
         """Listen for beacons from other nodes on the network.
@@ -504,6 +578,17 @@ class AutoDiscovery:
             # the payload, which involves JSON parsing + gossip handoff
             # and could itself block for a noticeable fraction of a second.
             _wd_heartbeat_safe()
+
+            if self._is_probe(data):
+                # A device looking for this node (the phone app sends one the moment it starts:
+                # PeerLinkDiscovery.sendUdpProbe).  It is not a node to admit, so none of the
+                # beacon checks apply (it carries no timestamp, so _parse_beacon dropped it as
+                # stale): answer it with this node's own beacon, straight to the prober's listener,
+                # so it finds this desktop at once instead of on the next timed broadcast (owner
+                # 2026-11-29: "immediately after login we need to establish peerlink"; measured that
+                # day: found at +44 s, and the first ~40 s fell back to the cloud).
+                self._answer_probe(addr[0])
+                continue
 
             payload = self._parse_beacon(data)
             if not payload:
