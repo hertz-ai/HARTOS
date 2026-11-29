@@ -461,7 +461,8 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
         # _decode_on_faster_whisper.
         logger.warning(
             "faster-whisper '%s' failed to load on cuda (%s) — falling back "
-            "to '%s' on CPU (int8) until the STT worker restarts",
+            "to '%s' on CPU (int8) until the process holding the model "
+            "restarts (the STT worker, or the app where it decodes itself)",
             model_size, e, STT_CPU_MODEL_SIZE)
         _faster_whisper_cuda_error = f"load: {e}"
         device, compute_type, loaded_size = "cpu", "int8", STT_CPU_MODEL_SIZE
@@ -601,8 +602,9 @@ def _decode_on_faster_whisper(model_size: str, decode):
             _faster_whisper_cuda_error = f"decode: {e}"
             logger.warning(
                 "faster-whisper decode failed on cuda (%s) — dropping that "
-                "model; STT decodes on CPU (int8) until the STT worker "
-                "restarts", e)
+                "model; STT decodes on CPU (int8) until the process "
+                "holding the model restarts (the STT worker, or the app "
+                "where it decodes itself)", e)
             report = _cuda_library_report(e)
             if report:
                 logger.warning("faster-whisper cuda library: %s", report)
@@ -1949,7 +1951,8 @@ def _transcribe_impl(audio_path: str, language: str = None,
 
 # The faster-whisper size the live worker was spawned for.  Decided by
 # _stt_call at the request that (re)spawns the worker and held for the
-# worker's life, so free-VRAM movement between requests cannot flip the
+# worker's life (and, where no worker could be started and this process
+# decodes, for the app's life), so free-VRAM movement between requests cannot flip the
 # worker between sizes (each flip is a reload; a size never fetched is a
 # download inside the request window, #677).
 _stt_worker_size: Optional[str] = None
@@ -2027,8 +2030,9 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
 
     Runs the STT engine chain in a dedicated worker subprocess so that
     CUDA OOM / CTranslate2 crashes / PyTorch DLL segfaults can't kill
-    the parent process.  Only in a build where no worker can start is it
-    answered in this process (_stt_call).
+    the parent process.  Only where no worker could be started (a build
+    that cannot run one, a missing package, a start that ran out of its
+    time) is it answered in this process (_stt_call).
 
     Args:
         audio_path: Path to audio file (WAV, MP3, WebM, etc.)
@@ -2161,11 +2165,12 @@ def whisper_detect_language(audio_path: str) -> str:
 def unload_whisper():
     """Unload all STT models to free memory.
 
-    The actual models live inside the `_stt_tool` subprocess (see the
-    SUBPROCESS ISOLATION section above), so the authoritative unload is
-    stopping that worker. We ALSO clear the parent-side globals in case
-    a worker-side reference leaked into the parent module state during
-    an import.
+    The models live inside the `_stt_tool` subprocess (see the
+    SUBPROCESS ISOLATION section above), so there the authoritative unload
+    is stopping that worker.  Where no worker could be started this process
+    holds the model itself (_stt_call), and clearing the parent-side
+    globals below is what frees it.  The size decided for the in-process
+    model is not reset here: it holds until the app restarts.
     """
     # 1. Stop the worker subprocess — this is the real VRAM release.
     try:
@@ -2173,8 +2178,8 @@ def unload_whisper():
     except Exception as e:
         logger.warning(f"failed to stop STT worker: {e}")
 
-    # 2. Also clear parent-side caches (only ever populated in the worker,
-    #    but defensive in case something called a legacy helper in-process).
+    # 2. Also clear parent-side caches: populated here where no worker
+    #    could be started and this process decodes (_stt_call).
     global _sherpa_recognizer, _sherpa_model_name
     global _whisper_model, _whisper_model_name
     _drop_faster_whisper_model()
@@ -2826,9 +2831,11 @@ async def _stt_stream_handler(websocket):
       one-shot transcription clients are unaffected.
 
     CRASH ISOLATION:
-      - Model crashes are isolated: _transcribe_buffer routes through
-        _stt_tool.call() which handles subprocess crashes and returns
-        empty strings on failure.
+      - Model crashes are isolated while a worker runs: _transcribe_buffer
+        goes through _stt_call, whose worker call handles subprocess
+        crashes and returns empty strings on failure.  Where no worker
+        could be started the decode is in this process, and a C-level
+        crash in it is not isolated.
       - Protocol-level code (websocket frames, VAD, buffering) runs
         in the daemon thread with an outer try/except (below) so
         Python exceptions are caught and the connection closes cleanly.
@@ -3645,7 +3652,8 @@ def _load():
 
 
 def _synthesize(_model, req: dict) -> dict:
-    """Dispatch STT requests inside the worker subprocess."""
+    """Dispatch STT requests: inside the worker subprocess, or in the
+    parent where no worker could be started (_stt_call)."""
     op = req.get('op', 'transcribe')
     model_size = req.get('model_size')     # stamped by the parent's _stt_call
     if op == 'transcribe':
