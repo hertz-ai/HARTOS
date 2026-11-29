@@ -358,3 +358,47 @@ def test_a_window_empty_at_both_looks_is_still_empty():
 def test_the_second_look_uses_the_vads_own_lower_threshold_where_it_names_one():
     seconds, asked = _speech_in_with(lambda thr: [], neg_threshold=0.3)
     assert asked == [None, 0.3]
+
+
+# ── long audio heard only at the second look (rv_stt3, F3) ──────────────
+
+class _LongAudio:
+    def __len__(self):
+        return wt._DECODE_WINDOW_SAMPLES + 1
+
+
+def test_speech_in_remembers_which_look_heard_the_speech(monkeypatch):
+    monkeypatch.setattr(wt, '_vad_heard_with', 'stale')
+    _speech_in_with(lambda thr: [{'start': 0, 'end': 16000}])
+    assert wt._vad_heard_with is None, 'first look: the library defaults'
+    _speech_in_with(lambda thr: [] if thr is None else [{'start': 0, 'end': 16000}])
+    assert wt._vad_heard_with.threshold == 0.5 - wt._VAD_END_GAP
+    _speech_in_with(lambda thr: [])
+    assert wt._vad_heard_with is None, 'nothing heard: nothing to cut with'
+
+
+def test_long_audio_heard_only_at_the_second_look_is_cut_with_those_options(monkeypatch):
+    """The decode's own cut at the default threshold found nothing in audio
+    the pre-check had let through: a model pass for an empty answer."""
+    looked = SimpleNamespace(threshold=0.35)
+    monkeypatch.setattr(wt, '_vad_heard_with', looked)
+    model = _Model()
+    _run(model, speech=(_LongAudio(), 4.0))
+    _, kw = model.calls[0]
+    assert kw['vad_filter'] is True and kw['vad_parameters'] is looked
+
+
+def test_long_audio_heard_at_the_first_look_keeps_the_librarys_cut(monkeypatch):
+    monkeypatch.setattr(wt, '_vad_heard_with', None)
+    model = _Model()
+    _run(model, speech=(_LongAudio(), 12.0))
+    _, kw = model.calls[0]
+    assert kw['vad_filter'] is True and 'vad_parameters' not in kw
+
+
+def test_a_window_decoded_whole_is_given_no_cut_options(monkeypatch):
+    monkeypatch.setattr(wt, '_vad_heard_with', SimpleNamespace(threshold=0.35))
+    model = _Model()
+    _run(model, speech=([0.0] * 16000, 1.0))
+    _, kw = model.calls[0]
+    assert kw['vad_filter'] is False and 'vad_parameters' not in kw

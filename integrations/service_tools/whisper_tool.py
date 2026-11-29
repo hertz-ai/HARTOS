@@ -836,15 +836,27 @@ def _speech_in(audio_path):
     Raises when the audio or the VAD cannot be read."""
     from faster_whisper.audio import decode_audio
     from faster_whisper.vad import get_speech_timestamps
+    global _vad_heard_with
     audio = decode_audio(audio_path, sampling_rate=16000)
-    chunks = get_speech_timestamps(audio)
+    chunks, heard_with = get_speech_timestamps(audio), None
     if not chunks:
         # Nothing at the VAD's start threshold.  Before the window is called
         # empty and never decoded, the VAD is asked once more at its own
         # lower threshold (_second_look): quiet or flat speech sits between
         # the two.
-        chunks = get_speech_timestamps(audio, _second_look())
+        heard_with = _second_look()
+        chunks = get_speech_timestamps(audio, heard_with)
+    _vad_heard_with = heard_with if chunks else None
     return audio, sum(c['end'] - c['start'] for c in chunks) / 16000.0
+
+
+#: The VAD options the last _speech_in heard its speech with: None at the
+#: first look (the library's defaults), the second look's options where only
+#: that heard it.  The decode of audio longer than one window keeps the
+#: library's own cut (vad_filter) and must cut with the same options, or it
+#: finds nothing in audio the pre-check let through (review of c9cce48b4,
+#: rv_stt3, F3: one model pass for an empty answer).
+_vad_heard_with = None
 
 
 #: Silero's own gap between the probability at which speech STARTS and the
@@ -877,16 +889,35 @@ def _second_look():
     ten, and for the 8 that already passed, nothing or text the gate drops.
     Silence is refused as before and costs no decode.
 
-    That one invented sentence is not answered: on the always-on mic every
-    final is judged by the turn's model before the agent replies
-    (integrations/audio/addressee), and the judge's own question, put to
-    the local model with that sentence and three other texts Whisper
-    invents ("Thank you for watching!", "I'll see you in the next video.",
-    "You"), called all of them room talk, with and without an open
-    question (8 of 8), while "Apple." under "Can you say apple?" and
-    "Nunba, can you hear me?" were taken as said to the agent.  A file
-    upload (phone call audio, /voice/transcribe) has no such judge and
-    would return the sentence as heard.
+    Who catches that sentence, and who does not.  On the ALWAYS-ON mic a
+    final reaches /chat marked open_mic, and there the turn's model judges
+    it before the agent replies (integrations/audio/addressee).  The
+    judge's own question, put to the local model with that sentence and
+    three other texts Whisper invents ("Thank you for watching!", "I'll
+    see you in the next video.", "You"), called all of them room talk,
+    with and without an open question (8 of 8), while "Apple." under "Can
+    you say apple?" and "Nunba, can you hear me?" were taken as said to
+    the agent.
+
+    That judge does NOT stand in front of everything a decode reaches
+    (review of c9cce48b4, rv_stt3, F2).  These are older than the second
+    look; it raises how often non-speech gets to them (8 -> 19 of 70
+    sounds reach the model):
+      * a mic the person clicked on, or the native mic: its finals carry
+        no open_mic mark and are sent as the person's own words;
+      * the voice window: every desktop-mic final is kept two minutes
+        (_hear_voice) and read into the agent's next prompt;
+      * the learner (_maybe_ingest_audio_sensor): the sound is paired
+        with the invented words as if they were said;
+      * call streams (_maybe_enqueue_call_segment): no judge;
+      * a question the agent has open, when the judge cannot say (a busy
+        one-slot model): the words are answered as the reply, so in a
+        drill a chime's invented sentence can be taken for the child's
+        answer (addressee.decide_open_mic_turn);
+      * uploads: the phone route, Nunba's /voice/transcribe and its audio
+        watchers, channel voice notes, the shell's voice route.
+    The post-filter also keeps sherpa-onnx text on a second-look window,
+    and sherpa has no no_speech gate of its own (F4).
 
     Speech is judged by the model and the context, not by a line of ours
     (owner 2026-11-26), and a modality is not filtered ahead of that
@@ -986,6 +1017,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             # either way; 7% more decode seconds in all.  Nothing new is let
             # in: a window the VAD hears no speech in is still never decoded.
             kwargs["vad_filter"] = False
+        elif _vad_heard_with is not None:
+            kwargs["vad_parameters"] = _vad_heard_with
 
     def _decode(model):
         segments, info = model.transcribe(source, **kwargs)
