@@ -68,9 +68,14 @@ def _rig(armed=True):
     # the completion check would add.
     menu.helper_tool_names = lambda agent: set()
     menu.named_function_names = lambda names, registry: set(names)
+    # The prose reader names nothing here: this rig pins the title path.
+    # The prose path is pinned on the real modules in
+    # tests/unit/test_a_create_step_post_attaches_only_what_is_new.py.
+    menu.attachable_tool_names = lambda registry, core_tools=None: []
     hooks = types.ModuleType('hartos.lifecycle_hooks')
     hooks.SEND_TOOL = 'send_message_to_user'
     hooks.action_named_tools = lambda agents, text, where='': (set(), [])
+    hooks.text_named_tools = lambda text, candidates: []
     svc = types.ModuleType('integrations.service_tools')
     svc.service_tool_registry = object()
     ns = _lift(CREATE, {'_attach_named_for_create_step'},

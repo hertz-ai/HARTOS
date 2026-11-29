@@ -1147,6 +1147,29 @@ def named_function_names(names, registry):
     return out
 
 
+def attachable_tool_names(registry, core_tools=None):
+    """Every name a step can name a tool by that attach_for_names attaches:
+    each core closure's name, each service tool's name and each of its
+    endpoints' function names, from the same two sources attach_for_names
+    reads.  Read against a step's words by
+    hartos.lifecycle_hooks.text_named_tools, so CREATE's per-step attach
+    gives a step the tools its prose names ("Use crawl4ai to read ...") as
+    well as its `<tool>: <argument>` title.  Never raises: an unreadable
+    registry yields the core names, and says so."""
+    out = [str(t[0]) for t in (core_tools or []) if t and t[0]]
+    try:
+        from integrations.service_tools.registry import endpoint_function_name
+        for tool_name, tool in (getattr(registry, '_tools', None) or {}).items():
+            out.append(str(tool_name))
+            for ep_name in (getattr(tool, 'endpoints', None) or {}):
+                out.append(endpoint_function_name(tool_name, ep_name))
+    except Exception as err:
+        tool_logger.warning(
+            f"attachable_tool_names: service registry unreadable ({err!r}); "
+            f"a step's prose is read against the core tools only")
+    return list(dict.fromkeys(out))
+
+
 def attach_for_names(names, helper, executor, registry, attached_names,
                      core_tools=None):
     """Attach the tools a turn NAMES outright — registry AND core closures.

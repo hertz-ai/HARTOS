@@ -5473,7 +5473,17 @@ def _attach_named_for_create_step(agents_object, action_text, user_prompt):
     crawl4ai to call; the model asked the person instead, and the step was
     banked with an empty tool.  The per-turn attach (_attach_for_create_turn)
     reads only the person's words, once per turn, and a creation turn walks
-    several steps.  Returns the number of tools attached; never raises."""
+    several steps.
+
+    A step's prose names its tools too, read by the rule the completion
+    check holds it to (lifecycle_hooks.text_named_tools over every name the
+    attach can attach).  Live 2026-11-29 23:49 IST, agent 358 "Daily News
+    Channel" on the tablet: step 1 "Use crawl4ai to read the BBC World RSS
+    feed at http://..." gave the title reader nothing, so no crawler was
+    attached; request_tools put crawl4ai_crawl on the Helper only, and the
+    Assistant posted 45 ask_person cards to the person over 15 minutes
+    before a second request happened to name the crawler.  Returns the
+    number of tools attached; never raises."""
     try:
         assistant = agents_object['assistant']
         helper = agents_object['helper']
@@ -5481,14 +5491,20 @@ def _attach_named_for_create_step(agents_object, action_text, user_prompt):
         if attached is None:
             return 0
         from hartos.reuse_recipe import _tool_name_candidates
+        from core.agent_tool_menu import (
+            attach_for_names, attachable_tool_names, fit_schema_to_ctx,
+            helper_tool_names, named_function_names)
+        from hartos.lifecycle_hooks import (
+            SEND_TOOL, action_named_tools, text_named_tools)
+        from integrations.service_tools import service_tool_registry
         names = _tool_name_candidates(action_text)
+        for _named in text_named_tools(action_text, attachable_tool_names(
+                service_tool_registry,
+                getattr(assistant, '_hart_core_tools', None))):
+            if _named not in names:
+                names.append(_named)
         if not names:
             return 0
-        from core.agent_tool_menu import (
-            attach_for_names, fit_schema_to_ctx, helper_tool_names,
-            named_function_names)
-        from hartos.lifecycle_hooks import SEND_TOOL, action_named_tools
-        from integrations.service_tools import service_tool_registry
         # This step's own tools: the functions its names stand for, and every
         # function the completion check demands of it.  The same protect set
         # as REUSE's _fit (core.agent_tool_menu.named_function_names), so the

@@ -3556,11 +3556,27 @@ def action_named_tools(agents, action_text, where=''):
             if _cn:
                 names.add(_cn)
     text = action_own_text(action_text).lower()
-    referenced = [n for n in names if _text_names_tool(text, n)]
+    referenced = text_named_tools(text, names)
     for fn in _service_functions_named_by_tool(text, names, referenced, where):
         if fn not in referenced:
             referenced.append(fn)
     return names, referenced
+
+
+def text_named_tools(action_text, candidates):
+    """The names among ``candidates`` that an action's words name, in
+    ``candidates`` order: _text_names_tool's reading of action_own_text.
+
+    THE rule action_named_tools holds a step to.  CREATE's per-step attach
+    (create_recipe._attach_named_for_create_step) reads the step's words
+    with it too, so a step is given every tool the check will hold it to.
+    Live 2026-11-29 23:49 IST, agent 358 "Daily News Channel" on the tablet:
+    step 1 "Use crawl4ai to read the BBC World RSS feed at http://..." gave
+    the title-only reader (reuse_recipe._tool_name_candidates) nothing, so
+    the step got no crawler, and the model posted 45 ask_person cards to
+    the person over 15 minutes instead of reading the feed."""
+    text = action_own_text(action_text).lower()
+    return [n for n in (candidates or ()) if _text_names_tool(text, n)]
 
 
 def _where_for_log(where=''):
