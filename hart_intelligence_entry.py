@@ -8825,6 +8825,29 @@ def _own_build_input(config):
     return 'Continue building this agent from its saved plan.'
 
 
+def _build_turn_input(saved_input, prompt, user_id, prompt_id):
+    """(text, recipe() keyword arguments) for a person's turn that runs an
+    unfinished agent's build.  THE rule for both sites that run one (the
+    reuse route's unfinished-agent block and Phase 2), so they cannot drift.
+
+    The person's own words when the build holds a step for THIS person
+    (build_holds_a_step_for_the_person): their words are that step's answer.
+    Otherwise the build's saved input, which answers no step
+    (text_is_the_persons=False; the 11-10 protection).  With no saved input
+    the turn is an ordinary build turn on the person's words (a creator's own
+    turn mid-build), called exactly as before.
+
+    Live 2026-11-29 10:25 IST, agent 1795918179285: its build held step 1 for
+    the person's topic.  The person answered, the turn came through the reuse
+    route, which ran the build on its goal instead; it asked again and held
+    again, so the build could never finish.  Phase 2 already took the answer."""
+    if not saved_input or (
+            build_holds_a_step_for_the_person is not None
+            and build_holds_a_step_for_the_person(user_id, prompt_id)):
+        return prompt, {'autonomous': True}
+    return saved_input, {'autonomous': True, 'text_is_the_persons': False}
+
+
 def _stamp_agent_face(config, prompt_id, turn_avatar=None):
     """Put the agent's avatar (its face and voice, core.teacher_avatar) on a
     record a saver is about to write: the avatar the saving turn names, else
@@ -13199,16 +13222,11 @@ def _chat_view():
                 # it as the child's speech).  When the build asked this person
                 # for a step, their words are that answer and go as before.
                 _resume = resume_build_input.get(_ak)
-                _resumed = bool(_resume) and not (
-                    build_holds_a_step_for_the_person is not None
-                    and build_holds_a_step_for_the_person(user_id, prompt_id))
-                if _resumed:
-                    response = recipe(user_id, _resume['input'], prompt_id, file_id,
-                                      request_id, autonomous=True,
-                                      text_is_the_persons=False)
-                else:
-                    response = recipe(user_id, prompt, prompt_id, file_id, request_id,
-                                      autonomous=True)
+                _build_text, _build_how = _build_turn_input(
+                    (_resume or {}).get('input'), prompt, user_id, prompt_id)
+                _resumed = _build_how.get('text_is_the_persons') is False
+                response = recipe(user_id, _build_text, prompt_id, file_id,
+                                  request_id, **_build_how)
             finally:
                 try:
                     from integrations.agent_engine.dispatch import mark_create_end as _mce
@@ -13320,11 +13338,15 @@ def _chat_view():
             # parent typed to an unfinished speech agent and the build took
             # his words as the child's turn and praised them.  That input
             # answers no step (text_is_the_persons=False), and the next turns
-            # resume on it too (resume_build_input, read by Phase 2).
+            # resume on it too (resume_build_input, read by Phase 2).  A step
+            # the build asked THIS person for takes their words, as in Phase
+            # 2 (the one rule, _build_turn_input).
             _build_input = _own_build_input(created_json)
             resume_build_input[_ak] = {'input': _build_input, 'label': _agent_label}
-            response = recipe(user_id, _build_input, prompt_id, file_id, request_id,
-                              autonomous=True, text_is_the_persons=False)
+            _build_text, _build_how = _build_turn_input(
+                _build_input, prompt, user_id, prompt_id)
+            response = recipe(user_id, _build_text, prompt_id, file_id, request_id,
+                              **_build_how)
             if response in ('Agent Created Successfully',
                             'Agent Already Created Successfully'):
                 resume_build_input.pop(_ak, None)

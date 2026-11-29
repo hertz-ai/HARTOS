@@ -88,7 +88,8 @@ def _unfinished_agent_block():
 
 # The module-level pieces both resuming sites share (review of cfa9e29ee:
 # one recogniser set, one reply rule, one label rule), taken from the source.
-_HELPERS = ('_own_build_input', '_unfinished_agent_label', '_resumed_build_reply')
+_HELPERS = ('_own_build_input', '_unfinished_agent_label', '_resumed_build_reply',
+            '_build_turn_input')
 
 
 @functools.lru_cache(maxsize=1)
@@ -326,6 +327,32 @@ class TestEveryStopReplyIsShownAsWritten:
     def test_the_same_question_unasked_reads_as_not_finished(self):
         text, _, _, _ = _run(_BUILD_ASKS, holds=False)
         assert text != _BUILD_ASKS and 'not finished' in text, text
+
+
+# ── The reuse route gives a held step the person's answer, as Phase 2 does ──
+# MEASURED live 2026-11-29, agent 1795918179285 (a podcast host): its build
+# held step 1 for the person's topic (09:24:16 IST, "held for the person").
+# The person's next turn, "The topic is: ...", came through this block
+# (10:25:20, "has a config but no flow-0 recipe — routing this reuse turn into
+# creation"), the build ran on the agent's goal instead, asked again word for
+# word and held again (10:25:29): it could never finish.  Phase 2 already gave
+# such a turn the person's words (test_the_answer_to_a_step_it_asked_for_goes_
+# to_the_build below); both sites now ask one rule (_build_turn_input).
+
+class TestTheReuseRouteGivesAHeldStepThePersonsAnswer:
+
+    def test_the_answer_to_a_step_it_asked_for_goes_to_the_build(self):
+        text, _, calls, _ = _run(_BUILD_ASKS, holds=True)
+        assert len(calls) == 1, calls
+        a, k = calls[0]
+        assert a == ('u1', _TURN, _PID, None, 'req-person-1'), a
+        assert k == {'autonomous': True}, k
+        assert text == _BUILD_ASKS, text
+
+    def test_the_next_turns_still_resume_on_the_agents_own_input(self):
+        _, _, _, ns = _run(_BUILD_ASKS, holds=True)
+        assert ns['resume_build_input'][f'u1_{_PID}'] == {
+            'input': _GOAL, 'label': f'"{_LABEL}"'}
 
 
 # ── Phase 2: the second message (probe c2a) and the creator's own turns ────
