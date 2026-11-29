@@ -936,3 +936,16 @@ def test_a_worker_that_started_never_says_it(vault):
     for started in (_Crashes(), _Errors(), _Answers()):
         tw._get_or_start = lambda started=started: started
         assert 'start_failed' not in tw.call({'text': 'a'})
+
+
+def test_a_worker_that_stopped_before_the_call_says_none_is_running(vault):
+    # Review of fec453630 (rv_stt1, A8): it answered a bare "worker error".
+    tw = _worker()
+
+    class _Gone:
+        def call(self, request):
+            raise gw.WorkerNotReady('indic_parler: worker is not running')
+    tw._get_or_start = lambda: _Gone()
+    answer = tw.call({'text': 'a'})
+    assert answer.get('start_failed') is True
+    assert answer.get('transient') is True, 'the next call starts one'

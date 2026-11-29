@@ -370,3 +370,72 @@ def test_transcribe_impl_keeps_text_from_real_speech():
         out = json.loads(wt._transcribe_impl(p))
     assert out['text'] == 'turn on the kitchen light'
     assert out['language'] == 'en'
+
+
+# ── the gate asks the VAD, not the loudness ─────────────────────────────
+# Review of Nunba 713d4658 (rv_stt1, C2): "ball" said at RMS about 297 came
+# back '' because the gate called anything under RMS 400 silence.  Speech is
+# judged by models (owner, 2026-11-26): the gate now reads the bundled VAD.
+
+def _impl_with_vad(path, text, vad):
+    """_transcribe_impl on ``path`` with an engine that answers ``text``
+    and a VAD that answers ``vad`` (seconds of speech, or an exception)."""
+    asked = []
+
+    def _vad(p):
+        asked.append(p)
+        if isinstance(vad, Exception):
+            raise vad
+        return object(), vad
+    wt._vad_said[:] = [None, None]
+    with patch.object(wt, '_speech_in', side_effect=_vad), \
+         patch.object(wt, '_run_engine_chain',
+                      return_value=json.dumps({'text': text, 'language': 'en'})):
+        return json.loads(wt._transcribe_impl(path)), asked
+
+
+def test_a_quiet_word_the_vad_hears_is_kept():
+    quiet = _wav_path(_tone(16000 * 2, 297))
+    assert wt._audio_is_silent(quiet) is True, 'the old line would cut it'
+    out, _ = _impl_with_vad(quiet, 'ball', 0.4)
+    assert out == {'text': 'ball', 'language': 'en'}
+
+
+def test_a_loud_sound_the_vad_hears_no_speech_in_is_dropped():
+    loud = _wav_path(_tone(16000 * 2, 6000))
+    assert wt._audio_is_silent(loud) is False, 'the old line would keep it'
+    out, _ = _impl_with_vad(loud, 'Thank you for watching.', 0.0)
+    assert out['text'] == '' and out['language'] == 'unknown'
+
+
+def test_the_vad_is_not_asked_twice_about_one_clip():
+    p = _wav_path(_tone(16000 * 2, 6000))
+    wt._vad_said[:] = [p, 1.1]      # what the decode's own check left
+    with patch.object(wt, '_speech_in',
+                      side_effect=AssertionError('asked again')), \
+         patch.object(wt, '_run_engine_chain',
+                      return_value=json.dumps({'text': 'say ball', 'language': 'en'})):
+        out = json.loads(wt._transcribe_impl(p))
+    assert out['text'] == 'say ball'
+    wt._vad_said[:] = [None, None]
+
+
+def test_what_the_vad_said_of_another_clip_is_not_used():
+    p = _wav_path(_tone(16000 * 2, 6000))
+    wt._vad_said[:] = ['some other clip.wav', 0.0]
+    out, asked = _impl_with_vad(p, 'say ball', 0.9)
+    wt._vad_said[:] = [None, None]
+    assert out['text'] == 'say ball'
+
+
+def test_a_vad_that_cannot_read_the_clip_drops_nothing():
+    p = _wav_path([0] * 16000 * 2)
+    out, _ = _impl_with_vad(p, 'say ball', RuntimeError('undecodable'))
+    assert out['text'] == 'say ball', 'fails open, as the line it replaces'
+
+
+def test_with_no_vad_installed_the_loudness_reading_still_guards():
+    silent = _wav_path([0] * 16000 * 6)
+    out, _ = _impl_with_vad(silent, "I'm really happy with the reaction.",
+                            ImportError('no faster_whisper'))
+    assert out['text'] == ''

@@ -1682,6 +1682,14 @@ class ToolWorker:
 
         try:
             result = worker.call(request)
+        except WorkerNotReady as e:
+            # It stopped between the start and this call (idle stop, or it
+            # died with nothing asked of it): no worker is running, and the
+            # next call starts one.  Review of fec453630 (rv_stt1, A8): this
+            # answered a bare "worker error", neither start_failed nor
+            # transient, so a caller could not tell it from a refusal.
+            return {'error': f'{self.tool_name} worker error: {e}',
+                    'transient': True, 'start_failed': True}
         except (WorkerCrash, WorkerTimeout) as e:
             # Subprocess died. Worker will respawn on next call.
             logger.warning(f"{self.tool_name}: worker crash: {e}")

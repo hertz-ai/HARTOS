@@ -777,6 +777,36 @@ def _fits_one_decode_window(audio) -> bool:
         return False
 
 
+#: What the VAD last said, [audio path, seconds of speech]: the decode asks
+#: it (_faster_whisper_transcribe) and the post-filter reads the same answer
+#: for the same clip instead of running the VAD a second time (_no_speech_in).
+_vad_said = [None, None]
+
+
+def _no_speech_in(audio_path) -> bool:
+    """True when the clip holds no speech, by the VAD's word (_speech_in:
+    the bundled Silero model).  The post-filter's guard against text an
+    engine invents from an empty room (_transcribe_impl).
+
+    It was a loudness line: peak RMS under 400 called the clip silent
+    (_audio_is_silent).  Speech is judged by models, not by loudness (owner,
+    2026-11-26), and the line cut real words: "ball" said at RMS about 297
+    came back '' (review of Nunba 713d4658, rv_stt1, C2), with ordinary
+    room clips only 11-13 dB above it.  The loudness reading is kept for
+    the one install that has no VAD to ask (no faster_whisper: sherpa-onnx
+    or openai-whisper alone), where the choice is that or no guard.  Fails
+    open like the line it replaces: a clip the VAD cannot read is not
+    called empty."""
+    if _vad_said[0] == audio_path and _vad_said[1] is not None:
+        return _vad_said[1] <= 0
+    try:
+        return _speech_in(audio_path)[1] <= 0
+    except ImportError:
+        return _audio_is_silent(audio_path)
+    except Exception:
+        return False
+
+
 def _speech_in(audio_path):
     """(audio, seconds of speech) for ``audio_path``: the clip as 16 kHz mono
     float, and how much of it the bundled Silero VAD hears as speech.  It is
@@ -846,6 +876,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     speech_seconds = None
     try:
         audio, speech_seconds = _speech_in(audio_path)
+        _vad_said[:] = [audio_path, speech_seconds]
     except Exception as e:
         # Said once per process: without the VAD every window, room noise
         # included, is decoded with no bound, and the log must say why.
@@ -1783,9 +1814,9 @@ def _transcribe_impl(audio_path: str, language: str = None,
     # ("I'm really happy with the reaction." and three more) whose audio
     # measured 0-86 RMS against a threshold of 400.  Fails open on formats it
     # cannot decode — see _audio_is_silent.
-    if payload.get('text') and _audio_is_silent(audio_path):
+    if payload.get('text') and _no_speech_in(audio_path):
         logger.info(
-            "STT silence gate: dropped %r — audio has no speech-level energy",
+            "STT silence gate: dropped %r — the VAD hears no speech in the audio",
             (payload.get('text') or '')[:80])
         payload['text'] = ''
         payload['language'] = 'unknown'
@@ -1840,16 +1871,59 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
     Returns:
         JSON string with 'text' and 'language' keys.
     """
-    result = _stt_call({
-        'op': 'transcribe',
-        'audio_path': audio_path,
-        'language': language,
-    })
-    if 'error' in result:
-        return json.dumps(result)
-    raw = result.get('raw_json', json.dumps(result))
+    global _stt_worker_cannot_start
+    if _stt_worker_cannot_start is None:
+        result = _stt_call({
+            'op': 'transcribe',
+            'audio_path': audio_path,
+            'language': language,
+        })
+        if not _worker_cannot_start(result):
+            if 'error' in result:
+                return json.dumps(result)
+            raw = result.get('raw_json', json.dumps(result))
+            _audit_transcript(audio_path, raw, language)
+            return raw
+        _stt_worker_cannot_start = str(
+            result.get('cause') or result.get('error') or 'unknown')
+        logger.warning(
+            "STT: the worker cannot start in this build (%s); speech is "
+            "decoded in this process from now on, and no worker is started "
+            "again until the app restarts", _stt_worker_cannot_start)
+    # No worker can run here, so this process holds the one model: the same
+    # engines, post-filter and audit line the worker gives (_transcribe_impl).
+    try:
+        raw = _transcribe_impl(audio_path, language, faster_whisper_model_size())
+    except Exception as e:
+        return json.dumps({
+            'error': (f'STT worker cannot start ({_stt_worker_cannot_start}) '
+                      f'and the decode in this process failed: {e}'),
+            'cause': _stt_worker_cannot_start, 'start_failed': True})
     _audit_transcript(audio_path, raw, language)
     return raw
+
+
+#: Why no STT worker can start in this build, once a start failed for a
+#: reason that does not pass; None while a worker may still run.
+_stt_worker_cannot_start = None
+
+
+def _worker_cannot_start(result: dict) -> bool:
+    """True when the worker's answer says no worker can start HERE: a start
+    that failed for a reason that will not pass by itself (cx_Freeze on
+    macOS: the frozen binary has no ``-m module`` entry, so the child exits
+    before it loads a model; a missing package).
+
+    Not a start that may pass (a full disk, a paging file, a worker that
+    stopped between start and call: ``transient``): decoding here then would
+    load a second model beside the worker's once it is back (review of
+    Nunba 713d4658, rv_stt1: two Whispers on the GPU and two bookings after
+    a recovered start).  Not a gated model either (``needs_key``): that
+    waits for the owner's key, and a decode here would fail on the same
+    repo.  And never a worker that started: what failed in it would run
+    inside the app."""
+    return bool(result.get('start_failed') and not result.get('transient')
+                and not result.get('needs_key'))
 
 
 def _audit_transcript(audio_path: str, raw: str, language: Optional[str]) -> None:
