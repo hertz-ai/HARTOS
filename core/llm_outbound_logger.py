@@ -2224,6 +2224,17 @@ def report_message_chars(report: str) -> int:
     try:
         return len(str(json.loads(report).get('message') or ''))
     except Exception:
+        pass
+    # A verdict that carries headlines often holds a quote that is not
+    # escaped ('... says "no deal" ...'): strict JSON refuses it, and the
+    # report then counted for nothing while the pipeline read it whole
+    # (hartos.helper.retrieve_json starts with json_repair; review of
+    # 77728045f, rv_br5: 0 here, 324 characters there).
+    try:
+        from json_repair import repair_json
+        read = json.loads(repair_json(report))
+        return len(str(read.get('message') or '')) if isinstance(read, dict) else 0
+    except Exception:
         return 0
 
 
@@ -2768,7 +2779,20 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
     # assistant tool_calls, StatusVerifier, tool] trimmed to [system, user,
     # user, tool] -- the result kept, the call it answers dropped.
     units = _drop_units(messages)
-    must_stay = protected + messages[-1:]
+    # A TURN THAT CARRIES A REPORT IS NOT DROPPED.  A finished action's
+    # verdict is the only record of its result once its raw result is gone
+    # (reports_in).  Merged into the protected task turn it stayed; sent as
+    # a turn of its own it was dropped whole with the oldest messages.
+    # Live 2026-11-29 07:36 IST (build #12, News Channel, request
+    # 1795917913): action 1's verdict held 12 BBC headlines with links,
+    # the combine step's request had lost that turn, and the reply was
+    # three Verge stories.  Such a turn is cut like any other message the
+    # drop keeps (it joins the candidates below), never removed.
+    carriers = [m for m in messages[start:]
+                if not m.get('tool_calls') and (m.get('role') or '') != 'tool'
+                and reports_in(_content_to_text(m.get('content')))]
+    must_stay = protected + messages[-1:] + [
+        m for m in carriers if not any(m is p for p in protected)]
     while True:
         # Leftmost message that is not the system prompt, not protected and
         # not the newest message -- the same "keep system + newest" floor --

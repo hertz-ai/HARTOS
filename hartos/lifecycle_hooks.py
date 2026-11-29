@@ -1037,7 +1037,10 @@ def _model_says_it_is_no_name(text, path) -> bool:
     known = _name_judged.get(key)
     if known is not None:
         return known
-    if _name_unanswered.get(key):
+    # Membership, not get(): a read through get() renews the entry
+    # (core.session_cache.TTLCache), so a value banked every few minutes
+    # was never asked about again and stayed a blank (review of 4b58e013d).
+    if key in _name_unanswered:
         return False
     try:
         from core.llm_json import ask_model_json

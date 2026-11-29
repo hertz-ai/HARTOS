@@ -55,3 +55,13 @@ def test_the_verdict_shape_the_trim_reads_is_unchanged():
     """core.llm_outbound_logger.reports_in finds '{"status": "completed"'."""
     for prompt in _verifier_prompts():
         assert '{"status": "completed","action": "current action"' in prompt
+
+
+def test_the_per_turn_request_says_what_the_message_is_for_too():
+    """Review of 77728045f: the request posted when a verdict could not be
+    read still said only "message": "message here"."""
+    src = open(SRC, encoding='utf-8').read()
+    at = src.index("'Hey @StatusVerifier Agent, Please verify the status of the action '")
+    line = src[at:src.index('\n', at)]
+    assert '"message here"' not in line
+    assert 'later actions read only this' in line

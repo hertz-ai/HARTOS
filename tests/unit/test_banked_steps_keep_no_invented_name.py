@@ -303,3 +303,20 @@ def test_the_model_is_asked_once_for_a_value_and_never_for_a_said_name(bank, lh,
     bank(trace)
     lh.build_answer_blanks(UP, trace)
     assert [value for value, _name in judge] == ['Amma']
+
+
+def test_the_unanswered_note_is_not_renewed_by_being_read(bank, lh, judge, monkeypatch):
+    """Review of 4b58e013d: read through get(), the bounded cache renews
+    the entry, so a value banked every few minutes was never asked about
+    again.  Membership does not renew it."""
+    class Note(dict):
+        def get(self, *a, **k):
+            raise AssertionError('get() renews the entry; use membership')
+    monkeypatch.setattr(lh, '_name_unanswered', Note())
+    assert lh.record_user_answer(UP, 1, 'Zoey', 0)
+    trace = _asked_and_answered('Zoey') + [
+        _call('c2', 'save_data_in_memory', key='child_name', value='Kavya'),
+        _result('c2', 'Saved')]
+    bank(trace)
+    bank(trace)
+    assert [value for value, _name in judge].count('Kavya') == 1

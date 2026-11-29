@@ -333,3 +333,52 @@ def test_room_given_back_never_takes_a_request_over(monkeypatch):
         msgs = _row9()
         out, est_after, got = _trim(msgs, _tight(msgs) + extra, monkeypatch)
         assert est_after <= got, (extra, est_after, got)
+
+
+def test_a_report_with_an_unescaped_quote_is_read_as_the_pipeline_reads_it():
+    """Review of 77728045f (rv_br5): a verdict that carries headlines often
+    holds a quote the model did not escape.  Strict JSON refused it and the
+    report counted for nothing, so its raw result was not cut first."""
+    said = ('{"status": "completed", "action": "a1", "action_id": 1, '
+            '"message": "Top 3: 1. Minister says "no deal" on trade | '
+            'https://www.bbc.com/news/world-1 2. Storm hits coast | '
+            'https://www.bbc.com/news/world-2"}')
+    import json as _json
+    try:
+        _json.loads(said)
+        raise AssertionError('the fixture must be invalid strict JSON')
+    except ValueError:
+        pass
+    assert lol.report_message_chars(said) > 100
+
+
+# ── a report in a turn of its own ───────────────────────────────────────
+
+def _own_turns():
+    """Build #12's shape: action 1's verdict and action 2's order are a
+    user turn of their own, after the task turn, not merged into it."""
+    return [
+        _system(),
+        {'role': 'user', 'name': 'User', 'content': A1 + PAD},
+        _call('c1'),
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': _feed()},
+        {'role': 'user', 'name': 'StatusVerifier', 'content': R1 + '\n\n' + A2},
+        _call('c2'),
+        {'role': 'tool', 'tool_call_id': 'c2', 'content': _feed()},
+        {'role': 'user', 'name': 'StatusVerifier', 'content': R2 + '\n\n' + A3},
+    ]
+
+
+def test_a_report_in_a_turn_of_its_own_is_not_dropped(monkeypatch):
+    """Live 2026-11-29 07:36 IST, request 1795917913: action 1's verdict
+    carried the BBC headlines and the drop pass removed its turn whole."""
+    msgs = _own_turns()
+    whole = [msgs[0], {**msgs[1], 'content': A1}, msgs[4], msgs[7]]
+    budget = _need(whole) + 64 + 200
+    out, est_after, got = _trim(msgs, budget, monkeypatch)
+    sent = '\n'.join(_text(m) for m in out)
+    assert BBC[0][0] in sent and BBC[0][1] in sent, (
+        "action 1's report left the request")
+    assert VERGE[0][0] in sent
+    assert A3_HEAD in sent
+    assert est_after <= got

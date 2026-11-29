@@ -8486,7 +8486,7 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                         current_app.logger.warning(f'it is not a json object the error is: {e}')
                         current_app.logger.info('it is not a json object You should ask status verifier to give response in proper format & not move ahead to next action')
                         actions_prompt = user_tasks[user_prompt].get_action(user_tasks[user_prompt].current_action - 1)
-                        message = 'Hey @StatusVerifier Agent, Please verify the status of the action ' + f'{user_tasks[user_prompt].current_action}: {actions_prompt}' + '\n performed and Respond in the following format {"status": "status here","action": "current action","action_id": ' + f'{user_tasks[user_prompt].current_action}' + ',"message": "message here"}'
+                        message = 'Hey @StatusVerifier Agent, Please verify the status of the action ' + f'{user_tasks[user_prompt].current_action}: {actions_prompt}' + '\n performed and Respond in the following format {"status": "status here","action": "current action","action_id": ' + f'{user_tasks[user_prompt].current_action}' + ',"message": "the actual result of the action, copied from the tool result (items, names, numbers, full links): later actions read only this"}'
                         # chat_instructor (UserProxyAgent), not assistant: a
                         # message initiated by an AssistantAgent lands as
                         # role='assistant' in every other agent's view, and a
