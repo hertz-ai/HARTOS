@@ -210,12 +210,52 @@ def judge(monkeypatch, lh):
 
     def ask_model_json(content, schema, name, **_k):
         value = re.search(r'saved the value "([^"]+)"', content).group(1)
+        key = re.search(r'under the key "([^"]+)"', content).group(1)
         asked.append((value, name))
-        verdict = _ONE_PERSONS_NAME.get(value)
+        verdict = _BY_KEY.get((value, key), _ONE_PERSONS_NAME.get(value))
         return None if verdict is None else {'one_persons_own_name': verdict}
     monkeypatch.setattr(llm_json, 'ask_model_json', ask_model_json)
     monkeypatch.setattr(lh, '_name_judged', {})
+    monkeypatch.setattr(lh, '_name_unanswered', {})
     return asked
+
+
+#: The same word under another key is another question: a child the model
+#: made up and called "Teddy" is a person's name there.
+_BY_KEY = {('Teddy', 'child_name'): True}
+
+
+def test_a_verdict_for_one_key_does_not_answer_for_another(bank, lh, judge):
+    """Review of 40388d50f: "Teddy" judged a toy under
+    child.favorite_toy_name was then kept, unasked, as a made-up child's
+    name under child_name."""
+    assert lh.record_user_answer(UP, 1, 'Zoey', 0)
+    bank(_asked_and_answered('Zoey') + [
+        _call('c2', 'save_data_in_memory', key='child.favorite_toy_name',
+              value='Teddy'),
+        _result('c2', 'Saved'),
+        _call('c3', 'send_message_to_user', text='Where is Teddy? Say Teddy.',
+              expects_reply=False),
+        _result('c3', 'Message sent successfully to user')])
+    raw, _data = bank(_asked_and_answered('Zoey') + [
+        _call('c2', 'save_data_in_memory', key='child_name', value='Teddy'),
+        _result('c2', 'Saved'),
+        _call('c3', 'send_message_to_user', text='Hello Teddy! Say ball.',
+              expects_reply=False),
+        _result('c3', 'Message sent successfully to user')])
+    assert 'teddy' not in raw.lower(), raw
+    assert [value for value, _name in judge].count('Teddy') == 2
+
+
+def test_an_unanswered_question_is_not_asked_again_in_the_same_pass(bank, lh, judge):
+    """Each ask of a model that does not answer waits out the timeout."""
+    assert lh.record_user_answer(UP, 1, 'Zoey', 0)
+    trace = _asked_and_answered('Zoey') + [
+        _call('c2', 'save_data_in_memory', key='child_name', value='Kavya'),
+        _result('c2', 'Saved')]
+    bank(trace)
+    lh.build_answer_blanks(UP, trace)
+    assert [value for value, _name in judge].count('Kavya') == 1
 
 
 @pytest.mark.parametrize('key, word, lesson', [

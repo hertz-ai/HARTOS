@@ -999,8 +999,20 @@ _NAME_JUDGE_SCHEMA = {
     'type': 'object',
     'properties': {'one_persons_own_name': {'type': 'boolean'}},
     'required': ['one_persons_own_name'], 'additionalProperties': False}
-#: What the model already said about a value, by the value, for this process.
-_name_judged = {}
+#: What the model already said about a value saved under a key, by (value,
+#: key).  By the value alone, "Teddy" judged under child.favorite_toy_name
+#: answered for a made-up child called "Teddy" under child_name too, and that
+#: name was banked unblanked without the model being asked (review of
+#: 40388d50f, rv_40388, 2026-11-29).  Bounded and aged like the ledger
+#: registry beside it.  A question the model did not answer is remembered
+#: as None, so one banking pass does not wait out the timeout once per use
+#: of the value; it is asked again when the entry ages out.
+_name_judged = TTLCache(ttl_seconds=28800, max_size=10000, name='name_judged')
+#: How long an unanswered question is not asked again: the ask's own wait,
+#: taken twenty times.
+_NAME_ASK_TIMEOUT = 15.0
+_name_unanswered = TTLCache(ttl_seconds=int(_NAME_ASK_TIMEOUT * 20),
+                            max_size=10000, name='name_unanswered')
 
 
 def _model_says_it_is_no_name(text, path) -> bool:
@@ -1016,17 +1028,21 @@ def _model_says_it_is_no_name(text, path) -> bool:
     language, not for a word list (owner 2026-11-26).
 
     One stateless question through the one model door (core.llm_json.
-    ask_model_json), only for a value nobody said that already reads as a
-    name, so it is rare.  The value is one the model made up, so no person's
-    word leaves with it.  False when the model cannot be asked or does not
-    say: the value then stays what _reads_as_a_name took it for."""
-    key = str(text).strip().casefold()
-    if key in _name_judged:
-        return _name_judged[key]
+    ask_model_json), only for a value nobody said in those words that
+    already reads as a name, so it is rare.  The question goes to the node's
+    own configured model, the one the build's turns already go to.  False
+    when the model cannot be asked or does not say: the value then stays
+    what _reads_as_a_name took it for."""
+    key = (str(text).strip().casefold(), str(path))
+    known = _name_judged.get(key)
+    if known is not None:
+        return known
+    if _name_unanswered.get(key):
+        return False
     try:
         from core.llm_json import ask_model_json
         reply = ask_model_json(
-            f'An assistant that teaches a child to speak saved the value '
+            f'An assistant saved the value '
             f'"{text}" in its notes under the key "{path}".  Is "{text}" the '
             f'own given name of one particular person (like "Liam" or '
             f'"Meena"), or is it a word people call someone by, such as a '
@@ -1034,12 +1050,14 @@ def _model_says_it_is_no_name(text, path) -> bool:
             f'word for a thing?  Answer one_persons_own_name true only for '
             f'the own given name of one particular person.',
             _NAME_JUDGE_SCHEMA, 'made_up_name', max_tokens=20,
-            timeout=15.0, once=True)
+            timeout=_NAME_ASK_TIMEOUT, once=True)
     except Exception as e:
         logger.debug(f'made-up name: the model could not be asked: {e}')
+        _name_unanswered[key] = True
         return False
     verdict = (reply or {}).get('one_persons_own_name')
     if not isinstance(verdict, bool):
+        _name_unanswered[key] = True
         return False
     _name_judged[key] = not verdict
     return not verdict
