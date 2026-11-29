@@ -935,7 +935,11 @@ class ModelOrchestrator:
 
             # Eviction-policy flags. See the ModelState docstring for the
             # full rationale and the 2026-04-12 incident context.
-            _pinned = False
+            # The row's own pin (ModelEntry.pinned) holds for every model type: it was read
+            # nowhere, so a pinned row was idle-swept like any other.  vlm-qwen08b carries it
+            # (populate_vlm_catalog): the 0.8B caption server stays up from boot (owner 11-29),
+            # and only an explicit swap target (request_swap's evict_target) takes it out.
+            _pinned = bool(getattr(entry, 'pinned', False))
             _pressure_evict_only = False
             if entry.model_type == 'llm':
                 # Use catalog purpose assignment (admin-configurable).

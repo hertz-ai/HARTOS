@@ -1311,8 +1311,21 @@ class Qwen08BBackend(VisionBackend):
             time.sleep(1)
             if self._is_serving():
                 logger.info(f"Qwen3.5-0.8B ready on port {self._port}")
+                self._note_standalone_loaded()
                 return True
         return False
+
+    def _note_standalone_loaded(self):
+        """A server this backend launched (standalone, no Nunba) is written to its
+        catalog row here, the one writer of the row on such a node: VisionService no
+        longer writes it (the row is the server's, not the camera pipeline's)."""
+        try:
+            from integrations.service_tools.model_orchestrator import get_orchestrator
+            from integrations.service_tools.vram_manager import vram_manager
+            device = 'gpu' if vram_manager.detect_gpu().get('cuda_available') else 'cpu'
+            get_orchestrator().notify_loaded('vlm', self.name, device=device)
+        except Exception as e:
+            logger.debug(f"Qwen3.5-0.8B: catalog not told of the standalone server: {e}")
 
     def stop(self):
         """Stop the 0.8B server THIS backend launched (standalone) to free GPU
@@ -1641,8 +1654,10 @@ def populate_vlm_catalog(catalog) -> int:
         # (id, name, vram_gb, ram_gb, disk_gb, quality, speed, min_tier, backend,
         #  supports_gpu, supports_cpu, caps, tags)
         (
+            # vram 1.3: the server's measured process on build #15 (1351 MiB, Windows GPU
+            # Process Memory, 2026-11-29); 0.5 was the weights alone.
             'vlm-qwen08b', 'Qwen3.5-0.8B (caption)',
-            0.5, 0.8, 0.75, 0.70, 0.98, 'lite',
+            1.3, 0.8, 0.75, 0.70, 0.98, 'lite',
             'api', True, True,
             {'image_input': True, 'video_input': False, 'description_loop': True,
              'computer_use': False, 'continuous_captioning': True},
@@ -1682,6 +1697,18 @@ def populate_vlm_catalog(catalog) -> int:
         ),
     ]
 
+    # This populator's own data per row, kept in step on a row an earlier build persisted
+    # (the media_agent pattern for gpu_yields_to).  vlm-qwen08b, the 0.8B caption server:
+    #   pinned - up from boot and kept up (owner 11-29: "the smallest model we start early");
+    #       no idle sweep or pressure eviction takes it, only an explicit swap target.
+    #   vram_gb - the measured process, so a fit sum about it is true.
+    # gpu_yields_to ['video_gen'] (the face's load pauses it on a GPU too small for both) is NOT
+    # set yet: until the lifecycle unloads this row through its loader, a swap of it would stop
+    # nothing and still tell the person it was paused (design face_pauses_captions_on_8gb, M5).
+    owned = {
+        'vlm-qwen08b': {'pinned': True, 'vram_gb': 1.3},
+    }
+
     added = 0
     for (mid, name, vram, ram, disk, quality, speed, min_tier,
          backend, sup_gpu, sup_cpu, caps, tags) in vlm_models:
@@ -1691,6 +1718,12 @@ def populate_vlm_catalog(catalog) -> int:
         # claimed, and vlm-minicpm-v2 was OSCILLATING because of this line
         # (added by one populate, swept by the next, added by the third).
         if catalog.already_registered(mid):
+            existing = catalog.get(mid)
+            want = owned.get(mid, {})
+            stale = {k: v for k, v in want.items()
+                     if existing is not None and getattr(existing, k, None) != v}
+            if stale:
+                catalog.override(mid, **stale)
             continue
         entry = ModelEntry(
             id=mid, name=name, model_type=ModelType.VLM,
@@ -1705,6 +1738,8 @@ def populate_vlm_catalog(catalog) -> int:
             quality_score=quality, speed_score=speed,
             tags=tags,
         )
+        for k, v in owned.get(mid, {}).items():
+            setattr(entry, k, v)
         catalog.register(entry, persist=False)
         added += 1
     return added
