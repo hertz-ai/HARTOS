@@ -76,7 +76,7 @@ import json
 import logging
 import os
 from core.error_advice import FAILED_STEP_PIP_INSTALL, FAILED_STEP_SETUP_OFFER
-from core.subprocess_safe import no_window_kwargs
+from core.subprocess_safe import NO_GPU, no_window_kwargs
 import queue
 import re
 import subprocess
@@ -1932,7 +1932,7 @@ class ToolWorker:
                     request_timeout=self.request_timeout,
                     python_exe=spawn_python,
                     args=cli_args,
-                    env=None if on_gpu else {'CUDA_VISIBLE_DEVICES': ''},
+                    env=None if on_gpu else {'CUDA_VISIBLE_DEVICES': NO_GPU},
                 )
                 self._worker.start()
                 spawned = True

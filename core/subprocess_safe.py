@@ -516,5 +516,25 @@ def _safe_kill_and_close(
         pass
 
 
+#: The CUDA_VISIBLE_DEVICES value that hides every GPU from a process, on
+#: every platform.  The empty value this codebase used does NOT hide it on
+#: Windows: measured 2026-11-29 with the installed python and torch
+#: 2.6.0+cu124, unset -> cuda True, '' -> cuda True, '-1' -> cuda False.
+#: Live the same day a phonetic worker the catalog called 'cpu' held
+#: 1343 MiB of the 8 GB card, unbooked, so the room rules counted it as
+#: free.  One value for every fence: the GPU worker's CPU workers
+#: (gpu_worker), the HevolveAI child (hevolveai_supervisor) and the
+#: resource governor's own process.
+NO_GPU = '-1'
+
+
+def gpu_is_hidden(value) -> bool:
+    """True for a CUDA_VISIBLE_DEVICES value one of our fences wrote: NO_GPU,
+    or the empty value written before it (an inherited environment may still
+    carry that one)."""
+    return value in ('', NO_GPU)
+
+
 __all__ = ["BoundedResult", "run_bounded", "run_probe", "call_bounded",
-           "no_window_kwargs", "hidden_popen_kwargs"]
+           "no_window_kwargs", "hidden_popen_kwargs", "NO_GPU",
+           "gpu_is_hidden"]

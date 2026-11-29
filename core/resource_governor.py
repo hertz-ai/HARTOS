@@ -39,7 +39,7 @@ Convenience: should_proceed(resource) for quick checks from any module.
 
 import ctypes
 import logging
-from core.subprocess_safe import no_window_kwargs
+from core.subprocess_safe import NO_GPU, gpu_is_hidden, no_window_kwargs
 import os
 import random
 import struct
@@ -503,14 +503,14 @@ class ResourceEnforcer:
         """
         if gpu_fraction <= 0:
             # No GPU allowed in this mode
-            os.environ['CUDA_VISIBLE_DEVICES'] = ''
+            os.environ['CUDA_VISIBLE_DEVICES'] = NO_GPU
             return
 
         pct = max(10, int(gpu_fraction * 100))
         os.environ['CUDA_MPS_ACTIVE_THREAD_PERCENTAGE'] = str(pct)
 
         # Restore GPU visibility if previously hidden
-        if os.environ.get('CUDA_VISIBLE_DEVICES') == '':
+        if gpu_is_hidden(os.environ.get('CUDA_VISIBLE_DEVICES')):
             os.environ.pop('CUDA_VISIBLE_DEVICES', None)
 
         # Set VRAM budget via lifecycle (leaves buffer for other apps)

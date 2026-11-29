@@ -102,14 +102,15 @@ def test_the_child_sees_no_gpu_whatever_this_process_inherited():
     """HevolveAI runs on the CPU by design; only HEVOLVE_ALLOW_CUDA=1 opens
     the GPU.  An inherited CUDA_VISIBLE_DEVICES (the governor writes and
     clears it in this process) does not."""
-    for inherited in ('0', '', None):
+    for inherited in ('0', '', '-1', None):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop('HEVOLVE_ALLOW_CUDA', None)
             os.environ.pop('CUDA_VISIBLE_DEVICES', None)
             if inherited is not None:
                 os.environ['CUDA_VISIBLE_DEVICES'] = inherited
             env = _env()
-        assert env['CUDA_VISIBLE_DEVICES'] == '', inherited
+        # '-1': the empty value does not hide the GPU on Windows
+        assert env['CUDA_VISIBLE_DEVICES'] == '-1', inherited
 
 
 def test_the_switch_gives_the_gpu_and_keeps_a_real_device():
@@ -120,6 +121,10 @@ def test_the_switch_gives_the_gpu_and_keeps_a_real_device():
                                  'CUDA_VISIBLE_DEVICES': ''}, clear=False):
         assert 'CUDA_VISIBLE_DEVICES' not in _env(), \
             'an inherited empty fence still hid the GPU the switch gave'
+    with patch.dict(os.environ, {'HEVOLVE_ALLOW_CUDA': '1',
+                                 'CUDA_VISIBLE_DEVICES': '-1'}, clear=False):
+        assert 'CUDA_VISIBLE_DEVICES' not in _env(), \
+            'an inherited fence still hid the GPU the switch gave'
 
 
 def test_the_owners_shares():

@@ -1219,14 +1219,15 @@ class _Supervisor(ProcessSupervisor):
         # core/resource_governor.py): off, the child sees no GPU; on, it keeps
         # a real device id and an inherited empty fence is lifted.  The same
         # fence the GPU worker gives its CPU workers (gpu_worker.py).
+        from core.subprocess_safe import NO_GPU, gpu_is_hidden
         if env.get('HEVOLVE_ALLOW_CUDA', '').strip() == '1':
-            if env.get('CUDA_VISIBLE_DEVICES') == '':
+            if gpu_is_hidden(env.get('CUDA_VISIBLE_DEVICES')):
                 env.pop('CUDA_VISIBLE_DEVICES', None)
             logger.info("hevolveai child: GPU allowed (HEVOLVE_ALLOW_CUDA=1), "
                         "CUDA_VISIBLE_DEVICES=%r",
                         env.get('CUDA_VISIBLE_DEVICES', '<all>'))
         else:
-            env['CUDA_VISIBLE_DEVICES'] = ''
+            env['CUDA_VISIBLE_DEVICES'] = NO_GPU
             logger.info("hevolveai child: runs on the CPU, no GPU visible "
                         "(HEVOLVE_ALLOW_CUDA=1 gives it the GPU)")
         if self.pythonpath:
