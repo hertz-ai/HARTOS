@@ -94,7 +94,59 @@ def test_a_window_with_speech_is_decoded_once_with_a_bound_from_its_speech():
     # What the window may really emit is the tokens 3 s of speech may take.
     assert wt._decode_emit_cap(kw['max_new_tokens']) == math.ceil(
         3.0 * wt._DECODE_TOKENS_PER_SPEECH_SECOND)
-    assert kw['vad_filter'] is True and kw['beam_size'] == 5
+    assert kw['beam_size'] == 5
+
+
+def test_a_window_the_vad_hears_speech_in_is_decoded_whole():
+    """Measured 2026-11-29 on build #12's own model (Whisper small), 15 room
+    clips the VAD accepts: decoding the VAD's cut gave 6 word errors of 35
+    ("Hello! Can you hear me?" lost its "Hello" for both voices, "Zoey"
+    came back "Zoe"), decoding the whole window gave 3.  The 8 Windows
+    rings and alarms the VAD wrongly accepts gave no words either way."""
+    model = _Model()
+    window = [0.0] * 16000 * 5          # 5 s at the rate _speech_in reads
+    _run(model, speech=(window, 2.0))
+    source, kw = model.calls[0]
+    assert source is window
+    assert kw['vad_filter'] is False
+    # The bound still comes from the speech the VAD measured, not the window.
+    assert wt._decode_emit_cap(kw['max_new_tokens']) == math.ceil(
+        2.0 * wt._DECODE_TOKENS_PER_SPEECH_SECOND)
+
+
+def test_audio_longer_than_one_window_keeps_the_vads_cut():
+    """A second window may hold no speech at all, and that is where the
+    speech model invents text."""
+    model = _Model()
+    class _Long:
+        def __len__(self):
+            return wt._DECODE_WINDOW_SAMPLES + 1
+
+    _run(model, speech=(_Long(), 12.0))
+    _, kw = model.calls[0]
+    assert kw['vad_filter'] is True
+
+
+def test_one_window_exactly_is_decoded_whole():
+    class _Full:
+        def __len__(self):
+            return wt._DECODE_WINDOW_SAMPLES
+
+    model = _Model()
+    _run(model, speech=(_Full(), 12.0))
+    assert model.calls[0][1]['vad_filter'] is False
+
+
+def test_audio_whose_length_cannot_be_read_keeps_the_vads_cut():
+    model = _Model()
+    _run(model, speech=(object(), 2.0))
+    assert model.calls[0][1]['vad_filter'] is True
+
+
+def test_a_vad_that_cannot_run_leaves_the_cut_on():
+    model = _Model()
+    _run(model, speech=RuntimeError('no onnxruntime'))
+    assert model.calls[0][1]['vad_filter'] is True
 
 
 def test_no_language_is_pinned():

@@ -760,6 +760,23 @@ def decode_cuts() -> int:
     return _decode_cut_windows
 
 
+# What the speech model reads in one go: Whisper's own window, at the rate
+# _speech_in decodes to.  Not a limit of ours.
+_DECODE_WINDOW_SAMPLES = 30 * 16000
+
+
+def _fits_one_decode_window(audio) -> bool:
+    """Is ``audio`` (16 kHz mono, as _speech_in returns it) no longer than
+    the one window the speech model reads at a time?  Longer audio holds
+    whole windows that may be silent, and a silent window is where Whisper
+    invents text, so it keeps the VAD's cut.  Audio whose length cannot be
+    read keeps the cut too."""
+    try:
+        return len(audio) <= _DECODE_WINDOW_SAMPLES
+    except TypeError:
+        return False
+
+
 def _speech_in(audio_path):
     """(audio, seconds of speech) for ``audio_path``: the clip as 16 kHz mono
     float, and how much of it the bundled Silero VAD hears as speech.  It is
@@ -845,6 +862,19 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             return json.dumps({"text": "", "language": "unknown"})
         source = audio
         kwargs["max_new_tokens"] = _decode_token_bound(speech_seconds)
+        if _fits_one_decode_window(audio):
+            # The VAD has answered the question it is good at (is anybody
+            # speaking in here?); which words were said is the speech
+            # model's to answer, on the whole window.  The VAD's cut took a
+            # soft first word with it: measured 2026-11-29 on the installed
+            # build's own model, "Hello! Can you hear me?" came back as
+            # "Can you hear me?" for both voices (speech "started" 2.1 and
+            # 2.5 s in), and "Zoey" as "Zoe".  Same 15 room clips, cut
+            # against whole: 6 word errors against 3 of 35; the 8 Windows
+            # rings and alarms the VAD wrongly hears speech in gave no words
+            # either way; 7% more decode seconds in all.  Nothing new is let
+            # in: a window the VAD hears no speech in is still never decoded.
+            kwargs["vad_filter"] = False
 
     def _decode(model):
         segments, info = model.transcribe(source, **kwargs)
