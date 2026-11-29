@@ -246,7 +246,9 @@ def faster_whisper_model_size() -> str:
         downgrade from the 'base' every box ran until now;
       - an upgrade only when its model is already on disk: a size never
         fetched is downloaded inside the 180 s request window (#677).
-        The one producer of a fetch here is the floor, below.
+        A size that is not on disk is fetched off the request path by the
+        one background fetch, the catalog's pick and the floor alike, and
+        the next worker life finds it.
 
     The floor is ``STT_MULTILINGUAL_MODEL_SIZE`` for every person, whatever
     language their profile stores (owner 2026-11-24: "transcription shd be
@@ -284,6 +286,9 @@ def faster_whisper_model_size() -> str:
         # next worker life finds it: before 2026-11-29 this branch started no
         # fetch, and a node whose catalog picked a bigger size stayed on the
         # floor for good (the state _download_in_background exists to end).
+        logger.info("STT: the catalog's pick '%s' is not on disk; fetching "
+                    "it in the background, this worker stays on '%s'",
+                    size, floor)
         _download_in_background(f'faster-whisper:{size}')
         return floor
     # The floor is fetched off the request path through the one background
