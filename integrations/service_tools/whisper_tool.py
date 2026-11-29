@@ -318,6 +318,25 @@ def _vram_key_for_size(model_size: str) -> str:
     return 'whisper_base'
 
 
+def _gpu_compute_type(offered) -> str:
+    """The precision Whisper runs at on the GPU, out of what CTranslate2
+    says this card can run (``get_supported_compute_types('cuda')``):
+    int8_float16 where offered, then float16, then float32.
+
+    It was float16 first.  Measured 2026-11-29 on an 8 GB card, Whisper
+    small, the same 20 room clips, the app's decode settings: float16 added
+    about 859 MiB and int8_float16 about 603 MiB, with the same 43 of 48
+    words right and the same five wrong, clip for clip.  On that card, full
+    but for about 1 GB, float16 ran into the paging range (median 3.1 s a
+    clip) and int8_float16 stayed under it (0.3 s).  A card that offers no
+    int8_float16 lands on float16 as before; nothing is asked of a card that
+    it did not offer."""
+    for kind in ('int8_float16', 'float16'):
+        if kind in offered:
+            return kind
+    return 'float32'
+
+
 def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
     """Lazy-load faster-whisper model (CTranslate2, auto-downloads from HuggingFace).
 
@@ -398,8 +417,7 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
             if ctranslate2.get_cuda_device_count() > 0:
                 device = "cuda"
                 _types = set(ctranslate2.get_supported_compute_types('cuda'))
-                compute_type = "float16" if "float16" in _types else (
-                    "int8_float16" if "int8_float16" in _types else "float32")
+                compute_type = _gpu_compute_type(_types)
                 logger.info("CTranslate2 CUDA available — loading faster-whisper on GPU")
             else:
                 _cuda_reason = (
