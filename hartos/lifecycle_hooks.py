@@ -1756,7 +1756,9 @@ def _user_reply_is_the_evidence(user_prompt: str, action_id: int, evidence: dict
                     "and WhatsApp turns carry no id, #46)", action_id,
                     user_prompt, request_id)
         return False
-    ask = ledger_open_ask(user_prompt, action_id, evidence.get('flow'))
+    ask = (ledger_open_ask(user_prompt, action_id, evidence.get('flow'))
+           or _ask_this_reply_closed(user_prompt, action_id,
+                                     evidence.get('flow'), request_id))
     if ask is None or str(ask.get('request_id') or '') == request_id:
         return False
     action_text, named = _tools_this_action_names(user_prompt, action_id)
@@ -1764,6 +1766,41 @@ def _user_reply_is_the_evidence(user_prompt: str, action_id: int, evidence: dict
                                       action_text, named,
                                       evidence.get('calls_before'),
                                       steers_spent=steers_spent)
+
+
+def _ask_this_reply_closed(user_prompt: str, action_id: int, flow,
+                           request_id) -> Optional[dict]:
+    """The ask of this action in ``flow`` that the person's reply in request
+    ``request_id`` closed, read only when no ask is open: the newest
+    answered, unabandoned ask recorded in another request, when an answer
+    from ``request_id`` is recorded in that flow (record_user_answer closes
+    the oldest open ask in the same save).  None otherwise.
+
+    CREATE records the reply when the held step resumes, before its verdict
+    arrives, so by the time _user_reply_is_the_evidence reads the ask it is
+    closed; REUSE records it after the gate (the verifier hook), so its ask is
+    still open and this is never reached for it.  Live 2026-11-29 21:56:10,
+    agent 357 step 2: with only the open ask read, the person's answer to a
+    held CREATE step could never be its receipt, and the step gave up."""
+    rid = str(request_id or '')
+    if not rid:
+        return None
+    if not any(str(entry.get('request_id') or '') == rid
+               for entry in _recorded_answer_entries(user_prompt, action_id, flow)):
+        return None
+    ledger = _ledger_registry.get(user_prompt)
+    task = ledger.tasks.get(f"action_{action_id}") if ledger else None
+    context = getattr(task, 'context', None) if task is not None else None
+    if not isinstance(context, dict):
+        return None
+    wanted = None if flow is None else _flow_index(flow)
+    for entry in reversed(context.get(ASK_DELIVERED_KEY) or []):
+        if (isinstance(entry, dict) and entry.get('answered')
+                and not entry.get('abandoned')
+                and (wanted is None or entry.get('flow') == wanted)
+                and str(entry.get('request_id') or '') != rid):
+            return entry
+    return None
 
 
 def resume_from_user_input(user_prompt: str, action_id: int,
@@ -4722,7 +4759,8 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
                 return None
             return (_derive_written_answer(user_prompt, action_id, group_chat)
                     or user_output_receipt(user_prompt, action_id, group_chat,
-                                           waits_on_person=waits_on_person))
+                                           waits_on_person=waits_on_person)
+                    or recorded_reply_evidence(user_prompt, action_id, group_chat))
         looked = []
         # Built once for every candidate below, not once per candidate
         # (hartos-73's review of eac3fe98e: 1.28 s against the parent's
@@ -4758,10 +4796,56 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
             "[COMPLETION-RECEIPT] action %s in %s: no tool result of this "
             "action's work in %s", action_id, user_prompt,
             ', '.join(looked) or 'any list')
+        # A step that asked the person is done by their answer, as REUSE
+        # takes it; the gate still owes every other tool its words name.
+        return recorded_reply_evidence(user_prompt, action_id, group_chat)
     except Exception:
         logger.warning(
             "[COMPLETION-RECEIPT] action %s in %s: the receipt search failed",
             action_id, user_prompt, exc_info=True)
+    return None
+
+
+def recorded_reply_evidence(user_prompt: str, action_id: int,
+                            group_chat) -> Optional[dict]:
+    """CREATE's user_reply receipt: the person's newest answer recorded for
+    this action (record_user_answer, the one writer), pointing at the
+    person-seat line in the group log that carries it, inside this action's
+    window, in the shape REUSE builds from its own capture
+    (reuse_recipe._reuse_reply_evidence).  None when no answer with a
+    request is recorded or no such line is found.
+
+    Two builders because the reply arrives two ways (REUSE seeds it into the
+    step's dispatch and keeps it in _reuse_pending_reply; CREATE posts it from
+    the user proxy and records it on the held step's resume); ONE judge,
+    _user_reply_is_the_evidence: a genuine request, an ask from an earlier
+    request, and no named tool other than the send still owed (calls_before
+    None: every such tool is owed, so only an asking step closes on the
+    reply).  Live 2026-11-29 21:56:10 IST, agent 357 step 2: without this a
+    CREATE step that asked and was answered had no receipt and gave up (#320)."""
+    entries = _recorded_answer_entries(user_prompt, action_id)
+    if not entries:
+        return None
+    entry = entries[-1]
+    answer = str(entry.get('answer') or '')
+    request_id = str(entry.get('request_id') or '')
+    messages = getattr(group_chat, 'messages', None)
+    if not request_id or not isinstance(messages, list):
+        return None
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if (isinstance(msg, dict) and msg.get('role') == 'user'
+                and str(msg.get('name') or '') in _PERSON_SEATS
+                and dispatch_action_id(msg.get('content')) is None
+                and _carries_recorded_answer(msg.get('content'), [answer])
+                and latest_dispatch_before(messages, index + 1) == action_id):
+            logger.info(
+                "[COMPLETION-RECEIPT] action %s in %s: the person's answer "
+                "at group log message %s stands in", action_id, user_prompt,
+                index)
+            return {'message_index': index, 'kind': 'user_reply',
+                    'request_id': request_id, 'reply': answer,
+                    'flow': entry.get('flow'), 'calls_before': None}
     return None
 
 

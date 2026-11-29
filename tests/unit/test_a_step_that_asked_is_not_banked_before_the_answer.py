@@ -443,3 +443,87 @@ def test_a_daemon_turns_freed_step_that_asked_still_retries_first(freed):
     chosen = s.select(s.verify, s.group)
     assert getattr(s.task, '_needs_user_input_action_id', None) is None
     assert chosen is s.assistant
+
+
+# ── CREATE takes the person's recorded answer as the asking step's receipt ──
+#
+# LIVE 2026-11-29 21:56:10 IST, build #16, the owner's Spoken English Coach
+# (agent 357) on the tablet: step 2 "send_message_to_user: Please type your
+# reply below." asked, was held, and the person's reply resumed it; the
+# StatusVerifier said "completed"; commit_verified_action_completion logged
+# "Refusing ungrounded completed verdict for action 2" and the step went
+# GAVE_UP.  CREATE's receipt finder (derive_completion_evidence) knew only
+# tool receipts, and the step's one send was its question (send_is_ask: an
+# ask is never a receipt).  REUSE takes the person's reply as an ask step's
+# receipt (kind user_reply, _user_reply_is_the_evidence); CREATE never built
+# one, so every CREATE step that asks and is answered gave up, and no plan of
+# asking steps (tutor, speech coach, Story Narrator, #320) ever finished.
+
+REPLY_STEP = 'send_message_to_user: Please type your reply below.'
+
+
+@pytest.fixture
+def answered(selector, tmp_path, monkeypatch):
+    """The coach's step 2 on the real ledger: the question went out in the
+    person's turn msg_ask_turn and was recorded as the step's ask; the person
+    answered in turn msg_reply_turn (record_user_answer, the one writer, and
+    the user-proxy line that carries it); the verdict has arrived."""
+    from tests.unit.test_create_gate_stops_the_chat import _ledger_for
+    s = selector
+    with _ledger_for(s.up, tmp_path, in_progress=True) as led:
+        led.tasks['action_1'].description = REPLY_STEP
+        monkeypatch.setattr(s.lh, 'get_registered_ledger', lambda _up: led)
+        del s.group.messages[:]
+        s.group.messages.append({'role': 'user', 'name': 'ChatInstructor',
+                                 'content': f'Execute Action 1: {REPLY_STEP} ,Latest User message: '})
+        s.group.messages += _send('ask9', 'Please type your reply below.')
+        assert s.lh.record_ask_delivered(s.up, 1, 'msg_ask_turn', 2, 0,
+                                         via='send', question='Please type your reply below.')
+        assert s.lh.record_user_answer(s.up, 1, 'The sun rise in the east', 0,
+                                       request_id='msg_reply_turn')
+        s.group.messages.append({'role': 'user', 'name': 'UserProxy',
+                                 'content': 'The sun rise in the east'})
+        s.lh.force_state_through_valid_path(
+            s.up, 1, s.lh.ActionState.STATUS_VERIFICATION_REQUESTED, 'test')
+        s.led = led
+        yield s
+
+
+def _completes(s, evidence):
+    return s.lh._verifier_completion_has_conversation_evidence(
+        s.up, 1, {'status': 'completed', 'action_id': 1, 'evidence': evidence})
+
+
+def test_the_persons_recorded_answer_is_the_asking_steps_receipt(answered):
+    s = answered
+    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    assert evidence and evidence.get('kind') == 'user_reply', (
+        'the step asked and the person answered in a later turn, but CREATE '
+        f'found no receipt (live 21:56:10: gave up); got {evidence!r}')
+    assert evidence.get('reply') == 'The sun rise in the east'
+    assert evidence.get('request_id') == 'msg_reply_turn'
+    assert _completes(s, evidence), 'the gate refused the person\'s answer as the receipt'
+
+
+def test_an_answer_from_the_asking_turn_itself_is_no_receipt(answered):
+    """A retry of the asking request re-posts its words: not an answer."""
+    s = answered
+    s.led.tasks['action_1'].context['user_input_evidence'][-1]['request_id'] = 'msg_ask_turn'
+    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    assert not (evidence and _completes(s, evidence))
+
+
+def test_a_daemon_turns_words_are_no_receipt(answered):
+    s = answered
+    s.led.tasks['action_1'].context['user_input_evidence'][-1]['request_id'] = 'daemon_goal_1'
+    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    assert not (evidence and _completes(s, evidence))
+
+
+def test_a_step_that_names_another_tool_still_owes_it(answered):
+    """The reply stands in for the send only (tools_owed_after_reply)."""
+    s = answered
+    s.led.tasks['action_1'].description = (
+        'google_search: find a sentence, then ' + REPLY_STEP)
+    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    assert not (evidence and _completes(s, evidence))
