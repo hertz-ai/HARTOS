@@ -1315,17 +1315,19 @@ class Qwen08BBackend(VisionBackend):
         return False
 
     def stop(self):
-        """Stop the 0.8B server to free GPU memory.
+        """Stop the 0.8B server THIS backend launched (standalone) to free GPU
+        memory.  A server Nunba started is not this backend's: it serves page
+        reads and reels as well as the camera, so VisionService.stop (the eye
+        button, the owner's No, an unload of any vlm row) leaves it running,
+        and only its catalog row's unload stops it (Nunba VLMLoader).
 
-        Emits 'vlm_caption.stop' — Nunba subscribes and stops in bundled mode.
-        Standalone: kills our own subprocess.
+        This used to emit 'vlm_caption.stop', which Nunba answered with a stop
+        on a fresh LlamaConfig() that had spawned nothing, so in the bundle it
+        never stopped anything (2026-11-29 15:57 IST: "VisionService stopped",
+        :8081 still serving).  Once that stop works by port, the emit would
+        have stopped the shared server every time the camera went off (design
+        face_pauses_captions_on_8gb, review rv_facecap).
         """
-        try:
-            from core.platform.events import emit_event
-            emit_event('vlm_caption.stop', {'port': self._port})
-        except Exception:
-            pass
-
         # Standalone mode: we own the process
         if self._server_proc:
             try:
