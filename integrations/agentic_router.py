@@ -563,17 +563,19 @@ def _agents_a_person_may_ask(person_id: str, asker_id: str) -> List[tuple]:
     """``[(prompt_id, name)]`` of the agents on this node that ``person_id``'s
     agent ``asker_id`` may ask, newest record first: the person's own
     (core.prompt_files.agent_account) and every agent its creator did not
-    make private (core.prompt_files.made_private, the one private rule),
-    never the asking agent itself.  Read from the folder recipes are saved
-    to and /chat reads (core.platform_paths.get_recipe_prompts_dir)."""
+    make private (core.prompt_files.record_made_private, the one private
+    rule, read from the record already in hand), never the asking agent
+    itself.  Read from the folder recipes are saved to and /chat reads
+    (core.platform_paths.get_recipe_prompts_dir)."""
     from core.platform_paths import get_recipe_prompts_dir
-    from core.prompt_files import agent_account, local_agent_prompts, made_private
+    from core.prompt_files import (
+        agent_account, local_agent_prompts, record_made_private)
     folder = get_recipe_prompts_dir()
     found = []
     for pid, record in local_agent_prompts(folder):
         if pid == asker_id:
             continue
-        if agent_account(record) != person_id and made_private(folder, pid):
+        if agent_account(record) != person_id and record_made_private(record):
             continue
         try:
             changed = os.path.getmtime(os.path.join(folder, f'{pid}.json'))
