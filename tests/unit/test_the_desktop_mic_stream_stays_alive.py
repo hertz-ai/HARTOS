@@ -408,6 +408,21 @@ class AMicThatStaysOpen(unittest.TestCase):
                 self.assertEqual(sizes, [], 'the room was sent to be decoded')
                 self.assertEqual(socket.finals(), [])
 
+    def test_a_room_only_drop_is_counted_and_an_end_with_words_is_not(self):
+        # hartos-91 on 603717b6d: the owner decides the 'client' kind from an
+        # hour of counts, so a final this loudness line drops before any
+        # model hears it logs one line beside "STT unheard utterance".
+        with self.assertLogs(wt.logger.name, level='INFO') as logs:
+            self._speak(CONTINUOUS, *_frames(8.0, ROOM), FINAL,
+                        transcribe=_stand_in(final_sizes=[]))
+        dropped = [m for m in logs.output if 'STT room-only hold dropped (client): ' in m]
+        self.assertEqual(len(dropped), 1, logs.output)
+        self.assertRegex(dropped[0], r'\(client\): \d+\.\d s held$')
+        with self.assertLogs(wt.logger.name, level='INFO') as logs:
+            self._speak(CONTINUOUS, *_frames(2.0, ROOM), *_frames(0.6, VOICE), FINAL,
+                        transcribe=_stand_in(final_sizes=[]))
+        self.assertFalse([m for m in logs.output if 'room-only hold dropped' in m])
+
     def test_an_end_from_the_page_keeps_what_was_said_before_it(self):
         # The person was talking when the agent started: the words so far
         # are their utterance, ended there, not dropped.

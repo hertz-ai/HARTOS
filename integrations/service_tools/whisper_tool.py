@@ -3141,6 +3141,15 @@ async def _stt_stream_handler(websocket):
                         if not room_only:
                             _finalize(audio_buffer, 'client')
                         else:
+                            # Counted beside "STT unheard utterance": how often
+                            # this loudness line drops a final before any model
+                            # hears it (the owner decides the 'client' kind from
+                            # these counts; hartos-91 on 603717b6d).
+                            logger.info(
+                                "STT room-only hold dropped (%s): %.1f s held",
+                                'call' if call_id else 'client',
+                                audio_buffer.getbuffer().nbytes
+                                / (2.0 * STREAM_SAMPLE_RATE))
                             _drop_utterance()
                         audio_buffer = io.BytesIO()
                         held.clear()
