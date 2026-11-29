@@ -1866,21 +1866,49 @@ def _stt_call(req: dict) -> dict:
     buffer) goes through here so each carries the faster-whisper size the
     parent decided for this worker, and the worker's VRAM booking key
     matches that size before the spawn books it.
+
+    It is also the one place that decides WHERE a request is answered.  On
+    the worker, always, except in a build where no worker can start
+    (_worker_cannot_start: cx_Freeze on macOS).  There this process answers
+    it with the worker's own handler (_synthesize: the same engines and
+    post-filter), and no worker is started again.  The rule sat in
+    whisper_transcribe alone (db59d1ec3), so after one such failure the
+    file route decoded in the app while the always-on stream and the
+    language detect went on starting a worker: two Whispers again (review
+    rv_stt1, probe B2).
     """
-    global _stt_worker_size
-    if not _stt_tool.is_alive() or _stt_worker_size is None:
-        _stt_worker_size = faster_whisper_model_size()
-        _stt_tool.vram_budget = _vram_key_for_size(_stt_worker_size)
-    req['model_size'] = _stt_worker_size
-    return _stt_tool.call(req)
+    global _stt_worker_size, _stt_worker_cannot_start
+    if _stt_worker_cannot_start is None:
+        if not _stt_tool.is_alive() or _stt_worker_size is None:
+            _stt_worker_size = faster_whisper_model_size()
+            _stt_tool.vram_budget = _vram_key_for_size(_stt_worker_size)
+        req['model_size'] = _stt_worker_size
+        result = _stt_tool.call(req)
+        if not _worker_cannot_start(result):
+            return result
+        _stt_worker_cannot_start = str(
+            result.get('cause') or result.get('error') or 'unknown')
+        logger.warning(
+            "STT: the worker cannot start in this build (%s); speech is "
+            "decoded in this process from now on, and no worker is started "
+            "again until the app restarts", _stt_worker_cannot_start)
+    req.setdefault('model_size', faster_whisper_model_size())
+    try:
+        return _synthesize(None, req)
+    except Exception as e:
+        return {
+            'error': (f'STT worker cannot start ({_stt_worker_cannot_start}) '
+                      f'and the decode in this process failed: {e}'),
+            'cause': _stt_worker_cannot_start, 'start_failed': True}
 
 
 def whisper_transcribe(audio_path: str, language: str = None) -> str:
-    """Transcribe audio file to text (subprocess-isolated).
+    """Transcribe audio file to text, on the STT worker.
 
     Runs the STT engine chain in a dedicated worker subprocess so that
     CUDA OOM / CTranslate2 crashes / PyTorch DLL segfaults can't kill
-    the parent process.
+    the parent process.  Only in a build where no worker can start is it
+    answered in this process (_stt_call).
 
     Args:
         audio_path: Path to audio file (WAV, MP3, WebM, etc.)
@@ -1889,34 +1917,14 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
     Returns:
         JSON string with 'text' and 'language' keys.
     """
-    global _stt_worker_cannot_start
-    if _stt_worker_cannot_start is None:
-        result = _stt_call({
-            'op': 'transcribe',
-            'audio_path': audio_path,
-            'language': language,
-        })
-        if not _worker_cannot_start(result):
-            if 'error' in result:
-                return json.dumps(result)
-            raw = result.get('raw_json', json.dumps(result))
-            _audit_transcript(audio_path, raw, language)
-            return raw
-        _stt_worker_cannot_start = str(
-            result.get('cause') or result.get('error') or 'unknown')
-        logger.warning(
-            "STT: the worker cannot start in this build (%s); speech is "
-            "decoded in this process from now on, and no worker is started "
-            "again until the app restarts", _stt_worker_cannot_start)
-    # No worker can run here, so this process holds the one model: the same
-    # engines, post-filter and audit line the worker gives (_transcribe_impl).
-    try:
-        raw = _transcribe_impl(audio_path, language, faster_whisper_model_size())
-    except Exception as e:
-        return json.dumps({
-            'error': (f'STT worker cannot start ({_stt_worker_cannot_start}) '
-                      f'and the decode in this process failed: {e}'),
-            'cause': _stt_worker_cannot_start, 'start_failed': True})
+    result = _stt_call({
+        'op': 'transcribe',
+        'audio_path': audio_path,
+        'language': language,
+    })
+    if 'error' in result:
+        return json.dumps(result)
+    raw = result.get('raw_json', json.dumps(result))
     _audit_transcript(audio_path, raw, language)
     return raw
 

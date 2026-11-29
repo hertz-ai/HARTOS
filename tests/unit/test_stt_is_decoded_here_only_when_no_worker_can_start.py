@@ -17,21 +17,37 @@ import integrations.service_tools.whisper_tool as wt
 HEARD = json.dumps({'text': 'say ball', 'language': 'en'})
 
 
+class _Tool:
+    """The STT worker, stood in for: answers what the test queued."""
+
+    def __init__(self, seen):
+        self.seen, self.vram_budget = seen, None
+
+    def is_alive(self):
+        return True
+
+    def call(self, req):
+        self.seen['worker'].append(req.get('audio_path'))
+        self.seen['ops'].append(req.get('op'))
+        return self.seen['answers'].pop(0)
+
+
 @pytest.fixture
 def stt(monkeypatch):
-    seen = {'worker': [], 'here': [], 'audit': [], 'answers': []}
-
-    def _worker(req):
-        seen['worker'].append(req.get('audio_path'))
-        return seen['answers'].pop(0)
+    seen = {'worker': [], 'ops': [], 'here': [], 'audit': [], 'answers': []}
 
     def _here(path, language=None, model_size=None):
         seen['here'].append((path, language))
         if isinstance(seen.get('here_says'), Exception):
             raise seen['here_says']
         return seen.get('here_says', HEARD)
-    monkeypatch.setattr(wt, '_stt_call', _worker)
+    monkeypatch.setattr(wt, '_stt_tool', _Tool(seen))
+    monkeypatch.setattr(wt, '_stt_worker_size', 'small')
     monkeypatch.setattr(wt, '_transcribe_impl', _here)
+    monkeypatch.setattr(wt, '_detect_language_impl',
+                        lambda path, model_size=None: (
+                            seen['here'].append((path, 'detect'))
+                            or json.dumps({'language': 'ta', 'probability': 0.9})))
     monkeypatch.setattr(wt, 'faster_whisper_model_size', lambda: 'small')
     monkeypatch.setattr(wt, '_audit_transcript',
                         lambda path, raw, language: seen['audit'].append(raw))
@@ -90,3 +106,38 @@ def test_no_worker_and_a_decode_here_that_fails_is_an_error_answer(stt):
     assert 'no faster_whisper in this build' in answer['error']
     assert answer['cause'] == 'exited with code 0'
     assert stt['audit'] == []
+
+
+# ── every caller shares the decision (rv_stt1, probe B2) ────────────────
+
+CANNOT = {'error': 'whisper worker startup failed: exited 0',
+          'cause': 'exited with code 0', 'start_failed': True}
+
+
+def test_after_the_file_route_finds_no_worker_the_stream_starts_none_either(stt):
+    stt['answers'] = [dict(CANNOT)]
+    assert wt.whisper_transcribe('a.wav') == HEARD
+    # what the always-on stream and the language detect send
+    streamed = wt._stt_call({'op': 'transcribe', 'audio_path': 'chunk.wav',
+                             'language': None})
+    detected = wt._stt_call({'op': 'detect_language', 'audio_path': 'b.wav'})
+    assert streamed['text'] == 'say ball' and detected['language'] == 'ta'
+    assert stt['worker'] == ['a.wav'], 'no second worker start: one Whisper'
+
+
+def test_when_the_stream_finds_no_worker_first_the_file_route_follows(stt):
+    stt['answers'] = [dict(CANNOT)]
+    first = wt._stt_call({'op': 'transcribe', 'audio_path': 'chunk.wav'})
+    assert first['text'] == 'say ball'
+    assert wt.whisper_transcribe('a.wav') == HEARD
+    assert stt['worker'] == ['chunk.wav']
+    assert stt['here'] == [('chunk.wav', None), ('a.wav', None)]
+
+
+def test_a_stream_chunk_whose_start_may_pass_is_not_decoded_here(stt):
+    held = {'error': 'whisper is held back after a failed start',
+            'start_failed': True, 'transient': True, 'held_back': True}
+    stt['answers'] = [dict(held), {'raw_json': HEARD, 'text': 'say ball'}]
+    assert wt._stt_call({'op': 'transcribe', 'audio_path': 'c1.wav'}) == held
+    assert wt._stt_call({'op': 'transcribe', 'audio_path': 'c2.wav'})['text'] == 'say ball'
+    assert stt['here'] == [] and stt['worker'] == ['c1.wav', 'c2.wav']
