@@ -2706,6 +2706,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             For pending tasks or ongoing actions, respond to helper to complete the task.
             Verify the action performed by assistant and make sure the action is performed correctly as per instructions. if action performed was not as per instructions give the pending actions to the helper agent.
             Report status only—do not perform actions yourself and do not try calling any functions/tools.
+            The "message" of a completed verdict is the ONLY record of this action that the later actions read: the tool results above are removed from the conversation when room runs short. So write the action's actual result into "message", copied from the tool result: the items, names, numbers and full links it found, as many as the next actions need. Never write only that it succeeded or how many items there were ("fetched 10 headlines with links" carries nothing); if the action produced no result to pass on, say so plainly.
             Judge ONLY from evidence already present in this conversation. A tool result carrying the tool's real output is proof that step RAN: mark it completed even though you yourself cannot call tools.
             NEVER justify ANY verdict — "pending", "error", or any other — with the reason that YOU cannot perform or cannot call a tool. Your own inability says nothing about whether the Assistant already called it, and nothing about whether the tool exists. "pending" means the conversation shows the work has not been done yet; "error" means the conversation shows an attempt that FAILED, with the failure visible.
             You are not given tools, so you can never observe which tools exist. NEVER report that a tool is missing, unavailable, or not built in. If an action names a tool you cannot see, that is expected and is NOT an error — judge the action from the Assistant's messages and tool results instead.
@@ -3529,6 +3530,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             For pending tasks or ongoing actions, respond to helper to complete the task.
             Verify the action performed by assistant and make sure the action is performed correctly as per instructions. if action performed was not as per instructions give the pending actions to the helper agent.
             Report status only—do not perform actions yourself.
+            The "message" of a completed verdict is the ONLY record of this action that the later actions read: the tool results above are removed from the conversation when room runs short. So write the action's actual result into "message", copied from the tool result: the items, names, numbers and full links it found, as many as the next actions need. Never write only that it succeeded or how many items there were ("fetched 10 headlines with links" carries nothing); if the action produced no result to pass on, say so plainly.
 
         """,
         is_termination_msg=_is_terminate_msg,
