@@ -108,8 +108,9 @@ def test_transformers5_binds_the_class_5_itself_answers_with(monkeypatch, caplog
     with caplog.at_level(logging.WARNING):
         _bind(tf, guard)
     assert tf.__dict__.get('GPT2TokenizerFast') is slow_cls
-    # The fake package has no transformers.utils, so the re-entry guard
-    # rightly logs; the bind itself must not.
+    # The fake package has no transformers.utils, which is what a moved
+    # import_utils looks like, so the re-entry guard logs; the bind must not.
+    assert '_LazyModule re-entry defang skipped' in caplog.text
     assert 'GPT2 tokenizer defang skipped' not in caplog.text
 
 
@@ -119,8 +120,9 @@ def test_transformers4_still_binds_the_fast_class(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         _bind(tf, guard)
     assert tf.__dict__.get('GPT2TokenizerFast') is fast_cls
-    # The fake package has no transformers.utils, so the re-entry guard
-    # rightly logs; the bind itself must not.
+    # The fake package has no transformers.utils, which is what a moved
+    # import_utils looks like, so the re-entry guard logs; the bind must not.
+    assert '_LazyModule re-entry defang skipped' in caplog.text
     assert 'GPT2 tokenizer defang skipped' not in caplog.text
 
 
