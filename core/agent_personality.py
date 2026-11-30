@@ -701,15 +701,24 @@ def _id_name_part(agent_name: str) -> str:
     """The name part of an internal agent id ("skill.region.name", the plan
     writer's format, gather_agentdetails): its last dotted part as words,
     'research.local.luna' -> 'Luna', 'skill.local.syllable_coach' ->
-    'Syllable Coach'.  '' for an id with no name part: fewer than three
-    dotted parts (a two-part id ends in its region, 'x.local') or the
-    format's own placeholder 'name' (525 desktop agents are literally
-    'skill.local.name'; review of 616c58b28: "Name the colour ..." would
-    have said the agent's name)."""
+    'Syllable Coach'; the standard local adjective.noun name
+    (integrations/social/agent_naming) too: 'swift.falcon' -> 'Falcon'.
+    '' for an id with no name part: an undotted name, the format's own
+    placeholder 'name' (525 desktop agents are literally 'skill.local.name';
+    review of 616c58b28: "Name the colour ..." would have said the agent's
+    name), a region word ending a two-part id ('spoken-english-coach.local',
+    11 desktop ids), or a generated 'agentNNNN' ('auto.agent4201', ~150;
+    review of 1608c33f2)."""
     parts = agent_name.split('.')
-    if len(parts) < 3 or parts[-1].strip().lower() == 'name':
+    last = parts[-1].strip().lower()
+    if len(parts) < 2 or last == 'name' or last in _ID_REGION_WORDS \
+            or re.fullmatch(r'agent\d+', last):
         return ''
     return ' '.join(w.capitalize() for w in parts[-1].split('_') if w)
+
+
+# The region part of an internal id ("skill.region.name"): never a name.
+_ID_REGION_WORDS = frozenset({'local', 'regional', 'central', 'global'})
 
 
 def spoken_greeting(personality, display_name: str = '', agent_id='') -> str:

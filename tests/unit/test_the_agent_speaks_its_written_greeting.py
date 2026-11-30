@@ -158,12 +158,21 @@ class TestTheWrittenGreetingSaysOneName:
         # The plan format's own placeholder: 525 desktop agents are literally
         # 'skill.local.name' (review of 616c58b28).
         ('speech_coach_ball.local.name', 'Name the colour of the ball with me!'),
-        # A two-part id ends in its region, not a name (13 desktop agents).
+        # A two-part id that ends in its region, not a name (11 desktop agents).
         ('spoken-english-coach.local', 'Local phrases first, then the rest.'),
+        # A generated id (hart_intelligence_entry 'auto.agentNNNN', ~150 agents).
+        ('auto.agent4201', 'Agent4201 is ready to help.'),
     ])
     def test_an_id_with_no_name_part_changes_nothing(self, agent_name, greeting):
         p = self._luna(greeting, agent_name)
         assert ap.spoken_greeting(p, 'English Buddy') == greeting
+
+    def test_an_adjective_noun_id_keeps_its_name_part(self):
+        """The standard local agent name is adjective.noun
+        (integrations/social/agent_naming): 'swift.falcon' names 'Falcon'
+        (review of 1608c33f2: it said two names again)."""
+        p = self._luna("I'm Falcon, your research buddy.", 'swift.falcon')
+        assert ap.spoken_greeting(p, 'English Buddy') == "I'm English Buddy, your research buddy."
 
     def test_a_part_inside_the_spoken_name_is_never_doubled(self):
         p = self._luna("I'm Luna, ready when you are.")
