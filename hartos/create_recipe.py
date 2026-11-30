@@ -1245,7 +1245,10 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
             _role = AGENT_ROLE
             _goal = config.get('goal', task if isinstance(task, str) else '')
             _agent_name = config.get('agent_name', '')
-            _agent_personality = generate_personality(str(_role), str(_goal), _agent_name)
+            # With the greeting, tone and traits the plan writer wrote in
+            # the config (core.agent_personality._take_written, #332).
+            _agent_personality = generate_personality(str(_role), str(_goal), _agent_name,
+                                                      written=config.get('personality'))
             save_personality(str(prompt_id), _agent_personality)
             tool_logger.info(f"Generated personality '{_agent_personality.persona_name}' for prompt {prompt_id}")
         # The agent speaks the name the person gave it, never its internal id

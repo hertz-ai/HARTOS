@@ -735,10 +735,61 @@ def _get_role_category(role: str) -> str:
     return 'assistant'  # default
 
 
-def generate_personality(role: str, goal: str, agent_name: str = "") -> AgentPersonality:
-    """Generate a deterministic personality from role + goal.
+def _take_written(personality: AgentPersonality, written) -> AgentPersonality:
+    """``personality`` with the greeting, tone and traits its plan writer
+    wrote for it: the 'personality' block of the agent's config, which the
+    plan writer is asked for ("greeting_style": "A warm, personalized
+    opening line for this agent", gather_agentdetails).  Each is taken only
+    where it is usable (a non-empty greeting or tone; trait names the
+    cultural-wisdom catalog knows, since build_personality_prompt drops the
+    others); the rest stay.  Its name and role are never taken (spoken_name's
+    rule, review of f3db01f44).
 
-    Same (role, goal) always produces the same personality — reproducible
+    Measured 2026-11-30: 84 desktop configs carry the block, and the four
+    demo agents' saved files (358-361) held the warm-casual template instead
+    ("Hey there! I'm write.local.ember, and I'm genuinely excited to work
+    with you on this."), so the news agent opened its first message with it
+    (#332).  ``written`` is read, never changed (it is load_agent_config's
+    cached dict)."""
+    if not isinstance(written, dict):
+        return personality
+    greeting = written.get('greeting_style')
+    if isinstance(greeting, str) and greeting.strip():
+        personality.greeting_style = greeting.strip()
+    tone = written.get('tone')
+    if isinstance(tone, str) and tone.strip():
+        personality.tone = tone.strip()
+    traits = written.get('primary_traits')
+    if isinstance(traits, list):
+        from hartos.cultural_wisdom import get_trait_by_name
+        known = [t.strip() for t in traits
+                 if isinstance(t, str) and t.strip() and get_trait_by_name(t.strip())]
+        if known:
+            personality.primary_traits = known
+    return personality
+
+
+def _written_block(prompt_id):
+    """The 'personality' block in the agent's config (prompts/<id>.json,
+    read by the one config loader), or None."""
+    try:
+        from core.cache_loaders import load_agent_config
+        config = load_agent_config(prompt_id)
+    except Exception as e:
+        logger.warning(f"Agent config for {prompt_id} not read; its saved "
+                       f"personality is used as saved: {e}")
+        return None
+    block = config.get('personality') if isinstance(config, dict) else None
+    return block if isinstance(block, dict) else None
+
+
+def generate_personality(role: str, goal: str, agent_name: str = "",
+                         written: Optional[dict] = None) -> AgentPersonality:
+    """Generate a deterministic personality from role + goal, with the
+    greeting, tone and traits its plan writer wrote (``written``, the
+    config's 'personality' block; _take_written) where they are usable.
+
+    Same inputs always produce the same personality — reproducible
     across sessions without LLM calls.
     """
     from hartos.cultural_wisdom import get_traits_for_role
@@ -764,7 +815,7 @@ def generate_personality(role: str, goal: str, agent_name: str = "") -> AgentPer
     self_awareness = _SELF_AWARENESS_MAP.get(role_category,
         "I'll do my best to help, and I'll be honest when I'm uncertain.")
 
-    return AgentPersonality(
+    return _take_written(AgentPersonality(
         agent_name=agent_name,
         role=role,
         persona_name=persona_name,
@@ -772,7 +823,7 @@ def generate_personality(role: str, goal: str, agent_name: str = "") -> AgentPer
         tone=tone,
         greeting_style=greeting,
         self_awareness_prompt=self_awareness,
-    )
+    ), written)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -965,7 +1016,10 @@ def save_personality(prompt_id: str, personality: AgentPersonality,
 
 
 def load_personality(prompt_id: str, base_dir: str = None) -> Optional[AgentPersonality]:
-    """Load personality from {prompts_dir}/{prompt_id}_personality.json."""
+    """Load personality from {prompts_dir}/{prompt_id}_personality.json,
+    with the greeting, tone and traits its plan writer wrote in the agent's
+    config (_take_written): files saved before CREATE took them hold the
+    template greeting, and every prompt reads the agent through here."""
     base_dir = _resolve_prompts_dir(base_dir)
     path = os.path.join(base_dir, f"{prompt_id}_personality.json")
     if not os.path.exists(path):
@@ -973,10 +1027,11 @@ def load_personality(prompt_id: str, base_dir: str = None) -> Optional[AgentPers
     try:
         with open(path, 'r') as f:
             data = json.load(f)
-        return AgentPersonality(**data)
+        personality = AgentPersonality(**data)
     except Exception as e:
         logger.warning(f"Failed to load personality from {path}: {e}")
         return None
+    return _take_written(personality, _written_block(prompt_id))
 
 
 # ═══════════════════════════════════════════════════════════════════════
