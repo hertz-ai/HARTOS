@@ -57,6 +57,9 @@ MODE_HEADROOM_GB = 0.3
 #: The key the per-mode measurements live under in vram_measured.json.  The old loader keeps only
 #: numeric values, so a file with this key stays readable by it (and its model-only records by us).
 _MODES_KEY = '__modes__'
+#: The key the post-load readings' declarations live under (VRAMManager._load_reading); like
+#: _MODES_KEY it is not numeric, so the old loader keeps reading the flat values beside it.
+_MEASURED_DECLARED_KEY = '__measured_declared__'
 
 # VRAM budget table: tool_name -> (min_vram_gb, model_size_gb)
 # CHANGE A ROW WHEN THE TOOL'S GPU LOAD CHANGES (dtype, quant, weights): the row is the
@@ -404,6 +407,8 @@ class VRAMManager:
         # conservative stub budgets (e.g. new OmniVoice at 3.0 GB) to
         # auto-tighten after the first real load without a code change.
         self._measured: Dict[str, float] = {}
+        # The VRAM_BUDGETS row each post-load reading was taken under (_load_reading).
+        self._measured_declared: Dict[str, Optional[List[float]]] = {}
         # Per-(model, mode) measurements: "tool@mode" -> {'peak_gb': max seen, 'rtf': last N}.
         self._modes: Dict[str, Dict[str, Any]] = {}
         self._measured_path = self._resolve_measured_path()
@@ -436,6 +441,11 @@ class VRAMManager:
                     for k, v in data.items()
                     if isinstance(v, (int, float)) and v > 0
                 }
+                declared_by = data.get(_MEASURED_DECLARED_KEY)
+                self._measured_declared = {
+                    str(k): [float(x) for x in v]
+                    for k, v in (declared_by.items() if isinstance(declared_by, dict) else ())
+                    if isinstance(v, list)}
                 modes = data.get(_MODES_KEY)
                 if isinstance(modes, dict):
                     # Row by row: one malformed row is skipped, never the whole file (review
@@ -466,7 +476,8 @@ class VRAMManager:
         try:
             tmp = self._measured_path.with_suffix('.json.tmp')
             tmp.write_text(
-                json.dumps({**self._measured, _MODES_KEY: self._modes}, indent=2),
+                json.dumps({**self._measured, _MODES_KEY: self._modes,
+                            _MEASURED_DECLARED_KEY: self._measured_declared}, indent=2),
                 encoding='utf-8',
             )
             tmp.replace(self._measured_path)
@@ -505,6 +516,7 @@ class VRAMManager:
                 return
             prev = self._measured.get(tool_name)
             self._measured[tool_name] = round(gb, 2)
+            self._measured_declared[tool_name] = _declaration(tool_name)
             self._persist_measured()
 
             declared = VRAM_BUDGETS.get(tool_name)
@@ -538,7 +550,7 @@ class VRAMManager:
         declared = VRAM_BUDGETS.get(tool_name)
         if not declared:
             return None
-        measured_size = self._measured.get(tool_name)
+        measured_size = self._load_reading(tool_name)
         # A request's peak (the 'gpu' mode's, record_mode_measurement) counts when it is larger
         # than what is booked now: the post-load reading misses a clip's activations.  Live
         # 2026-11-30 the phonetic worker read 1.18 GB at load and held 1663 MiB after clips, and
@@ -581,6 +593,17 @@ class VRAMManager:
             if isinstance(rtf, (int, float)) and 0 < rtf <= 100.0:
                 entry['rtf'] = (entry['rtf'] + [round(float(rtf), 3)])[-RTF_SAMPLES:]
             self._persist_measured()
+
+    def _load_reading(self, tool_name: str) -> Optional[float]:
+        """``tool_name``'s post-load reading (record_actual_usage), or None when it was taken
+        under another VRAM_BUDGETS row or before readings carried one: the same rule as a 'gpu'
+        mode row (_mode_row), for the same reason.  An fp32-era 1.18 GB reading booked under
+        phonetic's fp16 row (1.2, 0.65) asked for 1.48 GB free, so in the tight 7 GB regime the
+        first fp16 start was refused and no fp16 reading ever replaced it (review of 64aefb15f,
+        F1).  Until the new load is read, the tool is booked by its declaration."""
+        if self._measured_declared.get(tool_name) != _declaration(tool_name):
+            return None
+        return self._measured.get(tool_name)
 
     def _mode_row(self, tool_name: str, mode: str) -> Optional[Dict[str, Any]]:
         """The kept readings of ``tool_name`` in ``mode``, or None when there are none for the

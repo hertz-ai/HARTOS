@@ -115,12 +115,29 @@ def test_a_new_declaration_keeps_the_cpu_speeds(vram):
 
 
 def test_a_reading_written_before_the_rule_is_not_booked(vram):
-    """This desktop's file and every installed one: mode rows with no
-    declaration.  Their peak may be the old load's (the fp32 case), so it is
-    measured again rather than booked."""
+    """This desktop's file and every installed one: a flat load reading and
+    mode rows with no declaration.  Both may be the old load's (the fp32
+    case), so the tool is booked by its declaration until it is measured
+    again."""
     vram.path.write_text(json.dumps({
         TOOL: 1.18,
         '__modes__': {f'{TOOL}@gpu': {'peak_gb': 1.44, 'rtf': [20.0]}}}),
         encoding='utf-8')
     vram.restart()
-    assert _booked(vram) == pytest.approx(1.18)
+    assert vram.get_effective_budget(TOOL) == FP32
+
+
+def test_a_new_declaration_books_its_own_budget_before_any_new_load(vram):
+    """Review of 64aefb15f, F1: the post-load reading was as stale as the
+    peak.  An fp32-era 1.18 GB reading under the new fp16 declaration booked
+    (1.48, 1.18), so with 1.2-1.48 GB free -- the tight 7 GB regime -- the
+    first fp16 start was refused and no fp16 reading ever replaced it.
+    Under the new declaration it books (1.2, 0.65) until it loads."""
+    vram.record_actual_usage(TOOL, 1.18)
+    assert vram.get_effective_budget(TOOL) == (pytest.approx(2.0), pytest.approx(1.18))
+    vram.declare(FP16)
+    vram.restart()
+    assert vram.get_effective_budget(TOOL) == FP16
+    vram.record_actual_usage(TOOL, 0.62)
+    vram.restart()
+    assert _booked(vram) == pytest.approx(0.62)
