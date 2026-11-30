@@ -176,6 +176,13 @@ def _declaration(tool_name: str) -> Optional[List[float]]:
     return [float(x) for x in declared] if declared else None
 
 
+def _same_load(recorded: Optional[List[float]], tool_name: str) -> bool:
+    """A reading stored with ``recorded`` (the declaration it was taken under, or None when it
+    was written before readings carried one) belongs to the load ``tool_name`` declares today.
+    The one rule behind VRAMManager._load_reading and VRAMManager._mode_row."""
+    return recorded == _declaration(tool_name)
+
+
 def _nvidia_driver_supports_cuda12(driver_version: Optional[str]) -> bool:
     """True when an nvidia-smi driver_version is new enough for CUDA 12.
 
@@ -524,7 +531,8 @@ class VRAMManager:
                 logger.warning(
                     f"{tool_name} measured {gb:.1f} GB — 50%+ over declared "
                     f"{declared[1]:.1f} GB.  Consider raising VRAM_BUDGETS.  "
-                    f"can_fit() will use the measurement from now on."
+                    f"can_fit() books this reading until {tool_name}'s VRAM_BUDGETS "
+                    f"row changes; a changed row is booked as declared until its next load."
                 )
             elif prev is None:
                 logger.info(
@@ -601,7 +609,7 @@ class VRAMManager:
         phonetic's fp16 row (1.2, 0.65) asked for 1.48 GB free, so in the tight 7 GB regime the
         first fp16 start was refused and no fp16 reading ever replaced it (review of 64aefb15f,
         F1).  Until the new load is read, the tool is booked by its declaration."""
-        if self._measured_declared.get(tool_name) != _declaration(tool_name):
+        if not _same_load(self._measured_declared.get(tool_name), tool_name):
             return None
         return self._measured.get(tool_name)
 
@@ -625,7 +633,7 @@ class VRAMManager:
         entry = self._modes.get(f"{tool_name}@{mode}")
         if not entry:
             return None
-        if mode == 'gpu' and entry.get('declared') != _declaration(tool_name):
+        if mode == 'gpu' and not _same_load(entry.get('declared'), tool_name):
             return None
         return entry
 
