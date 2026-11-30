@@ -149,9 +149,11 @@ class InterimWindowBoundTest(unittest.TestCase):
     def test_final_control_decodes_full_buffer(self):
         """Part A — the 'final' control still transcribes the FULL buffer."""
         chunk = whisper_tool.STREAM_CHUNK_BYTES
-        # 4 chunks accumulated, then a 'final' control message.
+        # More chunks than one interim window holds, then a 'final' control
+        # message (counted from the window, so a change of tick keeps it true).
         import json as _json
-        messages = [_pcm(chunk) for _ in range(4)] + [
+        n = whisper_tool.STREAM_INTERIM_WINDOW_BYTES // chunk + 2
+        messages = [_pcm(chunk) for _ in range(n)] + [
             _json.dumps({"control": "final"})]
         ws = _FakeWS(messages)
 
@@ -171,7 +173,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         self.assertEqual(len(final_sizes), 1, "expected exactly one final decode")
         # The final decode must see the FULL accumulated buffer (4 chunks),
         # not just the interim window.
-        self.assertGreaterEqual(final_sizes[0], 4 * chunk - chunk)  # ~full
+        self.assertGreaterEqual(final_sizes[0], n * chunk - chunk)  # ~full
         self.assertGreater(final_sizes[0], whisper_tool.STREAM_INTERIM_WINDOW_BYTES)
         # A final is_final=True frame was sent.
         self.assertTrue(any('"is_final": true' in s for s in ws.sent))

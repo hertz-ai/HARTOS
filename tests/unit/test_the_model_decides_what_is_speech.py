@@ -1,0 +1,119 @@
+"""The speech model decides what is speech; no rule written in front of it or
+behind it refuses audio or drops its text.
+
+Owner, 2026-11-30: "its filtering out geunine speech"; "remove all the
+frigging hand crafted filters which fails".
+
+Measured that evening: Silero, run before the decode and again inside it
+(``vad_filter``), heard no speech in 2 of the 20 room clips at full loudness
+and in 6 of 20 at a tenth of it, "Hello! Can you hear me?" among them.  A
+window it refused was not decoded (an interim), or was decoded under an
+8-token cap and kept only under a 0.3 no-speech line (a closed utterance);
+live, 31 of 34 such utterances kept nothing.  Text that survived was dropped
+once more after the decode when the VAD had heard nothing.
+
+What stays is the model's own filter with the library's defaults
+(no_speech 0.6, avg_logprob -1.0).
+"""
+import json
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from integrations.service_tools import whisper_tool as wt  # noqa: E402
+
+
+def _segment(text, no_speech_prob, avg_logprob=-0.3):
+    return types.SimpleNamespace(text=text, no_speech_prob=no_speech_prob,
+                                 avg_logprob=avg_logprob, tokens=list(range(12)), seek=0)
+
+
+class _Model:
+    def __init__(self, segments):
+        self.segments = segments
+        self.calls = []
+
+    def transcribe(self, source, **kwargs):
+        self.calls.append((source, kwargs))
+        return iter(self.segments), types.SimpleNamespace(language='en')
+
+
+class TheDecodeRefusesNothing(unittest.TestCase):
+
+    def _decode(self, segments, **call):
+        model = _Model(segments)
+        # A VAD that hears no speech: it must change nothing.
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'), \
+                mock.patch.object(wt, '_speech_in', lambda path: (object(), 0.0)), \
+                mock.patch.object(wt, '_fits_one_decode_window', lambda audio: True):
+            raw = wt._faster_whisper_transcribe('clip.wav', **call)
+        return model, json.loads(raw)
+
+    def test_the_librarys_voice_detector_is_not_run_inside_the_decode(self):
+        model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
+        self.assertEqual(len(model.calls), 1)
+        self.assertIs(model.calls[0][1].get('vad_filter'), False)
+
+    def test_no_token_cap_is_put_on_the_decode(self):
+        model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
+        self.assertNotIn('max_new_tokens', model.calls[0][1])
+
+    def test_an_interim_window_is_decoded_whatever_a_detector_says(self):
+        model, out = self._decode([_segment(' ball', 0.2)], closed=False)
+        self.assertEqual(len(model.calls), 1, 'the window was refused before the model')
+        self.assertEqual(out['text'], 'ball')
+
+    def test_text_is_kept_by_the_models_own_line_not_a_stricter_one(self):
+        # 0.5 is under the library's 0.6 and over the removed 0.3 "sure" line.
+        _, out = self._decode([_segment(' water', 0.5)], closed='pause')
+        self.assertEqual(out['text'], 'water')
+
+    def test_the_models_own_filter_still_drops_what_it_calls_no_speech(self):
+        _, out = self._decode([_segment(' Thank you.', 0.9, avg_logprob=-1.4)])
+        self.assertEqual(out['text'], '')
+
+
+class NothingDropsTheTextAfterTheDecode(unittest.TestCase):
+
+    def test_text_is_kept_when_a_detector_heard_no_speech_in_the_audio(self):
+        raw = json.dumps({'text': 'hello can you hear me', 'language': 'en'})
+        with mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: raw), \
+                mock.patch.object(wt, '_no_speech_in', lambda path: True):
+            out = json.loads(wt._transcribe_impl('clip.wav'))
+        self.assertEqual(out['text'], 'hello can you hear me')
+
+
+class AShortWordIsDecoded(unittest.TestCase):
+    # Until 2026-11-30 any buffer under one second came back empty with no
+    # decode: a child's one-word answer ("ball") is often shorter.
+
+    def _transcribe(self, seconds):
+        import io
+        calls = []
+
+        def _worker(request):
+            calls.append(request)
+            return {'text': 'ball', 'language': 'en'}
+
+        pcm = b'\x10\x00' * int(wt.STREAM_SAMPLE_RATE * seconds)
+        with mock.patch.object(wt, '_stt_call', _worker):
+            return wt._transcribe_buffer(io.BytesIO(pcm), keep_buffer=True), calls
+
+    def test_half_a_second_of_audio_reaches_the_model(self):
+        (text, lang), calls = self._transcribe(0.5)
+        self.assertEqual(len(calls), 1, 'the short buffer was refused before the model')
+        self.assertEqual((text, lang), ('ball', 'en'))
+
+    def test_a_buffer_with_no_audio_is_not_sent(self):
+        (text, _), calls = self._transcribe(0)
+        self.assertEqual((text, calls), ('', []))
+
+
+if __name__ == '__main__':
+    unittest.main()

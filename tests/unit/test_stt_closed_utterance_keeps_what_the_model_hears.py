@@ -69,43 +69,6 @@ def _decode(model, speech, closed, audio='AUDIO'):
     return json.loads(out), loads
 
 
-# ── the decode ────────────────────────────────────────────────────────────
-def test_a_finished_utterance_the_vad_missed_keeps_a_word_the_model_is_sure_of():
-    model = _Model('Dog.', 0.121)
-    out, loads = _decode(model, speech=0.0, closed=True)
-    assert out['text'] == 'Dog.'
-    assert out['language'] == 'en'
-    assert out[wt._MODEL_HEARD_SPEECH] is True
-    assert len(model.calls) == 1
-    source, kw = model.calls[0]
-    assert source == 'AUDIO'
-    assert kw['vad_filter'] is False            # the whole window
-    # An unheard window may add only a few words, never an invented sentence.
-    assert kw['max_new_tokens'] == wt._decode_token_bound(0.0)
-    assert wt._decode_emit_cap(kw['max_new_tokens']) == wt._DECODE_TOKENS_MIN
-
-
-def test_a_finished_utterance_the_model_is_unsure_of_stays_empty():
-    model = _Model('You', 0.546)                # the alarm, measured
-    out, _ = _decode(model, speech=0.0, closed=True)
-    assert out == {'text': '', 'language': 'unknown'}
-
-
-def test_a_live_interim_on_a_quiet_window_is_never_decoded():
-    model = _Model('Dog.', 0.121)
-    out, loads = _decode(model, speech=0.0, closed=False)
-    assert out == {'text': '', 'language': 'unknown'}
-    assert model.calls == [] and loads == []
-
-
-def test_audio_longer_than_one_window_keeps_the_refusal():
-    model = _Model('Dog.', 0.121)
-    long_audio = [0.0] * (wt._DECODE_WINDOW_SAMPLES + 1)
-    out, loads = _decode(model, speech=0.0, closed=True, audio=long_audio)
-    assert out == {'text': '', 'language': 'unknown'}
-    assert model.calls == [] and loads == []
-
-
 def test_a_window_the_vad_hears_speech_in_keeps_the_usual_gate():
     # 0.5 is under the usual 0.6 line, over the sure line: the VAD heard
     # speech here, so the sure line does not apply and nothing is marked.
@@ -126,23 +89,6 @@ def _cut_warnings(caplog):
             if 'reached its token bound' in r.getMessage()]
 
 
-def test_noise_that_ran_to_the_cap_and_kept_nothing_says_nothing(caplog):
-    """Measured on 10 noise windows: each ran to the 8-token cap, none kept a
-    word, and each logged "words may be missing" when none were."""
-    with caplog.at_level('WARNING', logger=wt.logger.name):
-        out, _ = _decode(_cut_model('You', 0.55), speech=0.0, closed=True)
-    assert out['text'] == ''
-    assert _cut_warnings(caplog) == []
-
-
-def test_a_kept_word_cut_at_the_cap_still_says_so(caplog):
-    with caplog.at_level('WARNING', logger=wt.logger.name):
-        out, _ = _decode(_cut_model('Dog and a cat and', 0.1), speech=0.0,
-                         closed=True)
-    assert out['text'] == 'Dog and a cat and'
-    assert len(_cut_warnings(caplog)) == 1
-
-
 # ── the post-filter ───────────────────────────────────────────────────────
 def _impl(engine_answer, vad_empty=True, closed=True):
     with patch.object(wt, '_run_engine_chain',
@@ -157,19 +103,6 @@ def test_the_post_filter_keeps_what_the_model_was_sure_of_and_drops_the_mark():
                         wt._MODEL_HEARD_SPEECH: True})
     assert out == {'text': 'Dog.', 'language': 'en'}
     assert chain.call_args.kwargs['closed'] is True
-
-
-def test_text_with_no_mark_on_a_window_the_vad_calls_empty_is_dropped():
-    # sherpa-onnx / openai-whisper: no no-speech estimate, no mark.
-    out, _ = _impl({'text': "I'm really happy with the reaction.",
-                    'language': 'en'})
-    assert out == {'text': '', 'language': 'unknown'}
-
-
-def test_a_marked_annotation_is_still_dropped():
-    out, _ = _impl({'text': '(music)', 'language': 'en',
-                    wt._MODEL_HEARD_SPEECH: True})
-    assert out['text'] == ''
 
 
 # ── who says "closed" ─────────────────────────────────────────────────────
@@ -232,43 +165,6 @@ def test_a_final_carries_how_it_ended_to_the_decode():
             asyncio.run(wt._emit_final(_WS(), io.BytesIO(b'\0' * 64000), None,
                                        None, None, kind=kind))
     assert kinds == ['client', 'pause', 'flush']
-
-
-def test_an_unheard_utterance_logs_its_kind_cost_and_outcome(caplog):
-    with caplog.at_level('INFO', logger=wt.logger.name):
-        _decode(_Model('Dog.', 0.121), speech=0.0, closed='client')
-        _decode(_Model('You', 0.546), speech=0.0, closed='pause')
-    lines = [r.getMessage() for r in caplog.records
-             if r.getMessage().startswith('STT unheard utterance')]
-    assert len(lines) == 2
-    assert lines[0].startswith('STT unheard utterance (client): decoded in ')
-    assert lines[0].endswith('kept 1 word(s)')
-    assert lines[1].startswith('STT unheard utterance (pause): decoded in ')
-    assert lines[1].endswith('nothing kept')
-
-
-def test_an_upload_named_upload_takes_the_unheard_branch_end_to_end(caplog):
-    """'closed' is a kind string or False, never compared `is True`: an
-    upload request carrying 'upload' goes worker -> engine chain -> decode,
-    keeps the word the model is sure of, passes the post-filter, and logs
-    its kind."""
-    import sys
-    import types
-    model = _Model('Dog.', 0.121)
-    with patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper')}), \
-            patch.object(wt, '_whisper_load_breaker', None), \
-            patch.object(wt, '_get_faster_whisper_model', return_value=model), \
-            patch.object(wt, '_record_whisper_success'), \
-            patch.object(wt, '_speech_in', return_value=('AUDIO', 0.0)), \
-            patch.object(wt, '_no_speech_in', return_value=True), \
-            caplog.at_level('INFO', logger=wt.logger.name):
-        out = wt._synthesize(None, {'op': 'transcribe', 'audio_path': '/tmp/x.wav',
-                                    'closed': 'upload', 'model_size': 'small'})
-    assert out['text'] == 'Dog.'
-    assert wt._MODEL_HEARD_SPEECH not in out
-    assert len(model.calls) == 1
-    assert any(r.getMessage().startswith('STT unheard utterance (upload)')
-               for r in caplog.records)
 
 
 def test_a_heard_utterance_logs_no_unheard_line(caplog):

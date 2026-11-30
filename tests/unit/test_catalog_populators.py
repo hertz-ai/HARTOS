@@ -633,6 +633,10 @@ class TestPopulateFromSubsystems:
     EXPECTED_VIDEOGEN_COUNT = 3  # +1: avatarforcing, the live talking avatar
     EXPECTED_AUDIOGEN_COUNT = 2  # acestep + diffrhythm
     EXPECTED_PHONETIC_COUNT = 1  # phonetic-pasketti (design 1125 C1)
+    # The speaker-voiceprint row (CAM++, 19 Nov) was never added to this sum,
+    # so the total below read 50 against 51 rows until 30 Nov.
+    EXPECTED_SPEAKER_COUNT = 1
+    EXPECTED_SPEAKER_TURNS_COUNT = 1  # Nemotron-3-Diarization (owner 30 Nov)
 
     @property
     def EXPECTED_TTS_COUNT(self):
@@ -649,6 +653,8 @@ class TestPopulateFromSubsystems:
             + self.EXPECTED_VIDEOGEN_COUNT
             + self.EXPECTED_AUDIOGEN_COUNT
             + self.EXPECTED_PHONETIC_COUNT
+            + self.EXPECTED_SPEAKER_COUNT
+            + self.EXPECTED_SPEAKER_TURNS_COUNT
         )
 
     @pytest.fixture

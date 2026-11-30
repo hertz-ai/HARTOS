@@ -124,6 +124,41 @@ def _stand_in(final_text=SAID, interim_text='hel', final_sizes=None):
     return _transcribe
 
 
+def _hearing_model(calls=None):
+    """A transcriber stand-in that hears like a model: words where the audio
+    holds a voice (any sample at or over 200, so a quiet voice at 300 counts
+    and the room at 30 does not), none elsewhere, and how long ago its last
+    word ended.  It knows nothing of loudness lines."""
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        pcm = array.array('h')
+        data = buf.getvalue()
+        pcm.frombytes(data[:len(data) - (len(data) % 2)])
+        last = max((i for i, v in enumerate(pcm) if abs(v) >= 200), default=None)
+        if not keep_buffer:
+            if calls is not None:
+                calls.append(kind)
+            return (SAID if last is not None else '', 'en')
+        wt._decode_timing.quiet_s = (
+            None if last is None else (len(pcm) - 1 - last) / float(RATE))
+        return ('hel' if last is not None else '', 'en')
+    return _transcribe
+
+
+class _PacedSocket(_Socket):
+    """A socket whose frames arrive spaced out, as a microphone's do: an
+    interim decode started on one frame has answered before the next few
+    arrive.  (The plain socket hands over minutes of audio in one loop pass,
+    so no decode ever answers while the stream is open.)"""
+
+    def __aiter__(self):
+        async def _gen():
+            for m in self._messages:
+                await asyncio.sleep(0.02)
+                self.consumed += 1
+                yield m
+        return _gen()
+
+
 CONTINUOUS = json.dumps({'type': 'config', 'continuous': True})
 FINAL = json.dumps({'control': 'final'})
 
@@ -287,63 +322,65 @@ class AMicThatStaysOpen(unittest.TestCase):
             _serve(socket)
         return socket
 
+    def _hear(self, *messages, path='/'):
+        """Frames spaced as a microphone's are, decoded by a stand-in that
+        hears words only where a voice is: what a pause is read from."""
+        socket = _PacedSocket(messages, path=path)
+        with mock.patch.object(wt, '_transcribe_buffer', _hearing_model()):
+            _serve(socket)
+        return socket
+
     def test_an_open_mic_ends_an_utterance_at_a_pause(self):
-        socket = self._speak(CONTINUOUS, *_frames(1.0, ROOM), *_frames(1.5, VOICE),
-                             *_frames(1.2, ROOM))
+        socket = self._hear(CONTINUOUS, *_frames(1.0, ROOM), *_frames(1.5, VOICE),
+                            *_frames(3.0, ROOM))
         self.assertEqual(socket.finals(), [SAID])
 
     def test_hello_said_as_the_mic_opens_gets_its_final(self):
         # The owner's "hello do you hear me", said the moment the mic opened.
-        socket = self._speak(CONTINUOUS, *_frames(1.5, VOICE), *_frames(1.2, ROOM))
+        socket = self._hear(CONTINUOUS, *_frames(1.5, VOICE), *_frames(3.0, ROOM))
         self.assertEqual(socket.finals(), [SAID])
 
     def test_a_one_frame_word_gets_its_final(self):
-        socket = self._speak(CONTINUOUS, *_frames(2.0, ROOM),
-                             *_frames(FRAME_MS / 1000, VOICE), *_frames(1.2, ROOM))
+        socket = self._hear(CONTINUOUS, *_frames(2.0, ROOM),
+                            *_frames(FRAME_MS / 1000, VOICE), *_frames(3.0, ROOM))
         self.assertEqual(socket.finals(), [SAID])
 
-    def test_a_page_frame_knock_the_transcriber_hears_as_nothing_sends_nothing(self):
-        # rv_987c: since 987c37194 a knock in one page frame ends an
-        # utterance.  Whisper (faster-whisper, first in the engine chain, with
-        # its own speech filter) returns no words for it, or a non-speech tag;
-        # either final sends the person nothing.
-        for heard in ('', '(knocking)', '[BLANK_AUDIO]'):
-            socket = self._speak(CONTINUOUS, *_frames(2.0, ROOM),
-                                 *_frames(FRAME_MS / 1000, VOICE), *_frames(1.2, ROOM),
-                                 transcribe=_stand_in(final_text=heard))
-            # No words reach the person.  The page was shown the interim's
-            # words for this utterance, so its end is sent with none
-            # (rv_livemic MF-1, 2026-11-29): exactly one empty final.
-            interims = [m for m in socket.sent if not m.get('is_final') and m.get('text')]
-            finals = [m['text'] for m in socket.sent if m.get('is_final')]
-            self.assertEqual(finals, [''] if interims else [], heard)
+    def test_a_sound_the_model_writes_no_words_for_ends_nothing(self):
+        # A knock in one page frame: the model writes no words for it, so no
+        # pause is read and nothing is sent (the pause is the words stopping).
+        socket = self._speak(CONTINUOUS, *_frames(2.0, ROOM),
+                             *_frames(FRAME_MS / 1000, VOICE), *_frames(3.0, ROOM),
+                             transcribe=_stand_in(final_text='', interim_text=''))
+        self.assertEqual(socket.sent, [])
 
     # ── every utterance the page was shown words for ends on the page ────
     # rv_livemic MF-1 (2026-11-29): an interim's words stayed on screen for
     # good when the utterance ended with none kept.
 
     def test_an_utterance_with_words_sends_no_empty_end(self):
-        socket = self._speak(CONTINUOUS, *_frames(1.0, ROOM), *_frames(3.0, VOICE),
-                             *_frames(1.2, ROOM))
+        socket = self._hear(CONTINUOUS, *_frames(1.0, ROOM), *_frames(3.0, VOICE),
+                            *_frames(3.0, ROOM))
         self.assertTrue(any(not m.get('is_final') for m in socket.sent))
         self.assertEqual(socket.finals(), [SAID])
-        # The utterance ended with words, so it needs no empty end of its own
-        # after the words were sent.
         last_final = max(i for i, m in enumerate(socket.sent) if m.get('text') == SAID)
         self.assertFalse(any(m.get('is_final') and not m.get('text')
                              for m in socket.sent[last_final:]))
 
-    def test_words_the_room_showed_come_off_when_only_the_room_is_left(self):
-        # A room the transcriber hears as "Thank you." in an interim, and
-        # nothing ever spoken: the quiet trim drops it and the page is told.
-        socket = self._speak(CONTINUOUS, *_frames(20.0, ROOM),
-                             transcribe=_stand_in(final_text='', interim_text='Thank you.'))
-        interims = [m['text'] for m in socket.sent if not m.get('is_final')]
-        self.assertIn('Thank you.', interims)
-        last_interim = max(i for i, m in enumerate(socket.sent) if not m.get('is_final'))
-        ends = [i for i, m in enumerate(socket.sent) if m.get('is_final') and not m.get('text')]
-        self.assertTrue(ends, socket.sent)
+    def test_room_audio_is_kept_for_the_model_and_nothing_is_trimmed(self):
+        # Until 2026-11-30 a quiet trim cut 20 s of room down to the newest
+        # interim window and told the page its words were gone.  That trim
+        # threw away quiet speech too (owner: "its filtering out geunine
+        # speech"), so it is removed: the audio stays, an interim's words stay
+        # on the page until the utterance ends, and no words become a turn
+        # here because the model wrote none for the final.
+        sizes = []
+        socket = self._speak(CONTINUOUS, *_frames(20.0, ROOM), FINAL,
+                             transcribe=_stand_in(final_text='', interim_text='Thank you.',
+                                                  final_sizes=sizes))
+        self.assertIn('Thank you.', [m['text'] for m in socket.sent if not m.get('is_final')])
+        self.assertGreaterEqual(sizes[0], len(_audio(20.0, ROOM)), 'room audio was trimmed')
         self.assertEqual(socket.finals(), [])
+        self.assertEqual(len(socket.ends()), 1)
 
     def test_a_push_to_talk_release_with_no_words_ends_what_it_showed(self):
         socket = self._speak(*_frames(3.0, VOICE), FINAL,
@@ -361,21 +398,23 @@ class AMicThatStaysOpen(unittest.TestCase):
         socket = self._speak(*_frames(1.0, ROOM), *_frames(1.5, VOICE), *_frames(1.2, ROOM))
         self.assertEqual(socket.finals(), [])
 
-    def test_a_long_quiet_spell_does_not_get_the_next_utterance_cut_in_two(self):
+    def test_a_long_quiet_spell_and_the_utterance_after_it_both_reach_the_model(self):
+        # With no trim (owner 2026-11-30) a quiet spell rides in front of the
+        # next utterance, as on 2026-10-30; every byte the page sent is decoded.
         sizes = []
         socket = self._speak(CONTINUOUS, *_frames(25.0, ROOM), *_frames(8.0, VOICE),
-                             *_frames(1.2, ROOM), transcribe=_stand_in(final_sizes=sizes))
-        self.assertEqual(socket.finals(), [SAID])
-        voice_bytes = len(_audio(8.0, VOICE))
-        self.assertGreaterEqual(sizes[0], voice_bytes, 'the utterance was cut')
-        self.assertLess(sizes[0], wt.STREAM_MAX_BUFFER_BYTES,
-                        'the quiet spell rode in front of the utterance')
+                             *_frames(1.2, ROOM), FINAL,
+                             transcribe=_stand_in(final_sizes=sizes))
+        self.assertTrue(socket.finals())
+        self.assertGreaterEqual(sum(sizes), len(_audio(25.0, ROOM)) + len(_audio(8.0, VOICE)),
+                                'audio was dropped before the model heard it')
 
-    def test_a_mic_that_opens_on_a_fan_finalizes_no_fan(self):
-        # rv_4594: in a room above 400 a final of pure fan came out at ~5 s.
-        self.assertEqual(self._speak(CONTINUOUS, *_frames(10.0, FAN)).finals(), [])
-        socket = self._speak(CONTINUOUS, *_frames(3.0, FAN), *_frames(1.5, VOICE),
-                             *_frames(1.2, FAN))
+    def test_a_room_the_model_writes_no_words_for_becomes_no_turn(self):
+        # A room with nobody speaking: the model writes no words for it, so it
+        # ends nothing and no words reach anyone.  A voice in it ends on its pause.
+        self.assertEqual(self._hear(CONTINUOUS, *_frames(10.0, ROOM)).finals(), [])
+        socket = self._hear(CONTINUOUS, *_frames(3.0, ROOM), *_frames(1.5, VOICE),
+                            *_frames(3.0, ROOM))
         self.assertEqual(socket.finals(), [SAID])
 
     def test_a_voice_under_the_speech_line_is_kept_for_the_final(self):
@@ -392,36 +431,28 @@ class AMicThatStaysOpen(unittest.TestCase):
         self.assertGreaterEqual(sizes[0], sum(len(f) for f in soft),
                                 'the soft voice was trimmed away')
 
-    def test_an_end_from_the_page_with_only_the_room_held_decodes_nothing(self):
-        # #289 rv_2e86 F2: the chat page ends the open utterance each time
-        # the agent starts speaking ({control:final}, Nunba 2e866857).  When
-        # all the stream holds is the room, every chunk near its floor, that
-        # audio is dropped.  A quiet room, or a fan at RMS 600 that has
-        # become the floor, was decoded at every voice start, and the fan
-        # passes the 400 silence gate into the model's own filters.
+    def test_an_end_from_the_page_is_decoded_whatever_the_room_holds(self):
+        # Until 2026-11-30 a hold whose chunks were all near the room's
+        # loudness floor was dropped at the page's end before any model heard
+        # it (a 6.1 s hold on the owner's first use of build #18).  It is
+        # decoded now; whether it holds words is the model's to say.
         for level in (ROOM, FAN):
             with self.subTest(room=level):
                 sizes = []
-                socket = self._speak(CONTINUOUS, *_frames(8.0, level), FINAL,
-                                     *_frames(1.2, level),
-                                     transcribe=_stand_in(final_sizes=sizes))
-                self.assertEqual(sizes, [], 'the room was sent to be decoded')
-                self.assertEqual(socket.finals(), [])
+                self._speak(CONTINUOUS, *_frames(8.0, level), FINAL,
+                            *_frames(1.2, level), transcribe=_stand_in(final_sizes=sizes))
+                self.assertEqual(len(sizes), 1, 'the hold never reached the model')
+                self.assertGreaterEqual(sizes[0], len(_audio(8.0, level)))
 
-    def test_a_room_only_drop_is_counted_and_an_end_with_words_is_not(self):
-        # hartos-91 on 603717b6d: the owner decides the 'client' kind from an
-        # hour of counts, so a final this loudness line drops before any
-        # model hears it logs one line beside "STT unheard utterance".
-        with self.assertLogs(wt.logger.name, level='INFO') as logs:
-            self._speak(CONTINUOUS, *_frames(8.0, ROOM), FINAL,
-                        transcribe=_stand_in(final_sizes=[]))
-        dropped = [m for m in logs.output if 'STT room-only hold dropped (client): ' in m]
-        self.assertEqual(len(dropped), 1, logs.output)
-        self.assertRegex(dropped[0], r'\(client\): \d+\.\d s held$')
-        with self.assertLogs(wt.logger.name, level='INFO') as logs:
-            self._speak(CONTINUOUS, *_frames(2.0, ROOM), *_frames(0.6, VOICE), FINAL,
-                        transcribe=_stand_in(final_sizes=[]))
-        self.assertFalse([m for m in logs.output if 'room-only hold dropped' in m])
+    def test_no_final_is_dropped_as_room_only(self):
+        # The "STT room-only hold dropped" line counted finals a loudness
+        # rule threw away; the rule is gone (owner 2026-11-30), so the line
+        # never appears.
+        for frames in ((_frames(8.0, ROOM),), (_frames(2.0, ROOM), _frames(0.6, VOICE))):
+            with self.assertLogs(wt.logger.name, level='INFO') as logs:
+                self._speak(CONTINUOUS, *[f for part in frames for f in part], FINAL,
+                            transcribe=_stand_in(final_sizes=[]))
+            self.assertFalse([m for m in logs.output if 'room-only hold dropped' in m])
 
     def test_an_end_from_the_page_keeps_what_was_said_before_it(self):
         # The person was talking when the agent started: the words so far
@@ -464,33 +495,29 @@ class AMicThatStaysOpen(unittest.TestCase):
         self.assertEqual(len(sizes), 1, 'the soft voice was dropped as the room')
         self.assertEqual(socket.finals(), [SAID])
 
-    def test_a_knock_early_in_a_frame_never_holds_the_quiet_trim(self):
-        # hartos-17 on 861465ab5 (probe T1, T0 the control): the quiet trim
-        # judged each chunk by its loudest 100 ms, so a knock early in one
-        # frame, which the pause gate never hears, stopped the trim at the
-        # front.  The buffer grew to the 30 s flush, and ~30 s of room plus
-        # the knock went to the model.  The trim judges the room as the
-        # pause gate hears it, so the knock goes with the room.
+    def test_a_knock_and_a_long_quiet_room_reach_the_model_at_the_fixed_interval(self):
+        # With no trim (owner 2026-11-30) a long room plus a knock goes to the
+        # model at the fixed interval ("or 60 seconds fixed interval").  The
+        # model writes nothing for it, so no words reach anyone.
         head = int(RATE * 0.1)
         knock = _audio(head / RATE, VOICE) + _audio((FRAME - head) / RATE, ROOM)
         sizes = []
-        socket = self._speak(CONTINUOUS, *_frames(2.0, ROOM), knock, *_frames(32.0, ROOM),
-                             transcribe=_stand_in(final_sizes=sizes))
-        self.assertEqual(sizes, [], 'the room was flushed to the model')
+        seconds = wt.STREAM_MAX_BUFFER_BYTES / (2.0 * RATE) + 2.0
+        socket = self._speak(CONTINUOUS, *_frames(2.0, ROOM), knock, *_frames(seconds, ROOM),
+                             transcribe=_stand_in(final_text='', final_sizes=sizes))
+        self.assertTrue(sizes, 'the buffer never reached the model')
         self.assertEqual(socket.finals(), [])
 
     def test_a_call_keeps_its_speech(self):
-        # A call ends its utterances at pauses too; the quiet trim and the
-        # room's line must leave a caller at 1.5x the room whole.
-        sizes, segments = [], []
+        # A call ends its utterances the same way: when the words stop.  One
+        # pause rule for every stream (owner 2026-11-30).
+        segments = []
         with mock.patch.object(wt, '_maybe_enqueue_call_segment',
                                lambda *a: segments.append(a)):
-            socket = self._speak(*_frames(9.0, 300), *_frames(1.5, 450),
-                                 *_frames(1.2, 300), path='/?call_id=7&user_id=42',
-                                 transcribe=_stand_in(final_sizes=sizes))
+            socket = self._hear(*_frames(3.0, ROOM), *_frames(1.5, VOICE),
+                                *_frames(3.0, ROOM), path='/?call_id=7&user_id=42')
         self.assertEqual(socket.finals(), [SAID])
         self.assertEqual([a[2] for a in segments], [SAID])
-        self.assertGreaterEqual(sizes[0], len(_audio(1.5, 450)), 'the caller was cut')
 
     def test_reading_never_waits_on_a_slow_transcription(self):
         read_when_done = []

@@ -78,6 +78,7 @@ class ModelType(str, Enum):
     EMBODIED  = 'embodied'   # VLA / world-model robot policy (Qwen RobotSuite class)
     SPEAKER   = 'speaker'    # speaker voiceprints (integrations/audio/voiceprint.py)
     PHONETIC  = 'phonetic'   # sounds as IPA (integrations/service_tools/phonetic_tool.py)
+    SPEAKER_TURNS = 'speaker_turns'  # who spoke when (integrations/audio/speaker_turns.py)
 
     @property
     def label(self) -> str:
@@ -99,6 +100,7 @@ _MODEL_TYPE_LABELS = {
     ModelType.EMBODIED:  'Embodied VLA / World Model',
     ModelType.SPEAKER:   'Speaker Voiceprint',
     ModelType.PHONETIC:  'Phonetic Transcription (IPA)',
+    ModelType.SPEAKER_TURNS: 'Speaker Turns (who spoke when)',
 }
 
 # Backwards-compatible dict for code that iterates MODEL_TYPES
@@ -1640,6 +1642,7 @@ class ModelCatalog:
             added += self._populate_audiogen_models()
             added += self._populate_speaker_models()
             added += self._populate_phonetic_models()
+            added += self._populate_speaker_turns_models()
             claimed = self._claimed_this_run
         finally:
             # Claims never outlive the run that made them, or an entry
@@ -2138,6 +2141,33 @@ class ModelCatalog:
             quality_score=0.7, speed_score=0.9,
             languages=['multilingual'],
             tags=['local', 'speaker', 'cpu-friendly', f'license:{SPEAKER_LICENSE}'],
+        ), persist=False)
+        return 1
+
+    def _populate_speaker_turns_models(self) -> int:
+        """The speaker-turns row (owner 2026-11-30: "CAM++ is replaced by
+        Nemotron-3-Diarization"; CAM++ stays only to name the persona).  It
+        marks speech and tells voices apart, in any language, before any
+        words are written.  Model setup fetches the weights and the runtime
+        for this platform on need through the orchestrator's 'speaker_turns'
+        loader (integrations/audio/speaker_turns.py, SpeakerTurnsLoader);
+        nothing bundled, nothing fetched by hand.  CPU only: 107 MB of
+        weights, about 155 MB of RAM, no GPU memory (measured 30 Nov)."""
+        from integrations.audio.speaker_turns import (
+            RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID, TURNS_REPO)
+        if self.already_registered(TURNS_MODEL_ID):
+            return 0
+        self.register(ModelEntry(
+            id=TURNS_MODEL_ID, name='Speaker turns (Nemotron-3-Diarization)',
+            model_type=ModelType.SPEAKER_TURNS, version=RUNTIME_VERSION,
+            source='huggingface', repo_id=TURNS_REPO, files={'model': TURNS_FILE},
+            vram_gb=0.0, ram_gb=0.2, disk_gb=0.14,
+            backend='sidecar', supports_gpu=False, supports_cpu=True,
+            idle_timeout_s=0,
+            capabilities={'speech_activity': True, 'speaker_turns': True},
+            quality_score=0.8, speed_score=0.9,
+            languages=['multilingual'],
+            tags=['local', 'speaker', 'cpu-friendly', f'license:{TURNS_LICENSE}'],
         ), persist=False)
         return 1
 

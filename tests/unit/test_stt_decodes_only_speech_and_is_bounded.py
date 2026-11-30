@@ -76,57 +76,6 @@ def _run(model, speech=None, language=None):
     return json.loads(out), loads
 
 
-def test_a_window_with_no_speech_is_never_decoded():
-    model = _Model(text='Nobody said this.', language='ml')
-    out, loads = _run(model, speech=('AUDIO', 0.0))
-    assert out == {'text': '', 'language': 'unknown'}
-    assert model.calls == []
-    assert loads == []          # the model is not even loaded
-
-
-def test_a_window_with_speech_is_decoded_once_with_a_bound_from_its_speech():
-    model = _Model()
-    out, _ = _run(model, speech=('AUDIO', 3.0))
-    assert out == {'text': 'hello', 'language': 'en'}
-    assert len(model.calls) == 1
-    source, kw = model.calls[0]
-    assert source == 'AUDIO'            # the audio the VAD already read
-    # What the window may really emit is the tokens 3 s of speech may take.
-    assert wt._decode_emit_cap(kw['max_new_tokens']) == math.ceil(
-        3.0 * wt._DECODE_TOKENS_PER_SPEECH_SECOND)
-    assert kw['beam_size'] == 5
-
-
-def test_a_window_the_vad_hears_speech_in_is_decoded_whole():
-    """Measured 2026-11-29 on build #12's own model (Whisper small), 15 room
-    clips the VAD accepts: decoding the VAD's cut gave 6 word errors of 35
-    ("Hello! Can you hear me?" lost its "Hello" for both voices, "Zoey"
-    came back "Zoe"), decoding the whole window gave 3.  The 8 Windows
-    rings and alarms the VAD wrongly accepts gave no words either way."""
-    model = _Model()
-    window = [0.0] * 16000 * 5          # 5 s at the rate _speech_in reads
-    _run(model, speech=(window, 2.0))
-    source, kw = model.calls[0]
-    assert source is window
-    assert kw['vad_filter'] is False
-    # The bound still comes from the speech the VAD measured, not the window.
-    assert wt._decode_emit_cap(kw['max_new_tokens']) == math.ceil(
-        2.0 * wt._DECODE_TOKENS_PER_SPEECH_SECOND)
-
-
-def test_audio_longer_than_one_window_keeps_the_vads_cut():
-    """A second window may hold no speech at all, and that is where the
-    speech model invents text."""
-    model = _Model()
-    class _Long:
-        def __len__(self):
-            return wt._DECODE_WINDOW_SAMPLES + 1
-
-    _run(model, speech=(_Long(), 12.0))
-    _, kw = model.calls[0]
-    assert kw['vad_filter'] is True
-
-
 def test_one_window_exactly_is_decoded_whole():
     class _Full:
         def __len__(self):
@@ -135,18 +84,6 @@ def test_one_window_exactly_is_decoded_whole():
     model = _Model()
     _run(model, speech=(_Full(), 12.0))
     assert model.calls[0][1]['vad_filter'] is False
-
-
-def test_audio_whose_length_cannot_be_read_keeps_the_vads_cut():
-    model = _Model()
-    _run(model, speech=(object(), 2.0))
-    assert model.calls[0][1]['vad_filter'] is True
-
-
-def test_a_vad_that_cannot_run_leaves_the_cut_on():
-    model = _Model()
-    _run(model, speech=RuntimeError('no onnxruntime'))
-    assert model.calls[0][1]['vad_filter'] is True
 
 
 def test_no_language_is_pinned():
@@ -213,42 +150,9 @@ def test_a_vad_that_cannot_run_leaves_the_decode_as_it_was():
     assert 'max_new_tokens' not in kw
 
 
-def test_a_vad_that_cannot_run_is_said_once_not_on_every_window(caplog):
-    """Review of 2dc827841 (rv_d22, 2026-11-28): the VAD failure was logged
-    at debug, so a node whose VAD cannot run decodes every window of room
-    noise unbounded and nothing in the log says why."""
-    with patch.object(wt, '_vad_failure_warned', False), \
-            caplog.at_level('WARNING', logger=wt.logger.name):
-        for _ in range(3):
-            _run(_Model(), speech=RuntimeError('no onnxruntime'))
-    said = [r.getMessage() for r in caplog.records if 'VAD' in r.getMessage()]
-    assert len(said) == 1, said
-    assert 'no onnxruntime' in said[0]
-
-
 def _bound_warnings(caplog):
     return [r.getMessage() for r in caplog.records
             if 'reached its token bound' in r.getMessage()]
-
-
-def test_a_window_cut_at_the_real_cap_says_so_with_the_numbers(caplog):
-    """rv_d22: a sentence cut at the bound came back as a normal transcript
-    ("The cat climbed up the tree and") with 0 log lines.  rv_fwd: the first
-    warning compared against max_new_tokens, which no window ever reaches,
-    and fired 0 times in 30 cut windows.  A cut window carries the real cap,
-    about half of max_new_tokens."""
-    bound = wt._decode_token_bound(2.0)
-    cap = wt._decode_emit_cap(bound)
-    assert cap < bound
-    before = wt.decode_cuts()
-    with caplog.at_level('WARNING', logger=wt.logger.name):
-        out, _ = _run(_Model(windows=((0, cap),)), speech=('AUDIO', 2.0))
-    assert out['text'] == 'hello'           # what was heard is still returned
-    said = _bound_warnings(caplog)
-    assert len(said) == 1, said
-    assert '2.00 s' in said[0] and f'bound {bound}' in said[0]
-    assert f'real cap {cap}' in said[0] and f'emitted {cap}' in said[0]
-    assert wt.decode_cuts() == before + 1
 
 
 def test_a_window_under_the_real_cap_says_nothing(caplog):
@@ -268,30 +172,6 @@ def test_the_cap_is_per_window_so_a_long_clip_is_not_called_cut(caplog):
     with caplog.at_level('WARNING', logger=wt.logger.name):
         _run(_Model(windows=windows), speech=('AUDIO', 40.0))
     assert _bound_warnings(caplog) == []
-
-
-def test_a_cut_window_beside_whole_windows_is_counted_alone(caplog):
-    """A long clip: good speech, one window stopped at the cap, good speech.
-    One window is counted, and the words of all three come back."""
-    cap = wt._decode_emit_cap(wt._decode_token_bound(70.0))
-    windows = ((0, 40), (3000, cap), (6000, 40))
-    before = wt.decode_cuts()
-    with caplog.at_level('WARNING', logger=wt.logger.name):
-        out, _ = _run(_Model(windows=windows), speech=('AUDIO', 70.0))
-    assert out['text'] == 'hello hello hello'
-    said = _bound_warnings(caplog)
-    assert len(said) == 1 and 'windows cut 1' in said[0], said
-    assert wt.decode_cuts() == before + 1
-
-
-def test_a_single_short_syllable_is_decoded():
-    """rv_d22 R4: 0.3 s of speech is decoded, never dropped as too short
-    (on the real small model it decoded with room to spare)."""
-    model = _Model(text='pa')
-    out, _ = _run(model, speech=('AUDIO', 0.3))
-    assert out == {'text': 'pa', 'language': 'en'}
-    _, kw = model.calls[0]
-    assert kw['max_new_tokens'] == wt._decode_token_bound(0.3) >= wt._DECODE_TOKENS_MIN
 
 
 def test_speech_in_asks_faster_whispers_own_vad():
@@ -375,25 +255,6 @@ def test_speech_in_remembers_which_look_heard_the_speech(monkeypatch):
     assert wt._vad_heard_with.threshold == 0.5 - wt._VAD_END_GAP
     _speech_in_with(lambda thr: [])
     assert wt._vad_heard_with is None, 'nothing heard: nothing to cut with'
-
-
-def test_long_audio_heard_only_at_the_second_look_is_cut_with_those_options(monkeypatch):
-    """The decode's own cut at the default threshold found nothing in audio
-    the pre-check had let through: a model pass for an empty answer."""
-    looked = SimpleNamespace(threshold=0.35)
-    monkeypatch.setattr(wt, '_vad_heard_with', looked)
-    model = _Model()
-    _run(model, speech=(_LongAudio(), 4.0))
-    _, kw = model.calls[0]
-    assert kw['vad_filter'] is True and kw['vad_parameters'] is looked
-
-
-def test_long_audio_heard_at_the_first_look_keeps_the_librarys_cut(monkeypatch):
-    monkeypatch.setattr(wt, '_vad_heard_with', None)
-    model = _Model()
-    _run(model, speech=(_LongAudio(), 12.0))
-    _, kw = model.calls[0]
-    assert kw['vad_filter'] is True and 'vad_parameters' not in kw
 
 
 def test_a_window_decoded_whole_is_given_no_cut_options(monkeypatch):
