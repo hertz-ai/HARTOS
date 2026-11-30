@@ -8514,6 +8514,39 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
     return last_response
 
 
+def build_turn_answer(user_id, prompt_id, since):
+    """The words the build's last step wrote as its accepted answer on this
+    turn, or None.
+
+    A build turn on the person's own words ends in recipe()'s notice
+    ('Agent Created Successfully'), and /chat answered that notice, so a step
+    whose output is the Assistant's own writing never reached the person.
+    Live 2026-11-30 13:26 IST (agent 365 'Quick Lesson', one plain-text step,
+    request 5c090953): the creator asked why leaves change colour, the step
+    wrote the lesson, the gate accepted it, and the tablet showed only the
+    notice; the lesson went out on the desktop's SSE stream alone (#355).
+    A step that sent its output reached them through the send.
+
+    The last step of the last flow, read by committed_answer_words: its
+    newest record is the Assistant's written answer (a send's or the
+    person's reply's record gives None), made ``since`` the turn began.
+    None too for an agent with no steps, and for anything unreadable."""
+    try:
+        flows = (get_prompt_config_json(prompt_id) or {}).get('flows') or []
+        actions = (flows[-1] or {}).get('actions') if flows else None
+        if not actions:
+            return None
+        from hartos import lifecycle_hooks
+        return lifecycle_hooks.committed_answer_words(
+            f'{user_id}_{prompt_id}', len(actions), since=since)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            '[BUILD-TURN-ANSWER] %s_%s: the last step\'s answer could not be '
+            'read; the build notice is the reply', user_id, prompt_id,
+            exc_info=True)
+        return None
+
+
 def initialise_current_flow_to_zero(user_prompt):
     recipe_for_persona[user_prompt] = 0
 

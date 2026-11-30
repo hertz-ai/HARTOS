@@ -5110,9 +5110,15 @@ def _verdict_the_question_holds(user_prompt: str, action_id: int, verdict):
     return held
 
 
-def committed_answer_words(user_prompt: str, action_id: int) -> Optional[str]:
+def committed_answer_words(user_prompt: str, action_id: int,
+                           since: Optional[datetime] = None) -> Optional[str]:
     """The words of the Assistant answer the completion gate accepted for
     ``action_id`` on THIS run, or None.
+
+    ``since`` (an aware datetime): the record must also have been made at or
+    after it, by its own ``timestamp``; a record without a readable one is
+    not shown to be that recent, and gives None.  /chat's build turn passes
+    the moment the turn began (create_recipe.build_turn_answer, #355).
 
     All of these must hold, else None:
       * the action's NEWEST durable evidence record (_record_verifier_evidence
@@ -5144,6 +5150,13 @@ def committed_answer_words(user_prompt: str, action_id: int) -> Optional[str]:
                    if isinstance(r, dict) and r.get('action_id') == action_id), None)
     if record is None or (record.get('evidence') or {}).get('kind') != 'user_visible_result':
         return None
+    if since is not None:
+        try:
+            made = datetime.fromisoformat(str(record.get('timestamp') or ''))
+        except ValueError:
+            return None
+        if made.tzinfo is None or made < since:
+            return None
     resolved = resolve_receipt(user_prompt, record.get('evidence'))
     if resolved is None:
         return None

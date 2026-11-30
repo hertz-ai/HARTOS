@@ -524,7 +524,7 @@ load_dotenv()
 
 try:
     from hartos.create_recipe import recipe, time_based_execution as time_execution, visual_execution
-    from hartos.create_recipe import build_holds_a_step_for_the_person
+    from hartos.create_recipe import build_holds_a_step_for_the_person, build_turn_answer
     from hartos.reuse_recipe import chat_agent, crossbar_multiagent, time_based_execution, visual_based_execution
 except ImportError as e:
     # print() went nowhere: frozen windowed builds have no real stdout, so the
@@ -539,6 +539,7 @@ except ImportError as e:
         "execution are DISABLED for this process: %s", e, exc_info=True)
     recipe = None
     build_holds_a_step_for_the_person = None
+    build_turn_answer = None
     time_execution = None
     visual_execution = None
     chat_agent = None
@@ -13225,6 +13226,7 @@ def _chat_view():
                 _build_text, _build_how = _build_turn_input(
                     (_resume or {}).get('input'), prompt, user_id, prompt_id)
                 _resumed = _build_how.get('text_is_the_persons') is False
+                _turn_began = datetime.now(timezone.utc)
                 response = recipe(user_id, _build_text, prompt_id, file_id,
                                   request_id, **_build_how)
             finally:
@@ -13246,8 +13248,16 @@ def _chat_view():
                     app.logger.debug(f"Social agent bridge skipped: {e}")
                 _record_lifecycle('completed', user_id, prompt_id, 'Agent creation completed successfully')
                 _push_workflow_flowchart(user_id, prompt_id, request_id)
+                # The person's own build turn answers with the words its last
+                # step wrote on this turn, not the notice (#355, live 11-30
+                # agent 365: the lesson reached only the desktop's SSE).  A
+                # step closed by its send reached them already, and a resumed
+                # build answered its own input: both keep the notice.
+                _answer = (None if _resumed or build_turn_answer is None
+                           else build_turn_answer(user_id, prompt_id,
+                                                  since=_turn_began))
                 return _chat_reply(
-                    user_id, request_id, response,
+                    user_id, request_id, _answer or response,
                     intent=['FINAL_ANSWER'],
                     req_token_count=0, res_token_count=0, history_request_id=[],
                     Agent_status='completed',
