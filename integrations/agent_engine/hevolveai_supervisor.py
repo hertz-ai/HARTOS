@@ -82,11 +82,14 @@ logger = logging.getLogger('hevolve_agent_engine')
 # rate job-wide (set_cpu_rate) and its memory at the child's RAM share
 # (_JobHandle below), which must never touch the shared lifecycle job that
 # llama-server and the GPU workers are bound to.
-from core.child_lifecycle import (  # noqa: E402
+# The three JOB_OBJECT_LIMIT names are not used here: they keep the names
+# this module exported before, which tests/unit/test_hevolveai_stays_in_its_share.py
+# reads off the job's flags.
+from core.child_lifecycle import (
     CREATE_BREAKAWAY_FROM_JOB as _CREATE_BREAKAWAY_FROM_JOB,
-    JOB_OBJECT_LIMIT_BREAKAWAY_OK as _JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_JOB_MEMORY as _JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK as _JOB_OBJECT_LIMIT_BREAKAWAY_OK,  # noqa: F401
+    JOB_OBJECT_LIMIT_JOB_MEMORY as _JOB_OBJECT_LIMIT_JOB_MEMORY,  # noqa: F401
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,  # noqa: F401
     JobHandle,
 )
 

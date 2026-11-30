@@ -1173,7 +1173,9 @@ def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
         vram_budget='tts_f5',
         output_subdir='late_ready_tool',
         engine='test',
-        startup_timeout=1.0,
+        # 2 s x 5 = a 10 s give-up: room for the 3 s load plus a slow
+        # interpreter start on a loaded runner (review of f50bedf8).
+        startup_timeout=2.0,
         request_timeout=5.0,
         idle_timeout=0,
     )
@@ -1183,7 +1185,7 @@ def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
         assert 'still starting' in t.call({'op': 'echo', 'n': 1}).get('error', '')
         worker = t._worker
         pid = worker._proc.pid
-        # Past the give-up time (1 s x 5) with no call: the load (3 s plus
+        # Past the give-up time (2 s x 5) with no call: the load (3 s plus
         # interpreter start) has finished by then.
         give_up = worker.startup_timeout * worker.STARTUP_GIVE_UP_FACTOR
         deadline = time.monotonic() + give_up + 10

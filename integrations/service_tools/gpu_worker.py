@@ -2042,9 +2042,13 @@ class ToolWorker:
         so a call that took the worker in the meantime keeps it."""
         became_ready = False
         with self._lock:
+            # Forget the timer only if it is this one (a Timer is the thread
+            # its function runs on): a later call may have armed a newer one,
+            # which stop() must still be able to cancel.
+            if self._give_up_timer is threading.current_thread():
+                self._give_up_timer = None
             if self._worker is not worker or not worker.is_starting():
                 return
-            self._give_up_timer = None
             became_ready = worker.poll_ready()
         if became_ready:
             # It finished loading with no call since: it is now an idle
