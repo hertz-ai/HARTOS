@@ -8,9 +8,10 @@ import re
 import os
 import html
 import logging
+import unicodedata
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger('hevolve_security')
 
@@ -153,6 +154,101 @@ def validate_comment(content: str) -> str:
     )
 
 
+#: Cloud metadata endpoints: AWS/GCP/Azure (169.254.169.254), AWS over IPv6
+#: (fd00:ec2::254), Alibaba (100.100.100.200), and GCP's names.
+_METADATA_HOSTS = frozenset({'169.254.169.254', 'fd00:ec2::254',
+                             '100.100.100.200', 'metadata.google.internal',
+                             'metadata.internal'})
+#: validate_url's refusal of a metadata address.  Callers that word their
+#: own advice for it compare against this, not a word in the text.
+METADATA_REFUSAL = "Access to cloud metadata endpoint blocked"
+
+
+def _ipv4_part(text: str):
+    """One part of an IPv4 host as a browser reads it (WHATWG URL): 0x/0X
+    hex, a leading 0 octal, else decimal; None when it is not a number."""
+    try:
+        if text[:2] in ('0x', '0X'):
+            return int(text[2:] or '0', 16)
+        if len(text) > 1 and text.startswith('0'):
+            return int(text[1:], 8)
+        return int(text, 10)
+    except ValueError:
+        return None
+
+
+def _host_address(hostname: str):
+    """The IP address ``hostname`` names, the way a browser reads it, or
+    None for a domain name: IPv6 (an IPv4-mapped one gives its IPv4), and
+    IPv4 in 1 to 4 dot-separated parts, each decimal, hex or octal, the last
+    part filling the bytes that remain (2852039166 and 169.254.43518 are
+    both 169.254.169.254)."""
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        mapped = getattr(addr, 'ipv4_mapped', None)
+        return mapped if mapped is not None else addr
+    parts = hostname.split('.')
+    if not 1 <= len(parts) <= 4 or not all(parts):
+        return None
+    numbers = [_ipv4_part(p) for p in parts]
+    if any(n is None for n in numbers):
+        return None
+    *head, last = numbers
+    if any(n > 255 for n in head) or last >= 256 ** (5 - len(numbers)):
+        return None
+    value = last
+    for i, n in enumerate(head):
+        value += n << (8 * (3 - i))
+    return ipaddress.IPv4Address(value)
+
+
+def url_host(url: str) -> str:
+    """The host an HTTP client reaches for ``url``, lower case, '' when it
+    has none.  Every check of a URL's host reads this, never
+    urlparse(url).hostname.
+
+    A browser and requests read an address differently from urlparse:
+    "\\" is "/" in an http(s) address (so http://169.254.169.254\\@example.com/
+    goes to 169.254.169.254, not example.com), the host is percent-decoded
+    (%31%36%39 is 169), full-width and ideographic dots are dots, and an
+    IPv6 zone id names no other host.  A trailing dot names the same host.
+    rv_br4 on 10e461072 measured requests reaching 169.254.169.254 through
+    the first two while the check read another host."""
+    try:
+        hostname = urlparse(str(url or '').strip().replace('\\', '/')).hostname
+    except ValueError:
+        return ''
+    host = unicodedata.normalize('NFKC', unquote(hostname or ''))
+    if ':' in host:
+        host = host.split('%', 1)[0]         # IPv6 zone id: fe80::1%eth0
+    # The browser maps a host through UTS46 before it reads it: some
+    # characters are dropped (a soft hyphen, zero-width space, variation
+    # selector), so http://169.254.169.254<soft hyphen>/ is the metadata
+    # address to Chrome (rv_br5 on 9103f437a, measured with Chrome's own
+    # parser).  idna is requests' own dependency; without it, the format
+    # characters are dropped by hand.
+    try:
+        import idna
+        host = idna.uts46_remap(host, std3_rules=False, transitional=False)
+    except Exception:
+        pass
+    host = ''.join(ch for ch in host if not _ignored_in_host(ch))
+    host = host.replace('。', '.')       # NFKC leaves the ideographic stop
+    return host.rstrip('.').lower()
+
+
+def _ignored_in_host(ch: str) -> bool:
+    """A character a browser drops from a host: a format character (soft
+    hyphen, zero-width space and joiners, word joiner, byte-order mark),
+    a variation selector, or the combining grapheme joiner."""
+    code = ord(ch)
+    return (unicodedata.category(ch) == 'Cf' or 0xFE00 <= code <= 0xFE0F
+            or 0xE0100 <= code <= 0xE01EF or code == 0x034F)
+
+
 def validate_url(url: str, allow_private: bool = True) -> str:
     """Validate URL is safe for server-side requests (SSRF protection).
 
@@ -175,24 +271,27 @@ def validate_url(url: str, allow_private: bool = True) -> str:
     if parsed.scheme not in ('http', 'https'):
         raise ValueError(f"URL scheme must be http or https, got {parsed.scheme!r}")
 
-    hostname = parsed.hostname or ''
+    hostname = url_host(url)
     if not hostname:
         raise ValueError("URL must have a hostname")
 
+    # The address a browser would reach (url_host, then _host_address):
+    # 169.254.169.254 also arrives as 2852039166, 0xa9fea9fe,
+    # 0251.0376.0251.0376, 169.254.43518, ::ffff:169.254.169.254,
+    # %31%36%39.254.169.254 or before a "\", and a trailing dot names the
+    # same host (rv_br3 on 506273cc7: Chrome opened http://2130706433:<p>/
+    # as 127.0.0.1, and every such spelling passed a plain string compare;
+    # rv_br4 on 10e461072: requests reached it percent-encoded and through
+    # "\").
+    addr = _host_address(hostname)
+
     # Block cloud metadata endpoints
-    _METADATA_HOSTS = {'169.254.169.254', 'metadata.google.internal',
-                       'metadata.internal', '100.100.100.200'}
-    if hostname in _METADATA_HOSTS:
-        raise ValueError("Access to cloud metadata endpoint blocked")
+    if hostname in _METADATA_HOSTS or (addr is not None
+                                       and str(addr) in _METADATA_HOSTS):
+        raise ValueError(METADATA_REFUSAL)
 
     # Block private/reserved IPs (unless explicitly allowed for internal tools)
     if not allow_private:
-        try:
-            addr = ipaddress.ip_address(hostname)
-        except ValueError:
-            # hostname is a domain name, not an IP — that's fine
-            addr = None
-
         if addr is not None:
             if addr.is_private or addr.is_reserved or addr.is_loopback or addr.is_link_local:
                 raise ValueError(f"URL targets private/reserved IP: {hostname}")

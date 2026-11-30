@@ -13,14 +13,19 @@ Decision factors (in priority order):
 
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import logging
 import os
 import shutil
+import sys
+import threading
 import time
+import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace as _dc_replace
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -646,18 +651,22 @@ ENGINE_REGISTRY: Dict[str, TTSEngineSpec] = {
         vram_key='tts_mms_tts',
         languages=(
             # Roman-script languages where mms_tts_tool routes without
-            # uroman.  Non-Roman scripts (ar/hi/zh/ko/ja/...) ALSO have
+            # uroman.  Non-Roman scripts (ar/hi/ko/...) ALSO have
             # mms-tts checkpoints but require uroman pre-processing —
             # the tool gracefully fails when uroman isn't installed and
             # the router falls through to the next preference.  We list
             # the broader set here because the tool decides per-call
             # whether it can serve; the router's job is to attempt.
-            'en', 'es', 'fr', 'de', 'it', 'pt', 'pl', 'tr', 'ru', 'nl',
-            'cs', 'hu', 'sv', 'fi', 'el', 'ro', 'bg', 'uk', 'cy', 'is',
-            'zh', 'ja', 'ko', 'vi', 'th', 'id', 'ms', 'km', 'lo', 'my',
+            # Only languages in mms_tts_tool.ISO1_TO_ISO3 (checked
+            # 2026-11-28): MMS has no model for it, cs, zh, ja, ne, sd,
+            # sa or si, so they are not listed.
+            'en', 'es', 'fr', 'de', 'pt', 'pl', 'tr', 'ru', 'nl',
+            'hu', 'sv', 'fi', 'el', 'ro', 'bg', 'uk', 'cy', 'is',
+            'ko', 'vi', 'th', 'id', 'ms', 'km', 'lo', 'my',
             'hi', 'bn', 'ta', 'te', 'mr', 'gu', 'kn', 'ml', 'pa', 'or',
-            'ne', 'as', 'sd', 'sa', 'ur', 'si',
+            'as', 'ur', 'mai',
             'ar', 'fa', 'he', 'sw',
+            'lv',
         ),
         quality=0.78,
         voice_clone=False,
@@ -771,14 +780,19 @@ LANG_ENGINE_PREFERENCE: Dict[str, List[str]] = {
     'pa': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'ur': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'as': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'ne': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'sa': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'si': ['omnivoice', 'chatterbox_ml', 'mms_tts', 'espeak'],  # Sinhala — mms-tts adds 1 GB-tier
-    'sd': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],  # Sindhi — Indic Parler + mms
+    # mms_tts is named only for a language in mms_tts_tool.ISO1_TO_ISO3
+    # (checked 2026-11-28).  MMS has no model for ne, sa, si, sd, zh, ja,
+    # it or cs, and none this tool can load for the extra codes at the
+    # end of this table, so those ladders do not name it: a Japanese line
+    # that picked it started its worker cold (15 s) and then failed.
+    'ne': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'espeak'],
+    'sa': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'espeak'],
+    'si': ['omnivoice', 'chatterbox_ml', 'espeak'],  # Sinhala
+    'sd': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'espeak'],  # Sindhi — Indic Parler
     # CJK — omnivoice has 500k+ hours of CJK in training; promote over cosyvoice.
     # MeloTTS slots above the heavy Chatterbox-ML for the 1.5 GB tier.
-    'zh': ['omnivoice', 'melotts', 'cosyvoice3', 'f5_tts', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'ja': ['omnivoice', 'melotts', 'cosyvoice3', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'zh': ['omnivoice', 'melotts', 'cosyvoice3', 'f5_tts', 'xtts_v2', 'chatterbox_ml', 'espeak'],
+    'ja': ['omnivoice', 'melotts', 'cosyvoice3', 'xtts_v2', 'chatterbox_ml', 'espeak'],
     'ko': ['omnivoice', 'melotts', 'cosyvoice3', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
     # European — XTTS-v2 (2.5 GB, voice clone) and MeloTTS (1.5 GB)
     # slot above the 12 GB Chatterbox-ML so users on 4-8 GB GPUs get
@@ -787,7 +801,7 @@ LANG_ENGINE_PREFERENCE: Dict[str, List[str]] = {
     'de': ['omnivoice', 'xtts_v2', 'cosyvoice3', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'es': ['omnivoice', 'melotts', 'xtts_v2', 'cosyvoice3', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'fr': ['omnivoice', 'melotts', 'xtts_v2', 'cosyvoice3', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'it': ['omnivoice', 'xtts_v2', 'cosyvoice3', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'it': ['omnivoice', 'xtts_v2', 'cosyvoice3', 'chatterbox_ml', 'espeak'],
     'ru': ['omnivoice', 'xtts_v2', 'cosyvoice3', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'pt': ['omnivoice', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'ar': ['omnivoice', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
@@ -798,7 +812,7 @@ LANG_ENGINE_PREFERENCE: Dict[str, List[str]] = {
     'id': ['omnivoice', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'th': ['omnivoice', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'vi': ['omnivoice', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'cs': ['omnivoice', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'cs': ['omnivoice', 'xtts_v2', 'chatterbox_ml', 'espeak'],
     # Newly-covered SUPPORTED_LANG_DICT entries — these had no
     # explicit ladder before and would have hit _DEFAULT_PREFERENCE
     # (omnivoice → chatterbox_ml → espeak), where chatterbox_ml needs
@@ -820,18 +834,22 @@ LANG_ENGINE_PREFERENCE: Dict[str, List[str]] = {
     'my': ['omnivoice', 'mms_tts', 'espeak'],          # Burmese (uroman)
     # Additional Indic codes that exist in SUPPORTED_LANG_DICT but
     # weren't in the language preference table previously — these
-    # ride Indic Parler's 22-language coverage, then mms_tts.
-    'brx': ['omnivoice', 'indic_parler', 'mms_tts', 'espeak'],   # Bodo
-    'doi': ['omnivoice', 'indic_parler', 'mms_tts', 'espeak'],   # Dogri
-    'kok': ['omnivoice', 'indic_parler', 'mms_tts', 'espeak'],   # Konkani
+    # ride Indic Parler's 22-language coverage.  None of them is in
+    # mms_tts_tool.ISO1_TO_ISO3, so the tool answers "no mapped
+    # checkpoint" for each; checked 2026-11-28, MMS has no model for
+    # brx, doi, kok, mni, sat, kas or srp (401).  It has mai and lav
+    # (307), and the table maps both.
+    'brx': ['omnivoice', 'indic_parler', 'espeak'],   # Bodo
+    'doi': ['omnivoice', 'indic_parler', 'espeak'],   # Dogri
+    'kok': ['omnivoice', 'indic_parler', 'espeak'],   # Konkani
     'mai': ['omnivoice', 'indic_parler', 'mms_tts', 'espeak'],   # Maithili
-    'mni': ['omnivoice', 'indic_parler', 'mms_tts', 'espeak'],   # Manipuri
-    'sat': ['omnivoice', 'indic_parler', 'mms_tts', 'espeak'],   # Santali
-    'ks':  ['omnivoice', 'mms_tts', 'espeak'],                    # Kashmiri
+    'mni': ['omnivoice', 'indic_parler', 'espeak'],   # Manipuri
+    'sat': ['omnivoice', 'indic_parler', 'espeak'],   # Santali
+    'ks':  ['omnivoice', 'espeak'],                    # Kashmiri
     # Misc that were previously routed via _DEFAULT_PREFERENCE only.
     'lv': ['omnivoice', 'mms_tts', 'espeak'],          # Latvian
-    'sr': ['omnivoice', 'mms_tts', 'chatterbox_ml', 'espeak'],   # Serbian
-    'zh-cn': ['omnivoice', 'melotts', 'cosyvoice3', 'f5_tts', 'xtts_v2', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'sr': ['omnivoice', 'chatterbox_ml', 'espeak'],   # Serbian
+    'zh-cn': ['omnivoice', 'melotts', 'cosyvoice3', 'f5_tts', 'xtts_v2', 'chatterbox_ml', 'espeak'],
 }
 
 # Fallback for unlisted languages — omnivoice covers 646 + mms_tts covers
@@ -892,6 +910,9 @@ class TTSResult:
     quality_score: float
     warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    #: running_only found no engine loaded: the engine being brought up for later calls, or the
+    #: ladder's head when none is started now (``error`` says which and why).
+    warming: str = ''
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -909,7 +930,218 @@ class TTSResult:
             d['warnings'] = self.warnings
         if self.error:
             d['error'] = self.error
+        if self.warming:
+            d['warming'] = self.warming
         return d
+
+
+def engine_running(spec: 'TTSEngineSpec') -> bool:
+    """Whether ``spec``'s engine is loaded and serving now.  Asks only: nothing
+    is started or imported, and a tool module not yet imported has nothing
+    running.
+
+    Read from the engine's own registry entry, as Nunba's subprocess backend
+    resolves it: a subprocess engine is up when its ToolWorker
+    (``tool_module``.``tool_worker_attr``) is alive and READY; an in-process
+    engine (no worker) answers through its tool module's ``is_loaded()``.
+    The code-shipped entry is the one read (_SEED_SPECS), as for dispatch."""
+    seed = _SEED_SPECS.get(spec.engine_id, spec)
+    mod = sys.modules.get(seed.tool_module) if seed.tool_module else None
+    if mod is None:
+        return False
+    try:
+        if seed.tool_worker_attr:
+            worker = getattr(mod, seed.tool_worker_attr, None)
+            return bool(worker is not None and worker.is_alive())
+        probe = getattr(mod, 'is_loaded', None)
+        return bool(probe()) if callable(probe) else False
+    except Exception:
+        return False
+
+
+# ── The engine interface ──────────────────────────────────────────────────
+# Every code-shipped engine row (ENGINE_REGISTRY) names a tool module that
+# provides, for the router and Nunba's subprocess backend alike:
+#   <tool_function>(text, language='en', voice=None, output_path=None) -> str
+#       the synthesis, answering JSON ({'path', 'duration', ...} or {'error'});
+#   <tool_worker_attr>: its ToolWorker (EngineWorker) -- a subprocess engine;
+#   is_loaded() -> bool -- an in-process engine, which has no worker.
+# engine_contract_errors checks a row against its module, and
+# tests/unit/test_tts_engine_contract.py runs it over every row: a row or a
+# module that breaks the interface fails the suite, as an unimplemented Java
+# interface fails the build.
+
+#: Engines whose functions take other arguments (_execute calls each its own
+#: way); every other engine's function must take the interface's call.
+CUSTOM_DISPATCH = frozenset({'luxtts', 'pocket_tts', 'espeak'})
+
+
+@runtime_checkable
+class EngineWorker(Protocol):
+    """A subprocess engine's ToolWorker, as the router (engine_running) and the
+    model lifecycle use it."""
+
+    def is_alive(self) -> bool: ...
+
+    def stop(self) -> None: ...
+
+
+def engine_contract_errors(spec: 'TTSEngineSpec') -> List[str]:
+    """What ``spec``'s row and its tool module break of the engine interface
+    above; [] when nothing.  Imports the tool module (light: a module creates
+    its ToolWorker, it loads no model).  A cloud engine has no module."""
+    eid = spec.engine_id
+    if spec.device == TTSDevice.CLOUD:
+        return []
+    if not spec.tool_module:
+        return [f'{eid}: no tool_module, so the router cannot run it']
+    try:
+        mod = importlib.import_module(spec.tool_module)
+    except Exception as e:
+        return [f'{eid}: {spec.tool_module} does not import: {type(e).__name__}: {e}']
+    errors = []
+    if eid not in CUSTOM_DISPATCH:
+        fn = getattr(mod, spec.tool_function or '', None)
+        if not callable(fn):
+            errors.append(f'{eid}: {spec.tool_module} has no function {spec.tool_function!r}')
+        else:
+            try:
+                inspect.signature(fn).bind('text', language='en', voice=None, output_path=None)
+            except TypeError as e:
+                errors.append(f'{eid}: {spec.tool_function}{inspect.signature(fn)} cannot be '
+                              f'called as (text, language=, voice=, output_path=): {e}')
+    if spec.tool_worker_attr:
+        worker = getattr(mod, spec.tool_worker_attr, None)
+        if not isinstance(worker, EngineWorker):
+            errors.append(f'{eid}: {spec.tool_module}.{spec.tool_worker_attr} is not a ToolWorker '
+                          f'(is_alive/stop), so nobody can tell it is running or stop it')
+    elif not callable(getattr(mod, 'is_loaded', None)):
+        errors.append(f'{eid}: an in-process engine (no tool_worker_attr) whose module has no '
+                      f'is_loaded(), so a realtime caller can never tell it is running')
+    return errors
+
+
+#: A short voiced result is remembered: the phrases a conversation repeats (a
+#: greeting, praise, "try again", a word to say back) are heard again at once,
+#: with no engine -- also by a realtime caller while no cloner is loaded.
+VOICED_MEMO_MAX_CHARS = 160
+VOICED_MEMO_ENTRIES = 64
+#: Remembered files are never deleted here: the folder (tts_memo/output) is on
+#: core.spoken_media's prune list, the ONE deleter, which keeps it within its share
+#: of the disk oldest first (review rv_tts: a sweep here was a second deleter with
+#: a second rule).  Each hand-out refreshes a file's time, so a file in use is the
+#: last it removes, and one it removed is spoken again (_remembered).
+_voiced_memo: 'OrderedDict[tuple, TTSResult]' = OrderedDict()
+_voiced_memo_lock = threading.Lock()
+_voiced_memo_dir: Dict[str, str] = {}
+
+#: running_only brings an engine up off the caller's path: one at a time, each
+#: engine with a stamp of its own.  An engine that did not come up (it failed to
+#: start, or answered without staying up) is not tried again for this long; one
+#: that came up may be brought up again WARM_UP_FLOOR_S after, once it stops
+#: (idle, evicted) -- not this long after (review rv_b6 F2) and not on every
+#: reply (review rv_tts R3).  The walk skips engines still throttled, so a head
+#: that can never start never holds back the engine below it (review rv_tts R4).
+WARM_UP_EVERY_S = 600.0
+WARM_UP_FLOOR_S = 60.0
+_warm_up_lock = threading.Lock()
+_warmed_at: Dict[str, float] = {}
+
+
+def _warming_text(head: str, started: Optional[str], why: str) -> str:
+    """What a running_only miss says about the warm-up (review rv_tts N4, N6)."""
+    if started:
+        return f'{head}; {started} is being brought up'
+    if why == 'busy':
+        return f'{head}; none is started now (another warm-up is running)'
+    return f'{head}; none is started now (each was tried a moment ago)'
+
+
+def _voiced_memo_key(text: str, lang: str, voice: Optional[str]) -> Optional[tuple]:
+    """(text, language, the recording's exact version) for a short reply in a
+    recorded voice; None for anything else (a saved voice name has no version
+    to check, so it is never remembered)."""
+    if not voice or len(text) > VOICED_MEMO_MAX_CHARS:
+        return None
+    try:
+        st = os.stat(voice)
+    except (OSError, TypeError, ValueError):
+        return None
+    return (text, (lang or '')[:2].lower(), os.path.abspath(voice), st.st_mtime_ns, st.st_size)
+
+
+def _memo_dir() -> str:
+    """Where remembered audio lives: beside the engines' own output folders
+    (model_storage.get_base_dir(), the one models-root resolver, <name>/output),
+    which Nunba's /tts/audio serves and core.spoken_media prunes.  Nothing is
+    cleared here: another process on this node shares the folder and a file it
+    handed out may still be served (review rv_b6 F1); the old first use deleted
+    every *.wav."""
+    path = _voiced_memo_dir.get('path')
+    if path is None:
+        from integrations.service_tools.model_storage import get_base_dir
+        path = os.path.join(str(get_base_dir()), 'tts_memo', 'output')
+        os.makedirs(path, exist_ok=True)
+        _voiced_memo_dir['path'] = path
+    return path
+
+
+def _remembered(key: Optional[tuple], output_path: Optional[str] = None) -> Optional['TTSResult']:
+    """The remembered result for ``key``: the remembered file itself, or a
+    copy at ``output_path`` when the caller names one.  One file per
+    remembered reply, never a copy per call (review rv_b6 F1: 101 files after
+    100 repeats).  Every caller only reads, plays or serves what it is given
+    -- hart_intelligence_entry._speak_in_voice (Nunba's /tts/audio,
+    add_live_avatar), /api/voice/speak and the model bus hand the path on --
+    so the file is shared; one a caller deleted is spoken again.  Handing it
+    out refreshes its time, so a file in use is never stale."""
+    if key is None:
+        return None
+    with _voiced_memo_lock:
+        hit = _voiced_memo.get(key)
+        if hit is None:
+            return None
+        if not os.path.isfile(hit.path):
+            _voiced_memo.pop(key, None)
+            return None
+        _voiced_memo.move_to_end(key)
+    if output_path:
+        try:
+            shutil.copyfile(hit.path, output_path)
+        except OSError:
+            return None
+        dest = output_path
+    else:
+        dest = hit.path
+        try:
+            os.utime(dest)
+        except FileNotFoundError:  # cleared a moment ago: spoken again
+            with _voiced_memo_lock:
+                _voiced_memo.pop(key, None)
+            return None
+        except OSError:
+            pass  # kept by its older time; only its freshness is lost
+    return _dc_replace(hit, path=dest, latency_ms=0.0,
+                       warnings=list(hit.warnings) + ['remembered'])
+
+
+def _remember(key: Optional[tuple], result: 'TTSResult') -> None:
+    """Keep a private copy of a voiced result (the caller's file may be
+    overwritten by its next call); the oldest entry goes first.  A dropped
+    entry's file may have been handed out and still be playing, so it is left
+    to core.spoken_media's pruner, the folder's one deleter."""
+    if key is None or not result.path or not os.path.isfile(result.path):
+        return
+    try:
+        own = os.path.join(_memo_dir(), f'{uuid.uuid4().hex}.wav')
+        shutil.copyfile(result.path, own)
+    except OSError:
+        return
+    with _voiced_memo_lock:
+        _voiced_memo.pop(key, None)
+        _voiced_memo[key] = _dc_replace(result, path=own)
+        while len(_voiced_memo) > VOICED_MEMO_ENTRIES:
+            _voiced_memo.popitem(last=False)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1478,10 +1710,21 @@ class TTSRouter:
         source: Optional[str] = None,
         urgency: str = 'normal',
         engine_override: Optional[str] = None,
+        running_only: bool = False,
     ) -> TTSResult:
         """Synthesize text using the best available TTS engine.
 
         Tries engines in ranked order until one succeeds.
+
+        ``running_only``: someone is waiting on this call (a realtime reply,
+        a blocking action).  Only engines already loaded and serving speak
+        (engine_running); none is started for it.  With none loaded, the best
+        engine for the request not throttled is brought up off the caller's
+        path (one at a time; a failed engine waits WARM_UP_EVERY_S, one that
+        came up WARM_UP_FLOOR_S) and the result names it in ``warming``, so
+        the caller speaks another way now and this engine serves the calls
+        after it (owner 2026-11-26).  A short reply already
+        spoken in the recorded voice is answered from memory either way.
 
         Args:
             text: Text to synthesize
@@ -1515,11 +1758,23 @@ class TTSRouter:
         # the fast rule pass (llm_rewrite_allowed).
         try:
             from integrations.channels.media.tts_text_normalizer import (
-                normalize_for_tts,
+                language_marked_on_every_word, normalize_for_tts,
+                words_without_media_tags,
             )
+            # One engine says this whole text with one voice, and no
+            # segmenter is behind this router.  A reply marked whole as
+            # another language ('<lang es>Hola</lang>') is spoken in that
+            # language (speech design review 1, MUST 6), by its base code:
+            # select_engines keys its ladders on the base code only.  A
+            # reply marked in parts is still said in ``lang``, its marks
+            # taken out below.
+            lang = language_marked_on_every_word(text) or lang
+            # No engine behind this router sings (Nunba's segmenter does):
+            # a sung part's words are spoken here, and a <music> part goes
+            # (owner 28 Nov 2026: a sung part is never dropped or read out).
             text = normalize_for_tts(
-                text, lang, use_llm=llm_rewrite_allowed(urgency),
-                source=source,
+                words_without_media_tags(text), lang,
+                use_llm=llm_rewrite_allowed(urgency), source=source,
             )
         except Exception as _e:  # never let normalization block synthesis
             logger.debug(f'tts normalization skipped: {_e}')
@@ -1555,6 +1810,21 @@ class TTSRouter:
 
         require_clone = voice is not None and voice not in ('default', '', None)
 
+        # Heard before in this recording: the same words again, no engine
+        # (a call that names its engine gets that engine).
+        memo_key = _voiced_memo_key(text, lang, voice) if require_clone else None
+        hit = None if engine_override else _remembered(memo_key, output_path)
+        if hit is not None:
+            spec = ENGINE_REGISTRY.get(hit.engine_id)
+            if spec is not None:
+                _audit_speech(text, {'path': hit.path, 'voice': hit.voice,
+                                     'duration': hit.duration},
+                              TTSCandidate(engine=spec, location=TTSLocation.LOCAL,
+                                           device=hit.device, estimated_latency_ms=0,
+                                           quality_score=hit.quality_score),
+                              lang, voice, source)
+            return hit
+
         # Engine override
         if engine_override and engine_override in ENGINE_REGISTRY:
             spec = ENGINE_REGISTRY[engine_override]
@@ -1570,6 +1840,21 @@ class TTSRouter:
                 text, lang, voice, urgency, require_clone,
             )
 
+        if running_only:
+            # This node's engines that can serve the request at all, best first.
+            able = [c for c in candidates if c.location == TTSLocation.LOCAL
+                    and (c.engine.voice_clone or not require_clone)]
+            ready = [c for c in able if engine_running(c.engine)]
+            if not ready and able:
+                started, why = self._warm_up(able, text, lang, voice, memo_key)
+                return TTSResult(
+                    path='', duration=0, engine_id='none', device='none',
+                    location='none', latency_ms=0, sample_rate=0, voice='',
+                    quality_score=0, warming=started or able[0].engine.engine_id,
+                    error=_warming_text('No engine is running for this request', started, why),
+                )
+            candidates = ready
+
         # Try each candidate in order
         all_warnings = []
         for candidate in candidates:
@@ -1580,7 +1865,7 @@ class TTSRouter:
                 if result and not result.get('error'):
                     all_warnings.extend(candidate.warnings)
                     _audit_speech(text, result, candidate, lang, voice, source)
-                    return TTSResult(
+                    spoken = TTSResult(
                         path=result.get('path', ''),
                         duration=result.get('duration', 0),
                         engine_id=candidate.engine.engine_id,
@@ -1592,6 +1877,9 @@ class TTSRouter:
                         quality_score=candidate.quality_score,
                         warnings=all_warnings,
                     )
+                    if candidate.engine.voice_clone:
+                        _remember(memo_key, spoken)
+                    return spoken
                 else:
                     err = result.get('error', 'unknown') if result else 'no result'
                     # What the engine's worker died of, when it says so
@@ -1607,6 +1895,22 @@ class TTSRouter:
                 all_warnings.append(f"{candidate.engine.engine_id} error: {e}")
                 logger.debug("TTS engine %s failed: %s", candidate.engine.engine_id, e)
 
+        if running_only and candidates:
+            # Every running engine failed -- one this router cannot run answers
+            # 'Unknown engine' at once (a worker another caller started, review
+            # rv_b6) -- so bring up one that is not running yet, as when none
+            # was: otherwise "something runs" would block every warm-up.
+            rest = [c for c in able if c not in candidates]
+            if rest:
+                started, why = self._warm_up(rest, text, lang, voice, memo_key)
+                return TTSResult(
+                    path='', duration=0, engine_id='none', device='none',
+                    location='none', latency_ms=0, sample_rate=0, voice='',
+                    quality_score=0, warnings=all_warnings,
+                    warming=started or rest[0].engine.engine_id,
+                    error=_warming_text('No running engine could speak this', started, why),
+                )
+
         # Nothing served the turn.  Say WHICH of the two it was: no engine
         # is installed here (the owner can be offered one), or engines were
         # tried and failed (a defect in one of them).  'All TTS engines
@@ -1618,6 +1922,62 @@ class TTSRouter:
             error=('No TTS engine is installed for this language'
                    if not candidates else 'All TTS engines failed'),
         )
+
+    def _warm_up(self, candidates: List[TTSCandidate], text: str, lang: str,
+                 voice: Optional[str], memo_key: Optional[tuple]) -> Tuple[Optional[str], str]:
+        """Bring an engine up on a thread of its own by speaking ``text`` once
+        (an engine loads on its first call): the candidates in order, as the
+        caller's own loop would try them, until one answers (one this router
+        cannot run answers at once and the next is tried).  The result is not
+        spoken to anyone, so it is not put on the audit trail, but a voiced one
+        is remembered for the call that repeats it.  One warm-up at a time;
+        each engine has a stamp of its own: one that did not come up is not
+        tried again for WARM_UP_EVERY_S, one that came up may be WARM_UP_FLOOR_S
+        later once it stops, and the walk skips engines still throttled (review
+        rv_b6 F2, rv_tts R3, R4).  ``(engine tried first, 'started')``, or
+        ``(None, 'throttled')`` when every engine was tried a moment ago, or
+        ``(None, 'busy')`` when another warm-up is running."""
+        now = time.time()
+        walk = [c for c in candidates
+                if now - _warmed_at.get(c.engine.engine_id, 0.0) >= WARM_UP_EVERY_S]
+        if not walk:
+            return None, 'throttled'
+        if not _warm_up_lock.acquire(blocking=False):
+            return None, 'busy'
+        _warmed_at[walk[0].engine.engine_id] = now
+
+        def _run():
+            try:
+                for candidate in walk:
+                    engine_id = candidate.engine.engine_id
+                    _warmed_at[engine_id] = time.time()  # an attempt: blocks it unless it comes up
+                    try:
+                        result = self._execute(candidate, text, lang, voice, None)
+                    except Exception as e:
+                        result = {'error': str(e)}
+                    if result and not result.get('error') and result.get('path'):
+                        if candidate.engine.voice_clone:
+                            _remember(memo_key, TTSResult(
+                                path=result['path'], duration=result.get('duration', 0),
+                                engine_id=engine_id, device=candidate.device,
+                                location=candidate.location.value, latency_ms=0,
+                                sample_rate=result.get('sample_rate', candidate.engine.sample_rate),
+                                voice=result.get('voice', voice or 'default'),
+                                quality_score=candidate.quality_score))
+                        if engine_running(candidate.engine):
+                            # Up: once it stops (idle, evicted) a realtime
+                            # reply may bring it up again after the floor.  An
+                            # answer that left nothing running keeps the full
+                            # stamp, or every reply would start another warm-up.
+                            _warmed_at[engine_id] = time.time() - (WARM_UP_EVERY_S - WARM_UP_FLOOR_S)
+                        logger.info('tts warm-up: %s is up', engine_id)
+                        return
+                    logger.info('tts warm-up: %s did not start: %s', engine_id,
+                                (result or {}).get('error'))
+            finally:
+                _warm_up_lock.release()
+        threading.Thread(target=_run, daemon=True, name='tts-warm-up').start()
+        return walk[0].engine.engine_id, 'started'
 
     def _execute(
         self, candidate: TTSCandidate, text: str,
