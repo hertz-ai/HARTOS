@@ -15,9 +15,11 @@ written.
 """
 from unittest.mock import patch
 
+# Imported plainly, not importorskip: requirements.txt pins it and
+# _apply_edits cannot run without it, so a missing package must fail these
+# tests loudly instead of passing as "skipped" (review of #169).
+import diff_match_patch  # noqa: F401
 import pytest
-
-pytest.importorskip('diff_match_patch')
 
 
 def _backend():
