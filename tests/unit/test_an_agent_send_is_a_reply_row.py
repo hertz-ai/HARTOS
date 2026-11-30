@@ -73,6 +73,19 @@ def test_the_send_priority_is_neither_thinking_nor_the_final_reply(publisher):
     assert priority not in (CHAT_BUBBLE_PRIORITY, 99)
 
 
+@pytest.mark.parametrize('text', ['<music>soft piano</music>', '   '])
+def test_a_send_with_no_words_to_show_carries_no_priority(publisher, text):
+    """rv_0ff2 F1: a music-only send is published with its tags stripped
+    (text ['']), a blank one as blanks.  The phone drops a message with no
+    priority and nothing to show (AbstractChatActivity.addNewMessage); with
+    a priority it would draw an empty bubble.  So such a send keeps no
+    priority and stays off the screen, as before."""
+    from core.peer_link.crossbar_publish import publish_agent_message
+    publish_agent_message(text=text, user_id='u7',
+                          request_id='t4-intermediate-2', prompt_id='42')
+    assert 'priority' not in _payload(publisher)
+
+
 def test_a_send_with_media_keeps_the_priority(publisher):
     """The media branch builds on the same envelope."""
     from core.constants import CHAT_REPLY_PRIORITY
