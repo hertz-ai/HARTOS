@@ -5110,6 +5110,37 @@ def _verdict_the_question_holds(user_prompt: str, action_id: int, verdict):
     return held
 
 
+def committed_answer_words(user_prompt: str, action_id: int) -> Optional[str]:
+    """The words of the Assistant answer the completion gate accepted for
+    ``action_id`` on THIS run, or None.
+
+    Read from the action's newest durable evidence record of kind
+    'user_visible_result' (the Assistant's own answer;
+    _record_verifier_evidence appends one per accepted receipt), through
+    resolve_receipt, and only when the message read back hashes to the
+    record's receipt_sha256: an earlier run's record, or a log trimmed since,
+    points elsewhere and gives None.  Not task.result: a later completion of
+    the same action on the same ledger leaves it at the first run's words
+    (_auto_sync_to_ledger skips a COMPLETED task; review of bc9660552: 157
+    such tasks on the owner's desktop, agent 356 at 13 runs)."""
+    ledger = get_registered_ledger(user_prompt)
+    task = (getattr(ledger, 'tasks', None) or {}).get(f'action_{action_id}') if ledger else None
+    records = (getattr(task, 'context', None) or {}).get('verification_evidence') or []
+    record = next((r for r in reversed(records)
+                   if isinstance(r, dict) and r.get('action_id') == action_id
+                   and (r.get('evidence') or {}).get('kind') == 'user_visible_result'),
+                  None)
+    if record is None:
+        return None
+    resolved = resolve_receipt(user_prompt, record.get('evidence'))
+    if resolved is None:
+        return None
+    content = str((resolved[2] or {}).get('content') or '')
+    if hashlib.sha256(content.encode('utf-8')).hexdigest() != record.get('receipt_sha256'):
+        return None
+    return receipt_result_text(resolved) or None
+
+
 def _record_verifier_evidence(user_prompt: str, action_id: int,
                               json_obj: dict) -> bool:
     """Persist the same receipt the completion gate accepted.
