@@ -10981,7 +10981,15 @@ def _build_reuse_action_message(user_prompt, action_id, user_words=None):
         head = f"{head}\n\n{user_words}"
     # The separator the wire trim reads: everything before it stays whole.
     from core.constants import ACTION_STEPS_SEPARATOR
-    return f"{head}{ACTION_STEPS_SEPARATOR}{steps}"
+    # What the actions this one depends on returned, between the head and
+    # the steps (results-in-order, stage 1): a finished action's result used
+    # to reach the next action only as an old chat turn, which the wire
+    # trim drops first.  Unchanged when it depends on nothing.
+    from hartos.helper_ledger import order_with_results, session_seats
+    return order_with_results(head, f"{ACTION_STEPS_SEPARATOR}{steps}",
+                              _reuse_session_ledger(user_prompt), recipe_actions,
+                              action_id, user_id=str(user_prompt).split('_', 1)[0],
+                              seats=session_seats(user_prompt))
 
 
 # A registry tool name as `attach_for_names` compares it.  MOVED to

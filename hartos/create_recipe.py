@@ -5607,6 +5607,20 @@ def step_instruction(action_no, action_text, user_text) -> str:
     return f'Execute Action {action_no}: {action_text} ,Latest User message: {user_text}'
 
 
+def _order_with_results(user_prompt, action_no, text):
+    """CREATE's order ``text`` for action ``action_no`` with what the earlier
+    actions of the flow returned after it: the one builder REUSE's order
+    uses too (helper_ledger.order_with_results).  CREATE writes a flow's
+    dependencies only at the flow end (_write_action_dependencies), so every
+    CREATE order carries every earlier action of the flow."""
+    from hartos.helper_ledger import order_with_results, session_seats
+    task = user_tasks[user_prompt]
+    return order_with_results(text, '', getattr(task, 'ledger', None),
+                              getattr(task, 'actions', None), action_no,
+                              user_id=str(user_prompt).split('_', 1)[0],
+                              seats=session_seats(user_prompt))
+
+
 def _next_flow_reply(user_id, text, prompt_id, autonomous):
     """Run the next flow of this turn's plan and hand back its reply.
 
@@ -5779,7 +5793,9 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
             current_state = get_action_state(user_prompt, current_action_id)
             _attach_named_for_create_step(agents_object, message, user_prompt)
 
-            message = step_instruction(user_tasks[user_prompt].current_action, message, text)
+            message = _order_with_results(
+                user_prompt, user_tasks[user_prompt].current_action,
+                step_instruction(user_tasks[user_prompt].current_action, message, text))
             _push_thinking(user_id, f'Executing action {user_tasks[user_prompt].current_action} of {_action_count}...')
             # No second publish here.  `message` at this point is the raw model
             # instruction — 'Execute Action N: <prompt> ,Latest User message:
@@ -6685,7 +6701,8 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                     current_app.logger.info(f'[EXECUTE-PENDING] Starting action {_ca_pending} (attempt {_attempt}): {actions_prompt}')
                     safe_set_state(user_prompt, _ca_pending, ActionState.IN_PROGRESS, "executing pending action")
                     _attach_named_for_create_step(agents_object, actions_prompt, user_prompt)
-                    _exec_msg = step_instruction(_ca_pending, actions_prompt, text)
+                    _exec_msg = _order_with_results(
+                        user_prompt, _ca_pending, step_instruction(_ca_pending, actions_prompt, text))
                     try:
                         result = chat_instructor.initiate_chat(
                             recipient=manager, message=_exec_msg, clear_history=False, silent=False)
@@ -7420,7 +7437,7 @@ def get_execute_next_action_message( prompt_id, user_prompt):
     message = user_tasks[user_prompt].get_action(user_tasks[user_prompt].current_action - 1)
     task_time[prompt_id]['timer'] = time.time()
     message = f'Execute Action {user_tasks[user_prompt].current_action}: {message} '
-    return message
+    return _order_with_results(user_prompt, user_tasks[user_prompt].current_action, message)
 
 
 def begin_agent_convo_to_get_schedulers_not_last(assistant_agent, chat_instructor,  manager, prompt_id,  updated_actions, user_prompt):

@@ -129,6 +129,230 @@ def get_ledger_key(user_id: int, prompt_id: int) -> str:
 
 
 # =============================================================================
+# RESULTS IN THE ORDER
+# =============================================================================
+
+from core.constants import ORDER_RESULTS_LABEL  # noqa: E402  (format constant)
+#: What an elided receipt is called in its pointer (core.llm_outbound_logger
+#: .elided_pointer), so get_data_by_key's answer says what it holds.
+_RECEIPT_KIND = 'an action result'
+#: How a receipt ends when it is cut and its whole could not be kept: the
+#: wire trim's own rule, never a pointer to nothing.
+_PLAIN_CUT_MARK = ' ...[cut]'
+
+
+def _action_ids(flow_actions):
+    """The ``action_id`` of each action in ``flow_actions`` that has one."""
+    ids = []
+    for a in flow_actions or []:
+        aid = a.get('action_id') if isinstance(a, dict) else None
+        if isinstance(aid, int) and not isinstance(aid, bool):
+            ids.append(aid)
+    return ids
+
+
+def order_dependency_ids(flow_actions, action_id):
+    """The earlier actions of this flow whose receipts the order of
+    ``action_id`` carries, in the order the recipe names them.
+
+    The recipe's own ``actions_this_action_depends_on`` (written at the
+    flow end, create_recipe._write_action_dependencies), read through the
+    one validator of that list (helper.action_dependency_ids) with only
+    EARLIER actions of this flow valid, so a later action is never a
+    dependency.  When the flow names dependencies on any action, an action
+    listing none ([]) is independent and gets nothing.  When the flow names
+    none anywhere (CREATE writes them only at the flow end, so every CREATE
+    order), when this action's list is missing, or when it keeps no valid id
+    (#225: [32..36] saved for a 3-action flow), every earlier action of the
+    flow is used.
+    """
+    from hartos.helper import action_dependency_ids
+    earlier = [i for i in _action_ids(flow_actions) if i < action_id]
+    if not earlier:
+        earlier = list(range(1, action_id))
+    if not earlier:
+        return []
+    named_anywhere = any(
+        isinstance(a, dict) and a.get('actions_this_action_depends_on')
+        for a in flow_actions or [])
+    own = next((a for a in flow_actions or []
+                if isinstance(a, dict) and a.get('action_id') == action_id), None)
+    raw = own.get('actions_this_action_depends_on') if isinstance(own, dict) else None
+    if not named_anywhere or raw is None:
+        return earlier
+    if raw == []:
+        return []
+    kept, _dropped = action_dependency_ids(raw, earlier, action_id)
+    return kept or earlier
+
+
+def session_seats(user_prompt):
+    """The agents of the group registered for ``user_prompt``
+    (lifecycle_hooks.register_groupchat_for_session, done by CREATE and
+    REUSE when they build their group), or [] when none is registered."""
+    try:
+        from hartos.lifecycle_hooks import get_registered_groupchat
+        return list(getattr(get_registered_groupchat(user_prompt), 'agents', None) or [])
+    except Exception:
+        return []
+
+
+def _order_room(seats):
+    """Tokens the order may hold, or None for a hosted model.
+
+    The least of the turn's message room (core.llm_outbound_logger
+    .turn_message_room: what one message may hold whole, the room the token
+    limiter keeps the task turn to) and, for each seat that may answer the
+    order, what that request's budget leaves beside the seat's own system
+    prompt and tools (core.llm_outbound_logger.request_message_room: the
+    wire trim's budget, computed the trim's way).  So the order never holds
+    more than the trim keeps without cutting a seat's system prompt: on the
+    4B, whose system prompt already fills the slot, that is 0 (hartos-91,
+    12-01; measured: a 10,919-character order cut the kept system prompt
+    from 13,363 to 1,650 characters).
+
+    0 on the local model when no seat is known or the room cannot be read:
+    nothing is added that the trim would pay for with a system prompt."""
+    try:
+        from core.llm_outbound_logger import request_message_room, turn_message_room
+        from hartos.helper import get_llm_config
+        config_list = get_llm_config()['config_list']
+        room = turn_message_room(config_list)
+        if room is None:
+            return None
+        rooms = []
+        for seat in seats or []:
+            cfg = getattr(seat, 'llm_config', None)
+            if not isinstance(cfg, dict):
+                continue
+            seat_room = request_message_room(
+                cfg.get('config_list') or config_list,
+                getattr(seat, 'system_message', '') or '',
+                cfg.get('tools'), cfg.get('max_tokens'))
+            if seat_room is not None:
+                rooms.append(seat_room)
+        return min([room] + rooms) if rooms else 0
+    except Exception as e:
+        logger.warning(f"[ORDER-RESULTS] room unreadable, the order carries no "
+                       f"results this turn: {e}")
+        return 0
+
+
+def order_with_results(head, tail, ledger, flow_actions, action_id, user_id=None,
+                       seats=None):
+    """``head`` + what the actions ``action_id`` depends on returned +
+    ``tail``: the order of ``action_id``.  ``head`` + ``tail`` unchanged when
+    it depends on nothing.
+
+    Each dependency (order_dependency_ids) is one line: its id, its text and
+    its RECEIPT -- the ledger task's ``result``, which
+    lifecycle_hooks.commit_verified_action_completion writes for CREATE and
+    REUSE alike (the raw tool output or the words a send delivered), not the
+    verifier's retelling.  A dependency that did not complete is written
+    with its real state ('failed', 'skipped', 'pending'...), never as a
+    result to wait for.
+
+    SIZE.  The order fits _order_room(``seats``): what the request budget
+    leaves beside every seat's system prompt and tools, and no more than
+    one message's room.  The receipts share what the head and the tail
+    leave of it by the existing splitter
+    (core.token_utils.fit_texts_to_token_budget: a short receipt keeps all
+    of it, the long ones share the rest).  A cut receipt is kept whole in
+    the elision store and ends with a pointer get_data_by_key reads back in
+    ``user_id``'s scope; when that save fails it ends with a plain mark.
+    When not even the results' lines with every receipt reduced to its
+    pointer fit, the order is ``head`` + ``tail`` unchanged: the trim would
+    pay for any of it with the system prompt.  For a hosted model (no
+    window is read here, and its calls are never trimmed) each receipt
+    keeps the memory rows' bound, MEMORY_ITEM_MAX_CHARS.
+
+    SECOND READER, TEMPORARY.  This walks the ledger's ``action_<id>`` tasks
+    itself, beside SmartLedger.get_context_for_task, which returns the same
+    ``prerequisite_results`` but cannot serve yet: every action task's
+    ``prerequisites`` is empty (0 of 133 in the 40 newest desktop ledgers,
+    12-01), because add_actions_to_ledger reads ``prerequisites`` and CREATE
+    writes ``actions_this_action_depends_on``.  Filling ``prerequisites``
+    also switches on the scheduler's prerequisite gates
+    (get_next_executable_task, get_ready_tasks, the PARALLEL/SEQUENTIAL
+    split), which have never run live, so it is its own change with its own
+    stall tests.  When that mapping lands, the order reads through
+    get_context_for_task and this walk is deleted (hartos-91, 12-01).
+    """
+    deps = order_dependency_ids(flow_actions, action_id)
+    if not deps:
+        return f"{head}{tail}"
+    texts = {a.get('action_id'): a.get('action') or a.get('description') or ''
+             for a in flow_actions or [] if isinstance(a, dict)}
+    labels, receipts = [], []
+    for dep in deps:
+        get_task = getattr(ledger, 'get_task', None)
+        task = get_task(f"action_{dep}") if callable(get_task) else None
+        text = str(getattr(task, 'description', None) or texts.get(dep) or '').strip()
+        label = f"Action {dep} ({text})" if text else f"Action {dep}"
+        if task is None:
+            labels.append(f"{label}: no record of it in this session.")
+            receipts.append(None)
+            continue
+        status = getattr(task.status, 'value', str(task.status))
+        receipt = task.result if status == 'completed' else None
+        receipt = '' if receipt is None else str(receipt)
+        if status != 'completed':
+            labels.append(f"{label}: {status}, no result.")
+            receipts.append(None)
+        elif not receipt.strip():
+            labels.append(f"{label}: completed, no result recorded.")
+            receipts.append(None)
+        else:
+            labels.append(f"{label}: ")
+            receipts.append(receipt)
+
+    marks = {}
+
+    def _mark(text):
+        if text not in marks:
+            from core.llm_outbound_logger import elide
+            marks[text] = elide(text, _RECEIPT_KIND, user_id=user_id) or _PLAIN_CUT_MARK
+        return marks[text]
+
+    def _compose(fitted):
+        lines = [lab + (r or '') for lab, r in zip(labels, fitted)]
+        return f"{head}\n\n{ORDER_RESULTS_LABEL}\n" + '\n'.join(lines) + tail
+
+    def _placed(shown_texts):
+        it = iter(shown_texts)
+        return _compose([next(it) if r is not None else None for r in receipts])
+
+    shown = [r for r in receipts if r is not None]
+    room = _order_room(seats)
+    if room is None:
+        from core.constants import MEMORY_ITEM_MAX_CHARS
+        return _placed([r if len(r) <= MEMORY_ITEM_MAX_CHARS
+                        else r[:max(0, MEMORY_ITEM_MAX_CHARS - len(_mark(r)))] + _mark(r)
+                        for r in shown])
+    from core.llm_outbound_logger import elided_pointer
+    from core.token_utils import count_tokens_for_text, fit_texts_to_token_budget
+    # The least the results can cost: every receipt that is longer than its
+    # pointer reduced to a pointer of the same length (nothing saved yet).
+    least = [elided_pointer('0' * 12, len(r), _RECEIPT_KIND)
+             if count_tokens_for_text(r) > count_tokens_for_text(
+                 elided_pointer('0' * 12, len(r), _RECEIPT_KIND)) else r
+             for r in shown]
+    if count_tokens_for_text(_placed(least)) > room:
+        return f"{head}{tail}"
+    budget = room - count_tokens_for_text(_compose([None] * len(receipts)))
+    fitted_shown = fit_texts_to_token_budget(shown, max(0, budget), mark=_mark)
+    for _ in range(len(shown) + 1):
+        over = count_tokens_for_text(_placed(fitted_shown)) - room
+        if over <= 0:
+            return _placed(fitted_shown)
+        # A cut's two ends tokenize a little differently in place than
+        # alone; take back exactly what the whole came to over the room.
+        budget -= over
+        fitted_shown = fit_texts_to_token_budget(shown, max(0, budget), mark=_mark)
+    return f"{head}{tail}"
+
+
+# =============================================================================
 # CONVENIENCE WRAPPERS (delegate to SmartLedger methods)
 # These exist for backwards compatibility with existing code
 # =============================================================================

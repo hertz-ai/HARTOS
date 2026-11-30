@@ -1627,13 +1627,50 @@ def turn_message_room(config_list):
     prompt built by a daemon) every call reads it."""
     if hosted_models(config_list) is not None:
         return None
+    return _min_message_budget(_turn_slot())
+
+
+def _turn_slot() -> int:
+    """The per-slot window this turn reads (:func:`_get_budget_per_slot`),
+    read once per turn (keyed by turn_request_id) and every call outside
+    one."""
     turn = turn_request_id()
     per_slot = _turn_window.get(turn) if turn else None
     if per_slot is None:
         per_slot = _get_budget_per_slot()
         if turn:
             _turn_window[turn] = per_slot
-    return _min_message_budget(per_slot)
+    return per_slot
+
+
+def request_message_room(config_list, system_text, tools=None, max_tokens=None,
+                         model=None):
+    """Tokens the non-system messages of one request may spend beside
+    ``system_text`` and ``tools`` on ``config_list``'s model, or None when
+    that model is hosted (:func:`hosted_models`, whose calls are never
+    trimmed here).
+
+    The wire trim's own budget for such a request (:func:`_trim_to_budget`:
+    :func:`_message_budget` of the live slot, the request's max_tokens or
+    the output budget it would be given, the margin and the tool schema's
+    tokens) less what the system message costs, never below 0.  So a
+    builder that sizes a message by it adds only what the trim would keep
+    without cutting the system prompt: the one sizing rule, asked before
+    the request is sent (hartos.helper_ledger.order_with_results sizes an
+    order's receipts by it).  0 when the system prompt and tools already
+    fill the slot."""
+    if hosted_models(config_list) is not None:
+        return None
+    from core.token_utils import count_tokens_for_messages
+    per_slot = _turn_slot()
+    tools_tokens = _schema_tokens({'tools': tools}, model) if tools else 0
+    system_tokens = (count_tokens_for_messages(
+        [{'role': 'system', 'content': str(system_text)}], model)
+        if system_text else 0)
+    if not max_tokens:
+        max_tokens = output_token_budget(per_slot, system_tokens + tools_tokens)
+    budget = _message_budget(per_slot, int(max_tokens), tools_tokens)
+    return max(0, budget - system_tokens)
 
 
 #: The per-slot window each turn read (turn_message_room), by turn id.
@@ -2052,18 +2089,19 @@ def _evict_elided() -> None:
         _elided_evict_lock.release()
 
 
-def _save_elided(records: dict) -> bool:
-    """Write each record as its own item in the current elision_scope --
-    one small atomic file per item, no shared file rewritten, no global lock
-    on the hot path -- and sweep old items every _ELIDED_EVICT_EVERY writes.
-    Never raises; False when any item could not be written (the caller then
-    sends plain markers, never a pointer to nothing)."""
+def _save_elided(records: dict, scope=None) -> bool:
+    """Write each record as its own item in ``scope`` (default: the current
+    elision_scope) -- one small atomic file per item, no shared file
+    rewritten, no global lock on the hot path -- and sweep old items every
+    _ELIDED_EVICT_EVERY writes.  Never raises; False when any item could not
+    be written (the caller then sends plain markers, never a pointer to
+    nothing)."""
     global _elided_writes
     if not records:
         return True
     try:
         from core.cache_loaders import save_agent_data
-        scope = elision_scope()
+        scope = scope or elision_scope()
         ok = all(save_agent_data(_elided_item(scope, pid), rec)
                  for pid, rec in records.items())
         _elided_writes += len(records)
@@ -2074,6 +2112,21 @@ def _save_elided(records: dict) -> bool:
     except Exception as e:
         logger.warning("wire-trim: could not save elided text: %s", e)
         return False
+
+
+def elide(text: str, kind: str, user_id=None):
+    """Keep ``text`` whole in the elision store and return its pointer
+    (:func:`elided_pointer`), which get_data_by_key reads back in
+    ``user_id``'s scope (default: the current call's); None when it could not
+    be saved, so the caller writes a plain cut mark, never a pointer to
+    nothing.  For a builder that cuts text before it reaches the wire (the
+    order's receipts, hartos.helper_ledger.order_results) with the trim's own
+    store and pointer format."""
+    pid = _elided_id(text)
+    record = {pid: {'text': text, 'kind': kind, 'at': time.time(),
+                    'request_id': _get_request_id()}}
+    scope = elision_scope(user_id=user_id) if user_id else None
+    return elided_pointer(pid, len(text), kind) if _save_elided(record, scope) else None
 
 
 def read_elided(pointer_id: str, scope=None):

@@ -128,6 +128,12 @@ WIRE_TRIM_MARKER: str = '\n...[truncated middle]...\n'
 # 2026-09-27, liveprobe_reuse_1: a fixed half/half cut lost the middle of
 # the user's words).
 ACTION_STEPS_SEPARATOR: str = '\n follow these steps: '
+# The line that opens an order's results: what the actions it depends on
+# returned (hartos.helper_ledger.order_with_results), after a blank line,
+# behind the order's head and the person's words and before
+# ACTION_STEPS_SEPARATOR.  Read by shared_history._persons_words_in_step_line,
+# which ends the person's words there.
+ORDER_RESULTS_LABEL: str = 'Results of the actions this one uses:'
 # What the trace bank saves for an action that ran no tool
 # (create_recipe's banker).  It is a record for the file, not a step: REUSE
 # shows the model no step for it (reuse_recipe._saved_action_without_values).
