@@ -1125,6 +1125,77 @@ def test_toolworker_waits_on_a_slow_cold_start_instead_of_respawning(monkeypatch
     finally:
         t.stop()
 
+def test_a_timed_out_start_nobody_calls_again_is_stopped_at_its_give_up_time(
+        monkeypatch):
+    """Review of #141 (29 Nov): a start that timed out on a cold load that
+    is still running stays loading for the next call; with no next call,
+    nothing stopped it (_on_idle stops only live workers, the give-up check
+    runs only inside a later start), so a TTS engine tried once kept its
+    VRAM until Quit.  The ToolWorker now stops it at its give-up time
+    (0.5 s x STARTUP_GIVE_UP_FACTOR = 2.5 s here) and frees its VRAM."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = ToolWorker(
+        tool_name='never_ready_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='never_ready_tool',
+        engine='test',
+        startup_timeout=0.5,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    released = []
+    monkeypatch.setattr(t, '_release_vram', lambda: released.append(1))
+    try:
+        r = t.call({'op': 'echo', 'n': 1})
+        assert 'still starting' in r.get('error', '')
+        proc = t._worker._proc
+        assert proc.poll() is None
+        deadline = time.monotonic() + 20
+        while t._worker is not None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert t._worker is None, 'the loading worker was never stopped'
+        assert proc.wait(timeout=10) is not None
+        assert released == [1]
+    finally:
+        t.stop()
+
+
+def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
+        monkeypatch):
+    """The timer stops only a worker that is still loading.  One that
+    finished loading with no call since has said READY into its stdout
+    queue; the timer reads it (GPUWorker.poll_ready) and keeps the worker."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '3')
+    t = ToolWorker(
+        tool_name='late_ready_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='late_ready_tool',
+        engine='test',
+        startup_timeout=1.0,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    released = []
+    monkeypatch.setattr(t, '_release_vram', lambda: released.append(1))
+    try:
+        assert 'still starting' in t.call({'op': 'echo', 'n': 1}).get('error', '')
+        worker = t._worker
+        pid = worker._proc.pid
+        # Past the give-up time (1 s x 5) with no call: the load (3 s plus
+        # interpreter start) has finished by then.
+        give_up = worker.startup_timeout * worker.STARTUP_GIVE_UP_FACTOR
+        deadline = time.monotonic() + give_up + 10
+        while not worker._ready and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert worker._ready, 'the timer did not read the READY it was sent'
+        assert t._worker is worker and worker._proc.pid == pid
+        assert released == []
+        assert t.call({'op': 'echo', 'n': 2})['echo']['n'] == 2
+    finally:
+        t.stop()
+
 
 
 # ═══════════════════════════════════════════════════════════════════
