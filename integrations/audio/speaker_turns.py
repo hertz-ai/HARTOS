@@ -21,8 +21,8 @@ of RAM; no GPU memory.
 Two things are fetched by model setup, on need, never by hand and never
 bundled: the weights (one GGUF file from the model's own repository, trusted
 by content) and NVIDIA's NeMo-Speech.cpp runtime for this platform (one
-archive from that project's release, checked against the checksum published
-beside it).  The runtime is a shared library called in this process, so there
+archive from that project's release, run only when its sha256 is pinned
+here).  The runtime is a shared library called in this process, so there
 is no extra server and no port.
 """
 import ctypes
@@ -45,12 +45,22 @@ TURNS_REPO = 'nvidia/Nemotron-3-Diarization'
 TURNS_FILE = 'Nemotron-3-Diarization.q8_0.gguf'
 #: sha256 of the file model setup fetched 30 Nov 2026 (107,012,128 bytes).
 TURNS_SHA256 = '08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1'
-#: The weights' own licence (their card): NVIDIA Open Model License, commercial use allowed.
+#: The weights' licence as their model card names it (OpenMDW-1.1).
 TURNS_LICENSE = 'openmdw-1.1'
 #: The runtime: NVIDIA/NeMo-Speech.cpp (Apache-2.0), one pinned release.
 RUNTIME_VERSION = '0.3.0'
 RUNTIME_RELEASE = ('https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v%s/'
                    % RUNTIME_VERSION)
+RUNTIME_LICENSE = 'apache-2.0'
+#: The runtime is native code, so it is trusted by content like the weights:
+#: an archive runs only when its sha256 is pinned here.  A checksum fetched
+#: from the release beside the archive proves nothing about it (review
+#: rv_36c0, F7).  A platform with no pin has no runtime, and says so
+#: (runtime_asset is None), until its archive has been fetched and run here.
+RUNTIME_SHA256 = {
+    'nemo-speech-0.3.0-windows-x86_64-cpu.zip':
+        '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05',
+}
 SAMPLE_RATE = 16000
 
 _lock = threading.Lock()
@@ -69,15 +79,16 @@ def model_path() -> Path:
 
 
 def runtime_asset() -> Optional[str]:
-    """The release archive for this machine, or None when the project
-    publishes none for it (the stream then carries no speaker turns)."""
+    """The release archive for this machine, or None when none is pinned
+    for it (no speaker turns on that platform yet)."""
     system = {'win32': 'windows', 'linux': 'linux', 'darwin': 'macos'}.get(sys.platform)
     machine = {'amd64': 'x86_64', 'x86_64': 'x86_64',
                'arm64': 'aarch64', 'aarch64': 'aarch64'}.get(platform.machine().lower())
-    if not system or not machine or (system, machine) == ('windows', 'aarch64'):
+    if not system or not machine:
         return None
     suffix = 'zip' if system == 'windows' else 'tar.gz'
-    return 'nemo-speech-%s-%s-%s-cpu.%s' % (RUNTIME_VERSION, system, machine, suffix)
+    asset = 'nemo-speech-%s-%s-%s-cpu.%s' % (RUNTIME_VERSION, system, machine, suffix)
+    return asset if asset in RUNTIME_SHA256 else None
 
 
 def runtime_dir() -> Path:
@@ -141,12 +152,10 @@ def _fetch_runtime() -> bool:
     archive = model_dir() / asset
     try:
         _fetch(RUNTIME_RELEASE + asset, archive)
-        with urllib.request.urlopen(RUNTIME_RELEASE + asset + '.sha256', timeout=60) as resp:
-            published = resp.read().decode('ascii', 'replace').split()[0].lower()
         got = _sha256(archive)
-        if got != published:
-            logger.warning('speaker turns: %s is not the published file (sha256 %s, '
-                           'published %s); removed', asset, got, published)
+        if got != RUNTIME_SHA256[asset]:
+            logger.warning('speaker turns: %s is not the pinned file (sha256 %s); '
+                           'removed and not unpacked', asset, got)
             archive.unlink()
             return False
         _unpack(archive, runtime_dir())
@@ -379,7 +388,8 @@ def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
 
     For the process that decodes speech (the STT worker): it loads the model
     from disk on first use and never asks for a download; model setup, in the
-    app, does that.  A native fault here ends that worker, not the app."""
+    app, does that.  It opens the native library in the process that calls
+    it, so it is called from the speech worker only, never from the app."""
     if not _open_native():
         return None
     with _lock:

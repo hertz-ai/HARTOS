@@ -1861,39 +1861,15 @@ def _run_engine_chain(audio_path: str, language: str = None,
     return json.dumps({"error": "No STT engine available (install faster-whisper)"})
 
 
-#: The key the worker's answer carries who-spoke-when under: a list of
-#: [start_s, end_s, speaker] for the window, [] when nobody spoke, absent
-#: when the speaker-turns model is not on this machine.
-SPEAKER_TURNS = 'speaker_turns'
-
-
-def _want_speaker_turns() -> None:
-    """A microphone opened: have model setup fetch the speaker-turns model
-    if this machine lacks it (in the background; the stream never waits)."""
-    try:
-        from integrations.audio import speaker_turns
-        speaker_turns.ready()
-    except Exception:
-        logger.warning('STT stream: the speaker-turns model could not be asked for',
-                       exc_info=True)
-
-
-def _speaker_turns_of(audio_path) -> Optional[list]:
-    """Who spoke when in the WAV at ``audio_path`` (PCM16 mono 16 kHz, what
-    the stream writes), or None: another format, no model on this machine
-    yet, or a failure.  None means "not known", never "nobody spoke"."""
-    try:
-        import wave
-        from integrations.audio import speaker_turns
-        with wave.open(str(audio_path), 'rb') as w:
-            if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (
-                    1, 2, speaker_turns.SAMPLE_RATE):
-                return None
-            pcm = w.readframes(w.getnframes())
-        return speaker_turns.turns_in(pcm)
-    except Exception:
-        logger.warning('STT: who spoke when is not known for this window', exc_info=True)
-        return None
+# Who spoke when (integrations/audio/speaker_turns.py) is NOT asked here.
+# HARTOS 36c049749 asked it about every window before the decode and skipped
+# the decode when it answered "nobody".  Review rv_36c0 (30 Nov 2026), then
+# reproduced: a word that starts at the first sample of a window is missed
+# (10 of 36 cases; every case is found with 0.1 s of audio in front of it),
+# so that skip dropped a child's word said as the mic opened; and asking
+# about the whole window on every call cost 0.4 s at 6 s of audio and 4 s at
+# 20 s.  It comes back fed one stream per microphone, so the model always
+# has what came before, and as a label for the agent, never as a drop.
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
@@ -1910,15 +1886,6 @@ def _transcribe_impl(audio_path: str, language: str = None,
 
     Returns JSON string with 'text' and 'language' keys.
     """
-    # Who spoke when, before any words: the speaker-turns model hears the
-    # whole window first (owner 2026-11-30: "attend to persona first").  When
-    # it hears nobody speaking the window is not decoded, so the recogniser
-    # is never asked to write words for a room (unfiltered, it wrote
-    # "Thank you." for 20 of 24 windows of noise).  A model decides this, on
-    # the audio, in any language; no loudness rule does.
-    turns = _speaker_turns_of(audio_path)
-    if turns is not None and not turns:
-        return json.dumps({'text': '', 'language': 'unknown', SPEAKER_TURNS: []})
     raw = _run_engine_chain(audio_path, language, model_size, closed=closed)
     try:
         payload = json.loads(raw)
@@ -1926,9 +1893,6 @@ def _transcribe_impl(audio_path: str, language: str = None,
         return raw
     if 'text' not in payload:
         return raw                       # {"error": ...} — pass through verbatim
-    if turns is not None:
-        payload[SPEAKER_TURNS] = [[round(a, 2), round(b, 2), k] for a, b, k in turns]
-        raw = json.dumps(payload)
     # Text the model was sure of in a window the VAD heard no speech in
     # (_faster_whisper_transcribe, closed utterances only).  The mark is
     # read here and never leaves: the VAD's word does not drop it again.
@@ -2980,7 +2944,6 @@ async def _stt_stream_handler(websocket):
             pause_due['utterance'] = utterance
 
     logger.info("STT stream opened (%s)", 'call' if call_id else 'mic')
-    _want_speaker_turns()
     try:
         async for message in websocket:
             # Control messages (JSON)
