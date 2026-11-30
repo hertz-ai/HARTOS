@@ -235,7 +235,152 @@ _EMOJI = re.compile(
     '[' + _EMOJI_OR_KEYCAP + ']+(?:\U0000200D[' + _EMOJI_OR_KEYCAP + ']+)*')
 # <music ...>, <sing ...>, <lyrics> and their closing tags: the speech
 # segmenter reads them (Nunba tts/language_segmenter.py), nobody says them.
-_MEDIA_TAG = re.compile(r'(</?(?:music|sing|lyrics)\b[^<>]*>)', re.IGNORECASE)
+_SOUND_TAG = re.compile(r'(</?(?:music|sing|lyrics)\b[^<>]*>)', re.IGNORECASE)
+
+# A part written in another language is marked the same way (speech design
+# Part A, review 1 MUST 2, 28 Nov 2026).  One grammar, read the same by the
+# Nunba segmenter and pinned in both repos by tests/fixtures/
+# speech_tags_cases.json:
+#   <lang es>Hola</lang>     also <lang=es>, <lang="es">, <lang='es'>
+# One form only, under a name that is ours.  A bare <es>, <tr>, <id>, <it>
+# or <my-app> is ordinary text: a table row, a placeholder, a C++ type
+# (review of 88446fbd3: the bare form ate all of those).
+# A <lang ...> or </lang> tag is never shown, whatever is inside it; the
+# code is read from inside, and one that cannot be read marks nothing.
+# The name is exactly 'lang': white space, '=' or '>' follows it, so
+# <lang-switcher> and <language> are other people's tags.
+_LANG_MARK = re.compile(r'<(?P<close>/?)lang(?=[\s=>])(?P<inside>[^<>]*)>',
+                        re.IGNORECASE)
+_LANG_CODE = re.compile(
+    r'(?:\s*=\s*|\s+)["\']?(?P<base>[A-Za-z]{2,3})(?:-[A-Za-z0-9]{2,8})*["\']?\s*')
+# Every tag the segmenter reads and nobody says or reads: sound and language.
+_MEDIA_TAG = re.compile(
+    r'(</?(?:music|sing|lyrics)\b[^<>]*>|</?lang(?=[\s=>])[^<>]*>)',
+    re.IGNORECASE)
+# A whole <music> element: its text describes a mood, nobody's words.
+_MUSIC_ELEMENT = re.compile(r'<music\b[^<>]*>.*?</music\s*>',
+                            re.IGNORECASE | re.DOTALL)
+
+# What every agent whose reply is heard is told about singing (owner 28 Nov
+# 2026: "whenever singing is needed ... regardless of whether agent is
+# created with this").  No attributes: a chat reply's quote marks are cut
+# before speech (strip_for_speech), and the draft answers in one-line JSON.
+# The tags are taken out of what the person reads (words_without_media_tags)
+# and sung by the speaker that can sing (Nunba's segmenter); where nothing
+# can sing, the words are spoken.
+SING_TAG_INSTRUCTION = (
+    'If the person asks you to sing, or you answer with a song, rhyme or '
+    'lullaby, put the words to be sung between <sing> and </sing> and write '
+    'the rest as usual. The tags are not shown; the words inside are sung.')
+
+
+def _tag_run(tag: 're.Pattern') -> 're.Pattern':
+    """One or more removed things in a row (a whole <music> element, or a
+    tag matched by ``tag``) with the spaces and tabs around and between
+    them."""
+    return re.compile(
+        r'[ \t]*(?:(?:' + _MUSIC_ELEMENT.pattern + r'|' + tag.pattern
+        + r')[ \t]*)+', re.IGNORECASE | re.DOTALL)
+
+
+_MEDIA_TAG_RUN = _tag_run(_MEDIA_TAG)
+_SOUND_TAG_RUN = _tag_run(_SOUND_TAG)
+
+
+def _cut_tag_run(m: 're.Match') -> str:
+    """What a removed run of tags leaves behind.  Only the white space that
+    touched a tag is changed; every other space, tab and line of the text
+    stays as written, so a code block in the same reply keeps its
+    indentation (second review of 88446fbd3: one collapse over the whole
+    reply flattened it).
+
+    Nothing at the start or end of the text or at the end of a line; the
+    line's own indentation at the start of a line; one space between two
+    words that had white space, or that the tag alone kept apart."""
+    s, e, whole = m.start(), m.end(), m.string
+    if s == 0 or e == len(whole) or whole[e] in '\r\n':
+        return ''
+    run = m.group(0)
+    if whole[s - 1] == '\n':
+        return run[:len(run) - len(run.lstrip(' \t'))]
+    if run[0] in ' \t' or run[-1] in ' \t':
+        return ' '
+    return ' ' if whole[s - 1].isalnum() and whole[e].isalnum() else ''
+
+
+# One whole media element as the Nunba segmenter reads it
+# (tts/language_segmenter.py): an open tag, then the nearest close tag of the
+# same name, written exactly '</name>'.
+_MEDIA_PAIR = re.compile(r'<(music|sing|lyrics)\b[^<>]*>.*?</\1>',
+                         re.IGNORECASE | re.DOTALL)
+
+
+def _media_tags_balanced(text: str) -> bool:
+    """True when every media tag in ``text`` is part of a whole element the
+    segmenter will read as one: no tag is left once the pairs are taken out.
+    A close before its open, a nested pair, or '</sing >' all leave a tag
+    that the segmenter would read aloud (review of e7153bb5f, finding 3).
+    Language marks are not counted: the segmenter closes an open one at the
+    end of the message and drops a stray close."""
+    return not _SOUND_TAG.search(_MEDIA_PAIR.sub('', text))
+
+
+def words_without_media_tags(text: Optional[str],
+                             keep_language_marks: bool = False) -> Optional[str]:
+    """``text`` with its media tags taken out, for whatever cannot sing or
+    play music: the chat text a person reads, and a speaker with no singer.
+
+    A <music> element goes whole; <sing>/<lyrics> tags and language marks
+    (<lang es>) go and the words between them stay.  Text with no tag
+    comes back exactly as it came, and a line with no tag on it keeps
+    every space it had.
+
+    ``keep_language_marks``: for text still on its way to the segmenter,
+    which speaks each marked part in its language."""
+    if not text or '<' not in text:
+        return text
+    run = _SOUND_TAG_RUN if keep_language_marks else _MEDIA_TAG_RUN
+    if not run.search(text):
+        return text
+    return run.sub(_cut_tag_run, text)
+
+
+def language_marked_on_every_word(text: Optional[str]) -> Optional[str]:
+    """The base language code ('es' for '<lang es-419>') when every word of
+    ``text`` sits inside marks of one language, else None.
+
+    For a speaker that says a whole text with one voice and has no segmenter
+    behind it (TTSRouter.synthesize, the recorded-voice path): a reply marked
+    whole is spoken in that language.  Marks are paired as the segmenter
+    pairs them: an open mark runs to its '</lang>' or to the end of the
+    message, '</lang>' closes the nearest open mark, a close with no open is
+    dropped.  A <music> element has no words.  A mark whose code cannot be
+    read ('<lang español>'), or that no voice ladder of the router knows
+    ('<lang zz>', '<lang spa>'), marks nothing, as in the Nunba segmenter:
+    the speaker keeps the language it was asked for."""
+    if not text or '<' not in text:
+        return None
+    # The router's own table of languages; it is the only caller.
+    from integrations.channels.media.tts_router import LANG_ENGINE_PREFERENCE
+    open_marks, seen = [], set()
+    for i, part in enumerate(_MEDIA_TAG.split(_MUSIC_ELEMENT.sub(' ', text))):
+        if i % 2 == 0:
+            if any(ch.isalnum() for ch in part):
+                seen.add(open_marks[-1] if open_marks else None)
+            continue
+        mark = _LANG_MARK.fullmatch(part)
+        if mark is None:
+            continue   # a sound tag
+        if mark.group('close'):
+            if open_marks:
+                open_marks.pop()
+            continue
+        code = _LANG_CODE.fullmatch(mark.group('inside'))
+        base = code.group('base').lower() if code else None
+        open_marks.append(base if base in LANG_ENGINE_PREFERENCE else None)
+    if len(seen) == 1:
+        return next(iter(seen))
+    return None
 
 
 def nothing_to_say(text: Optional[str]) -> bool:
@@ -539,6 +684,9 @@ def _has_residual_tokens(text: str) -> bool:
     return bool(_RESIDUAL_PATTERN.search(text))
 
 
+_BUS = None  # the one bus the fallback below builds (see there)
+
+
 def _get_model_bus():
     """Resolve the local ModelBus singleton.
 
@@ -559,17 +707,34 @@ def _get_model_bus():
                 return fn()
             except Exception as e:
                 logger.debug(f'{attr}() failed: {e}')
-    # Fallback: construct directly — cheap if already a singleton internally
+    # Fallback: construct directly, ONCE.  A new bus starts with no backends,
+    # so each call re-ran discovery (its health probes, in a row) before the
+    # model was even asked: the likely cause of a clean-up holding a voice
+    # reply for 16.6 s (hevolve-66e6's 24 h log audit K8 and review D2,
+    # 28 Nov 2026).  One kept bus discovers once, and again on its own when
+    # every backend it knows is dead (ModelBusService._route_llm).
+    global _BUS
+    if _BUS is not None:
+        return _BUS
     try:
-        return _mbs.ModelBusService()
+        _BUS = _mbs.ModelBusService()
+        return _BUS
     except Exception as e:
         logger.debug(f'ModelBusService() failed: {e}')
         return None
 
 
-def _llm_normalize(text: str, lang: str) -> Optional[str]:
+def _llm_normalize(text: str, lang: str,
+                   budget: float = _LLM_TIMEOUT_SEC) -> Optional[str]:
     """Ask the local 0.8B model to expand remaining unspeakable tokens.
     Returns None on timeout, error, or backend absence.
+
+    ``budget`` (seconds): an answer that took longer is not used.  It is NOT
+    handed to the bus as a timeout: a leg the bus sees time out is marked
+    dead in its class-wide health cache for 15-300 s, so one slow clean-up
+    would send every other caller off the local model (hevolve-66e6's review
+    D3, 28 Nov 2026).  The wait itself is bounded once the bus takes a
+    caller's deadline (theirs, through hartos-91).
     """
     bus = _get_model_bus()
     if bus is None:
@@ -591,8 +756,8 @@ def _llm_normalize(text: str, lang: str) -> Optional[str]:
             prompt=prompt,
             options={'max_tokens': min(512, len(text) * 3), 'temperature': 0.0},
         )
-        if (time.time() - t0) > _LLM_TIMEOUT_SEC:
-            logger.debug(f'tts_normalize LLM call exceeded {_LLM_TIMEOUT_SEC}s — using rule output')
+        if (time.time() - t0) > budget:
+            logger.debug(f'tts_normalize LLM call exceeded {budget:.1f}s — using rule output')
             return None
         if isinstance(result, dict) and 'response' in result:
             response = result['response'].strip()
@@ -604,6 +769,25 @@ def _llm_normalize(text: str, lang: str) -> Optional[str]:
     except Exception as e:
         logger.debug(f'tts_normalize LLM fallback failed: {e}')
         return None
+
+
+def _llm_normalize_keeping_gaps(part: str, lang: str, deadline: float) -> str:
+    """One run of words between media tags, rewritten by the model with the
+    white space around it kept (the model's answer comes back stripped, and
+    'Hi </sing>' must not become 'Hi</sing>').  The runs of one line share
+    one budget, ending at ``deadline`` (time.time()): once it is spent no
+    further run is asked.  A run already asked can still wait as long as the
+    bus lets it (the bus has no caller deadline yet) and its late answer is
+    then not used.  The run as it was when
+    the model gives nothing or the budget is spent."""
+    words = part.strip()
+    left = deadline - time.time()
+    out = _llm_normalize(words, lang, left) if words and left > 0.05 else None
+    if not out:
+        return part
+    lead = part[:len(part) - len(part.lstrip())]
+    trail = part[len(part.rstrip()):]
+    return f'{lead}{out}{trail}'
 
 
 # ─── Public API ────────────────────────────────────────────────────────
@@ -641,6 +825,13 @@ def normalize_for_tts(
     text = strip_for_speech(text, source)
     if not text.strip():
         return text
+    # A media tag left open (or closed that never opened) is not read out:
+    # the segmenter takes only whole pairs and would say the bare tag, while
+    # the chat shows the words (words_without_media_tags).  The words are
+    # spoken, unsung (design review 1, item 4, 28 Nov 2026).  A language
+    # mark stays: the segmenter still speaks that part in its language.
+    if '<' in text and not _media_tags_balanced(text):
+        text = words_without_media_tags(text, keep_language_marks=True)
 
     lang = (lang or 'en').lower().split('-')[0].split('_')[0]
 
@@ -651,9 +842,20 @@ def normalize_for_tts(
     normalized = rule_normalize(text, lang)
 
     if use_llm and _has_residual_tokens(normalized):
-        llm_out = _llm_normalize(normalized, lang)
-        if llm_out:
-            normalized = llm_out
+        parts = _MEDIA_TAG.split(normalized)
+        if len(parts) > 1:
+            # The model rewrites words only: a media tag reaches the
+            # segmenter as written (a rewrite could drop or reword it, and a
+            # digit in a tag's own attribute sent the whole line to it).
+            deadline = time.time() + _LLM_TIMEOUT_SEC
+            normalized = ''.join(
+                part if i % 2 or not _has_residual_tokens(part)
+                else _llm_normalize_keeping_gaps(part, lang, deadline)
+                for i, part in enumerate(parts))
+        else:
+            llm_out = _llm_normalize(normalized, lang)
+            if llm_out:
+                normalized = llm_out
 
     _cache_put(text, lang, normalized)
     return normalized
