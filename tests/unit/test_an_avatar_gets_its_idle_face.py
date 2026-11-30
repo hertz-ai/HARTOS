@@ -506,6 +506,30 @@ def test_the_agent_list_puts_the_local_idle_face_before_centrals(monkeypatch):
     assert fillers[0]['video_link'] == 'http://192.168.0.10:5000/avatar/idle/42.mp4'
 
 
+def test_a_face_agent_lists_its_avatars_portrait_until_its_idle_clip_is_made(monkeypatch):
+    """Live 1 Dec 02:47 IST: Einstein, made through the page's create form, is a face agent by its
+    teacher_avatar_id alone (image_url ''), and its idle clip waits for a quiet machine; the page
+    falls back to the agent's portrait (utils/idleFace), found none, and kept showing another face.
+    The list gives such an agent its avatar's portrait; an image the agent names stays its own, and
+    an avatar that cannot be looked up lists as before."""
+    from core import port_registry, teacher_avatar
+    agents = [('42', {'name': 'E', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': ''}),
+              ('43', {'name': 'O', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': 'https://own.test/o.png'}),
+              ('44', {'name': 'U', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 9})]
+    _listing(monkeypatch, agents)
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    monkeypatch.setattr(idle, 'with_idle_face', lambda fillers, *a, **k: list(fillers))
+    portraits = {7: '/uploads/avatars/e.jpg'}
+    monkeypatch.setattr(teacher_avatar, 'lookup_avatar',
+                        lambda aid, *a, **k: {'image_url': portraits.get(int(aid))})
+    resp = _prompts_client(lambda prompts, url: None).get('/prompts?user_id=u1')
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    got = {p['prompt_id']: p['image_url'] for p in resp.get_json()}
+    assert got == {'42': '/uploads/avatars/e.jpg', '43': 'https://own.test/o.png', '44': ''}
+
+
 def test_a_list_with_no_face_agent_never_asks_for_the_lan_address(monkeypatch):
     """rv_face2 A: the LAN address is a socket call; a listing with no face agent makes none."""
     from core import port_registry

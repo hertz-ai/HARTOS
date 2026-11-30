@@ -14470,6 +14470,16 @@ def get_prompts():
             _agent['fillers'] = _with_idle_face(
                 _agent.get('fillers') or [], _agent.get('prompt_id'),
                 _agent.get('teacher_avatar_id'), phone_base=_phone_base)
+            # Until its idle clip is made (a quiet machine), the page shows the agent's portrait
+            # (utils/idleFace).  An agent whose face is its avatar names no image of its own, so
+            # it is listed with its avatar's (core.teacher_avatar, cached); none found, as before.
+            if not _agent.get('image_url'):
+                try:
+                    from core.teacher_avatar import lookup_avatar
+                    _agent['image_url'] = lookup_avatar(
+                        _agent.get('teacher_avatar_id')).get('image_url') or ''
+                except Exception:
+                    app.logger.debug(f"/prompts: no portrait for agent {_agent.get('prompt_id')}")
 
     return jsonify(prompts)
 
