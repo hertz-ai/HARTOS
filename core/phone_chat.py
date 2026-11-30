@@ -218,6 +218,14 @@ def custom_gpt_turn(data, request_id, run_turn):
             {'text': "Request cannot be blank, Please enter something as request.."},
             request_id), 400
     prompt_id = data.get('prompt_id') or data.get('bot_id')
+    # The phone names the account's selected teacher on every turn.  An agent with its own face
+    # (stamped from its creation turn) speaks as it; a creation turn keeps the avatar the phone
+    # names, the one its record is stamped with; an agent with no face of its own, the phone's.
+    avatar = data.get('teacher_avatar_id')
+    if not data.get('create_agent'):
+        from core.platform_paths import get_recipe_prompts_dir
+        from core.prompt_files import agent_face
+        avatar = agent_face(get_recipe_prompts_dir(), prompt_id) or avatar
     turn = {
         'text': text,
         'user_id': data.get('user_id', 'guest'),
@@ -225,7 +233,7 @@ def custom_gpt_turn(data, request_id, run_turn):
         'conversation_id': (data.get('conversation_id')
                             or f'custom_{prompt_id or "default"}'),
         'create_agent': bool(data.get('create_agent')),
-        'teacher_avatar_id': data.get('teacher_avatar_id'),
+        'teacher_avatar_id': avatar,
         'draft_first': False,
     }
     if prompt_id not in (None, '', 0, '0'):
