@@ -240,6 +240,9 @@ class DiarizationService:
         if token:
             env['HEVOLVE_HF_TOKEN'] = token
         self._process = subprocess.Popen(cmd, env=env, **_popen_kw)
+        # Die with this process (core.child_lifecycle).
+        from core.child_lifecycle import bind_to_parent
+        bind_to_parent(self._process)
 
     def _wait_for_ready(self, timeout: float = 180):
         """Read stdout for DIARIZATION_READY signal.
