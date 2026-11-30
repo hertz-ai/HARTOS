@@ -516,6 +516,15 @@ class VRAMManager:
         if not declared:
             return None
         measured_size = self._measured.get(tool_name)
+        # A request's peak (the 'gpu' mode's, record_mode_measurement) counts when it is larger
+        # than what is booked now: the post-load reading misses a clip's activations.  Live
+        # 2026-11-30 the phonetic worker read 1.18 GB at load and held 1663 MiB after clips, and
+        # booked at the load reading it filled the card beside the chat model.  A peak only ever
+        # raises a booking: the face's 0.535 GB peak is torch's allocator without the CUDA
+        # context, under both its declared size and its post-load reading.
+        peak, _rtf = self.mode_measurement(tool_name, 'gpu')
+        if peak is not None and peak > (declared[1] if measured_size is None else measured_size):
+            measured_size = peak
         if measured_size is None:
             return declared
         min_vram, _declared_size = declared
@@ -553,14 +562,28 @@ class VRAMManager:
         runs = entry.get('rtf') or []
         return peak, (min(runs) if runs else None)
 
-    def _speed_probe_open(self, tool_name: str) -> bool:
+    def cpu_keeps_up(self, tool_name: str) -> bool:
+        """True when ``tool_name`` hears at real time or better on this machine's CPU: its typical
+        'cpu' speed (typical_rtf, the median once MIN_RUNS_FOR_SPEED runs are kept) is at least
+        LIVE_RTF; or it is not measured enough yet, so its own runs there measure it; or the hourly
+        retry is open (_speed_probe_open), so a reading taken while the CPU was busy is not kept
+        for good.  Read by the catalog's fit for a row whose 'cpu_when_live' capability puts it on
+        the CPU while the CPU keeps up (ModelEntry.matches_compute).  Owner 2026-11-30: "any AI
+        inference in CPU which is not realtime shd not be used for a realtime task"."""
+        rtf = self.typical_rtf(tool_name, 'cpu')
+        if rtf is None or rtf >= LIVE_RTF:
+            return True
+        return self._speed_probe_open(tool_name, 'cpu')
+
+    def _speed_probe_open(self, tool_name: str, mode: str = 'gpu') -> bool:
         """The 'gpu' mode fits but its typical speed is under real time: try it once per
         SPEED_PROBE_EVERY_S anyway, for SPEED_PROBE_WINDOW_S (long enough for the setup's own
         second look), so new runs can replace old readings.  Without a way back, a machine whose
         readings turned slow while it was busy stayed "heard" for good, since the face was never
         run again to measure it (review of the typical-speed gate, 29 Nov).  A reply on a face
         that cannot keep up is still heard by the page's own buffer rule.  In memory only: a
-        restart opens it again."""
+        restart opens it again.  Keyed by tool, since each tool retries one mode (the face its
+        'gpu', the phonetic model its 'cpu': cpu_keeps_up); ``mode`` only names it in the log."""
         import time
         now = time.time()
         probe = getattr(self, '_speed_probes', None)
@@ -571,8 +594,8 @@ class VRAMManager:
             return True
         if opened is None or now - opened >= SPEED_PROBE_EVERY_S:
             probe[tool_name] = now
-            logger.info(f"{tool_name}: its gpu mode measured under real time here; trying it once "
-                        f"more to measure it again")
+            logger.info(f"{tool_name}: its {mode} mode measured under real time here; trying it "
+                        f"once more to measure it again")
             return True
         return False
 

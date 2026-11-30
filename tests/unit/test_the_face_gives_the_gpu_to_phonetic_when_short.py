@@ -80,6 +80,10 @@ def world(tmp_path, monkeypatch):
     restarts = []
     mlm._restart_rtm_tool = lambda name, mode: restarts.append((name, mode)) or True
     monkeypatch.setattr(vm_mod.vram_manager, 'get_free_vram', lambda: gpu['free'])
+    # The rule under test is the GPU's: the phonetic row runs on the CPU while the CPU keeps up
+    # (cpu_when_live, owner 11-30), so these tests are a machine whose CPU is measured slow for
+    # it, and never read this machine's own measurements.
+    monkeypatch.setattr(vm_mod.vram_manager, 'cpu_keeps_up', lambda name: False)
     monkeypatch.setattr(ml, 'get_model_lifecycle_manager', lambda: mlm)
     # The GPU booking ledger: _register_vram books, a loader that runs on the CPU gives its booking
     # back (the phonetic loader, when torch has no CUDA); the REAL _still_booked reads it through
@@ -122,6 +126,21 @@ def test_short_of_room_the_phonetic_model_takes_the_gpu_from_the_face(world):
     assert [(q['name'], q['evicted_for']) for q in world['mlm']._swap_queue] == [
         ('avatarforcing', PHON)]
     assert world['notices'] == [('Rerouting compute', None)]  # told, after the load (rv_face5 M1)
+
+
+def test_while_its_cpu_keeps_up_the_phonetic_model_never_takes_the_gpu_from_the_face(world,
+                                                                                    monkeypatch):
+    """Owner 11-30: "any AI inference in CPU which is not realtime shd not be used for a realtime
+    task"; live, a GPU phonetic worker beside the 4B stalled it for 10 minutes.  While the phonetic
+    model's CPU keeps up here it loads there, so the same short GPU cuts no face and tells no one."""
+    vm_mod = importlib.import_module('integrations.service_tools.vram_manager')
+    monkeypatch.setattr(vm_mod.vram_manager, 'cpu_keeps_up', lambda name: True)
+    _on(world, FACE)
+    world['gpu']['free'] = world['phon'].vram_gb - 0.5
+    assert world['orch'].load(PHON) is world['phon']
+    assert world['events'] == [('load', PHON, 'cpu')]
+    assert world['cat'].get(FACE).loaded is True
+    assert list(world['mlm']._swap_queue) == [] and world['notices'] == []
 
 
 def _phonetic_record(w, seconds_ago):

@@ -106,7 +106,12 @@ def _synthesize(state, req: dict) -> dict:
     with torch.no_grad():
         logits = state.model(inputs.input_values.to(state.device)).logits
     said = state.processor.batch_decode(torch.argmax(logits, dim=-1))[0]
-    return {'phones': said.strip(), 'device': state.device}
+    out = {'phones': said.strip(), 'device': state.device}
+    if state.device == 'cuda':
+        # The run's CUDA peak in the load-time marker's unit (gpu_worker: torch's allocator,
+        # GiB), so the parent books what a clip really takes (vram_manager.get_effective_budget).
+        out['cuda_peak_gb'] = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3)
+    return out
 
 
 # ── Parent side ──────────────────────────────────────────────────
@@ -245,6 +250,23 @@ def phones_wanted(person) -> bool:
     return _is_wanted(person) and _tool.is_alive()
 
 
+def _record_run(seconds, spent_ms, device, peak_gb) -> None:
+    """How fast one clip was heard, and where.  Its seconds over the model's own time (the
+    worker loop's latency_ms, without the pipe) are kept as the speed of the mode it ran in
+    ('gpu' on cuda, else 'cpu'; vram_manager.record_mode_measurement), with the run's CUDA peak
+    on the GPU.  The catalog's fit reads the speed (cpu_keeps_up) and the GPU booking reads the
+    peak (get_effective_budget).  Nothing timed, nothing kept.  Never raises."""
+    if not seconds or not spent_ms or not device:
+        return
+    try:
+        from integrations.service_tools.vram_manager import vram_manager
+        vram_manager.record_mode_measurement(
+            PHONETIC_MODEL_ID, 'gpu' if device == 'cuda' else 'cpu',
+            peak_gb=peak_gb, rtf=seconds / (spent_ms / 1000.0))
+    except Exception:
+        logger.debug('phonetic: the run was not measured', exc_info=True)
+
+
 def phones(person, samples) -> str:
     """The IPA the model heard in one clip of SAMPLE_RATE mono float samples,
     for a person whose current agent works on speech (want_phones), or ''
@@ -264,6 +286,8 @@ def phones(person, samples) -> str:
         logger.warning('phonetic: no phones for this clip: %s',
                        got.get('error') if isinstance(got, dict) else got)
         return ''
+    _record_run(len(pcm) / SAMPLE_RATE, float(got.get('latency_ms') or 0.0),
+                got.get('device'), got.get('cuda_peak_gb'))
     try:
         from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
         get_model_lifecycle_manager().notify_access(PHONETIC_MODEL_ID)

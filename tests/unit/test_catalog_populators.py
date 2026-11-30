@@ -946,7 +946,8 @@ class TestPopulatePhoneticCatalog:
         cat = fresh_catalog()
         cat._populate_phonetic_models()
         row = cat.get('phonetic-pasketti')
-        assert row.capabilities == {'phonetic_ipa': True}
+        # cpu_when_live: on the CPU while the CPU keeps up here (owner 11-30; matches_compute)
+        assert row.capabilities == {'phonetic_ipa': True, 'cpu_when_live': True}
         assert row.languages == ['en']
         assert 'license:bigcode-openrail-m' in row.tags
 
