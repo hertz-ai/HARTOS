@@ -570,7 +570,10 @@ def _send(req: dict, answer=None) -> None:
 
 
 class Feed:
-    """One microphone's line to the worker.  ``push`` never waits."""
+    """One microphone's line to the worker.  ``push`` never waits, because
+    the queue behind it has no bound; read feed()'s docstring before using
+    this: nothing may feed the worker until its four known defects are
+    fixed."""
 
     def __init__(self, key: str):
         self.key = str(key)
@@ -605,7 +608,25 @@ class Feed:
 def feed(key) -> Optional[Feed]:
     """A line to the worker for one microphone, or None: the files are not on
     this machine yet (model setup is asked for them) or this is a test
-    process, which never starts the real worker."""
+    process, which never starts the real worker.
+
+    NOTHING CALLS THIS, AND IT IS NOT READY TO BE CALLED (review rv_36c0 of
+    15aa7ffa1; the microphone stopped feeding it in 27d5af136).  Four known
+    defects must be fixed before anything feeds it again:
+
+    1. Cost: on a CPU the model uses about 2 CPU-seconds per second of audio
+       (2.0, 2.1, 2.1, 1.9 at the library's own threads and at 1, 2, 4), and
+       the microphone is always open (no push-to-talk).  So about two cores
+       per open microphone.  Running it live needs the owner's yes.
+    2. When the worker refuses to load (runtime or weights not the pinned
+       ones, or a module it cannot import), gpu_worker's start back-off does
+       not hold: about one new worker process every 0.8 s while frames come.
+    3. The queue to the worker (_send) has no bound: about 160 MB an hour
+       whenever the worker is slower than the microphone, and turns() waits
+       behind it.
+    4. ready() asks model setup for the 107 MB weights at every call, also
+       on platforms with no pinned runtime, where they can never run.
+    """
     try:
         from core.platform_paths import under_test
         if under_test():
