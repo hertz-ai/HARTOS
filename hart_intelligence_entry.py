@@ -6646,8 +6646,9 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     # before CustomGPT._call's own fallback re-post ran (with it, 4 POSTs and
     # 4x the budget, measured: tests/unit/test_chat_completion_is_sent_once.py).
     # Only the read-timeout re-send goes: a connection reset or a connect
-    # timeout is still sent again, and _call's fallback re-post stays, because it answered 3 of 12 timed-out
-    # turns in this desktop's 2026-11-12 server.log (review of d930e46f).
+    # timeout is still sent again, and _call's fallback re-post stays,
+    # because it answered 3 of 12 timed-out turns in this desktop's
+    # 2026-11-12 server.log (review of d930e46f).
     # setdefault, like the timeout: a caller can still ask for the re-send.
     kwargs.setdefault('resend_after_timeout', False)
     # The configured backend's credential (core.autogen_config) rides on every

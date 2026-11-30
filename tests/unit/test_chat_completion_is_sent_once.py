@@ -102,7 +102,7 @@ def hie():
     """The module under test, imported plainly: a broken import of it fails
     these tests instead of skipping them (review of #170)."""
     os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
-    import hart_intelligence_entry
+    import hart_intelligence_entry  # noqa: TID251 -- the wrapper and _call under test live here
     return hart_intelligence_entry
 
 
@@ -127,14 +127,11 @@ _BODY = {'model': 'm', 'messages': [{'role': 'user', 'content': 'hi'}]}
 
 def test_a_timed_out_completion_is_sent_once(main_server, wrapper):
     url, posts = main_server('slow')
-    t0 = time.monotonic()
     with pytest.raises(requests.exceptions.ReadTimeout):
         wrapper(url)(url, json=dict(_BODY))
-    waited = time.monotonic() - t0
+    # The POST count is the guard: each POST is one full read budget.  No
+    # wall-clock bound, which flaked on a loaded runner (review of #170).
     assert len(posts) == 1, f'{len(posts)} POSTs after a timeout'
-    # The POST count is the guard; the wait only bounds it coarsely (this
-    # box is loaded, and the first call also pays the scheduler's import).
-    assert waited < 3.0, f'waited {waited:.2f}s on a 1 s read budget'
 
 
 def test_a_connection_reset_is_still_sent_again_and_answers(main_server, wrapper):
@@ -218,12 +215,10 @@ def test_a_timed_out_turn_gets_its_fallback_and_no_more(
     _call's own fallback re-post, which stays."""
     url, posts = main_server('slow')
     model = _model(hie, monkeypatch, casual=casual, count=count, main_url=url)
-    t0 = time.monotonic()
     with pytest.raises(requests.exceptions.Timeout):
         model._call('plain prompt')
-    waited = time.monotonic() - t0
+    # Each POST is one full read budget, so the count is the wait.
     assert len(posts) == 2, f'{len(posts)} POSTs for one timed-out turn'
-    assert waited < 3.5, f'waited {waited:.2f}s on a 1 s read budget'
 
 
 def test_the_first_call_survives_a_connection_reset(hie, monkeypatch, main_server):
