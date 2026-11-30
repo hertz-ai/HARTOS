@@ -128,3 +128,35 @@ def local_agent_prompts(prompts_dir):
             continue
         out.append((fname[:-len('.json')], data))
     return out
+
+
+def agent_account(record):
+    """The account an agent record belongs to: the account that adopted it
+    (``adopted_by``, written by integrations.social.sync_engine.adopt_agent
+    on the desktop owner's word), else the account that built it
+    (``creator_user_id``); '' when it names neither.  An adoption never
+    changes creator_user_id, so who built the agent stays on file.
+
+    The one rule for whose agent this is wherever an agent is listed for an
+    account (GET /prompts) or sent to its central list
+    (sync_engine.resend_unsettled_agents, sync_agent_to_parent)."""
+    record = record or {}
+    return str(record.get('adopted_by') or record.get('creator_user_id') or '')
+
+
+def made_private(prompts_dir, prompt_id):
+    """True when agent ``prompt_id``'s record on this node says its creator
+    made it private (``is_public`` False, written by hart_intelligence_entry
+    _stamp_agent_public from Nunba's create form).  A record that names no
+    choice, a record this node does not hold, or one that cannot be read is
+    not private: it is shared as before.  The one rule wherever an agent is
+    offered beyond its creator (sync_engine._agent_gate)."""
+    if prompt_id in (None, ''):
+        return False
+    try:
+        with open(os.path.join(prompts_dir, f'{prompt_id}.json'),
+                  'r', encoding='utf-8') as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get('is_public') is False

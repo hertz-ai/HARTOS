@@ -125,6 +125,78 @@ def goal_sender(goal_id) -> Optional[Sender]:
         return Sender(goal_id, None, found=False)
 
 
+def browser_mailbox(user_id, named=None) -> tuple:
+    """The mailbox whose own browser profile the running turn may drive
+    (driver.ensure_agent_browser: one Chrome profile per mailbox, so two
+    agents never share a sign-in): ``(address, None)``, or ``(None, (code,
+    problem, fix, retry))`` for the refusal, ``retry`` a core.tool_refusal
+    mode saying whether calling again can help (review of 123078e38, M2).
+
+    Owner 2026-11-24: each agent has its own mailbox, isolated in its own
+    browser.  The rule is the one a goal's email follows, read by the same
+    helpers:
+      * a goal's own turn (_turn_goal_id) drives the profile of the mailbox
+        its config names (goal_sender) and no other; ``named`` may repeat
+        it, never replace it;
+      * any other turn must name the mailbox (``named``), and acts as
+        ``user_id``;
+      * either way only when that account (a goal's creator) may use the
+        mailbox (_may_use_mailbox: the account that connected it, or one
+        this node holds) and has not taken that permission back
+        (_mailbox_permission_withdrawn)."""
+    from core.tool_refusal import (RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT,
+                                   RETRY_NEVER)
+    named = _mailbox_form(named) or None
+    goal_id = _turn_goal_id()
+    if goal_id:
+        sender = goal_sender(goal_id)
+        title = (sender.title or goal_id)[:_TITLE_CAP]
+        if not sender.address:
+            return None, (
+                'goal_has_no_mailbox',
+                f"goal '{title}' names no mailbox: its config has no "
+                f"sender_email, so it has no browser of its own",
+                "The owner adds \"sender_email\" (this goal's own mailbox) to "
+                "the goal's config; until then do this step without the "
+                "browser", RETRY_FINISH_WITHOUT)
+        address, account = _mailbox_form(sender.address), sender.creator
+        if named and named != address:
+            return None, (
+                'not_this_goals_mailbox',
+                f"this turn works for goal '{title}', whose browser is the one "
+                f"of {address}, not of {named}",
+                f"Leave mailbox empty (or give {address}): a goal works only in "
+                f"its own mailbox's browser", RETRY_AFTER_FIX)
+    else:
+        if not named:
+            return None, (
+                'no_mailbox_given',
+                "no mailbox was given, and this turn works for no goal",
+                "Give mailbox: the address whose own browser to use (each "
+                "mailbox has its own browser and its own sign-in)",
+                RETRY_AFTER_FIX)
+        address, account = named, user_id
+    if not _may_use_mailbox(account, address):
+        return None, (
+            'mailbox_not_allowed',
+            f"the browser of {address} is not this turn's to use: the account "
+            f"it acts for did not connect that mailbox",
+            f"Only the account that connected {address}, or this node's owner, "
+            f"works in its browser; use a mailbox this account connected, or "
+            f"ask the owner",
+            # A goal's mailbox is fixed by its config, so no call can help;
+            # a person's turn may name another mailbox (rv_br5 on 9103f437a).
+            RETRY_NEVER if goal_id else RETRY_AFTER_FIX)
+    if _mailbox_permission_withdrawn(account, address):
+        return None, (
+            'mailbox_permission_withdrawn',
+            f"the permission to use {address} was taken back",
+            f"Nothing is done in the browser of {address} until it is allowed "
+            f"again (privacy settings: let agents send from {address})",
+            RETRY_NEVER)
+    return address, None
+
+
 #: The consent a person gives for agents to find people and send outreach
 #: email from their own mailbox (consent_service.CONSENT_TYPES; scope = the
 #: mailbox address).  Only the person's own yes grants it.
@@ -476,9 +548,10 @@ def verify_outgoing_email(to_email: str, subject: str, html: str) -> Optional[Di
     journey's emails: everything that goes through _send_email); the
     node-wide email adapter's chat replies, send_to_channel('email') and
     email_campaign do not, and the template-blank rule is a pattern, not
-    a review: a promo code written in braces ("{SAVE10}") is refused, a
-    blank written "[First Name]" or "%FIRSTNAME%" is not (review of
-    88b6821f2, S5).
+    a review: a promo code written in braces ("{SAVE10}") is refused, and
+    by the owner's rule of 2026-11-23 so are "[First Name]", "[PDF]" and
+    "%FIRSTNAME%", while "[1]" and "[sic]" leave (review of 88b6821f2, S5;
+    review rv_52c3 of 02d098595).
 
     Owner, 16 Nov 2026: "You verify all the outgoing emails on my behalf
     from central."  Checked here, deterministically:
@@ -496,15 +569,35 @@ def verify_outgoing_email(to_email: str, subject: str, html: str) -> Optional[Di
     # subject is plain text and the body HTML, so each is read as what it
     # is (review rv_c0f5: read together as HTML, the subject "Quick
     # question: <your question>" left).  The refusal names the part that
-    # holds the blank (review rv_fc0c).
-    from core.agent_tools import unfilled_text_placeholder
+    # holds the blank (review rv_fc0c).  A body this node cannot read as its
+    # reader's parser does (no lxml, or libxml2 failing on it) is refused,
+    # never sent unchecked (hartos-e1 #1); a blank that reads as code may be
+    # code, whose place is inside <code> (hartos-e1 #5).  The owner's rule
+    # (2026-11-23, "Block them") holds in both parts, whoever sends: a word
+    # in capitals in square brackets, a merge tag, a common field name.  A
+    # body with nothing to read never leaves either (review rv_52c3:
+    # "</pre>", "<p></p>", an image with no alt text).
+    from core.agent_tools import (UnreadableEmail, bracket_looks_like_code,
+                                  unfilled_text_placeholder)
     for part, text, as_html in (('subject', subject, False), ('body', html, True)):
-        blank = unfilled_text_placeholder(text or '', braces=True, as_html=as_html)
+        try:
+            blank = unfilled_text_placeholder(text or '', braces=True, as_html=as_html)
+        except UnreadableEmail as unreadable:
+            return _refused_send(
+                f"this node cannot check the email for blanks: {unreadable}",
+                unreadable.fix, via="verification")
+        if blank == '':
+            return _refused_send(
+                "the email has no text",
+                "Write what the email says to its reader, then send it again. An "
+                "email with nothing to read never leaves.", via="verification")
         if blank:
+            code = (" If this is code, put it inside <code>."
+                    if part == 'body' and bracket_looks_like_code(blank) else "")
             return _refused_send(
                 f"the email's {part} still holds the template blank {blank}",
                 f"Fill in or remove {blank} in the {part}, then send it "
-                f"again. An email with a blank in it never leaves.",
+                f"again. An email with a blank in it never leaves.{code}",
                 via="verification")
     from integrations.channels.registry import normalize_account
     if normalize_account(to_email) in _goal_mailboxes():
