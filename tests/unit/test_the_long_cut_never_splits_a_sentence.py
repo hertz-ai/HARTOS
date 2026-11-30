@@ -10,14 +10,19 @@ sentence came out as two turns, the sentence cut 1.5 s in).
 
 The rule (design F8, reviewed by hartos-91 the same evening): at the
 ceiling the final decode already covers the whole buffer and gives the
-model's kept words with their times.  The cut falls in the middle of the
-longest quiet the model heard (the quiet before the first word counts, the
-quiet after the last means no cut); what comes after the cut is carried in
-front of the next utterance and decoded with it.  One rule, no segment
-boundary, no new constant.  With no word times (an engine that gives none)
-the cut stays at the ceiling, as before.  Everything downstream of the
-final (the voice window, the learner) hears only the final's own audio, so
-carried audio is heard once.
+model's kept words with their times.  The cut falls in the longest quiet
+the model heard (the quiet before the first word counts, the quiet after
+the last means no cut), one pause before the next word; what comes after
+the cut is carried in front of the next utterance and decoded with it.
+One rule, no segment boundary, no new constant.  With no word times (an
+engine that gives none) the cut stays at the ceiling, as before.
+
+Nothing is dropped (rv_36c0 F1 on f97fe325a): the "quiet" is quiet only to
+the recogniser, and may hold a child's sounds it wrote no words for.  The
+final's audio is everything before the cut, the carry everything after,
+so every byte reaches the phonetic model, the voice window and the learner
+exactly once (owner 11-29: "nothing shd be missed neither by phonetic
+model nor by whisper").
 """
 import array
 import json
@@ -31,15 +36,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
-    FINAL, RATE, ROOM, VOICE, _Socket, _audio, _serve)
+    FINAL, RATE, ROOM, SOFT, VOICE, _Socket, _audio, _serve)
 from tests.unit.test_the_model_decides_what_is_speech import _Model, _segment  # noqa: E402
 
 FRAME_BYTES = 4096 * 2
+LEVEL = {'word': VOICE, 'sound': SOFT, 'room': ROOM}
 
 
 def _speech(layout):
-    """PCM for a list of (seconds, 'room' | 'word') pieces."""
-    return b''.join(_audio(s, VOICE if kind == 'word' else ROOM) for s, kind in layout)
+    """PCM for a list of (seconds, 'room' | 'sound' | 'word') pieces; a
+    'sound' is louder than the room and is a word only to a model that
+    keeps words that soft (TheRealAnswerPath, word_level)."""
+    return b''.join(_audio(s, LEVEL[kind]) for s, kind in layout)
 
 
 def _frames_of(pcm):
@@ -158,34 +166,36 @@ class EverythingAfterTheFinalHearsItsOwnAudio(unittest.TestCase):
 
 class TheRuleItself(unittest.TestCase):
 
-    # (where the words sent end, where the words carried start, words sent).
-    # The cut ends a final the way a pause ends one: each side keeps the
-    # quiet a pause final keeps (STREAM_PAUSE_SECONDS), or half the quiet if
-    # that is shorter, and only the rest is dropped.  Cut at the words' own
-    # times, the recogniser lost the last word in 7 of 20 real recordings
-    # (rv_85b8 follow-up, design_1130/cut_truth_result.json); halving a long
-    # room instead carried it again and again (review rv_85b8 N1).
+    # (where the carry starts, words sent).  The final is everything before
+    # that point and the carry everything after it: nothing is dropped,
+    # because the quiet is quiet only to the recogniser (rv_36c0 F1).  The
+    # carry starts the way an utterance after a pause starts, one pause
+    # (STREAM_PAUSE_SECONDS) before its first word, or half the quiet if
+    # that is shorter.  Carried from the next word's own time, the
+    # recogniser read 15 of 20 real recordings right, one pause before it
+    # 16/20 (design_1130/cut_truth_result.json); halving a long room
+    # instead carried it again and again (review rv_85b8 N1).
 
     def test_a_quiet_shorter_than_two_pauses_is_split_down_the_middle(self):
         words = [[0.5, 1.0, ' a'], [1.1, 1.6, ' b'], [3.0, 3.5, ' c'], [3.6, 4.0, ' d']]
-        self.assertEqual(wt._cut_at_longest_quiet(words, 4.2), (2.3, 2.3, 2))
+        self.assertEqual(wt._cut_at_longest_quiet(words, 4.2), (2.3, 2))
 
-    def test_a_long_quiet_keeps_one_pause_on_each_side_and_drops_the_rest(self):
+    def test_a_long_quiet_stays_with_the_final_but_one_pause(self):
         pause = wt.STREAM_PAUSE_SECONDS
         words = [[0.5, 1.0, ' a'], [4.0, 4.5, ' b']]
         self.assertEqual(wt._cut_at_longest_quiet(words, 5.0),
-                         (round(1.0 + pause, 2), round(4.0 - pause, 2), 1))
+                         (round(4.0 - pause, 2), 1))
 
-    def test_the_quiet_before_the_first_word_counts_and_keeps_one_pause(self):
+    def test_the_quiet_before_the_first_word_counts_and_the_carry_keeps_one_pause(self):
         pause = wt.STREAM_PAUSE_SECONDS
         words = [[58.5, 59.3, ' a'], [59.5, 60.0, ' b']]
         self.assertEqual(wt._cut_at_longest_quiet(words, 60.2),
-                         (round(pause, 2), round(58.5 - pause, 2), 0))
+                         (round(58.5 - pause, 2), 0))
 
     def test_audio_carried_once_is_never_carried_again(self):
         words = [[0.0, 1.0, ' a'], [1.2, 2.0, ' b'], [2.5, 3.0, ' c'], [3.05, 4.0, ' d']]
         self.assertEqual(wt._cut_at_longest_quiet(words, 4.0, not_before_s=1.5),
-                         (2.25, 2.25, 2))
+                         (2.25, 2))
         self.assertIsNone(wt._cut_at_longest_quiet(words, 4.0, not_before_s=3.5))
 
     def test_the_carry_never_starts_inside_audio_already_carried(self):
@@ -194,7 +204,7 @@ class TheRuleItself(unittest.TestCase):
         # carried once, so the carry starts where that audio ended.
         words = [[0.0, 1.0, ' a'], [4.0, 5.0, ' b'], [5.1, 6.0, ' c']]
         self.assertEqual(wt._cut_at_longest_quiet(words, 6.0, not_before_s=3.5),
-                         (2.0, 3.5, 1))
+                         (3.5, 1))
 
     def test_the_longest_quiet_after_the_last_word_means_no_cut(self):
         words = [[0.2, 1.0, ' a'], [1.1, 2.0, ' b']]
@@ -250,7 +260,12 @@ class TheRealAnswerPath(unittest.TestCase):
     ceiling's decode runs (rv_85b8 m1: the first tests replaced that reader
     and handed over all audio before any decode answered)."""
 
-    def _run(self, layout, path='/'):
+    def _run(self, layout, path='/', word_level=200, phones=False):
+        # ``word_level``: the softest sound the stand-in recogniser writes a
+        # word for.  ``phones``: whether the person's agent works on speech,
+        # so a final with no words still goes to the phonetic model and the
+        # voice window (_phones_wanted; fixed here, never read off the
+        # machine that runs the test).
         decodes = []
 
         class _Reading:
@@ -263,9 +278,9 @@ class TheRealAnswerPath(unittest.TestCase):
                 pcm.frombytes(data[:len(data) - (len(data) % 2)])
                 words, start = [], None
                 for i, v in enumerate(pcm):
-                    if abs(v) >= 200 and start is None:
+                    if abs(v) >= word_level and start is None:
                         start = i
-                    elif abs(v) < 200 and start is not None:
+                    elif abs(v) < word_level and start is not None:
                         words.append((start / RATE, i / RATE))
                         start = None
                 if start is not None:
@@ -291,9 +306,14 @@ class TheRealAnswerPath(unittest.TestCase):
                 mock.patch.object(wt, '_decode_on_faster_whisper',
                                   lambda size, decode: decode(model)), \
                 mock.patch.object(wt, '_maybe_ingest_audio_sensor'), \
+                mock.patch.object(wt, '_phones_wanted', lambda user_id: phones), \
                 mock.patch.object(wt, '_hear_voice',
-                                  lambda user_id, pcm, words: heard.append(len(pcm))):
+                                  lambda user_id, pcm, words: heard.append((len(pcm), words))):
             _serve(socket)
+            # Each final's audio is handed over on an executor thread nobody
+            # waits for; give the last hand-off its moment.
+            import time
+            time.sleep(0.2)
         return socket, decodes, heard
 
     def test_a_quiet_room_then_unbroken_talk_is_not_decoded_over_and_over(self):
@@ -321,17 +341,32 @@ class TheRealAnswerPath(unittest.TestCase):
         # the new talk after it is unbroken.  Cutting in the carried front
         # would send words twice or lose the ones between that quiet and the
         # front's end; the cut is chosen after the front, so every word ends
-        # up in exactly one final.
+        # up in exactly one final.  The talk runs long enough for that
+        # second ceiling to happen (rv_36c0 F2: with 60 words it never did,
+        # and the test guarded nothing).
         layout = [(0.5, 'room'), *_words(40, 0.5, 0.1), (6.0, 'room'),
                   *_words(20, 0.5, 0.1), (3.0, 'room'),
-                  *_words(60, 0.5, 0.04), (0.3, 'room')]
-        socket, _, _ = self._run(layout)
+                  *_words(120, 0.5, 0.04), (0.3, 'room')]
+        cuts = []
+        real_cut = wt._cut_at_longest_quiet
+
+        def _cut(words, duration_s, not_before_s=0.0):
+            cut = real_cut(words, duration_s, not_before_s=not_before_s)
+            cuts.append((not_before_s, cut))
+            return cut
+        with mock.patch.object(wt, '_cut_at_longest_quiet', _cut):
+            socket, _, _ = self._run(layout)
+        fronted = [(nb, cut) for nb, cut in cuts if nb > 0]
+        self.assertTrue(fronted, 'no ceiling with a carried front: %s' % cuts)
+        for nb, cut in fronted:
+            self.assertIsNotNone(cut, cuts)
+            self.assertGreaterEqual(cut[0], nb, cuts)
         counts = [len(f.split()) for f in socket.finals()]
-        self.assertEqual(sum(counts), 120, counts)
+        self.assertEqual(sum(counts), 180, counts)
         self.assertEqual(counts[0], 40, counts)
         self.assertGreater(counts[1], 20, counts)
 
-    def test_only_one_pause_of_the_room_before_a_sentence_reaches_the_voice_window(self):
+    def test_only_one_pause_of_the_room_before_a_sentence_reaches_its_final(self):
         layout = [(58.5, 'room'), *_words(3, 0.8, 0.2), (1.0, 'room')]
         socket, _, heard = self._run(layout, path='/?user_id=42')
         self.assertEqual(socket.finals(), ['w w w'])
@@ -339,7 +374,33 @@ class TheRealAnswerPath(unittest.TestCase):
         # before it and the pause that ended it after: never half the room.
         words_s = 3 * 0.8 + 2 * 0.2
         bound = len(_audio(words_s + 2 * wt.STREAM_PAUSE_SECONDS + 0.1, ROOM))
-        self.assertLessEqual(max(heard), bound, heard)
+        said = [n for n, words in heard if words]
+        self.assertEqual(len(said), 1, heard)
+        self.assertLessEqual(said[0], bound, heard)
+
+    def test_sounds_the_recogniser_wrote_no_words_for_are_never_dropped(self):
+        # rv_36c0 F1 (probe_f97_babble_dbg): a child's sounds with no words
+        # for most of a minute, then anyone speaks across the ceiling.  No
+        # interim words means no pause final, so the buffer runs to the
+        # ceiling, and the longest "quiet" the recogniser heard is the
+        # babble.  f97fe325a kept one pause of it and dropped 56.6 s.  Every
+        # byte now reaches the phonetic model and the voice window once: the
+        # babble as a final with no words, the sentence as its own final.
+        layout = [(0.5, 'room')]
+        for _ in range(83):
+            layout += [(0.4, 'sound'), (0.3, 'room')]
+        layout += [*_words(3, 0.8, 0.2), (1.0, 'room')]
+        total = len(_speech(layout))
+        socket, _, heard = self._run(layout, path='/?user_id=42',
+                                     word_level=VOICE, phones=True)
+        self.assertEqual(socket.finals(), ['w w w'])
+        self.assertEqual(sum(n for n, _ in heard), total, heard)
+        # The babble went downstream as what it is, sounds with no words,
+        # all of it but the pause that leads the sentence.
+        babble_end_s = 0.5 + 83 * 0.7
+        unsaid = [n for n, words in heard if not words]
+        self.assertGreaterEqual(
+            max(unsaid), len(_audio(babble_end_s - wt.STREAM_PAUSE_SECONDS - 0.05, ROOM)), heard)
 
 
 class _Paced(_Socket):
