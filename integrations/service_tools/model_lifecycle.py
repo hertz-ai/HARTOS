@@ -1144,26 +1144,51 @@ class ModelLifecycleManager:
 
     # ── Load/Unload/Offload operations ────────────────────────
 
-    def _do_unload(self, tool_name: str):
+    @staticmethod
+    def _loader_says_live(loader, entry) -> bool:
+        """The loader's own live probe (ModelLoader.is_loaded); a probe that fails is not live."""
+        try:
+            return getattr(loader, 'is_loaded', lambda _e: False)(entry) is True
+        except Exception as e:
+            logger.debug(f"Lifecycle: is_loaded probe failed for {getattr(entry, 'id', entry)}: {e}")
+            return False
+
+    def _do_unload(self, tool_name: str) -> bool:
         """Unload a model via RuntimeToolManager, or through the orchestrator
         when it is a row of a loader HARTOS owns (model_orchestrator.
         HARTOS_LOADERS, which stamp their own use): that loader stops what it
         started, where stop_tool knows only runtime tools and, for such a
         row, stopped nothing and only marked the record unloaded (design 1125
-        M1).  Every other loader's row still goes to stop_tool: through its
-        loader, Nunba's STT row stopped Whisper (review of 5ecf725e8)."""
+        M1).  A loader also gets a row whose unload stops exactly that row
+        (ModelLoader.unload_stops_only_this_row: the caption server's row,
+        design 1125 M5).  Every other loader's row still goes to stop_tool:
+        through its loader, Nunba's STT row stopped Whisper (review of 5ecf725e8).
+
+        Returns False only when such a row is still running after its loader's
+        stop: its record is then left as it was, so nothing reads a running
+        model as gone.  Otherwise True (before 2026-11-30 it answered nothing)."""
         try:
             from . import model_orchestrator
             # The live orchestrator only: with none in this process no loader
             # is registered, and none is built from here.
             orch = getattr(model_orchestrator, '_orchestrator_instance', None)
             entry = orch._catalog.get(tool_name) if orch is not None else None
-            if (entry is not None and entry.model_type in model_orchestrator.HARTOS_LOADERS
-                    and entry.model_type in orch._loaders):
-                orch.unload(tool_name)
+            loader = orch._loaders.get(entry.model_type) if entry is not None else None
+            if loader is not None and (
+                    entry.model_type in model_orchestrator.HARTOS_LOADERS
+                    or getattr(loader, 'unload_stops_only_this_row', lambda _e: False)(entry) is True):
+                # orch.unload answers False both when the loader's stop could not act (the row
+                # stays loaded) and when the catalog had the row unloaded already; a server
+                # started around the orchestrator may still serve then, so the loader's own
+                # probe decides.  Read after the call: a concurrent unload may have stopped it.
+                if not orch.unload(tool_name) and (
+                        getattr(entry, 'loaded', False) or self._loader_says_live(loader, entry)):
+                    logger.warning(f"Lifecycle: '{tool_name}' is still running after its "
+                                   f"loader's stop; its record is left as it was")
+                    return False
                 self._on_tool_stopped(tool_name)
                 logger.info(f"Lifecycle: unloaded '{tool_name}' through its loader")
-                return
+                return True
         except Exception as e:
             logger.warning(f"Lifecycle: unloading '{tool_name}' through its loader "
                            f"failed, stopping it as a runtime tool: {e}")
@@ -1174,6 +1199,7 @@ class ModelLifecycleManager:
             logger.info(f"Lifecycle: unloaded '{tool_name}'")
         except Exception as e:
             logger.debug(f"Lifecycle unload error for {tool_name}: {e}")
+        return True
 
     def _do_offload_to_cpu(self, tool_name: str) -> bool:
         """Migrate a GPU model to CPU."""
@@ -2250,7 +2276,8 @@ class ModelLifecycleManager:
         Called by orchestrator when a model can't fit alongside current loads.
         The evicted model is queued for restoration when the new model idles.
 
-        Returns True if swap was initiated, False if nothing can be evicted.
+        Returns True if swap was initiated, False if nothing can be evicted or
+        the model it picked is still running after its stop.
         """
         with self._lock:
             # Find eviction candidate: lowest priority, non-ACTIVE GPU model
@@ -2285,15 +2312,25 @@ class ModelLifecycleManager:
         logger.info(f"Swap: evicting '{evicted}' to make room for '{needed_model}'")
 
         # Record in swap queue BEFORE eviction
-        self._swap_queue.append({
+        queued = {
             'name': evicted,
             'device': 'gpu',
             'evicted_for': needed_model,
             'timestamp': time.time(),
-        })
+        }
+        self._swap_queue.append(queued)
 
-        # Evict
-        self._do_unload(evicted)
+        # Evict.  A loader that could not stop it (still running) freed nothing:
+        # no swap, so the caller does not load beside it (design 1125 M5).
+        # Only an explicit False is a failed stop: None (an override or stub that answers nothing)
+        # is taken as stopped, as before - the same reading as ModelLoader.unload's contract.
+        if self._do_unload(evicted) is False:
+            try:
+                self._swap_queue.remove(queued)
+            except ValueError:
+                logger.debug(f"Swap queue: the entry for '{evicted}' was already gone")
+            logger.warning(f"Swap for {needed_model} failed: '{evicted}' is still running")
+            return False
 
         self._emit_event('model.swapped', {
             'evicted': evicted,

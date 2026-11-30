@@ -64,6 +64,16 @@ class ModelLoader:
         logged and taken as stopped (review rv_capro of 1e14d8139)."""
         pass
 
+    def unload_stops_only_this_row(self, entry: ModelEntry) -> bool:
+        """True when unload(entry) stops exactly this row's process and nothing else.
+
+        The lifecycle (model_lifecycle._do_unload) unloads a row through its loader only then, or
+        when the loader is one HARTOS owns (HARTOS_LOADERS); every other row goes to
+        runtime_tool_manager.stop_tool.  Default False: Nunba's STT loader stops all of Whisper
+        (review of 5ecf725e8).  Nunba's VLMLoader answers True for the caption server's row, whose
+        unload stops that server on its port, so a swap of that row frees its VRAM (design 1125 M5)."""
+        return False
+
     def download(self, entry: ModelEntry) -> bool:
         """Download model files. Return True if successful."""
         return False

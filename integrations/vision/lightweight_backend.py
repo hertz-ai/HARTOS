@@ -1376,12 +1376,16 @@ class Qwen08BBackend(VisionBackend):
             img.save(buf, 'JPEG', quality=40)
             b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
 
+            from core.constants import LLM_THINKING_OFF_KWARGS
             resp = pooled_post(
                 self.completions_url(),
                 json={
                     'model': 'local',
                     'max_tokens': 100,
                     'temperature': 0.1,
+                    # Thinking off, as _vision_complete asks: a hybrid model otherwise spends the 100 tokens
+                    # in reasoning_content and answers '' (the 0.8B did on the CPU, 2026-11-30 D8d).
+                    'chat_template_kwargs': dict(LLM_THINKING_OFF_KWARGS),
                     'messages': [{
                         'role': 'user',
                         'content': [
@@ -1690,8 +1694,11 @@ def populate_vlm_catalog(catalog) -> int:
     #       no idle sweep or pressure eviction takes it, only an explicit swap target.
     #   vram_gb - the measured process, so a fit sum about it is true.
     # gpu_yields_to ['video_gen'] (the face's load pauses it on a GPU too small for both) is NOT
-    # set yet: until the lifecycle unloads this row through its loader, a swap of it would stop
-    # nothing and still tell the person it was paused (design face_pauses_captions_on_8gb, M5).
+    # set yet.  The lifecycle now unloads this row through its loader (design M5(a)), so a swap
+    # really stops it, but the swap cannot give it back (the restore restarts runtime tools
+    # only and has no entry for this row; the queue never matches the face to its record:
+    # M5(b)-(d)), and the screen/camera caption loop starts it again around the orchestrator
+    # (M3, M7).  Set it only with those (design face_pauses_captions_on_8gb).
     owned = {
         'vlm-qwen08b': {'pinned': True, 'vram_gb': 1.3},
     }
