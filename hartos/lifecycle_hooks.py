@@ -4434,13 +4434,15 @@ def tool_result_is_action_work(user_prompt: str, action_id: int,
         return False
 
 
-def send_result_is_action_work(user_prompt: str, action_id: int) -> bool:
-    """Whether a step that names no tool has had its send to its person come
-    back, so CREATE's speaker selector hands it to the StatusVerifier as it
-    hands a tool step's own work (tool_result_is_action_work): the question
-    the step put to its person (step_open_question; the verifier then holds
-    the step for the answer) or the send that put its output in front of the
-    person (user_output_receipt).  A step that names a tool goes on to that
+def send_result_is_action_work(user_prompt: str, action_id: int,
+                               at_its_result: bool = False) -> bool:
+    """Whether a step that names no tool, or names only the send, has had its
+    send to its person come back, so CREATE's speaker selector hands it to
+    the StatusVerifier as it hands a tool step's own work
+    (tool_result_is_action_work): the question the step put to its person
+    (step_open_question; the verifier then holds the step for the answer) or
+    the send that put its output in front of the person
+    (user_output_receipt).  A step that names another tool goes on to that
     tool's work, whose result is judged as before; a send there is not its
     work (send_is_ask counts an undeclared send as a question, so judging
     it would hold the step before its tool ran).
@@ -4450,9 +4452,24 @@ def send_result_is_action_work(user_prompt: str, action_id: int) -> bool:
     Assistant, which wrote "@user I've sent a warm welcome message ...";
     '@User' ended the round with the step still open, the pending loop
     posted the step again, and the person got the same greeting three times
-    in 14 s.  Never raises: it sits on the speaker-selection path."""
+    in 14 s.
+
+    ``at_its_result``: asked when a tool result comes back, not when the
+    Assistant turns to the person.  Only a step whose named tool is the send
+    is judged then: its send is its own work, and a question in it waits for
+    the person.  A no-tool step is not (False): its "Let me check that" may
+    come before the search or page read it goes on to (review of e15546f92).
+    Live 2026-11-30 06:24 IST, agent 361 "Tamil Speech Practice" action 1
+    ("send_message_to_user: Display one simple Tamil word ... and ask the
+    child to say it."): the question came back to the Assistant, which
+    praised an attempt the child never made and went on to the next word:
+    ten sends in 49 s before attempt 2's verifier held the step.  Never
+    raises: it sits on the speaker-selection path."""
     try:
-        if _tools_this_action_names(user_prompt, action_id)[1]:
+        named = _tools_this_action_names(user_prompt, action_id)[1]
+        if any(not tool_name_in(name, (SEND_TOOL,)) for name in named):
+            return False
+        if at_its_result and not named:
             return False
         if step_open_question(user_prompt, action_id) is not None:
             return True
