@@ -6255,8 +6255,8 @@ def _reuse_sending_message_words(user_prompt, messages, sent):
     logged.  Words that hold the send's whole text and more are an answer the
     send delivered in part.  Words that narrate the call ("Let me send a
     proper message to the user instead:") do not hold its text: in the 29-30
-    Nov outbound logs, of 35 to 37 distinct messages with words and a send
-    (by how they are counted), exactly one holds its send, the story.
+    Nov outbound logs, of 37 to 40 messages or sends that carry words (by how
+    they are counted; rv_d3ef), exactly one holds its send, the story.
 
     A narration that quotes its send in full ("I will now send the child
     this praise: <the send>") also holds it, and is then the reply: none in those
@@ -6285,6 +6285,24 @@ def _reuse_sending_message_words(user_prompt, messages, sent):
                 return (words.strip()
                         if piece in whole and len(whole) > len(piece) else None)
     return None
+
+
+def _reuse_send_reply_text(user_prompt, messages, sent):
+    """What the person gets as the reply when this turn's newest delivered
+    send is ``sent``: the words of the message that made it, when the send
+    carried only a piece of them (_reuse_sending_message_words) and the
+    answer rules take them (_reuse_message_is_user_answer); else the send.
+
+    The one rule for both places that reply with a send: the synthesis
+    gate's _reply_with_the_send and the finaliser's own send fallback in
+    get_agent_response.  Refused words (a seat's name, an agent mention)
+    leave the send the reply (rv_96a5 F1); a turn whose step gave up and
+    whose steered round wrote nothing gets the words too (rv_96a5 F4)."""
+    words = _reuse_sending_message_words(user_prompt, messages, sent)
+    if words and _reuse_message_is_user_answer(
+            {'content': words, 'name': 'Assistant', 'role': 'assistant'}):
+        return words
+    return sent
 
 
 def _reuse_card_question(messages, call_id, body, closed_asks):
@@ -7103,16 +7121,10 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                 return False
             # The send may have carried only a piece of the words its own
             # message wrote (the Story Weaver story, 30 Nov): then those
-            # words are the reply, since the rest never reached the person.
-            # Only words the answer rules take: refused words (a seat's
-            # name, an agent mention) leave the send the reply, as before,
-            # never a lost send and an extra round (rv_96a5, F1).
-            _words = _reuse_sending_message_words(user_prompt, _msgs, _sent)
-            if _words and not _reuse_message_is_user_answer(
-                    {'content': _words, 'name': 'Assistant',
-                     'role': 'assistant'}):
-                _words = None
-            _text = _words or _sent
+            # words are the reply, since the rest never reached the person
+            # (_reuse_send_reply_text, the one rule).
+            _text = _reuse_send_reply_text(user_prompt, _msgs, _sent)
+            _words = _text != _sent
             _reply = {'content': _text, 'name': 'Assistant',
                       'role': 'assistant'}
             if not _reuse_message_is_user_answer(_reply):
@@ -9100,13 +9112,20 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
             else:
                 _sent = _reuse_turn_delivered_send(user_prompt, _msgs)
                 if _sent is not None:
+                    # The synthesis gate's rule (rv_96a5 F4): a send that
+                    # carried only a piece of its message's words replies
+                    # with the words.
+                    _reply_text = _reuse_send_reply_text(user_prompt, _msgs, _sent)
+                    _which = ("the words of the message whose send carried "
+                              "only a piece of them" if _reply_text != _sent
+                              else "the newest of them")
                     current_app.logger.info(
                         f"[SYNTHESIS] tail is not an answer "
                         f"({str((last_message or {}).get('name') or '?')}); "
                         f"this turn's words reached the person through the "
-                        f"send tool, delivering the newest of them "
-                        f"(session: {user_prompt}, head={_sent[:120]!r})")
-                    return _sent
+                        f"send tool, delivering {_which} "
+                        f"(session: {user_prompt}, head={_reply_text[:120]!r})")
+                    return _reply_text
                 current_app.logger.info(
                     f"[SYNTHESIS] tail is not an answer "
                     f"({str((last_message or {}).get('name') or '?')}) and "

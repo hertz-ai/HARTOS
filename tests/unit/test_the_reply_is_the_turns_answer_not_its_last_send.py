@@ -400,8 +400,8 @@ class TestAFinishedTurnRepliesWithItsNewestSend:
 # person through the send tool and every step it ran finished" made that line
 # the reply; the person never got the story.  The next turn (346de66d) also
 # delivered one closing line; its message's words were not logged.  In the
-# 29-30 Nov outbound logs, of 35 to 37 distinct Assistant messages with words
-# and a send (by how they are counted), the others narrate the call ("Let me
+# 29-30 Nov outbound logs, of 37 to 40 Assistant messages or sends that carry
+# words (by how they are counted; rv_d3ef), the others narrate the call ("Let me
 # send a proper message to the user instead:") and do not hold the send's
 # text; the story is the only one that does.
 STORY_SEND = "Goodnight, brave Little Turtle and you too."
@@ -437,7 +437,7 @@ class TestASendThatCarriedAPieceOfItsMessagesWords:
         assert _reply(rr, chat) == STORY_WORDS, _reply(rr, chat)
 
     def test_words_that_narrate_the_send_stay_out(self, rr, monkeypatch):
-        """The 35 measured shapes: the send carries the answer."""
+        """The measured narration shapes: the send carries the answer."""
         chat, _seat = self._finished(rr, monkeypatch, [
             _send_with_words('c1', ANSWER, SEND_NOTE), _receipt('c1')])
         assert _reply(rr, chat) == ANSWER, _reply(rr, chat)
@@ -600,6 +600,35 @@ class TestTheFinaliserRepliesWithTheNewestSend:
                     'message': 'story sent'})}]
         reply, steers = self._turn(rr, monkeypatch, [rnd], state='completed')
         assert reply == STORY_WORDS, (reply, steers)
+
+    def test_a_story_whose_step_gave_up_still_reaches_the_person(
+            self, rr, monkeypatch):
+        """rv_96a5 F4 (its probe E5): the message wrote the story and sent
+        only its last line, the step gave up and the steered round wrote
+        nothing.  The finaliser's own send fallback replies with the story,
+        by the rule the synthesis gate uses; before, the last line only."""
+        story = _words(STORY_WORDS, tool_calls=[{
+            'id': 'c1', 'type': 'function', 'function': {
+                'name': 'send_message_to_user',
+                'arguments': json.dumps({'text': STORY_SEND,
+                                         'expects_reply': False})}}])
+        reply, steers = self._turn(rr, monkeypatch,
+                                   [[story, _receipt('c1', _F_REQ), _PENDING]])
+        assert steers, 'the incomplete steer ran'
+        assert reply == STORY_WORDS, (reply, steers)
+
+    def test_refused_words_of_a_gave_up_step_keep_the_send(self, rr, monkeypatch):
+        """The same, with words the answer rules refuse (a seat's name): the
+        send stays the reply, as before."""
+        story = _words(STORY_WORDS + "\n\nStatusVerifier, the story has been sent.",
+                       tool_calls=[{
+                           'id': 'c1', 'type': 'function', 'function': {
+                               'name': 'send_message_to_user',
+                               'arguments': json.dumps({'text': STORY_SEND,
+                                                        'expects_reply': False})}}])
+        reply, steers = self._turn(rr, monkeypatch,
+                                   [[story, _receipt('c1', _F_REQ), _PENDING]])
+        assert reply == STORY_SEND, (reply, steers)
 
     def test_a_turn_that_gave_up_replies_with_its_failure_note(self, rr, monkeypatch):
         """fa (MF1): a longer progress note, then "Sorry, the order lookup
