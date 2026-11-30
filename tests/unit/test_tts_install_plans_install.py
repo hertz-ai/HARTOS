@@ -72,13 +72,35 @@ class TestNeuttsAir:
 
 
 class TestXttsV2:
+    """Measured with real speech, not only imports: torch 2.15 needs
+    torchcodec, whose FFmpeg shared DLLs a Windows user lacks (cloning
+    failed on the reference clip); transformers 5.24 failed generation."""
+
     def test_torch_and_torchaudio_come_before_coqui_tts(self):
         names = [r.name for r in _reqs('xtts_v2')]
         assert names.index('torch') < names.index('coqui-tts')
         assert names.index('torchaudio') < names.index('coqui-tts')
 
-    def test_coqui_tts_takes_its_codec_extra(self):
-        assert _by_name('xtts_v2')['coqui-tts'].extras == {'codec'}
+    @pytest.mark.parametrize('name', ['torch', 'torchaudio'])
+    def test_torch_is_held_below_29(self, name):
+        spec = _by_name('xtts_v2')[name].specifier
+        assert '2.8.0' in spec
+        assert '2.9.0' not in spec
+
+    def test_no_torchcodec_extra(self):
+        assert _by_name('xtts_v2')['coqui-tts'].extras == set()
+
+    def test_transformers_is_held_below_5_before_coqui_tts(self):
+        spec = _by_name('xtts_v2')['transformers'].specifier
+        assert '4.57.6' in spec
+        assert '5.0.0' not in spec
+        names = [r.name for r in _reqs('xtts_v2')]
+        assert names.index('transformers') < names.index('coqui-tts')
+
+    def test_no_huggingface_hub_ceiling_below_coqui_tts_floor(self):
+        # coqui-tts 0.28 requires huggingface-hub>=0.36.
+        hub = _by_name('xtts_v2').get('huggingface-hub') or _by_name('xtts_v2').get('huggingface_hub')
+        assert hub is None or '0.36.0' in hub.specifier
 
     def test_six_is_installed(self):
         assert 'six' in _by_name('xtts_v2')

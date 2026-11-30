@@ -664,18 +664,30 @@ ENGINE_REGISTRY: Dict[str, TTSEngineSpec] = {
         tool_worker_attr='_tool',
         required_package='TTS',           # `from TTS.api import TTS`
         # Measured 2026-11-29 (installed app's python-embed 3.12, Windows,
-        # Nunba's install_into_venv into a scratch venv): coqui-tts 0.28.0
-        # does not depend on torch, so the venv had none ("Coqui TTS
-        # requires the PyTorch and Torchaudio libraries"); from PyTorch 2.9
-        # it also needs torchcodec (its `codec` extra); and TTS.api imports
-        # `six`, which nothing declares.  With this plan `from TTS.api
-        # import TTS` and the Xtts model import.  Speech synthesis not yet
-        # run with it.
+        # Nunba's install_into_venv into a scratch venv, then speech through
+        # xtts_tool._load/_synthesize, transcribed back with faster-whisper):
+        # - coqui-tts 0.28.0 does not depend on torch, so the venv had none
+        #   ("Coqui TTS requires the PyTorch and Torchaudio libraries").
+        # - With torch 2.15 it needs torchcodec (its `codec` extra), and
+        #   torchcodec needs FFmpeg's SHARED DLLs, which a Windows user does
+        #   not have: voice cloning failed reading the reference clip
+        #   ("Could not load libtorchcodec").  Below 2.9 torchaudio reads it
+        #   through soundfile, so torch / torchaudio are held < 2.9.
+        # - coqui-tts asks for transformers>=4.57 with no ceiling; with 5.24
+        #   generation failed ("'NoneType' object has no attribute
+        #   'get_seq_length'"), so transformers is held < 5, BEFORE
+        #   coqui-tts (each entry is its own pip run, so a later entry would
+        #   otherwise pull 5.x back in).
+        # - TTS.api imports `six`, which nothing declares.
+        # - No _HF_HUB_PIN: coqui-tts requires huggingface-hub>=0.36, so the
+        #   pin's <0.29 only contradicted it.
+        # With this plan: torch 2.8.0+cpu, transformers 4.57.6; English and
+        # Hindi spoken and transcribed back close to the input.
         pip_install_plan=(
-            _HF_HUB_PIN,
-            'torch',
-            'torchaudio',
-            'coqui-tts[codec]',           # idiap-maintained 2026 fork on PyPI;
+            'torch<2.9',
+            'torchaudio<2.9',
+            'transformers>=4.57,<5',
+            'coqui-tts',                  # idiap-maintained 2026 fork on PyPI;
                                           # ships `from TTS.api import TTS` so
                                           # the import path is stable.
             'six',
