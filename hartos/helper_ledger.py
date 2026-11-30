@@ -263,8 +263,9 @@ def order_with_results(head, tail, ledger, flow_actions, action_id, user_id=None
     When not even the results' lines with every receipt reduced to its
     pointer fit, the order is ``head`` + ``tail`` unchanged: the trim would
     pay for any of it with the system prompt.  For a hosted model (no
-    window is read here, and its calls are never trimmed) each receipt
-    keeps the memory rows' bound, MEMORY_ITEM_MAX_CHARS.
+    window is read here, and its calls are never trimmed) the receipts
+    together keep the memory rows' one bound, MEMORY_ITEM_MAX_CHARS,
+    shared the same way.
 
     SECOND READER, TEMPORARY.  This walks the ledger's ``action_<id>`` tasks
     itself, beside SmartLedger.get_context_for_task, which returns the same
@@ -324,13 +325,19 @@ def order_with_results(head, tail, ledger, flow_actions, action_id, user_id=None
 
     shown = [r for r in receipts if r is not None]
     room = _order_room(seats)
-    if room is None:
-        from core.constants import MEMORY_ITEM_MAX_CHARS
-        return _placed([r if len(r) <= MEMORY_ITEM_MAX_CHARS
-                        else r[:max(0, MEMORY_ITEM_MAX_CHARS - len(_mark(r)))] + _mark(r)
-                        for r in shown])
-    from core.llm_outbound_logger import elided_pointer
     from core.token_utils import count_tokens_for_text, fit_texts_to_token_budget
+    if room is None:
+        # Hosted: no window is read, so the whole results section keeps the
+        # memory rows' one bound, MEMORY_ITEM_MAX_CHARS, in the tokens those
+        # characters of these very receipts cost, shared by the same splitter
+        # as a local room.  Not one bound per receipt: every CREATE order
+        # repeats all earlier receipts, and per-receipt bounds grew with the
+        # square of the flow (review of eeaab34c8, F1: 224,355 characters,
+        # ~136K tokens, at action 15 on central's paid model).
+        from core.constants import MEMORY_ITEM_MAX_CHARS
+        bound = count_tokens_for_text(''.join(shown)[:MEMORY_ITEM_MAX_CHARS])
+        return _placed(fit_texts_to_token_budget(shown, bound, mark=_mark))
+    from core.llm_outbound_logger import elided_pointer
     # The least the results can cost: every receipt that is longer than its
     # pointer reduced to a pointer of the same length (nothing saved yet).
     least = [elided_pointer('0' * 12, len(r), _RECEIPT_KIND)

@@ -112,6 +112,10 @@ def order(monkeypatch):
     import hartos.lifecycle_hooks as lh
     monkeypatch.setenv('HEVOLVE_LLAMA_CTX_SIZE', '12288')
     monkeypatch.setenv('HEVOLVE_LLAMA_SLOTS', '1')
+    # The local server is the fixture's 127.0.0.1:8080, whatever this machine
+    # has running or its HEVOLVE_LOCAL_LLM_URL says (review of eeaab34c8, F2:
+    # with the live ports dead, the seat read as hosted and 19 tests failed).
+    monkeypatch.setattr(lol, '_target_ports', lambda: {8080})
     monkeypatch.setattr(hh, 'get_llm_config', lambda *a, **k: {'config_list': LOCAL})
     seat = SimpleNamespace(system_message='You are News Channel.',
                            llm_config={'config_list': LOCAL, 'max_tokens': 2048})
@@ -321,6 +325,36 @@ def test_a_hosted_model_keeps_each_receipt_to_the_memory_item_bound(order):
     line = next(ln for ln in part.splitlines() if ln.startswith('Action 1'))
     assert len(line) < MEMORY_ITEM_MAX_CHARS + 200
     assert len(order.lol.parse_elided_pointers(line)) == 1
+
+
+def test_a_hosted_model_bounds_the_whole_results_section_not_each_receipt(order):
+    """Review of eeaab34c8, F1: on a hosted model each receipt was cut to
+    MEMORY_ITEM_MAX_CHARS but their sum was not, and every CREATE order
+    repeats all earlier receipts, so the cost grew with the square of the
+    flow: action 15 of a long flow carried 14 receipts, 224,355 characters
+    (~136K tokens) on central's paid model.  The whole section now keeps the
+    one bound, shared by the same splitter as a local room, every cut
+    receipt pointing to its whole."""
+    order.room['tokens'] = None
+    flow = [(i, f'Step {i}: gather part {i}', []) for i in range(1, 16)]
+    done = {i: f'part {i} ' + ' '.join(f'finding {i}.{j}' for j in range(1800))
+            for i in range(1, 15)}
+    assert all(len(r) > MEMORY_ITEM_MAX_CHARS for r in done.values())
+    msg = order.create(15, done, flow=flow)
+    results = msg.split(LABEL, 1)[1]
+    lines = [ln for ln in results.splitlines() if ln.startswith('Action ')]
+    assert [ln.split(' ', 2)[1] for ln in lines] == [str(i) for i in range(1, 15)]
+    pointers = order.lol.parse_elided_pointers(results)
+    assert len(pointers) == 14
+    pointer_chars = sum(len(order.lol.elided_pointer(pid, n, kind)) for pid, n, kind in pointers)
+    label_chars = sum(len(ln.split(': ', 1)[0]) + 2 for ln in lines)
+    # About one bound of receipt text in all (the bound is the token cost of
+    # the results' own first MEMORY_ITEM_MAX_CHARS characters, so it holds
+    # in tokens, not to the character), never one bound per receipt.
+    receipt_chars = len(results) - pointer_chars - label_chars
+    assert receipt_chars < 2 * MEMORY_ITEM_MAX_CHARS, receipt_chars
+    pid, n_chars, _kind = pointers[0]
+    assert order.lol.read_elided(pid, order.lol.elision_scope(user_id=OWNER)) == done[1]
 
 
 def test_the_room_is_the_live_windows_message_room(order, monkeypatch):
