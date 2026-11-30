@@ -152,7 +152,7 @@ def test_missing_tokenizers_on_4x_is_not_papered_over_with_the_slow_class(
         guard = _load_guard(monkeypatch)   # installs both guards
         _bind(tf, guard)
     assert 'GPT2TokenizerFast' not in tf.__dict__
-    assert 'defang skipped' in caplog.text
+    assert 'GPT2 tokenizer defang skipped' in caplog.text
     assert 'tokenizers' in caplog.text
 
 
@@ -164,7 +164,7 @@ def test_wrong_abi_tokenizers_on_4x_is_logged_not_swallowed(monkeypatch, caplog)
         guard = _load_guard(monkeypatch)   # installs both guards
         _bind(tf, guard)
     assert 'GPT2TokenizerFast' not in tf.__dict__
-    assert 'defang skipped' in caplog.text
+    assert 'GPT2 tokenizer defang skipped' in caplog.text
 
 
 def test_an_existing_binding_is_left_alone(monkeypatch):
@@ -210,7 +210,7 @@ def test_a_transformers_that_raises_on_import_is_logged_never_raised(
     sys.meta_path.insert(0, _Boom())
     with caplog.at_level(logging.WARNING):
         guard.bind_gpt2_tokenizer_fast()
-    assert 'defang skipped' in caplog.text
+    assert 'GPT2 tokenizer defang skipped' in caplog.text
 
 
 def test_the_public_names_are_the_guards_own_functions():
