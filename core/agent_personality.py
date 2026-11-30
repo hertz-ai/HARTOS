@@ -697,15 +697,35 @@ def spoken_name(personality, display_name: str = '', agent_id='') -> str:
     return _PERSONA_NAMES[int(seed[:8], 16) % len(_PERSONA_NAMES)]
 
 
+def _id_name_part(agent_name: str) -> str:
+    """The name part of an internal agent id ("skill.region.name", the plan
+    writer's format, gather_agentdetails): its last dotted part as words,
+    'research.local.luna' -> 'Luna', 'skill.local.syllable_coach' ->
+    'Syllable Coach'.  '' for a name that is not dotted."""
+    if '.' not in agent_name:
+        return ''
+    return ' '.join(w.capitalize() for w in agent_name.rsplit('.', 1)[-1].split('_') if w)
+
+
 def spoken_greeting(personality, display_name: str = '', agent_id='') -> str:
     """The saved greeting, saying spoken_name.  The greeting was formatted
     with the persona name when it was generated and saved; where that name
-    is not the one spoken, that known value is replaced."""
+    is not the one spoken, that known value is replaced.
+
+    A greeting the plan writer wrote (_take_written) is free text and can
+    name the agent by the name part of its internal id: agent 1795008854159
+    ('Quick Research Brief', research.local.luna) opened "Got it. I'm Luna
+    here ..." (review of 280f1f49e, M1).  That part, as a whole word in its
+    capitalised form, says spoken_name too, unless it is already a word of
+    spoken_name (no 'Luna Helper Helper')."""
     greeting = _field(personality, 'greeting_style')
     persona = _field(personality, 'persona_name').strip()
     name = spoken_name(personality, display_name, agent_id)
     if greeting and persona and persona != name:
         greeting = greeting.replace(persona, name)
+    part = _id_name_part(_field(personality, 'agent_name').strip())
+    if greeting and part and not re.search(rf'(?<!\w){re.escape(part)}(?!\w)', name, re.IGNORECASE):
+        greeting = re.sub(rf'(?<!\w){re.escape(part)}(?!\w)', lambda _m: name, greeting)
     return greeting
 
 

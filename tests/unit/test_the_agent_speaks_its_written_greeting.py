@@ -114,6 +114,53 @@ class TestLoadPersonalityTakesTheWrittenBlock:
         assert ap.load_personality('359', base_dir=str(tmp_path)) is None
 
 
+class TestTheWrittenGreetingSaysOneName:
+    """Review of 280f1f49e, M1: a written greeting is free text and can name
+    the agent by the name part of its internal agent_name (the plan format
+    is "skill.region.name").  Measured: agent 1795008854159 ('Quick Research
+    Brief', research.local.luna) opened "Got it. I'm Luna here ..." while
+    its prompt said "You are Quick Research Brief"."""
+
+    LUNA = "Got it. I'm Luna here to get you the quick facts you asked for."
+
+    def _luna(self, greeting=None, agent_name='research.local.luna'):
+        return ap.AgentPersonality(agent_name=agent_name, role='assistant',
+                                   persona_name=agent_name, primary_traits=[],
+                                   tone='warm-casual',
+                                   greeting_style=greeting or self.LUNA)
+
+    def test_the_internal_name_part_becomes_the_spoken_name(self):
+        assert ap.spoken_greeting(self._luna(), 'Quick Research Brief') == (
+            "Got it. I'm Quick Research Brief here to get you the quick facts you asked for.")
+
+    def test_a_personality_kept_as_a_dict_is_read_the_same(self):
+        """The casual identity path passes the config's block as a dict."""
+        who = {'agent_name': 'research.local.luna', 'greeting_style': self.LUNA}
+        assert "I'm Quick Research Brief here" in ap.spoken_greeting(who, 'Quick Research Brief')
+
+    def test_the_prompt_says_the_spoken_name_once(self):
+        named = ap.with_spoken_name(self._luna(), 'Quick Research Brief', agent_id='1795008854159')
+        prompt = ap.build_personality_prompt(named)
+        opening = _opening(prompt)
+        assert opening == ("Got it. I'm Quick Research Brief here to get you the quick "
+                           "facts you asked for."), opening
+        assert 'Luna' not in prompt
+
+    def test_an_underscored_name_part_is_read_as_words(self):
+        p = self._luna("I'm Syllable Coach, let's clap the beats!", 'skill.local.syllable_coach')
+        assert ap.spoken_greeting(p, 'Ball Game') == "I'm Ball Game, let's clap the beats!"
+
+    def test_the_word_used_as_a_common_noun_stays(self):
+        p = self._luna("Your news scout has today's top stories.", 'research.local.scout')
+        assert ap.spoken_greeting(p, 'Daily News Channel') == p.greeting_style
+
+    def test_a_part_inside_the_spoken_name_is_never_doubled(self):
+        p = self._luna("I'm Luna, ready when you are.")
+        assert ap.spoken_greeting(p, 'Luna Helper') == p.greeting_style
+        named = ap.with_spoken_name(p, 'Luna Helper', agent_id='7')
+        assert _opening(ap.build_personality_prompt(named)) == p.greeting_style
+
+
 def _opening(system_message):
     for line in str(system_message or '').splitlines():
         if line.strip().startswith('- Opening:'):
