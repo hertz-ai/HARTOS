@@ -108,7 +108,9 @@ def test_transformers5_binds_the_class_5_itself_answers_with(monkeypatch, caplog
     with caplog.at_level(logging.WARNING):
         _bind(tf, guard)
     assert tf.__dict__.get('GPT2TokenizerFast') is slow_cls
-    assert 'defang skipped' not in caplog.text
+    # The fake package has no transformers.utils, so the re-entry guard
+    # rightly logs; the bind itself must not.
+    assert 'GPT2 tokenizer defang skipped' not in caplog.text
 
 
 def test_transformers4_still_binds_the_fast_class(monkeypatch, caplog):
@@ -117,7 +119,9 @@ def test_transformers4_still_binds_the_fast_class(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         _bind(tf, guard)
     assert tf.__dict__.get('GPT2TokenizerFast') is fast_cls
-    assert 'defang skipped' not in caplog.text
+    # The fake package has no transformers.utils, so the re-entry guard
+    # rightly logs; the bind itself must not.
+    assert 'GPT2 tokenizer defang skipped' not in caplog.text
 
 
 def test_a_transformers_5_already_loaded_is_bound_when_the_guard_loads(monkeypatch):
@@ -245,14 +249,26 @@ def test_source_guard_the_entry_module_has_no_second_reentry_guard():
 def test_the_real_transformers_answers_with_what_we_bind():
     """Pins the measured fact the 5.x branch relies on, where 5.x is installed.
 
-    Skips on ANY import failure, not just ImportError: a broken install
-    raises others, and this test is about a working transformers 5."""
+    The version is read from the installed metadata, so a 4.x host skips
+    without importing transformers and torch into this test session.  The
+    check runs in a fresh, isolated interpreter that never loads the guard,
+    so it reads what transformers itself answers, not the guard's own
+    binding (review of 6974f735)."""
+    import subprocess
+    from importlib import metadata
     try:
-        import transformers
-    except Exception as e:  # noqa: BLE001 -- any broken install is a skip here
-        pytest.skip(f'transformers does not import here: {e!r}')
-    if int(transformers.__version__.split('.')[0]) < 5:
+        version = metadata.version('transformers')
+    except metadata.PackageNotFoundError:
+        pytest.skip('transformers is not installed here')
+    if int(version.split('.')[0]) < 5:
         pytest.skip('transformers 4.x still ships tokenization_gpt2_fast')
-    from transformers import GPT2TokenizerFast
-    from transformers.models.gpt2.tokenization_gpt2 import GPT2Tokenizer
-    assert GPT2TokenizerFast is GPT2Tokenizer
+    probe = '; '.join([
+        'from transformers import GPT2TokenizerFast',
+        'from transformers.models.gpt2.tokenization_gpt2 import GPT2Tokenizer',
+        'print(GPT2TokenizerFast is GPT2Tokenizer)',
+    ])
+    done = subprocess.run([sys.executable, '-I', '-c', probe],
+                          capture_output=True, text=True, timeout=600)
+    if done.returncode != 0:
+        pytest.skip(f'transformers does not import here: {done.stderr[-300:]}')
+    assert done.stdout.strip().splitlines()[-1] == 'True'

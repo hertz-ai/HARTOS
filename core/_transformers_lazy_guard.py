@@ -56,6 +56,13 @@ import logging
 _GPT2_FAST_MODULE = 'transformers.models.gpt2.tokenization_gpt2_fast'
 
 
+def _transformers_absent(exc: BaseException) -> bool:
+    """True when ``exc`` says transformers itself is not installed: nothing
+    to bind or guard, so not a fault.  Anything else (a submodule a new
+    version moved, a broken dependency) is, and both guards log it."""
+    return isinstance(exc, ImportError) and exc.name == 'transformers'
+
+
 def _gpt2_tokenizer_fast_class():
     """The class `from transformers import GPT2TokenizerFast` answers with.
 
@@ -98,7 +105,7 @@ def _install_gpt2_direct_bind() -> None:
     try:
         import transformers as _tf
     except Exception as exc:
-        if isinstance(exc, ImportError) and exc.name == 'transformers':
+        if _transformers_absent(exc):
             return
         logging.getLogger(__name__).warning(
             "transformers GPT2 tokenizer defang skipped (transformers failed "
@@ -125,6 +132,11 @@ def _install_lazy_module_reentry_guard() -> None:
     """
     try:
         import threading
+        # transformers itself first, so "not installed" is told apart from
+        # "installed, but import_utils moved": a missing parent reports its
+        # child's name on the submodule import (ModuleNotFoundError name
+        # 'transformers.utils'), which would read as the second case.
+        import transformers  # noqa: F401
         from transformers.utils import import_utils as _tf_iu
 
         _LazyModule = getattr(_tf_iu, '_LazyModule', None)
@@ -164,7 +176,7 @@ def _install_lazy_module_reentry_guard() -> None:
         _LazyModule.__getattr__ = _hartos_guarded_getattr
         _LazyModule._hartos_reentry_guarded = True
     except Exception as exc:
-        if isinstance(exc, ImportError) and (exc.name or '').startswith('transformers'):
+        if _transformers_absent(exc):
             return  # transformers not installed: nothing to guard
         # Worker threads will hit the lazy path and may pay the recursion
         # once, but the GPT2TokenizerFast direct-bind above still covers the

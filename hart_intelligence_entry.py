@@ -103,8 +103,10 @@ del _md_safe
 # requests + peer_discovery + telemetry) for the rest of the process
 # lifetime.
 #
-# Fix: import `GPT2TokenizerFast` from its underlying submodule and
-# write it to ``transformers.__dict__`` BEFORE any lazy lookup fires.
+# Fix: import `GPT2TokenizerFast` from its underlying submodule (on
+# transformers 5, which has no *_fast modules, the GPT2Tokenizer that 5.x
+# itself answers with) and write it to ``transformers.__dict__`` BEFORE
+# any lazy lookup fires.
 # Once the attribute is bound, `hasattr()` short-circuits at the dict
 # and never calls `__getattr__`.  Every downstream caller gets the
 # bound class via plain dict lookup, no recursion.
@@ -188,9 +190,10 @@ bind_gpt2_tokenizer_fast()
 # ``memory/feedback_transformers_lazy_module_patch.md``.
 #
 # The guard lives in ONE place, core/_transformers_lazy_guard.py, which also
-# installs it when transformers loads; this call is idempotent and retries one
-# that a corrupt dist-info stopped before the packages_distributions
-# workaround above.  It used to be a second inline copy here.
+# installs it when transformers loads (and wraps the load again after one a
+# corrupt dist-info stopped).  This call is idempotent; it only does
+# something when that load could not be wrapped (a namespace or legacy
+# loader).  It used to be a second inline copy here.
 from core._transformers_lazy_guard import install_lazy_module_reentry_guard
 install_lazy_module_reentry_guard()
 
