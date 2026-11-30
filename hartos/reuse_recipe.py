@@ -6242,20 +6242,25 @@ def _reuse_turn_delivered_send(user_prompt, messages, starts_with=None,
     return None
 
 
-def _reuse_send_carriers_words(user_prompt, messages, sent):
+def _reuse_sending_message_words(user_prompt, messages, sent):
     """The words of the message whose send delivered ``sent``, when that send
     carried only a piece of them; else None.
 
-    MEASURED live 2026-11-30 10:05:45 and 10:06:49 IST (Nunba installed build,
-    agent 362 Story Weaver, REUSE requests 98ec08e1 and 346de66d): the
-    Assistant wrote the whole bedtime story as its message's words and, in
-    the same message, sent only the story's last line ("Goodnight, brave
-    Little Turtle and you too.").  The newest send was the reply, so on 2 of 2
-    turns the person never got the story.  Words that hold the send's whole
-    text and more are an answer the send delivered in part.  Words that
-    narrate the call ("Let me send a proper message to the user instead:")
-    do not hold its text: 35 of the 36 messages with words and a send in the
-    29-30 Nov outbound logs, against this one.
+    MEASURED live 2026-11-30 10:05:45 IST (Nunba installed build, agent 362
+    Story Weaver, REUSE request 98ec08e1): the Assistant wrote the whole
+    bedtime story as its message's words and, in the same message, sent only
+    the story's last line ("Goodnight, brave Little Turtle and you too.").
+    The newest send was the reply, so the person never got the story; the
+    next turn (346de66d) also delivered one closing line, its words not
+    logged.  Words that hold the send's whole text and more are an answer the
+    send delivered in part.  Words that narrate the call ("Let me send a
+    proper message to the user instead:") do not hold its text: in the 29-30
+    Nov outbound logs, of 35 to 37 distinct messages with words and a send
+    (by how they are counted), exactly one holds its send, the story.
+
+    A narration that quotes its send in full ("I will now send the child
+    this praise: <the send>") also holds it, and is then the reply: none in those
+    logs, and nothing tells it from a story cheaply (rv_96a5, F2).
 
     Only the message that made the newest send ``sent``, after this request's
     seed, and only an Assistant's or the Helper's words (_REUSE_PROSE_SEATS).
@@ -7099,7 +7104,14 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
             # The send may have carried only a piece of the words its own
             # message wrote (the Story Weaver story, 30 Nov): then those
             # words are the reply, since the rest never reached the person.
-            _words = _reuse_send_carriers_words(user_prompt, _msgs, _sent)
+            # Only words the answer rules take: refused words (a seat's
+            # name, an agent mention) leave the send the reply, as before,
+            # never a lost send and an extra round (rv_96a5, F1).
+            _words = _reuse_sending_message_words(user_prompt, _msgs, _sent)
+            if _words and not _reuse_message_is_user_answer(
+                    {'content': _words, 'name': 'Assistant',
+                     'role': 'assistant'}):
+                _words = None
             _text = _words or _sent
             _reply = {'content': _text, 'name': 'Assistant',
                       'role': 'assistant'}

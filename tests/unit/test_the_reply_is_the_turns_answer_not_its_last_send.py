@@ -391,18 +391,19 @@ class TestAFinishedTurnRepliesWithItsNewestSend:
 
 
 # -- A send that carried only a piece of its own message's words --------------
-# MEASURED 2026-11-30 10:05:45 and 10:06:49 IST, Nunba installed build, agent
-# 362 Story Weaver (one step: "text_generation: Generate a gentle, original
-# bedtime story ... on the topic extracted from the user's latest message"),
-# REUSE requests 98ec08e1 and 346de66d, llm_outbound.jsonl: the Assistant wrote
-# the whole story as its message's words and, in the same message, called
-# send_message_to_user with only the story's last line.  "[SYNTHESIS] this
-# turn's words reached the person through the send tool and every step it ran
-# finished" made that line the reply; the person never got the story, on 2 of
-# 2 turns.  Across both outbound logs of 29-30 Nov, 36 distinct Assistant
-# messages carry words and a send: in 35 the words narrate the call ("Let me
-# send a proper message to the user instead:") and none of those holds the
-# send's text; the story is the only one that does.
+# MEASURED 2026-11-30 10:05:45 IST, Nunba installed build, agent 362 Story
+# Weaver (one step: "text_generation: Generate a gentle, original bedtime story
+# ... on the topic extracted from the user's latest message"), REUSE request
+# 98ec08e1, llm_outbound.jsonl: the Assistant wrote the whole story as its
+# message's words and, in the same message, called send_message_to_user with
+# only the story's last line.  "[SYNTHESIS] this turn's words reached the
+# person through the send tool and every step it ran finished" made that line
+# the reply; the person never got the story.  The next turn (346de66d) also
+# delivered one closing line; its message's words were not logged.  In the
+# 29-30 Nov outbound logs, of 35 to 37 distinct Assistant messages with words
+# and a send (by how they are counted), the others narrate the call ("Let me
+# send a proper message to the user instead:") and do not hold the send's
+# text; the story is the only one that does.
 STORY_SEND = "Goodnight, brave Little Turtle and you too."
 STORY_WORDS = ("Let me tell you a gentle bedtime story about a brave little "
                "turtle who learns to swim.\n\nLittle Turtle lived at the bottom "
@@ -446,6 +447,18 @@ class TestASendThatCarriedAPieceOfItsMessagesWords:
         chat, _seat = self._finished(rr, monkeypatch, [
             _send_with_words('c1', ANSWER, ANSWER), _receipt('c1')])
         assert _reply(rr, chat) == ANSWER, _reply(rr, chat)
+
+    def test_words_the_answer_rules_refuse_keep_the_send_as_the_reply(
+            self, rr, monkeypatch):
+        """rv_96a5 F1 (its probe P3): the words hold the send but name a
+        seat, so the answer rules refuse them.  The send stays the reply and
+        no extra round is posted, as before 96a580c06; RED on 96a580c06 (it
+        dropped the send and steered a round)."""
+        words = STORY_WORDS + "\n\nStatusVerifier, the story has been sent."
+        chat, seat = self._finished(rr, monkeypatch, [
+            _send_with_words('c1', STORY_SEND, words), _receipt('c1')])
+        assert seat.messages == [], seat.messages
+        assert _reply(rr, chat) == STORY_SEND, _reply(rr, chat)
 
     def test_a_newer_send_after_the_story_is_still_the_reply(
             self, rr, monkeypatch):
