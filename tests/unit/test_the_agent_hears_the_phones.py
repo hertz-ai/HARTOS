@@ -574,7 +574,7 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
             def __init__(self):
                 self.input_values = self
 
-            def to(self, device):
+            def to(self, device, dtype=None):
                 return self
 
         class _Processor:
@@ -590,7 +590,8 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
         monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda *a, **k: int(1.66 * 2 ** 30))
         req = {'op': 'phones', 'pcm16': base64.b64encode(b'\x10\x00' * 1600).decode('ascii')}
         on = lambda device: pt._synthesize(  # noqa: E731
-            SimpleNamespace(processor=_Processor(), model=_Model(), device=device), req)
+            SimpleNamespace(processor=_Processor(), model=_Model(), device=device,
+                            dtype=torch.float16 if device == 'cuda' else torch.float32), req)
         assert on('cuda') == {'phones': 'b ɔ l', 'device': 'cuda', 'cuda_peak_gb': 1.66}
         assert on('cpu') == {'phones': 'b ɔ l', 'device': 'cpu'}
 

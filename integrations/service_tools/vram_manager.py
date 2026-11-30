@@ -141,9 +141,13 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_mms_tts":          (1.0,  0.7),    # ~50+ langs (per-lang VITS, Meta)
     # Phonetic transcriber (drivendata/pasketti-phonetic, WavLM Large CTC,
     # design 1125 C1), keyed by its catalog id, which is also its worker's
-    # tool name.  1.26 GB of fp32 weights (fp32 only, per its card) plus room
-    # for a clip's activations; auto-tightens via record_actual_usage.
-    "phonetic-pasketti":    (2.0,  1.3),
+    # tool name.  On the GPU it loads in fp16 (phonetic_tool._load): its card
+    # names fp32, but fp16 heard the same IPA on 44/44 bench clips (2026-12-01,
+    # build14 near-miss + stt_run2 room clips) with a 0.74 GB peak (fp32: 1.44)
+    # and 0.62 GB of weights; the floor adds its worker's own CUDA context
+    # (~0.45 GB, as the face process measured; see MODE_HEADROOM_GB).  On the
+    # CPU it stays fp32.  Auto-tightens via record_actual_usage.
+    "phonetic-pasketti":    (1.2,  0.65),
 }
 
 

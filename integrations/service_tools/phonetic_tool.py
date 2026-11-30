@@ -78,17 +78,21 @@ def model_dir():
 # ── Worker side (inside the subprocess) ──────────────────────────
 
 def _load():
-    """Load the pinned model in fp32.  The device is the orchestrator's: the
-    parent hides the GPU from a worker it put on the CPU (ToolWorker.run_mode),
-    so a GPU seen here is one the orchestrator chose.  Never builds an
+    """Load the pinned model: fp16 on the GPU, fp32 on the CPU.  The device is
+    the orchestrator's: the parent hides the GPU from a worker it put on the CPU
+    (ToolWorker.run_mode), so a GPU seen here is one the orchestrator chose, and a
+    worker moved to the CPU because the GPU was full loads fp32.  fp16 heard the
+    same IPA as fp32 on 44/44 bench clips at half the GPU (2026-12-01: peak 738 vs
+    1440 MiB, RTF 0.06); fp16 on the CPU was not benched.  Never builds an
     orchestrator: lifecycle registration is the parent's."""
     import torch
     from transformers import Wav2Vec2Processor, WavLMForCTC
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    dtype = torch.float16 if device == 'cuda' else torch.float32
     path = str(model_dir())
     processor = Wav2Vec2Processor.from_pretrained(path)
-    model = WavLMForCTC.from_pretrained(path).to(device=device, dtype=torch.float32).eval()
-    return SimpleNamespace(processor=processor, model=model, device=device)
+    model = WavLMForCTC.from_pretrained(path).to(device=device, dtype=dtype).eval()
+    return SimpleNamespace(processor=processor, model=model, device=device, dtype=dtype)
 
 
 def _synthesize(state, req: dict) -> dict:
@@ -104,7 +108,7 @@ def _synthesize(state, req: dict) -> dict:
         return {'phones': '', 'device': state.device}
     inputs = state.processor(samples, sampling_rate=SAMPLE_RATE, return_tensors='pt')
     with torch.no_grad():
-        logits = state.model(inputs.input_values.to(state.device)).logits
+        logits = state.model(inputs.input_values.to(state.device, dtype=state.dtype)).logits
     said = state.processor.batch_decode(torch.argmax(logits, dim=-1))[0]
     out = {'phones': said.strip(), 'device': state.device}
     if state.device == 'cuda':
