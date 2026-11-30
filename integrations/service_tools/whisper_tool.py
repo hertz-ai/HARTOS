@@ -1039,7 +1039,9 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     quiet = _quiet_after_last_word(word_end, getattr(info, 'duration', None))
     if quiet is not None:
         out[QUIET_AFTER_WORDS] = quiet
-    if text and kept_words:
+    # The stream's ceiling final only (rv_85b8 N2): every other caller, the
+    # agents' whisper tool among them, hands the whole answer on.
+    if text and kept_words and closed == 'flush':
         out[KEPT_WORDS] = list(kept_words)
     return json.dumps(out)
 
@@ -1066,24 +1068,47 @@ QUIET_AFTER_WORDS = 'quiet_after_words_s'
 KEPT_WORDS = 'kept_words'
 
 
-def _cut_at_longest_quiet(words, duration_s):
+def _cut_at_longest_quiet(words, duration_s, not_before_s=0.0):
     """Where to cut audio of ``duration_s`` seconds whose kept words are
-    ``words`` ([start_s, end_s, word], in order): (cut_s, words_before) in the
-    middle of the longest quiet the model heard, the quiet before the first
-    word counting; None when the longest quiet is the one after the last word,
-    or there are no words or no quiet at all (the whole buffer is one
+    ``words`` ([start_s, end_s, word], in order), at the longest quiet the
+    model heard, the quiet before the first word counting:
+    (end_of_words_sent_s, start_of_words_carried_s, words_sent).
+
+    The cut ends this final the way a pause ends one: each side of the quiet
+    keeps what a pause final keeps after its words (STREAM_PAUSE_SECONDS),
+    or half the quiet when that is shorter, and only the middle beyond that
+    is dropped.  Measured 2026-11-30 on 20 real recordings scored against
+    their lines (design_1130/cut_truth_result.json): ending the final at
+    its last word's own time left the recogniser 10/20 lines (the uncut
+    clips: 16/20), one pause after it 14/20; carrying from the next word's
+    own time 15/20, one pause before it 16/20.  Halving a long room instead
+    carried most of it again at every ceiling (review rv_85b8 N1).
+
+    The quiet is chosen among those whose next word starts at or after
+    ``not_before_s`` (audio already carried once, at the front of this
+    buffer), and the carry never starts before that point: no word lands in
+    two finals or in none, and no audio is carried twice.
+
+    None when the longest quiet is the one after the last word, or there are
+    no words, or no quiet that may be cut (the whole buffer is one
     utterance, as before)."""
     if not words:
         return None
-    best_len, best_i, best_from, prev_end = 0.0, None, 0.0, 0.0
+    best = None
+    prev_end = 0.0
     for i, w in enumerate(words):
-        gap = float(w[0]) - prev_end
-        if gap > best_len:
-            best_len, best_i, best_from = gap, i, prev_end
+        start = float(w[0])
+        gap = start - prev_end
+        if gap > 0 and start >= float(not_before_s) and (best is None or gap > best[0]):
+            best = (gap, prev_end, start, i)
         prev_end = max(prev_end, float(w[1]))
-    if best_i is None or float(duration_s) - prev_end >= best_len:
+    if best is None or float(duration_s) - prev_end >= best[0]:
         return None
-    return (round(best_from + best_len / 2.0, 2), best_i)
+    gap, quiet_from, quiet_to, sent = best
+    kept = min(gap / 2.0, STREAM_PAUSE_SECONDS)
+    carry_from = max(quiet_to - kept, float(not_before_s))
+    send_to = min(quiet_from + kept, carry_from)
+    return (round(send_to, 2), round(carry_from, 2), sent)
 
 
 def _quiet_after_last_word(word_end, duration) -> Optional[float]:
@@ -2547,6 +2572,9 @@ def _carry_in_front(buf, carried: bytes) -> None:
     buf.truncate(0)
     buf.write(carried)
     buf.write(after)
+    # The next ceiling never carries this audio again (_cut_at_longest_quiet,
+    # not_before_s), so no audio is decoded more than twice.
+    buf.carried_bytes = len(carried)
 
 
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
@@ -2589,20 +2617,26 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # (``carry_into``) and is decoded with it.  Everything below hears only
     # this final's own audio, so carried audio is heard once (hartos-91).
     if kind == 'flush' and carry_into is not None and text:
-        seconds = len(pcm) / float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
-        cut = _cut_at_longest_quiet(kept, seconds) if kept else None
-        cut_at = (int(cut[0] * STREAM_SAMPLE_RATE) * STREAM_BYTES_PER_SAMPLE
-                  if cut else len(pcm))
+        bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
+        seconds = len(pcm) / bytes_per_s
+        carried_before = getattr(audio_buffer, 'carried_bytes', 0) / bytes_per_s
+        cut = (_cut_at_longest_quiet(kept, seconds, not_before_s=carried_before)
+               if kept else None)
         if kept is None:
             logger.info("STT final (flush): the decode gave no word times; "
                         "cut at the %.1f s ceiling", seconds)
-        elif 0 < cut_at < len(pcm):
-            _carry_in_front(carry_into, pcm[cut_at:])
-            pcm = pcm[:cut_at]
-            text = ''.join(w[2] for w in kept[:cut[1]]).strip()
-            logger.info("STT final (flush): cut at %.2f s in the longest quiet; "
-                        "%d word(s) sent, %.1f s carried to the next utterance",
-                        cut[0], cut[1], seconds - cut[0])
+        elif cut is not None:
+            sent_to = int(cut[0] * STREAM_SAMPLE_RATE) * STREAM_BYTES_PER_SAMPLE
+            carry_from = int(cut[1] * STREAM_SAMPLE_RATE) * STREAM_BYTES_PER_SAMPLE
+            if 0 <= sent_to <= carry_from < len(pcm):
+                _carry_in_front(carry_into, pcm[carry_from:])
+                pcm = pcm[:sent_to]
+                text = ''.join(w[2] for w in kept[:cut[2]]).strip()
+                logger.info("STT final (flush): cut in the longest quiet: "
+                            "sent to %.2f s, carried from %.2f s (%.2f s "
+                            "dropped); %d word(s) sent, %.1f s carried to the "
+                            "next utterance", cut[0], cut[1], cut[1] - cut[0],
+                            cut[2], seconds - cut[1])
     if text:
         await websocket.send(json.dumps({
             'text': text, 'language': lang, 'is_final': True,
@@ -2634,7 +2668,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # call's speakers are told apart by the diarization sidecar instead.
         if user_id and not call_id:
             loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
-    elif user_id and not call_id and _phones_wanted(user_id):
+    elif pcm and user_id and not call_id and _phones_wanted(user_id):
         # A finished utterance Whisper wrote no words for still goes to the
         # phonetic model while the person's agent works on speech: a soft or
         # short child sound reaches the agent as sounds, on a line with no

@@ -141,20 +141,60 @@ class EverythingAfterTheFinalHearsItsOwnAudio(unittest.TestCase):
         with mock.patch.object(wt, '_hear_voice',
                                lambda user_id, pcm, words: heard.append(len(pcm))):
             _speak(layout, _wordy_model(), path='/?user_id=42')
+            # The voice window is handed each final on an executor thread
+            # nobody waits for; give the last hand-off its moment.
+            import time
+            for _ in range(100):
+                if len(heard) >= 2:
+                    break
+                time.sleep(0.02)
         self.assertEqual(len(heard), 2)
         self.assertLess(heard[0], wt.STREAM_MAX_BUFFER_BYTES)
+        # The quiet between the sentences is shorter than two pauses, so the
+        # cut splits it down the middle: every byte is heard exactly once and
+        # none is dropped (each sentence keeps the quiet a pause final would).
         self.assertEqual(sum(heard), total)
 
 
 class TheRuleItself(unittest.TestCase):
 
-    def test_the_cut_is_the_middle_of_the_longest_quiet_between_words(self):
-        words = [[0.5, 1.0, ' a'], [1.1, 1.6, ' b'], [3.0, 3.5, ' c'], [3.6, 4.0, ' d']]
-        self.assertEqual(wt._cut_at_longest_quiet(words, 4.2), (2.3, 2))
+    # (where the words sent end, where the words carried start, words sent).
+    # The cut ends a final the way a pause ends one: each side keeps the
+    # quiet a pause final keeps (STREAM_PAUSE_SECONDS), or half the quiet if
+    # that is shorter, and only the rest is dropped.  Cut at the words' own
+    # times, the recogniser lost the last word in 7 of 20 real recordings
+    # (rv_85b8 follow-up, design_1130/cut_truth_result.json); halving a long
+    # room instead carried it again and again (review rv_85b8 N1).
 
-    def test_the_quiet_before_the_first_word_counts(self):
+    def test_a_quiet_shorter_than_two_pauses_is_split_down_the_middle(self):
+        words = [[0.5, 1.0, ' a'], [1.1, 1.6, ' b'], [3.0, 3.5, ' c'], [3.6, 4.0, ' d']]
+        self.assertEqual(wt._cut_at_longest_quiet(words, 4.2), (2.3, 2.3, 2))
+
+    def test_a_long_quiet_keeps_one_pause_on_each_side_and_drops_the_rest(self):
+        pause = wt.STREAM_PAUSE_SECONDS
+        words = [[0.5, 1.0, ' a'], [4.0, 4.5, ' b']]
+        self.assertEqual(wt._cut_at_longest_quiet(words, 5.0),
+                         (round(1.0 + pause, 2), round(4.0 - pause, 2), 1))
+
+    def test_the_quiet_before_the_first_word_counts_and_keeps_one_pause(self):
+        pause = wt.STREAM_PAUSE_SECONDS
         words = [[58.5, 59.3, ' a'], [59.5, 60.0, ' b']]
-        self.assertEqual(wt._cut_at_longest_quiet(words, 60.2), (29.25, 0))
+        self.assertEqual(wt._cut_at_longest_quiet(words, 60.2),
+                         (round(pause, 2), round(58.5 - pause, 2), 0))
+
+    def test_audio_carried_once_is_never_carried_again(self):
+        words = [[0.0, 1.0, ' a'], [1.2, 2.0, ' b'], [2.5, 3.0, ' c'], [3.05, 4.0, ' d']]
+        self.assertEqual(wt._cut_at_longest_quiet(words, 4.0, not_before_s=1.5),
+                         (2.25, 2.25, 2))
+        self.assertIsNone(wt._cut_at_longest_quiet(words, 4.0, not_before_s=3.5))
+
+    def test_the_carry_never_starts_inside_audio_already_carried(self):
+        # The longest quiet runs from 1.0 into the carried-in audio's end at
+        # 3.5: its pause before the word would reach back into audio already
+        # carried once, so the carry starts where that audio ended.
+        words = [[0.0, 1.0, ' a'], [4.0, 5.0, ' b'], [5.1, 6.0, ' c']]
+        self.assertEqual(wt._cut_at_longest_quiet(words, 6.0, not_before_s=3.5),
+                         (2.0, 3.5, 1))
 
     def test_the_longest_quiet_after_the_last_word_means_no_cut(self):
         words = [[0.2, 1.0, ' a'], [1.1, 2.0, ' b']]
@@ -167,14 +207,14 @@ class TheRuleItself(unittest.TestCase):
 
 class TheDecodeGivesItsKeptWords(unittest.TestCase):
 
-    def _decode(self, segments, duration):
+    def _decode(self, segments, duration, closed='flush'):
         model = _Model(segments)
         model.transcribe = lambda source, **kw: (
             iter(segments), types.SimpleNamespace(language='en', duration=duration))
         with mock.patch.object(wt, '_decode_on_faster_whisper',
                                lambda size, decode: decode(model)), \
                 mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
-            return json.loads(wt._faster_whisper_transcribe('clip.wav'))
+            return json.loads(wt._faster_whisper_transcribe('clip.wav', closed=closed))
 
     def _seg(self, text, words, no_speech_prob, avg_logprob=-0.3):
         seg = _segment(text, no_speech_prob, avg_logprob)
@@ -188,10 +228,130 @@ class TheDecodeGivesItsKeptWords(unittest.TestCase):
                                       0.9, avg_logprob=-1.4)], 6.0)
         self.assertEqual(out[wt.KEPT_WORDS], [[0.2, 0.6, ' hello'], [0.7, 1.0, ' there']])
 
+    def test_only_the_streams_ceiling_final_gets_them(self):
+        # rv_85b8 N2: every answer with text carried them, so the agents'
+        # whisper tool handed them to the model (147 -> 654 bytes for 25
+        # words).  The agreed design: the stream's ceiling final only.
+        seg = self._seg(' hello there', [(0.2, 0.6, ' hello'), (0.7, 1.0, ' there')], 0.1)
+        for closed in (False, 'upload', 'pause', 'client'):
+            self.assertNotIn(wt.KEPT_WORDS, self._decode([seg], 6.0, closed=closed), closed)
+
     def test_no_kept_words_means_no_word_list(self):
         out = self._decode([self._seg(' Thank you.', [(4.0, 4.5, ' Thank')], 0.9,
                                       avg_logprob=-1.4)], 6.0)
         self.assertNotIn(wt.KEPT_WORDS, out)
+
+
+class TheRealAnswerPath(unittest.TestCase):
+    """Through the real worker answer (_stt_call answered in this process
+    by the worker's own handler, _transcribe_impl, _faster_whisper_transcribe
+    and the reader in _transcribe_buffer), with a model that reads the WAV
+    it is given and takes a little while, so audio keeps arriving while the
+    ceiling's decode runs (rv_85b8 m1: the first tests replaced that reader
+    and handed over all audio before any decode answered)."""
+
+    def _run(self, layout, path='/'):
+        decodes = []
+
+        class _Reading:
+            def transcribe(self, source, **kw):
+                import time
+                import wave
+                with wave.open(source, 'rb') as w:
+                    data = w.readframes(w.getnframes())
+                pcm = array.array('h')
+                pcm.frombytes(data[:len(data) - (len(data) % 2)])
+                words, start = [], None
+                for i, v in enumerate(pcm):
+                    if abs(v) >= 200 and start is None:
+                        start = i
+                    elif abs(v) < 200 and start is not None:
+                        words.append((start / RATE, i / RATE))
+                        start = None
+                if start is not None:
+                    words.append((start / RATE, len(pcm) / RATE))
+                time.sleep(0.05)
+                segs = []
+                if words:
+                    seg = _segment(' ' + ' '.join('w' for _ in words), 0.1)
+                    seg.words = [types.SimpleNamespace(start=s, end=e, word=' w')
+                                 for s, e in words]
+                    seg.end = words[-1][1]
+                    segs.append(seg)
+                decodes.append((len(pcm) / RATE, words[0][0] if words else None))
+                return iter(segs), types.SimpleNamespace(language='en',
+                                                         duration=len(pcm) / RATE)
+
+        model = _Reading()
+        socket = _Paced([*_frames_of(_speech(layout)), FINAL], path=path)
+        heard = []
+        with mock.patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper')}), \
+                mock.patch.object(wt, '_stt_worker_cannot_start', 'test'), \
+                mock.patch.object(wt, '_stt_worker_size', 'small'), \
+                mock.patch.object(wt, '_decode_on_faster_whisper',
+                                  lambda size, decode: decode(model)), \
+                mock.patch.object(wt, '_maybe_ingest_audio_sensor'), \
+                mock.patch.object(wt, '_hear_voice',
+                                  lambda user_id, pcm, words: heard.append(len(pcm))):
+            _serve(socket)
+        return socket, decodes, heard
+
+    def test_a_quiet_room_then_unbroken_talk_is_not_decoded_over_and_over(self):
+        # rv_85b8 N1: the room's quiet was halved at every ceiling; one 95 s
+        # stream took 11 decodes of 60-75 s.
+        layout = [(30.0, 'room'), *_words(120, 0.5, 0.04)]
+        socket, decodes, _ = self._run(layout)
+        long_decodes = [d for d, _ in decodes if d >= 30.0]
+        self.assertLessEqual(len(long_decodes), 3, decodes)
+        self.assertEqual(sum(len(f.split()) for f in socket.finals()), 120)
+
+    def test_a_long_gap_carries_one_pause_into_the_next_utterance(self):
+        layout = [(0.5, 'room'), *_words(50, 0.5, 0.1), (10.0, 'room'),
+                  *_words(40, 0.5, 0.1), (0.3, 'room')]
+        socket, decodes, _ = self._run(layout)
+        self.assertEqual([len(f.split()) for f in socket.finals()], [50, 40])
+        last_leading = [lead for d, lead in decodes if d >= 20.0][-1]
+        # One pause of the 10 s gap leads the next utterance (frame rounding
+        # aside), the way a pause final's next utterance would start.
+        self.assertAlmostEqual(last_leading, wt.STREAM_PAUSE_SECONDS, delta=0.05, msg=decodes)
+
+    def test_a_long_quiet_inside_the_carried_front_is_never_the_cut(self):
+        # hartos-57: the second ceiling's buffer starts with audio carried
+        # from the first, and that front holds the longest quiet (3 s) while
+        # the new talk after it is unbroken.  Cutting in the carried front
+        # would send words twice or lose the ones between that quiet and the
+        # front's end; the cut is chosen after the front, so every word ends
+        # up in exactly one final.
+        layout = [(0.5, 'room'), *_words(40, 0.5, 0.1), (6.0, 'room'),
+                  *_words(20, 0.5, 0.1), (3.0, 'room'),
+                  *_words(60, 0.5, 0.04), (0.3, 'room')]
+        socket, _, _ = self._run(layout)
+        counts = [len(f.split()) for f in socket.finals()]
+        self.assertEqual(sum(counts), 120, counts)
+        self.assertEqual(counts[0], 40, counts)
+        self.assertGreater(counts[1], 20, counts)
+
+    def test_only_one_pause_of_the_room_before_a_sentence_reaches_the_voice_window(self):
+        layout = [(58.5, 'room'), *_words(3, 0.8, 0.2), (1.0, 'room')]
+        socket, _, heard = self._run(layout, path='/?user_id=42')
+        self.assertEqual(socket.finals(), ['w w w'])
+        # The sentence (3 x 0.8 s words, 2 x 0.2 s gaps) with a pause of room
+        # before it and the pause that ended it after: never half the room.
+        words_s = 3 * 0.8 + 2 * 0.2
+        bound = len(_audio(words_s + 2 * wt.STREAM_PAUSE_SECONDS + 0.1, ROOM))
+        self.assertLessEqual(max(heard), bound, heard)
+
+
+class _Paced(_Socket):
+    def __aiter__(self):
+        import asyncio
+
+        async def _gen():
+            for m in self._messages:
+                await asyncio.sleep(0.003)
+                self.consumed += 1
+                yield m
+        return _gen()
 
 
 if __name__ == '__main__':
