@@ -51,9 +51,9 @@ _ensure_vendored_agent_ledger()
 
 # Install transformers `_LazyModule.__getattr__` recursion guard FIRST.
 # Any `from core.X import Y` path triggers this package init, so the guard
-# is in place before any submodule pulls in langchain/transformers, on entry
-# paths that never reach hart_intelligence_entry.  HIE calls the same two
-# functions again after its packages_distributions workaround.  Idempotent.
+# is in place before any submodule pulls in langchain/transformers.  Mirrors
+# the install at hart_intelligence_entry.py:80-209 (commit a6d2dca) so
+# entry paths that don't go through HIE are still protected.  Idempotent.
 from core import _transformers_lazy_guard  # noqa: F401
 
 from core.config_cache import get_config, get_secret

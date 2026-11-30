@@ -75,6 +75,11 @@ class FeedMetadata:
     last_updated: Optional[datetime] = None
     etag: str = ''
     last_modified: str = ''
+    # Why the read stopped before the feed's end, one plain sentence for
+    # whoever is shown the items (a break in its XML); empty when the whole
+    # body was read.  Only the standard library's reader (_parse_xml_feed)
+    # stops early: feedparser reads past such a break.
+    stopped_early: str = ''
 
 
 class FeedImporter:
@@ -110,6 +115,13 @@ class FeedImporter:
             return FeedFormat.ATOM
 
         if '<rss' in content_lower or '<channel>' in content_lower:
+            return FeedFormat.RSS
+
+        # RSS 1.0 (RDF): <rdf:RDF xmlns="http://purl.org/rss/1.0/">, its
+        # channel written <channel rdf:about="...">.  rv_feed1 on 9b8939bc6:
+        # nature.com's feed read as UNKNOWN, so the crawler never read it as
+        # a feed.
+        if '<rdf:rdf' in content_lower and 'purl.org/rss/1.0' in content_lower:
             return FeedFormat.RSS
 
         return FeedFormat.UNKNOWN
@@ -283,6 +295,150 @@ class FeedImporter:
 
         return metadata, items
 
+    def parse(self, content: str, url: str) -> Tuple[FeedMetadata, List[FeedItem]]:
+        """Read a feed body already fetched from ``url``: JSON Feed by hand,
+        RSS/Atom with feedparser, or with the standard library's XML reader
+        on a node without feedparser (_parse_xml_feed).  The one reading of
+        a feed body, for fetch_feed and for the web crawler (read_feed)."""
+        if self._detect_format(content) == FeedFormat.JSON:
+            return self._parse_json_feed(content, url)
+        if not FEEDPARSER_AVAILABLE:
+            return self._parse_xml_feed(content, url)
+        return self._parse_with_feedparser(content, url)
+
+    def _parse_xml_feed(self, content: str, url: str) -> Tuple[FeedMetadata, List[FeedItem]]:
+        """RSS 2.0, RSS 1.0 (RDF) and Atom with xml.etree, for a node without
+        feedparser: the "basic XML parsing" this module's import warning
+        promised and nothing did.  The installed desktop and central carry
+        no feedparser (measured 28 Nov 2026: the desktop's python-embed has
+        none; central's image drops it, task #307), so every RSS read raised
+        "feedparser not available" there.
+
+        A document that declares its own entities is refused (ValueError):
+        a feed never needs them, and they are how entity-expansion bombs are
+        built.  xml.etree does not fetch external entities or DTDs.
+
+        A body cut short (a reader's size limit, rv_feed1 on 9b8939bc6: a
+        2 MiB feed went back to page text) keeps every item that ended
+        before the cut; the one cut in half is left out.  A break in the
+        XML (a bare '&', an undefined entity) ends the read the same way,
+        and metadata.stopped_early says where, so a reader can tell the
+        person the feed was read in part (rv_feed1 on 06d464676: 9 of 30
+        items, said nowhere)."""
+        import xml.etree.ElementTree as ET
+        if '<!ENTITY' in content.upper():
+            raise ValueError('the feed declares XML entities')
+
+        def local(el):
+            return el.tag.rsplit('}', 1)[-1] if isinstance(el.tag, str) else ''
+
+        parser = ET.XMLPullParser(events=('start', 'end'))
+        state = {'root': None, 'ended': set(), 'stopped': ''}
+
+        def stopped(sentence, e):
+            # The first stop is the one that matters: after a break the
+            # close below fails too.
+            if not state['stopped']:
+                state['stopped'] = sentence
+            logger.info(f"Feed {url}: {sentence} ({e})")
+
+        def drain():
+            try:
+                for event, el in parser.read_events():
+                    if event == 'start' and state['root'] is None:
+                        state['root'] = el
+                    elif event == 'end' and local(el) in ('item', 'entry'):
+                        state['ended'].add(id(el))
+            except ET.ParseError as e:
+                line, column = getattr(e, 'position', None) or ('?', '?')
+                stopped(f'its XML breaks at line {line}, column {column}, '
+                        'so the items after that point were not read', e)
+
+        parser.feed(content)
+        drain()
+        try:
+            parser.close()
+        except ET.ParseError as e:
+            stopped('it ends before its XML does, so an item cut short there '
+                    'was not read', e)
+        drain()
+        root = state['root']
+        if root is None:
+            raise ValueError('not an XML document')
+
+        def child(el, *names):
+            """The first child named ``names[0]``, else ``names[1]``, ...:
+            the names in order of preference, not the document's order
+            (rv_feed1: a short <description> won over content:encoded)."""
+            for name in names:
+                found = next((c for c in el if local(c) == name), None)
+                if found is not None:
+                    return found
+            return None
+
+        def text(el, *names):
+            found = child(el, *names)
+            return ''.join(found.itertext()).strip() if found is not None else ''
+
+        def ended(el):
+            return id(el) in state['ended']
+
+        top = local(root)
+        if top == 'feed':                      # Atom
+            channel, fmt = root, FeedFormat.ATOM
+            entries = [c for c in root if local(c) == 'entry' and ended(c)]
+        else:                                  # RSS 2.0 (<rss><channel>) or RSS 1.0 (<rdf:RDF>)
+            channel = child(root, 'channel') if top in ('rss', 'RDF') else None
+            if channel is None:
+                raise ValueError(f'not an RSS or Atom document (root <{top}>)')
+            holder = channel if top == 'rss' else root
+            entries = [c for c in holder if local(c) == 'item' and ended(c)]
+            fmt = FeedFormat.RSS
+
+        def link_of(el):
+            if fmt == FeedFormat.RSS:
+                link = text(el, 'link')
+                guid = child(el, 'guid')
+                # An item whose only link is its permalink guid (rv_feed1).
+                if not link and guid is not None and guid.get('isPermaLink', 'true') != 'false':
+                    candidate = ''.join(guid.itertext()).strip()
+                    link = candidate if candidate.startswith(('http://', 'https://')) else ''
+                return link
+            links = [c for c in el if local(c) == 'link']
+            best = next((c for c in links if c.get('rel', 'alternate') == 'alternate'),
+                        links[0] if links else None)
+            return (best.get('href') or '').strip() if best is not None else ''
+
+        metadata = FeedMetadata(
+            url=url, title=text(channel, 'title'),
+            description=text(channel, 'description', 'subtitle'),
+            link=link_of(channel), format=fmt,
+            last_updated=self._parse_datetime(text(channel, 'lastBuildDate', 'updated', 'date')),
+            stopped_early=state['stopped'])
+
+        items = []
+        for entry in entries:
+            body = text(entry, 'encoded', 'content', 'description', 'summary')
+            author_el = child(entry, 'author', 'creator')
+            author = ''
+            if author_el is not None:
+                author = (text(author_el, 'name') or ''.join(author_el.itertext())).strip()
+            categories = [(c.get('term') or ''.join(c.itertext())).strip()
+                          for c in entry if local(c) == 'category']
+            link = link_of(entry)
+            items.append(FeedItem(
+                id=text(entry, 'guid', 'id') or link,
+                title=text(entry, 'title'),
+                content=body,
+                link=link,
+                author=author,
+                published=self._parse_datetime(text(entry, 'pubDate', 'published', 'date')),
+                updated=self._parse_datetime(text(entry, 'updated')),
+                categories=[c for c in categories if c],
+                media_urls=self._extract_images_from_content(body),
+                source_feed=url))
+        return metadata, items
+
     def fetch_feed(self, url: str, etag: str = None,
                    last_modified: str = None) -> Tuple[FeedMetadata, List[FeedItem], bool]:
         """
@@ -310,17 +466,10 @@ class FeedImporter:
                 return FeedMetadata(url=url), [], False
 
             response.raise_for_status()
-            content = response.text
-
-            # Detect format
-            feed_format = self._detect_format(content)
-
-            if feed_format == FeedFormat.JSON:
-                metadata, items = self._parse_json_feed(content, url)
-            elif FEEDPARSER_AVAILABLE:
-                metadata, items = self._parse_with_feedparser(content, url)
-            else:
-                raise ValueError("feedparser not available and non-JSON feed detected")
+            metadata, items = self.parse(response.text, url)
+            if metadata.stopped_early:
+                logger.warning(f"Feed {url} read in part ({len(items)} items): "
+                               f"{metadata.stopped_early}")
 
             # Store conditional request headers
             metadata.etag = response.headers.get('ETag', '')
@@ -468,6 +617,8 @@ class FeedSubscriptionService:
                 'item_count': len(items),
                 'status': 'active'
             }
+            if metadata.stopped_early:
+                subscription['partial'] = metadata.stopped_early
 
             logger.info(f"User {user_id} subscribed to feed: {feed_url}")
             return subscription
@@ -500,6 +651,10 @@ class FeedSubscriptionService:
             subscription['etag'] = metadata.etag
             subscription['last_modified'] = metadata.last_modified
             subscription['last_checked'] = datetime.now(timezone.utc).isoformat()
+            if metadata.stopped_early:
+                subscription['partial'] = metadata.stopped_early
+            else:
+                subscription.pop('partial', None)
 
             return items
 
@@ -533,6 +688,37 @@ class FeedSubscriptionService:
 
 
 # Convenience functions
+def read_feed(content: str, url: str) -> Optional[Tuple[FeedMetadata, List[FeedItem]]]:
+    """``(metadata, items)`` when a body already fetched is an RSS, Atom or
+    JSON feed, else None (not a feed, or a body it cannot parse).  For
+    readers that fetched a page and must tell a feed from a page: the web
+    crawler reads a feed as its items (News Channel demo, 28 Nov 2026: read
+    as page text, the model saw one story of The Verge's feed and made up
+    two).
+
+    JSON counts only as a jsonfeed.org document (its "version" names it).
+    _detect_format also takes any JSON with an "items" list, which suits a
+    feed subscription, but a search API's reply is not a feed: read as one,
+    its links and snippets were dropped (rv_feed1 on 9b8939bc6)."""
+    importer = FeedImporter()
+    kind = importer._detect_format(content or '')
+    if kind == FeedFormat.UNKNOWN:
+        return None
+    if kind == FeedFormat.JSON:
+        try:
+            version = str(json.loads(content).get('version', ''))
+        except (ValueError, AttributeError):
+            return None
+        if 'jsonfeed' not in version.lower():
+            return None
+    try:
+        metadata, items = importer.parse(content, url)
+    except Exception as e:
+        logger.info(f"Not read as a feed ({url}): {e}")
+        return None
+    return (metadata, items) if items else None
+
+
 def fetch_and_parse_feed(url: str) -> Tuple[FeedMetadata, List[FeedItem]]:
     """Fetch and parse a feed without database access."""
     importer = FeedImporter()
@@ -553,6 +739,7 @@ def preview_feed(url: str, limit: int = 5) -> Dict[str, Any]:
                 'format': metadata.format.value
             },
             'item_count': len(items),
+            **({'partial': metadata.stopped_early} if metadata.stopped_early else {}),
             'preview_items': [
                 {
                     'title': item.title,
