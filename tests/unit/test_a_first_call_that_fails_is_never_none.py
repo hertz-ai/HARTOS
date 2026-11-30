@@ -67,8 +67,11 @@ def _server(replies):
 
 @pytest.fixture(scope='module')
 def hie():
+    """The module under test, imported plainly: a broken import of it fails
+    these tests instead of skipping them (review of #171)."""
     os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
-    return pytest.importorskip('hart_intelligence_entry')
+    import hart_intelligence_entry
+    return hart_intelligence_entry
 
 
 @pytest.fixture
