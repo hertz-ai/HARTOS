@@ -713,6 +713,76 @@ def _page_text(html: str, page_url: str) -> str:
     return ' '.join(c for c in chunks if c)
 
 
+#: Characters kept from each feed item's summary, its markup dropped.
+_FEED_SUMMARY_CHARS = 120
+
+
+#: A feed title is read as markup only when it looks like HTML: a closing
+#: tag or an entity reference (feedparser's own test).
+_LOOKS_LIKE_HTML = re.compile(r'</[A-Za-z][\w-]*\s*>|&#?\w+;')
+
+
+def _plain(markup: str) -> str:
+    """The words of a piece of feed HTML, one line.  Inline tags keep a word
+    whole and block tags part words, as on a page (_keep_words_apart):
+    get_text(' ') read "C<sub>2</sub>H<sub>4</sub>" as "C 2 H 4" (rv_feed1
+    on 06d464676)."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(markup or '', 'html.parser')
+    _keep_words_apart(soup)
+    return ' '.join(soup.get_text().split())
+
+
+def _feed_title(title: str) -> str:
+    """A feed's or an item's title, one line.  RSS titles are plain text by
+    the spec: read as markup every time, a programming feed's
+    "std::vector<int>" lost "<int>" and "Use the <div> tag" lost "<div>"
+    (rv_feed1 on 06d464676).  So a title is read as markup only when it
+    looks like HTML (_LOOKS_LIKE_HTML)."""
+    if _LOOKS_LIKE_HTML.search(title or ''):
+        return _plain(title)
+    return ' '.join((title or '').split())
+
+
+def _feed_items_text(body: str, url: str, cut: bool = False):
+    """``(text, item_count)`` when ``body`` is an RSS, Atom or JSON feed
+    (integrations.social.feed_import.read_feed, the one feed reader), else
+    None, and the body is read as a page.  ``cut``: the body stopped at the
+    read limit, so the feed is longer than its items here, and the first
+    line says so; so it does when the reader stopped at a break in the
+    feed's XML (metadata.stopped_early).
+
+    One line per item, in the feed's order: its title (markup dropped),
+    date and link; then up to _FEED_SUMMARY_CHARS characters of its
+    summary as plain words.  Read as page text, a feed is mostly
+    its items' HTML bodies, and the first few thousand characters the agent
+    keeps hold one or two stories.  News Channel demo, 28 Nov 2026: The
+    Verge's feed was 412,067 characters of page text, the model received
+    3,027 of them (one story) and made up two more with links that do not
+    exist."""
+    from integrations.social.feed_import import read_feed
+    feed = read_feed(body, url)
+    if feed is None:
+        return None
+    metadata, items = feed
+    if cut:
+        more = ', cut at the read limit: the feed has more'
+    elif metadata.stopped_early:
+        more = f', read only in part: {metadata.stopped_early}'
+    else:
+        more = ''
+    lines = [f"Feed: {_feed_title(metadata.title) or url} ({len(items)} items{more})"]
+    for n, item in enumerate(items, 1):
+        when = item.published.strftime('%Y-%m-%d %H:%M') if item.published else ''
+        head = ' | '.join(p for p in (_feed_title(item.title), when, item.link or '') if p)
+        lines.append(f"{n}. {head}")
+        words = _plain(item.content)
+        if words:
+            lines.append('   ' + words[:_FEED_SUMMARY_CHARS]
+                         + ('...' if len(words) > _FEED_SUMMARY_CHARS else ''))
+    return '\n'.join(lines), len(items)
+
+
 def _bounded_text(resp) -> tuple:
     """``(text, bytes_read, cut)``: the body of a streamed requests response
     read up to core.constants.MAX_PAYLOAD_BYTES (the node's one body limit,
@@ -767,6 +837,13 @@ def _fallback_fetch(url: str, timeout: int, log: _ProgressLog) -> dict:
         html, size, cut = _bounded_text(resp)
         log.step(f"HTTP {resp.status_code}, {size} bytes received"
                  + (" (a longer page: read up to the size limit)" if cut else ""))
+
+        feed = _feed_items_text(html, getattr(resp, 'url', None) or url, cut=cut)
+        if feed is not None:
+            text, count = feed
+            log.step(f"Read as a feed: {count} items")
+            return {'success': True, 'url': url, 'markdown': text,
+                    'word_count': len(text.split())}
 
         cleaned = _page_text(html, getattr(resp, 'url', None) or url)
         # Too little content is judged on the words alone: a page whose HTML
