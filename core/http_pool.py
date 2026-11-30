@@ -471,10 +471,12 @@ def pooled_post(url: str, timeout=DEFAULT_TIMEOUT, resend: bool = True,
     timeout, review of c53452437).  A scheduler that could not give a slot
     still fails open into the one send.
 
-    ``resend_after_timeout=False``: narrower.  A send that TIMED OUT is not
-    sent again (the server just took the whole budget; a second identical
-    send is a second full wait), but a send that failed any other way (a
-    connection reset) is still sent again, as with the default.  For a
+    ``resend_after_timeout=False``: narrower.  A send whose READ timed out is
+    not sent again (the server just took the whole read budget; a second
+    identical send is a second full wait), but a send that failed any other
+    way is still sent again, as with the default: a connection reset, and a
+    connect timeout, which cost only the connect budget and is the case a
+    cheap second send can still save (review of #170).  For a
     caller whose own fallback decides what comes after a timeout: the chat
     turn (hart_intelligence_entry._pooled_post_with_refusal_check), where
     the re-send after a reset measurably saves a turn and the timeout re-send
@@ -504,8 +506,8 @@ def pooled_post(url: str, timeout=DEFAULT_TIMEOUT, resend: bool = True,
         if sent and not resend:
             raise   # the caller asked for one send, and it was made
         if (sent and not resend_after_timeout
-                and isinstance(exc, requests.exceptions.Timeout)):
-            raise   # it timed out; the caller does not want the same wait twice
+                and isinstance(exc, requests.exceptions.ReadTimeout)):
+            raise   # its read timed out; the caller does not want that wait twice
         # A scheduler error (not a cancel) fails OPEN: never block the call
         # on the queue.  Note this also re-sends when session.post itself
         # raised inside the slot; the retry is the historical behaviour.

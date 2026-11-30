@@ -16,14 +16,17 @@ Now the wrapper asks pooled_post not to re-send after a TIMEOUT
     answered 3 of 12 timed-out turns (71 s, 100 s, 199 s).
 So a timed-out turn waits 2x its budget, not 4x.
 
-Real code throughout: the wrapper's source is run (taken by AST; importing
-hart_intelligence_entry is heavy) with the real core.http_pool.pooled_post,
-and _call is the real one; the servers are real local ones.
+Only a READ timeout loses the re-send: a connect timeout cost only the
+connect budget, and one more send is the cheap thing that can still save the
+turn (review of #170).
+
+Real code throughout: the wrapper is the shipped
+hart_intelligence_entry._pooled_post_with_refusal_check with the real
+core.http_pool.pooled_post, and _call is the real one; the servers are real
+local ones.
 """
-import ast
 import http.server
 import json as _json
-import logging
 import os
 import sys
 import threading
@@ -37,7 +40,6 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-ENTRY = REPO / 'hart_intelligence_entry.py'
 ANSWER = 'from the model'
 
 
@@ -95,19 +97,27 @@ def main_server(monkeypatch):
         stop()
 
 
-def _wrapper(url):
-    """The real _pooled_post_with_refusal_check, defined in a namespace that
-    holds only the globals it reads (the read budget shrunk to 1 s)."""
-    import core.http_pool as hp
-    src = ENTRY.read_text(encoding='utf-8', errors='replace')
-    node = next(n for n in ast.parse(src).body
-                if isinstance(n, ast.FunctionDef)
-                and n.name == '_pooled_post_with_refusal_check')
-    ns = {'os': os, 'logging': logging, 'pooled_post': hp.pooled_post,
-          'LLM_COMPLETION_TIMEOUT': (1, 1), 'LLM_AUTH_HEADERS': {},
-          'GPT_API': url, 'DRAFT_GPT_API': '', 'app': None}
-    exec(compile(ast.Module([node], []), str(ENTRY), 'exec'), ns)  # noqa: S102 - our own source
-    return ns['_pooled_post_with_refusal_check']
+@pytest.fixture(scope='module')
+def hie():
+    """The module under test, imported plainly: a broken import of it fails
+    these tests instead of skipping them (review of #170)."""
+    os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
+    import hart_intelligence_entry
+    return hart_intelligence_entry
+
+
+@pytest.fixture
+def wrapper(hie, monkeypatch):
+    """The shipped _pooled_post_with_refusal_check, its read budget shrunk to
+    1 s and the refusal retry off (it would be a second POST of its own)."""
+    def make(url):
+        monkeypatch.setattr(hie, 'LLM_COMPLETION_TIMEOUT', (1, 1))
+        monkeypatch.setattr(hie, 'LLM_AUTH_HEADERS', {})
+        monkeypatch.setattr(hie, 'GPT_API', url)
+        monkeypatch.setattr(hie, 'DRAFT_GPT_API', '')
+        monkeypatch.setenv('HEVOLVE_LANGCHAIN_REFUSAL_OVERRIDE', '0')
+        return hie._pooled_post_with_refusal_check
+    return make
 
 
 _BODY = {'model': 'm', 'messages': [{'role': 'user', 'content': 'hi'}]}
@@ -115,11 +125,11 @@ _BODY = {'model': 'm', 'messages': [{'role': 'user', 'content': 'hi'}]}
 
 # ── the wrapper, with the real pooled_post ───────────────────────────────
 
-def test_a_timed_out_completion_is_sent_once(main_server):
+def test_a_timed_out_completion_is_sent_once(main_server, wrapper):
     url, posts = main_server('slow')
     t0 = time.monotonic()
-    with pytest.raises(requests.exceptions.Timeout):
-        _wrapper(url)(url, json=dict(_BODY))
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        wrapper(url)(url, json=dict(_BODY))
     waited = time.monotonic() - t0
     assert len(posts) == 1, f'{len(posts)} POSTs after a timeout'
     # The POST count is the guard; the wait only bounds it coarsely (this
@@ -127,19 +137,19 @@ def test_a_timed_out_completion_is_sent_once(main_server):
     assert waited < 3.0, f'waited {waited:.2f}s on a 1 s read budget'
 
 
-def test_a_connection_reset_is_still_sent_again_and_answers(main_server):
+def test_a_connection_reset_is_still_sent_again_and_answers(main_server, wrapper):
     """The re-send that saves a turn after a reset stays (review of d930e46f:
     resend=False removed it, and the turn failed)."""
     url, posts = main_server('reset_then_answer')
-    resp = _wrapper(url)(url, json=dict(_BODY))
+    resp = wrapper(url)(url, json=dict(_BODY))
     assert len(posts) == 2
     assert resp.json()['choices'][0]['message']['content'] == ANSWER
 
 
-def test_a_caller_can_still_ask_for_the_timeout_resend(main_server):
+def test_a_caller_can_still_ask_for_the_timeout_resend(main_server, wrapper):
     url, posts = main_server('slow')
-    with pytest.raises(requests.exceptions.Timeout):
-        _wrapper(url)(url, json=dict(_BODY), resend_after_timeout=True)
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        wrapper(url)(url, json=dict(_BODY), resend_after_timeout=True)
     assert len(posts) == 2
 
 
@@ -154,13 +164,32 @@ def test_resend_false_still_means_one_send_whatever_the_error(main_server):
     assert len(posts) == 1
 
 
+def test_a_connect_timeout_is_still_sent_again(main_server, monkeypatch):
+    """A connect timeout is a Timeout too, but it cost only the connect
+    budget: the second send is cheap and can still save the turn, so
+    resend_after_timeout=False keeps it (review of #170).  The first send's
+    connect timeout is raised by a session that then hands the second send to
+    the real one; a real one needs a host that drops SYNs."""
+    import core.http_pool as hp
+    url, posts = main_server('answer')
+    real_for = hp._llama_session_for
+    calls = []
+
+    class _FirstConnectTimesOut:
+        def post(self, *a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise requests.exceptions.ConnectTimeout('connect timed out')
+            return real_for('user').post(*a, **k)
+
+    monkeypatch.setattr(hp, '_llama_session_for', lambda kind: _FirstConnectTimesOut())
+    resp = hp.pooled_post(url, json=dict(_BODY), timeout=(1, 1),
+                          resend_after_timeout=False)
+    assert len(calls) == 2 and len(posts) == 1
+    assert resp.json()['choices'][0]['message']['content'] == ANSWER
+
+
 # ── CustomGPT._call, the real one ────────────────────────────────────────
-
-@pytest.fixture(scope='module')
-def hie():
-    os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
-    return pytest.importorskip('hart_intelligence_entry')
-
 
 def _model(hie, monkeypatch, *, casual, count, main_url, draft_url=''):
     monkeypatch.setattr(hie, '_g12_kick_off_student', lambda p: None)
