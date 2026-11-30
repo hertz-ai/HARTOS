@@ -540,7 +540,8 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
     def test_only_a_row_that_says_so_and_has_the_ram_moves(self, speeds):
         import dataclasses
         row = _phonetic_row()
-        plain = dataclasses.replace(row, capabilities={'phonetic_ipa': True})
+        assert 'cpu_when_live' not in row.capabilities   # never in the chat prompt (rv_6e20 F2)
+        plain = dataclasses.replace(row, tags=[t for t in row.tags if t != 'cpu-when-live'])
         assert plain.matches_compute(*self.FREE) == 'gpu'
         assert row.matches_compute(6.0, row.ram_gb - 0.5, True) == 'gpu'
 

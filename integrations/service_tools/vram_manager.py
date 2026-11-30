@@ -567,7 +567,7 @@ class VRAMManager:
         'cpu' speed (typical_rtf, the median once MIN_RUNS_FOR_SPEED runs are kept) is at least
         LIVE_RTF; or it is not measured enough yet, so its own runs there measure it; or the hourly
         retry is open (_speed_probe_open), so a reading taken while the CPU was busy is not kept
-        for good.  Read by the catalog's fit for a row whose 'cpu_when_live' capability puts it on
+        for good.  Read by the catalog's fit for a row tagged 'cpu-when-live', which puts it on
         the CPU while the CPU keeps up (ModelEntry.matches_compute).  Owner 2026-11-30: "any AI
         inference in CPU which is not realtime shd not be used for a realtime task"."""
         rtf = self.typical_rtf(tool_name, 'cpu')

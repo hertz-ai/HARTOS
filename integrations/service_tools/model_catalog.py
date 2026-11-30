@@ -946,13 +946,13 @@ class ModelEntry:
 
         Returns: 'gpu', 'cpu', 'cpu_offload', or 'impossible'
         """
-        # A row whose 'cpu_when_live' capability says so runs on the CPU while the CPU keeps up
+        # A row tagged 'cpu-when-live' runs on the CPU while the CPU keeps up
         # live here, measured (vram_manager.cpu_keeps_up), with or without room on the GPU.  Owner
         # 2026-11-30: "any AI inference in CPU which is not realtime shd not be used for a realtime
         # task".  Live that day the phonetic row loaded on the GPU beside the 4B by free memory
         # alone, and the 4B's prompt eval fell from ~2000 to 1.5-38 tok/s for 10 minutes, while
         # this laptop's CPU hears it at 3.2x real time.  Measured slow, the arms below decide.
-        if ((self.capabilities or {}).get('cpu_when_live') and self.supports_cpu
+        if ('cpu-when-live' in (self.tags or []) and self.supports_cpu
                 and budget_ram_gb >= self.ram_gb):
             from .vram_manager import vram_manager
             if vram_manager.cpu_keeps_up(self.id):
@@ -2134,8 +2134,9 @@ class ModelCatalog:
         with a CTC head, fp32 only, IPA out, trained on English-speaking
         children, so 'en' and never multilingual; its own type keeps every
         speech-to-text pick off it.  It runs on the CPU while the CPU keeps up
-        live here, measured ('cpu_when_live', matches_compute; owner 11-30); the
-        GPU decides once the CPU is measured slow.  The room it runs in is its
+        live here, measured (tag 'cpu-when-live', matches_compute; owner 11-30);
+        the GPU decides once the CPU is measured slow.  A tag, not a capability:
+        capabilities are printed into the chat model's prompt (rv_6e20 F2).  The room it runs in is its
         VRAM budget's floor, on either device, so the orchestrator says 'gpu'
         only when that booking succeeds.  Idle timeout: the speaker's session
         window, imported, not retyped."""
@@ -2156,9 +2157,9 @@ class ModelCatalog:
             disk_gb=round(sum(PHONETIC_FILES.values()) / 1e9, 2),
             backend='torch', supports_gpu=True, supports_cpu=True,
             idle_timeout_s=IDLE_S,
-            capabilities={'phonetic_ipa': True, 'cpu_when_live': True},
+            capabilities={'phonetic_ipa': True},
             languages=['en'],
-            tags=['local', 'phonetic', f'license:{PHONETIC_LICENSE}'],
+            tags=['local', 'phonetic', 'cpu-when-live', f'license:{PHONETIC_LICENSE}'],
         ), persist=False)
         return 1
 
