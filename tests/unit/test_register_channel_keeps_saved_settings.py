@@ -39,6 +39,10 @@ def test_reconnect_keeps_the_saved_self_chat_switch(saved_channels):
     out = _register_channel()("whatsapp", "{}")
 
     assert "registered and enabled" in out
+    # The stored value first, so on a register_channel that replaces the
+    # whole config this fails on the merge itself, not on the reader's import
+    # (review of #167, 29 Nov).
+    assert saved_channels["whatsapp"]["config"].get("enable_self_chat_agent") is False
     from integrations.channels.self_chat import saved_self_chat_setting
     assert saved_self_chat_setting("whatsapp") is False
 
