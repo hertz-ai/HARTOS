@@ -8840,6 +8840,12 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # so messages[-1] is control JSON and the extractor below would hand it
         # to the user verbatim.  Ask for the answer first — once, here, where
         # the turn is finalised exactly once (#799/D33).
+        # What the log held before that round, by text (the #725 sync can
+        # shift positions): the walk back below tells the round's own words
+        # from words written before it.
+        _before_synthesis = {_m.get('content') for _m in group_chat.messages
+                             if isinstance(_m, dict)
+                             and isinstance(_m.get('content'), str)}
         _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor)
         # The synthesis round runs after the loop's last read of the mark.  A
         # person who arrives during it gets the pause, not the steer or the
@@ -8889,6 +8895,21 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                 if _reuse_message_is_user_answer(_cand):
                     _picked = _cand
                     break
+            # Words written before the synthesis round, when the turn ends on
+            # steps that only save: then the reply is the one the step before
+            # the saves wrote (_reuse_turn_written_reply, the rule the
+            # synthesis gate applies when every step finished).  Live
+            # 2026-11-30 08:52 IST, agent 354 (request 09894b6e): step 2 wrote
+            # the page-2 lesson, step 3 ("Call save_data_in_memory ...") wrote
+            # library options before its save, did not finish, the round
+            # wrote nothing, and the library options went out.  The round's
+            # own words (an honest "progress was not saved") stay the reply.
+            if (_picked is not None and isinstance(_picked.get('content'), str)
+                    and _picked.get('content') in _before_synthesis):
+                _turn_reply = _reuse_turn_written_reply(user_prompt, group_chat)
+                if _turn_reply is not None:
+                    _picked = _turn_reply
+                    _why = "the answer of the step before the turn's saves"
             if _picked is None:
                 _picked = _reuse_turn_refused_prose(user_prompt, _msgs)
                 _why = "this turn's own words the answer rules refused"
