@@ -351,8 +351,9 @@ VOICE_WINDOW_HEADER = ("The app's record of who spoke near this device in the la
 VOICE_WINDOW_PHONES = ("The sounds in [brackets] are what the phonetic model heard, in IPA. "
                        "It knows English sounds, so a sound English lacks is written as "
                        "the nearest English one.")
-VOICE_WINDOW_UNPLACED = ("A line marked ? is a voice the app could not tell apart (too "
-                         "short, or not yet known); it is not another person.")
+VOICE_WINDOW_UNPLACED = ("A line marked ? means the app could not tell whose voice or "
+                         "sound it was; it may be the person, someone else, or a noise, "
+                         "and a noise can carry sounds in [brackets] too.")
 
 
 def voice_window(person: str, phones: bool = False) -> str:
