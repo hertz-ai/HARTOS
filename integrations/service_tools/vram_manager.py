@@ -11,7 +11,7 @@ Pattern from: integrations/vision/minicpm_installer.py (detect_gpu)
 import logging
 import os
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,9 @@ MODE_HEADROOM_GB = 0.3
 _MODES_KEY = '__modes__'
 
 # VRAM budget table: tool_name -> (min_vram_gb, model_size_gb)
+# CHANGE A ROW WHEN THE TOOL'S GPU LOAD CHANGES (dtype, quant, weights): the row is the
+# code's own statement of that load, and the 'gpu' peak measured under the old row is
+# then measured again instead of booked forever (VRAMManager._mode_row).
 VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "acestep":              (6.0,  4.0),
     "diffrhythm":           (6.0,  4.0),    # singing voice synthesis
@@ -160,6 +163,14 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
 # one implementation; HARTOS cannot import Nunba, so the canonical home is here.)
 _CUDA12_MIN_DRIVER_WIN = 527.41    # Windows
 _CUDA12_MIN_DRIVER_LINUX = 525.60  # Linux
+
+
+def _declaration(tool_name: str) -> Optional[List[float]]:
+    """``tool_name``'s VRAM_BUDGETS row as stored beside its mode readings (a list, as JSON
+    keeps it), or None for a tool with no declaration.  The load those readings belong to
+    (VRAMManager._mode_row)."""
+    declared = VRAM_BUDGETS.get(tool_name)
+    return [float(x) for x in declared] if declared else None
 
 
 def _nvidia_driver_supports_cuda12(driver_version: Optional[str]) -> bool:
@@ -434,10 +445,15 @@ class VRAMManager:
                     for k, v in modes.items():
                         try:
                             rtf = v.get('rtf') or []
+                            declared = v.get('declared')
                             self._modes[str(k)] = {
                                 'peak_gb': float(v.get('peak_gb') or 0.0),
                                 'rtf': [float(x) for x in rtf
-                                        if isinstance(x, (int, float)) and x > 0][-RTF_SAMPLES:]}
+                                        if isinstance(x, (int, float)) and x > 0][-RTF_SAMPLES:],
+                                # The load these were measured under (_mode_row); None for a
+                                # row written before rows carried it.
+                                'declared': ([float(x) for x in declared]
+                                             if isinstance(declared, list) else None)}
                         except (AttributeError, TypeError, ValueError) as e:
                             logger.debug(f"VRAM measured: mode row {k!r} skipped: {e}")
         except Exception as e:
@@ -553,18 +569,48 @@ class VRAMManager:
         if not tool_name or not mode:
             return
         with self._alloc_lock:
-            entry = self._modes.setdefault(f"{tool_name}@{mode}", {'peak_gb': 0.0, 'rtf': []})
+            entry = self._mode_row(tool_name, mode)
+            if entry is None:
+                # First run of this load (for 'gpu': a new declaration, or a row written
+                # before rows carried one): its readings start over (_mode_row).
+                entry = self._modes[f"{tool_name}@{mode}"] = {'peak_gb': 0.0, 'rtf': []}
+                if mode == 'gpu':
+                    entry['declared'] = _declaration(tool_name)
             if isinstance(peak_gb, (int, float)) and 0 < peak_gb <= 64.0:
                 entry['peak_gb'] = round(max(entry['peak_gb'], float(peak_gb)), 3)
             if isinstance(rtf, (int, float)) and 0 < rtf <= 100.0:
                 entry['rtf'] = (entry['rtf'] + [round(float(rtf), 3)])[-RTF_SAMPLES:]
             self._persist_measured()
 
+    def _mode_row(self, tool_name: str, mode: str) -> Optional[Dict[str, Any]]:
+        """The kept readings of ``tool_name`` in ``mode``, or None when there are none for the
+        load the code declares today.
+
+        A 'gpu' row belongs to the GPU load it was measured under, and the tool's VRAM_BUDGETS
+        declaration is the code's own statement of that load: whoever changes how a model loads
+        on the GPU changes it (aa81bfb4f: phonetic fp32 -> fp16, (2.0, 1.3) -> (1.2, 0.65)).  A
+        'gpu' row measured under another declaration, or written before rows carried one, is
+        another load's: its MAX-kept peak would keep booking the old load forever (review of
+        aa81bfb4f), so it is not read, and the next run measures again.  Other modes' rows are
+        not scoped: the declaration states the GPU load and says nothing about CPU speed (for
+        phonetic the CPU stays fp32), and dropping a CPU speed would let an unmeasured CPU take
+        live turns (cpu_keeps_up) against the owner's 11-30 rule (hartos-91, 12-01).
+
+        LIMIT: the declaration is a proxy for "the GPU load changed".  A load change made
+        without editing VRAM_BUDGETS (a weight or quant swap, a driver change) keeps the old
+        peak; VRAM_BUDGETS' own comment asks for the edit."""
+        entry = self._modes.get(f"{tool_name}@{mode}")
+        if not entry:
+            return None
+        if mode == 'gpu' and entry.get('declared') != _declaration(tool_name):
+            return None
+        return entry
+
     def mode_measurement(self, tool_name: str, mode: str
                          ) -> Tuple[Optional[float], Optional[float]]:
         """(peak_gb, rtf) measured for ``tool_name`` in ``mode`` here, or None for each one not
         measured yet.  rtf is the minimum of the kept runs."""
-        entry = self._modes.get(f"{tool_name}@{mode}") or {}
+        entry = self._mode_row(tool_name, mode) or {}
         peak = entry.get('peak_gb') or None
         runs = entry.get('rtf') or []
         return peak, (min(runs) if runs else None)
@@ -616,7 +662,7 @@ class VRAMManager:
         nothing else qualified, the face was never set up again, and no new run could replace the
         reading: every video turn on that machine was heard for good (critic review, 29 Nov).  A
         machine that really runs under real time still measures so in most of its runs."""
-        runs = sorted((self._modes.get(f"{tool_name}@{mode}") or {}).get('rtf') or [])
+        runs = sorted((self._mode_row(tool_name, mode) or {}).get('rtf') or [])
         if len(runs) < MIN_RUNS_FOR_SPEED:
             return None
         mid = len(runs) // 2

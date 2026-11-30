@@ -101,7 +101,10 @@ def test_one_malformed_mode_row_never_empties_the_other_measurements(vm, tmp_pat
     persist wrote that loss back).  Now only the bad row is skipped."""
     (tmp_path / 'vram_measured.json').write_text(json.dumps({
         'whisper': 1.2,
-        '__modes__': {'avatarforcing@gpu': {'peak_gb': 0.55, 'rtf': [1.46]},
+        # The good 'gpu' row carries the load it was measured under, as every row written
+        # since the stale-peak fix does (a row without one is re-measured: _mode_row).
+        '__modes__': {'avatarforcing@gpu': {'peak_gb': 0.55, 'rtf': [1.46],
+                                            'declared': vm_mod._declaration('avatarforcing')},
                       'avatarforcing@cpu_audio': {'peak_gb': 'lots', 'rtf': [0.4]},
                       'broken': 'not a row'}}), encoding='utf-8')
     fresh = vm_mod.VRAMManager()
