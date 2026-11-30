@@ -2591,54 +2591,6 @@ def _hear_voice(user_id, pcm: bytes, words: str) -> None:
         logger.warning('STT stream: the voice was not told apart', exc_info=True)
 
 
-def _speaker_turns_feed(user_id, websocket):
-    """This microphone's line to the speaker-turns worker, or None (the model
-    is not on this machine yet, or it could not be asked for)."""
-    try:
-        from integrations.audio import speaker_turns
-        return speaker_turns.feed('%s:%s' % (user_id or 'anon', id(websocket)))
-    except Exception:
-        logger.warning('STT stream: no speaker turns for this microphone', exc_info=True)
-        return None
-
-
-def _run_off_the_loop(work) -> None:
-    """Run ``work`` on a thread of its own: the stream's event loop never
-    waits for it, and a failure in it is logged and goes no further."""
-    def _guarded():
-        try:
-            work()
-        except Exception:
-            logger.warning('STT stream: a background read failed', exc_info=True)
-
-    threading.Thread(target=_guarded, name='stt-background-read', daemon=True).start()
-
-
-def _log_speaker_turns(feed, received_bytes: int, final_bytes: int, sent: bool,
-                       kind: str) -> None:
-    """One INFO line per final: what the speaker-turns model had labelled of
-    this utterance when its final was sent, and how far its labels trailed
-    the audio.  A measurement only (design D6, step a).  The read runs on a
-    thread; the final has already gone and never waits for it."""
-    to_s = received_bytes / (2.0 * STREAM_SAMPLE_RATE)
-    from_s = max(0.0, to_s - final_bytes / (2.0 * STREAM_SAMPLE_RATE))
-    sent_at = time.monotonic()
-
-    def _read():
-        got = feed.turns(from_s, to_s)
-        if got is None:
-            logger.info("STT final (%s, sent=%s): speaker turns not known", kind, sent)
-            return
-        turns = got['turns']
-        logger.info(
-            "STT final (%s, sent=%s): %.1f s of audio, %d speaker turn(s) by %d voice(s) "
-            "labelled so far; labels trail the audio by %.2f s; read %.2f s after the final",
-            kind, sent, to_s - from_s, len(turns), len({t[2] for t in turns}),
-            max(0.0, got['heard_s'] - got['labelled_s']), time.monotonic() - sent_at)
-
-    _run_off_the_loop(_read)
-
-
 def _ws_path(websocket) -> str:
     """Best-effort URL-path extractor across websockets lib versions.
 
@@ -2967,9 +2919,6 @@ async def _stt_stream_handler(websocket):
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
         utterance = _close_utterance()
-        # Read now: the final's decode empties ``buf``, and frames that
-        # arrive while it runs belong to the next utterance.
-        heard_bytes, utterance_bytes = received, len(buf.getvalue())
 
         async def _run():
             if before:
@@ -2980,8 +2929,6 @@ async def _stt_stream_handler(websocket):
                                          user_id, kind=kind)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
-            if turns_feed is not None:
-                _log_speaker_turns(turns_feed, heard_bytes, utterance_bytes, sent, kind)
             await _end_shown(utterance, sent)
 
         final_task = asyncio.ensure_future(_run())
@@ -3009,10 +2956,6 @@ async def _stt_stream_handler(websocket):
         if quiet_s >= STREAM_PAUSE_SECONDS and utterance == shown['utterance']:
             pause_due['utterance'] = utterance
 
-    # Who spoke when: every frame goes to the speaker-turns worker as it
-    # arrives.  Its labels are logged at each final and nothing reads them
-    # yet (design D6, step a): they decide nothing and drop nothing.
-    turns_feed = _speaker_turns_feed(user_id, websocket)
     logger.info("STT stream opened (%s)", 'call' if call_id else 'mic')
     try:
         async for message in websocket:
@@ -3076,8 +3019,6 @@ async def _stt_stream_handler(websocket):
             if chunk_pcm:
                 audio_buffer.write(chunk_pcm)
                 received += len(chunk_pcm)
-                if turns_feed is not None:
-                    turns_feed.push(chunk_pcm)
 
             buf_size = audio_buffer.getbuffer().nbytes
 
@@ -3164,8 +3105,6 @@ async def _stt_stream_handler(websocket):
     except Exception as e:
         ended_by = e
     finally:
-        if turns_feed is not None:
-            turns_feed.close()
         pending = [t for t in (interim_task, final_task) if t is not None]
         if pending:
             try:
