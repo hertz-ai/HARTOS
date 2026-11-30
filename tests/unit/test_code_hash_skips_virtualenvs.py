@@ -44,6 +44,19 @@ def test_a_site_packages_tree_is_not_hashed_wherever_it_sits(tmp_path):
     assert set(manifest) == {"pkg/a.py"}
 
 
+def test_a_dist_packages_tree_in_any_case_is_not_hashed(tmp_path):
+    """Debian's dist-packages, and either name in another case, is the same
+    kind of tree: core.venv_paths._is_distribution_dir decides it (review of
+    #142, 29 Nov; it matched only 'site-packages', case-sensitive)."""
+    _write(tmp_path / "pkg" / "a.py")
+    _write(tmp_path / "usr" / "lib" / "python3" / "dist-packages" / "dep.py")
+    _write(tmp_path / "tools" / "Site-Packages" / "dep2.py")
+
+    manifest = compute_file_manifest(str(tmp_path))
+
+    assert set(manifest) == {"pkg/a.py"}
+
+
 def test_the_named_excludes_still_apply(tmp_path):
     _write(tmp_path / "pkg" / "a.py")
     _write(tmp_path / ".venv" / "lib" / "x.py")

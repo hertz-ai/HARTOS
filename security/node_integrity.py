@@ -11,6 +11,8 @@ import threading
 from pathlib import Path
 from typing import Optional, Tuple, Dict
 
+from core.venv_paths import _is_distribution_dir
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey, Ed25519PublicKey,
 )
@@ -717,10 +719,12 @@ def _is_foreign_tree(entry: Path) -> bool:
         checkout was walked in full, and two boot threads sat in
         ``compute_code_hash`` for 12+ minutes while ``init_social``
         waited behind them);
-      * an installed-package tree -- a ``site-packages`` directory,
-        wherever its parent sits.
+      * an installed-package tree -- a ``site-packages`` or Debian's
+        ``dist-packages`` directory, in any case, wherever its parent sits:
+        core.venv_paths._is_distribution_dir, the one rule for that question
+        (HARTOS #165's ratchet walk asks it too; review of #142, 29 Nov).
     """
-    if entry.name in _EXCLUDE_DIRS or entry.name == 'site-packages':
+    if entry.name in _EXCLUDE_DIRS or _is_distribution_dir(str(entry)):
         return True
     try:
         return (entry / 'pyvenv.cfg').is_file()
