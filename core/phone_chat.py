@@ -94,10 +94,13 @@ def agent_reply_body(turn_body, request_id, dynamic_data=None):
         client that does not know a key ignores it.
       * what a phone's native chat screen needs to show any reply.  Android
         parses this body as Revision_Response_Message, which has no `text`
-        field: the bubble is drawn from answerList, a message without a
-        priority is dropped (AbstractChatActivity.addNewMessage), answer
-        chips come from optionLists (the map's `options`) and the Teach
-        Yourself mode from `teachme`.  Derived the same way for every agent.
+        field: the bubble is drawn from answerList, `priority` 99 marks the
+        turn's final reply (AbstractChatActivity.addNewMessage gives a
+        message with none 0, a reply row, and drops it when empty; an
+        agent's mid-turn send carries core.constants.CHAT_REPLY_PRIORITY),
+        answer chips come from optionLists (the map's `options`) and the
+        Teach Yourself mode from `teachme`.  Derived the same way for every
+        agent.
     """
     body = dict(turn_body or {})
     # RN's CustomBotChatScreen shows `message` before `text`, so nothing but

@@ -39,6 +39,7 @@ from core.constants import (
     CHAT_ACTION_STATUS,
     CHAT_ACTION_THINKING,
     CHAT_BUBBLE_PRIORITY,
+    CHAT_REPLY_PRIORITY,
 )
 
 logger = logging.getLogger(__name__)
@@ -547,7 +548,8 @@ def publish_agent_message(
     the Nunba gui_app.log 2026-09-26: WinError 10061, the agent's question
     never arrived).  The envelope is the one CREATE has published since
     2026-06-09 and chat-stream subscribers parse (text, request_id,
-    prompt_id, bot_type, options, page_image_url).
+    prompt_id, bot_type, options, page_image_url), plus the reply-row
+    ``priority`` (core.constants.CHAT_REPLY_PRIORITY, #339).
 
     ``persona``: the persona the person this message is for has with this
     agent, so their screen names it beside the agent's name (owner
@@ -596,6 +598,9 @@ def publish_agent_message(
         words_without_media_tags)
     payload = {
         'text': [words_without_media_tags(text_str)],
+        # A reply row on every client (core.constants.CHAT_REPLY_PRIORITY):
+        # sent so no copy of the row is left without one (#339).
+        'priority': CHAT_REPLY_PRIORITY,
         'request_id': request_id,
         'prompt_id': prompt_id,
         'bot_type': 'Custom GPT',

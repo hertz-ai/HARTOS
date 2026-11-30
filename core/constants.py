@@ -728,6 +728,15 @@ CHAT_ACTION_THINKING: str = 'Thinking'
 # Canned pipeline PROGRESS (publish_chat_stage / routing status) → drives the
 # "analysing…" spinner ONLY, never a Step.
 CHAT_ACTION_STATUS: str = 'Status'
+# An agent's message to the person during a turn (send_message_to_user, ONE
+# publisher: crossbar_publish.publish_agent_message): a reply row, neither
+# thinking (49) nor the turn's final /chat reply (99, which the phone takes as
+# the person's own turn id).  0 is what the phone already gives a message that
+# carries none (AbstractChatActivity.addNewMessage, owner 2026-10-20); Nunba
+# web draws any value but 48/49/50 as it draws none.  Sent explicitly so no
+# client copy of the row is left without a priority (#339: a row kept at null
+# never got its text and reply look).
+CHAT_REPLY_PRIORITY: int = 0
 
 
 # ──────────────────────────────────────────────────────────────────────
