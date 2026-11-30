@@ -41,7 +41,6 @@ import io
 import json
 import os
 import threading
-from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -141,11 +140,10 @@ def _names(recipe_reply, calls, holds=False, **extra):
         '_record_lifecycle': lambda *a, **k: None,
         '_push_workflow_flowchart': lambda *a, **k: None,
         '_chat_reply': lambda uid, rid, text, **payload: (text, payload),
-        # Phase 2 times the turn and asks for the last step's words
-        # (create_recipe.build_turn_answer, #355); none here, so the notice
-        # stays the reply as these tests expect.
-        'datetime': datetime, 'timezone': timezone,
-        'build_turn_answer': lambda *a, **k: None,
+        # Phase 2 answers with the last step's words recipe() carried for
+        # the turn (create_recipe.build_turn_words, #355); none here, so the
+        # notice stays the reply as these tests expect.
+        'build_turn_words': None,
     }
     ns.update(extra)
     exec(_helpers(), ns)

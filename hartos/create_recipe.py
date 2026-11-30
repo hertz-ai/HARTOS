@@ -59,7 +59,7 @@ from core.file_cache import atomic_json_write  # canonical atomic write (tmp + f
 import uuid
 import asyncio
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 import time
 import re
 import json
@@ -8062,6 +8062,14 @@ request_id_list = TTLCache(ttl_seconds=7200, max_size=500, name='create_request_
 import contextvars  # noqa: E402
 turn_text_is_the_persons = contextvars.ContextVar(
     'create_turn_text_is_the_persons', default=True)
+# The words the build's last step wrote as its answer on this turn
+# (build_turn_answer), or None.  recipe() clears it at every call and fills
+# it as soon as the build's rounds return, before its finish: the timer
+# agents that finish builds register their own group chat under the
+# session's key (create_time_agents), and the receipt cannot be read back
+# after that (review rv_4b88 of 4b889d5b5, F1).  /chat's build turn answers
+# with it once recipe() returns, in the same thread (#355).
+build_turn_words = contextvars.ContextVar('create_build_turn_words', default=None)
 recipe_for_persona = TTLCache(
     ttl_seconds=7200, max_size=500,
     name='create_recipe_for_persona',
@@ -8436,6 +8444,8 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
     user_prompt = f'{user_id}_{prompt_id}'
     request_id_list[user_prompt] = request_id
     turn_text_is_the_persons.set(bool(text_is_the_persons))
+    build_turn_words.set(None)
+    began = datetime.now(timezone.utc)
     # A turn begins with no pause pending (helper_fun.clear_pause_request).
     helper_fun.clear_pause_request()
     current_app.logger.info('--' * 100)
@@ -8474,6 +8484,11 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
             error_message = traceback.format_exc()
             current_app.logger.error(f"Error occurred in create Recipe stack trace:\n{error_message}")
             last_response = get_response_group(user_id, text, prompt_id, True, e, autonomous=autonomous)
+
+    # The last step's written answer, read while the build's own chat still
+    # holds its receipt: the finish below builds the timer agents, whose chat
+    # takes the session's slot (build_turn_words).
+    build_turn_words.set(build_turn_answer(user_id, prompt_id, since=began))
 
     # Rest of the function remains the same...
     if scheduler_check.get(user_prompt) is True:
@@ -8530,7 +8545,12 @@ def build_turn_answer(user_id, prompt_id, since):
     The last step of the last flow, read by committed_answer_words: its
     newest record is the Assistant's written answer (a send's or the
     person's reply's record gives None), made ``since`` the turn began.
-    None too for an agent with no steps, and for anything unreadable."""
+    None too for an agent with no steps, and for anything unreadable.
+
+    recipe() calls it as soon as the build's rounds return and carries the
+    result for the turn (build_turn_words): read after recipe()'s finish, the
+    session's chat slot holds the timer agents' chat and the receipt no
+    longer resolves (rv_4b88 F1)."""
     try:
         flows = (get_prompt_config_json(prompt_id) or {}).get('flows') or []
         actions = (flows[-1] or {}).get('actions') if flows else None

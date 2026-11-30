@@ -20,6 +20,20 @@ build, and anything unreadable.  Agent_status stays 'completed': the clients
 key on it, never on the notice's text (Nunba web NunbaChatProvider.jsx:884,
 chatbot_routes.py:3850, Android AbstractChatActivity.java:7604).
 
+Forward fix after the review of 4b889d5b5 (rv_4b88, REJECTED, F1 confirmed
+by probe): Phase 2 read those words AFTER recipe() returned, and by then
+recipe()'s finish had built the timer agents (create_time_agents_and_create_
+scheduled_jobs -> create_time_agents), which register the timer group chat
+under the same '{user_id}_{prompt_id}' key.  The receipt resolved against
+that chat, the read gave None, and every finished build still answered the
+notice (live again 11-30 14:09 IST, agent 366).  recipe() now reads them
+itself, right after the build's rounds return and before its finish, and
+carries them for the turn (create_recipe.build_turn_words); Phase 2 answers
+with what it carries.  TestTheWordsOutliveTheBuildsFinish runs the real
+Phase 2 block over the real recipe() finish and the real create_time_agents
+(only the tool-schema boundary, which this venv cannot build, is stubbed, as
+the reviewer's probe did).
+
     python -m pytest tests/unit/test_a_build_turn_answers_with_its_steps_words.py -q
 """
 from __future__ import annotations
@@ -160,69 +174,173 @@ class TestTheBuildsLastStep:
         assert cr.build_turn_answer(UID, _PID, since=TURN_BEGAN) is None
 
 
-# ── /chat Phase 2: the real block ───────────────────────────────────────────
+# ── recipe(): the words are read before the build's finish moves its chat ──
 
-def _phase2(monkeypatch, answer, saved=False):
+def _no_dispatch_module(monkeypatch):
     import types
     fake = types.ModuleType('integrations.agent_engine.dispatch')
     fake.mark_create_start = lambda **k: None
     fake.mark_create_end = lambda: None
     monkeypatch.setitem(sys.modules, 'integrations.agent_engine.dispatch', fake)
-    asked = []
 
-    def _answer(uid, pid, since=None):
-        asked.append((uid, pid, since))
-        return answer
 
+@pytest.fixture
+def real_finish(registries, monkeypatch, tmp_path):
+    """recipe() as it runs, its build rounds replaced by what they leave on a
+    build whose one plain-text step the Assistant answered: the step's
+    record in the ledger, the answer in the build's group chat, and the
+    build marked done (_finish_flow's scheduler_check).  Everything after the
+    rounds is real: the timer agents, the job review, the reply.  Stubbed:
+    the agent-db PATCH (network) and the tool-schema registration this venv
+    cannot build (pydantic ForwardRef on 3.12.3; rv_4b88 probe3)."""
+    from flask import Flask
+    from hartos import create_recipe as cr
+    import core.agent_tools as cat
+    import core.agent_tool_menu as catm
+
+    ctx = Flask('build-turn-finish').app_context()
+    ctx.push()
+    monkeypatch.setattr(cr.helper_fun, 'PROMPTS_DIR', str(tmp_path))
+    (tmp_path / f'{_PID}_0_recipe.json').write_text(
+        '{"status": "completed", "actions": []}', encoding='utf-8')
+    monkeypatch.setattr(cr, 'get_prompt_config_json', lambda pid: _config([STEP]))
+    monkeypatch.setattr(cr.helper_fun, 'load_agent_data_from_file', lambda *a, **k: None)
+    monkeypatch.setattr(cr, 'update_agent_creation_to_db', lambda pid: None)
+    monkeypatch.setattr(cat, 'register_core_tools', lambda *a, **k: None)
+    monkeypatch.setattr(catm, 'fit_background_leg', lambda *a, **k: None)
+    for cache, key, value in ((cr.user_tasks, UP, SimpleNamespace()),
+                              (cr.scheduler_check, UP, False),
+                              (cr.time_agents, UP, None),
+                              (cr.time_actions, UP, None),
+                              (cr.final_recipe, _PID, None),
+                              (cr.request_id_list, UP, None)):
+        monkeypatch.setitem(cache, key, value)
+    token = cr.build_turn_words.set(None) if hasattr(cr, 'build_turn_words') else None
+    build_chat = SimpleNamespace(messages=[
+        {'role': 'user', 'name': 'ChatInstructor', 'content': DISPATCH},
+        {'role': 'user', 'name': 'Assistant', 'content': LESSON}], agents=[])
+
+    def rounds(*records, write=True, done=True):
+        """The build's rounds: register the ledger and the build chat, have
+        the completion gate record the answer (the real writer), end the
+        build.  ``records``: older records already on the step."""
+        def _rounds(user_id, text, prompt_id, *a, **k):
+            task = SimpleNamespace(result=None,
+                                   context={'verification_evidence': list(records)})
+            lh.register_ledger_for_session(
+                UP, SimpleNamespace(tasks={'action_1': task}, save=lambda: True))
+            lh.register_groupchat_for_session(UP, build_chat)
+            if write:
+                assert lh._record_verifier_evidence(
+                    UP, 1, {'evidence': {'message_index': 1,
+                                         'kind': 'user_visible_result'}})
+            if done:
+                cr.scheduler_check[UP] = True
+                return 'Agent created successfully'
+            return 'Which topic would you like?'
+        monkeypatch.setattr(cr, 'get_response_group', _rounds)
+
+    yield cr, rounds, build_chat
+    if token is not None:
+        cr.build_turn_words.reset(token)
+    ctx.pop()
+
+
+def _phase2_over_the_real_recipe(monkeypatch, cr):
+    """The real Phase 2 block, its recipe() the real one."""
+    _no_dispatch_module(monkeypatch)
+    ns = _names(NOTICE, [], _in_review=True, _in_convo=False,
+                recipe=cr.recipe, build_turn_answer=cr.build_turn_answer,
+                build_turn_words=getattr(cr, 'build_turn_words', None))
+    exec(_block('_in_review and not _in_convo', '_phase2_turn'), ns)
+    return ns['_phase2_turn']()
+
+
+class TestTheWordsOutliveTheBuildsFinish:
+
+    def test_the_finished_builds_reply_is_the_lesson(self, real_finish, monkeypatch):
+        """F1 of rv_4b88: the timer agents take the session's chat slot, and
+        the person still gets the lesson, not the notice."""
+        cr, rounds, build_chat = real_finish
+        rounds()
+        text, payload = _phase2_over_the_real_recipe(monkeypatch, cr)
+        assert lh.get_registered_groupchat(UP) is not build_chat, (
+            'the finish did not run: the timer chat never took the slot')
+        assert text == LESSON, text
+        assert payload['Agent_status'] == 'completed'
+
+    def test_an_answer_recorded_before_this_turn_is_not_the_reply(
+            self, real_finish, monkeypatch):
+        """The step's only record is an earlier run's: the notice stays."""
+        cr, rounds, _ = real_finish
+        rounds(_record(LESSON, 1, NOW), write=False)
+        text, _payload = _phase2_over_the_real_recipe(monkeypatch, cr)
+        assert text == NOTICE, text
+
+    def test_a_turn_that_ends_nothing_carries_no_words(self, real_finish):
+        """recipe() clears what an earlier turn on this thread carried."""
+        cr, rounds, _ = real_finish
+        cr.build_turn_words.set('an earlier turn\'s lesson')
+        rounds(write=False, done=False)
+        assert cr.recipe(UID, 'cricket', _PID, None, 'req-2') == 'Which topic would you like?'
+        assert cr.build_turn_words.get() is None
+
+
+# ── /chat Phase 2: the real block ───────────────────────────────────────────
+
+class _Carried:
+    """create_recipe.build_turn_words as Phase 2 sees it: what recipe()
+    carried for this turn, and how often it was read."""
+
+    def __init__(self, words):
+        self.words, self.reads = words, 0
+
+    def get(self):
+        self.reads += 1
+        return self.words
+
+
+def _phase2(monkeypatch, answer, saved=False):
+    _no_dispatch_module(monkeypatch)
+    carried = _Carried(answer)
     calls = []
     ns = _names(NOTICE, calls, _in_review=True, _in_convo=False,
-                build_turn_answer=_answer)
+                build_turn_words=carried)
     if saved:
         ns['resume_build_input'][UP] = {'input': _GOAL, 'label': f'"{_LABEL}"'}
     exec(_block('_in_review and not _in_convo', '_phase2_turn'), ns)
     text, payload = ns['_phase2_turn']()
-    return text, payload, asked
+    return text, payload, carried
 
 
 class TestThePersonsBuildTurnReply:
 
     def test_the_steps_words_are_the_reply(self, monkeypatch):
-        text, payload, asked = _phase2(monkeypatch, LESSON)
+        text, payload, carried = _phase2(monkeypatch, LESSON)
         assert text == LESSON, text
         assert payload['Agent_status'] == 'completed'
-        assert len(asked) == 1 and asked[0][:2] == (UID, _PID), asked
-
-    def test_the_answer_is_bounded_to_this_turn(self, monkeypatch):
-        before = datetime.now(timezone.utc)
-        _, _, asked = _phase2(monkeypatch, LESSON)
-        since = asked[0][2]
-        assert isinstance(since, datetime) and since.tzinfo is not None, since
-        assert before <= since <= datetime.now(timezone.utc), since
+        assert carried.reads == 1, carried.reads
 
     def test_no_written_answer_keeps_the_notice(self, monkeypatch):
         text, payload, _ = _phase2(monkeypatch, None)
         assert text == NOTICE, text
         assert payload['Agent_status'] == 'completed'
 
-    def test_a_resumed_build_keeps_the_notice_and_asks_nothing(self, monkeypatch):
+    def test_a_resumed_build_keeps_the_notice_and_reads_nothing(self, monkeypatch):
         """A build resuming on the agent's own input answered that input,
         not this person (text_is_the_persons False): its words are no reply."""
-        text, payload, asked = _phase2(monkeypatch, LESSON, saved=True)
+        text, payload, carried = _phase2(monkeypatch, LESSON, saved=True)
         assert text == NOTICE, text
-        assert asked == [], asked
+        assert carried.reads == 0, carried.reads
         assert payload['Agent_status'] == 'completed'
 
     def test_the_persons_turn_reached_recipe_as_before(self, monkeypatch):
         """Nothing about the run itself changes: recipe() still gets the
         person's words exactly as it did."""
-        import types
-        fake = types.ModuleType('integrations.agent_engine.dispatch')
-        fake.mark_create_start = lambda **k: None
-        fake.mark_create_end = lambda: None
-        monkeypatch.setitem(sys.modules, 'integrations.agent_engine.dispatch', fake)
+        _no_dispatch_module(monkeypatch)
         calls = []
         ns = _names(NOTICE, calls, _in_review=True, _in_convo=False,
-                    build_turn_answer=lambda *a, **k: LESSON)
+                    build_turn_words=_Carried(LESSON))
         exec(_block('_in_review and not _in_convo', '_phase2_turn'), ns)
         ns['_phase2_turn']()
         assert calls == [((UID, _TURN, _PID, None, 'req-person-1'),
