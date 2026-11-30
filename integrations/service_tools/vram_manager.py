@@ -92,6 +92,9 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     # peaked at 971-989 MB streaming 512x512 (int8 weights, CUDA graphs).
     "avatarforcing":        (1.0,  1.0),
     "minicpm":              (6.0,  4.0),
+    # Speaker turns (Nemotron-3-Diarization through NeMo-Speech.cpp): CPU
+    # only, measured 2026-11-30 at about 155 MB of RAM and no GPU memory.
+    "speaker-turns-nemotron-3": (0.0, 0.0),
     # Primary LLM (llama-server, Qwen3.5-4B Q4).  It is served by
     # llama_config/llamacpp_manager, not RuntimeToolManager, so nothing
     # calls allocate() for it -- but every OTHER selector must still

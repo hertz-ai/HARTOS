@@ -2154,7 +2154,8 @@ class ModelCatalog:
         nothing bundled, nothing fetched by hand.  CPU only: 107 MB of
         weights, about 155 MB of RAM, no GPU memory (measured 30 Nov)."""
         from integrations.audio.speaker_turns import (
-            RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID, TURNS_REPO)
+            RUNTIME_LICENSE, RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID,
+            TURNS_REPO)
         if self.already_registered(TURNS_MODEL_ID):
             return 0
         self.register(ModelEntry(
@@ -2167,7 +2168,8 @@ class ModelCatalog:
             capabilities={'speech_activity': True, 'speaker_turns': True},
             quality_score=0.8, speed_score=0.9,
             languages=['multilingual'],
-            tags=['local', 'speaker', 'cpu-friendly', f'license:{TURNS_LICENSE}'],
+            tags=['local', 'speaker', 'cpu-friendly', f'license:{TURNS_LICENSE}',
+                  f'runtime-license:{RUNTIME_LICENSE}'],
         ), persist=False)
         return 1
 

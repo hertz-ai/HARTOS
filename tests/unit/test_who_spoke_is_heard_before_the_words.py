@@ -68,11 +68,22 @@ class EveryWindowIsDecoded(unittest.TestCase):
 
     def test_the_decode_step_opens_no_native_library(self):
         # Where no worker could be started the app's own process decodes
-        # (_stt_call), so nothing on this path may open third-party native code.
+        # (_stt_call), so nothing on this path may open third-party native
+        # code.  The clip is a real one in the stream's format, the kind
+        # 36c049749 read and handed to the speaker model (rv_36c0 N4).
+        import wave
+        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as f:
+            clip = f.name
+        self.addCleanup(os.unlink, clip)
+        with wave.open(clip, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b'\x10\x00' * 16000)
         opened = []
-        with mock.patch.object(speaker_turns, '_bind', lambda path: opened.append(path)), \
-                mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: HEARD):
-            wt._transcribe_impl('clip.wav')
+        with mock.patch.object(speaker_turns, '_open_native',
+                               lambda: opened.append(1) or False),                 mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: HEARD):
+            wt._transcribe_impl(clip)
         self.assertEqual(opened, [])
 
 

@@ -61,6 +61,40 @@ RUNTIME_SHA256 = {
     'nemo-speech-0.3.0-windows-x86_64-cpu.zip':
         '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05',
 }
+#: Every file beside the library, by content, per archive.  They are hashed
+#: again before the library is opened (review rv_36c0, F7: files already on
+#: disk were trusted unread).  A file that is not listed, or does not match,
+#: and the library is not opened.
+RUNTIME_FILES_SHA256 = {
+    'nemo-speech-0.3.0-windows-x86_64-cpu.zip': {
+        'concrt140.dll': '2405355f0a58067b258f8df33c327e3a3d716eaac5a3a5aebb757842d85bd376',
+        'ggml-base.dll': '00b4c4100e4dffe140ed44e7bedb26530dc193b287b3b4a069375b4e94508edb',
+        'ggml-cpu.dll': '41ca6a37696f60f49fdf4c0e3e09fef4311e12e69fa66478e211d1e376eed83d',
+        'ggml.dll': 'ba225415e3fe7a398330cc0320ed9a4744ed5513a3a374a239830a41b46b5cff',
+        'llama-common.dll': '6e1779b476e9046a7c93d775a1262d2b7ac90e0722cae5e360afde759fad79b1',
+        'llama.dll': '58095f769eb05b97fbc07bb944662320c252f060e26614bd8f95846d278ab874',
+        'msvcp140.dll': '0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9',
+        'msvcp140_1.dll': 'bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d',
+        'msvcp140_2.dll': '3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9',
+        'msvcp140_atomic_wait.dll':
+            '640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479',
+        'msvcp140_codecvt_ids.dll':
+            'f2069a52880ec885ee7f0511186100eb7fada0411a2b4948fafea7735b878a18',
+        'nemo-speech.exe': '559ccf43f8fe97807ea92cf8ca2e5c0e158e0825071186536eaa3708b0581fef',
+        'nemo_speech_asr.dll': '7ac6117c79c847c76a2117389b3d6087b489ffce36ab420bc1e8418e965a79ea',
+        'nemo_speech_asr_c.dll':
+            '8b4a693fc5e8641b85bcb471ffb58b15d7ee42c8a1e97aa30f63cbbdbf437fda',
+        'nemo_speech_nmt.dll': '096a921e15a3c2fb10386a4eb9a5e0164a9cb19e3986cdaf3c0755d4b11377d8',
+        'nemo_speech_nmt_c.dll':
+            '794d270b323085cae27f00b8e47e265e21e4644a78b8f0ed892142c9b72b25f8',
+        'nemo_speech_speechlm.dll':
+            '3815041fc58a6c42b00db41cca09a29f3db240f739813697fcd76b03b06dd145',
+        'nemo_speech_tts.dll': '573dd4ceac196ab7ab547d0f01c1471d883a5a5fa0a117c0045f45d7b048b29a',
+        'vcomp140.dll': '55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164',
+        'vcruntime140.dll': 'd5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066',
+        'vcruntime140_1.dll': '1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f',
+    },
+}
 SAMPLE_RATE = 16000
 
 _lock = threading.Lock()
@@ -108,6 +142,27 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: f.read(1 << 20), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def runtime_is_the_pinned_one() -> bool:
+    """True when every file beside the library on disk is one pinned for this
+    machine's archive, by content, and none is missing or extra."""
+    asset, lib = runtime_asset(), _library_path()
+    pins = RUNTIME_FILES_SHA256.get(asset or '')
+    if not pins or lib is None:
+        return False
+    found = {f.name: f for f in lib.parent.iterdir() if f.is_file()}
+    if set(found) != set(pins):
+        logger.warning('speaker turns: the runtime folder does not hold the pinned files '
+                       '(missing %s, not pinned %s); the library is not opened',
+                       sorted(set(pins) - set(found)), sorted(set(found) - set(pins)))
+        return False
+    wrong = sorted(name for name, f in found.items() if _sha256(f) != pins[name])
+    if wrong:
+        logger.warning('speaker turns: %s differ from the pinned runtime; the library is '
+                       'not opened', wrong)
+        return False
+    return True
 
 
 def _fetch(url: str, to: Path) -> None:
@@ -345,6 +400,8 @@ def _open_native() -> bool:
         path = _library_path()
         if path is None or not model_path().is_file():
             return False
+        if not runtime_is_the_pinned_one() or not SpeakerTurnsLoader()._verified():
+            return False
         try:
             lib = _bind(path)
             cfg = _ModelConfig(size=ctypes.sizeof(_ModelConfig),
@@ -408,3 +465,151 @@ def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
         return None
     finally:
         stream.close()
+
+
+# ── The worker that owns the native library ─────────────────────────────────
+#
+# One process of its own (hartos-91's review of design D6, 30 Nov 2026): the
+# STT worker decodes one request at a time, so frames pushed every quarter
+# second would wait behind a decode, and it stops after five idle minutes,
+# which would end every stream.  This worker keeps one Stream per microphone
+# and is fed each frame once, so the model always has what came before (a
+# word at the first sample of a window fed alone was missed in 10 of 36
+# cases; with 0.1 s in front, 0 of 36).  If it dies the streams are lost and
+# its speaker numbers start again; nothing else is.
+
+_streams = {}
+
+
+def _load():
+    """Worker side: open the library and the model, once."""
+    if not _open_native():
+        raise RuntimeError('the speaker-turns runtime or weights are missing or not the '
+                           'pinned ones')
+    return True
+
+
+def _synthesize(_model, req: dict) -> dict:
+    """Worker side: push audio to a microphone's stream, read its turns, or
+    close it."""
+    import base64
+    op, key = req.get('op'), str(req.get('stream') or '')
+    if not key:
+        return {'error': 'no stream named'}
+    if op == 'close':
+        stream = _streams.pop(key, None)
+        if stream is not None:
+            stream.close()
+        return {'closed': stream is not None}
+    stream = _streams.get(key)
+    if op == 'push':
+        if stream is None:
+            stream = _streams[key] = Stream(_lib, _model_handle())
+        stream.push(base64.b64decode(req.get('pcm') or ''))
+    elif op != 'turns':
+        return {'error': 'unknown op: %s' % op}
+    if stream is None:
+        return {'turns': None}
+    out = {'heard_s': round(stream.heard_s(), 3), 'labelled_s': round(stream.labelled_s(), 3)}
+    if op == 'turns':
+        a, b = float(req.get('from_s') or 0.0), float(req.get('to_s') or stream.heard_s())
+        out['turns'] = [[round(s, 2), round(e, 2), k] for s, e, k in stream.segments()
+                        if e > a and s < b]
+    return out
+
+
+def _model_handle():
+    with _lock:
+        return _model
+
+
+_tool = None
+_requests = None
+_feeder = None
+
+
+def _worker():
+    """The parent's handle on the worker, made on first use."""
+    global _tool
+    if _tool is None:
+        from integrations.service_tools.gpu_worker import ToolWorker
+        _tool = ToolWorker(
+            tool_name=TURNS_MODEL_ID,
+            tool_module='integrations.audio.speaker_turns',
+            vram_budget=TURNS_MODEL_ID,
+            output_subdir=TURNS_MODEL_ID,   # not used: turns are answered, not written
+            engine='nemotron-3-diarization',
+        )
+    return _tool
+
+
+def _feed_loop():
+    """One thread sends every request, so a microphone's frames reach the
+    worker in the order they came and a slow chunk never blocks the stream
+    that is receiving audio."""
+    while True:
+        req, answer = _requests.get()
+        try:
+            result = _worker().call(req)
+        except Exception as e:
+            result = {'error': str(e)}
+        if answer is not None:
+            answer(result)
+
+
+def _send(req: dict, answer=None) -> None:
+    global _requests, _feeder
+    with _lock:
+        if _requests is None:
+            import queue
+            _requests = queue.Queue()
+            _feeder = threading.Thread(target=_feed_loop, name='speaker-turns-feed',
+                                       daemon=True)
+            _feeder.start()
+    _requests.put((req, answer))
+
+
+class Feed:
+    """One microphone's line to the worker.  ``push`` never waits."""
+
+    def __init__(self, key: str):
+        self.key = str(key)
+
+    def push(self, pcm: bytes) -> None:
+        import base64
+        if pcm:
+            _send({'op': 'push', 'stream': self.key,
+                   'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
+
+    def turns(self, from_s: float, to_s: float) -> Optional[dict]:
+        """What is labelled of a span right now: {'turns': [[start_s, end_s,
+        speaker], ...], 'heard_s', 'labelled_s'}, or None.  Waits for the
+        worker's answer, no longer than the worker's own request time: call
+        it off the event loop."""
+        done, box = threading.Event(), {}
+
+        def _answer(result):
+            box['result'] = result
+            done.set()
+
+        _send({'op': 'turns', 'stream': self.key, 'from_s': from_s, 'to_s': to_s}, _answer)
+        if not done.wait(_worker().request_timeout):
+            return None
+        result = box.get('result') or {}
+        return None if result.get('error') or result.get('turns') is None else result
+
+    def close(self) -> None:
+        _send({'op': 'close', 'stream': self.key})
+
+
+def feed(key) -> Optional[Feed]:
+    """A line to the worker for one microphone, or None: the files are not on
+    this machine yet (model setup is asked for them) or this is a test
+    process, which never starts the real worker."""
+    try:
+        from core.platform_paths import under_test
+        if under_test():
+            return None
+    except Exception:
+        logger.debug('speaker turns: could not tell a test process', exc_info=True)
+    return Feed(key) if ready() else None
