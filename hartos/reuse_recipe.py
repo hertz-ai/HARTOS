@@ -1179,7 +1179,10 @@ def _schedule_delivered_mark_clear(user_prompt, unique_message_key,
     confirmed after it had fired never ran, and a later re-ask of the same
     words was answered 'already sent' and never posted (rv_e120's review of
     e120872ff, finding 1).  The job id names the message, so two messages
-    sent in the same second each get their own clear (nit 2)."""
+    sent in the same second each get their own clear (nit 2).  A late clear
+    still runs (misfire_grace_time=None): APScheduler's default drops a job
+    more than 1 s late, so after a sleep or a stall the mark stayed and the
+    re-ask got 'already sent' again (rv_0684's review, finding 3)."""
     job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{message_hash}"
     try:
         if scheduler.get_job(job_id) is None:
@@ -1189,7 +1192,8 @@ def _schedule_delivered_mark_clear(user_prompt, unique_message_key,
                 run_date=datetime.fromtimestamp(time.time() + delay),
                 id=job_id,
                 args=[user_prompt, unique_message_key],
-                replace_existing=True)
+                replace_existing=True,
+                misfire_grace_time=None)
     except Exception as e:
         _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
 
