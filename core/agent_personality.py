@@ -701,10 +701,15 @@ def _id_name_part(agent_name: str) -> str:
     """The name part of an internal agent id ("skill.region.name", the plan
     writer's format, gather_agentdetails): its last dotted part as words,
     'research.local.luna' -> 'Luna', 'skill.local.syllable_coach' ->
-    'Syllable Coach'.  '' for a name that is not dotted."""
-    if '.' not in agent_name:
+    'Syllable Coach'.  '' for an id with no name part: fewer than three
+    dotted parts (a two-part id ends in its region, 'x.local') or the
+    format's own placeholder 'name' (525 desktop agents are literally
+    'skill.local.name'; review of 616c58b28: "Name the colour ..." would
+    have said the agent's name)."""
+    parts = agent_name.split('.')
+    if len(parts) < 3 or parts[-1].strip().lower() == 'name':
         return ''
-    return ' '.join(w.capitalize() for w in agent_name.rsplit('.', 1)[-1].split('_') if w)
+    return ' '.join(w.capitalize() for w in parts[-1].split('_') if w)
 
 
 def spoken_greeting(personality, display_name: str = '', agent_id='') -> str:

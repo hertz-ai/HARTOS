@@ -154,6 +154,17 @@ class TestTheWrittenGreetingSaysOneName:
         p = self._luna("Your news scout has today's top stories.", 'research.local.scout')
         assert ap.spoken_greeting(p, 'Daily News Channel') == p.greeting_style
 
+    @pytest.mark.parametrize('agent_name, greeting', [
+        # The plan format's own placeholder: 525 desktop agents are literally
+        # 'skill.local.name' (review of 616c58b28).
+        ('speech_coach_ball.local.name', 'Name the colour of the ball with me!'),
+        # A two-part id ends in its region, not a name (13 desktop agents).
+        ('spoken-english-coach.local', 'Local phrases first, then the rest.'),
+    ])
+    def test_an_id_with_no_name_part_changes_nothing(self, agent_name, greeting):
+        p = self._luna(greeting, agent_name)
+        assert ap.spoken_greeting(p, 'English Buddy') == greeting
+
     def test_a_part_inside_the_spoken_name_is_never_doubled(self):
         p = self._luna("I'm Luna, ready when you are.")
         assert ap.spoken_greeting(p, 'Luna Helper') == p.greeting_style
