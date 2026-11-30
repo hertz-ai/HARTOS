@@ -295,24 +295,20 @@ class TestTheTimedClearLeavesAnUnsettledSendAlone(_BothProjectors):
         """rv_0684's review of 06841619d, finding 3: APScheduler drops a job
         that runs more than misfire_grace_time (default 1 s) late, so after a
         sleep or a stall the clear never ran and a later re-ask got 'already
-        sent' and was never posted.  Real scheduler; the clear is 5 s late."""
-        from apscheduler.schedulers.background import BackgroundScheduler
-        real = BackgroundScheduler()
-        up, key_prefix = '10202_351', '9bdfcf0c_'
+        sent' and was never posted.  The module's own running scheduler; the
+        clear is 5 s late."""
+        up = '10202_351'
         rr.request_id_list[up] = '9bdfcf0c'
         self.addCleanup(rr.request_id_list.pop, up, None)
         self.addCleanup(rr.request_id_list_sent_intermediate.pop, up, None)
+        self.assertTrue(rr.scheduler.running)
         with patch.object(rr, 'is_bundled', return_value=True), \
-                patch.object(rr, 'scheduler', real), \
                 patch('hartos.helper.media_items_for', return_value=[]), \
                 patch('core.peer_link.crossbar_publish.publish_agent_message',
                       return_value=True):
             self.assertTrue(lh.send_delivered(rr.send_message_to_user1(
                 '10202', _TEXT, '', '351', reset_tracking_delay=-5)))
         marks = rr.request_id_list_sent_intermediate[up]
-        self.assertTrue(any(k.startswith(key_prefix) for k in marks))
-        real.start()
-        self.addCleanup(real.shutdown, wait=False)
         deadline = time.time() + 5
         while marks and time.time() < deadline:
             time.sleep(0.05)

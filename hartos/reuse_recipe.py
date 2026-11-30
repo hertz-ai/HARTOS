@@ -22,6 +22,7 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     EXPECTS_REPLY_RULE,
     HISTORICAL_TOOL_PLACEHOLDER,
     NUNBA_WEB_FETCH_POLICY,
+    SCHEDULER_JOB_DEFAULTS,
     TOOL_FAILURE_RESULTS,
     TOOL_OBSERVATION_MAX_CHARS,
     VERDICT_COMPLETION_STATUSES,
@@ -471,7 +472,7 @@ def publish_async(topic, message, timeout=2.0):
     if _publish is not None:
         _publish(topic, message, timeout)
 
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(job_defaults=SCHEDULER_JOB_DEFAULTS)
 scheduler.start()
 
 # Register an atexit shutdown so the scheduler stops queuing jobs BEFORE
@@ -1180,9 +1181,8 @@ def _schedule_delivered_mark_clear(user_prompt, unique_message_key,
     words was answered 'already sent' and never posted (rv_e120's review of
     e120872ff, finding 1).  The job id names the message, so two messages
     sent in the same second each get their own clear (nit 2).  A late clear
-    still runs (misfire_grace_time=None): APScheduler's default drops a job
-    more than 1 s late, so after a sleep or a stall the mark stayed and the
-    re-ask got 'already sent' again (rv_0684's review, finding 3)."""
+    still runs: the module scheduler is built with
+    core.constants.SCHEDULER_JOB_DEFAULTS (rv_0684's review, finding 3)."""
     job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{message_hash}"
     try:
         if scheduler.get_job(job_id) is None:
@@ -1192,8 +1192,7 @@ def _schedule_delivered_mark_clear(user_prompt, unique_message_key,
                 run_date=datetime.fromtimestamp(time.time() + delay),
                 id=job_id,
                 args=[user_prompt, unique_message_key],
-                replace_existing=True,
-                misfire_grace_time=None)
+                replace_existing=True)
     except Exception as e:
         _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
 

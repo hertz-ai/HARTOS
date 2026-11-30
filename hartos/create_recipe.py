@@ -13,6 +13,7 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     AUTOGEN_HISTORY_LIMIT,
     HELP_EXPERT_REPLY_PREFIX,
     HELP_PAUSED_REPLY_PREFIX,
+    SCHEDULER_JOB_DEFAULTS,
     USER_INPUT_GATE_AWAITING_REPLY,
     USER_INPUT_GATE_HUMAN_REQUIRED,
     USER_INPUT_GATE_RECOVERABLE_STALL,
@@ -433,7 +434,7 @@ from core.cache_loaders import (
     load_current_flow,
 )
 
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(job_defaults=SCHEDULER_JOB_DEFAULTS)
 scheduler.start()
 
 # Zombie task reaper — clears IN_PROGRESS ledger entries that have not

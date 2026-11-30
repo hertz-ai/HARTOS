@@ -1931,3 +1931,16 @@ HTML_ELEMENTS: frozenset = frozenset(
     'ruby s samp script search section select slot small source spacer span '
     'strike strong style sub summary sup svg table tbody td template textarea '
     'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
+
+
+# The job defaults of every APScheduler scheduler HARTOS builds (create_recipe
+# and reuse_recipe) -- ONE source.  APScheduler's own default
+# misfire_grace_time is 1 s: a job that starts more than 1 s late is dropped
+# with only a log warning.  On the installed desktop that lateness is routine
+# (server.log / gui_app.log 2026-11-28..30: about 30 "Run time of job ... was
+# missed by 0:00:01.0" to 1.97), so a person's timed message, an agent's
+# scheduled run or the REUSE send mark's clear could silently not happen.
+# None runs a late job however late; coalesce (APScheduler's default, kept)
+# folds several missed runs of one job into a single run.  rv_e11c's review
+# of e11cc32d7.
+SCHEDULER_JOB_DEFAULTS = {'misfire_grace_time': None}
