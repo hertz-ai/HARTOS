@@ -976,12 +976,17 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # defaults) says what is speech.
     source = audio_path
 
+    # The words of the segments the model kept, with their times: the stream
+    # cuts a 60 s buffer in the longest quiet between them (KEPT_WORDS).
+    kept_words = []
+
     def _decode(model):
         segments, info = model.transcribe(source, **kwargs)
         # Tokens each window emitted (faster-whisper stamps every segment
         # with its window's seek and its tokens); the bound is per window.
         emitted = {}
         last_word_end = [None]
+        kept_words.clear()
 
         def _counted():
             for seg in segments:
@@ -995,9 +1000,16 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 # Only a segment the model's filter keeps is a word said: a
                 # dropped "Thank you." after a kept "hello" read 0.5 s of
                 # quiet where there were 5.0 (review rv_36c0, F5).
-                if (end is not None and (seg.text or '').strip()
-                        and _segment_is_speech(nsp, alp)):
+                kept = bool((seg.text or '').strip()) and _segment_is_speech(nsp, alp)
+                if kept and end is not None:
                     last_word_end[0] = end
+                if kept:
+                    for w in words:
+                        w_start, w_end = getattr(w, 'start', None), getattr(w, 'end', None)
+                        if w_start is not None and w_end is not None:
+                            kept_words.append([round(float(w_start), 2),
+                                               round(float(w_end), 2),
+                                               getattr(w, 'word', '') or ''])
                 yield (seg.text, nsp, alp)
 
         # Speech-only join: drop silence/noise hallucinations via the shared
@@ -1027,6 +1039,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     quiet = _quiet_after_last_word(word_end, getattr(info, 'duration', None))
     if quiet is not None:
         out[QUIET_AFTER_WORDS] = quiet
+    if text and kept_words:
+        out[KEPT_WORDS] = list(kept_words)
     return json.dumps(out)
 
 
@@ -1041,6 +1055,35 @@ _MODEL_HEARD_SPEECH = 'model_heard_speech'
 #: rule and no second decode.  Measured 2026-11-30 on the 20 room clips: one
 #: more second of room after the words moved this by 1.00 s on 20 of 20.
 QUIET_AFTER_WORDS = 'quiet_after_words_s'
+
+
+#: The words the model kept, as [start_s, end_s, word], in the decode's answer
+#: (worker JSON only, never sent to a page).  The stream cuts a buffer that
+#: reached its 60 s ceiling in the longest quiet between them
+#: (_cut_at_longest_quiet), so the ceiling never splits a word or a sentence
+#: the pause would have ended (owner 2026-11-30: "we have auto pause based on
+#: pause duration").
+KEPT_WORDS = 'kept_words'
+
+
+def _cut_at_longest_quiet(words, duration_s):
+    """Where to cut audio of ``duration_s`` seconds whose kept words are
+    ``words`` ([start_s, end_s, word], in order): (cut_s, words_before) in the
+    middle of the longest quiet the model heard, the quiet before the first
+    word counting; None when the longest quiet is the one after the last word,
+    or there are no words or no quiet at all (the whole buffer is one
+    utterance, as before)."""
+    if not words:
+        return None
+    best_len, best_i, best_from, prev_end = 0.0, None, 0.0, 0.0
+    for i, w in enumerate(words):
+        gap = float(w[0]) - prev_end
+        if gap > best_len:
+            best_len, best_i, best_from = gap, i, prev_end
+        prev_end = max(prev_end, float(w[1]))
+    if best_i is None or float(duration_s) - prev_end >= best_len:
+        return None
+    return (round(best_from + best_len / 2.0, 2), best_i)
 
 
 def _quiet_after_last_word(word_end, duration) -> Optional[float]:
@@ -2487,8 +2530,27 @@ class _StreamVadGate:
             self._warmup = []
 
 
+def _transcribe_final(audio_buffer, language=None, kind='final'):
+    """One final decode on this thread: (words, language, the model's kept
+    words with their times, or None when the decode gave none)."""
+    _decode_timing.kept_words = None
+    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind)
+    return text, lang, getattr(_decode_timing, 'kept_words', None)
+
+
+def _carry_in_front(buf, carried: bytes) -> None:
+    """Put ``carried`` in front of what ``buf`` holds, in the same object, so
+    whoever holds it (the reader, or a final waiting on this one) reads the
+    carried audio first and then what arrived after it."""
+    after = buf.getvalue()
+    buf.seek(0)
+    buf.truncate(0)
+    buf.write(carried)
+    buf.write(after)
+
+
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
-                      kind: str = 'final') -> bool:
+                      kind: str = 'final', carry_into=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 30s
@@ -2518,9 +2580,29 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
-    text, lang = await loop.run_in_executor(None, functools.partial(
-        _transcribe_buffer, audio_buffer, language=stt_lang, kind=kind))
+    text, lang, kept = await loop.run_in_executor(None, functools.partial(
+        _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
     notice = _stt_last_notice
+    # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
+    # heard, never where the bytes ran out: the words before the cut are this
+    # final, the audio after it goes in front of the next utterance
+    # (``carry_into``) and is decoded with it.  Everything below hears only
+    # this final's own audio, so carried audio is heard once (hartos-91).
+    if kind == 'flush' and carry_into is not None and text:
+        seconds = len(pcm) / float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
+        cut = _cut_at_longest_quiet(kept, seconds) if kept else None
+        cut_at = (int(cut[0] * STREAM_SAMPLE_RATE) * STREAM_BYTES_PER_SAMPLE
+                  if cut else len(pcm))
+        if kept is None:
+            logger.info("STT final (flush): the decode gave no word times; "
+                        "cut at the %.1f s ceiling", seconds)
+        elif 0 < cut_at < len(pcm):
+            _carry_in_front(carry_into, pcm[cut_at:])
+            pcm = pcm[:cut_at]
+            text = ''.join(w[2] for w in kept[:cut[1]]).strip()
+            logger.info("STT final (flush): cut at %.2f s in the longest quiet; "
+                        "%d word(s) sent, %.1f s carried to the next utterance",
+                        cut[0], cut[1], seconds - cut[0])
     if text:
         await websocket.send(json.dumps({
             'text': text, 'language': lang, 'is_final': True,
@@ -2909,7 +2991,7 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.debug(f"STT stream: an utterance's end was not sent: {e}")
 
-    def _finalize(buf, kind):
+    def _finalize(buf, kind, carry_into=None):
         # ``kind``: how the utterance ended ('client': the page ended it;
         # 'pause': the gate heard a pause; 'flush': the buffer reached its
         # most), carried to the decode's log line.
@@ -2926,7 +3008,7 @@ async def _stt_stream_handler(websocket):
             sent = False
             try:
                 sent = await _emit_final(websocket, buf, lang_now, call_id,
-                                         user_id, kind=kind)
+                                         user_id, kind=kind, carry_into=carry_into)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -3022,10 +3104,13 @@ async def _stt_stream_handler(websocket):
 
             buf_size = audio_buffer.getbuffer().nbytes
 
-            # Force transcription if buffer exceeds max
+            # The 60 s ceiling: the final is cut in the longest quiet the model
+            # heard, and what follows the cut goes in front of the next buffer
+            # (_emit_final, carry_into), so the ceiling never splits a word.
             if buf_size >= STREAM_MAX_BUFFER_BYTES:
-                _finalize(audio_buffer, 'flush')
-                audio_buffer = io.BytesIO()
+                next_buffer = io.BytesIO()
+                _finalize(audio_buffer, 'flush', carry_into=next_buffer)
+                audio_buffer = next_buffer
                 held.clear()
                 last_transcribe_size = 0
                 vad.reset()
@@ -3291,6 +3376,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
     import tempfile
 
     _decode_timing.quiet_s = None
+    _decode_timing.kept_words = None
     buf_bytes = audio_buffer.getvalue()
     # Only an empty buffer is skipped.  Until 2026-11-30 anything under one
     # second came back empty with no decode, which lost one-word answers
@@ -3334,6 +3420,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             parsed = json.loads(raw)
             _stt_last_notice = parsed.get('notice') or None
             _decode_timing.quiet_s = parsed.get(QUIET_AFTER_WORDS)
+            _decode_timing.kept_words = parsed.get(KEPT_WORDS)
             return (parsed.get('text', ''), parsed.get('language', 'unknown'))
         except json.JSONDecodeError:
             return ('', 'unknown')
