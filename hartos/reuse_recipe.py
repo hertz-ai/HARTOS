@@ -402,7 +402,8 @@ from hartos.lifecycle_hooks import (
     sync_action_state_to_ledger, register_ledger_for_session,
     ActionState, safe_set_state, force_state_through_valid_path, get_action_state,
     clear_action_states, settled_action_id, commit_verified_action_completion,
-    verdict_names_another_action, dispatch_action_id, ACTION_STATES_AWAITING_USER, autonomy_needs_user,
+    verdict_names_another_action, dispatch_action_id, latest_dispatch_index,
+    ACTION_STATES_AWAITING_USER, autonomy_needs_user,
     action_is_autonomous, action_named_tools, action_own_text,
     is_written_answer, ANSWER_KEYS, user_output_receipt,
     SEND_TOOL, send_is_ask, verdict_waits_on_person, send_delivered,
@@ -10166,13 +10167,10 @@ def _reuse_ask_index(group_chat, messages, dispatch_index, written_counts,
 
 
 def _reuse_latest_dispatch_index(messages, action_id):
-    """The index of this action's latest dispatch marker in ``messages``
-    (lifecycle_hooks.dispatch_action_id, the one parser), or None.  The one
-    copy: the receipt finder and the ask readers share it."""
-    for idx in range(len(messages) - 1, -1, -1):
-        if dispatch_action_id((messages[idx] or {}).get('content')) == action_id:
-            return idx
-    return None
+    """The index of this action's latest dispatch marker in ``messages``, or
+    None: lifecycle_hooks.latest_dispatch_index, the one copy (the receipt
+    finder, the ask readers and the verdict-words reader share it)."""
+    return latest_dispatch_index(messages, action_id)
 
 
 def _reuse_reply_evidence(user_prompt, action_id, messages):

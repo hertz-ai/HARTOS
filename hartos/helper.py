@@ -3394,11 +3394,14 @@ class ToolMessageHandler:
             return messages
         latest = {}
         for i, msg in enumerate(messages):
-            content = msg.get('content') if isinstance(msg, dict) else None
-            if msg.get('name') != 'StatusVerifier' or not isinstance(content, str)                     or 'completed' not in content.lower():
+            if not isinstance(msg, dict) or msg.get('name') != 'StatusVerifier':
+                continue
+            content = msg.get('content')
+            if not isinstance(content, str) or 'completed' not in content.lower():
                 continue
             verdict = retrieve_json(content)
-            if not isinstance(verdict, dict) or                     str(verdict.get('status', '')).lower() != 'completed':
+            if (not isinstance(verdict, dict)
+                    or str(verdict.get('status', '')).lower() != 'completed'):
                 continue
             raw = verdict.get('action_id')
             aid = None if isinstance(raw, bool) else claimed_action_int(raw)

@@ -5114,28 +5114,44 @@ def committed_answer_words(user_prompt: str, action_id: int) -> Optional[str]:
     """The words of the Assistant answer the completion gate accepted for
     ``action_id`` on THIS run, or None.
 
-    Read from the action's newest durable evidence record of kind
-    'user_visible_result' (the Assistant's own answer;
-    _record_verifier_evidence appends one per accepted receipt), through
-    resolve_receipt, and only when the message read back hashes to the
-    record's receipt_sha256: an earlier run's record, or a log trimmed since,
-    points elsewhere and gives None.  Not task.result: a later completion of
-    the same action on the same ledger leaves it at the first run's words
-    (_auto_sync_to_ledger skips a COMPLETED task; review of bc9660552: 157
-    such tasks on the owner's desktop, agent 356 at 13 runs)."""
+    All of these must hold, else None:
+      * the action's NEWEST durable evidence record (_record_verifier_evidence
+        appends one per accepted receipt), of any kind, is of kind
+        'user_visible_result' (the Assistant's own answer).  A newer record
+        of another kind means the action was last closed some other way: a
+        send (tool_receipt) or the person's reply (user_reply).  Taking the
+        newest record of the written kind instead skipped that record and
+        handed back an older written answer (review of 0096be5bb, critical:
+        12 desktop tasks across 10 agents carry that order);
+      * its receipt, read back through resolve_receipt, sits AFTER the
+        action's latest dispatch in the same message list
+        (latest_dispatch_index, the receipt finder's own rule).  CREATE keeps
+        one group chat across flows and a warm REUSE session one across runs
+        (clear_history=False, nothing trims them), so an earlier flow's or
+        run's record still points at its own message and still hashes right:
+        only its place before this run's dispatch tells it apart;
+      * the message read back hashes to the record's receipt_sha256 (a log
+        trimmed or resynced since points the index elsewhere).
+
+    Not task.result: a later completion of the same action on the same ledger
+    leaves it at the first run's words (_auto_sync_to_ledger skips a
+    COMPLETED task; review of bc9660552: 157 such tasks on the owner's
+    desktop, agent 356 at 13 runs)."""
     ledger = get_registered_ledger(user_prompt)
     task = (getattr(ledger, 'tasks', None) or {}).get(f'action_{action_id}') if ledger else None
     records = (getattr(task, 'context', None) or {}).get('verification_evidence') or []
     record = next((r for r in reversed(records)
-                   if isinstance(r, dict) and r.get('action_id') == action_id
-                   and (r.get('evidence') or {}).get('kind') == 'user_visible_result'),
-                  None)
-    if record is None:
+                   if isinstance(r, dict) and r.get('action_id') == action_id), None)
+    if record is None or (record.get('evidence') or {}).get('kind') != 'user_visible_result':
         return None
     resolved = resolve_receipt(user_prompt, record.get('evidence'))
     if resolved is None:
         return None
-    content = str((resolved[2] or {}).get('content') or '')
+    messages, index, message, _agent = resolved
+    dispatched_at = latest_dispatch_index(messages, action_id)
+    if dispatched_at is None or index <= dispatched_at:
+        return None
+    content = str((message or {}).get('content') or '')
     if hashlib.sha256(content.encode('utf-8')).hexdigest() != record.get('receipt_sha256'):
         return None
     return receipt_result_text(resolved) or None
@@ -5792,6 +5808,19 @@ def latest_dispatch(messages, before=None, user_turns_only=False,
                 joined and isinstance(content, str)
                 and _JOINED_DISPATCH_MARKER.search(content)):
             return m
+    return None
+
+
+def latest_dispatch_index(messages, action_id) -> Optional[int]:
+    """The index of ``action_id``'s latest dispatch marker in ``messages``
+    (dispatch_action_id, the one parser), or None.  The one copy: REUSE's
+    receipt finder and ask readers read it through
+    reuse_recipe._reuse_latest_dispatch_index, and committed_answer_words
+    holds a receipt to it."""
+    for idx in range(len(messages or ()) - 1, -1, -1):
+        m = messages[idx]
+        if isinstance(m, dict) and dispatch_action_id(m.get('content')) == action_id:
+            return idx
     return None
 
 

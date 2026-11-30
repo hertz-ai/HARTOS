@@ -16,12 +16,16 @@ stories (17959597, 17959599, f6f0be83).
 ToolMessageHandler (the transform every CREATE/REUSE model call goes through)
 gives the LATEST completed verdict of such an action the words of the receipt
 the gate accepted on this run (lifecycle_hooks.committed_answer_words: the
-action's newest evidence record, read back through resolve_receipt, only when
-the message read back hashes to the record).  Review of bc9660552 (REJECTED):
-the first version read task.result, which a later completion of the same action
-on the same ledger never rewrites, so a second story request got the first
-story (157 such tasks on the owner's desktop, 31 agents).  Tool-receipt steps
-keep the verifier's summary.  The transform works on autogen's deep copy
+action's newest evidence record of any kind, only when it is the written
+answer, its receipt sits after the action's latest dispatch, and the message
+read back hashes to the record).  Review of bc9660552 (REJECTED): the first
+version read task.result, which a later completion of the same action on the
+same ledger never rewrites, so a second story request got the first story (157
+such tasks on the owner's desktop, 31 agents).  Review of 0096be5bb (REJECTED):
+the newest record OF THE WRITTEN KIND skipped a newer send or reply record, and
+an earlier run's or flow's record still hashes right in the one group chat
+CREATE and a warm REUSE session keep.  Tool-receipt steps keep the verifier's
+summary.  The transform works on autogen's deep copy
 (TransformMessages._transform_messages), so the stored conversation keeps what
 the verifier said.
 
@@ -60,6 +64,11 @@ ELEPHANT = ("Once upon a time, there was a little elephant named Elara who was t
             "was a sea of shadows.")
 DISPATCH_1 = (f'Perform this action -> Action #1:{STEP}\n\nPlease tell me a new bedtime '
               f'story about a brave little turtle who learns to swim')
+# Run 2 of a warm REUSE session, and flow 1 of a CREATE: the same action id
+# dispatched again in the same group chat.
+RUN2_DISPATCH = (f'Perform this action -> Action #1:{STEP}\n\nAnother one, about a '
+                 f'dragon who cannot breathe fire')
+FLOW1_DISPATCH = 'Execute Action 1: google_search: find three facts about owls'
 DISPATCH_2 = ('Perform this action -> Action #2:send_message_to_user: Deliver the '
               'generated story text to the user immediately.')
 
@@ -143,14 +152,48 @@ def test_a_second_run_gets_its_own_words_not_the_first_runs(handler):
     the first run's words (_auto_sync_to_ledger skips a COMPLETED task) while
     a new evidence record is appended; the newest record's receipt is this
     run's answer."""
-    log = FIRST_RUN_LOG + [_verdict(TURTLE), {'role': 'user', 'name': 'User',
-                                              'content': 'Another one, about a dragon'},
+    log = FIRST_RUN_LOG + [_verdict(TURTLE),
+                           {'role': 'user', 'name': 'User', 'content': RUN2_DISPATCH},
                            _said(DRAGON)]
     _world({'action_1': _task(TURTLE, _record(TURTLE, 1), _record(DRAGON, 4))}, log)
     out = handler.apply_transform(_conversation(_verdict(ELEPHANT)))
     [sent] = _sent_verdicts(out)
     assert sent['message'] == DRAGON
     assert 'Elara' not in json.dumps(out) and TURTLE not in sent['message']
+
+
+@pytest.mark.parametrize('kind', ['tool_receipt', 'user_reply'])
+def test_a_newer_record_of_another_kind_gives_no_words(handler, kind):
+    """Review of 0096be5bb, critical: the action was last closed by a send or
+    by the person's reply; the older written answer is not what closed it."""
+    sent = {'role': 'tool', 'name': 'Assistant',
+            'content': 'Message sent successfully to user with request_id: r2'}
+    log = FIRST_RUN_LOG + [sent]
+    _world({'action_1': _task(TURTLE, _record(TURTLE, 1),
+                              _record(sent['content'], 2, kind=kind))}, log)
+    out = handler.apply_transform(_conversation(_verdict(ELEPHANT)))
+    assert _sent_verdicts(out)[0]['message'] == ELEPHANT
+
+
+@pytest.mark.parametrize('marker', [RUN2_DISPATCH, FLOW1_DISPATCH])
+def test_an_earlier_runs_answer_gives_no_words(handler, marker):
+    """Review of 0096be5bb, critical: a warm REUSE run 2 (or CREATE flow 1)
+    dispatched the action again and has no record of its own yet.  Run 1's
+    answer is still in the group chat and still hashes right; it sits before
+    this run's dispatch, so it is not this run's."""
+    log = FIRST_RUN_LOG + [_verdict(TURTLE),
+                           {'role': 'user', 'name': 'User', 'content': marker}]
+    _world({'action_1': _task(TURTLE, _record(TURTLE, 1))}, log)
+    out = handler.apply_transform(_conversation(_verdict(ELEPHANT)))
+    assert _sent_verdicts(out)[0]['message'] == ELEPHANT
+
+
+def test_a_receipt_with_no_dispatch_before_it_gives_no_words(handler):
+    """No dispatch of the action precedes the receipt in its list: nothing
+    ties it to this run."""
+    _world({'action_1': _task(TURTLE, _record(TURTLE, 0))}, [_said(TURTLE)])
+    out = handler.apply_transform(_conversation(_verdict(ELEPHANT)))
+    assert _sent_verdicts(out)[0]['message'] == ELEPHANT
 
 
 def test_a_record_whose_receipt_moved_gives_no_words(handler):
