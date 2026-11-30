@@ -25,10 +25,11 @@ same two functions again after its packages_distributions workaround.
 
 Two patches, each with ONE implementation here.  hart_intelligence_entry
 calls the public names (``bind_gpt2_tokenizer_fast``,
-``install_lazy_module_reentry_guard``) instead of carrying its own copies, and
-Nunba's app.py imports ``bind_gpt2_tokenizer_fast`` (review of HARTOS #142:
-three copies of the GPT2 pre-bind had drifted, and the one that ran first had
-no transformers-5 branch).
+``install_lazy_module_reentry_guard``) instead of carrying its own copies
+(review of HARTOS #142: three copies of the GPT2 pre-bind had drifted, and the
+one that ran first had no transformers-5 branch).  Nunba's app.py carries no
+copy either: it imports core before transformers loads, so this hook binds
+there too (Nunba #52).
 
   1. GPT2TokenizerFast direct-bind.  ``transformers.__dict__`` gets
      ``GPT2TokenizerFast`` resolved to its real class so the very first
@@ -95,7 +96,7 @@ def _install_gpt2_direct_bind() -> None:
     consumer lookup hits a populated `__dict__` instead of the lazy graph.
 
     Runs when transformers loads (_GuardAfterLoad), and when the entry module
-    or Nunba calls it by its public name ``bind_gpt2_tokenizer_fast``.
+    calls it by its public name ``bind_gpt2_tokenizer_fast``.
     Idempotent, and an existing binding is left alone.  transformers not being
     installed is not a fault (nothing to bind); any other failure is logged
     with its traceback and never raised: this runs inside the import of
@@ -132,10 +133,12 @@ def _install_lazy_module_reentry_guard() -> None:
     """
     try:
         import threading
+
         # transformers itself first, so "not installed" is told apart from
-        # "installed, but import_utils moved": a missing parent reports its
-        # child's name on the submodule import (ModuleNotFoundError name
-        # 'transformers.utils'), which would read as the second case.
+        # "installed, but import_utils moved": with sys.modules['transformers']
+        # set to None, the submodule import names the child
+        # (ModuleNotFoundError name 'transformers.utils'), which would read as
+        # the second case.
         import transformers  # noqa: F401
         from transformers.utils import import_utils as _tf_iu
 
@@ -186,9 +189,8 @@ def _install_lazy_module_reentry_guard() -> None:
 
 
 # The public names: hart_intelligence_entry calls both after its
-# packages_distributions workaround (it imports transformers anyway), and
-# Nunba's app.py imports bind_gpt2_tokenizer_fast.  The same functions, not
-# copies.
+# packages_distributions workaround (it imports transformers anyway).  The
+# same functions, not copies.
 bind_gpt2_tokenizer_fast = _install_gpt2_direct_bind
 install_lazy_module_reentry_guard = _install_lazy_module_reentry_guard
 

@@ -195,7 +195,7 @@ def test_no_transformers_is_not_a_fault(monkeypatch, caplog):
 def test_a_transformers_that_raises_on_import_is_logged_never_raised(
         monkeypatch, caplog, error):
     """bind_gpt2_tokenizer_fast runs inside the import of transformers
-    (_GuardAfterLoad) and from the entry module and Nunba; a corrupt
+    (_GuardAfterLoad) and from the entry module; a corrupt
     dist-info makes `import transformers` raise KeyError('Name').  Logged,
     never raised."""
     monkeypatch.delitem(sys.modules, 'transformers', raising=False)
@@ -215,7 +215,7 @@ def test_a_transformers_that_raises_on_import_is_logged_never_raised(
 
 def test_the_public_names_are_the_guards_own_functions():
     """One implementation under two names: the private ones _install_guards
-    and main's tests use, the public ones the entry module and Nunba call."""
+    and main's tests use, the public ones the entry module calls."""
     spec = importlib.util.spec_from_file_location('hartos_lazy_guard_names', _GUARD)
     mod = importlib.util.module_from_spec(spec)
     saved = list(sys.meta_path)
