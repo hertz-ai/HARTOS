@@ -426,7 +426,12 @@ def _close_native() -> None:
 def ready() -> bool:
     """True when the files are on this machine.  When they are not, model
     setup is asked for them (on need, in the background) and this answers
-    False, so speech goes on being decoded without speaker turns."""
+    False, so speech goes on being decoded without speaker turns.
+
+    Nothing calls this today (review rv_36c0 of 27d5af136).  A direct call
+    asks model setup for the 107 MB weights every time they are missing,
+    also on a platform with no pinned runtime, where they can never run;
+    read feed()'s docstring before calling either."""
     if _fetched or SpeakerTurnsLoader().is_downloaded(None):
         return True
     try:
@@ -472,8 +477,10 @@ def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
 # One process of its own (hartos-91's review of design D6, 30 Nov 2026): the
 # STT worker decodes one request at a time, so frames pushed every quarter
 # second would wait behind a decode, and it stops after five idle minutes,
-# which would end every stream.  This worker keeps one Stream per microphone
-# and is fed each frame once, so the model always has what came before (a
+# which would end every stream.  This worker keeps one Stream per microphone,
+# built to be fed each frame once so the model always has what came before
+# (NOT fed by anything today: the microphone stopped feeding it in 27d5af136
+# for its CPU cost; see feed()).  The reason for one stream (a
 # word at the first sample of a window fed alone was missed in 10 of 36
 # cases; with 0.1 s in front, 0 of 36).  If it dies the streams are lost and
 # its speaker numbers start again; nothing else is.
