@@ -6242,6 +6242,46 @@ def _reuse_turn_delivered_send(user_prompt, messages, starts_with=None,
     return None
 
 
+def _reuse_send_carriers_words(user_prompt, messages, sent):
+    """The words of the message whose send delivered ``sent``, when that send
+    carried only a piece of them; else None.
+
+    MEASURED live 2026-11-30 10:05:45 and 10:06:49 IST (Nunba installed build,
+    agent 362 Story Weaver, REUSE requests 98ec08e1 and 346de66d): the
+    Assistant wrote the whole bedtime story as its message's words and, in
+    the same message, sent only the story's last line ("Goodnight, brave
+    Little Turtle and you too.").  The newest send was the reply, so on 2 of 2
+    turns the person never got the story.  Words that hold the send's whole
+    text and more are an answer the send delivered in part.  Words that
+    narrate the call ("Let me send a proper message to the user instead:")
+    do not hold its text: 35 of the 36 messages with words and a send in the
+    29-30 Nov outbound logs, against this one.
+
+    Only the message that made the newest send ``sent``, after this request's
+    seed, and only an Assistant's or the Helper's words (_REUSE_PROSE_SEATS).
+    Whitespace is compared collapsed: the words keep their paragraph breaks,
+    the send its own spacing."""
+    start = _reuse_turn_seed_index(user_prompt, messages)
+    piece = ' '.join(str(sent or '').split())
+    if start is None or not piece:
+        return None
+    window = messages[start + 1:]
+    for msg in reversed(window):
+        m = msg or {}
+        words = m.get('content')
+        if (not isinstance(words, str) or m.get('role') == 'tool'
+                or str(m.get('name') or '') not in _REUSE_PROSE_SEATS):
+            continue
+        for call in (m.get('tool_calls') or []):
+            fn = (call or {}).get('function') or {}
+            if (fn.get('name') == SEND_TOOL
+                    and _reuse_send_text(window, (call or {}).get('id')) == sent):
+                whole = ' '.join(words.split())
+                return (words.strip()
+                        if piece in whole and len(whole) > len(piece) else None)
+    return None
+
+
 def _reuse_card_question(messages, call_id, body, closed_asks):
     """The question the ask_person call ``call_id`` put on the person's
     card, when its result ``body`` says the card is on their devices and not
@@ -7056,23 +7096,30 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
             if after is not None and _sent == _reuse_turn_delivered_send(
                     user_prompt, list(_msgs)[:after]):
                 return False
-            _reply = {'content': _sent, 'name': 'Assistant',
+            # The send may have carried only a piece of the words its own
+            # message wrote (the Story Weaver story, 30 Nov): then those
+            # words are the reply, since the rest never reached the person.
+            _words = _reuse_send_carriers_words(user_prompt, _msgs, _sent)
+            _text = _words or _sent
+            _reply = {'content': _text, 'name': 'Assistant',
                       'role': 'assistant'}
             if not _reuse_message_is_user_answer(_reply):
                 _say('info', f"[SYNTHESIS] this turn's newest send is text the "
                              f"answer rules refuse; going on as before "
-                             f"(session: {user_prompt}, head={_sent[:120]!r})")
+                             f"(session: {user_prompt}, head={_text[:120]!r})")
                 return False
-            if not _msgs or (_msgs[-1] or {}).get('content') != _sent:
+            if not _msgs or (_msgs[-1] or {}).get('content') != _text:
                 _msgs.append(_reply)
         except Exception as _send_err:
             _say('warning', f"[SYNTHESIS] this turn's sends unreadable: "
                             f"{_send_err!r}; going on as before")
             return False
+        _what = ("the words its message wrote, of which the send carried only "
+                 "a piece, are" if _words else "the newest send is")
         _say('info', f"[SYNTHESIS] this turn's words reached the person "
-                     f"through the send tool {when}; the newest send is the "
-                     f"reply, not the group's words about it (session: "
-                     f"{user_prompt}, head={_sent[:120]!r})")
+                     f"through the send tool {when}; {_what} the reply, not "
+                     f"the group's words about it (session: {user_prompt}, "
+                     f"head={_text[:120]!r})")
         return True
 
     # WHAT THE LIFECYCLE RECORDED decides it too.  The tool predicate above
