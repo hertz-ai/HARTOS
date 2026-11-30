@@ -1020,3 +1020,120 @@ class TestALoaderRowIsUnloadedThroughItsLoader:
             mgr._do_unload('phonetic-pasketti')
         mock_rtm.stop_tool.assert_called_once_with('phonetic-pasketti')
         assert mo._orchestrator_instance is None
+
+    # Design 1125 M5: a loader whose unload stops exactly one row gets that row.
+
+    @staticmethod
+    def _vlm_orchestrator(monkeypatch, stops, loaded=True, live=False):
+        """The caption row and another vlm row, Nunba's VLMLoader stood in for: it says its unload
+        stops only the caption row, and its probe answers ``live``.  orch.unload answers ``stops``
+        (False: still running, or nothing to unload).  Nunba's real loader is exercised through
+        this same chain in Nunba tests/test_caption_row_is_the_caption_server.py."""
+        import types
+        import integrations.service_tools.model_orchestrator as mo
+
+        class _VLMLoader:
+            def unload_stops_only_this_row(self, entry):
+                return entry.id == 'vlm-qwen08b'
+
+            def is_loaded(self, entry):
+                return live
+
+        rows = {mid: types.SimpleNamespace(id=mid, model_type='vlm', loaded=loaded)
+                for mid in ('vlm-qwen08b', 'vlm-minicpm-v2')}
+        unloaded = []
+        monkeypatch.setattr(mo, '_orchestrator_instance', types.SimpleNamespace(
+            _catalog=types.SimpleNamespace(get=rows.get),
+            _loaders={'vlm': _VLMLoader()},
+            unload=lambda model_id: unloaded.append(model_id) or stops))
+        return unloaded
+
+    @staticmethod
+    def _manager_with(name):
+        from integrations.service_tools.model_lifecycle import (
+            ModelDevice, ModelLifecycleManager, ModelPriority, ModelState)
+        mgr = ModelLifecycleManager()
+        mgr._persist_state_to_disk = MagicMock()
+        mgr._emit_event = MagicMock()
+        mgr._get_model_capabilities = MagicMock(return_value={})
+        mgr._models[name] = ModelState(name=name, model_type='vlm', device=ModelDevice.GPU,
+                                       priority=ModelPriority.EVICTABLE)
+        return mgr
+
+    def test_a_loader_that_stops_only_the_row_gets_that_row(self, monkeypatch):
+        from integrations.service_tools.model_lifecycle import ModelDevice
+        unloaded = self._vlm_orchestrator(monkeypatch, stops=True)
+        mgr = self._manager_with('vlm-qwen08b')
+        mock_rtm = MagicMock()
+        with patch('integrations.service_tools.runtime_manager.runtime_tool_manager', mock_rtm):
+            assert mgr._do_unload('vlm-qwen08b') is True
+            assert unloaded == ['vlm-qwen08b'], 'the caption row goes to its loader'
+            mock_rtm.stop_tool.assert_not_called()
+            assert mgr._models['vlm-qwen08b'].device == ModelDevice.UNLOADED
+            # The loader does not say that of its other rows: they still go to stop_tool.
+            assert mgr._do_unload('vlm-minicpm-v2') is True
+        mock_rtm.stop_tool.assert_called_once_with('vlm-minicpm-v2')
+        assert unloaded == ['vlm-qwen08b']
+
+    def test_a_stop_that_could_not_act_keeps_the_record_and_fails_the_swap(self, monkeypatch):
+        """The loader could not stop it (still running): nothing reads it as gone, and a swap that
+        freed nothing is no swap (request_swap answers False and takes back its queue entry)."""
+        from integrations.service_tools.model_lifecycle import ModelDevice
+        unloaded = self._vlm_orchestrator(monkeypatch, stops=False)
+        mgr = self._manager_with('vlm-qwen08b')
+        with patch('integrations.service_tools.runtime_manager.runtime_tool_manager', MagicMock()):
+            assert mgr._do_unload('vlm-qwen08b') is False
+            assert mgr._models['vlm-qwen08b'].device == ModelDevice.GPU
+            assert mgr.request_swap('video_gen-avatarforcing',
+                                    evict_target='vlm-qwen08b') is False
+        assert unloaded == ['vlm-qwen08b', 'vlm-qwen08b']
+        assert list(mgr._swap_queue) == [], 'the failed swap takes back its queue entry'
+        assert mgr._models['vlm-qwen08b'].device == ModelDevice.GPU
+        assert not any(c.args and c.args[0] == 'model.swapped'
+                       for c in mgr._emit_event.call_args_list)
+
+    def test_a_row_the_catalog_has_unloaded_but_that_still_serves_is_not_taken_as_stopped(
+            self, monkeypatch):
+        """orch.unload answers False for a row the catalog has unloaded, and does nothing; a server
+        started around the orchestrator still serves (the loader's probe says so).  Not stopped:
+        the record stays, and the swap is refused (review of M5(a), finding 2)."""
+        from integrations.service_tools.model_lifecycle import ModelDevice
+        self._vlm_orchestrator(monkeypatch, stops=False, loaded=False, live=True)
+        mgr = self._manager_with('vlm-qwen08b')
+        with patch('integrations.service_tools.runtime_manager.runtime_tool_manager', MagicMock()):
+            assert mgr._do_unload('vlm-qwen08b') is False
+            assert mgr.request_swap('video_gen-avatarforcing', evict_target='vlm-qwen08b') is False
+        assert mgr._models['vlm-qwen08b'].device == ModelDevice.GPU
+        assert list(mgr._swap_queue) == []
+
+    def test_a_row_the_catalog_already_has_unloaded_is_taken_as_stopped(self, monkeypatch):
+        """orch.unload also answers False for a row that is not loaded at all and that its loader's
+        probe says is not running: nothing to stop, so the record is marked stopped as before."""
+        from integrations.service_tools.model_lifecycle import ModelDevice
+        self._vlm_orchestrator(monkeypatch, stops=False, loaded=False)
+        mgr = self._manager_with('vlm-qwen08b')
+        with patch('integrations.service_tools.runtime_manager.runtime_tool_manager', MagicMock()):
+            assert mgr._do_unload('vlm-qwen08b') is True
+        assert mgr._models['vlm-qwen08b'].device == ModelDevice.UNLOADED
+
+    def test_only_a_plain_true_opts_a_row_in(self, monkeypatch):
+        """A mock loader's auto-made method answers a truthy mock, not True: its rows still go to
+        stop_tool, so no test double (or loader answering something else) routes a row by accident."""
+        import types
+        import integrations.service_tools.model_orchestrator as mo
+        rows = {'vlm-qwen08b': types.SimpleNamespace(id='vlm-qwen08b', model_type='vlm', loaded=True)}
+        orch = types.SimpleNamespace(_catalog=types.SimpleNamespace(get=rows.get),
+                                     _loaders={'vlm': MagicMock()}, unload=MagicMock())
+        monkeypatch.setattr(mo, '_orchestrator_instance', orch)
+        mgr = self._manager_with('vlm-qwen08b')
+        mock_rtm = MagicMock()
+        with patch('integrations.service_tools.runtime_manager.runtime_tool_manager', mock_rtm):
+            assert mgr._do_unload('vlm-qwen08b') is True
+        mock_rtm.stop_tool.assert_called_once_with('vlm-qwen08b')
+        orch.unload.assert_not_called()
+
+    def test_a_loader_says_nothing_of_its_rows_by_default(self):
+        from integrations.service_tools.model_orchestrator import ModelLoader
+        import types
+        assert ModelLoader().unload_stops_only_this_row(
+            types.SimpleNamespace(id='vlm-qwen08b', model_type='vlm')) is False

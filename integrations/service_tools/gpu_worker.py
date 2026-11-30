@@ -76,7 +76,7 @@ import json
 import logging
 import os
 from core.error_advice import FAILED_STEP_PIP_INSTALL, FAILED_STEP_SETUP_OFFER
-from core.subprocess_safe import no_window_kwargs
+from core.subprocess_safe import NO_GPU, no_window_kwargs
 import queue
 import re
 import subprocess
@@ -1652,6 +1652,7 @@ class ToolWorker:
                     'cause': cause,
                     'transient': True,
                     'held_back': True,
+                    'start_failed': True,
                     'retry_at': round(retry_at, 1),
                 }
         try:
@@ -1667,12 +1668,16 @@ class ToolWorker:
                 from hartos.ai_key_vault import gated_weights_failure
                 answer = gated_weights_failure(gated, voice=self.tool_name)
                 answer['cause'] = _start_cause(e)
+                answer['start_failed'] = True
                 self._end_start_wait()
                 return answer
             # 'cause': what the child died of, for whoever asked (see
             # _start_cause).  'error' keeps its words.
+            # 'start_failed': no worker is running, said as a field so a
+            # caller need not read the words.  A crash or an error of a
+            # worker that DID start never carries it.
             answer = {'error': f'{self.tool_name} worker startup failed: {e}',
-                      'cause': _start_cause(e)}
+                      'cause': _start_cause(e), 'start_failed': True}
             if _passing_start_failure(e):
                 # The same flag a crash mid-request carries: try again
                 # later, the voice is not broken.  Later, not on the next
@@ -1694,6 +1699,14 @@ class ToolWorker:
 
         try:
             result = worker.call(request)
+        except WorkerNotReady as e:
+            # It stopped between the start and this call (idle stop, or it
+            # died with nothing asked of it): no worker is running, and the
+            # next call starts one.  Review of fec453630 (rv_stt1, A8): this
+            # answered a bare "worker error", neither start_failed nor
+            # transient, so a caller could not tell it from a refusal.
+            return {'error': f'{self.tool_name} worker error: {e}',
+                    'transient': True, 'start_failed': True}
         except (WorkerCrash, WorkerTimeout) as e:
             # Subprocess died. Worker will respawn on next call.
             logger.warning(f"{self.tool_name}: worker crash: {e}")
@@ -1936,7 +1949,7 @@ class ToolWorker:
                     request_timeout=self.request_timeout,
                     python_exe=spawn_python,
                     args=cli_args,
-                    env=None if on_gpu else {'CUDA_VISIBLE_DEVICES': ''},
+                    env=None if on_gpu else {'CUDA_VISIBLE_DEVICES': NO_GPU},
                 )
                 self._worker.start()
                 spawned = True

@@ -231,6 +231,14 @@ def populate_videogen_catalog(catalog) -> int:
         ),
     ]
 
+    # The model types a row gives the GPU up to when the two do not fit on it together
+    # (ModelEntry.gpu_yields_to; owner 2026-11-29: "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC
+    # MODEL LOADED" ... "BUT WITH MORE VRAM WE COULD BRING THEM UP SIMULTANEOUSLY").  Only the face
+    # yields; the other video models do not.
+    gpu_yields_to = {
+        'video_gen-avatarforcing': [ModelType.PHONETIC.value],
+    }
+
     added = 0
     for (mid, name, vram, ram, disk, quality, speed, min_tier,
          sup_cpu, sup_offload, caps) in videogen_models:
@@ -238,6 +246,13 @@ def populate_videogen_catalog(catalog) -> int:
         # this populator still owns but does not rewrite would otherwise
         # be swept as stale on every populate.
         if catalog.already_registered(mid):
+            # The yield rule is this populator's own data, not an admin setting, so a row an
+            # earlier build persisted (Documents/Nunba/data/model_catalog.json) is kept in step
+            # with it; every other field the owner may have edited is left as it is.
+            existing = catalog.get(mid)
+            want = list(gpu_yields_to.get(mid, []))
+            if existing is not None and list(existing.gpu_yields_to or []) != want:
+                catalog.override(mid, gpu_yields_to=want)
             continue
         entry = ModelEntry(
             id=mid, name=name, model_type=ModelType.VIDEO_GEN,
@@ -252,6 +267,7 @@ def populate_videogen_catalog(catalog) -> int:
             capabilities=caps,
             quality_score=quality, speed_score=speed,
             tags=['local', 'video_gen'],
+            gpu_yields_to=list(gpu_yields_to.get(mid, [])),
         )
         catalog.register(entry, persist=False)
         added += 1

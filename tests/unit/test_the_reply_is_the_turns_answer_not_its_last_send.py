@@ -390,6 +390,86 @@ class TestAFinishedTurnRepliesWithItsNewestSend:
         assert _reply(rr, chat) == MISDECLARED_Q, _reply(rr, chat)
 
 
+# -- A send that carried only a piece of its own message's words --------------
+# MEASURED 2026-11-30 10:05:45 IST, Nunba installed build, agent 362 Story
+# Weaver (one step: "text_generation: Generate a gentle, original bedtime story
+# ... on the topic extracted from the user's latest message"), REUSE request
+# 98ec08e1, llm_outbound.jsonl: the Assistant wrote the whole story as its
+# message's words and, in the same message, called send_message_to_user with
+# only the story's last line.  "[SYNTHESIS] this turn's words reached the
+# person through the send tool and every step it ran finished" made that line
+# the reply; the person never got the story.  The next turn (346de66d) also
+# delivered one closing line; its message's words were not logged.  In the
+# 29-30 Nov outbound logs, of 37 to 40 Assistant messages or sends that carry
+# words (by how they are counted; rv_d3ef), the others narrate the call ("Let me
+# send a proper message to the user instead:") and do not hold the send's
+# text; the story is the only one that does.
+STORY_SEND = "Goodnight, brave Little Turtle and you too."
+STORY_WORDS = ("Let me tell you a gentle bedtime story about a brave little "
+               "turtle who learns to swim.\n\nLittle Turtle lived at the bottom "
+               "of a quiet pond where the water was still and calm. One sunny "
+               "morning he pushed himself forward, his flippers paddled gently, "
+               "and he found he could move!\n\n" + STORY_SEND)
+SEND_NOTE = "I need to send the answer to the user now:"
+
+
+def _send_with_words(call_id, text, words):
+    msg = _send(call_id, text)
+    msg['content'] = words
+    return msg
+
+
+class TestASendThatCarriedAPieceOfItsMessagesWords:
+    """No steer, every step finished, as live.  The words the message wrote
+    reached the person only in part, so they are the reply; a message whose
+    words narrate the send, or only repeat it, keeps the send as the reply."""
+
+    def _finished(self, rr, monkeypatch, history):
+        return _run(rr, monkeypatch, [_seed(TURN), *history,
+                                      _verdict('completed', 'sent')],
+                    task=_Task(current_action=2, total=1))
+
+    def test_the_story_its_message_wrote_is_the_reply(self, rr, monkeypatch):
+        """RED before the fix: the reply was the last line only."""
+        chat, seat = self._finished(rr, monkeypatch, [
+            _send_with_words('c1', STORY_SEND, STORY_WORDS), _receipt('c1')])
+        assert seat.messages == []
+        assert _reply(rr, chat) == STORY_WORDS, _reply(rr, chat)
+
+    def test_words_that_narrate_the_send_stay_out(self, rr, monkeypatch):
+        """The measured narration shapes: the send carries the answer."""
+        chat, _seat = self._finished(rr, monkeypatch, [
+            _send_with_words('c1', ANSWER, SEND_NOTE), _receipt('c1')])
+        assert _reply(rr, chat) == ANSWER, _reply(rr, chat)
+
+    def test_words_that_only_repeat_the_send_reply_with_the_send(
+            self, rr, monkeypatch):
+        chat, _seat = self._finished(rr, monkeypatch, [
+            _send_with_words('c1', ANSWER, ANSWER), _receipt('c1')])
+        assert _reply(rr, chat) == ANSWER, _reply(rr, chat)
+
+    def test_words_the_answer_rules_refuse_keep_the_send_as_the_reply(
+            self, rr, monkeypatch):
+        """rv_96a5 F1 (its probe P3): the words hold the send but name a
+        seat, so the answer rules refuse them.  The send stays the reply and
+        no extra round is posted, as before 96a580c06; RED on 96a580c06 (it
+        dropped the send and steered a round)."""
+        words = STORY_WORDS + "\n\nStatusVerifier, the story has been sent."
+        chat, seat = self._finished(rr, monkeypatch, [
+            _send_with_words('c1', STORY_SEND, words), _receipt('c1')])
+        assert seat.messages == [], seat.messages
+        assert _reply(rr, chat) == STORY_SEND, _reply(rr, chat)
+
+    def test_a_newer_send_after_the_story_is_still_the_reply(
+            self, rr, monkeypatch):
+        """Only the newest send's own message is read: a later send of its
+        own is the reply, as b06b29405 picks it."""
+        chat, _seat = self._finished(rr, monkeypatch, [
+            _send_with_words('c1', STORY_SEND, STORY_WORDS), _receipt('c1'),
+            _send('c2', COURTESY), _receipt('c2')])
+        assert _reply(rr, chat) == COURTESY, _reply(rr, chat)
+
+
 # -- What the person receives: the real finaliser -----------------------------
 # rv_9839's fa/fb/fc/fg/ff through the real get_agent_response, with fakes
 # only at the autogen boundary (the harness of
@@ -459,9 +539,10 @@ class TestTheFinaliserRepliesWithTheNewestSend:
         monkeypatch.setattr(rr, '_reuse_turn_start', rr.TTLCache(
             ttl_seconds=7200, max_size=500, name='test_reply_answer_turn_start'))
 
-    def _turn(self, rr, monkeypatch, rounds, actions=1):
+    def _turn(self, rr, monkeypatch, rounds, actions=1, state='gave_up'):
         """``rounds[i]``: what the group writes after the i-th post (0 = the
-        seed's round, 1 = the synthesis steer's); every action GAVE_UP.
+        seed's round, 1 = the synthesis steer's); every action is in
+        ``state`` (GAVE_UP unless a test says otherwise).
         Returns (the reply, every post after the seed)."""
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -477,7 +558,7 @@ class TestTheFinaliserRepliesWithTheNewestSend:
         monkeypatch.setattr(rr, 'request_id_list', {user_prompt: _F_REQ})
         monkeypatch.setattr(rr, 'request_id_list_sent_intermediate', {})
         monkeypatch.setattr(rr, 'get_action_state',
-                            lambda up, aid: rr.ActionState.GAVE_UP)
+                            lambda up, aid: getattr(rr.ActionState, state.upper()))
         group_chat = SimpleNamespace(messages=_earlier_turn(), agents=[])
         posted = []
 
@@ -502,6 +583,52 @@ class TestTheFinaliserRepliesWithTheNewestSend:
                 SimpleNamespace(_oai_messages={}), group_chat, 'my question',
                 'user', _F_USER, _F_PROMPT, _F_REQ)
         return reply, posted[1:]
+
+    def test_the_story_whose_last_line_was_sent_reaches_the_person(
+            self, rr, monkeypatch):
+        """The live Story Weaver turn (98ec08e1) through the real finaliser:
+        the message wrote the story and sent only its last line, the step
+        finished.  What the person receives is the story."""
+        story = _words(STORY_WORDS, tool_calls=[{
+            'id': 'c1', 'type': 'function', 'function': {
+                'name': 'send_message_to_user',
+                'arguments': json.dumps({'text': STORY_SEND,
+                                         'expects_reply': False})}}])
+        rnd = [story, _receipt('c1', _F_REQ),
+               {'role': 'user', 'name': 'StatusVerifier', 'content': json.dumps(
+                   {'status': 'completed', 'action_id': 1,
+                    'message': 'story sent'})}]
+        reply, steers = self._turn(rr, monkeypatch, [rnd], state='completed')
+        assert reply == STORY_WORDS, (reply, steers)
+
+    def test_a_story_whose_step_gave_up_still_reaches_the_person(
+            self, rr, monkeypatch):
+        """rv_96a5 F4 (its probe E5): the message wrote the story and sent
+        only its last line, the step gave up and the steered round wrote
+        nothing.  The finaliser's own send fallback replies with the story,
+        by the rule the synthesis gate uses; before, the last line only."""
+        story = _words(STORY_WORDS, tool_calls=[{
+            'id': 'c1', 'type': 'function', 'function': {
+                'name': 'send_message_to_user',
+                'arguments': json.dumps({'text': STORY_SEND,
+                                         'expects_reply': False})}}])
+        reply, steers = self._turn(rr, monkeypatch,
+                                   [[story, _receipt('c1', _F_REQ), _PENDING]])
+        assert steers, 'the incomplete steer ran'
+        assert reply == STORY_WORDS, (reply, steers)
+
+    def test_refused_words_of_a_gave_up_step_keep_the_send(self, rr, monkeypatch):
+        """The same, with words the answer rules refuse (a seat's name): the
+        send stays the reply, as before."""
+        story = _words(STORY_WORDS + "\n\nStatusVerifier, the story has been sent.",
+                       tool_calls=[{
+                           'id': 'c1', 'type': 'function', 'function': {
+                               'name': 'send_message_to_user',
+                               'arguments': json.dumps({'text': STORY_SEND,
+                                                        'expects_reply': False})}}])
+        reply, steers = self._turn(rr, monkeypatch,
+                                   [[story, _receipt('c1', _F_REQ), _PENDING]])
+        assert reply == STORY_SEND, (reply, steers)
 
     def test_a_turn_that_gave_up_replies_with_its_failure_note(self, rr, monkeypatch):
         """fa (MF1): a longer progress note, then "Sorry, the order lookup

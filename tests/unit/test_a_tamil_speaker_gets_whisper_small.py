@@ -76,11 +76,16 @@ class TestOtherLanguagesGetSmall:
         assert wt.faster_whisper_model_size() == 'medium'
 
     def test_a_bigger_pick_not_on_disk_falls_back_to_small_not_base(self, monkeypatch, wt):
-        """rv_66e6 nit: catalog picks medium, medium isn't downloaded, small is."""
+        """rv_66e6 nit: catalog picks medium, medium isn't downloaded, small is.
+
+        This worker life stays on small.  Since 2026-11-29 the pick is also
+        fetched in the background: before that this branch started no fetch,
+        so a node whose catalog picked a bigger size stayed on small for good
+        (the owner's Tamil sentence came back from small as English)."""
         _setup(monkeypatch, wt, lang='ta', catalog_id='stt-faster-whisper-medium',
                cached={'base', 'small'})
         assert wt.faster_whisper_model_size() == 'small'
-        assert wt._fetched == []
+        assert wt._fetched == ['faster-whisper:medium']
 
     def test_a_bigger_pick_with_nothing_on_disk_fetches_small_only(self, monkeypatch, wt):
         _setup(monkeypatch, wt, lang='ta', catalog_id='stt-faster-whisper-medium',
@@ -102,6 +107,8 @@ def test_the_background_fetch_gets_the_faster_whisper_repo(monkeypatch):
     got = []
     monkeypatch.setattr(huggingface_hub, 'snapshot_download',
                         lambda repo_id, **k: got.append(repo_id))
+    # The fetch answers from the cache; this test fetches nothing real.
+    monkeypatch.setattr(wt, '_faster_whisper_model_cached', lambda size: True)
 
     class _Now:
         def __init__(self, target, name, daemon):

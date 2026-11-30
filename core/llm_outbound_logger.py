@@ -1831,12 +1831,35 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
     tail_chars = target_chars // 2
     head_chars = target_chars - tail_chars
     keep = must_keep_head(text, msg.get('role'))
+    lead = report_lead(text, msg.get('role')) if keep else 0
+    if lead:
+        # "<verdict>\n\n<order>": the order's marker and the user's words
+        # stay whole, the verdict ahead of them is cut like any other text.
+        if callable(marker):
+            marker = marker(text)
+        new_text = _report_led_cut(text, lead, keep, target_chars, marker)
+        if len(new_text) >= len(text):
+            return msg, 0
+        return (_msg_with_text(msg, new_text),
+                len(text) - len(new_text) + len(marker))
     if keep > head_chars:
         # The words stay whole even past target_chars: a request over its
         # budget is reported by the caller; a request without the user's
         # words is off-topic (liveprobe_reuse_1).
         head_chars = keep
         tail_chars = max(0, target_chars - head_chars)
+    elif keep and reports_in(text[keep:]):
+        # A turn that carries a finished action's report (reports_in): the
+        # head keeps the marker and the words and no more, and the rest of
+        # the room goes to the turn's end, where the reports and the newest
+        # order are.  What follows the head is the oldest text in the turn,
+        # the first action's steps: with half the room it was kept while
+        # the report after it was cut (live 2026-11-29 01:59, request
+        # 1795897741 row 9).  "Oldest shd be trimmed not latest appended"
+        # (owner, 2026-10-28).  The seats' limiter already cuts a dispatch
+        # turn this way (hartos.helper _truncate_tokens).
+        tail_chars += head_chars - keep
+        head_chars = keep
     if head_chars + tail_chars >= len(text):
         return msg, 0  # nothing left to elide without cutting the head
     if callable(marker):
@@ -1845,6 +1868,15 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
     # newest order a merged turn carries (keep_head_cut).
     new_text = (keep_head_cut(text, head_chars, tail_chars, marker) if keep
                 else _middle_cut(text, head_chars, tail_chars, marker))
+    return _msg_with_text(msg, new_text), len(text) - len(new_text) + len(marker)
+
+
+def _msg_with_text(msg: dict, new_text: str) -> dict:
+    """``msg`` with its text replaced by ``new_text``.  Multimodal-aware:
+    the text parts become ONE part holding the new text (they were joined
+    to measure it; keeping the later ones too would send their text twice),
+    image parts are kept."""
+    new_msg = dict(msg)
     if isinstance(new_msg.get('content'), list):
         new_parts = []
         replaced = False
@@ -1860,7 +1892,7 @@ def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
         new_msg['content'] = new_parts
     else:
         new_msg['content'] = new_text
-    return new_msg, len(text) - len(new_text) + len(marker)
+    return new_msg
 
 
 # ─── Pointers to what the trim elides ───────────────────────────────────
@@ -2173,6 +2205,101 @@ def newest_order_head(text: str):
     if start < 0:
         return None
     return start, at + len(ACTION_STEPS_SEPARATOR)
+
+
+_REPORT_RE = None  # compiled on first use
+
+
+def reports_in(text) -> list:
+    """``[(start, end), ...]`` of the reports a dispatch turn carries: the
+    verdict ``{"status": "completed", ...}`` that the next order was sent
+    right after (reuse sends "<verdict>\\n\\n<order>" as one turn).
+
+    That verdict is where a finished action's result lives on: "Top 3
+    headlines: 1. ... | <link>".  The steps after it read it, not the raw
+    tool result.  Live 2026-11-29 01:59 (News Channel, request 1795897741,
+    row 9): the combine step's request had lost action 1's report to the
+    cut, held 902 of 3,452 characters of action 2's raw result, and the
+    model wrote three stories that were in neither feed.
+
+    Only a verdict directly before an order counts; one followed by other
+    text is not read as a report."""
+    global _REPORT_RE
+    if not isinstance(text, str):
+        return []
+    if _REPORT_RE is None:
+        import re
+        from core.constants import ACTION_DISPATCH_PREFIX
+        order = re.escape(ACTION_DISPATCH_PREFIX)
+        _REPORT_RE = re.compile(
+            r'\{\s*"status"\s*:\s*"completed"(?:(?!' + order + r').)*?\}'
+            r'(?=\s*' + order + r')', re.S)
+    return [m.span() for m in _REPORT_RE.finditer(text)]
+
+
+def report_lead(text, role='user') -> int:
+    """How many leading characters of a dispatch turn are a finished
+    action's report sent ahead of the next order (reuse sends
+    "<verdict>\\n\\n<order>" as one turn): the index where that order
+    starts, or 0 when the turn does not open with a report.
+
+    must_keep_head keeps a turn whole up to its order's step list, which
+    for such a turn put the whole verdict inside the part no cut may take.
+    Review of e1af4b8f0 (rv_br5, probe_trim4, build #12's shape): a
+    2,747-character verdict stayed whole at 700 and 1,000 tokens of room,
+    the request ended at 1,551 tokens against budgets of 905 and 1,205,
+    and the system prompt was cut from 880 to 278 characters to pay for
+    it.  The order's marker and the user's words are what a turn cannot
+    lose; a report is text, and is cut from its end."""
+    if role != 'user' or not isinstance(text, str):
+        return 0
+    spans = reports_in(text)
+    if not spans or text[:spans[0][0]].strip():
+        return 0
+    from core.constants import ACTION_DISPATCH_PREFIX
+    at = text.find(ACTION_DISPATCH_PREFIX, spans[0][1])
+    return at if at > 0 and not text[spans[0][1]:at].strip() else 0
+
+
+def _report_led_cut(text: str, lead: int, keep: int, target_chars: int,
+                    marker: str) -> str:
+    """Cut a turn that opens with a report (report_lead): the order's
+    marker and words (``text[lead:keep]``) whole, and the room that is left
+    shared between the report ahead of them, kept from its start where its
+    first items are, and what follows the order (keep_head_cut).  A share
+    one side does not need goes to the other."""
+    report, body = text[:lead], text[lead:]
+    body_keep = keep - lead
+    room = max(0, target_chars - body_keep)
+    tail_want = len(body) - body_keep
+    report_room = min(len(report), max(room // 2, room - tail_want))
+    tail_room = min(tail_want, room - report_room)
+    new_report = (report if report_room >= len(report)
+                  else _middle_cut(report, report_room, 0, marker))
+    new_body = (body if tail_room >= tail_want
+                else keep_head_cut(body, body_keep, tail_room, marker))
+    return new_report + new_body
+
+
+def report_message_chars(report: str) -> int:
+    """How many characters of result a report (reports_in) carries: the
+    length of its ``message`` value.  Its status, action title and id say
+    nothing a later step can use; a report that cannot be read carries 0."""
+    try:
+        return len(str(json.loads(report).get('message') or ''))
+    except Exception:
+        pass
+    # A verdict that carries headlines often holds a quote that is not
+    # escaped ('... says "no deal" ...'): strict JSON refuses it, and the
+    # report then counted for nothing while the pipeline read it whole
+    # (hartos.helper.retrieve_json starts with json_repair; review of
+    # 77728045f, rv_br5: 0 here, 324 characters there).
+    try:
+        from json_repair import repair_json
+        read = json.loads(repair_json(report))
+        return len(str(read.get('message') or '')) if isinstance(read, dict) else 0
+    except Exception:
+        return 0
 
 
 def keep_head_cut(text: str, keep: int, tail_chars: int, marker: str) -> str:
@@ -2716,7 +2843,60 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
     # assistant tool_calls, StatusVerifier, tool] trimmed to [system, user,
     # user, tool] -- the result kept, the call it answers dropped.
     units = _drop_units(messages)
-    must_stay = protected + messages[-1:]
+    # A TURN THAT CARRIES A REPORT IS NOT DROPPED.  A finished action's
+    # verdict is the only record of its result once its raw result is gone
+    # (reports_in).  Merged into the protected task turn it stayed; sent as
+    # a turn of its own it was dropped whole with the oldest messages.
+    # Live 2026-11-29 07:36 IST (build #12, News Channel, request
+    # 1795917913): action 1's verdict held 12 BBC headlines with links,
+    # the combine step's request had lost that turn, and the reply was
+    # three Verge stories.  Such a turn is cut like any other message the
+    # drop keeps (it joins the candidates below).
+    #
+    # NEWEST FIRST, AS MANY AS FIT, AND ONLY THOSE THAT SAY SOMETHING.
+    # Keeping every such turn (e1af4b8f0) sent long runs over the budget:
+    # review by rv_br5 (probe_trim4), 6 actions with 600-character verdicts
+    # ended at 2,310 tokens against 805 and 1,405, 20 actions at 7,209,
+    # where the parent fitted 12 runs of 12; a bare "done" verdict was
+    # kept too.  So a report turn stays while its smallest form (its
+    # order's marker and words, and the cut's floor of its report) still
+    # fits beside the smallest form of what must stay anyway; the system
+    # prompt counts whole, it is never cut to make room for a report.
+    carriers = [m for m in messages[start:]
+                if not m.get('tool_calls') and (m.get('role') or '') != 'tool'
+                and reports_in(_content_to_text(m.get('content')))]
+
+    def _smallest(m):
+        text = _content_to_text(m.get('content'))
+        keep = must_keep_head(text, m.get('role'))
+        head = text[report_lead(text, m.get('role')):keep] if keep else ''
+        # The cut leaves the head, its 64-token floor and its own mark.
+        return min(count_tokens_for_messages([m], model),
+                   count_tokens_for_messages(
+                       [{'role': m.get('role') or 'user', 'content': head}],
+                       model) + 64 + _pointer_tokens
+                   + count_tokens_for_text(WIRE_TRIM_MARKER, model))
+
+    base = []
+    for m in protected + messages[-1:]:
+        if not any(m is b for b in base):
+            base.append(m)
+    carrier_room = budget - sum(_smallest(m) for m in base) - (
+        count_tokens_for_messages(messages[:1], model) if has_system else 0)
+    kept_carriers = []
+    for m in reversed(carriers):
+        if any(m is b for b in base):
+            continue
+        text = _content_to_text(m.get('content'))
+        if not any(report_message_chars(text[s:e])
+                   for s, e in reports_in(text)):
+            continue   # a bare "done": nothing a later step reads
+        cost = _smallest(m)
+        if cost > carrier_room:
+            break      # this one and every older one give way
+        kept_carriers.append(m)
+        carrier_room -= cost
+    must_stay = protected + messages[-1:] + kept_carriers
     while True:
         # Leftmost message that is not the system prompt, not protected and
         # not the newest message -- the same "keep system + newest" floor --
@@ -2806,10 +2986,53 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
         if not any(m is c for c in candidates):
             candidates.append(m)
 
-    def _cut_order(m):
-        is_protected = any(m is p for p in protected)
-        return (is_protected, -count_tokens_for_messages([m], model))
+    def _reported(m):
+        """A tool result that a report in view covers (reports_in): the
+        next order was sent after a verdict whose message carries more text
+        than the 64-token floor would leave of this result
+        (report_message_chars: the message alone, not the verdict's title;
+        review of 060215388, a 228-character verdict whose message named
+        no item took a feed from 5 items to 1).  A bare "done" verdict
+        covers nothing.  Looked for up to the next call: a report after
+        that belongs to a later result."""
+        if (m.get('role') or '') != 'tool':
+            return False
+        text = _content_to_text(m.get('content'))
+        floor_chars = _chars_for_tokens(text, 64, model)
+        at = next(i for i, x in enumerate(messages) if x is m)
+        for later in messages[at + 1:]:
+            if later.get('tool_calls'):
+                return False
+            later_text = _content_to_text(later.get('content'))
+            if any(report_message_chars(later_text[s:e]) > floor_chars
+                   for s, e in reports_in(later_text)):
+                return True
+        return False
 
+    # REPORTED RAW RESULTS BEFORE THE REST.  Among the protected, a tool
+    # result whose action has since reported (_reported) is cut before the
+    # others, whatever the sizes.  Largest-first cut the turn that carried
+    # the earlier actions' reports down to its orders and left the raw
+    # result of an action that had already been summed up (live 2026-11-29
+    # 01:59, request 1795897741 row 9: 4,352 characters of reports and
+    # steps gone, 902 of a 3,452-character feed kept, and the combine step
+    # invented its stories).  The result is still read back by its pointer.
+    #
+    # A REPORT TURN THE DROP KEPT IS CUT WITH THE PROTECTED, NOT BEFORE
+    # THEM.  As an unprotected candidate it went to its floor first, while
+    # the first action's saved steps and the raw results stood whole, and
+    # the report it was kept for was gone (measured on build #12's shape
+    # after the review of e1af4b8f0).
+    def _cut_order(m):
+        held = (any(m is p for p in protected)
+                or any(m is c for c in kept_carriers))
+        # The newest message last among them: it holds the newest report
+        # and the order now running, and at equal size the older report
+        # turns give way first (the candidates stand oldest first).
+        return (held, held and not _reported(m), m is messages[-1],
+                -count_tokens_for_messages([m], model))
+
+    cut_log = []  # (index, the message before its cut, characters cut)
     for p in sorted(candidates, key=_cut_order):
         if count_tokens_for_messages(messages, model) <= budget:
             break
@@ -2851,6 +3074,49 @@ def _trim_to_budget(body: dict, _reserve: int = 0,
         if n_cut:
             n_truncated_chars += n_cut
             messages[p_idx] = new_p
+            cut_log.append((p_idx, p, n_cut))
+
+    # ROOM GIVEN BACK.  A candidate is sized against the others as they
+    # stood when its turn came, so the first one cut goes to its floor
+    # whenever the ones after it are still whole, and once those are cut
+    # too the request can end well under its budget with the first still
+    # at its floor.  Measured 2026-11-29 on row 9's shape (rv_br5): a
+    # 3,452-character feed sent as 236 characters while about 200 tokens
+    # of the budget went unused.  Each cut message is sized again from its
+    # own whole text against what the others ended as, in the order they
+    # were cut, and the larger piece is taken only when the request still
+    # fits.  A call's arguments are left as cut.  The line that explains
+    # the pointers is added after this and is paid for first: room taken
+    # here that it needed sent the whole trim round again with less, and
+    # that round cut a report (measured on the same fixture).
+    refill_budget = budget
+    if cut_log and not _reserve:
+        refill_budget -= count_tokens_for_text(
+            ELIDED_POINTER_EXPLANATION + ' Removed earlier: ' + ' '.join(
+                dropped_pointers[-_ELIDED_LISTED_DROPS:]) + '.', model)
+    for p_idx, original, old_cut in cut_log:
+        if count_tokens_for_messages(messages, model) >= refill_budget:
+            break
+        if original.get('tool_calls'):
+            continue
+        o_text = _content_to_text(original.get('content'))
+        if not o_text.strip():
+            continue
+        others = messages[:p_idx] + messages[p_idx + 1:]
+        room = refill_budget - (count_tokens_for_messages(others, model)
+                                + _TOKENS_PER_MSG + marker_tokens)
+        if room <= count_tokens_for_messages([messages[p_idx]], model):
+            continue
+        again, new_cut = _truncate_msg_content(
+            original, _chars_for_tokens(o_text, room, model),
+            _marker_for(original), _content_to_text)
+        if new_cut >= old_cut:
+            continue
+        trial = messages[:p_idx] + [again] + messages[p_idx + 1:]
+        if count_tokens_for_messages(trial, model) > refill_budget:
+            continue
+        messages[p_idx] = again
+        n_truncated_chars += new_cut - old_cut
 
     # LAST resort: the SYSTEM message itself.  autogen.reuse builds its
     # system prompt as persona boilerplate + the whole serialized recipe —

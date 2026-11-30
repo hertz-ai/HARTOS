@@ -886,6 +886,16 @@ class TestPortRegistry:
 class TestLLMURLResolution:
     """get_local_llm_url resolution chain."""
 
+    @pytest.fixture(autouse=True)
+    def _empty_home(self, tmp_path, monkeypatch):
+        """The resolver reads ~/.nunba/llama_config.json and heals it with
+        the URL that answered.  With the real home, a probe faked as
+        answering for :9090 or :8888 wrote that URL into the person's
+        config (measured 2026-11-29 with a sandbox home: this class rewrote
+        the file).  An empty home keeps the read and the write in the test."""
+        monkeypatch.setenv('USERPROFILE', str(tmp_path))
+        monkeypatch.setenv('HOME', str(tmp_path))
+
     def test_default_uses_port_registry(self):
         from core.port_registry import get_local_llm_url
         import core.port_registry as pr

@@ -633,6 +633,10 @@ class TestPopulateFromSubsystems:
     EXPECTED_VIDEOGEN_COUNT = 3  # +1: avatarforcing, the live talking avatar
     EXPECTED_AUDIOGEN_COUNT = 2  # acestep + diffrhythm
     EXPECTED_PHONETIC_COUNT = 1  # phonetic-pasketti (design 1125 C1)
+    # The speaker-voiceprint row (CAM++, 19 Nov) was never added to this sum,
+    # so the total below read 50 against 51 rows until 30 Nov.
+    EXPECTED_SPEAKER_COUNT = 1
+    EXPECTED_SPEAKER_TURNS_COUNT = 1  # Nemotron-3-Diarization (owner 30 Nov)
 
     @property
     def EXPECTED_TTS_COUNT(self):
@@ -649,6 +653,8 @@ class TestPopulateFromSubsystems:
             + self.EXPECTED_VIDEOGEN_COUNT
             + self.EXPECTED_AUDIOGEN_COUNT
             + self.EXPECTED_PHONETIC_COUNT
+            + self.EXPECTED_SPEAKER_COUNT
+            + self.EXPECTED_SPEAKER_TURNS_COUNT
         )
 
     @pytest.fixture
@@ -947,8 +953,33 @@ class TestPopulatePhoneticCatalog:
         cat._populate_phonetic_models()
         row = cat.get('phonetic-pasketti')
         assert row.capabilities == {'phonetic_ipa': True}
+        # On the CPU while the CPU keeps up here (owner 11-30; matches_compute). A placement
+        # tag beside 'cpu-friendly', not a capability: capabilities are printed into the chat
+        # model's prompt and the hive registry (rv_6e20 F2).
+        assert 'cpu-when-live' in row.tags
         assert row.languages == ['en']
         assert 'license:bigcode-openrail-m' in row.tags
+
+    def test_a_row_saved_before_the_tag_existed_carries_it_after_the_next_start(self):
+        """rv_6e20 F3 on 793adb9f8: the owner's installed catalog (saved 11-29) holds this row
+        without 'cpu-when-live', every populator skips a saved row, so after an upgrade the
+        model still took the GPU beside the chat model.  A saved row gains the placement tags
+        the code gives it; what the owner set on the row stays."""
+        import dataclasses
+        cat = fresh_catalog()
+        cat._populate_phonetic_models()
+        fresh = cat.get('phonetic-pasketti')
+        saved = dataclasses.replace(
+            fresh, enabled=False, idle_timeout_s=7,
+            tags=[t for t in fresh.tags if t != 'cpu-when-live'] + ['owner-note'])
+        cat.register(saved, persist=False)
+        assert cat._populate_phonetic_models() == 0
+        row = cat.get('phonetic-pasketti')
+        assert 'cpu-when-live' in row.tags
+        assert 'owner-note' in row.tags and row.enabled is False and row.idle_timeout_s == 7
+        assert row.tags.count('cpu-when-live') == 1
+        assert cat._populate_phonetic_models() == 0
+        assert cat.get('phonetic-pasketti').tags == row.tags
 
     def test_its_idle_timeout_is_the_speaker_session_window(self):
         from integrations.audio.voiceprint import IDLE_S

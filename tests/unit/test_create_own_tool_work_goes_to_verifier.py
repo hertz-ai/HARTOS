@@ -369,3 +369,88 @@ class TestTheSendThatDeliversANoToolStepIsJudged:
             _call('s1', 'send_message_to_user', TOLD),
             _result('s1', SENT)])
         assert s.select() is s.assistant
+
+
+# Live 2026-11-30 06:24 IST, agent 361 "Tamil Speech Practice" on the owner's
+# tablet, action 1 verbatim (its plan's spelling of veedu kept).
+WORD_ACTION = ("send_message_to_user: Display one simple Tamil word (e.g., 'thanni' "
+               "for water, 'paal' for milk, 'pazham' for fruit, 'vedeu' for house) "
+               "in English letters along with its meaning, and ask the child to say it.")
+ASKED_WORD = {'text': 'Word: Paal (milk). Can you try to say "Paal" out loud?',
+              'expects_reply': True}
+TOLD_WORD = {'text': 'Paal means milk in Tamil.', 'expects_reply': False}
+
+
+class TestAStepWhoseToolIsTheSendWaitsForItsAnswer:
+    """Live 2026-11-30 06:24:14-06:25:19 IST, agent 361 action 1, request
+    2e4fca2b: the send asked the child to say "Paal" (expects_reply true) and
+    came back to the Assistant ("Message role is tool returning assistant"),
+    which wrote "Great job! You're doing wonderfully!" for an attempt nobody
+    made and sent Pazham, Vedu, Thanni, Kaalai and more: ten sends in 49 s
+    (06:24:18-06:25:07).  Only attempt 2's verifier held the step for the
+    child ([OPEN-QUESTION]).
+
+    The step's one named tool is the send, so its question is its own work
+    coming back, not the interim "Let me check that" of a step whose work is
+    another tool (review of e15546f92): the verifier gets it at once and holds
+    the step for the answer, as it does for a no-tool step's question."""
+
+    def test_its_question_goes_to_the_verifier(self, build):
+        s = build(WORD_ACTION, [
+            _dispatch(1, WORD_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT)])
+        assert s.select() is s.verify, (
+            'the step asked the child to say the word and the turn went back '
+            'to the Assistant, which praised an attempt never made and sent '
+            'the next word: live, ten sends in 49 s')
+
+    def test_a_bookkeeping_call_after_its_question_still_waits(self, build):
+        """Live: after the question the model saved the word, then sent the
+        next one."""
+        s = build(WORD_ACTION, [
+            _dispatch(1, WORD_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT),
+            _call('m1', 'save_data_in_memory', {'key': 'tamil_word_1'}),
+            _result('m1', 'Saved at tamil_word_1: {"word": "Paal"}')])
+        assert s.select() is s.verify
+
+    def test_its_narrated_question_goes_to_the_verifier(self, build):
+        s = build(WORD_ACTION, [
+            _dispatch(1, WORD_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT),
+            TestTheSendThatDeliversANoToolStepIsJudged.NARRATED])
+        assert s.select() is s.verify
+
+    def test_its_delivered_send_is_judged_as_before(self, build):
+        s = build(WORD_ACTION, [
+            _dispatch(1, WORD_ACTION),
+            _call('s1', 'send_message_to_user', TOLD_WORD),
+            _result('s1', SENT)])
+        assert s.select() is s.verify
+
+    def test_a_failed_send_goes_back_to_the_assistant(self, build):
+        s = build(WORD_ACTION, [
+            _dispatch(1, WORD_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', 'Error: the message could not be delivered')])
+        assert s.select() is s.assistant
+
+    def test_a_question_before_its_dispatch_is_not_its_question(self, build):
+        s = build(WORD_ACTION, [
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant
+
+    def test_a_step_that_also_names_another_tool_goes_on_to_it(self, build):
+        """Unchanged: a step whose work includes another tool still runs it
+        after a send (test_a_step_that_names_a_tool_goes_on_to_its_tool)."""
+        both = ("Call get_user_id, then send_message_to_user to ask the child "
+                "to say the word.")
+        s = build(both, [
+            _dispatch(1, both),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant

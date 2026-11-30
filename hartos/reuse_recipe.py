@@ -22,6 +22,7 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     EXPECTS_REPLY_RULE,
     HISTORICAL_TOOL_PLACEHOLDER,
     NUNBA_WEB_FETCH_POLICY,
+    SCHEDULER_JOB_DEFAULTS,
     TOOL_FAILURE_RESULTS,
     TOOL_OBSERVATION_MAX_CHARS,
     VERDICT_COMPLETION_STATUSES,
@@ -401,10 +402,12 @@ from hartos.lifecycle_hooks import (
     sync_action_state_to_ledger, register_ledger_for_session,
     ActionState, safe_set_state, force_state_through_valid_path, get_action_state,
     clear_action_states, settled_action_id, commit_verified_action_completion,
-    verdict_names_another_action, dispatch_action_id, ACTION_STATES_AWAITING_USER, autonomy_needs_user,
+    verdict_names_another_action, dispatch_action_id, latest_dispatch_index,
+    ACTION_STATES_AWAITING_USER, autonomy_needs_user,
     action_is_autonomous, action_named_tools, action_own_text,
     is_written_answer, ANSWER_KEYS, user_output_receipt,
     SEND_TOOL, send_is_ask, verdict_waits_on_person, send_delivered,
+    SEND_REPEAT_DELIVERED_PREFIX, SEND_DELIVERED_PREFIX, SEND_UNCONFIRMED_REPLY,
     longest_answer,
     delivered_text, sent_text, window_asked, window_question, tool_call_names,
     recorded_answers,
@@ -470,7 +473,7 @@ def publish_async(topic, message, timeout=2.0):
     if _publish is not None:
         _publish(topic, message, timeout)
 
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(job_defaults=SCHEDULER_JOB_DEFAULTS)
 scheduler.start()
 
 # Register an atexit shutdown so the scheduler stops queuing jobs BEFORE
@@ -1128,6 +1131,73 @@ def clear_message_tracking(user_prompt, unique_message_key):
         pass
 
 
+#: A send's mark while its outcome is not known yet, and once it stays
+#: unknown (central's POST got no answer in time).  True once delivered.
+_SEND_UNDER_WAY = 'under_way'
+_SEND_UNCONFIRMED = 'unconfirmed'
+
+
+def _settle_send_mark(user_prompt, unique_message_key, outcome):
+    """Record how a send of these words ended, for a repeat of them in the
+    same request: True delivered (a repeat is a delivery), None unknown (the
+    mark stays, so it is never resent, and a repeat is not called delivered),
+    False not sent (the mark goes, so the words may go out again)."""
+    if outcome is False:
+        clear_message_tracking(user_prompt, unique_message_key)
+        return
+    try:
+        with message_tracking_lock:
+            if (user_prompt in request_id_list_sent_intermediate and unique_message_key
+                    in request_id_list_sent_intermediate[user_prompt]):
+                request_id_list_sent_intermediate[user_prompt][unique_message_key] = (
+                    True if outcome else _SEND_UNCONFIRMED)
+    except Exception as e:
+        _ctx_safe_log('warning', f"send mark not settled: {e!r}")
+
+
+def _clear_delivered_send_mark(user_prompt, unique_message_key):
+    """The send's timed clear: forget a DELIVERED mark, so the same words may
+    go out again later in the request.  A send still under way keeps its
+    mark (its own finally settles it), and an unconfirmed one keeps it too
+    (it may have arrived; never resent).  rv_7116's review of 7116cd7db: the
+    clear fired at 50 s while central's POST (up to 120 s) was still out, so
+    the resend posted a second copy, and a failing send's finally could then
+    drop a later send's mark."""
+    try:
+        with message_tracking_lock:
+            if user_prompt in request_id_list_sent_intermediate:
+                marks = request_id_list_sent_intermediate[user_prompt]
+                if marks.get(unique_message_key) is True:
+                    del marks[unique_message_key]
+    except Exception as e:
+        _ctx_safe_log('warning', f"send mark not cleared: {e!r}")
+
+
+def _schedule_delivered_mark_clear(user_prompt, unique_message_key,
+                                   original_request_id, message_hash, delay):
+    """Schedule the timed clear of a DELIVERED send's mark, ``delay`` seconds
+    from now.  Called once the send is confirmed delivered, so the window
+    starts at delivery: scheduled when the send started, the clear of a send
+    confirmed after it had fired never ran, and a later re-ask of the same
+    words was answered 'already sent' and never posted (rv_e120's review of
+    e120872ff, finding 1).  The job id names the message, so two messages
+    sent in the same second each get their own clear (nit 2).  A late clear
+    still runs: the module scheduler is built with
+    core.constants.SCHEDULER_JOB_DEFAULTS (rv_0684's review, finding 3)."""
+    job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{message_hash}"
+    try:
+        if scheduler.get_job(job_id) is None:
+            scheduler.add_job(
+                _clear_delivered_send_mark,
+                'date',
+                run_date=datetime.fromtimestamp(time.time() + delay),
+                id=job_id,
+                args=[user_prompt, unique_message_key],
+                replace_existing=True)
+    except Exception as e:
+        _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
+
+
 def response_format_template() -> str:
     """The reply shape every prompt shows the agent -- ONE source.
 
@@ -1295,92 +1365,93 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
     message_hash = get_message_hash(response, original_request_id)
     unique_message_key = f"{original_request_id}_{message_hash}"
 
-    message_already_sent = (
-            user_prompt in request_id_list_sent_intermediate and
-            unique_message_key in request_id_list_sent_intermediate[user_prompt]
-    )
-    if message_already_sent:
-        return f'Message already sent successfully to user with request_id: {original_request_id}'
-
-    # Use a lock to ensure thread safety when updating shared state
+    # Check and mark in one step under the lock: two overlapping sends of the
+    # same words both passed a check made outside it.  The mark holds the
+    # send's outcome so far (_settle_send_mark), and a repeat is a delivery
+    # only once the first send is confirmed delivered.  rv_c96a's review of
+    # c96aec1b0, finding 1: a repeat while the first was under way, after it
+    # failed, or after it raised read as delivered with nothing delivered.
     with message_tracking_lock:
-        # Initialize the tracking dictionary for this user_prompt if it doesn't exist
         if user_prompt not in request_id_list_sent_intermediate:
             request_id_list_sent_intermediate[user_prompt] = {}
+        _marks = request_id_list_sent_intermediate[user_prompt]
+        earlier = _marks.get(unique_message_key)
+        if earlier is None:
+            _marks[unique_message_key] = _SEND_UNDER_WAY
+    if earlier is True:
+        # The person has these words: a delivery (lifecycle_hooks.send_delivered).
+        return (f'{SEND_REPEAT_DELIVERED_PREFIX} with request_id: '
+                f'{original_request_id}')
+    if earlier is not None:
+        return (f'{SEND_UNCONFIRMED_REPLY}: a send of these same words in this '
+                f'request is still under way or may have arrived, so they were '
+                f'not sent again; do not send them again')
 
-        # Track that we've sent a message for this specific original_request_id
-        request_id_list_sent_intermediate[user_prompt][unique_message_key] = True
-
-    # Schedule a task to clear the tracking after the delay
-    job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{int(time.time())}"
-
+    sent = f'{SEND_DELIVERED_PREFIX} with request_id: {original_request_id}'
+    # Settled in the finally: a send that raised (media_items_for, the
+    # publisher, the POST) sent nothing, so its mark goes.
+    outcome = False
     try:
-        # Check if job already exists before adding
-        if scheduler.get_job(job_id) is None:
-            run_time = datetime.fromtimestamp(time.time() + reset_tracking_delay)
-            scheduler.add_job(
-                clear_message_tracking,
-                'date',
-                run_date=run_time,
-                id=job_id,
-                args=[user_prompt, unique_message_key],
-                replace_existing=True  # Use replace_existing to avoid conflicts
-            )
-    except Exception as e:
-        _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
-
-    # On the desktop the user's chat is the local topic; the cloud host below
-    # is unreachable there (Nunba gui_app.log 2026-09-26: WinError 10061,
-    # the agent's question never arrived).  One publisher for CREATE and
-    # REUSE: core.peer_link.crossbar_publish.publish_agent_message.
-    if is_bundled():
-        from core.peer_link.crossbar_publish import publish_agent_message
-        from hartos.helper import media_items_for
-        media = media_items_for(user_id, media_refs, prompt_id=prompt_id,
-                                request_id=intermediate_request_id)
-        if publish_agent_message(text=response, user_id=user_id,
-                                 request_id=intermediate_request_id,
-                                 prompt_id=prompt_id, inp=inp, media=media):
+        # On the desktop the user's chat is the local topic; the cloud host
+        # below is unreachable there (Nunba gui_app.log 2026-09-26: WinError
+        # 10061, the agent's question never arrived).  One publisher for
+        # CREATE and REUSE: core.peer_link.crossbar_publish.publish_agent_message.
+        if is_bundled():
+            from core.peer_link.crossbar_publish import publish_agent_message
+            from hartos.helper import media_items_for
+            media = media_items_for(user_id, media_refs, prompt_id=prompt_id,
+                                    request_id=intermediate_request_id)
+            if publish_agent_message(text=response, user_id=user_id,
+                                     request_id=intermediate_request_id,
+                                     prompt_id=prompt_id, inp=inp, media=media):
+                outcome = True
+                _ctx_safe_log(
+                    'info',
+                    f'Message published locally with request_id: {intermediate_request_id}')
+                _reuse_spoke(user_prompt)
+                return sent
             _ctx_safe_log(
-                'info',
-                f'Message published locally with request_id: {intermediate_request_id}')
-            _reuse_spoke(user_prompt)
-            return f'Message sent successfully to user with request_id: {original_request_id}'
+                'error',
+                f'Local publish to user failed for request_id: {intermediate_request_id}')
+            # Not published, so the same text may be sent again this turn.
+            return f'Failed to send message to user with request_id: {original_request_id}'
+
+        # Standalone central HARTOS: the chatbot_pipeline backend, through the
+        # one send CREATE's copy uses too (sent once, delivered only on a 2xx).
+        from hartos.helper import post_agent_message
+        delivered, why = post_agent_message(
+            {'user_id': user_id, 'message': response, 'inp': inp,
+             'request_id': intermediate_request_id, 'Agent_status': 'Reuse Mode'})
+
+        # Tool and scheduler threads call this with no Flask app context, so
+        # its logs go through _ctx_safe_log.  With current_app.logger the
+        # success log below raised after the POST, the except branch raised
+        # again, and the caller was told a message it had sent had failed:
+        # central 2026-09-14, 33 of 34 "Working outside of application
+        # context" errors.
+        if not delivered:
+            # False: it did not arrive, so a resend of the same text must go
+            # out and the mark goes (review of f1d599dd9: a 500, then a
+            # resend answered "already sent").  None (no answer in time): it
+            # may have arrived and post_agent_message says not to resend, so
+            # the mark stays, unconfirmed: a repeat is neither resent nor
+            # called delivered.
+            outcome = False if delivered is False else None
+            _ctx_safe_log('error', f"Error sending message to user: {why}")
+            return (f'Failed to send message to user with request_id: '
+                    f'{original_request_id}: {why}')
+        outcome = True
         _ctx_safe_log(
-            'error',
-            f'Local publish to user failed for request_id: {intermediate_request_id}')
-        # Not published, so the same text may be sent again this turn.
-        clear_message_tracking(user_prompt, unique_message_key)
-        return f'Failed to send message to user with request_id: {original_request_id}'
-
-    # Standalone central HARTOS: the chatbot_pipeline backend, through the
-    # one send CREATE's copy uses too (sent once, delivered only on a 2xx).
-    from hartos.helper import post_agent_message
-    delivered, why = post_agent_message(
-        {'user_id': user_id, 'message': response, 'inp': inp,
-         'request_id': intermediate_request_id, 'Agent_status': 'Reuse Mode'})
-
-    # Tool and scheduler threads call this with no Flask app context, so its
-    # logs go through _ctx_safe_log.  With current_app.logger the success log
-    # below raised after the POST, the except branch raised again, and the
-    # caller was told a message it had sent had failed: central 2026-09-14,
-    # 33 of 34 "Working outside of application context" errors.
-    if not delivered:
-        if delivered is False:
-            # It did not arrive, so a resend of the same text must go out:
-            # drop the sent mark set above.  Kept, the resend was answered
-            # "already sent" with nothing delivered (review of f1d599dd9: a
-            # 500, then a resend).  None (no answer in time) keeps the mark:
-            # it may have arrived, and post_agent_message says not to resend.
-            clear_message_tracking(user_prompt, unique_message_key)
-        _ctx_safe_log('error', f"Error sending message to user: {why}")
-        return (f'Failed to send message to user with request_id: '
-                f'{original_request_id}: {why}')
-    _ctx_safe_log(
-        'info',
-        f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
-    _reuse_spoke(user_prompt)
-    return f'Message sent successfully to user with request_id: {original_request_id}'
+            'info',
+            f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
+        _reuse_spoke(user_prompt)
+        return sent
+    finally:
+        _settle_send_mark(user_prompt, unique_message_key, outcome)
+        if outcome is True:
+            _schedule_delivered_mark_clear(user_prompt, unique_message_key,
+                                           original_request_id, message_hash,
+                                           reset_tracking_delay)
 
 
 def _reuse_speaker_says_to_user(user_id, message, prompt_id, inp=''):
@@ -2706,6 +2777,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             For pending tasks or ongoing actions, respond to helper to complete the task.
             Verify the action performed by assistant and make sure the action is performed correctly as per instructions. if action performed was not as per instructions give the pending actions to the helper agent.
             Report status only—do not perform actions yourself and do not try calling any functions/tools.
+            The "message" of a completed verdict is the ONLY record of this action that the later actions read: the tool results above are removed from the conversation when room runs short. So write the action's actual result into "message", copied from the tool result: the items, names, numbers and full links it found, as many as the next actions need. Never write only that it succeeded or how many items there were ("fetched 10 headlines with links" carries nothing); if the action produced no result to pass on, say so plainly.
             Judge ONLY from evidence already present in this conversation. A tool result carrying the tool's real output is proof that step RAN: mark it completed even though you yourself cannot call tools.
             NEVER justify ANY verdict — "pending", "error", or any other — with the reason that YOU cannot perform or cannot call a tool. Your own inability says nothing about whether the Assistant already called it, and nothing about whether the tool exists. "pending" means the conversation shows the work has not been done yet; "error" means the conversation shows an attempt that FAILED, with the failure visible.
             You are not given tools, so you can never observe which tools exist. NEVER report that a tool is missing, unavailable, or not built in. If an action names a tool you cannot see, that is expected and is NOT an error — judge the action from the Assistant's messages and tool results instead.
@@ -3529,6 +3601,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             For pending tasks or ongoing actions, respond to helper to complete the task.
             Verify the action performed by assistant and make sure the action is performed correctly as per instructions. if action performed was not as per instructions give the pending actions to the helper agent.
             Report status only—do not perform actions yourself.
+            The "message" of a completed verdict is the ONLY record of this action that the later actions read: the tool results above are removed from the conversation when room runs short. So write the action's actual result into "message", copied from the tool result: the items, names, numbers and full links it found, as many as the next actions need. Never write only that it succeeded or how many items there were ("fetched 10 headlines with links" carries nothing); if the action produced no result to pass on, say so plainly.
 
         """,
         is_termination_msg=_is_terminate_msg,
@@ -3711,6 +3784,18 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         register_channel_tools(helper2, visual_agent, _tool_ctx)
     except Exception:
         pass
+    # The time and visual Helpers hold every tool registered above; fit each
+    # to the live window, keeping what the flow's saved actions name (CREATE's
+    # time leg was refused at 63 tools, 10,161 schema tokens of 12,288).  The
+    # whole flow's actions, as CREATE's leg is given: the role-filtered
+    # `actions` above is empty when no action carries this role's persona,
+    # which left only the send tool kept (rv_782d's probe; a saved job names
+    # its actions by id across the flow).
+    from core.agent_tool_menu import fit_background_leg
+    from integrations.service_tools import service_tool_registry
+    for _seat, _runner in ((helper1, time_agent), (helper2, visual_agent)):
+        fit_background_leg(_seat, _runner, recipes[user_prompt]['actions'],
+                           service_tool_registry)
 
     # MCP Integration: Load and register user-provided MCP server tools
     try:
@@ -4145,8 +4230,41 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             return None
         try:
             request_id = f'{request_id_list[user_prompt]}'
-            # Check for specific agent mentions FIRST - this should take precedence
-            content_lower = messages[-1]["content"].lower()
+            # The last message's text, read once.  A message that proposes a
+            # call can carry no text at all (content None): every rule below
+            # reads this, so none of them raises on it (review of fc288c876).
+            _last_text = messages[-1].get("content")
+            if not isinstance(_last_text, str):
+                _last_text = ""
+            # A tool call routes to the agent whose function_map actually holds
+            # the function — autogen's own func_call_filter rule
+            # (groupchat.py _prepare_and_select_agents: agents that
+            # can_execute_function(funcs)).  A custom speaker_selection_method
+            # returns BEFORE that filter runs, so it must be applied here;
+            # hardcoding one executor sent google_search to an agent whose map
+            # lacked it -> "Function google_search not found", the tool never
+            # ran and the turn fell back to a knowledge-cutoff answer (live
+            # 2026-09-05 01:25).  register_dual puts service-tool execution on
+            # the executor and core-tool execution on the assistant, so which
+            # agent runs a call is per-tool; ask, don't assume.  An early
+            # return, so allow_repeat_speaker is not applied (a tool whose
+            # executor IS the proposer still runs).
+            # This comes BEFORE the mention rule below.  A message that
+            # proposes a call and also says "@Helper" went to Helper, who
+            # held neither function: "Error: Function get_user_id not
+            # found" and "Function ask_person not found" (live 29 Nov
+            # 01:59, News Channel; 4 requests of the turn lost).  Who can
+            # run a call is a fact about the function maps; a name in the
+            # text beside it does not change it.
+            _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
+            if _ag is not None:
+                current_app.logger.info(
+                    f"reuse: tool_call {_funcs} -> {_ag.name} (holds the function)")
+                return _ag
+
+            # An agent mention decides the next speaker for a message that
+            # proposes no call some agent holds.
+            content_lower = _last_text.lower()
 
             # Define a mapping of agent mentions to their respective agent objects
             agent_mapping = {
@@ -4163,25 +4281,6 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                     current_app.logger.info(f"Detected mention of {mention} - directing message to appropriate agent")
                     return agent
 
-            # A tool call routes to the agent whose function_map actually holds
-            # the function — autogen's own func_call_filter rule
-            # (groupchat.py _prepare_and_select_agents: agents that
-            # can_execute_function(funcs)).  A custom speaker_selection_method
-            # returns BEFORE that filter runs, so it must be applied here;
-            # hardcoding one executor sent google_search to an agent whose map
-            # lacked it -> "Function google_search not found", the tool never
-            # ran and the turn fell back to a knowledge-cutoff answer (live
-            # 2026-09-05 01:25).  register_dual puts service-tool execution on
-            # the executor and core-tool execution on the assistant, so which
-            # agent runs a call is per-tool; ask, don't assume.  An early
-            # return, so allow_repeat_speaker is not applied (a tool whose
-            # executor IS the proposer still runs).
-            _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
-            if _ag is not None:
-                current_app.logger.info(
-                    f"reuse: tool_call {_funcs} -> {_ag.name} (holds the function)")
-                return _ag
-
             # Check for messages directed to the user
 
 
@@ -4196,7 +4295,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # 2026-09-05: 21 parse-fails on one Auto Research turn, action never
             # advanced).  Same fix the sibling parse site below carries (#95).
             try:
-                last_json = retrieve_json(messages[-1]["content"])
+                last_json = retrieve_json(_last_text)
 
                 if isinstance(last_json, dict) and last_json:
                     # Session-qualified, like the sibling "Retrieved
@@ -4301,21 +4400,21 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             publish_intermediate_thoughts_to_user(last_speaker, messages)
 
             # Check for specific agent mentions
-            if re.search(r"@statusverifier", messages[-1]["content"].lower()):
+            if re.search(r"@statusverifier", _last_text.lower()):
                 current_app.logger.info("String contains @StatusVerifier returning StatusVerifier")
                 return verify
 
-            if re.search(r"@helper", messages[-1]["content"].lower()):
+            if re.search(r"@helper", _last_text.lower()):
                 current_app.logger.info("String contains @Helper returning Helper")
                 return helper
 
-            if re.search(r"@executor", messages[-1]["content"].lower()):
+            if re.search(r"@executor", _last_text.lower()):
                 current_app.logger.info("String contains @Executor returning Executor")
                 return executor
 
             # Default speaker selection logic
             current_app.logger.info(
-                f'Inside state_transition with message :10 {messages[-1]["content"][:10]} & last_speaker {last_speaker.name}')
+                f'Inside state_transition with message :10 {_last_text[:10]} & last_speaker {last_speaker.name}')
 
             # Helper is deliberately NOT routed here: its turn falls through,
             # so a message2userfinal it writes (its prompt's rule 9: push
@@ -4330,7 +4429,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 return assistant
 
             # Check for user messages
-            if 'message2userfinal' in messages[-1]["content"].lower():
+            if 'message2userfinal' in _last_text.lower():
                 current_app.logger.info('GOT message2userfinal in message')
                 # Check if this is directed to an agent and not the user
                 # Use the same agent mapping as before
@@ -4348,7 +4447,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                     # Canonical multi-strategy parse (json/repair/ast/regex)
                     # instead of naive re.search + json.loads, which fails on the
                     # exact malformed-JSON case retrieve_json survives (#95 Gate-1).
-                    json_obj = retrieve_json(messages[-1]["content"])
+                    json_obj = retrieve_json(_last_text)
                     if json_obj:
                         try:
                             _reuse_speaker_says_to_user(user_id, messages[-1], prompt_id)
@@ -4359,11 +4458,11 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 current_app.logger.info('The last speaker was function returning assistant')
                 return assistant
 
-            if 'exitcode:' in messages[-1]["content"]:
+            if 'exitcode:' in _last_text:
                 current_app.logger.info('Got exitcode in text returning assistant')
                 return assistant
 
-            if 'TERMINATE' in messages[-1]["content"].upper():
+            if 'TERMINATE' in _last_text.upper():
                 current_app.logger.info('TERMINATING BECAUSE OF TERMINATE')
                 return None
 
@@ -6143,6 +6242,69 @@ def _reuse_turn_delivered_send(user_prompt, messages, starts_with=None,
     return None
 
 
+def _reuse_sending_message_words(user_prompt, messages, sent):
+    """The words of the message whose send delivered ``sent``, when that send
+    carried only a piece of them; else None.
+
+    MEASURED live 2026-11-30 10:05:45 IST (Nunba installed build, agent 362
+    Story Weaver, REUSE request 98ec08e1): the Assistant wrote the whole
+    bedtime story as its message's words and, in the same message, sent only
+    the story's last line ("Goodnight, brave Little Turtle and you too.").
+    The newest send was the reply, so the person never got the story; the
+    next turn (346de66d) also delivered one closing line, its words not
+    logged.  Words that hold the send's whole text and more are an answer the
+    send delivered in part.  Words that narrate the call ("Let me send a
+    proper message to the user instead:") do not hold its text: in the 29-30
+    Nov outbound logs, of 37 to 40 messages or sends that carry words (by how
+    they are counted; rv_d3ef), exactly one holds its send, the story.
+
+    A narration that quotes its send in full ("I will now send the child
+    this praise: <the send>") also holds it, and is then the reply: none in those
+    logs, and nothing tells it from a story cheaply (rv_96a5, F2).
+
+    Only the message that made the newest send ``sent``, after this request's
+    seed, and only an Assistant's or the Helper's words (_REUSE_PROSE_SEATS).
+    Whitespace is compared collapsed: the words keep their paragraph breaks,
+    the send its own spacing."""
+    start = _reuse_turn_seed_index(user_prompt, messages)
+    piece = ' '.join(str(sent or '').split())
+    if start is None or not piece:
+        return None
+    window = messages[start + 1:]
+    for msg in reversed(window):
+        m = msg or {}
+        words = m.get('content')
+        if (not isinstance(words, str) or m.get('role') == 'tool'
+                or str(m.get('name') or '') not in _REUSE_PROSE_SEATS):
+            continue
+        for call in (m.get('tool_calls') or []):
+            fn = (call or {}).get('function') or {}
+            if (fn.get('name') == SEND_TOOL
+                    and _reuse_send_text(window, (call or {}).get('id')) == sent):
+                whole = ' '.join(words.split())
+                return (words.strip()
+                        if piece in whole and len(whole) > len(piece) else None)
+    return None
+
+
+def _reuse_send_reply_text(user_prompt, messages, sent):
+    """What the person gets as the reply when this turn's newest delivered
+    send is ``sent``: the words of the message that made it, when the send
+    carried only a piece of them (_reuse_sending_message_words) and the
+    answer rules take them (_reuse_message_is_user_answer); else the send.
+
+    The one rule for both places that reply with a send: the synthesis
+    gate's _reply_with_the_send and the finaliser's own send fallback in
+    get_agent_response.  Refused words (a seat's name, an agent mention)
+    leave the send the reply (rv_96a5 F1); a turn whose step gave up and
+    whose steered round wrote nothing gets the words too (rv_96a5 F4)."""
+    words = _reuse_sending_message_words(user_prompt, messages, sent)
+    if words and _reuse_message_is_user_answer(
+            {'content': words, 'name': 'Assistant', 'role': 'assistant'}):
+        return words
+    return sent
+
+
 def _reuse_card_question(messages, call_id, body, closed_asks):
     """The question the ask_person call ``call_id`` put on the person's
     card, when its result ``body`` says the card is on their devices and not
@@ -6957,23 +7119,31 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
             if after is not None and _sent == _reuse_turn_delivered_send(
                     user_prompt, list(_msgs)[:after]):
                 return False
-            _reply = {'content': _sent, 'name': 'Assistant',
+            # The send may have carried only a piece of the words its own
+            # message wrote (the Story Weaver story, 30 Nov): then those
+            # words are the reply, since the rest never reached the person
+            # (_reuse_send_reply_text, the one rule).
+            _text = _reuse_send_reply_text(user_prompt, _msgs, _sent)
+            _words = _text != _sent
+            _reply = {'content': _text, 'name': 'Assistant',
                       'role': 'assistant'}
             if not _reuse_message_is_user_answer(_reply):
                 _say('info', f"[SYNTHESIS] this turn's newest send is text the "
                              f"answer rules refuse; going on as before "
-                             f"(session: {user_prompt}, head={_sent[:120]!r})")
+                             f"(session: {user_prompt}, head={_text[:120]!r})")
                 return False
-            if not _msgs or (_msgs[-1] or {}).get('content') != _sent:
+            if not _msgs or (_msgs[-1] or {}).get('content') != _text:
                 _msgs.append(_reply)
         except Exception as _send_err:
             _say('warning', f"[SYNTHESIS] this turn's sends unreadable: "
                             f"{_send_err!r}; going on as before")
             return False
+        _what = ("the words its message wrote, of which the send carried only "
+                 "a piece, are" if _words else "the newest send is")
         _say('info', f"[SYNTHESIS] this turn's words reached the person "
-                     f"through the send tool {when}; the newest send is the "
-                     f"reply, not the group's words about it (session: "
-                     f"{user_prompt}, head={_sent[:120]!r})")
+                     f"through the send tool {when}; {_what} the reply, not "
+                     f"the group's words about it (session: {user_prompt}, "
+                     f"head={_text[:120]!r})")
         return True
 
     # WHAT THE LIFECYCLE RECORDED decides it too.  The tool predicate above
@@ -8470,7 +8640,7 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                         current_app.logger.warning(f'it is not a json object the error is: {e}')
                         current_app.logger.info('it is not a json object You should ask status verifier to give response in proper format & not move ahead to next action')
                         actions_prompt = user_tasks[user_prompt].get_action(user_tasks[user_prompt].current_action - 1)
-                        message = 'Hey @StatusVerifier Agent, Please verify the status of the action ' + f'{user_tasks[user_prompt].current_action}: {actions_prompt}' + '\n performed and Respond in the following format {"status": "status here","action": "current action","action_id": ' + f'{user_tasks[user_prompt].current_action}' + ',"message": "message here"}'
+                        message = 'Hey @StatusVerifier Agent, Please verify the status of the action ' + f'{user_tasks[user_prompt].current_action}: {actions_prompt}' + '\n performed and Respond in the following format {"status": "status here","action": "current action","action_id": ' + f'{user_tasks[user_prompt].current_action}' + ',"message": "the actual result of the action, copied from the tool result (items, names, numbers, full links): later actions read only this"}'
                         # chat_instructor (UserProxyAgent), not assistant: a
                         # message initiated by an AssistantAgent lands as
                         # role='assistant' in every other agent's view, and a
@@ -8741,6 +8911,16 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # so messages[-1] is control JSON and the extractor below would hand it
         # to the user verbatim.  Ask for the answer first — once, here, where
         # the turn is finalised exactly once (#799/D33).
+        # What THIS turn wrote before that round, by text (the #725 sync can
+        # shift positions): the walk back below tells the round's own words
+        # from words written before it.  From this request's seed on: an
+        # earlier turn's identical sentence must not make the round's own
+        # report look older than it is (review of f73056932, F1).
+        _seed_at = _reuse_turn_seed_index(user_prompt, group_chat.messages)
+        _before_synthesis = {
+            _m.get('content')
+            for _m in group_chat.messages[(_seed_at + 1) if _seed_at is not None else 0:]
+            if isinstance(_m, dict) and isinstance(_m.get('content'), str)}
         _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor)
         # The synthesis round runs after the loop's last read of the mark.  A
         # person who arrives during it gets the pause, not the steer or the
@@ -8790,6 +8970,21 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                 if _reuse_message_is_user_answer(_cand):
                     _picked = _cand
                     break
+            # Words written before the synthesis round, when the turn ends on
+            # steps that only save: then the reply is the one the step before
+            # the saves wrote (_reuse_turn_written_reply, the rule the
+            # synthesis gate applies when every step finished).  Live
+            # 2026-11-30 08:52 IST, agent 354 (request 09894b6e): step 2 wrote
+            # the page-2 lesson, step 3 ("Call save_data_in_memory ...") wrote
+            # library options before its save, did not finish, the round
+            # wrote nothing, and the library options went out.  The round's
+            # own words (an honest "progress was not saved") stay the reply.
+            if (_picked is not None and isinstance(_picked.get('content'), str)
+                    and _picked.get('content') in _before_synthesis):
+                _turn_reply = _reuse_turn_written_reply(user_prompt, group_chat)
+                if _turn_reply is not None:
+                    _picked = _turn_reply
+                    _why = "the answer of the step before the turn's saves"
             if _picked is None:
                 _picked = _reuse_turn_refused_prose(user_prompt, _msgs)
                 _why = "this turn's own words the answer rules refused"
@@ -8917,13 +9112,20 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
             else:
                 _sent = _reuse_turn_delivered_send(user_prompt, _msgs)
                 if _sent is not None:
+                    # The synthesis gate's rule (rv_96a5 F4): a send that
+                    # carried only a piece of its message's words replies
+                    # with the words.
+                    _reply_text = _reuse_send_reply_text(user_prompt, _msgs, _sent)
+                    _which = ("the words of the message whose send carried "
+                              "only a piece of them" if _reply_text != _sent
+                              else "the newest of them")
                     current_app.logger.info(
                         f"[SYNTHESIS] tail is not an answer "
                         f"({str((last_message or {}).get('name') or '?')}); "
                         f"this turn's words reached the person through the "
-                        f"send tool, delivering the newest of them "
-                        f"(session: {user_prompt}, head={_sent[:120]!r})")
-                    return _sent
+                        f"send tool, delivering {_which} "
+                        f"(session: {user_prompt}, head={_reply_text[:120]!r})")
+                    return _reply_text
                 current_app.logger.info(
                     f"[SYNTHESIS] tail is not an answer "
                     f"({str((last_message or {}).get('name') or '?')}) and "
@@ -10068,13 +10270,10 @@ def _reuse_ask_index(group_chat, messages, dispatch_index, written_counts,
 
 
 def _reuse_latest_dispatch_index(messages, action_id):
-    """The index of this action's latest dispatch marker in ``messages``
-    (lifecycle_hooks.dispatch_action_id, the one parser), or None.  The one
-    copy: the receipt finder and the ask readers share it."""
-    for idx in range(len(messages) - 1, -1, -1):
-        if dispatch_action_id((messages[idx] or {}).get('content')) == action_id:
-            return idx
-    return None
+    """The index of this action's latest dispatch marker in ``messages``, or
+    None: lifecycle_hooks.latest_dispatch_index, the one copy (the receipt
+    finder, the ask readers and the verdict-words reader share it)."""
+    return latest_dispatch_index(messages, action_id)
 
 
 def _reuse_reply_evidence(user_prompt, action_id, messages):
@@ -10727,14 +10926,26 @@ def _saved_action_without_values(action):
     (constants.NO_TOOL_STEP_RECORD) is not a step and is left out, so the
     model is shown no step for it, in the dispatch and in the prompt's
     recipe alike: shown, its "action completed" read as "the reply is
-    already done" (live 2026-11-28 12:36:59)."""
+    already done" (live 2026-11-28 12:36:59).
+
+    The same call back to back, which reads alike once its values are
+    gone, is shown once: the News Channel's "combine" action saved seven
+    crawls in a row (prompts/1795883185646_0_3.json), and every replay was
+    told "crawl4ai_crawl(url)" seven times, 1,351 characters of a turn left
+    about 1,000 tokens (29 Nov 2026 01:59 IST).  A call repeated around
+    another (write, read, write) is kept as saved."""
     if not isinstance(action, dict) or action.get('recipe_source') != _TRACE_RECIPE_SOURCE:
         return action
     from core.constants import NO_TOOL_STEP_RECORD
-    return dict(action, recipe=[
-        _step_without_values(s) for s in (action.get('recipe') or [])
-        if not (isinstance(s, dict) and s.get('steps') == NO_TOOL_STEP_RECORD
-                and not s.get('tool_name'))])
+    shown = []
+    for s in action.get('recipe') or []:
+        if (isinstance(s, dict) and s.get('steps') == NO_TOOL_STEP_RECORD
+                and not s.get('tool_name')):
+            continue
+        s = _step_without_values(s)
+        if not shown or s != shown[-1]:
+            shown.append(s)
+    return dict(action, recipe=shown)
 
 
 def _build_reuse_action_message(user_prompt, action_id, user_words=None):
@@ -11202,6 +11413,7 @@ def _attach_named_tools_for_action(user_prompt):
             # schema, and only when the schema does not fit.
             from core.agent_tools import fit_schema_to_ctx
             _protect = set(named or ()) | {SEND_TOOL}
+            _named_fns = set()
             # What the attach handed those names to, and every function the
             # completion check will demand of the current action: deferring
             # either leaves the step held to a tool its seats no longer offer
@@ -11212,7 +11424,9 @@ def _attach_named_tools_for_action(user_prompt):
                 from core.agent_tool_menu import named_function_names
                 from integrations.service_tools import (
                     service_tool_registry as _svc_registry)
-                _protect |= named_function_names(named or (), _svc_registry)
+                _named_fns = set(
+                    named_function_names(named or (), _svc_registry))
+                _protect |= _named_fns
                 _task = user_tasks.get(user_prompt)
                 _cur = getattr(_task, 'current_action', None) if _task else None
                 if _cur:
@@ -11256,8 +11470,24 @@ def _attach_named_tools_for_action(user_prompt):
             # parent's "move her to flash cards" never reaches it (hartos-16).
             if 'move_person_to_flow' in (getattr(assistant, '_function_map', None) or {}):
                 _protect.add('move_person_to_flow')
-            fit_schema_to_ctx(helper, protect=_protect, turn_protect=True)
-            fit_schema_to_ctx(assistant, protect=_protect, turn_protect=True)
+            # A step whose recipe names its tools carries those, the send
+            # tool and the leg's own set; the rest is deferred whatever the
+            # room (fit_schema_to_ctx: the News Channel turn of 28 Nov).
+            # "Names a tool" means a tool these seats hold, on a schema or
+            # in a function map: a recipe's tool_name field also carries
+            # words that are no tool ('None', 'Summarize'; 274 of 1,588
+            # saved actions on the owner's desktop, rv_menu1), and those
+            # must not narrow the menu.
+            from core.agent_tool_menu import helper_tool_names
+            _held = set()
+            for _seat in (helper, assistant):
+                _held |= helper_tool_names(_seat)
+                _held |= set(getattr(_seat, '_function_map', None) or {})
+            _names_tools = bool(_named_fns & _held)
+            fit_schema_to_ctx(helper, protect=_protect, turn_protect=True,
+                              step_names_tools=_names_tools)
+            fit_schema_to_ctx(assistant, protect=_protect, turn_protect=True,
+                              step_names_tools=_names_tools)
 
         # Gate on the set this actually mutates, not on the tags sibling the
         # inline version tested.  Both are written on adjacent lines at

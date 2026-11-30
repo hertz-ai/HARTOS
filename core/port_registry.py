@@ -387,6 +387,7 @@ _LLM_PROBE_TIMEOUT: float = 1.0    # seconds per candidate probe
 _LLM_PROBE_NEG_TTL: float = 10.0   # seconds — cache "dead" verdicts
 _llm_probe_cache: dict = {}         # url → (is_healthy, ts)
 _llm_url_last_announced: str = ''  # for change-toast emission
+_llm_url_last_healed: str = ''     # last LIVE url the config file was healed with
 
 
 def _probe_llm_endpoint(url: str) -> bool:
@@ -592,14 +593,15 @@ def get_local_llm_url() -> str:
                                   — wizard mirror of server_port
       7. port_registry default    — get_port('llm')
 
-    On a successful resolve that DIFFERS from the previously-announced
-    URL, the resolver:
+    On a resolve that DIFFERS from the previously-announced URL, the
+    resolver:
       - Emits a WAMP toast so the user knows their LLM endpoint moved
-      - Auto-corrects stale loopback fields in llama_config.json so
-        non-resolver readers (chat path's raw external_llm_endpoint
-        consumer) also see the live URL on next read
       - Updates HEVOLVE_LOCAL_LLM_URL env so other resolver-based
         callers in the same process see the fresh value immediately
+    And the first time a URL is found LISTENING (a probe answered, not
+    the cold-boot placeholder below), it auto-corrects stale loopback
+    fields in llama_config.json so non-resolver readers (chat path's raw
+    external_llm_endpoint consumer) also see the live URL on next read.
 
     Cold-boot fallback: if no candidate is reachable (typical during
     the first ~30s of boot before llama-server has finished spawning),
@@ -612,7 +614,7 @@ def get_local_llm_url() -> str:
         Full URL string, e.g. 'http://127.0.0.1:8082/v1'
     """
     import time
-    global _llm_url_cache, _llm_url_cache_ts
+    global _llm_url_cache, _llm_url_cache_ts, _llm_url_last_healed
 
     now = time.time()
     if _llm_url_cache and (now - _llm_url_cache_ts) < _LLM_URL_CACHE_TTL:
@@ -689,6 +691,7 @@ def get_local_llm_url() -> str:
         if _probe_llm_endpoint(url):
             chosen = url
             break
+    answered = chosen is not None
     if chosen is None:
         chosen = normalized[0]
 
@@ -696,17 +699,26 @@ def get_local_llm_url() -> str:
     _llm_url_cache_ts = now
 
     # On a real transition (different URL than previously announced),
-    # heal the drift so non-resolver readers also pick up the live URL,
-    # surface the change to the user, and update env so any caller in
+    # surface the change to the user and update env so any caller in
     # this process that's still on `os.environ.get(HEVOLVE_LOCAL_LLM_URL)`
     # sees the same answer.
     if chosen != _llm_url_last_announced:
         _emit_llm_url_change_toast(chosen)
-        _autocorrect_stale_loopback_config(chosen)
         try:
             os.environ['HEVOLVE_LOCAL_LLM_URL'] = chosen
         except Exception:
             pass
+
+    # Heal the drift in the person's config file only with a URL a server
+    # answered on.  The placeholder is a guess: healing with it wrote a
+    # process's dead-port HEVOLVE_LOCAL_LLM_URL (a test's :9) into
+    # custom_api_base and external_llm_endpoint while the app was stopped
+    # (measured 2026-11-29).  Kept apart from the announce above, so a boot
+    # whose first resolve runs before llama-server listens still heals at
+    # the first resolve that finds it.
+    if answered and chosen != _llm_url_last_healed:
+        _llm_url_last_healed = chosen
+        _autocorrect_stale_loopback_config(chosen)
 
     return chosen
 
