@@ -71,6 +71,11 @@ def _fake_transformers(monkeypatch, *, has_fast_module, fast_import_error=None):
             'transformers.models.gpt2': _package('transformers.models.gpt2'),
             _SLOW: slow}
     monkeypatch.delitem(sys.modules, _FAST, raising=False)
+    # A real transformers imported earlier in the session leaves its
+    # submodules behind (transformers.utils among them); the fake has none,
+    # or the guards would find and patch the real _LazyModule.
+    for name in [n for n in sys.modules if n.startswith('transformers.')]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
     if has_fast_module:
         fast = types.ModuleType(_FAST)
         fast.GPT2TokenizerFast = GPT2TokenizerFast
@@ -104,24 +109,26 @@ def _bind(tf, guard):
 
 def test_transformers5_binds_the_class_5_itself_answers_with(monkeypatch, caplog):
     tf, slow_cls, _ = _fake_transformers(monkeypatch, has_fast_module=False)
-    guard = _load_guard(monkeypatch)
     with caplog.at_level(logging.WARNING):
+        guard = _load_guard(monkeypatch)   # installs both guards
         _bind(tf, guard)
     assert tf.__dict__.get('GPT2TokenizerFast') is slow_cls
     # The fake package has no transformers.utils, which is what a moved
-    # import_utils looks like, so the re-entry guard logs; the bind must not.
+    # import_utils looks like, so the re-entry guard logs when the guard
+    # loads; the bind must not.
     assert '_LazyModule re-entry defang skipped' in caplog.text
     assert 'GPT2 tokenizer defang skipped' not in caplog.text
 
 
 def test_transformers4_still_binds_the_fast_class(monkeypatch, caplog):
     tf, _, fast_cls = _fake_transformers(monkeypatch, has_fast_module=True)
-    guard = _load_guard(monkeypatch)
     with caplog.at_level(logging.WARNING):
+        guard = _load_guard(monkeypatch)   # installs both guards
         _bind(tf, guard)
     assert tf.__dict__.get('GPT2TokenizerFast') is fast_cls
     # The fake package has no transformers.utils, which is what a moved
-    # import_utils looks like, so the re-entry guard logs; the bind must not.
+    # import_utils looks like, so the re-entry guard logs when the guard
+    # loads; the bind must not.
     assert '_LazyModule re-entry defang skipped' in caplog.text
     assert 'GPT2 tokenizer defang skipped' not in caplog.text
 
@@ -141,8 +148,8 @@ def test_missing_tokenizers_on_4x_is_not_papered_over_with_the_slow_class(
         monkeypatch, has_fast_module=False,
         fast_import_error=ModuleNotFoundError(
             "No module named 'tokenizers'", name='tokenizers'))
-    guard = _load_guard(monkeypatch)
     with caplog.at_level(logging.WARNING):
+        guard = _load_guard(monkeypatch)   # installs both guards
         _bind(tf, guard)
     assert 'GPT2TokenizerFast' not in tf.__dict__
     assert 'defang skipped' in caplog.text
@@ -153,8 +160,8 @@ def test_wrong_abi_tokenizers_on_4x_is_logged_not_swallowed(monkeypatch, caplog)
     tf, _, _ = _fake_transformers(
         monkeypatch, has_fast_module=False,
         fast_import_error=ImportError('DLL load failed while importing tokenizers'))
-    guard = _load_guard(monkeypatch)
     with caplog.at_level(logging.WARNING):
+        guard = _load_guard(monkeypatch)   # installs both guards
         _bind(tf, guard)
     assert 'GPT2TokenizerFast' not in tf.__dict__
     assert 'defang skipped' in caplog.text
