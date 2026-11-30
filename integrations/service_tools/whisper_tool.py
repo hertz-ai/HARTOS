@@ -678,11 +678,19 @@ def _filter_speech_text(segments, no_speech_max: float = NO_SPEECH_PROB_MAX) -> 
     """
     kept = []
     for text, no_speech_prob, avg_logprob in segments:
-        nsp = no_speech_prob if no_speech_prob is not None else 0.0
-        alp = avg_logprob if avg_logprob is not None else 0.0
-        if nsp <= no_speech_max and alp >= AVG_LOGPROB_MIN:
+        if _segment_is_speech(no_speech_prob, avg_logprob, no_speech_max):
             kept.append((text or '').strip())
     return " ".join(t for t in kept if t).strip()
+
+
+def _segment_is_speech(no_speech_prob, avg_logprob,
+                       no_speech_max: float = NO_SPEECH_PROB_MAX) -> bool:
+    """The model's own line for one segment: the one test _filter_speech_text
+    keeps text by and the pause is timed by, so a segment the filter drops
+    can never count as the last word said."""
+    nsp = no_speech_prob if no_speech_prob is not None else 0.0
+    alp = avg_logprob if avg_logprob is not None else 0.0
+    return nsp <= no_speech_max and alp >= AVG_LOGPROB_MIN
 
 
 # Whisper tokens per second of speech, measured 2026-11-27 on the installed
@@ -982,10 +990,15 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                     getattr(seg, 'tokens', None) or ())
                 words = getattr(seg, 'words', None) or ()
                 end = words[-1].end if words else getattr(seg, 'end', None)
-                if end is not None and (seg.text or '').strip():
+                nsp = getattr(seg, 'no_speech_prob', None)
+                alp = getattr(seg, 'avg_logprob', None)
+                # Only a segment the model's filter keeps is a word said: a
+                # dropped "Thank you." after a kept "hello" read 0.5 s of
+                # quiet where there were 5.0 (review rv_36c0, F5).
+                if (end is not None and (seg.text or '').strip()
+                        and _segment_is_speech(nsp, alp)):
                     last_word_end[0] = end
-                yield (seg.text, getattr(seg, 'no_speech_prob', None),
-                       getattr(seg, 'avg_logprob', None))
+                yield (seg.text, nsp, alp)
 
         # Speech-only join: drop silence/noise hallucinations via the shared
         # no_speech_prob/avg_logprob gate (vad_filter alone still lets a short

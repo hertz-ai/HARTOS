@@ -79,6 +79,35 @@ class TheDecodeRefusesNothing(unittest.TestCase):
         self.assertEqual(out['text'], '')
 
 
+class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
+    # Review rv_36c0 F5: the quiet after the words was timed from the last
+    # segment with text, including one the model's own filter dropped.
+
+    def _quiet(self, segments, duration):
+        model = _Model(segments)
+        model.transcribe = lambda source, **kw: (
+            iter(segments), types.SimpleNamespace(language='en', duration=duration))
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)),                 mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
+            return json.loads(wt._faster_whisper_transcribe('clip.wav'))
+
+    def _seg(self, text, end, no_speech_prob, avg_logprob=-0.3):
+        seg = _segment(text, no_speech_prob, avg_logprob)
+        seg.end = end
+        seg.words = [types.SimpleNamespace(end=end)]
+        return seg
+
+    def test_a_dropped_segment_after_the_words_does_not_shorten_the_quiet(self):
+        out = self._quiet([self._seg(' hello', 1.0, 0.1),
+                           self._seg(' Thank you.', 5.5, 0.9, avg_logprob=-1.4)], 6.0)
+        self.assertEqual(out['text'], 'hello')
+        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 5.0)
+
+    def test_a_kept_last_word_is_what_the_quiet_is_timed_from(self):
+        out = self._quiet([self._seg(' hello', 1.0, 0.1), self._seg(' there', 5.5, 0.1)], 6.0)
+        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 0.5)
+
+
 class NothingDropsTheTextAfterTheDecode(unittest.TestCase):
 
     def test_text_is_kept_when_a_detector_heard_no_speech_in_the_audio(self):
