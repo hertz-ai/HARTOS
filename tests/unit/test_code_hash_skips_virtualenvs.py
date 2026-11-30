@@ -10,8 +10,8 @@ ran, every ``/api/social/*`` route answered 404 and the Tier-1 chat adapter
 never started.
 
 A virtualenv is recognised by what it IS (it carries ``pyvenv.cfg``), and an
-installed-package tree by its ``site-packages`` directory, whatever the
-parent is called.
+installed-package tree by its ``site-packages`` or ``dist-packages``
+directory, in any case, whatever the parent is called.
 """
 from pathlib import Path
 

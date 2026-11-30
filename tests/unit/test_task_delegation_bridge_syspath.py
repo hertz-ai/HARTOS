@@ -84,3 +84,17 @@ def test_the_vendored_ledger_goes_behind_the_root_not_ahead_of_it(
 
     assert _norm(sys.path[-1]) == _norm(vendored), sys.path[-3:]
     assert sys.path.index(vendored) > [_norm(p) for p in sys.path].index(_norm(root))
+
+
+def test_the_bridge_never_writes_the_vendored_ledger_path_itself(bridge_module):
+    """core/__init__.py is the one writer of agent-ledger-opensource on
+    sys.path.  The bridge used to insert it at index 0 too, and where
+    agent_ledger is importable anyway (installed editable, so core adds
+    nothing) that put the vendored checkout's `tests/` ahead of HARTOS's
+    (review of #142, measured: find_spec('tests') resolved there)."""
+    vendored = os.path.join(bridge_module._ROOT, 'agent-ledger-opensource')
+    sys.path[:] = [p for p in sys.path if _norm(p) != _norm(vendored)]
+
+    importlib.reload(bridge_module)
+
+    assert all(_norm(p) != _norm(vendored) for p in sys.path), sys.path[:3]
