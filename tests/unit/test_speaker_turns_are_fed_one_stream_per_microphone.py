@@ -103,6 +103,27 @@ class TheMicrophoneFeedsEveryFrameOnce(unittest.TestCase):
         self.assertIn('1 speaker turn(s) by 1 voice(s)', line)
         self.assertIn('trail the audio by 0.60 s', line)
 
+    def test_the_span_is_the_utterance_though_the_decode_empties_the_buffer(self):
+        # The real final decode empties the buffer it was handed
+        # (_transcribe_buffer, keep_buffer False).  15aa7ffa1 measured the
+        # buffer after the decode, so every final asked about a span of no
+        # length and its line read "0.0 s of audio, 0 speaker turn(s)".
+        def _emptying(buf, keep_buffer=False, language=None, kind='final'):
+            if keep_buffer:
+                return ('hel', 'en')
+            buf.seek(0)
+            buf.truncate(0)
+            return (SAID, 'en')
+
+        feed = _Feed(turns={'turns': [[0.2, 1.4, 1]], 'heard_s': 1.5, 'labelled_s': 1.5})
+        socket = _Socket((CONTINUOUS, *_frames(1.5, VOICE), FINAL))
+        with mock.patch.object(wt, '_transcribe_buffer', _emptying), \
+                mock.patch.object(wt, '_speaker_turns_feed', lambda user_id, ws: feed), \
+                mock.patch.object(wt, '_run_off_the_loop', _inline):
+            _serve(socket)
+        (from_s, to_s), = feed.asked
+        self.assertAlmostEqual(to_s - from_s, 1.5, places=1)
+
     def test_without_the_model_the_stream_is_as_it_was(self):
         socket = self._speak(None, CONTINUOUS, *_frames(1.5, VOICE), FINAL)
         self.assertEqual(socket.finals(), [SAID])

@@ -2967,6 +2967,9 @@ async def _stt_stream_handler(websocket):
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
         utterance = _close_utterance()
+        # Read now: the final's decode empties ``buf``, and frames that
+        # arrive while it runs belong to the next utterance.
+        heard_bytes, utterance_bytes = received, len(buf.getvalue())
 
         async def _run():
             if before:
@@ -2978,7 +2981,7 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             if turns_feed is not None:
-                _log_speaker_turns(turns_feed, received, len(buf.getvalue()), sent, kind)
+                _log_speaker_turns(turns_feed, heard_bytes, utterance_bytes, sent, kind)
             await _end_shown(utterance, sent)
 
         final_task = asyncio.ensure_future(_run())
