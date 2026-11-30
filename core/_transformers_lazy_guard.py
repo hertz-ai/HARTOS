@@ -20,15 +20,22 @@ Fix: extract the guard to a tiny standalone module imported by both
 ``core/__init__.py`` and ``integrations/__init__.py``.  Every HARTOS
 entry path now triggers the guard before any transformers attribute
 access.  Patch is idempotent (``_hartos_reentry_guarded`` sentinel) so
-re-import during a single interpreter session is a no-op; HIE's
-original install block still runs unchanged as a third defense.
+re-import during a single interpreter session is a no-op; HIE calls the
+same two functions again after its packages_distributions workaround.
 
-Two patches:
+Two patches, each with ONE implementation here.  hart_intelligence_entry
+calls the public names (``bind_gpt2_tokenizer_fast``,
+``install_lazy_module_reentry_guard``) instead of carrying its own copies, and
+Nunba's app.py imports ``bind_gpt2_tokenizer_fast`` (review of HARTOS #142:
+three copies of the GPT2 pre-bind had drifted, and the one that ran first had
+no transformers-5 branch).
 
   1. GPT2TokenizerFast direct-bind.  ``transformers.__dict__`` gets
      ``GPT2TokenizerFast`` resolved to its real class so the very first
      ``from transformers import GPT2TokenizerFast`` (langchain_core
      does this transitively) is a plain dict hit, not a lazy lookup.
+     transformers 5 has no ``*_fast`` modules; there the class bound is the
+     one 5.x itself answers with (``GPT2Tokenizer``).
 
   2. ``_LazyModule.__getattr__`` re-entry guard.  Wraps the method
      with ``threading.local()`` state.  When the same ``(module, name)``
@@ -44,29 +51,77 @@ follow-up tracking the upstream HuggingFace fix.
 """
 from __future__ import annotations
 
+import logging
+
+_GPT2_FAST_MODULE = 'transformers.models.gpt2.tokenization_gpt2_fast'
+
+
+def _gpt2_tokenizer_fast_class():
+    """The class `from transformers import GPT2TokenizerFast` answers with.
+
+    transformers 4.x: the fast tokenizer has its own module.  transformers 5.x
+    dropped the ``*_fast`` modules, and its lazy lookup answers
+    ``GPT2TokenizerFast`` with ``GPT2Tokenizer`` (measured on 5.1.0), so that
+    is the class to bind there.
+
+    The slow class is the answer ONLY when the ``_fast`` module itself does
+    not exist.  On 4.x that module imports ``tokenizers`` at its top, so a
+    missing or wrong-ABI ``tokenizers`` fails the same ``import`` statement
+    with a different ``ModuleNotFoundError.name`` (or a plain ImportError):
+    that is a broken install, and papering over it with the slow tokenizer
+    bound under the fast name would hide it.  It propagates to the caller.
+    """
+    try:
+        from transformers.models.gpt2.tokenization_gpt2_fast import (
+            GPT2TokenizerFast,
+        )
+        return GPT2TokenizerFast
+    except ModuleNotFoundError as exc:
+        if exc.name != _GPT2_FAST_MODULE:
+            raise
+    from transformers.models.gpt2.tokenization_gpt2 import GPT2Tokenizer
+    return GPT2Tokenizer
+
 
 def _install_gpt2_direct_bind() -> None:
     """Resolve `transformers.GPT2TokenizerFast` eagerly so the very first
-    consumer lookup hits a populated `__dict__` instead of the lazy graph."""
+    consumer lookup hits a populated `__dict__` instead of the lazy graph.
+
+    Runs when transformers loads (_GuardAfterLoad), and when the entry module
+    or Nunba calls it by its public name ``bind_gpt2_tokenizer_fast``.
+    Idempotent, and an existing binding is left alone.  transformers not being
+    installed is not a fault (nothing to bind); any other failure is logged
+    with its traceback and never raised: this runs inside the import of
+    transformers, and a corrupt dist-info makes ``import transformers`` raise
+    ``KeyError('Name')`` (observed 2026-04-26).
+    """
     try:
         import transformers as _tf
-        from transformers.models.gpt2.tokenization_gpt2_fast import (
-            GPT2TokenizerFast as _gpt2_fast,
-        )
+    except Exception as exc:
+        if isinstance(exc, ImportError) and exc.name == 'transformers':
+            return
+        logging.getLogger(__name__).warning(
+            "transformers GPT2 tokenizer defang skipped (transformers failed "
+            "to import)", exc_info=True)
+        return
+    try:
         if 'GPT2TokenizerFast' not in _tf.__dict__:
-            _tf.__dict__['GPT2TokenizerFast'] = _gpt2_fast
+            _tf.__dict__['GPT2TokenizerFast'] = _gpt2_tokenizer_fast_class()
     except Exception:
-        # transformers not installed, version moved the submodule, or the
-        # bundled hevolvearmor strip removed it.  Recursion guard below
-        # still applies; this direct-bind is a one-symbol fast-path.
-        pass
+        # The recursion guard below still applies, and worker threads pay the
+        # lazy path once; but say so, with the cause (a broken `tokenizers`
+        # install looks exactly like this).
+        logging.getLogger(__name__).warning(
+            "transformers GPT2 tokenizer defang skipped (symbol absent/moved)",
+            exc_info=True)
 
 
 def _install_lazy_module_reentry_guard() -> None:
     """Wrap `_LazyModule.__getattr__` with a threading.local re-entry guard.
 
     Idempotent — the sentinel `_hartos_reentry_guarded` ensures repeated
-    calls in the same interpreter are no-ops.
+    calls in the same interpreter are no-ops.  transformers not being
+    installed is not a fault; any other failure is logged and never raised.
     """
     try:
         import threading
@@ -108,13 +163,22 @@ def _install_lazy_module_reentry_guard() -> None:
 
         _LazyModule.__getattr__ = _hartos_guarded_getattr
         _LazyModule._hartos_reentry_guarded = True
-    except Exception:
-        # transformers absent, version moved _LazyModule, or guard
-        # already-installed elsewhere — fall through.  Worker threads
-        # will hit the lazy path and may pay the recursion once, but the
-        # GPT2TokenizerFast direct-bind above still covers the common
-        # entry symbol.
-        pass
+    except Exception as exc:
+        if isinstance(exc, ImportError) and (exc.name or '').startswith('transformers'):
+            return  # transformers not installed: nothing to guard
+        # Worker threads will hit the lazy path and may pay the recursion
+        # once, but the GPT2TokenizerFast direct-bind above still covers the
+        # common entry symbol.  Say so, with the cause.
+        logging.getLogger(__name__).warning(
+            "transformers _LazyModule re-entry defang skipped", exc_info=True)
+
+
+# The public names: hart_intelligence_entry calls both after its
+# packages_distributions workaround (it imports transformers anyway), and
+# Nunba's app.py imports bind_gpt2_tokenizer_fast.  The same functions, not
+# copies.
+bind_gpt2_tokenizer_fast = _install_gpt2_direct_bind
+install_lazy_module_reentry_guard = _install_lazy_module_reentry_guard
 
 
 def _install_guards() -> None:
