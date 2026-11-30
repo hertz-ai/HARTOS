@@ -208,11 +208,15 @@ def _model(hie, monkeypatch, *, casual, count, main_url, draft_url=''):
     return m
 
 
-@pytest.mark.parametrize('count, casual', [(0, True), (1, False), (1, True)])
+@pytest.mark.parametrize('count, casual',
+                         [(0, False), (0, True), (1, False), (1, True)])
 def test_a_timed_out_turn_gets_its_fallback_and_no_more(
         hie, monkeypatch, main_server, count, casual):
-    """Main: 4 POSTs and 4x the budget on these paths.  Now 2: the send and
-    _call's own fallback re-post, which stays."""
+    """Main: 4 POSTs and 4x the budget on the three paths that had a
+    fallback.  Now 2: the send and _call's own fallback re-post, which
+    stays.  (0, False) is the first non-casual call: on main 2 POSTs and
+    None returned, as it swallowed its error; #171 sends it to the same
+    fallback, so it now raises after 2 like the others."""
     url, posts = main_server('slow')
     model = _model(hie, monkeypatch, casual=casual, count=count, main_url=url)
     with pytest.raises(requests.exceptions.Timeout):
@@ -222,8 +226,8 @@ def test_a_timed_out_turn_gets_its_fallback_and_no_more(
 
 
 def test_the_first_call_survives_a_connection_reset(hie, monkeypatch, main_server):
-    """The first non-casual call swallows its own error (it has no fallback),
-    so it is the pooled_post re-send that saves it after a reset."""
+    """A reset is re-sent by pooled_post itself, so the first non-casual
+    call answers from the second POST and never reaches its fallback."""
     url, posts = main_server('reset_then_answer')
     model = _model(hie, monkeypatch, casual=False, count=0, main_url=url)
     out = model._call('plain prompt')
