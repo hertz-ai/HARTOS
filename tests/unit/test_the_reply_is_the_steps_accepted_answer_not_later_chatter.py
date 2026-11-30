@@ -118,9 +118,10 @@ def rr(monkeypatch):
     return rr
 
 
-def _turn(rr, monkeypatch, rounds, step_3=STEP_3):
+def _turn(rr, monkeypatch, rounds, step_3=STEP_3, history=()):
     """``rounds[i]``: what the group writes after the i-th post (0 = the
-    seed's round, 1 = the synthesis steer's).  Returns (reply, steers)."""
+    seed's round, 1 = the synthesis steer's); ``history``: an earlier turn
+    already in the log.  Returns (reply, steers)."""
     from unittest.mock import patch
     from flask import Flask
     user_prompt = f'{_F_USER}_{_F_PROMPT}'
@@ -134,7 +135,7 @@ def _turn(rr, monkeypatch, rounds, step_3=STEP_3):
     monkeypatch.setattr(rr, 'request_id_list_sent_intermediate', {})
     seat = SimpleNamespace(name='Helper', llm_config={},
                            _function_map={t: (lambda **_k: '') for t in _TOOLS})
-    group_chat = SimpleNamespace(messages=[], agents=[seat])
+    group_chat = SimpleNamespace(messages=[dict(m) for m in history], agents=[seat])
     posted = []
 
     def initiate_chat(recipient, message=None, **_kw):
@@ -183,3 +184,17 @@ def test_a_last_step_that_is_not_a_save_keeps_the_newest_answer(rr, monkeypatch)
         _turn_round(STEP_3_SEARCH), [_verdict(3, 'pending', 'still waiting')]],
         step_3=STEP_3_SEARCH)
     assert 'available in your library' in str(reply), (reply, steers)
+
+
+def test_an_earlier_turns_same_words_do_not_hide_this_rounds_report(rr, monkeypatch):
+    """Review of f73056932, F1: an earlier turn in the log wrote the same
+    honest sentence; this turn's round writes it again.  "Written before the
+    round" counts only this turn (from its seed), so the report still goes
+    out, not the lesson."""
+    earlier = [{'role': 'user', 'name': 'ChatInstructor',
+                'content': 'Perform this action -> Action #1:' + STEP_1},
+               _assistant(HONEST), _verdict(1, 'completed', 'done')]
+    reply, steers = _turn(rr, monkeypatch, [
+        _turn_round(), [_assistant(HONEST), _verdict(3, 'pending', 'still waiting')]],
+        history=earlier)
+    assert reply == HONEST, (reply, steers)

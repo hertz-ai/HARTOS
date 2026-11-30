@@ -8840,12 +8840,16 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # so messages[-1] is control JSON and the extractor below would hand it
         # to the user verbatim.  Ask for the answer first — once, here, where
         # the turn is finalised exactly once (#799/D33).
-        # What the log held before that round, by text (the #725 sync can
+        # What THIS turn wrote before that round, by text (the #725 sync can
         # shift positions): the walk back below tells the round's own words
-        # from words written before it.
-        _before_synthesis = {_m.get('content') for _m in group_chat.messages
-                             if isinstance(_m, dict)
-                             and isinstance(_m.get('content'), str)}
+        # from words written before it.  From this request's seed on: an
+        # earlier turn's identical sentence must not make the round's own
+        # report look older than it is (review of f73056932, F1).
+        _seed_at = _reuse_turn_seed_index(user_prompt, group_chat.messages)
+        _before_synthesis = {
+            _m.get('content')
+            for _m in group_chat.messages[(_seed_at + 1) if _seed_at is not None else 0:]
+            if isinstance(_m, dict) and isinstance(_m.get('content'), str)}
         _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor)
         # The synthesis round runs after the loop's last read of the mark.  A
         # person who arrives during it gets the pause, not the steer or the
