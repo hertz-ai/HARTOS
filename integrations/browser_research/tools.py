@@ -36,6 +36,14 @@ _TOOL_ROUTES: dict[str, tuple[str, str]] = {
     'Search_Platform':     ('__per_platform__', 'search'),
     'Read_Timeline':       ('__per_platform__', 'timeline'),
     'Post_As_User':        ('__per_platform__', 'post'),
+    # An agent's OWN browser profile (one per mailbox; scripts/agent_browser,
+    # driver.ensure_agent_browser).  Owner 2026-11-27: headless page actions
+    # and a window for the screen.
+    'Agent_Browser_Open':   ('agent_browser', 'open_page'),
+    'Agent_Browser_Read':   ('agent_browser', 'read_page'),
+    'Agent_Browser_Click':  ('agent_browser', 'click'),
+    'Agent_Browser_Type':   ('agent_browser', 'type_text'),
+    'Agent_Browser_Window': ('agent_browser', 'open_window'),
 }
 
 
@@ -171,18 +179,24 @@ def dispatch(
         script_name = platform
 
     # Domain allowlist gate (T3 web_generic accepts any URL by allowlist design).
-    if url is not None and not domain_allowlist.host_allowed(script_name, url):
+    # The refusal carries the reason (rv_br3 on 506273cc7: it named only the
+    # URL; owner rule 2026-11-09: every refusal says what was wrong).
+    why = domain_allowlist.url_refusal(script_name, url) if url is not None else None
+    if why is not None:
         audit.append(
             user_id=user_id,
             tool=tool,
             platform=script_name,
             connection_mechanism='blocked',
             success=False,
-            error=f'url not on allowlist: {url}',
+            error=f'url not allowed ({why}): {url}',
         )
         return {
             'success': False,
-            'error': f'url not allowed for script {script_name!r}: {url}',
+            'error': f'url not allowed for script {script_name!r}: {why} ({url})',
+            # The kind, as the agent_browser script names its own refusals,
+            # so a caller can say whether a retry helps (rv_br5 on 9103f437a).
+            'reason': 'not_web_address',
         }
 
     # T3 tools — public reads, no consent needed.  T2 routes will add a

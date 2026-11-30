@@ -20,6 +20,33 @@ logger = logging.getLogger(__name__)
 # threshold that defines the mode is not an unexplained 0.5 literal.
 CPU_OFFLOAD_MIN_FREE_RATIO = 0.5
 
+
+def offload_fits(free_gb: float, model_gb: float) -> bool:
+    """THE 'cpu_offload' rule: at least CPU_OFFLOAD_MIN_FREE_RATIO of the model is free on the
+    GPU (the rest streams from system RAM).  suggest_offload_mode and the catalog's
+    matches_compute both ask it, so the two answers cannot drift apart."""
+    return free_gb >= model_gb * CPU_OFFLOAD_MIN_FREE_RATIO
+
+
+#: Models that run in several measured modes, best first (each mode is the model's own flag set:
+#: avatarforcing_server.OFFLOAD_FLAGS).  suggest_offload_mode(need=...) picks among these by
+#: MEASURED fit and speed on this machine; models not listed keep the gpu/cpu_offload/cpu_only rule.
+MODE_LADDER: Dict[str, Tuple[str, ...]] = {
+    'avatarforcing': ('gpu', 'cpu_audio', 'cpu_audio_ft_int8'),
+}
+#: A live session (a person watching) needs this real-time factor or better: frames made per
+#: frame shown.  Below it the face lags its voice, which is worse than the voice alone.
+LIVE_RTF = 1.0
+#: The speed kept per (model, mode) is the MINIMUM of the last RTF_SAMPLES runs on this machine:
+#: one slow run (a busy CPU) is enough to keep a live face off that mode.
+RTF_SAMPLES = 5
+#: Over a mode's measured CUDA peak: activations beyond the steady peak and the CUDA context --
+#: the same 0.3 GB get_effective_budget allows over a measured model size.
+MODE_HEADROOM_GB = 0.3
+#: The key the per-mode measurements live under in vram_measured.json.  The old loader keeps only
+#: numeric values, so a file with this key stays readable by it (and its model-only records by us).
+_MODES_KEY = '__modes__'
+
 # VRAM budget table: tool_name -> (min_vram_gb, model_size_gb)
 VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "acestep":              (6.0,  4.0),
@@ -49,6 +76,10 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     # field; model_size is full residency, which is what
     # suggest_offload_mode weighs when choosing gpu vs offload.
     "ltx2":                 (9.6,  14.2),
+    # AvatarForcing talking avatar: MEASURED 2026-11-25, the whole process's
+    # dedicated GPU memory (Windows GPU counters, CUDA context included)
+    # peaked at 971-989 MB streaming 512x512 (int8 weights, CUDA graphs).
+    "avatarforcing":        (1.0,  1.0),
     "minicpm":              (6.0,  4.0),
     # Primary LLM (llama-server, Qwen3.5-4B Q4).  It is served by
     # llama_config/llamacpp_manager, not RuntimeToolManager, so nothing
@@ -94,6 +125,11 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_melotts":          (1.5,  1.0),    # en/es/fr/zh/ja/ko, neural CPU/GPU
     "tts_xtts_v2":          (2.5,  1.8),    # 17 langs, voice cloning (Coqui)
     "tts_mms_tts":          (1.0,  0.7),    # ~50+ langs (per-lang VITS, Meta)
+    # Phonetic transcriber (drivendata/pasketti-phonetic, WavLM Large CTC,
+    # design 1125 C1), keyed by its catalog id, which is also its worker's
+    # tool name.  1.26 GB of fp32 weights (fp32 only, per its card) plus room
+    # for a clip's activations; auto-tightens via record_actual_usage.
+    "phonetic-pasketti":    (2.0,  1.3),
 }
 
 
@@ -228,6 +264,23 @@ def _win_gpu_vram_gb_from_registry() -> float:
     return round(best_bytes / (1024 ** 3), 1) if best_bytes else 0.0
 
 
+# The ledger row the chat model's server books once it is up (Nunba's
+# llama_config.book_llm_vram, ModelOrchestrator.LLM_VRAM_KEY), and the
+# budget row that sizes it before then.
+LLM_LEDGER_KEY = 'llm'
+LLM_BUDGET_KEY = 'llm_main'
+
+# Where the chat model is.  UNKNOWN: nobody has said (a node with a remote
+# chat model, central, a test).  PENDING_GPU: a start that lands on the GPU
+# is under way and its server is not up yet, the only state that holds room
+# back.  ON_GPU: its server is up there, and measured free VRAM shows it.
+# NOT_ON_GPU: it runs on the CPU or elsewhere.
+LLM_PLACEMENT_UNKNOWN = 'unknown'
+LLM_PLACEMENT_PENDING_GPU = 'pending_gpu'
+LLM_PLACEMENT_ON_GPU = 'on_gpu'
+LLM_PLACEMENT_NOT_ON_GPU = 'not_on_gpu'
+
+
 class _AllocationLedger(dict):
     """tool -> GB reserved, plus a revision that moves on every real change.
 
@@ -306,6 +359,14 @@ class VRAMManager:
         import threading as _threading  # noqa: E402  (runtime deferred)
         self._alloc_lock = _threading.RLock()
 
+        # Where the chat model is going, said by whoever decides it (see
+        # llm_start_began).  Nothing said: no reserve.
+        self._llm_placement: str = LLM_PLACEMENT_UNKNOWN
+        # Starts of the chat model under way, and where the last one that
+        # worked left it (llm_start_began / llm_start_ended).
+        self._llm_starts: int = 0
+        self._llm_start_outcome: Optional[str] = None
+
         # Measured VRAM usage telemetry: tool → actual model_size_gb seen
         # after a successful load.  Populated via record_actual_usage() —
         # worker subprocesses self-report post-load GPU usage, parent
@@ -314,6 +375,8 @@ class VRAMManager:
         # conservative stub budgets (e.g. new OmniVoice at 3.0 GB) to
         # auto-tighten after the first real load without a code change.
         self._measured: Dict[str, float] = {}
+        # Per-(model, mode) measurements: "tool@mode" -> {'peak_gb': max seen, 'rtf': last N}.
+        self._modes: Dict[str, Dict[str, Any]] = {}
         self._measured_path = self._resolve_measured_path()
         self._load_measured()
 
@@ -344,6 +407,21 @@ class VRAMManager:
                     for k, v in data.items()
                     if isinstance(v, (int, float)) and v > 0
                 }
+                modes = data.get(_MODES_KEY)
+                if isinstance(modes, dict):
+                    # Row by row: one malformed row is skipped, never the whole file (review
+                    # rv_lowvram D: a bad row emptied every model's measurement, and the next
+                    # persist wrote that loss back).
+                    self._modes = {}
+                    for k, v in modes.items():
+                        try:
+                            rtf = v.get('rtf') or []
+                            self._modes[str(k)] = {
+                                'peak_gb': float(v.get('peak_gb') or 0.0),
+                                'rtf': [float(x) for x in rtf
+                                        if isinstance(x, (int, float)) and x > 0][-RTF_SAMPLES:]}
+                        except (AttributeError, TypeError, ValueError) as e:
+                            logger.debug(f"VRAM measured: mode row {k!r} skipped: {e}")
         except Exception as e:
             logger.debug(f"VRAM measured load failed (ignoring): {e}")
             self._measured = {}
@@ -354,7 +432,7 @@ class VRAMManager:
         try:
             tmp = self._measured_path.with_suffix('.json.tmp')
             tmp.write_text(
-                json.dumps(self._measured, indent=2),
+                json.dumps({**self._measured, _MODES_KEY: self._modes}, indent=2),
                 encoding='utf-8',
             )
             tmp.replace(self._measured_path)
@@ -437,6 +515,31 @@ class VRAMManager:
     def get_measured_usage(self) -> Dict[str, float]:
         """Return a copy of current measured-usage telemetry (tool → GB)."""
         return dict(self._measured)
+
+    def record_mode_measurement(self, tool_name: str, mode: str,
+                                peak_gb: Optional[float] = None,
+                                rtf: Optional[float] = None) -> None:
+        """A run of ``tool_name`` in ``mode`` on this machine: its CUDA peak (the MAX seen is
+        kept) and its real-time factor (the last RTF_SAMPLES are kept; the minimum decides).
+        Out-of-range values are ignored, as record_actual_usage ignores them."""
+        if not tool_name or not mode:
+            return
+        with self._alloc_lock:
+            entry = self._modes.setdefault(f"{tool_name}@{mode}", {'peak_gb': 0.0, 'rtf': []})
+            if isinstance(peak_gb, (int, float)) and 0 < peak_gb <= 64.0:
+                entry['peak_gb'] = round(max(entry['peak_gb'], float(peak_gb)), 3)
+            if isinstance(rtf, (int, float)) and 0 < rtf <= 100.0:
+                entry['rtf'] = (entry['rtf'] + [round(float(rtf), 3)])[-RTF_SAMPLES:]
+            self._persist_measured()
+
+    def mode_measurement(self, tool_name: str, mode: str
+                         ) -> Tuple[Optional[float], Optional[float]]:
+        """(peak_gb, rtf) measured for ``tool_name`` in ``mode`` here, or None for each one not
+        measured yet.  rtf is the minimum of the kept runs."""
+        entry = self._modes.get(f"{tool_name}@{mode}") or {}
+        peak = entry.get('peak_gb') or None
+        runs = entry.get('rtf') or []
+        return peak, (min(runs) if runs else None)
 
     # ── GPU Detection ────────────────────────────────────────────
 
@@ -614,8 +717,22 @@ class VRAMManager:
         except Exception as e:
             logger.debug(f"rocm-smi failed: {e}")
 
-        # 2) PyTorch — only if already imported (don't trigger a 2GB import)
-        if "torch" in sys.modules:
+        # 2) PyTorch.  Reached only when a vendor tool is on this machine and
+        # its probe above gave nothing (nvidia-smi timing out under load, a
+        # driver without nvml.dll): machines with no vendor tool returned
+        # earlier.  Until 2026-11-28 torch was always loaded by the time this
+        # ran, as a side effect of core's import guard; that side effect is
+        # gone (5d5c17dda), so this degraded branch imports torch itself when
+        # it is installed.  The cost (about 1.1 GB committed) is paid only
+        # here, where the other answer is "no GPU" on a machine that has one.
+        _torch_here = "torch" in sys.modules
+        if not _torch_here:
+            try:
+                import importlib.util as _ilu
+                _torch_here = _ilu.find_spec("torch") is not None
+            except Exception:
+                _torch_here = False
+        if _torch_here:
             try:
                 import torch
                 # Detect frozen build torch stub (version 0.0.0, _is_stub=True).
@@ -631,11 +748,26 @@ class VRAMManager:
                 if torch.cuda.is_available():
                     props = torch.cuda.get_device_properties(0)
                     total = props.total_memory / (1024 ** 3)
-                    allocated = torch.cuda.memory_allocated(0) / (1024 ** 3)
+                    # Free memory on the DEVICE, as the vendor tool reports
+                    # it.  memory_allocated() counts this process's tensors
+                    # only: with the chat model, the caption model and a face
+                    # model in other processes it read "all free" on a full
+                    # card, and the next model was booked onto memory that
+                    # was not there (review of 4294a58eb).  Where the driver
+                    # cannot be asked, free memory is not known, and is
+                    # reported as none: the old sum succeeds exactly when
+                    # this call fails, so keeping it as the fallback would
+                    # bring the over-report back (review of 0e860e667).
+                    # get_device_properties above already opened this
+                    # process's CUDA context; this call adds none.
+                    try:
+                        free = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
+                    except Exception:
+                        free = 0.0
                     info.update({
                         "name": torch.cuda.get_device_name(0),
                         "total_gb": round(total, 2),
-                        "free_gb": round(total - allocated, 2),
+                        "free_gb": round(free, 2),
                         "cuda_available": True,
                     })
                     logger.info(
@@ -790,6 +922,75 @@ class VRAMManager:
         """Return total VRAM in GB."""
         return self.detect_gpu().get("total_gb", 0.0)
 
+    # ── The chat model's room ───────────────────────────────────
+
+    def llm_start_began(self, on_gpu: bool) -> None:
+        """Say a start of the chat model is under way, and whether it lands
+        on the GPU.  Called at the decision, before anything else is started
+        beside it, so a voice or a face that asks first is told the room is
+        spoken for.  Live 28 Nov 2026 19:51 IST (8 GB card): a 3.8 GB voice
+        was placed "fit=gpu" at :25.4 with 7.83 GB free, the two
+        llama-servers started at :31 on top of it, and the card ran at 7.7
+        of 8 GB with audio stuttering.
+
+        Every began has one llm_start_ended.  Starts may overlap (boot says
+        it once, then each start says it): room is held from the first GPU
+        one until the last has ended."""
+        with self._alloc_lock:
+            if self._llm_starts == 0:
+                self._llm_start_outcome = None
+            self._llm_starts += 1
+            if on_gpu:
+                self._llm_placement = LLM_PLACEMENT_PENDING_GPU
+            elif self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
+                self._llm_placement = LLM_PLACEMENT_NOT_ON_GPU
+
+    def llm_start_ended(self, started: bool, on_gpu: bool = False) -> None:
+        """Close one llm_start_began.  ``started``: a server is serving.
+        When the last start under way has ended the hold ends with it,
+        whatever the ledger row says: on the GPU where one of them left a
+        server there, off it where one left it on the CPU, unknown where
+        none worked.  A hold never outlives the starts that asked for it
+        (review of 0157e7492: a model switch books the row as 0.0, and a
+        hold read off the row alone stayed on all session)."""
+        with self._alloc_lock:
+            if started:
+                self._llm_start_outcome = (LLM_PLACEMENT_ON_GPU if on_gpu
+                                           else LLM_PLACEMENT_NOT_ON_GPU)
+            self._llm_starts = max(0, self._llm_starts - 1)
+            if self._llm_starts == 0:
+                self._llm_placement = (self._llm_start_outcome
+                                       or LLM_PLACEMENT_UNKNOWN)
+                self._llm_start_outcome = None
+
+    def llm_placement(self) -> str:
+        return self._llm_placement
+
+    def llm_reserve_gb(self) -> float:
+        """GB held back for a chat model that is on its way to the GPU.
+
+        The one reader for can_fit and ModelOrchestrator.select_best.  Zero
+        unless the placement is PENDING_GPU and the server has not booked
+        its row: once it has, measured free VRAM already excludes it and
+        subtracting again is a double count (measured 2026-09-16: free 3.11
+        GB with the server holding 4.83 GB gave every selection 0.00)."""
+        if self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
+            return 0.0
+        if (self._allocations.get(LLM_LEDGER_KEY) or 0.0) > 0:
+            return 0.0
+        effective = self.get_effective_budget(LLM_BUDGET_KEY)
+        return float(effective[0]) if effective else 0.0
+
+    def free_vram_for(self, tool_name: str) -> float:
+        """Free VRAM ``tool_name`` may count on: what is measured free, less
+        the room held for a chat model on its way (never held against the
+        chat model's own keys).  The one figure for can_fit and the offload
+        suggestions, so a tool is not told "gpu" by one and refused by the
+        other."""
+        held = (0.0 if tool_name in (LLM_LEDGER_KEY, LLM_BUDGET_KEY)
+                else self.llm_reserve_gb())
+        return self.get_free_vram() - held
+
     # ── Allocation ───────────────────────────────────────────────
 
     def can_fit(self, tool_name: str) -> bool:
@@ -812,22 +1013,27 @@ class VRAMManager:
         gpu = self.detect_gpu()
         if not (gpu["cuda_available"] or gpu.get("metal_available")):
             return False  # no GPU at all
-        return self.get_free_vram() >= min_vram
+        return self.free_vram_for(tool_name) >= min_vram
 
     def allocate(self, tool_name: str) -> bool:
         """Reserve VRAM for a tool. Returns False if it won't fit.
 
         Lock-serialized: check-then-mutate must be atomic so two
-        parallel allocations can't both win can_fit().  can_fit is
-        called under the same RLock so the 'free' read sees prior
-        pending allocations, not raw GPU stats.
+        parallel allocations can't both win can_fit().  can_fit reads
+        measured free VRAM, which does not count a row booked for a model
+        that has not loaded yet; the one model known ahead of its load,
+        the chat model, is held back by llm_reserve_gb.
         """
         with self._alloc_lock:
             if tool_name in self._allocations:
                 return True
             if not self.can_fit(tool_name):
-                logger.warning(f"VRAM rejected: {tool_name} won't fit "
-                               f"(free={self.get_free_vram():.1f}GB)")
+                held = self.get_free_vram() - self.free_vram_for(tool_name)
+                logger.warning(
+                    f"VRAM rejected: {tool_name} won't fit "
+                    f"(free={self.get_free_vram():.1f}GB"
+                    + (f", {held:.1f}GB of it held for the chat model that "
+                       f"is starting" if held else "") + ")")
                 return False
             effective = self.get_effective_budget(tool_name)
             model_gb = effective[1] if effective else 0.0
@@ -900,11 +1106,15 @@ class VRAMManager:
 
     # ── Offload strategy ─────────────────────────────────────────
 
-    def suggest_offload_mode(self, tool_name: str) -> str:
+    def suggest_offload_mode(self, tool_name: str, need: Optional[str] = None) -> str:
         """Suggest the best offload mode for a tool.
 
-        Returns: 'gpu' | 'cpu_offload' | 'cpu_only'
+        Returns: 'gpu' | 'cpu_offload' | 'cpu_only'; for a MODE_LADDER model asked with a
+        ``need`` ('live': a person watches; 'async': made to be played later), one of its
+        modes or 'cpu_only'.  ``need=None`` answers exactly as before for every model.
         """
+        if need is not None and tool_name in MODE_LADDER:
+            return self._suggest_measured_mode(tool_name, need)
         gpu = self.detect_gpu()
         if not (gpu["cuda_available"] or gpu.get("metal_available")):
             return "cpu_only"
@@ -914,14 +1124,44 @@ class VRAMManager:
             return "gpu"  # unknown tool, try GPU
 
         min_vram, model_size = budget
-        free = self.get_free_vram()
+        free = self.free_vram_for(tool_name)
 
         if free >= model_size:
             return "gpu"
-        elif free >= model_size * CPU_OFFLOAD_MIN_FREE_RATIO:
+        elif offload_fits(free, model_size):
             return "cpu_offload"
         else:
             return "cpu_only"
+
+    def _suggest_measured_mode(self, tool_name: str, need: str) -> str:
+        """The best of the model's modes that fits the free VRAM now and meets ``need``.
+
+        Every mode needs CUDA (these engines are CUDA-only: Metal never qualifies).  A mode
+        fits when the free VRAM covers its measured peak + MODE_HEADROOM_GB; an unmeasured mode
+        is tried only if it is 'gpu' (by the model's budget) -- an offload mode is never guessed
+        small or fast enough.  'live' also needs the measured speed >= LIVE_RTF (an unmeasured
+        'gpu' passes: its first run measures it).  Reads only the memo (detect_gpu /
+        get_free_vram): no new GPU read.  Nothing fits: 'cpu_only', and the turn is heard.
+        """
+        if not self.detect_gpu().get("cuda_available"):
+            return "cpu_only"
+        free = self.free_vram_for(tool_name)
+        for mode in MODE_LADDER[tool_name]:
+            peak, rtf = self.mode_measurement(tool_name, mode)
+            if peak is None:
+                if mode != 'gpu':
+                    continue
+                needed = (self.get_effective_budget(tool_name) or (0.0, 0.0))[1]
+            else:
+                needed = peak + MODE_HEADROOM_GB
+            if free < needed:
+                continue
+            if need == 'live' and rtf is not None and rtf < LIVE_RTF:
+                continue
+            if need == 'live' and rtf is None and mode != 'gpu':
+                continue
+            return mode
+        return "cpu_only"
 
     # ── Pressure detection ────────────────────────────────────────
 
