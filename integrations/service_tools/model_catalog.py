@@ -1087,9 +1087,17 @@ class ModelCatalog:
         """Get a model by ID."""
         return self._entries.get(model_id)
 
-    def already_registered(self, model_id: str) -> bool:
+    def already_registered(self, model_id: str, placement_tags=()) -> bool:
         """Whether ``model_id`` is in the catalogue -- the question a
         populator asks about an entry it has emitted before.
+
+        ``placement_tags``: the placement tags the code gives this row today
+        (e.g. 'cpu-when-live').  A saved row that lacks one gains it; nothing
+        else on the row changes, so what the owner set stays.  A populator
+        skips a saved row, so without this a tag added in a later version never
+        reached an install that already had the row: the owner's catalogue,
+        saved 2026-11-29, kept the phonetic row untagged and the model still
+        took the GPU beside the chat model after the upgrade (rv_6e20 F3).
 
         Asking during a populate run also CLAIMS the entry.  A populator
         that skips an id to preserve the owner's admin-UI edits still owns
@@ -1103,9 +1111,17 @@ class ModelCatalog:
         Outside a populate run it is just a question and records nothing,
         so no caller elsewhere can accidentally protect an entry.
         """
-        present = self._entries.get(model_id) is not None
+        entry = self._entries.get(model_id)
+        present = entry is not None
         if present and self._claimed_this_run is not None:
             self._claimed_this_run.add(model_id)
+        if present and placement_tags:
+            missing = [t for t in placement_tags if t not in (entry.tags or [])]
+            if missing:
+                with self._lock:
+                    entry.tags = list(entry.tags or []) + missing
+                    self._dirty = True
+                logger.info(f"{model_id}: saved row gains placement tag(s) {missing}")
         return present
 
     def list_all(self) -> List[ModelEntry]:
@@ -2145,7 +2161,8 @@ class ModelCatalog:
             PHONETIC_FILES, PHONETIC_LICENSE, PHONETIC_MODEL_ID, PHONETIC_REPO,
             PHONETIC_REVISION, PHONETIC_WEIGHTS)
         from integrations.service_tools.vram_manager import VRAM_BUDGETS
-        if self.already_registered(PHONETIC_MODEL_ID):
+        placement = ['cpu-when-live']
+        if self.already_registered(PHONETIC_MODEL_ID, placement_tags=placement):
             return 0
         room_gb = VRAM_BUDGETS[PHONETIC_MODEL_ID][0]
         self.register(ModelEntry(
@@ -2159,7 +2176,7 @@ class ModelCatalog:
             idle_timeout_s=IDLE_S,
             capabilities={'phonetic_ipa': True},
             languages=['en'],
-            tags=['local', 'phonetic', 'cpu-when-live', f'license:{PHONETIC_LICENSE}'],
+            tags=['local', 'phonetic', *placement, f'license:{PHONETIC_LICENSE}'],
         ), persist=False)
         return 1
 

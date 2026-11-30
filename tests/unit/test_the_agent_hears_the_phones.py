@@ -443,7 +443,7 @@ class TestOneNameEverywhere:
         from integrations.service_tools.vram_manager import VRAM_BUDGETS
         cat = ModelCatalog.__new__(ModelCatalog)
         cat._entries = {}
-        cat.already_registered = lambda mid: mid in cat._entries
+        cat.already_registered = lambda mid, placement_tags=(): mid in cat._entries
         cat.register = lambda entry, persist=True: cat._entries.__setitem__(entry.id, entry)
         cat._populate_phonetic_models()
         row = cat._entries[PHONETIC_MODEL_ID]
@@ -492,7 +492,7 @@ def _phonetic_row():
     from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
     cat = ModelCatalog.__new__(ModelCatalog)
     cat._entries = {}
-    cat.already_registered = lambda mid: mid in cat._entries
+    cat.already_registered = lambda mid, placement_tags=(): mid in cat._entries
     cat.register = lambda entry, persist=True: cat._entries.__setitem__(entry.id, entry)
     cat._populate_phonetic_models()
     return cat._entries[PHONETIC_MODEL_ID]
