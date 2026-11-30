@@ -53,8 +53,15 @@ class ModelLoader:
         """Load the model. run_mode is 'gpu', 'cpu', or 'cpu_offload'."""
         raise NotImplementedError
 
-    def unload(self, entry: ModelEntry) -> None:
-        """Unload/release the model."""
+    def unload(self, entry: ModelEntry) -> Optional[bool]:
+        """Unload/release the model.
+
+        Return False when the model's process could not be stopped and is still
+        running (e.g. a stop by port where the socket table cannot be read):
+        ModelOrchestrator.unload then keeps the row loaded with its VRAM booked
+        and answers False.  None (no answer, as every loader before 2026-11-29)
+        or True: stopped.  Do not raise to report a failed stop: an exception is
+        logged and taken as stopped (review rv_capro of 1e14d8139)."""
         pass
 
     def download(self, entry: ModelEntry) -> bool:
