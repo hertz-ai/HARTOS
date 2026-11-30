@@ -39,8 +39,8 @@ from integrations.service_tools.gpu_worker import ToolWorker
 
 # ── ISO 639-1 → ISO 639-3 mapping for MMS-TTS repos ──────────────
 #
-# MMS-TTS uses 3-letter ISO 639-3 codes (eng / fra / hin / cmn / ...).
-# Nunba and HARTOS speak ISO 639-1 (en / fr / hi / zh).  This map is
+# MMS-TTS uses 3-letter ISO 639-3 codes (eng / fra / hin / tam / ...).
+# Nunba and HARTOS speak ISO 639-1 (en / fr / hi / ta).  This map is
 # the SINGLE bridge between the two — every language in
 # core.constants.SUPPORTED_LANG_DICT that has a known mms-tts-<iso3>
 # repo is listed below.  Codes deliberately NOT mapped here either
@@ -49,23 +49,35 @@ from integrations.service_tools.gpu_worker import ToolWorker
 # before we route real users through them.
 #
 # Source: facebook/mms-tts model collection on HuggingFace.
+#
+# Checked 2026-11-28: a header-only request for
+# https://huggingface.co/facebook/mms-tts-<code>/resolve/main/config.json
+# for every code below answered 307 (the model is there).  The value is
+# the repo suffix as it is, so 'urd-script_arabic' loads
+# facebook/mms-tts-urd-script_arabic.
+#
+# Not listed because every candidate code answered 401 (no such model):
+# it (ita), cs (ces), zh (cmn), ja (jpn), ne (nep, npi), sd (snd),
+# sa (san), si (sin).  A Japanese line that picked this engine started
+# its worker cold (15 s) and then failed on facebook/mms-tts-jpn.
+# Corrected the same day: fa was 'pes' (401), ur was 'urd' (401).
 
 ISO1_TO_ISO3 = {
     # Major European
-    'en': 'eng', 'es': 'spa', 'fr': 'fra', 'de': 'deu', 'it': 'ita',
+    'en': 'eng', 'es': 'spa', 'fr': 'fra', 'de': 'deu',
     'pt': 'por', 'nl': 'nld', 'pl': 'pol', 'tr': 'tur', 'ru': 'rus',
-    'cs': 'ces', 'hu': 'hun', 'sv': 'swe', 'fi': 'fin', 'el': 'ell',
+    'hu': 'hun', 'sv': 'swe', 'fi': 'fin', 'el': 'ell',
     'ro': 'ron', 'bg': 'bul', 'uk': 'ukr', 'cy': 'cym', 'is': 'isl',
-    # CJK + SEA
-    'zh': 'cmn', 'ja': 'jpn', 'ko': 'kor', 'vi': 'vie', 'th': 'tha',
+    'lv': 'lav',
+    # Korean + SEA
+    'ko': 'kor', 'vi': 'vie', 'th': 'tha',
     'id': 'ind', 'ms': 'zlm', 'km': 'khm', 'lo': 'lao', 'my': 'mya',
     # Indic (subset that has explicit mms-tts checkpoints)
     'hi': 'hin', 'bn': 'ben', 'ta': 'tam', 'te': 'tel', 'mr': 'mar',
     'gu': 'guj', 'kn': 'kan', 'ml': 'mal', 'pa': 'pan', 'or': 'ory',
-    'ne': 'nep', 'as': 'asm', 'sd': 'snd', 'sa': 'san', 'ur': 'urd',
-    'si': 'sin',
+    'as': 'asm', 'ur': 'urd-script_arabic', 'mai': 'mai',
     # Middle East / Africa
-    'ar': 'ara', 'fa': 'pes', 'he': 'heb', 'sw': 'swh',
+    'ar': 'ara', 'fa': 'fas', 'he': 'heb', 'sw': 'swh',
 }
 
 
@@ -126,14 +138,16 @@ def _try_uromanize(text: str) -> Optional[str]:
 
 
 def _load():
-    """Load the default English MMS-TTS checkpoint on the best device.
+    """Pick the device; load no voice yet.
 
-    The model+tokenizer pair is per-language, so we cache them in a
-    dict keyed by ISO 639-3 code and lazily load on first request for
-    each language.  On English the load is a no-op since `_State`
-    already initialized it.
+    The model+tokenizer pair is per-language: `_synthesize` loads the
+    voice a request asks for, once, into a dict keyed by ISO 639-3 code.
+    No voice is loaded up front.  This used to load English first, so a
+    worker started for a Tamil reply loaded English, then Tamil (walk
+    2026-11-23: the first Tamil reply 60 s late).  transformers is still
+    imported here so its import cost stays in the worker's start.
     """
-    from transformers import VitsTokenizer, VitsModel
+    from transformers import VitsTokenizer, VitsModel  # noqa: F401
 
     # The GPU only when it has room (the registry says mms_tts runs on the CPU).
     try:
@@ -142,20 +156,11 @@ def _load():
     except Exception:
         device = 'cpu'
 
-    repo = 'facebook/mms-tts-eng'
-    tokenizer = VitsTokenizer.from_pretrained(repo)
-    model = VitsModel.from_pretrained(repo)
-    if device == 'cuda':
-        try:
-            model = model.to('cuda')
-        except Exception:
-            device = 'cpu'
-
     class _State:
         def __init__(self_):
             self_.device = device
             # iso3 → (tokenizer, model)
-            self_.cache = {'eng': (tokenizer, model)}
+            self_.cache = {}
 
     return _State()
 
@@ -191,6 +196,11 @@ def _synthesize(state, req: dict) -> dict:
                     model = model.to('cuda')
                 except Exception:
                     logging.getLogger(__name__).exception("_synthesize: swallowed Exception")
+                    # The first voice decides, as _load's English voice
+                    # did: one that cannot move to the GPU runs this
+                    # worker on the CPU.
+                    if not state.cache:
+                        state.device = 'cpu'
             state.cache[iso3] = (tokenizer, model)
         except Exception as e:
             return {

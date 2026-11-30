@@ -248,3 +248,124 @@ class TestEverythingElseStillGoesBackToTheAssistant:
             _call('c1', 'save_data_in_memory', {'key': 'teach.10202'}),
             _result('c1', SAVED)])
         assert s.select() is s.assistant
+
+
+RESPOND = "Respond to user"
+SENT = ('Message sent successfully to user with request_id: '
+        'msg_1795836371079_28klty-intermediate')
+GREETING = {'text': "Hey there! I'm Nia, and I'm genuinely excited to work "
+                    "with you on this. What would you like to do today?"}
+# A send that declares it expects no reply delivers; an undeclared one is a
+# question (lifecycle_hooks.send_is_ask, the fail-safe).
+TOLD = {'text': "I can make pictures and videos from your words, search the "
+                "web, and read books with you.", 'expects_reply': False}
+
+
+class TestTheSendThatDeliversANoToolStepIsJudged:
+    """Live 2026-11-28 08:56 IST, agent 13 ("Nia"), turn
+    msg_1795836371079_28klty, a one-step plan "Respond to user": the
+    Assistant sent its greeting, the send came back to the Assistant, it wrote
+    "@user I've sent a warm welcome message ...", '@User' ended the round with
+    the step still open, and the pending loop posted "Execute Action 1" again.
+    The person got the greeting three times in 14 s; the verifier spoke only
+    after the third.  The step is judged when the Assistant turns to the
+    person about a send that already came back: the send that delivers a
+    no-tool step's output (lifecycle_hooks.user_output_receipt) or the
+    question it put to its person (step_open_question), which the verifier
+    then holds for its answer.  The send's own result still goes back to the
+    Assistant, so a step that says "Let me check that" and then searches
+    keeps its search (review of e15546f92)."""
+
+    NARRATED = {'role': 'user', 'name': 'Assistant',
+                'content': "@user I've sent a warm welcome message to greet you."}
+
+    def test_the_narrated_greeting_goes_to_the_verifier(self, build):
+        """The live send ended "What would you like to do today?"."""
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            _call('g1', 'get_user_id', {}),
+            _result('g1', '10202'),
+            _call('s1', 'send_message_to_user', GREETING),
+            _result('s1', SENT),
+            self.NARRATED])
+        assert s.select() is s.verify, (
+            'the Assistant narrated its greeting as @user, the round ended '
+            'with the step open and the step was posted again: the person '
+            'got the same greeting three times')
+
+    def test_the_narrated_send_of_the_output_goes_to_the_verifier(self, build):
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            _call('s1', 'send_message_to_user', TOLD),
+            _result('s1', SENT),
+            self.NARRATED])
+        assert s.select() is s.verify
+
+    def test_the_sends_own_result_goes_back_to_the_assistant(self, build):
+        """Review of e15546f92: judged at the result, an interim "Let me
+        check that" held the step before its search or page read ran."""
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            _call('s1', 'send_message_to_user', {'text': 'Let me check that for you.'}),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant
+
+    def test_work_after_an_interim_send_goes_back_to_the_assistant(self, build):
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            _call('s1', 'send_message_to_user', {'text': 'Let me check that for you.'}),
+            _result('s1', SENT),
+            _call('q1', 'google_search', {'query': 'water cycle'}),
+            _result('q1', 'The water cycle is evaporation, condensation, rain.')])
+        assert s.select() is s.assistant
+
+    def test_an_at_user_with_no_send_made_ends_the_round_as_before(self, build):
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            {'role': 'user', 'name': 'Assistant',
+             'content': '@user What would you like to do today?'}])
+        assert s.select() is not s.verify
+
+    def test_the_verifiers_own_at_user_is_not_sent_back_to_the_verifier(self, build):
+        """Review of 2ae5e5d7a: any message with '@user' asked the check, so
+        the verifier's own "@user ..." came back to it round after round."""
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            _call('s1', 'send_message_to_user', TOLD),
+            _result('s1', SENT),
+            {'role': 'user', 'name': 'StatusVerifier',
+             'content': '@user the step is waiting for your answer.'}])
+        assert s.select() is not s.verify
+
+    def test_a_failed_send_goes_back_to_the_assistant(self, build):
+        s = build(RESPOND, [
+            _dispatch(1, RESPOND),
+            _call('s1', 'send_message_to_user', TOLD),
+            _result('s1', 'Error: the message could not be delivered')])
+        assert s.select() is s.assistant
+
+    def test_a_telling_send_does_not_finish_a_step_that_names_a_tool(self, build):
+        """The save step's receipt is the save; a send that only tells the
+        person something is not (the gate's _receipt_is_real_work)."""
+        s = build(SAVE_ACTION, [
+            _dispatch(1, SAVE_ACTION),
+            _call('s1', 'send_message_to_user', TOLD),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant
+
+    def test_a_step_that_names_a_tool_goes_on_to_its_tool(self, build):
+        """Any send in a tool step goes back to the Assistant, which goes on
+        to the save; the save's own result is judged (the tests above).  An
+        undeclared send counts as a question (send_is_ask), so judging it
+        here would hold the step before its tool ran."""
+        s = build(SAVE_ACTION, [
+            _dispatch(1, SAVE_ACTION),
+            _call('s1', 'send_message_to_user', GREETING),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant
+
+    def test_a_send_before_the_steps_dispatch_is_not_its_receipt(self, build):
+        s = build(RESPOND, [
+            _call('s1', 'send_message_to_user', TOLD),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant

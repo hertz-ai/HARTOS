@@ -490,28 +490,15 @@ try:
 except ImportError:
     from pydantic import BaseModel, Field, root_validator
 from hartos.threadlocal import thread_local_data
-# Crossbar HTTP publisher — canonical path is `crossbarhttp3.CrossbarHttpPublisher`
-# (the same publisher used by integrations/social/realtime.py:25).  We fall
-# back to the legacy `crossbarhttp.Client` API only if the canonical
-# publisher is not installed.  Either path is OPTIONAL — if neither is
-# importable the module-load must NOT crash; this layer is dead-code in
-# flat mode where MessageBus uses LOCAL EventBus + PeerLink without HTTP.
-#
-# Regression 2026-04-26: a `.venv` with broken `crossbarhttp` (no
-# __init__.py, Client at .crossbarhttp.Client) made the previous
-# `crossbarhttp.Client(...)` module-level call raise AttributeError,
-# crashing the whole HARTOS import (Tier-1 dead → agent daemon dead →
-# admin dashboard empty).  Wrapping in try/except + using the canonical
-# crossbarhttp3 first kills that failure mode.
-_crossbar_publisher = None
-try:
-    from crossbarhttp3 import CrossbarHttpPublisher as _CrossbarPub
-except Exception:
-    _CrossbarPub = None
-try:
-    import crossbarhttp as _legacy_cb  # may be a broken stub
-except Exception:
-    _legacy_cb = None
+# The Crossbar HTTP publisher (the `client` below) is crossbarhttp3's Client,
+# built by core.wamp_url.publish_client, the one import of it (realtime.py's
+# HTTP fallback uses it too).  It is OPTIONAL: when it cannot be built the
+# module-load must NOT crash (regression 2026-04-26: a broken `crossbarhttp`
+# install crashed the whole HARTOS import); the bus's LOCAL, SSE and PeerLink
+# legs stay up.  `from crossbarhttp3 import ...` never worked (that
+# distribution installs as `crossbarhttp`), and the `crossbarhttp` it fell
+# back to was, on the desktop, Hevolve_Database's stub whose publish answered
+# {"ok": True} and sent nothing: publish_client refuses a stub, loudly.
 from PIL import Image
 import numpy as np
 # Cohere rerank - make optional to avoid pydantic v2 incompatibility with old langchain
@@ -2439,24 +2426,17 @@ except ImportError:  # cx_Freeze defence — never let realtime kill boot
 # HTTP bridge instead of POSTing at a router socket.  See core/wamp_url.py.
 _wamp_url = _resolve_wamp_publish()
 try:
-    if _CrossbarPub is not None:
-        client = _CrossbarPub(_wamp_url)
-    elif _legacy_cb is not None and hasattr(_legacy_cb, 'Client'):
-        client = _legacy_cb.Client(_wamp_url, timeout=2.0)
-    else:
-        # Legacy package may expose Client at .crossbarhttp.Client
-        # (broken namespace install).  Probe before giving up.
-        _nested = getattr(_legacy_cb, 'crossbarhttp', None) if _legacy_cb else None
-        client = _nested.Client(_wamp_url, timeout=2.0) if (_nested and hasattr(_nested, 'Client')) else None
+    # crossbarhttp3's Client (it raises on a failed post); a stub or a
+    # missing package is an ImportError naming what was found instead.
+    from core.wamp_url import publish_client as _publish_client
+    client = _publish_client(_wamp_url, timeout=2.0)
 except Exception as _cb_err:
     client = None
-    try:
-        import logging as _logging_cb_warn
-        _logging_cb_warn.getLogger(__name__).warning(
-            f"Crossbar HTTP publisher init skipped: {type(_cb_err).__name__}: {_cb_err} — "
-            f"MessageBus LOCAL+PEERLINK transports remain active.")
-    except Exception:
-        logging.getLogger(__name__).exception("<module>: swallowed Exception")
+    logging.getLogger(__name__).error(
+        "Crossbar HTTP publisher not available, so nothing is published to "
+        "Crossbar and a push handed to central's relay is reported as not "
+        "handed: %s: %s -- MessageBus LOCAL, SSE and PeerLink stay active",
+        type(_cb_err).__name__, _cb_err)
 
 # Create thread pool executor for async Crossbar publishing
 crossbar_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='crossbar_publish')
@@ -2475,9 +2455,15 @@ def _http_crossbar_publish(topic: str, payload: str, timeout: float = 2.0):
     under the client lock the publish already holds): one global flag let two
     workers both warn, and let one always-failing topic beside healthy ones
     flip it -- a warning and a "recovered" line per publish.
+
+    Returns True when the post succeeded, False when it did not or there is
+    no publisher: the bus counts the leg delivered only on True
+    (MessageBus._track_crossbar, which the transport's Future carries this
+    to), so a push handed to central's relay is reported as handed only when
+    it was posted.
     """
     if client is None:
-        return
+        return False
     error = None
     # The installed crossbarhttp3 distribution exposes crossbarhttp.Client.
     # Its timeout and signed-message sequence are mutable client state.
@@ -2512,6 +2498,7 @@ def _http_crossbar_publish(topic: str, payload: str, timeout: float = 2.0):
                         "sent; local/PeerLink delivery unaffected): %s: %s -- "
                         "repeats are logged at debug until it recovers",
                         topic, type(error).__name__, error)
+    return error is None
 
 
 # Inject HTTP transport into MessageBus (avoids Layer 2 importing Layer 3)
@@ -2519,6 +2506,7 @@ def _inject_http_transport():
     try:
         from core.peer_link.message_bus import get_message_bus
         bus = get_message_bus()
+        # The Future carries whether the post succeeded (_http_crossbar_publish).
         bus.set_http_transport(lambda t, p: crossbar_executor.submit(_http_crossbar_publish, t, p))
     except Exception:
         logging.getLogger(__name__).exception("_inject_http_transport: swallowed Exception")
@@ -2587,6 +2575,20 @@ def publish_async(topic, message, timeout=2.0, skip_crossbar=False):
             data = json.loads(message)
         except (json.JSONDecodeError, TypeError):
             data = {'raw': message}
+    # ONE id for the message on every leg: the bus and PeerLink, the SSE leg
+    # and the Crossbar HTTP leg below (a dict message is sent as itself).  A
+    # client drops a message it already has by this id, so two messages with
+    # the same words must carry two ids and one message one id.  The bus put
+    # its id on a copy only, so the Crossbar leg went without one, and with
+    # CREATE's shared fallback request id a phone that got only that leg hid
+    # a repeated reminder (RN review, 2026-11-23).  A payload that names
+    # itself keeps its own id.  A message given as a JSON string keeps its
+    # Crossbar bytes (the user's own topic goes byte-identical); its bus and
+    # SSE legs carry the id.  Local import: test_egress_one_rule exec's this
+    # function alone.
+    if isinstance(data, dict) and not data.get('msg_id'):
+        import uuid as _uuid_msg
+        data['msg_id'] = _uuid_msg.uuid4().hex
     # The user the PAYLOAD names, read before the bus leg below stamps the
     # topic suffix into it: the egress rule compares it with the owner of
     # the Crossbar URI (a payload naming nobody on a declared per-user URI
@@ -7107,11 +7109,24 @@ class CustomAgentExecutor(AgentExecutor):
         metadata = {'request_Id': req_id, 'prompt_id': prom_id}
         app.logger.info(
             f"before: memory object is not none and metadata is {metadata}, {return_only_outputs}")
+        # What is remembered is the words, never a <lang>/<sing>/<music> tag,
+        # by the same rule as _chat_reply (third review of 8314ae268: this
+        # path saved the tagged reply to memory and to the graph).  The
+        # caller still gets ``outputs`` as written, tags and all, to speak.
+        remembered = outputs
+        try:
+            from integrations.channels.media.tts_text_normalizer import (
+                words_without_media_tags)
+            if isinstance(outputs.get('output'), str):
+                remembered = {**outputs, 'output': words_without_media_tags(
+                    outputs['output'])}
+        except Exception as _wt_err:
+            app.logger.debug(f"prep_outputs: tags kept in memory: {_wt_err}")
         if self.memory is not None:
             app.logger.info(
                 f"memory object is not none and metadata is {metadata}")
             try:
-                self.memory.save_context(inputs, outputs, metadata=metadata)
+                self.memory.save_context(inputs, remembered, metadata=metadata)
                 # Force immediate flush so next request sees the buffer on disk
                 if hasattr(self.memory, 'chat_memory') and hasattr(self.memory.chat_memory, 'flush_sync'):
                     self.memory.chat_memory.flush_sync()
@@ -7128,7 +7143,7 @@ class CustomAgentExecutor(AgentExecutor):
                 graph = _get_or_create_graph(user_id, prom_id)
                 if graph:
                     user_input = inputs.get('input', '')
-                    ai_output = outputs.get('output', '')
+                    ai_output = remembered.get('output', '')
                     session_key = f"{user_id}_{prom_id}" if prom_id else str(user_id)
                     def _bg_register(g=graph, ui=user_input, ao=ai_output, sk=session_key):
                         try:
@@ -8513,6 +8528,15 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         f"in {language}.\n"
         if (language or '').lower() == 'english' else ''
     )
+    # Singing (owner 28 Nov 2026): a turn the person hears is told how to
+    # sing, whatever the agent was made for; a text turn is not.
+    try:
+        from integrations.channels.media.tts_text_normalizer import (
+            SING_TAG_INSTRUCTION)
+        _sing_line = (SING_TAG_INSTRUCTION
+                      if thread_local_data.get_turn_voice() else '')
+    except Exception:
+        _sing_line = ''
 
     prefix = f"""{_fast_identity}
         Answer questions accurately and respond as quickly as possible in {language}.
@@ -8526,6 +8550,7 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
 
         You can help with anything — answering questions, coding, research, teaching, creative writing, data analysis, building agents, brainstorming, and more.
         Your responses are conveyed via video with an avatar and text-to-speech.
+        {_sing_line}
 
         IMPORTANT: Always respond with valid JSON in a markdown code block with "action" and "action_input" fields.
 
@@ -8819,6 +8844,52 @@ def _own_build_input(config):
     return 'Continue building this agent from its saved plan.'
 
 
+def _stamp_agent_face(config, prompt_id, turn_avatar=None):
+    """Put the agent's avatar (its face and voice, core.teacher_avatar) on a
+    record a saver is about to write: the avatar the saving turn names, else
+    the one the record it replaces has.  The client names it on every
+    creation turn, as it does the goal tags (Nunba's create form: owner
+    28 Nov, "Create locally, sync up"), and GET /prompts lists it, so a face
+    agent opens in video and gets its idle face.  Only the client or the
+    record names a face: one in the model's config is dropped."""
+    from core.teacher_avatar import avatar_id_from
+    face = avatar_id_from(turn_avatar)
+    if face is None:
+        try:
+            with open(os.path.join(PROMPTS_DIR, f'{prompt_id}.json'),
+                      'r', encoding='utf-8') as f:
+                face = avatar_id_from((json.load(f) or {}).get('teacher_avatar_id'))
+        except (OSError, ValueError, AttributeError):
+            face = None
+    config.pop('teacher_avatar_id', None)
+    if face is not None:
+        config['teacher_avatar_id'] = face
+    return config
+
+
+def _stamp_agent_public(config, prompt_id, turn_public=None):
+    """Put the creator's public/private choice on a record a saver is about
+    to write: the choice the saving turn names (a bool), else the one the
+    record it replaces has; with neither, none is written and the agent is
+    public as before (GET /prompts/public, central's default).  Named on the
+    creation turns like the face (_stamp_agent_face; owner 28 Nov, "Bring it
+    back now").  Only the client or the record names it: one in the model's
+    config is dropped."""
+    choice = turn_public if isinstance(turn_public, bool) else None
+    if choice is None:
+        try:
+            with open(os.path.join(PROMPTS_DIR, f'{prompt_id}.json'),
+                      'r', encoding='utf-8') as f:
+                kept = (json.load(f) or {}).get('is_public')
+            choice = kept if isinstance(kept, bool) else None
+        except (OSError, ValueError, AttributeError):
+            choice = None
+    config.pop('is_public', None)
+    if choice is not None:
+        config['is_public'] = choice
+    return config
+
+
 def _unfinished_agent_label(config, prompt_id):
     """What a person is told an unfinished agent is called: its display name,
     quoted, when that is a name (core.agent_personality.is_a_name, the one
@@ -8855,14 +8926,27 @@ MAX_GATHER_TURNS = 12
 _gather_turn_counts = {}  # f'{user_id}_{prompt_id}' -> int
 # What the LAST reply of a gather session showed the person: the config
 # shown (what _config_review_text rendered), or None for the model's own
-# review_details, which is text.  Absent after any other reply (a question,
-# a request for the steps, a save), so a plain yes is read against what the
-# person just saw and nothing else: it builds the config shown, as shown,
-# without asking the model; the model's completed config is built when its
-# steps are the ones shown (#205).  Same keys and lifetime as the turn
-# counts.
+# review_details, which is text, or core.agent_tools.PLAN_TOO_LONG_REPLY
+# when the plan was too long to write (_plan_too_long), which waits for
+# their answer to the writer as a shown config does.  Absent after any other
+# reply (a question, a request for the steps, a save), so a plain yes is
+# read against what the person just saw and nothing else: it builds the
+# config shown, as shown, without asking the model; the model's completed
+# config is built when its steps are the ones shown (#205).  Same keys and
+# lifetime as the turn counts.
 _gather_reviews_shown = {}
 _NO_REVIEW_SHOWN = object()  # the mark's value when the session has none
+# How many gather replies in a row of a session could not be read: a late
+# salvage waits for the second, or the last turn.  LIVE 2026-11-23 (prompt_id
+# 346): one unreadable reply at turn 11 threw away ten answered questions.
+# Same keys and lifetime as the turn counts.
+_gather_failures = {}
+# The request each gather session began with, its first turn's text: what a
+# salvage keeps as the goal.  Kept per creation, not read from the plan
+# writer, which outlives its creation (review of 8871f98a4: a second creation
+# under one prompt_id read the first one's request).  Same keys and lifetime
+# as the turn counts.
+_gather_requests = {}
 
 # --- TTL-based cleanup for review_agents / conversation_agent (M2 fix) ---
 _AGENT_TTL = 3600  # 1 hour
@@ -8897,6 +8981,12 @@ def _cleanup_stale_agents():
     for tk in list(_gather_reviews_shown):
         if tk not in _agent_timestamps:
             _gather_reviews_shown.pop(tk, None)
+    for tk in list(_gather_failures):
+        if tk not in _agent_timestamps:
+            _gather_failures.pop(tk, None)
+    for tk in list(_gather_requests):
+        if tk not in _agent_timestamps:
+            _gather_requests.pop(tk, None)
 
 # Per-user locks to prevent race conditions when concurrent requests
 # for the same user modify review_agents / conversation_agent dicts.
@@ -8920,8 +9010,15 @@ _REVIEWER_NO_VERDICT = 'the reviewer answered no verdict'
 _REVIEWER_GAVE_NO_VERDICT = (_REVIEWER_UNREACHABLE, _REVIEWER_NO_VERDICT)
 
 
-def _review_proposed_plan(plan, max_rounds_remaining):
+def _review_proposed_plan(plan, max_rounds_remaining, task=None):
     """StatusVerifier-style auto-reviewer for HART OS autonomous flow.
+
+    ``task``, the description the plan was written for, is shown before the
+    plan, so a plan that dropped flows the task names is judged against it:
+    shown the plan alone, the reviewer approved a 7-flow plan of a 10-flow
+    task (2026-11-24, the merged speech agent).  On the node's own endpoint
+    (pooled_post, which the wire trim never sizes) the task is left out when
+    the request would not fit its slot whole (prompt_token_room).
 
     Single-shot call on the model the turn runs on (the expert on a goal
     turn), else the node's own endpoint (GPT_API).  Applies
@@ -8947,7 +9044,7 @@ def _review_proposed_plan(plan, max_rounds_remaining):
     """
     try:
         from core.port_registry import get_local_llm_url
-        review_prompt = (
+        _rules = (
             "You are HART OS StatusVerifier reviewing an agent plan.\n"
             "Quality gates:\n"
             "  1. Each step is ONE concrete tool call. A task fully satisfied by a\n"
@@ -8971,7 +9068,8 @@ def _review_proposed_plan(plan, max_rounds_remaining):
             "ast.literal_eval, regex, remote fix_json HTTP).  Do NOT report JSON\n"
             "formatting issues — focus on plan CONTENT quality only.  If you think\n"
             "you see a malformed brace, stray quote, or syntax error, assume it's\n"
-            "a serialization artifact and ignore it.\n\n"
+            "a serialization artifact and ignore it.\n\n")
+        _plan_part = (
             "Plan to review (JSON):\n"
             # Whole, never cut: a task that names its own flows keeps one
             # flow per named flow, and seven flows of nine real steps come
@@ -8986,6 +9084,12 @@ def _review_proposed_plan(plan, max_rounds_remaining):
             "  {\"status\":\"needs_refinement\",\"flow_name\":\"the flow to fix\",\"feedback\":\"specific fix needed\"} otherwise\n"
             "ASCII only.  No prose.  Start with { end with }."
         )
+        _task_part = ''
+        if isinstance(task, str) and task.strip():
+            _task_part = (
+                "The task this plan was written for (a plan that leaves out a "
+                "flow the task names does not pass):\n" + task.strip() + "\n\n")
+        review_prompt = _rules + _task_part + _plan_part
         # The turn's model when the turn names one (a goal turn on the
         # expert): the same list its autogen agents and get_llm run on,
         # which never names a provider that is refusing calls
@@ -9007,13 +9111,28 @@ def _review_proposed_plan(plan, max_rounds_remaining):
             # No turn model (a desktop turn): the node's own endpoint, as
             # before.
             # Reuse pooled_post that gather_info uses; same endpoint
+            _review_max = 256
+            if _task_part:
+                # Nothing trims a pooled_post request, so it has to fit the
+                # slot by itself.  The task goes whole or not at all: cut, it
+                # would name fewer flows than the plan must keep.
+                from core.llm_outbound_logger import prompt_token_room
+                from core.token_utils import count_tokens_for_messages
+                _room = prompt_token_room(_review_max)
+                _need = count_tokens_for_messages(
+                    [{'role': 'user', 'content': review_prompt}], LLM_MODEL_NAME)
+                if _need > _room:
+                    app.logger.warning(
+                        f'Plan review: the task does not fit beside the plan '
+                        f'({_need} of {_room} tokens); reviewed without it')
+                    review_prompt = _rules + _plan_part
             r = pooled_post(
                 GPT_API,
                 json={
                     'model': LLM_MODEL_NAME,
                     'messages': [{'role': 'user', 'content': review_prompt}],
                     'temperature': 0.0,
-                    'max_tokens': 256,
+                    'max_tokens': _review_max,
                 },
                 headers=LLM_AUTH_HEADERS,
                 timeout=60,
@@ -9262,9 +9381,11 @@ def _held_plan_turn(user_id, prompt_id, background, request_id=None):
                 f'{NOTHING_BUILT_RE_PLAN}'))
         app.logger.info(f'Plan {prompt_id} approved on its card; building the staged plan')
         return 'approved', approved
-    # "Later" on a client dismisses the ask everywhere, as its X does (owner
-    # 2026-11-04, Nunba AgentOverlay), so a dismissal drops the plan as a
-    # deny does.
+    # The X on a client's card dismisses the ask everywhere (Nunba
+    # AgentOverlay), so a dismissal drops the plan as a deny does.  "Later"
+    # reaches no server: it hides the card on the surface it was pressed on
+    # for 5 minutes (AgentOverlay ASK_LATER_MS, the Android app's LATER_MS),
+    # and the ask stays open here.
     if status == 'dismissed' or (status == 'answered' and decision == 'deny'):
         _end()
         app.logger.info(f'Plan {prompt_id} dropped on its card')
@@ -9358,7 +9479,6 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
     (helper.py:2025) and the same Qwen3-VL endpoint that gather_info
     uses handles the review verdict at zero marginal cost.
     """
-    from hartos.gather_agentdetails import gather_info
     # Background or a person's own turn is the turn's request id's to say
     # (dispatch.is_genuine_user_request, mirrored by core.chat_client
     # .is_user_turn), not the caller's flag: Nunba sends 'autonomous' on a
@@ -9384,8 +9504,13 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
         return _held[1]
     _resumed = _held is not None
     response = (_held[1] if _resumed
-                else gather_info(user_id, description, prompt_id, autonomous=True,
-                                 goal_tags=_goal_tags))
+                else _whole_gather_reply(user_id, description, prompt_id,
+                                         autonomous=True, goal_tags=_goal_tags)[0])
+    from core.agent_tools import PLAN_TOO_LONG_REPLY
+    if response == PLAN_TOO_LONG_REPLY:
+        # Cut off twice at the writer's output limit: nothing is saved, and
+        # the turn answers the failed-turn sentence that says so.
+        return _plan_too_long(user_id, prompt_id)
 
     # Auto-review + refinement loop (no human in path)
     review_rounds = 0
@@ -9476,7 +9601,7 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                 _stage_review_round(parsed, prompt_id, review_rounds)
 
                 verdict, feedback = _review_proposed_plan(
-                    parsed, MAX_REVIEW_ROUNDS - review_rounds)
+                    parsed, MAX_REVIEW_ROUNDS - review_rounds, task=description)
 
                 if verdict == 'approved':
                     # The plan the reviewer approved is the one saved.
@@ -9512,9 +9637,9 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                         _ask = (f'{feedback}\n\nThe plan to refine (JSON): '
                                 + json.dumps(parsed, separators=(',', ':')))
                     try:
-                        refined = gather_info(user_id, _ask,
-                                              prompt_id, autonomous=True,
-                                              goal_tags=_goal_tags)
+                        refined = _whole_gather_reply(user_id, _ask,
+                                                      prompt_id, autonomous=True,
+                                                      goal_tags=_goal_tags)[0]
                         _failed = refined if is_user_facing_error(refined) else None
                     except Exception as e:
                         _failed = str(e)
@@ -9608,6 +9733,8 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                 parsed = _built
                 parsed['prompt_id'] = prompt_id
                 parsed['creator_user_id'] = user_id
+                _stamp_agent_face(parsed, prompt_id)
+                _stamp_agent_public(parsed, prompt_id)
                 name = os.path.join(PROMPTS_DIR, f'{prompt_id}.json')
                 with open(name, 'w') as f:
                     json.dump(parsed, f)
@@ -9623,6 +9750,9 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                             'name': parsed.get('name', ''),
                             'is_active': True,
                             'image_url': parsed.get('image_url', ''),
+                            # the creator's choice, when the record has one
+                            **({'is_public': parsed['is_public']}
+                               if isinstance(parsed.get('is_public'), bool) else {}),
                         }]},
                         timeout=5)
                 except Exception as e:
@@ -9654,6 +9784,8 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                 parsed = _built
                 parsed['prompt_id'] = prompt_id
                 parsed['creator_user_id'] = user_id
+                _stamp_agent_face(parsed, prompt_id)
+                _stamp_agent_public(parsed, prompt_id)
                 name = os.path.join(PROMPTS_DIR, f'{prompt_id}.json')
                 with open(name, 'w') as f:
                     json.dump(parsed, f)
@@ -9668,6 +9800,9 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                             'name': parsed.get('name', ''),
                             'is_active': True,
                             'image_url': parsed.get('image_url', ''),
+                            # the creator's choice, when the record has one
+                            **({'is_public': parsed['is_public']}
+                               if isinstance(parsed.get('is_public'), bool) else {}),
                         }]},
                         timeout=5)
                 except Exception as e:
@@ -9684,6 +9819,9 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
             app.logger.info(f'Autonomous gather_info for {prompt_id}: held for '
                             f'another turn of its writer; nothing saved')
             return response
+        # A plan cut off twice at the writer's output limit says so.
+        if response == PLAN_TOO_LONG_REPLY:
+            return _plan_too_long(user_id, prompt_id)
         # A failed model answer is not asked again in this turn: 'proceed'
         # only spends another call on a model that just refused (central
         # 2026-11-20, goal 5ba50f98: five more 429s in 8 s).
@@ -9695,8 +9833,8 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                 f"the planner's model did not answer; {NOTHING_BUILT_RE_PLAN}"))
 
         # Not complete yet — send auto-continue
-        response = gather_info(user_id, 'proceed', prompt_id, autonomous=True,
-                               goal_tags=_goal_tags)
+        response = _whole_gather_reply(user_id, 'proceed', prompt_id,
+                                       autonomous=True, goal_tags=_goal_tags)[0]
         iteration += 1
 
     # No plan the one judge accepts (_buildable_completed_config): nothing is
@@ -9849,6 +9987,15 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
     # core.llm_outbound_logger.strip_elided_pointers).
     from core.llm_outbound_logger import strip_elided_pointers
     response_text = strip_elided_pointers(response_text)
+    # A held turn's marker ("Held for another turn:") is for the readers
+    # that hold the turn, never for the person: a person's reply is read,
+    # spoken and mirrored without it.  A background turn's reply keeps it:
+    # the daemon and the hive worker read the hold in this reply
+    # (dispatch._turn_failure, worker_loop), and no person reads that one.
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    if is_genuine_user_request(request_id):
+        from core.agent_tools import held_reply_as_the_person_reads_it
+        response_text = held_reply_as_the_person_reads_it(response_text)
     # Where this reply came from (local | hive | cloud): ONE rule, named once
     # per reply, on the /chat JSON below, HARTOS's own reply API (Nunba's
     # route rebuilds its reply and still writes its own 'local' there, its
@@ -9900,49 +10047,41 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
         # behavior.  Callers with no request context (the speculative
         # expert publish calls _tts_synthesize_and_publish directly,
         # below this gate) are untouched.
-        _tts_wanted = True
-        _avatar_id = None
+        # Whether and how the reply is spoken: the turn's ONE voicing
+        # decision, crossbar_publish.turn_voice, the rule the agent's sends
+        # during the turn were spoken by too (owner 2026-11-24, per-send
+        # voice).  It holds the rules that lived here: an explicit
+        # media_mode 'text' is not spoken (#731); a background goal turn
+        # ('daemon_<goal>') is not spoken, its audio would go to the agent's
+        # own user id, which no client holds (measured 2026-09-30..10-01: 37
+        # syntheses, all targeted=0), while an empty id keeps speaking; and
+        # the avatar the reply is spoken as (core/teacher_avatar.py: its
+        # voice belongs to the avatar id, never to the agent).
+        _body = {}
         try:
             # Local import: _chat_reply's source is exec'd in an isolated
             # namespace by test_consent_fanout_p2, where module globals
             # (including the flask request proxy) do not exist.
             from flask import request as _req
             _body = _req.get_json(silent=True) or {}
-            _mm = _body.get('media_mode')
-            if _mm == 'text':
-                _tts_wanted = False
-                app.logger.info(
-                    '_chat_reply: TTS suppressed (media_mode=text) for '
-                    f'request_id={request_id}')
-            # The avatar this reply is spoken as.  Its voice belongs to the
-            # avatar id, like its image (core/teacher_avatar.py), never to the
-            # agent: one avatar fronts many agents, and one agent can speak as
-            # several avatars.  Absent -> the engine's default voice.
-            try:
-                from core.teacher_avatar import avatar_id_from
-                _avatar_id = avatar_id_from(_body.get('teacher_avatar_id'))
-            except Exception as _ae:
-                app.logger.debug(f"_chat_reply: avatar id unread: {_ae}")
         except RuntimeError:
             pass  # outside a request — keep speaking, as before
-        # A background goal turn ('daemon_<goal>' request id) has no listener:
-        # its audio is published to the agent's own user id, which no client
-        # holds.  Measured 2026-09-30..10-01: 37 syntheses, all targeted=0,
-        # each ~30 s of the same Piper engine a real reply needs.  Only a
-        # NON-EMPTY id that is not a genuine user's is silenced; an empty id
-        # keeps speaking (callers that predate request ids), so the one
-        # discriminator is dispatch.is_genuine_user_request, never a prefix
-        # test here.
+        _voice = {}
         try:
-            from integrations.agent_engine.dispatch import (
-                is_genuine_user_request as _is_user_rid)
-            if request_id and not _is_user_rid(request_id):
-                _tts_wanted = False
-                app.logger.info(
-                    '_chat_reply: TTS suppressed (background turn) for '
-                    f'request_id={request_id}')
-        except Exception as _dm_err:
-            app.logger.debug(f"_chat_reply: daemon-turn gate skipped: {_dm_err}")
+            from core.peer_link.crossbar_publish import turn_voice
+            _voice = turn_voice(_body, request_id)
+        except Exception as _tv_err:
+            app.logger.debug(f"_chat_reply: voicing decision unread: {_tv_err}")
+        _tts_wanted = _voice is not None
+        if not _tts_wanted:
+            app.logger.info(
+                '_chat_reply: TTS suppressed ('
+                + ('media_mode=text' if _body.get('media_mode') == 'text'
+                   else 'background turn')
+                + f') for request_id={request_id}')
+        _voice = _voice or {}
+        _avatar_id = _voice.get('avatar_id')
+        _mm = _body.get('media_mode')
         # preferred_lang resolution must match the chat entry path:
         # body/kwarg → canonical persisted reader → 'en'.  Bare
         # 'en' default forced English Piper on Tamil replies.  Resolved
@@ -9960,7 +10099,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
         if _tts_wanted:
             try:
                 _tts_synthesize_and_publish(_spoken_text, user_id, request_id,
-                                            language=_lang, avatar_id=_avatar_id)
+                                            language=_lang, avatar_id=_avatar_id,
+                                            media_mode=_mm)
             except Exception as e:
                 # Never let a TTS failure block delivery of the text reply.
                 app.logger.debug(f"_chat_reply: TTS dispatch skipped: {e}")
@@ -9971,6 +10111,18 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
         # reply goes through. The user prompt comes via the 'user_prompt' kwarg
         # from callers that have it (most /chat paths do).
         _prompt = payload.pop('user_prompt', '')
+        # What is remembered is the words, never a <lang>/<sing>/<music> tag:
+        # a remembered tag comes back in a later prompt and is shown or said
+        # there (speech design review 1, MUST 1; review of 88446fbd3).
+        _remembered = response_text
+        try:
+            from integrations.channels.media.tts_text_normalizer import (
+                words_without_media_tags)
+            _remembered = words_without_media_tags(response_text)
+        except Exception as _wt_err:
+            app.logger.debug(f"_chat_reply: tags kept in memory: {_wt_err}")
+        # Guarded by the reply as written: the person's own words are saved
+        # even when the reply is only a <music> element and no word is left.
         try:
             if _prompt and response_text:
                 _mem = get_memory(user_id=user_id)
@@ -9978,7 +10130,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                     from langchain_classic.schema.messages import HumanMessage, AIMessage
                     _mem.save_context(
                         {'input': _prompt},
-                        {'output': response_text[:500]},
+                        {'output': _remembered[:500]},
                     )
         except Exception as _mem_err:
             app.logger.debug(f"_chat_reply: memory save skipped: {_mem_err}")
@@ -10002,16 +10154,28 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                         _sk = (f"{user_id}_{_prom_id}" if _prom_id
                                else str(user_id))
                         def _bg_reg(g=_graph, ui=_prompt,
-                                    ao=response_text, sk=_sk):
+                                    ao=_remembered, sk=_sk):
                             try:
                                 g.register_conversation('user', ui, sk)
-                                g.register_conversation('langchain', ao, sk)
+                                if ao:
+                                    g.register_conversation('langchain', ao, sk)
                             except Exception:
                                 logging.getLogger(__name__).exception(
                                     '_chat_reply graph register: swallowed')
                         threading.Thread(target=_bg_reg, daemon=True).start()
         except Exception as _gr_err:
             app.logger.debug(f"_chat_reply: graph register skipped: {_gr_err}")
+
+        # What the person READS (the mirror and the JSON 'response') carries
+        # the words, never a <sing>/<music>/<lang> tag; the speech above
+        # keeps them (owner 28 Nov 2026, singing; review 1, 2a).  After
+        # the speech on purpose: a reply that is only <music> is still voiced.
+        try:
+            from integrations.channels.media.tts_text_normalizer import (
+                words_without_media_tags)
+            response_text = words_without_media_tags(response_text)
+        except Exception as _wt_err:
+            app.logger.debug(f"_chat_reply: tags not taken out: {_wt_err}")
 
         # U1-U8 cross-device mirroring (task #389): submit persist + WAMP
         # publish for both sides of the turn to the chat_messages
@@ -10076,6 +10240,20 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             app.logger.debug(
                 f"_chat_reply: chat-sync mirror skipped: {_chat_sync_err}")
 
+    # The persona of this turn's person in this agent, so their screen names
+    # it beside the agent's name (owner 2026-11-25; design_1125 B): the one
+    # reader the pushed messages and the question cards use too
+    # (core.flow_progress.persona_of).  The agent is the payload's prompt_id,
+    # else the /chat body's.  None placed, no key.
+    from flask import has_request_context as _persona_hrc
+    from flask import request as _persona_req
+    from core.flow_progress import persona_of
+    _persona_pid = payload.get('prompt_id') or (
+        (_persona_req.get_json(silent=True) or {}).get('prompt_id')
+        if _persona_hrc() else None)
+    _persona = persona_of(user_id, _persona_pid)
+    if _persona:
+        payload['persona'] = _persona
     payload['served_by'] = _served_by
     payload['response'] = response_text
     return jsonify(payload)
@@ -10103,9 +10281,16 @@ def _offer_voice_clone_setup(language):
         app.logger.debug(f"TTS: voice-clone setup offer skipped: {e}")
 
 
-def _speak_in_voice(text, language, voice):
+def _speak_in_voice(text, language, voice, realtime=False):
     """Speak ``text`` in the recorded ``voice``; returns the audio path, or
     None for the default voice.
+
+    ``realtime``: someone is waiting for this reply.  The router then speaks
+    it only with a cloning engine already running (TTSRouter.synthesize
+    running_only), or from memory if this recording said it before; with
+    none running it brings one up for the turns after it and this returns
+    None, the default voice now -- with no setup offer, since a cloner is
+    installed (owner 2026-11-26).  False: the router brings one up on demand.
 
     Cloning from a reference is the canonical synth entry's job:
     TTSRouter.synthesize requires a cloning engine when it is given a voice
@@ -10136,9 +10321,15 @@ def _speak_in_voice(text, language, voice):
         with timed_stage('tts.synthesize_voiced', logger=app.logger,
                          warn_over_ms=3000, chars=len(text), lang=language):
             result = get_tts_router().synthesize(
-                text, language=language, voice=voice, source='chat_response')
+                text, language=language, voice=voice, source='chat_response',
+                running_only=realtime)
     except Exception as e:
         app.logger.warning(f"TTS: voiced synthesis failed ({e}); default voice")
+        return None
+    if getattr(result, 'warming', ''):
+        # the router's own words: which engine is coming up, or why none is (review rv_tts N5)
+        app.logger.info(f"TTS: no cloning engine running for {language!r}: "
+                        f"{result.error}; default voice now")
         return None
     if result.error or not result.path or not os.path.isfile(result.path):
         app.logger.info(f"TTS: voiced synthesis gave no audio "
@@ -10159,7 +10350,8 @@ def _speak_in_voice(text, language, voice):
 
 
 def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
-                                avatar_id=None):
+                                avatar_id=None, media_mode=None, realtime=True,
+                                llm_rewrite=True):
     """Fire-and-forget: synthesize TTS, push audio via WAMP.
 
     Same pattern as chatbot_pipeline/chatbot.py:
@@ -10180,6 +10372,20 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
     canonical synth entry, TTSRouter.synthesize, which clones from it (see
     _speak_in_voice).  None, an avatar with no voice, or a voice no engine
     here can clone keeps synthesize_text's default voice.
+    ``media_mode`` is the turn's ('video' / 'audio' / 'text'): on a video
+    turn the bundle also carries the avatar's live talking-face stream
+    (integrations/service_tools/avatarforcing_tool.add_live_avatar).
+    ``realtime`` (a chat reply: someone is waiting for it, a blocking/sync
+    action): the avatar's voice is used only when a cloning engine for the
+    language is already running (TTSRouter.synthesize running_only); otherwise
+    the engine that serves speaks now and the router brings a cloner up off
+    the reply's path, owner 2026-11-26.  An asynchronous caller that can wait
+    passes ``realtime=False`` and gets the cloned voice, brought up on demand.
+    ``llm_rewrite`` False: the text is spoken without the model rewriting it
+    for speech first (normalize_for_tts use_llm), for an agent's mid-turn
+    send (crossbar_publish._speak_send), which is spoken while the turn is
+    still running on the one local model; the rule-based normalisation
+    still runs.
     """
     if not text or not text.strip():
         app.logger.debug("TTS: skipped (empty text)")
@@ -10232,7 +10438,13 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # A voiced utterance goes through the canonical synth entry, which
             # cuts and normalizes the text itself (source='chat_response'), so
             # the reply goes in as written.  None -> the default voice below.
-            audio_path = _speak_in_voice(text, language, _voice)
+            # A realtime reply never waits for a cloning engine to start: the
+            # router speaks it in the recorded voice only with one already
+            # running (or from memory), and otherwise brings one up for the
+            # turns after it while the engine that serves speaks this reply
+            # (TTSRouter.synthesize running_only).  Languages no cloner speaks
+            # keep the engine that serves them.
+            audio_path = _speak_in_voice(text, language, _voice, realtime=realtime)
 
             # ── Converge on the ONE normalizer (task #10 / 3.5) ──
             # The stripping above removes artifacts TTS cannot SAY. It does
@@ -10284,7 +10496,7 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                         normalize_for_tts,
                     )
                     _urgency = SOURCE_URGENCY.get(CHAT_REPLY_SOURCE, 'normal')
-                    _use_llm = llm_rewrite_allowed(_urgency)
+                    _use_llm = bool(llm_rewrite) and llm_rewrite_allowed(_urgency)
                     with timed_stage('tts.normalize', logger=app.logger,
                                      warn_over_ms=1500, use_llm=_use_llm,
                                      chars=len(_clean), lang=language):
@@ -10335,17 +10547,24 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 # its device link and has no origin to resolve a path
                 # against, while the SPA keeps the relative url (its own
                 # origin is the loopback the LAN gate trusts).
+                _phone_base = _ext_url
                 try:
                     from core.port_registry import get_advertisable_base_url
+                    if not _ext_url:
+                        _phone_base = get_advertisable_base_url().rstrip("/")
                     _phone_audio_url = (audio_url if _ext_url
-                                        else f'{get_advertisable_base_url().rstrip("/")}{audio_url}')
+                                        else f'{_phone_base}{audio_url}')
                 except Exception as e:
                     app.logger.warning(
                         f"TTS async: no advertisable base url for the phone's "
                         f"bundle ({e}); sending {audio_url} as is")
                     _phone_audio_url = audio_url
+                # The page types this text out: the words, cut after the
+                # tags are gone, never half a tag (review 1, 2d/2e).
+                from integrations.channels.media.tts_text_normalizer import (
+                    words_without_media_tags)
                 _tts_payload = {
-                    'text': [text[:200]],
+                    'text': [words_without_media_tags(text)[:200]],
                     'generated_audio_url': audio_url,
                     'request_id': str(request_id),
                     'action': 'TTS',
@@ -10357,6 +10576,17 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                         'priority': 0,
                     },
                 }
+                # A video turn of an avatar with a face: the same bundle also
+                # carries the live talking-avatar stream of this audio
+                # (avatarforcing_tool.add_live_avatar); otherwise it is heard.
+                try:
+                    from integrations.service_tools.avatarforcing_tool import add_live_avatar
+                    add_live_avatar(
+                        _tts_payload, audio_path=audio_path, avatar_id=avatar_id,
+                        media_mode=media_mode, user_id=user_id,
+                        phone_base=_phone_base, page_base=_ext_url)
+                except Exception as _ave:
+                    app.logger.warning(f"TTS async: live avatar skipped: {_ave}")
                 publish_async(f'com.hertzai.pupit.{user_id}', json.dumps(_tts_payload))
                 # Also push via SSE directly — publish_async → MessageBus/WAMP doesn't
                 # reach SSE clients, so the unified helper fans out to the Nunba
@@ -10578,6 +10808,66 @@ _BUILDABLE_REASK = (
     'again as one JSON object with "status": "completed" and the steps the '
     'person confirmed, each step as its own string in "actions".')
 
+#: What the gather model is told on a creation's last turn, and once before a
+#: failed creation is saved as a stub: write the config of the conversation.
+_WRAP_UP_PROMPT = (
+    'Please finalize and return the completed agent configuration NOW with '
+    'status="completed". Use reasonable defaults for any missing fields. '
+    'Return the full JSON immediately.')
+
+
+def _whole_gather_reply(user_id, message, prompt_id, **kwargs):
+    """gather_info's reply to ``message``, never a plan cut off at the
+    writer's output limit, and whether it answers the wrap-up instead.
+
+    A cut reply is a failed call: the writer keeps none of its text and
+    answers core.agent_tools.PLAN_TOO_LONG_REPLY
+    (gather_agentdetails.get_agent_response).  The writer is asked once more,
+    with the wrap-up, the one re-ask #205 makes; a second cut comes back as
+    PLAN_TOO_LONG_REPLY, which each caller tells the person, saving nothing
+    (_plan_too_long).  LIVE 2026-11-24 (the merged speech agent, 10 flows):
+    the cut plan was repaired into valid JSON and saved with flows missing.
+
+    Returns (reply, rewritten): ``rewritten`` is True when the reply is the
+    writer's answer to the wrap-up, not to ``message``.  A config written so
+    answers no review the person saw, so a person's creation shows it before
+    it is built (#205).  Review of b04d90935: after a change to the writer's
+    own review, its new review was cut, the "finalize NOW" config was saved
+    and the agent went to Review Mode unseen."""
+    from hartos.gather_agentdetails import gather_info
+    from core.agent_tools import PLAN_TOO_LONG_REPLY
+    reply = gather_info(user_id, message, prompt_id, **kwargs)
+    if reply != PLAN_TOO_LONG_REPLY:
+        return reply, False
+    app.logger.warning(
+        f'[GATHER] the plan writer of {prompt_id} was cut off at its '
+        f'output limit - asking it once more to write the whole config')
+    return gather_info(user_id, _WRAP_UP_PROMPT, prompt_id, **kwargs), True
+
+
+def _plan_too_long(user_id, prompt_id, turn_key=None):
+    """The turn's answer when the plan writer was cut off twice at its
+    output limit (_whole_gather_reply): core.agent_tools.PLAN_TOO_LONG_REPLY,
+    a failed turn by its prefix, which says nothing was saved and asks for
+    fewer flows or shorter steps.  Nothing is saved, not even a salvage's
+    stub.
+
+    A person's creation (``turn_key``) records it and marks it as what the
+    person saw last (_gather_reviews_shown), so their next words reach the
+    writer as they wrote them, past the turn limit too: the wrap-up would
+    only be cut again.  Review of b04d90935: at turn 12 and after, every turn
+    was the wrap-up, cut twice, the same refusal, and "ask for fewer flows"
+    could never reach the writer."""
+    from core.agent_tools import PLAN_TOO_LONG_REPLY
+    app.logger.warning(f'[GATHER] the plan of {prompt_id} was cut off twice at '
+                       f"the writer's output limit - nothing saved")
+    if turn_key is not None:
+        _gather_reviews_shown[turn_key] = PLAN_TOO_LONG_REPLY
+        _record_lifecycle('Creation Mode', user_id, prompt_id,
+                          'The plan was too long to write in one reply - '
+                          'nothing saved')
+    return PLAN_TOO_LONG_REPLY
+
 
 def _parse_plan_reply(text):
     """A gather_info reply, parsed: the one parse every gather site uses.
@@ -10611,9 +10901,17 @@ def _read_gather_config(response, prompt_id):
 
     Moved out of chat() unchanged, so the model's second answer (#205) is read
     the same way as its first."""
-    # Detect context-exceeded errors before parsing
-    if 'Context size has been exceeded' in response:
+    # Detect context-exceeded errors before parsing: in the reply's text, or
+    # raised by the model, which the writer answers with CONTEXT_FULL_REPLY
+    # (review of 7112a12f7: raised, it was the snag sentence, never fatal).
+    from core.agent_tools import CONTEXT_FULL_REPLY, PLAN_TOO_LONG_REPLY
+    if ('Context size has been exceeded' in response
+            or response.strip() == CONTEXT_FULL_REPLY):
         raise ValueError('LLM context size exceeded — cannot parse gather_info response')
+    if response.strip() == PLAN_TOO_LONG_REPLY:
+        # A plan cut off at the writer's output limit is never read as one
+        # (_whole_gather_reply).
+        raise ValueError('the plan writer was cut off at its output limit')
 
     try:
         new_res = _parse_plan_reply(response)
@@ -10751,6 +11049,368 @@ def _is_plain_yes(text):
     return ' '.join(str(text or '').split()).rstrip('.!').lower() == 'yes'
 
 
+#: The turn registry's group of a /chat conversation (hartos.helper
+#: .admit_turn): one key per person and agent, for every phase (interview,
+#: build, use), so one turn at a time runs it, whichever phase it is in.
+_CHAT_TURN_GROUP = 'chat'
+#: Headers a kept request's replay does not carry: the transport's own.  Host
+#: is carried: on a socket bind with no peer address the caller is local only
+#: by its Host (core.auth_local._is_local_request), review rv_303 round 2.
+_NOT_REPLAYED_HEADERS = frozenset({'content-length', 'content-type',
+                                   'connection', 'transfer-encoding'})
+#: What the page shows under a final the open mic heard while the agent was
+#: answering an earlier message, kept because the agent had asked something.
+_KEPT_FINAL_REASON = 'heard while answering; answered next'
+#: Where a /chat request keeps the conversation it was admitted to (_admit_
+#: chat_turn), released with that request (_leave_the_admitted_chat_turn).
+#: On the request's own environ, not on g: a /chat run in-process inside
+#: another on the same thread pushes its own request onto the shared app
+#: context, so a mark on g would be released by whichever request ended
+#: first (review rv_303 round 5, R5-1).
+_ADMITTED_CHAT_TURN = 'hartos.admitted_chat_turn'
+
+
+def _kept_request(data, request_id, words, *, open_mic=False, heard=False):
+    """A request kept for a conversation's next turn (_read_kept_messages):
+    its body, its id, its words, the headers its replay carries, where it
+    came from, and for a final the open mic heard, whether it was recorded
+    heard.
+
+    The headers (Host, X-Forwarded-For, the credential) and ``remote_addr``
+    are what the API gate judged the request by, so the replay meets the
+    gate exactly as the request did and is verified again, revocation and
+    all; nothing it decided then is carried past it (review rv_303 MUST-4
+    and round 3)."""
+    return {'body': dict(data), 'request_id': request_id, 'words': words,
+            'open_mic': open_mic, 'heard': heard,
+            'remote_addr': request.remote_addr,
+            'headers': {k: v for k, v in request.headers.items()
+                        if k.lower() not in _NOT_REPLAYED_HEADERS}}
+
+
+def _replay_chat(body, headers, remote_addr=None):
+    """/chat once more in this process for kept words, as (status, json):
+    through the same gate, view, door and teardown, with the first kept
+    request's headers and its own address (``remote_addr``; a bare request
+    context has none), as _phone_turn_here replays a phone's turn.  So the
+    gate meets the replay as it met the request and verifies it again: the
+    same person on the same lane, and a phone revoked or a token expired
+    while the words waited is refused (review rv_303 round 3).  A failure
+    inside the view ends as the server ends it, a logged 500, not an
+    exception out of the waiting turn.  No teardown on ``app`` reads the
+    exception (the two below chat() ignore it), so the handled one is not
+    passed on."""
+    with app.test_request_context('/chat', method='POST', json=body, headers=headers,
+                                  environ_base={'REMOTE_ADDR': remote_addr or ''}):
+        try:
+            answer = app.make_response(app.full_dispatch_request())
+        except Exception as e:
+            answer = app.handle_exception(e)
+        return answer.status_code, (answer.get_json(silent=True) or {})
+
+
+def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
+    """The door of a /chat turn of an agent conversation: None when the turn
+    runs (its mark leaves with its request, _an_admitted_turn_ends_with_its_
+    request), else this request's whole answer.
+
+    One turn at a time per conversation, its person first (hartos.helper
+    .admit_turn; turn_exclusive v2, #288).  Owner 2026-11-26, on "This
+    conversation is still answering an earlier message, so this message was
+    not read. Please send the same message again": "it shd be automatically
+    associated and understood in n context".  So a person's message that
+    finds the conversation busy is kept: answered at once with what happens
+    to it (held_for_another_turn_reply(kept=True)), its files bound to the
+    agent now, and read with every other message kept meanwhile in ONE turn
+    once the conversation is free (_read_kept_messages).  Background work
+    finding a person's turn running or waiting is held, and its dispatcher
+    retries it.
+
+    A final the page's open mic heard while the conversation is busy (#303,
+    hartos-91's review): kept only when the agent has a question open to the
+    person (addressee.open_question: the child's "ball" after "Say ball"),
+    and judged when its turn runs, by the patient judge, so a "no" leaves it
+    heard and a missing verdict still reads it; with no question open it is recorded
+    heard now and judged once when the conversation is free, so TV and room
+    talk never become a turn on a guess.  Either way the page shows it
+    heard, and any answer comes as the agent's message."""
+    if not user_id or prompt_id in (None, '', 0, '0'):
+        return None
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    from hartos.helper import admit_turn
+    from core.agent_tools import held_for_another_turn_reply
+    user_prompt = f'{user_id}_{prompt_id}'
+    person = is_genuine_user_request(request_id)
+    open_mic = bool(data.get('open_mic'))
+    asked = None
+    if person and open_mic:
+        from integrations.audio.addressee import open_question
+        asked = open_question(user_id, prompt_id) is not None
+    kept = _kept_request(data, request_id, prompt_text, open_mic=open_mic,
+                         heard=open_mic and not asked)
+    verdict = admit_turn(user_prompt, _CHAT_TURN_GROUP, person=person, kept=kept,
+                         run_kept=lambda requests, overdue=False: _read_kept_messages(
+                             user_id, prompt_id, requests, overdue=overdue),
+                         still_waiting=lambda requests: _say_the_kept_messages_wait(
+                             user_id, prompt_id, requests))
+    if verdict == 'run':
+        request.environ[_ADMITTED_CHAT_TURN] = user_prompt
+        return None
+    if open_mic:
+        # A final the open mic heard: the person spoke and sent nothing, so
+        # it is never answered "send the same message again".  Kept under an
+        # open question, it waits for its turn; otherwise (no question, or
+        # held because no waiting turn could start, review rv_303) it is
+        # recorded heard, as room talk is.
+        kept_asked = verdict == 'kept' and asked
+        reason = _KEPT_FINAL_REASON if kept_asked else 'heard while answering'
+        if not kept_asked:
+            from integrations.audio.addressee import record_heard
+            try:
+                record_heard(user_id, prompt_text, prompt_id=prompt_id,
+                             request_id=request_id)
+            except Exception as _heard_err:  # noqa: BLE001
+                logger.warning(f"open-mic turn not recorded (request_id={request_id}): "
+                               f"{_heard_err}")
+        logger.info(f"open-mic turn heard while the conversation is busy, "
+                    f"{verdict} (request_id={request_id}, asked={asked})")
+        return jsonify({'text': '', 'response': '', 'addressed': False,
+                        'not_addressed': True, 'kept': verdict == 'kept',
+                        'reason': reason, 'request_id': request_id}), 200
+    if verdict == 'kept' and data.get('attachments'):
+        # Its files are the agent's now, so the turn that reads this message
+        # finds them (get_user_uploaded_file): bound as the turn would bind
+        # them, under this request.
+        from core.chat_attachments import bind_inbound, parse_inbound
+        bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
+    return _chat_reply(user_id, request_id,
+                       held_for_another_turn_reply(kept=verdict == 'kept'),
+                       intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
+                       history_request_id=[], prompt_id=prompt_id)
+
+
+def _kept_final_is_for_the_agent(user_id, prompt_id, one):
+    """Whether a final the open mic heard while the conversation was busy
+    joins the turn that reads the kept messages, judged now that it runs
+    (hartos-91's review of #303): one kept because the agent asked joins
+    unless the judge says it is room talk (then it is recorded heard); one
+    recorded heard joins only on a verdict that it was meant for the agent,
+    answered late.
+
+    The judge's model call goes under the final's own request id, as a
+    person's call, never as daemon work: on the waiter thread no id is bound,
+    and the llama scheduler would queue it up to 120 s, pre-empt it, and the
+    "unknown" that follows admits room talk under an open question (review
+    rv_303 MUST-2; chat() binds its id first for the same reason)."""
+    from integrations.audio.addressee import decide_open_mic_turn, record_heard
+    words = str(one.get('words') or '')
+    bound = thread_local_data.get_request_id()
+    thread_local_data.set_request_id(request_id=one.get('request_id'))
+    try:
+        respond, signals, _reason = decide_open_mic_turn(
+            user_id, prompt_id, words, heard_already=bool(one.get('heard')))
+    finally:
+        thread_local_data.set_request_id(request_id=bound)
+    if one.get('heard'):
+        respond = respond and 'judge=yes' in signals
+    elif not respond:
+        try:
+            record_heard(user_id, words, prompt_id=prompt_id,
+                         request_id=one.get('request_id'))
+        except Exception as _heard_err:  # noqa: BLE001
+            logger.warning(f"open-mic turn not recorded "
+                           f"(request_id={one.get('request_id')}): {_heard_err}")
+    logger.info(f"kept open-mic turn judged {'addressed' if respond else 'not addressed'} "
+                f"as its turn runs (request_id={one.get('request_id')}, "
+                f"signals={signals})")
+    return respond
+
+
+def _say_the_kept_messages_wait(user_id, prompt_id, kept):
+    """The one line the person gets when the turn their kept messages wait
+    for is still running at the age a person's turn is waited on (hartos
+    .helper._run_the_waiting_turn; review rv_303 round 2 S1): plain, and
+    promising no "now", since that turn is still working and its answer
+    comes first.  Only for messages the person sent the agent: room talk
+    the open mic recorded as heard waits without a word."""
+    sent = [one for one in kept if not one.get('heard')]
+    if not sent:
+        return
+    from core.agent_tools import still_answering_an_earlier_message_reply
+    from core.peer_link.crossbar_publish import publish_agent_message
+    if not publish_agent_message(text=still_answering_an_earlier_message_reply(),
+                                 user_id=str(user_id),
+                                 request_id=sent[-1]['request_id'], prompt_id=prompt_id):
+        logger.warning(f'kept messages of {user_id}_{prompt_id}: the line that '
+                       f'the earlier answer is still going could not be published')
+
+
+def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
+    """The one turn that reads what a person sent while their conversation
+    was busy (_admit_chat_turn), on the waiting turn's own thread once the
+    conversation is free (hartos.helper.admit_turn).  ``overdue``: the
+    running turn ended without finishing (its thread gone, its answer never
+    sent), so the person is told that first, in plain words, before their
+    words are read (review rv_303 round 2 S1).
+
+    It is /chat again, in-process, through the same door and the same auth:
+    the first kept request's credentials and body, the newest one's request
+    id (the page's current turn, so the reply and its voice land on it), and
+    every kept message's words in the order sent, a resend once (create_
+    recipe._same_message, the rule kept words already use).  A final the
+    open mic heard is judged first (_kept_final_is_for_the_agent), the
+    newest of them only, so a long stretch of room talk costs the model a
+    bounded number of verdicts (the bound kept words already use, create_
+    recipe._newest_kept, reused on purpose: one number for "how many of a
+    person's words wait for a turn").  The replay is /chat for the person
+    who sent them (_replay_chat carries the gate's verdict).  So
+    everything a turn does after it runs as it would (the build, the
+    interview, the agent's use, the reply's voice and mirror).  The reply
+    reaches the person through the agent-message publish (crossbar_publish
+    .publish_agent_message, which the chat page shows as the agent's
+    message): the requests that carried the words were answered when they
+    came, so no socket waits for it."""
+    from hartos.create_recipe import _newest_kept, _same_message
+    finals = {id(one) for one in _newest_kept(
+        [one for one in kept if one.get('open_mic')], 'kept open-mic finals')}
+    words, read = [], []
+    for one in kept:
+        said = str(one.get('words') or '')
+        if not said.strip():
+            continue
+        if one.get('open_mic') and (id(one) not in finals
+                                    or not _kept_final_is_for_the_agent(
+                                        user_id, prompt_id, one)):
+            continue
+        read.append(one)
+        if not any(_same_message(said, w) for w in words):
+            words.append(said)
+    if not words:
+        return
+    first, newest = read[0], read[-1]
+    from core.peer_link.crossbar_publish import publish_agent_message
+    if overdue:
+        from core.agent_tools import kept_messages_read_after_an_unfinished_turn_reply
+        if not publish_agent_message(text=kept_messages_read_after_an_unfinished_turn_reply(),
+                                     user_id=str(user_id),
+                                     request_id=newest['request_id'], prompt_id=prompt_id):
+            logger.warning(f'kept messages of {user_id}_{prompt_id}: the line that '
+                           f'the earlier answer is stuck could not be published')
+    body = {k: v for k, v in first['body'].items()
+            if k not in ('open_mic', 'input_text', 'attachments')}
+    body.update(prompt='\n'.join(words), request_id=newest['request_id'])
+    headers = {k: (newest['request_id'] if k.lower() == 'x-hartos-request-id' else v)
+               for k, v in first['headers'].items()}
+    status, reply = _replay_chat(body, headers, first.get('remote_addr'))
+    from core.agent_tools import kept_messages_not_read_reply
+    not_read = kept_messages_not_read_reply(status, reply.get('message'))
+    if not_read is not None:
+        # The replay was refused as the request would be now (a phone
+        # un-paired or not yet allowed, a token expired while the words
+        # waited) or ended busy, rate limited or too long: the person is told
+        # what was really wrong, in the refusal's own words when it has them,
+        # never left waiting for an answer that will not come (review rv_303
+        # rounds 3 and 4; owner 2026-11-09).
+        logger.warning(f'kept messages of {user_id}_{prompt_id}: their turn was '
+                       f'not read (status {status}, {reply.get("error")!r})')
+        if not publish_agent_message(text=not_read, user_id=str(user_id),
+                                     request_id=newest['request_id'], prompt_id=prompt_id):
+            logger.warning(f'kept messages of {user_id}_{prompt_id}: the line that '
+                           f'they were not read could not be published')
+        return
+    text = reply.get('response') or reply.get('text')
+    if not isinstance(text, str) or not text.strip():
+        logger.warning(f'kept messages of {user_id}_{prompt_id}: their turn '
+                       f'answered nothing to send (status {status})')
+        return
+    if not publish_agent_message(text=text, user_id=str(user_id),
+                                 request_id=newest['request_id'], prompt_id=prompt_id):
+        logger.warning(f'kept messages of {user_id}_{prompt_id}: their answer '
+                       f'could not be published')
+
+
+def _judge_heard_words_again(data, user_id, prompt_id, request_id, words):
+    """One more verdict, later, on an open-mic final whose judge could not
+    say and that no open question addressed (hartos-91's review of #303): it
+    was recorded heard and answered nothing.  On its own thread, once, the
+    judge is asked again with an ordinary model call's patience
+    (addressee.patient_judge); meant for the agent, the words are read as a
+    kept message (_read_kept_messages), through the door, so they wait for a
+    running turn like any other and the answer comes as the agent's message.
+
+    Its model call is background work on purpose (no request id on its
+    thread): it yields to any person's turn.  One at a time per conversation
+    (review rv_303 m4): each one is a 4B call that also evicts the turn's
+    cached prompt on the one-slot model, so a final heard while another
+    re-judge of the same conversation runs stays heard, logged.  Never
+    raises.  A chat with no agent gets the same one re-judge (review rv_303
+    m8): before #303 its undecided final was answered, so hearing it and
+    never judging it again would lose the person's words."""
+    conversation = f'{user_id}_{prompt_id or ""}'
+    with _REJUDGING_LOCK:
+        if conversation in _REJUDGING:
+            logger.info(f'open-mic turn not judged again: another final of '
+                        f'{conversation} is being judged (request_id={request_id})')
+            return
+        _REJUDGING.add(conversation)
+    kept = _kept_request(data, request_id, words)
+
+    def again():
+        try:
+            from integrations.audio.addressee import decide_open_mic_turn, patient_judge
+            respond, signals, _reason = decide_open_mic_turn(
+                user_id, prompt_id, words, judge=patient_judge, heard_already=True)
+            logger.info(f"open-mic turn judged again "
+                        f"{'addressed' if respond else 'not addressed'} "
+                        f"(request_id={request_id}, signals={signals})")
+            if respond and 'judge=yes' in signals:
+                _read_kept_messages(user_id, prompt_id, [kept])
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f'open-mic turn not judged again '
+                           f'(request_id={request_id}): {e}')
+        finally:
+            with _REJUDGING_LOCK:
+                _REJUDGING.discard(conversation)
+
+    try:
+        threading.Thread(target=again, name=f'judge-again-{request_id}',
+                         daemon=True).start()
+    except Exception as e:  # noqa: BLE001
+        with _REJUDGING_LOCK:
+            _REJUDGING.discard(conversation)
+        logger.warning(f'open-mic turn not judged again (request_id={request_id}): {e}')
+
+
+#: The conversations ('<user>_<agent>') whose heard final is being judged
+#: again right now (_judge_heard_words_again): one at a time each.
+_REJUDGING = set()
+_REJUDGING_LOCK = threading.Lock()
+
+
+@app.teardown_request
+def _an_admitted_turn_ends_with_its_request(_exc=None):
+    """The second net for an admitted turn's mark (_leave_the_admitted_chat_
+    turn): chat() releases it in its own finally; this catches only a
+    request that never reached chat() after the door.  Idempotent: the mark
+    is popped off this request once, so a second call does nothing, and it
+    releases only this request's own mark, never an outer one's."""
+    _leave_the_admitted_chat_turn()
+
+
+def _leave_the_admitted_chat_turn():
+    """A turn /chat admitted (_admit_chat_turn) leaves its conversation with
+    its request, however the request ends: any of chat()'s returns or an
+    exception.  A mark that outlived its request would keep every later
+    message of that conversation waiting, and on a pool thread that is
+    still alive it would read as a running turn for ever (review rv_303
+    round 1 m6, round 3).  The mark is the request's own (_ADMITTED_CHAT_
+    TURN on its environ), so the request ending releases nothing else."""
+    user_prompt = request.environ.pop(_ADMITTED_CHAT_TURN, None)
+    if user_prompt:
+        from hartos.helper import leave_admitted_turn
+        leave_admitted_turn(user_prompt, _CHAT_TURN_GROUP)
+
+
 @app.teardown_request
 def _a_turns_model_ends_with_its_request(_exc=None):
     """A turn's model lasts as long as its request (#172).  /chat sets the
@@ -10766,14 +11426,33 @@ def _a_turns_model_ends_with_its_request(_exc=None):
     thread inherited it: with_llm_context binds the thread's id for a turn
     called without one, and the camera and screen tools judge the turn by
     that id (core.agent_tools.camera_turn_id; review of efd223acf, finding 5:
-    an untagged turn inherited a stale id)."""
+    an untagged turn inherited a stale id).
+
+    So does the turn's voice (thread_local_data.set_turn_voice, set by
+    /chat): a later request on a reused thread that never sets one must not
+    speak its sends in an ended turn's voice (rv_voice F9)."""
     thread_local_data.clear_model_config_override()
     thread_local_data.set_request_id(None)
+    thread_local_data.set_turn_voice(None)
 
 
 @app.route('/chat', methods=['POST'])
 @_mark_foreground
 def chat():
+    """/chat: one turn (_chat_view), and its admission mark released on every
+    way out, here, not left to the request's teardown: a teardown skipped
+    because another one raised would strand the mark on a pool thread that
+    stays alive, and the conversation would wait on it for ever (review
+    rv_303 round 1 m6, round 3).  The teardown stays as a second net.  The
+    mark is this request's own, so a /chat nested in another releases only
+    its own (rv_303 round 5, R5-1)."""
+    try:
+        return _chat_view()
+    finally:
+        _leave_the_admitted_chat_turn()
+
+
+def _chat_view():
     # ── G6: Authentication gate ──
     # Three-layer auth: API key > JWT > body user_id (backward compat)
     # HEVOLVE_API_KEY env var: if set, all requests MUST provide it.
@@ -11046,6 +11725,66 @@ def chat():
     # so the turn starts clean.
     thread_local_data.clear_creation_flags()
     thread_local_data.clear_agentic_flags()
+    # The turn's request id, bound before anything below asks a model: the
+    # open-mic judge's call is admitted by the llama scheduler under the
+    # thread's id (core.http_pool._classify_llama_call), and bound ~300
+    # lines lower it went with none, as daemon work: up to 120 s for a slot,
+    # pre-empted by any user turn, then no verdict and the words answered
+    # (review of 4e58dddcb).  One bind per /chat call (#590, below).
+    thread_local_data.set_request_id(request_id=request_id)
+    # Audit trail (owner 2026-11-20, security.audit_trail): records that carry
+    # only this request id (captions, model calls, spoken replies) are this
+    # person's, for this agent.  A dict update; no I/O.
+    try:
+        from security.audit_trail import bind as _audit_bind
+        _audit_bind(request_id, user_id=str(user_id) if user_id else None,
+                    agent_id=str(prompt_id) if prompt_id else None)
+    except Exception:
+        app.logger.warning('chat: request not bound on the audit trail', exc_info=True)
+
+    # A final the chat page's always-on mic heard unprompted (body open_mic,
+    # Nunba Demopage): the turn's own model judges, once, here, before the
+    # turn is dispatched, answered, spoken or stamped as user activity,
+    # whether the words were meant for the agent (integrations.audio
+    # .addressee; the open ask, the agent's last line and the last turns are
+    # its context, no counts decide).  Not meant for it: the words are still
+    # captured in the chat history as heard by the open mic (record_heard),
+    # and the page gets the agent's feedback (addressed false, a one-line
+    # reason) with no reply and no TTS.  Owner 2026-11-24/25: the mic is on by
+    # default, no wake word; the agent decides and tells the UI; the whole
+    # meeting is captured.
+    # One turn at a time per agent conversation, its person first: a message
+    # that finds it busy is kept and read with the others in one turn once it
+    # is free, never answered "send it again" (_admit_chat_turn, #288, #303).
+    # Before the open-mic judge, which needs the model the running turn holds.
+    _admission = _admit_chat_turn(data, user_id, prompt_id, request_id, _prompt)
+    if _admission is not None:
+        return _admission
+
+    if data.get('open_mic'):
+        from integrations.audio.addressee import decide_open_mic_turn, record_heard
+        _om_respond, _om_signals, _om_reason = decide_open_mic_turn(
+            user_id, prompt_id, _prompt)
+        if not _om_respond:
+            try:
+                record_heard(user_id, _prompt, prompt_id=prompt_id,
+                             request_id=request_id)
+            except Exception as _om_err:  # noqa: BLE001
+                logger.warning(f"open-mic turn not recorded "
+                               f"(request_id={request_id}): {_om_err}")
+            logger.info(f"open-mic turn judged not addressed "
+                        f"(request_id={request_id}, signals={_om_signals})")
+            if 'judge=unknown' in _om_signals:
+                # The judge could not say and nothing asked: heard now, one
+                # more verdict later, never a turn on a guess (hartos-91);
+                # with an agent or without one (review rv_303 m8).
+                _judge_heard_words_again(data, user_id, prompt_id, request_id,
+                                         _prompt)
+            return jsonify({'text': '', 'response': '', 'addressed': False,
+                            'not_addressed': True, 'reason': _om_reason,
+                            'request_id': request_id}), 200
+        logger.info(f"open-mic turn judged addressed "
+                    f"(request_id={request_id}, signals={_om_signals})")
 
     create_agent = data.get('create_agent', None)
     # The caller's value, believed.  OWNER 2026-11-10: "do propr review and
@@ -11133,6 +11872,18 @@ def chat():
     # each other's (the old `thread_local_data.channel_context = …` put it on the
     # shared singleton instance, not _local — a cross-request leak).
     thread_local_data.set_channel_context(channel_context)
+    # How this turn is spoken (always set, like channel_context): the one
+    # voicing decision, crossbar_publish.turn_voice, which _chat_reply speaks
+    # the reply by and the publisher speaks each mid-turn send by, as it is
+    # sent (owner 2026-11-24: "a text reaching the tablet shd also get the
+    # audio delivered as and when it was fanned out").
+    try:
+        from core.peer_link.crossbar_publish import turn_voice as _turn_voice
+        thread_local_data.set_turn_voice(_turn_voice(data, request_id))
+    except Exception as _tv_err:
+        thread_local_data.set_turn_voice(None)
+        app.logger.warning(f"chat: the turn's sends will not be spoken as "
+                           f"they are sent: {_tv_err}")
     # Which device asked (always set, like channel_context): connecting
     # WhatsApp on the phone itself needs a pair code, not a QR that phone
     # cannot scan (_start_gateway_qr_pair_push).
@@ -11188,6 +11939,17 @@ def chat():
     from integrations.agent_engine.marketing_tools import (
         agent_is_local_only, user_assignable_goal_tags)
     _creation_hint = user_assignable_goal_tags(data.get('goal_tags'))
+    # The avatar the creator chose for the agent, named on its creation turns
+    # the same way; _save_and_enter_review keeps it (_stamp_agent_face).  Read
+    # here, while `data` is still this request's body, and only from a body
+    # that says it creates an agent: on any other turn the key is the avatar
+    # one reply is spoken as (core.teacher_avatar), not the agent's face.
+    _turn_avatar = (data.get('teacher_avatar_id')
+                    if data.get('create_agent') is True else None)
+    # The creator's public/private choice, named the same way (Nunba's create
+    # form; owner 28 Nov "Bring it back now"); _stamp_agent_public keeps it.
+    _turn_public = (data.get('is_public')
+                    if data.get('create_agent') is True else None)
     # Does this turn keep to this node?  ONE rule over every source
     # (amendment A9 e, ruled with the lanes lane 2026-10-13): the person's
     # own toggle (Nunba's Demopage switch), or the goal tags of the turn's
@@ -11309,11 +12071,13 @@ def chat():
         except ImportError:
             logging.getLogger(__name__).debug("chat: swallowed ImportError")
 
-    # #590 — bind the rid BEFORE the speculative block, which RETURNS on the
-    # should_speculate path.  With the bind below that block, a turn taking the
-    # speculative early return left the rid unbound for the whole rest of the
-    # request.  Moved, not duplicated: the single bind still runs exactly once
-    # per /chat call, and now on every path including that early return.
+    # #590 — the rid is bound BEFORE the speculative block, which RETURNS on
+    # the should_speculate path; since the review of 4e58dddcb it is bound at
+    # the top of the turn, before the open-mic judge (above).  With the bind
+    # below that block, a turn taking the speculative early return left the
+    # rid unbound for the whole rest of the request.  Moved, not duplicated:
+    # the single bind still runs exactly once per /chat call, and now on
+    # every path including that early return.
     #
     # SCOPE, MEASURED 2026-09-11 — READ THIS BEFORE CITING THIS COMMENT.
     # This move does NOT fix the "LLM-CONTEXT empty request_id at chat_agent
@@ -11335,16 +12099,6 @@ def chat():
     # _schedule_expert_background for the reuse path has no rid bound, so
     # `_req_rid` is '' and the worker's re-bind at :1580 (`if request_id:`)
     # cannot fire.  Attributing that caller is the open work, not this line.
-    thread_local_data.set_request_id(request_id=request_id)
-    # Audit trail (owner 2026-11-20, security.audit_trail): records that carry
-    # only this request id (captions, model calls, spoken replies) are this
-    # person's, for this agent.  A dict update; no I/O.
-    try:
-        from security.audit_trail import bind as _audit_bind
-        _audit_bind(request_id, user_id=str(user_id) if user_id else None,
-                    agent_id=str(prompt_id) if prompt_id else None)
-    except Exception:
-        app.logger.warning('chat: request not bound on the audit trail', exc_info=True)
 
     # Speculative dispatch: fast response + background expert
     if speculative and prompt and user_id and prompt_id:
@@ -11862,8 +12616,34 @@ def chat():
                 try:
                     res = pooled_get(
                         f'{DB_URL}/getprompt/?prompt_id={prompt_id}', timeout=5).json()
-                    if res and isinstance(res, list) and len(res) > 0:
-                        prompt = prompt+f" name:{res[0]['name']} goal:{res[0]['prompt']}"
+                    _row = res[0] if res and isinstance(res, list) else None
+                    if _row is None:
+                        # On a desktop DB_URL is this node's own store: an
+                        # agent central numbers (the phone's row, in
+                        # Creation Mode) is read from central's, as its
+                        # account (walk 11-23: row 83 was built from 'hi',
+                        # not its goal).  core.recipe_sync's one reader.
+                        from core.config_cache import get_central_db_url
+                        _central_db = (get_central_db_url() or '').rstrip('/')
+                        if _central_db and _central_db != DB_URL.rstrip('/'):
+                            from core.recipe_sync import central_prompt_row
+                            from integrations.social.sync_engine import \
+                                central_login_for
+                            _row = central_prompt_row(
+                                prompt_id,
+                                bearer=central_login_for(user_id, _central_db))
+                            # sync_engine._central_row_of's owner check: an
+                            # owned agent is private (owner 11-21; no owner
+                            # is a public agent), so another account's row
+                            # never starts this build (rv_e619: 55555's did).
+                            _owner = str((_row or {}).get('user_id') or '')
+                            if _owner and _owner != str(user_id or ''):
+                                app.logger.info(
+                                    f'prompt_id={prompt_id}: central holds it '
+                                    f'as another account\'s agent; not read')
+                                _row = None
+                    if _row:
+                        prompt = prompt+f" name:{_row['name']} goal:{_row['prompt']}"
                     else:
                         app.logger.debug(f'No cloud record for prompt_id={prompt_id} (new agent)')
                 except Exception:
@@ -12004,17 +12784,39 @@ def chat():
             _gather_turn_counts[turn_key] = _gather_turn_counts.get(turn_key, 0) + 1
             turn_num = _gather_turn_counts[turn_key]
             app.logger.info(f'gather_info turn {turn_num}/{MAX_GATHER_TURNS} for {turn_key}')
-
-            if turn_num >= MAX_GATHER_TURNS:
-                # Force completion: ask LLM to wrap up with whatever it has
-                app.logger.warning(f'gather_info hit max turns ({MAX_GATHER_TURNS}), forcing completion')
-                prompt = ('Please finalize and return the completed agent configuration NOW with '
-                          'status="completed". Use reasonable defaults for any missing fields. '
-                          'Return the full JSON immediately.')
+            if turn_num == 1:
+                # The request this creation begins with (with the record's
+                # name and goal when they were added above): a salvage's
+                # goal.  A held first turn is taken again, so its next first
+                # turn is the one kept.
+                _gather_requests[turn_key] = prompt
 
             # What the person saw last in this session (see the mark).
             _shown = _gather_reviews_shown.get(turn_key, _NO_REVIEW_SHOWN)
+            # The turn limit stops a writer that never finishes.  While a
+            # config shown for the person's answer waits, the writer has
+            # finished and the person is answering it: their words go to the
+            # writer as on any earlier turn, and a config it writes is shown
+            # before it is built (#205).  Review of b8a403fc1: after a salvage
+            # shown on turn 11 or 12, the next turn's text was replaced by the
+            # wrap-up, so "tell me what to change" never reached the writer
+            # and the old config was saved unseen.  So with the plan too
+            # long to write (_plan_too_long): the wrap-up was cut twice, and
+            # sent again it is cut again; the person's shorter request is
+            # the way on (review of b04d90935).
+            from core.agent_tools import PLAN_TOO_LONG_REPLY
+            _at_turn_limit = (turn_num >= MAX_GATHER_TURNS
+                              and not isinstance(_shown, dict)
+                              and _shown != PLAN_TOO_LONG_REPLY)
+            if _at_turn_limit:
+                # Force completion: ask LLM to wrap up with whatever it has
+                app.logger.warning(f'gather_info hit max turns ({MAX_GATHER_TURNS}), forcing completion')
+                prompt = _WRAP_UP_PROMPT
+
             _confirmed_cfg = None
+            # Whether the writer's reply answers the wrap-up it was sent
+            # after a cut, not this turn's words (_whole_gather_reply).
+            _rewritten = False
             if isinstance(_shown, dict) and _is_plain_yes(_user_turn_text):
                 # The person answered the review with the plain yes it asks
                 # for: what is built is the config that was shown, as shown.
@@ -12040,8 +12842,8 @@ def chat():
                 # The tags the agent is saved with (_save_and_enter_review
                 # stamps _creation_hint): its plan is written with its own
                 # tools (gather_agentdetails.plan_writer_tools; 342, 2026-11-04).
-                response = gather_info(user_id, prompt, prompt_id,
-                                       goal_tags=_creation_hint)
+                response, _rewritten = _whole_gather_reply(
+                    user_id, prompt, prompt_id, goal_tags=_creation_hint)
                 app.logger.info('AFTER GATHER INFO')
                 # Held: another turn of this agent's plan writer was still
                 # running, so this turn read nothing.  It is not a gather
@@ -12060,11 +12862,27 @@ def chat():
                         Agent_status='Creation Mode', prompt_id=prompt_id,
                         user_prompt=_user_turn_text,
                     )
+                if response == PLAN_TOO_LONG_REPLY:
+                    # Cut off twice at the writer's output limit: the person
+                    # is told, nothing is saved, not even a salvage's stub,
+                    # and their next words go to the writer (_plan_too_long).
+                    return _chat_reply(
+                        user_id, request_id,
+                        _plan_too_long(user_id, prompt_id, turn_key),
+                        intent=['FINAL_ANSWER'],
+                        req_token_count=0, res_token_count=0, history_request_id=[],
+                        Agent_status='Creation Mode', prompt_id=prompt_id,
+                        user_prompt=_user_turn_text,
+                    )
 
             # --- Helper: save completed agent config and transition to Review ---
             def _save_and_enter_review(agent_config):
                 agent_config['prompt_id'] = prompt_id
                 agent_config['creator_user_id'] = user_id
+                # The face and the public/private choice the creator made,
+                # carried on this turn like the goal tags below.
+                _stamp_agent_face(agent_config, prompt_id, _turn_avatar)
+                _stamp_agent_public(agent_config, prompt_id, _turn_public)
                 # Reel Studio (plan WS-8a, amendments A8 c and A19): the record
                 # carries the user-assignable goal tags of the creation hint
                 # this saving turn carries, and only those, so CREATE and
@@ -12101,6 +12919,10 @@ def chat():
                                 'name': agent_config.get('name', ''),
                                 'is_active': True,
                                 'image_url': agent_config.get('image_url', ''),
+                                # the creator's choice, when the record has one
+                                **({'is_public': agent_config['is_public']}
+                                   if isinstance(agent_config.get('is_public'), bool)
+                                   else {}),
                             }]},
                             timeout=5)
                     except Exception:
@@ -12110,36 +12932,53 @@ def chat():
                     _touch_agent_timestamp(_ak)
                 _gather_turn_counts.pop(turn_key, None)  # Reset turn counter
                 _gather_reviews_shown.pop(turn_key, None)
+                _gather_failures.pop(turn_key, None)
+                _gather_requests.pop(turn_key, None)
                 _record_lifecycle('Review Mode', user_id, prompt_id, 'Agent details gathered, entering review')
 
             try:
                 # Parse gather_info response, or build the config confirmed
                 new_res = (_confirmed_cfg if _confirmed_cfg is not None
                            else _read_gather_config(response, prompt_id))
+                _gather_failures.pop(turn_key, None)  # read: no failure in a row
 
                 if (new_res.get('status') != 'pending'
-                        and turn_num < MAX_GATHER_TURNS
+                        and not _at_turn_limit
                         and not _config_is_buildable(new_res)):
                     # The steps are the ones the person confirmed; the MODEL
                     # wrote them in a shape that cannot be built.  Ask the
                     # model again, once, in this turn, before the person is
                     # asked to type them again (#205).  Its answer goes through
-                    # the same exits as the first one.
+                    # the same exits as the first one, and a cut answer is
+                    # asked once more, as at every writer call of the gather
+                    # (review of b04d90935: refused and never asked again).
                     app.logger.warning(
                         "[EMPTY-BUILD] status='completed' but not every action "
                         "is a step for %s (flows: %.300s) - asking the model "
                         "again (#205)", prompt_id, new_res.get('flows'))
+                    _reask = None
                     try:
-                        new_res = _read_gather_config(
-                            gather_info(user_id, _BUILDABLE_REASK, prompt_id),
-                            prompt_id)
+                        _reask, _cut = _whole_gather_reply(
+                            user_id, _BUILDABLE_REASK, prompt_id)
+                        _rewritten = _rewritten or _cut
+                        if _reask != PLAN_TOO_LONG_REPLY:
+                            new_res = _read_gather_config(_reask, prompt_id)
                     except Exception as _reask_err:
                         app.logger.warning(
                             "[EMPTY-BUILD] the model's second answer for %s "
                             "could not be read (%s) - asking the person",
                             prompt_id, _reask_err)
+                    if _reask == PLAN_TOO_LONG_REPLY:
+                        return _chat_reply(
+                            user_id, request_id,
+                            _plan_too_long(user_id, prompt_id, turn_key),
+                            intent=['FINAL_ANSWER'],
+                            req_token_count=0, res_token_count=0, history_request_id=[],
+                            Agent_status='Creation Mode', prompt_id=prompt_id,
+                            user_prompt=_user_turn_text,
+                        )
 
-                if new_res.get('status') == 'pending' and turn_num < MAX_GATHER_TURNS:
+                if new_res.get('status') == 'pending' and not _at_turn_limit:
                     app.logger.info('PENDING STATUS')
                     if new_res.get('review_details'):
                         # The model's own review, text: the person answers
@@ -12156,7 +12995,7 @@ def chat():
                     )
                 else:
                     # Completed (or forced completion after max turns)
-                    if turn_num < MAX_GATHER_TURNS and not _config_is_buildable(new_res):
+                    if not _at_turn_limit and not _config_is_buildable(new_res):
                         app.logger.warning(
                             "[EMPTY-BUILD] status='completed' but not every action "
                             "is a step for %s (flows: %.300s) - asking for the steps "
@@ -12175,19 +13014,22 @@ def chat():
                     _steps = _config_steps(new_res)
                     _shown_steps = (_config_steps(_shown)
                                     if isinstance(_shown, dict) else _shown)
-                    if (turn_num < MAX_GATHER_TURNS
-                            and _shown_steps not in (None, _steps)):
+                    if not _at_turn_limit and (
+                            _rewritten or _shown_steps not in (None, _steps)):
                         # The person confirms what is built (#205).  The model
                         # finished without a review in the last reply, or
-                        # with steps other than the ones shown, so this
-                        # config is shown and becomes the mark: nothing is
-                        # saved until the person answers it, a plain yes
-                        # builds it as shown, anything else goes to the
-                        # model.
+                        # with steps other than the ones shown, or wrote this
+                        # config when asked again after its reply was cut
+                        # (an answer to the wrap-up, not to the person's
+                        # words), so this config is shown and becomes the
+                        # mark: nothing is saved until the person answers it,
+                        # a plain yes builds it as shown, anything else goes
+                        # to the model.
                         _gather_reviews_shown[turn_key] = new_res
                         app.logger.warning(
                             "[GATHER] completed %s for %s - showing the config "
                             "to the person (#205)",
+                            'after its reply was cut off' if _rewritten else
                             'before any review was shown'
                             if _shown is _NO_REVIEW_SHOWN else
                             'with steps other than the ones shown', prompt_id)
@@ -12238,29 +13080,101 @@ def chat():
                 # For autonomous dispatches (agent daemon), salvage earlier (turn 3)
                 # to avoid tight retry loops that waste resources.
                 # For fatal errors (context exceeded, permission denied), salvage immediately.
+                # A person's creation is salvaged late, and never on its first
+                # unreadable reply: on a second in a row, or on the last turn
+                # (346 lost ten answered questions to one at turn 11).
                 is_autonomous = request.json.get('autonomous', False)
                 err_str = str(e)
                 is_fatal = ('context size' in err_str.lower()
                             or 'permission denied' in err_str.lower()
                             or 'errno 13' in err_str.lower())
+                _failures = _gather_failures.get(turn_key, 0) + 1
+                _gather_failures[turn_key] = _failures
                 if is_fatal:
-                    salvage_threshold = 1  # Immediate salvage — retrying won't help
+                    salvage = True  # Immediate salvage — retrying won't help
                 elif is_autonomous:
-                    salvage_threshold = 3
+                    salvage = turn_num >= 3
                 else:
-                    salvage_threshold = MAX_GATHER_TURNS - 2
-                if turn_num >= salvage_threshold:
+                    salvage = (turn_num >= MAX_GATHER_TURNS
+                               or (turn_num >= MAX_GATHER_TURNS - 2 and _failures >= 2))
+                if salvage:
                     app.logger.warning(
                         f'Too many gather_info failures (turn {turn_num}, '
-                        f'autonomous={is_autonomous}), salvaging partial config')
+                        f'{_failures} in a row, autonomous={is_autonomous}), '
+                        f'salvaging partial config')
+                    if not is_fatal:
+                        # Before a stub, the writer is asked once for the
+                        # config of the conversation it holds, as on the last
+                        # turn, so it writes the personas and steps the
+                        # person gave; its answer is read as the #205 re-ask
+                        # reads one.  A fatal error is not asked again: the
+                        # wrap-up would overflow or be refused the same way.
+                        # A config cut off twice at the writer's output limit
+                        # is told to the person and nothing is saved, the
+                        # stub included (_plan_too_long).
+                        from core.agent_tools import PLAN_TOO_LONG_REPLY
+                        _final = _final_reply = None
+                        try:
+                            _final_reply = _whole_gather_reply(
+                                user_id, _WRAP_UP_PROMPT, prompt_id,
+                                goal_tags=_creation_hint)[0]
+                            if _final_reply != PLAN_TOO_LONG_REPLY:
+                                _final = _read_gather_config(_final_reply, prompt_id)
+                        except Exception as _final_err:
+                            _final = None
+                            app.logger.warning(
+                                "[GATHER] the writer's config for %s could not "
+                                "be read either (%s) - saving the stub",
+                                prompt_id, _final_err)
+                        if _final_reply == PLAN_TOO_LONG_REPLY:
+                            return _chat_reply(
+                                user_id, request_id,
+                                _plan_too_long(user_id, prompt_id, turn_key),
+                                intent=['FINAL_ANSWER'],
+                                req_token_count=0, res_token_count=0, history_request_id=[],
+                                Agent_status='Creation Mode', prompt_id=prompt_id,
+                                user_prompt=_user_turn_text,
+                            )
+                        if (_final is not None
+                                and _final.get('status') != 'pending'
+                                and _config_is_buildable(_final)):
+                            # The person confirms what is built (#205): the
+                            # config is shown and becomes the mark, as the
+                            # completed exit above shows one, so nothing is
+                            # saved until they answer it; a plain yes builds
+                            # it as shown, anything else goes to the writer.
+                            # Saved here, unseen, it skipped that review
+                            # (review of 7112a12f7).  The writer answered,
+                            # so no reply in a row is unread now.
+                            _gather_failures.pop(turn_key, None)
+                            _gather_reviews_shown[turn_key] = _final
+                            app.logger.warning(
+                                "[GATHER] the writer wrote the config of %s when "
+                                "asked - showing it to the person, not a stub "
+                                "(#205)", prompt_id)
+                            _record_lifecycle('Creation Mode', user_id, prompt_id,
+                                              'Config written when asked after '
+                                              'failed turns - showing the config')
+                            return _chat_reply(
+                                user_id, request_id, _config_review_text(_final),
+                                intent=['FINAL_ANSWER'],
+                                req_token_count=0, res_token_count=0, history_request_id=[],
+                                Agent_status='Creation Mode', prompt_id=prompt_id,
+                                user_prompt=_user_turn_text,
+                            )
+                    # The goal is the request this creation began with, never
+                    # this turn's text: LIVE 2026-11-23 (prompt_id 346) that
+                    # saved the last answer, "Yes, that is accurate.", and on
+                    # the last turn `prompt` is the wrap-up instruction.
+                    _request = _gather_requests.get(turn_key) or _user_turn_text
                     partial = {
                         'status': 'pending',  # NOT completed: creation FAILED (#718)
                         'name': f'Agent {prompt_id}',
                         'agent_name': f'auto.agent{str(prompt_id)[-4:]}',
-                        'goal': prompt or 'General assistant',
+                        'goal': _request or 'General assistant',
                         'broadcast_agent': 'no',
                         'personas': [{'name': 'Assistant', 'description': 'General purpose assistant'}],
-                        'flows': [{'flow_name': 'main', 'persona': 'Assistant', 'actions': ['Respond to user'], 'sub_goal': prompt or 'Help the user'}],
+                        'flows': [{'flow_name': 'main', 'persona': 'Assistant', 'actions': ['Respond to user'], 'sub_goal': _request or 'Help the user'}],
                         'extra_information': f'Auto-generated after {turn_num} gather turns'
                     }
                     _save_and_enter_review(partial)
@@ -12657,6 +13571,19 @@ def chat():
         else:
             # Interactive: start gather_info, return first question
             from hartos.gather_agentdetails import gather_info
+            # This is the creation's first turn, taken outside chat()'s
+            # gather block, which records a request on its own turn 1 only:
+            # the description is the request, and the person's answer comes
+            # back there as turn 2.  Review of b8a403fc1: their answer was
+            # taken for turn 1 and recorded as the request, so a salvage
+            # saved "Call it Tamil Speech Buddy." as the goal (the 346 bug on
+            # this entry).  The timestamp keeps both past
+            # _cleanup_stale_agents, as the gather block's first turn does.
+            _creation_key = f'{user_id}_{new_prompt_id}'
+            with _get_user_lock(user_id):
+                _gather_turn_counts[_creation_key] = 1
+                _gather_requests[_creation_key] = agent_description
+                _touch_agent_timestamp(_creation_key)
             response = gather_info(user_id, agent_description, new_prompt_id)
             try:
                 new_res = _parse_plan_reply(response)
@@ -13088,7 +14015,7 @@ def response_ack():
     return jsonify({'status': 'acknowledged'}), 200
 
 
-@app.route('/api/agent/approval', methods=['POST'])
+@app.route('/api/agent/approval', methods=['GET', 'POST'])
 def agent_approval():
     """Process a user's approval decision on an agent capability request.
 
@@ -13115,6 +14042,14 @@ def agent_approval():
     re-asked on the very next poll because nothing marked it decided.
     """
     try:
+        if request.method == 'GET':
+            # The read of one ask (?ask_id=) a phone makes when the ask's
+            # Firebase banner opened the app: the card for the ask's own
+            # person, by the caller rule the answer below uses, else 404
+            # gone (integrations.agent_engine.person_ask.read_from_request).
+            from integrations.agent_engine.person_ask import read_from_request
+            _ask_body, _ask_code = read_from_request(request)
+            return jsonify(_ask_body), _ask_code
         data = request.get_json(silent=True) or {}
         # The person's answer to an ask an agent put to them, from whichever
         # surface they answered on, for any component (a file_request's
@@ -13437,7 +14372,8 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
 
 @app.route('/prompts', methods=['GET'])
 def get_prompts():
-    """List prompts for a user.  Local files (filtered by creator) merged
+    """List prompts for a user.  Local files (filtered by whose agent it is,
+    core.prompt_files.agent_account: its adopter, else its creator) merged
     with the user's cloud-side prompts via _merge_prompts_with_cloud."""
     req_user_id = request.args.get('user_id', '')
     if not req_user_id:
@@ -13447,10 +14383,11 @@ def get_prompts():
 
     # 1. Local agent records (core.prompt_files: agents only, never the plans
     # the CREATE path stages beside them for review)
-    from core.prompt_files import local_agent_prompts
+    from core.prompt_files import agent_account, local_agent_prompts
+    from integrations.service_tools.avatarforcing_idle import with_idle_face as _with_idle_face
     for pid, data in local_agent_prompts(PROMPTS_DIR):
         try:
-            creator = str(data.get('creator_user_id', ''))
+            creator = agent_account(data)
             if creator == str(req_user_id) or not creator:
                 prompts.append({
                     'prompt_id': pid,
@@ -13473,6 +14410,13 @@ def get_prompts():
                     # no further code change.
                     'image_url': data.get('image_url', ''),
                     'fillers': data.get('fillers') or [],
+                    # The avatar the agent speaks as (core/teacher_avatar):
+                    # the page sends it back on each turn, for the avatar's
+                    # voice and, on a video turn, its live face.
+                    'teacher_avatar_id': data.get('teacher_avatar_id'),
+                    # The creator's choice (_stamp_agent_public); a record
+                    # that names none is public, as /prompts/public lists it.
+                    'is_public': data.get('is_public') is not False,
                 })
         except Exception as e:
             app.logger.debug(f'/prompts: skipped local agent {pid}: {e}')
@@ -13489,6 +14433,26 @@ def get_prompts():
             prompts,
             f'{CENTRAL_DB_URL}/getprompt_onlyuserid/?user_id={req_user_id}')
 
+    # 3. A face agent's idle face, made by the live face's own model (owner 27 Nov;
+    # avatarforcing_idle): AFTER the cloud merge, so central's fillers are grafted
+    # first and the local one goes before them (review hartos-17 I5, rv_face2 A4).
+    # Only for an agent this node holds: /avatar/idle serves from its record.
+    # The LAN address (a phone's link) is read once per listing, and only when a
+    # face agent is listed: get_lan_ip's UDP connect sends nothing but is a socket
+    # call, and a list with no face agent needs none (review rv_face2 A).
+    _face_agents = [_a for _a in prompts
+                    if _a.get('source') == 'local' and _a.get('teacher_avatar_id')]
+    if _face_agents:
+        try:
+            from core.port_registry import get_advertisable_base_url
+            _phone_base = get_advertisable_base_url()
+        except Exception:
+            _phone_base = ''
+        for _agent in _face_agents:
+            _agent['fillers'] = _with_idle_face(
+                _agent.get('fillers') or [], _agent.get('prompt_id'),
+                _agent.get('teacher_avatar_id'), phone_base=_phone_base)
+
     return jsonify(prompts)
 
 
@@ -13503,6 +14467,10 @@ def get_public_prompts():
     from core.prompt_files import local_agent_prompts
     for pid, data in local_agent_prompts(PROMPTS_DIR):
         try:
+            # One its creator made private is not listed (_stamp_agent_public);
+            # a record that names no choice is public, as before.
+            if data.get('is_public') is False:
+                continue
             prompts.append({
                 'prompt_id': pid,
                 'name': data.get('name', ''),
