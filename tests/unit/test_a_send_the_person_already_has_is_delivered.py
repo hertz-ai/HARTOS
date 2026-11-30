@@ -97,13 +97,34 @@ class TestTheRepeatReplyIsADelivery(_BothProjectors):
                 self.assertFalse(lh.send_delivered(reply))
 
 
+class _Scheduler:
+    """APScheduler's 'date' jobs as the send uses them: one job per id (a
+    second add under a pending id is skipped by the get_job check), and each
+    job runs once, when its time comes (``fire``)."""
+
+    def __init__(self):
+        self.jobs = {}
+
+    def get_job(self, job_id):
+        return self.jobs.get(job_id)
+
+    def add_job(self, func, trigger, run_date=None, id=None, args=None,
+                replace_existing=False):
+        self.jobs[id] = (func, args or [])
+
+    def fire(self):
+        due, self.jobs = self.jobs, {}
+        for func, args in due.values():
+            func(*args)
+
+
 def _sends(publish=None, post=None, bundled=True, user_id='10202',
            prompt_id='351', request_id='9bdfcf0c'):
     """REUSE's send tool with its publisher (desktop) or POST (central)
     faked; returns ``send()`` and a cleanup."""
     up = f'{user_id}_{prompt_id}'
     rr.request_id_list[up] = request_id
-    sched = MagicMock(get_job=lambda *_: None)
+    sched = _Scheduler()
     patches = [patch.object(rr, 'is_bundled', return_value=bundled),
                patch.object(rr, 'scheduler', sched),
                patch('hartos.helper.media_items_for', return_value=[])]
@@ -121,16 +142,11 @@ def _sends(publish=None, post=None, bundled=True, user_id='10202',
         rr.request_id_list.pop(up, None)
         rr.request_id_list_sent_intermediate.pop(up, None)
 
-    def send():
-        return rr.send_message_to_user1(user_id, _TEXT, '', prompt_id)
+    def send(text=_TEXT):
+        return rr.send_message_to_user1(user_id, text, '', prompt_id)
 
-    def fire_timed_clear():
-        """The 50 s clear the send scheduled, run now (as when it fires
-        while the send is still out)."""
-        call = sched.add_job.call_args
-        call.args[0](*call.kwargs['args'])
-
-    send.fire_timed_clear = fire_timed_clear
+    # The 50 s pass: every clear scheduled so far runs, once.
+    send.fire_timed_clear = sched.fire
     return send, cleanup
 
 
@@ -233,6 +249,46 @@ class TestTheTimedClearLeavesAnUnsettledSendAlone(_BothProjectors):
         self.assertEqual(len(publishes), 2, (
             'finding 2: B went out, A\'s failure dropped B\'s mark, C went '
             'out again: the person got the words twice'))
+
+    def test_a_send_confirmed_after_50s_still_clears(self):
+        """rv_e120's review of e120872ff, finding 1: the clear was scheduled
+        when the send started, fired while the slow POST was out (and left
+        the under-way mark), and nothing cleared the mark once the POST was
+        confirmed: a later re-ask was answered 'already sent' and never
+        posted."""
+        posts = []
+
+        def post(payload):
+            posts.append(payload)
+            send.fire_timed_clear()          # 50 s pass while the POST is out
+            return True, ''                  # ... then the backend confirms
+        send, cleanup = _sends(post=post, bundled=False)
+        self.addCleanup(cleanup)
+        self.assertTrue(lh.send_delivered(send()))
+        self.assertTrue(lh.send_delivered(send()), 'within its window: delivered')
+        self.assertEqual(len(posts), 1)
+        send.fire_timed_clear()              # 50 s after it was delivered
+        self.assertTrue(lh.send_delivered(send()))
+        self.assertEqual(len(posts), 2, 'the re-ask after the window must post')
+
+    def test_two_messages_in_one_second_each_get_their_clear(self):
+        """rv_e120 nit 2: the job id carried no message hash, so a second
+        message sent in the same second found the first's job and got no
+        clear of its own."""
+        publishes = []
+
+        def publish(**kw):
+            publishes.append(kw.get('text'))
+            return True
+        send, cleanup = _sends(publish=publish)
+        self.addCleanup(cleanup)
+        other = 'Can you say water again?'
+        send()
+        send(other)
+        send.fire_timed_clear()
+        self.assertTrue(lh.send_delivered(send(other)))
+        self.assertEqual(publishes, [_TEXT, other, other], (
+            'the second message\'s mark was never cleared'))
 
     def test_a_delivered_mark_still_clears_on_time(self):
         """The clear's job is kept: once delivered, the same words may go out

@@ -1171,6 +1171,29 @@ def _clear_delivered_send_mark(user_prompt, unique_message_key):
         _ctx_safe_log('warning', f"send mark not cleared: {e!r}")
 
 
+def _schedule_delivered_mark_clear(user_prompt, unique_message_key,
+                                   original_request_id, message_hash, delay):
+    """Schedule the timed clear of a DELIVERED send's mark, ``delay`` seconds
+    from now.  Called once the send is confirmed delivered, so the window
+    starts at delivery: scheduled when the send started, the clear of a send
+    confirmed after it had fired never ran, and a later re-ask of the same
+    words was answered 'already sent' and never posted (rv_e120's review of
+    e120872ff, finding 1).  The job id names the message, so two messages
+    sent in the same second each get their own clear (nit 2)."""
+    job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{message_hash}"
+    try:
+        if scheduler.get_job(job_id) is None:
+            scheduler.add_job(
+                _clear_delivered_send_mark,
+                'date',
+                run_date=datetime.fromtimestamp(time.time() + delay),
+                id=job_id,
+                args=[user_prompt, unique_message_key],
+                replace_existing=True)
+    except Exception as e:
+        _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
+
+
 def response_format_template() -> str:
     """The reply shape every prompt shows the agent -- ONE source.
 
@@ -1360,24 +1383,6 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
                 f'request is still under way or may have arrived, so they were '
                 f'not sent again; do not send them again')
 
-    # Schedule a task to clear the tracking after the delay
-    job_id = f"clear_tracking_{user_prompt}_{original_request_id}_{int(time.time())}"
-
-    try:
-        # Check if job already exists before adding
-        if scheduler.get_job(job_id) is None:
-            run_time = datetime.fromtimestamp(time.time() + reset_tracking_delay)
-            scheduler.add_job(
-                _clear_delivered_send_mark,
-                'date',
-                run_date=run_time,
-                id=job_id,
-                args=[user_prompt, unique_message_key],
-                replace_existing=True  # Use replace_existing to avoid conflicts
-            )
-    except Exception as e:
-        _ctx_safe_log('error', f"Error scheduling tracking reset: {e}")
-
     sent = f'{SEND_DELIVERED_PREFIX} with request_id: {original_request_id}'
     # Settled in the finally: a send that raised (media_items_for, the
     # publisher, the POST) sent nothing, so its mark goes.
@@ -1439,6 +1444,10 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
         return sent
     finally:
         _settle_send_mark(user_prompt, unique_message_key, outcome)
+        if outcome is True:
+            _schedule_delivered_mark_clear(user_prompt, unique_message_key,
+                                           original_request_id, message_hash,
+                                           reset_tracking_delay)
 
 
 def _reuse_speaker_says_to_user(user_id, message, prompt_id, inp=''):
