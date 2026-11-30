@@ -64,6 +64,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -76,30 +77,133 @@ logger = logging.getLogger('hevolve_agent_engine')
 
 
 # -- Windows Job Object ------------------------------------------------
-# The Job Object helper lives in core.child_lifecycle (shared with every
-# child that must die with Nunba).  This module keeps its OWN job: it caps
-# the child's CPU rate job-wide (set_cpu_rate), which must never touch the
-# shared lifecycle job that llama-server and the GPU workers are bound to.
+# The Job Object helper and its constants live in core.child_lifecycle (one
+# home for them).  This module keeps its OWN job: it caps the child's CPU
+# rate job-wide (set_cpu_rate) and its memory at the child's RAM share
+# (_JobHandle below), which must never touch the shared lifecycle job that
+# llama-server and the GPU workers are bound to.
 from core.child_lifecycle import (  # noqa: E402
     CREATE_BREAKAWAY_FROM_JOB as _CREATE_BREAKAWAY_FROM_JOB,
-    JobHandle as _JobHandle,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK as _JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_JOB_MEMORY as _JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JobHandle,
 )
 
 _CREATE_NO_WINDOW          = 0x08000000
 
-# Governor-mode -> CPU fraction the child is allowed to use of one
-# logical core's worth of CPU.  These match the GOVERNOR's intent for
-# the parent process so the child tightens / loosens in lockstep:
-#   ACTIVE -- user is busy, child stays out of the way (5%)
-#   IDLE   -- user is away, child can train hard (50%)
-#   SLEEP  -- battery / system pressure, child essentially paused (1%)
-# Values express percent-of-one-core; multiply by 100 for the Job
-# Object's CpuRate field (units of 1/100th of a percent).
+# Governor-mode -> share of the WHOLE machine's CPU the child may use.
+# Windows reads a Job Object's CpuRate as cycles per 10,000 across all
+# processors (JOBOBJECT_CPU_RATE_CONTROL_INFORMATION), not per core, so
+# these are fractions of the machine: the governor's wish per mode, held
+# under the owner's ceiling for HevolveAI by _child_cpu_fraction.  Until
+# 2026-11-28 idle's 0.50 was meant as "half of one core" and Windows
+# applied it as half of all 16 processors.
+#   ACTIVE -- user is busy, child stays out of the way
+#   IDLE   -- user is away, child trains up to its share
+#   SLEEP  -- battery / system pressure, child essentially paused
 _MODE_CPU_FRACTION = {
     'active': 0.05,
     'idle':   0.50,
     'sleep':  0.01,
 }
+
+# The numeric pools in the child (OpenMP, OpenBLAS, MKL, numexpr, torch's
+# intra-op pool) each start one worker per processor for EVERY Python
+# thread that runs numeric work, and the child runs each learn on an
+# executor thread.  Live 2026-11-27 23:50 IST: the owner's child held
+# 14.4 GB of commit with 3.1 GB resident in 223 threads (cc12b886
+# measured ~55 MB of commit per thread on this box: 59 threads 3.9 GB,
+# 10 threads 1.2 GB).  One worker per pool keeps the commit to what the
+# child touches; set with setdefault, so an operator's value wins.
+_CHILD_THREAD_POOL_VARS = (
+    'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+)
+
+
+# A child that ran out of its RAM share says so in its last lines (Python's
+# MemoryError, numpy's "Unable to allocate", torch's "not enough memory", a
+# C++ bad_alloc) or ends with Windows' STATUS_NO_MEMORY.  An allocation
+# refused inside native code can end it with no Python traceback at all, so
+# both are read.
+_OUT_OF_MEMORY_LINE = re.compile(
+    r"MemoryError|Unable to allocate|not enough memory|bad_alloc|out of memory"
+    r"|WinError 1455|paging file is too small",
+    re.IGNORECASE)
+# NTSTATUS a native allocation ends a process with: no memory, and the
+# commit limit reached (0xC000012D, what a Job's memory ceiling gives).
+_STATUS_NO_MEMORY = 0xC0000017
+_STATUS_COMMITMENT_LIMIT = 0xC000012D
+_NO_MEMORY_EXIT_CODES = frozenset({_STATUS_NO_MEMORY, _STATUS_COMMITMENT_LIMIT})
+# Exits at the memory share in a row before the supervisor's long cooldown,
+# as the unhealthy-exit breaker does for crashes: a child whose steady need
+# is above its share would otherwise be restarted every backoff, forever.
+_MEMORY_EXIT_LIMIT = 3
+
+
+# The memory cooldown doubles each time it is taken again with no ordinary
+# exit between, so a child that can never fit is tried less and less often
+# (review of cb74bf00b: 1 s, 1 s, 1800 s, repeating for ever).  It stops
+# doubling at one try a day: a machine that got more RAM free is found again
+# within a day without anyone resetting anything.
+_MEMORY_COOLDOWN_MAX_S = 24 * 3600.0
+
+
+def _memory_cooldown_s(trips: int) -> float:
+    """The wait after the ``trips``-th memory cooldown in a row."""
+    return min(_breaker_cooldown_s() * (2 ** max(0, trips - 1)),
+               max(_breaker_cooldown_s(), _MEMORY_COOLDOWN_MAX_S))
+
+
+def _breaker_cooldown_s() -> float:
+    """The breakers' long cooldown (HEVOLVE_SUPERVISOR_BREAKER_COOLDOWN_S)."""
+    try:
+        return float(os.environ.get('HEVOLVE_SUPERVISOR_BREAKER_COOLDOWN_S', '1800'))
+    except ValueError:
+        return 1800.0
+
+
+def _hevolveai_share():
+    """(cpu, ram, free_vram) fractions of the machine HevolveAI may use,
+    read from the one place they live (core.resource_governor)."""
+    from core.resource_governor import (
+        HEVOLVEAI_CPU_FRACTION, HEVOLVEAI_FREE_VRAM_FRACTION,
+        HEVOLVEAI_RAM_FRACTION)
+    return HEVOLVEAI_CPU_FRACTION, HEVOLVEAI_RAM_FRACTION, HEVOLVEAI_FREE_VRAM_FRACTION
+
+
+def _child_cpu_fraction(mode: str):
+    """The child's CPU cap in governor ``mode``: the mode's wish, never
+    above HevolveAI's share of the machine.  None for an unknown mode."""
+    wish = _MODE_CPU_FRACTION.get((mode or '').lower())
+    if wish is None:
+        return None
+    cpu_share, _, _ = _hevolveai_share()
+    return min(wish, cpu_share)
+
+
+def _child_cpu_fraction_now() -> float:
+    """The CPU cap for a child that starts now: the cap of the governor's
+    current mode, so a respawn while the person is at the desk keeps the
+    5% it had (review of cb74bf00b: every spawn reset it to the 30% share
+    until the next mode change).  The share itself when the mode cannot be
+    read."""
+    fraction = None
+    try:
+        from core.resource_governor import get_governor
+        fraction = _child_cpu_fraction(get_governor().get_mode())
+    except Exception:
+        logger.debug("hevolveai child: governor mode not read", exc_info=True)
+    return fraction if fraction is not None else _hevolveai_share()[0]
+
+
+def _hevolveai_ram_limit_bytes() -> int:
+    """The child's memory ceiling: its RAM share of this machine's
+    physical memory (the governor's own reader of total RAM)."""
+    from core.resource_governor import ResourceEnforcer
+    _, ram_fraction, _ = _hevolveai_share()
+    return int(ResourceEnforcer._get_total_ram_gb() * ram_fraction * (1024 ** 3))
 
 
 # -- Configuration ----------------------------------------------------
@@ -473,7 +577,27 @@ def _port_in_use(port: int) -> bool:
         return False
 
 
-_JOB = _JobHandle(owner='hevolveai_supervisor')
+class _JobHandle(JobHandle):
+    """The HevolveAI child's own job (core.child_lifecycle.JobHandle):
+    kill-on-close, breakaway, the CPU rate cap, and a memory ceiling at the
+    child's RAM share of the machine (JOB_MEMORY; owner, 27 Nov: HevolveAI
+    stays inside 20% of RAM).  Past it the child's own allocations fail
+    instead of the machine's commit running out.  The thread-pool bound in
+    _build_env is what keeps the child under it; this is the backstop (an
+    allocation refused inside native code can end the child, which the
+    supervisor restarts).  The share is read when the limits are set.
+
+    Keep one instance alive in module scope for the lifetime of the parent
+    process -- releasing the last reference closes the handle, which kills
+    every assigned process.  Do NOT call ``.close()`` from restart code.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(owner='hevolveai_supervisor',
+                         memory_limit=lambda: _hevolveai_ram_limit_bytes())
+
+
+_JOB = _JobHandle()
 
 
 # -- Supervisor lifecycle ---------------------------------------------
@@ -579,6 +703,13 @@ class _Supervisor(ProcessSupervisor):
     # #59: reset the backoff after a healthy run so a transient crash after
     # hours of uptime respawns promptly (the base resets at this uptime).
     reset_backoff_after = 60.0
+    # The child said it ran out of memory (_OUT_OF_MEMORY_LINE), and how many
+    # of its exits in a row were at its memory share.  Class-level starting
+    # values, so a supervisor built without __init__ (tests build one with
+    # __new__ and set only the breaker state they drive) still has them.
+    _ran_out_of_memory = False
+    _consecutive_memory_exits = 0
+    _memory_cooldown_trips = 0
 
     def __init__(self) -> None:
         super().__init__()
@@ -900,6 +1031,47 @@ class _Supervisor(ProcessSupervisor):
             env['HEVOLVE_NODE_ID'] = _nid
         else:
             env.pop('HEVOLVE_NODE_ID', None)
+        # ONE WORKER PER NUMERIC POOL (see _CHILD_THREAD_POOL_VARS): set before
+        # the child's first import, so numpy/torch size their pools from it.
+        for _var in _CHILD_THREAD_POOL_VARS:
+            env.setdefault(_var, '1')
+        # Said at every spawn: an operator's larger value is kept (setdefault),
+        # and with the RAM ceiling below a child with wide pools reaches it in
+        # hours (cc12b886, Master 11.487).
+        logger.info("hevolveai child: numeric pools %s",
+                    ' '.join(f"{v}={env[v]}" for v in _CHILD_THREAD_POOL_VARS))
+        # THE CHILD'S SHARE OF THIS MACHINE (owner 2026-11-27), from the one
+        # place it lives: the child keeps its own GPU loads inside the VRAM
+        # share and sizes its in-memory buffers from the RAM share (streaming
+        # to disk past it); the Job Object holds RAM and CPU from outside.
+        # The env contract was agreed with the HevolveAI lane (cc12b886,
+        # board 2026-11-27T18:34Z); the child's readers are that lane's.
+        try:
+            _cpu, _ram, _vram = _hevolveai_share()
+            env['HEVOLVE_BUDGET_CPU_FRACTION'] = str(_cpu)
+            env['HEVOLVE_BUDGET_RAM_FRACTION'] = str(_ram)
+            env['HEVOLVE_BUDGET_FREE_VRAM_FRACTION'] = str(_vram)
+        except Exception:
+            logger.debug("hevolveai child: budget shares unavailable", exc_info=True)
+        # THE GPU FENCE: HevolveAI runs on the CPU by design
+        # (hevolveai config._get_default_device; HEVOLVE_ALLOW_CUDA=1 is its
+        # one door to the GPU), yet live 2026-11-28 the child held 1939 MB of
+        # the 8 GB card beside the 4B's 4974 MB.  Decided from that switch
+        # alone, never from an inherited CUDA_VISIBLE_DEVICES (the governor
+        # writes and clears that in this process's own environment,
+        # core/resource_governor.py): off, the child sees no GPU; on, it keeps
+        # a real device id and an inherited empty fence is lifted.  The same
+        # fence the GPU worker gives its CPU workers (gpu_worker.py).
+        if env.get('HEVOLVE_ALLOW_CUDA', '').strip() == '1':
+            if env.get('CUDA_VISIBLE_DEVICES') == '':
+                env.pop('CUDA_VISIBLE_DEVICES', None)
+            logger.info("hevolveai child: GPU allowed (HEVOLVE_ALLOW_CUDA=1), "
+                        "CUDA_VISIBLE_DEVICES=%r",
+                        env.get('CUDA_VISIBLE_DEVICES', '<all>'))
+        else:
+            env['CUDA_VISIBLE_DEVICES'] = ''
+            logger.info("hevolveai child: runs on the CPU, no GPU visible "
+                        "(HEVOLVE_ALLOW_CUDA=1 gives it the GPU)")
         if self.pythonpath:
             existing = env.get('PYTHONPATH', '')
             env['PYTHONPATH'] = (
@@ -1023,7 +1195,7 @@ class _Supervisor(ProcessSupervisor):
         """
         try:
             new_mode = (data or {}).get('new_mode', '').lower()
-            fraction = _MODE_CPU_FRACTION.get(new_mode)
+            fraction = _child_cpu_fraction(new_mode)
             if fraction is None:
                 return
             ok = _JOB.set_cpu_rate(fraction)
@@ -1057,10 +1229,21 @@ class _Supervisor(ProcessSupervisor):
         # canonical Windows process HANDLE AssignProcessToJobObject needs.
         if sys.platform == 'win32' and _JOB.handle is not None:
             _JOB.assign(getattr(proc, '_handle', 0))
+            # The child's CPU is held to its share from the start: the cap
+            # used to be set only by the next governor mode change, so until
+            # then the child ran with no CPU cap at all.  It starts at the
+            # cap of the mode the governor is in now; a mode change then
+            # moves it (_child_cpu_fraction).
+            try:
+                _JOB.set_cpu_rate(_child_cpu_fraction_now())
+            except Exception:
+                logger.debug("hevolveai child: initial CPU cap not set", exc_info=True)
         self._register_with_governor(self._current_pid)
 
     def _format_stdout_line(self, line: str) -> None:
         logger.info('hevolveai: %s', line)
+        if _OUT_OF_MEMORY_LINE.search(line or ''):
+            self._ran_out_of_memory = True
 
     def _on_child_exit(self, rc, uptime) -> bool:
         """#59 circuit breakers. The pre-spawn _hevolveai_available check is the
@@ -1093,6 +1276,38 @@ class _Supervisor(ProcessSupervisor):
         """
         if self._current_pid is not None:
             self._unregister_from_governor(self._current_pid)
+        # AT ITS MEMORY SHARE: named in the log at every such exit, and after
+        # _MEMORY_EXIT_LIMIT in a row the long cooldown, said once, instead of
+        # a restart every backoff (a child can hit its share minutes or hours
+        # after a start, so the uptime breakers below never see it).
+        memory_exit = (self._ran_out_of_memory
+                       or (rc is not None
+                           and (rc & 0xFFFFFFFF) in _NO_MEMORY_EXIT_CODES))
+        self._ran_out_of_memory = False
+        if memory_exit:
+            self._consecutive_memory_exits += 1
+            logger.warning(
+                "hevolveai_supervisor: the child ended at its memory share "
+                "(%.1f GB of this machine's RAM) rc=%s after %.0fs; %d in a row",
+                _JOB.memory_limit_bytes / (1024 ** 3), rc, uptime,
+                self._consecutive_memory_exits)
+            if self._consecutive_memory_exits >= _MEMORY_EXIT_LIMIT:
+                self._memory_cooldown_trips += 1
+                _cooldown = _memory_cooldown_s(self._memory_cooldown_trips)
+                self.last_error = (
+                    f'hevolveai ended at its memory share '
+                    f'{self._consecutive_memory_exits}x in a row -- cooling '
+                    f'down {_cooldown:.0f}s, then re-arming (its steady need '
+                    f'is above its share: see its numeric pools and buffers).')
+                logger.error("hevolveai_supervisor: %s", self.last_error)
+                self._consecutive_memory_exits = 0
+                self._consecutive_fast_fails = 0
+                self._consecutive_unhealthy = 0
+                self.extra_wait_once = _cooldown
+                return False
+        else:
+            self._consecutive_memory_exits = 0
+            self._memory_cooldown_trips = 0
         _FAST_FAIL_S, _FAST_FAIL_LIMIT = 5.0, 5
         _UNHEALTHY_S, _UNHEALTHY_LIMIT = 60.0, 6
         if uptime < _FAST_FAIL_S:
@@ -1109,11 +1324,7 @@ class _Supervisor(ProcessSupervisor):
             _window = (_FAST_FAIL_S
                        if self._consecutive_fast_fails >= _FAST_FAIL_LIMIT
                        else _UNHEALTHY_S)
-            try:
-                _cooldown = float(os.environ.get(
-                    'HEVOLVE_SUPERVISOR_BREAKER_COOLDOWN_S', '1800'))
-            except ValueError:
-                _cooldown = 1800.0
+            _cooldown = _breaker_cooldown_s()
             self.last_error = (
                 f'hevolveai exited rc={rc} unhealthily {_n}x in a row '
                 f'(uptime <{_window:.0f}s each) -- breaker tripped: '

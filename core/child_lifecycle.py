@@ -26,8 +26,10 @@ and every bound child together (review of #141, 20 Nov).
 
 ``bind_to_parent`` does NOT ask for ``CREATE_BREAKAWAY_FROM_JOB``.  A process
 that needs a job of its own (hevolveai_supervisor: it also caps the child's
-CPU rate job-wide) creates its own ``JobHandle`` and spawns with
-``CREATE_BREAKAWAY_FROM_JOB``; ``JobHandle`` stays here for that one use.
+CPU rate job-wide, and its memory at the child's RAM share) creates its own
+``JobHandle`` and spawns with ``CREATE_BREAKAWAY_FROM_JOB``; ``JobHandle``
+stays here for that one use.  A ``memory_limit`` on that job holds only the
+child spawned into it, never this process.
 
 Windows only.  Elsewhere ``bind_to_parent`` returns False and does nothing.
 """
@@ -36,12 +38,13 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
-from typing import Optional
+from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
+JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
 JOBOBJECT_EXTENDED_LIMIT_INFO_CLS = 9    # JobObjectExtendedLimitInformation
 JOBOBJECT_CPU_RATE_CONTROL_INFO_CLS = 15  # JobObjectCpuRateControlInformation
 JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x1
@@ -55,12 +58,21 @@ class JobHandle:
     Keep the instance alive for the lifetime of the parent process --
     releasing the last reference closes the handle, which kills every
     assigned process.  That is the intended lifecycle binding.
+
+    ``memory_limit``: a callable giving the job's memory ceiling in bytes,
+    read when the limits are set (0, or an error, sets none).  Past it the
+    assigned children's own allocations fail instead of the machine's commit
+    running out.  ``memory_limit_bytes`` is what was set (0: none).
     """
 
-    def __init__(self, owner: str = 'child_lifecycle') -> None:
+    def __init__(self, owner: str = 'child_lifecycle',
+                 memory_limit: Optional[Callable[[], int]] = None) -> None:
         self.owner = owner
         self.handle: Optional[int] = None
         self._kernel32 = None
+        self._memory_limit = memory_limit
+        # The memory ceiling as set on the job (0: none set).
+        self.memory_limit_bytes = 0
 
     def create(self) -> Optional[int]:
         """Create the Job Object and set the kill-on-close + breakaway-ok
@@ -106,7 +118,8 @@ class JobHandle:
             return None
 
     def _set_limits(self) -> bool:
-        """Apply KILL_ON_JOB_CLOSE + BREAKAWAY_OK to the job."""
+        """Apply KILL_ON_JOB_CLOSE + BREAKAWAY_OK to the job, and the
+        ``memory_limit`` ceiling (JOB_MEMORY) when one is given."""
         # JOBOBJECT_EXTENDED_LIMIT_INFORMATION (matches resource_governor.py)
         class _IO_COUNTERS(ctypes.Structure):
             _fields_ = [('_' + str(i), ctypes.c_ulonglong) for i in range(6)]
@@ -139,6 +152,17 @@ class JobHandle:
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_BREAKAWAY_OK
         )
+        limit = 0
+        if self._memory_limit is not None:
+            try:
+                limit = int(self._memory_limit() or 0)
+            except Exception as e:  # pragma: no cover -- defensive
+                limit = 0
+                logger.warning("%s: memory ceiling not set: %s", self.owner, e)
+        if limit > 0:
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY
+            info.JobMemoryLimit = limit
+            self.memory_limit_bytes = limit
         ok = self._kernel32.SetInformationJobObject(
             self.handle,
             JOBOBJECT_EXTENDED_LIMIT_INFO_CLS,
@@ -169,10 +193,11 @@ class JobHandle:
     def set_cpu_rate(self, cpu_fraction: float) -> bool:
         """Live-update the job's CPU rate cap (job-wide).
 
-        ``cpu_fraction`` is a fraction of ONE logical core (0.05 = 5%).
-        Windows clamps the rate field at 1 (0.01%); we floor at 100 (1%)
-        so a near-zero cap doesn't starve a child out of even emitting its
-        shutdown logs.  Never call this on the process's shared job
+        ``cpu_fraction`` is a fraction of the WHOLE machine's CPU (CpuRate
+        counts cycles per 10,000 across all processors; 0.05 = 5% of the
+        machine).  Windows clamps the rate field at 1 (0.01%); we floor at
+        100 (1%) so a near-zero cap doesn't starve a child out of even
+        emitting its shutdown logs.  Never call this on the process's shared job
         (core.resource_governor): the cap would apply to every child in it.
         """
         if self.handle is None or self._kernel32 is None:
