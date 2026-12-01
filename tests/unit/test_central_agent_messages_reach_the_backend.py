@@ -276,7 +276,12 @@ def test_a_slow_backend_gets_one_copy_across_a_resend(rr, central, publisher,
         server.server_close()
     assert [r.get('message') for r in received] == ['one message']
     assert 'do not send it again' in first, first
-    assert again.startswith('Message already sent'), again
+    # Not resent, and not called delivered either: whether the one copy
+    # arrived is not known (rv_c96a's review of c96aec1b0, finding 1).
+    from hartos.lifecycle_hooks import SEND_UNCONFIRMED_REPLY, send_delivered
+    assert again.startswith(SEND_UNCONFIRMED_REPLY), again
+    assert 'do not send them again' in again, again
+    assert not send_delivered(again)
 
 
 def test_centrals_deploy_points_both_starts_at_the_backend():

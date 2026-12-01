@@ -11,7 +11,7 @@ Pattern from: integrations/vision/minicpm_installer.py (detect_gpu)
 import logging
 import os
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -37,17 +37,34 @@ MODE_LADDER: Dict[str, Tuple[str, ...]] = {
 #: A live session (a person watching) needs this real-time factor or better: frames made per
 #: frame shown.  Below it the face lags its voice, which is worse than the voice alone.
 LIVE_RTF = 1.0
+#: The 'gpu' mode's speed gates a live face only once this many runs are kept (typical_rtf: their
+#: median); fewer, and the mode is judged by its fit alone, as an unmeasured 'gpu' always was.
+MIN_RUNS_FOR_SPEED = 3
+#: A 'gpu' mode refused only for its typical speed is tried again this often, for this long
+#: (_speed_probe_open): new runs can then replace old slow readings.
+SPEED_PROBE_EVERY_S = 3600.0
+SPEED_PROBE_WINDOW_S = 600.0
 #: The speed kept per (model, mode) is the MINIMUM of the last RTF_SAMPLES runs on this machine:
-#: one slow run (a busy CPU) is enough to keep a live face off that mode.
+#: one slow run (a busy CPU) is enough to keep a live face off an OFFLOAD mode.  The 'gpu' mode is
+#: gated by typical_rtf instead (the median, after MIN_RUNS_FOR_SPEED runs): the minimum let one
+#: slow run turn the live face off for good, since no later run could replace it.
 RTF_SAMPLES = 5
-#: Over a mode's measured CUDA peak: activations beyond the steady peak and the CUDA context --
-#: the same 0.3 GB get_effective_budget allows over a measured model size.
+#: Over a mode's measured CUDA peak (torch's allocated peak): activations beyond the steady peak --
+#: the same 0.3 GB get_effective_budget allows over a measured model size.  It does NOT cover the
+#: whole CUDA context: the face process measured 0.971-0.989 GB against a 0.535 GB peak, so the
+#: 'gpu' mode is also floored at the budget's min_vram (_suggest_measured_mode).
 MODE_HEADROOM_GB = 0.3
 #: The key the per-mode measurements live under in vram_measured.json.  The old loader keeps only
 #: numeric values, so a file with this key stays readable by it (and its model-only records by us).
 _MODES_KEY = '__modes__'
+#: The key the post-load readings' declarations live under (VRAMManager._load_reading); like
+#: _MODES_KEY it is not numeric, so the old loader keeps reading the flat values beside it.
+_MEASURED_DECLARED_KEY = '__measured_declared__'
 
 # VRAM budget table: tool_name -> (min_vram_gb, model_size_gb)
+# CHANGE A ROW WHEN THE TOOL'S GPU LOAD CHANGES (dtype, quant, weights): the row is the
+# code's own statement of that load, and the 'gpu' peak measured under the old row is
+# then measured again instead of booked forever (VRAMManager._mode_row).
 VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "acestep":              (6.0,  4.0),
     "diffrhythm":           (6.0,  4.0),    # singing voice synthesis
@@ -81,6 +98,9 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     # peaked at 971-989 MB streaming 512x512 (int8 weights, CUDA graphs).
     "avatarforcing":        (1.0,  1.0),
     "minicpm":              (6.0,  4.0),
+    # Speaker turns (Nemotron-3-Diarization through NeMo-Speech.cpp): CPU
+    # only, measured 2026-11-30 at about 155 MB of RAM and no GPU memory.
+    "speaker-turns-nemotron-3": (0.0, 0.0),
     # Primary LLM (llama-server, Qwen3.5-4B Q4).  It is served by
     # llama_config/llamacpp_manager, not RuntimeToolManager, so nothing
     # calls allocate() for it -- but every OTHER selector must still
@@ -127,9 +147,13 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_mms_tts":          (1.0,  0.7),    # ~50+ langs (per-lang VITS, Meta)
     # Phonetic transcriber (drivendata/pasketti-phonetic, WavLM Large CTC,
     # design 1125 C1), keyed by its catalog id, which is also its worker's
-    # tool name.  1.26 GB of fp32 weights (fp32 only, per its card) plus room
-    # for a clip's activations; auto-tightens via record_actual_usage.
-    "phonetic-pasketti":    (2.0,  1.3),
+    # tool name.  On the GPU it loads in fp16 (phonetic_tool._load): its card
+    # names fp32, but fp16 heard the same IPA on 44/44 bench clips (2026-12-01,
+    # build14 near-miss + stt_run2 room clips) with a 0.74 GB peak (fp32: 1.44)
+    # and 0.62 GB of weights; the floor adds its worker's own CUDA context
+    # (~0.45 GB, as the face process measured; see MODE_HEADROOM_GB).  On the
+    # CPU it stays fp32.  Auto-tightens via record_actual_usage.
+    "phonetic-pasketti":    (1.2,  0.65),
 }
 
 
@@ -142,6 +166,21 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
 # one implementation; HARTOS cannot import Nunba, so the canonical home is here.)
 _CUDA12_MIN_DRIVER_WIN = 527.41    # Windows
 _CUDA12_MIN_DRIVER_LINUX = 525.60  # Linux
+
+
+def _declaration(tool_name: str) -> Optional[List[float]]:
+    """``tool_name``'s VRAM_BUDGETS row as stored beside its mode readings (a list, as JSON
+    keeps it), or None for a tool with no declaration.  The load those readings belong to
+    (VRAMManager._mode_row)."""
+    declared = VRAM_BUDGETS.get(tool_name)
+    return [float(x) for x in declared] if declared else None
+
+
+def _same_load(recorded: Optional[List[float]], tool_name: str) -> bool:
+    """A reading stored with ``recorded`` (the declaration it was taken under, or None when it
+    was written before readings carried one) belongs to the load ``tool_name`` declares today.
+    The one rule behind VRAMManager._load_reading and VRAMManager._mode_row."""
+    return recorded == _declaration(tool_name)
 
 
 def _nvidia_driver_supports_cuda12(driver_version: Optional[str]) -> bool:
@@ -375,6 +414,8 @@ class VRAMManager:
         # conservative stub budgets (e.g. new OmniVoice at 3.0 GB) to
         # auto-tighten after the first real load without a code change.
         self._measured: Dict[str, float] = {}
+        # The VRAM_BUDGETS row each post-load reading was taken under (_load_reading).
+        self._measured_declared: Dict[str, Optional[List[float]]] = {}
         # Per-(model, mode) measurements: "tool@mode" -> {'peak_gb': max seen, 'rtf': last N}.
         self._modes: Dict[str, Dict[str, Any]] = {}
         self._measured_path = self._resolve_measured_path()
@@ -407,6 +448,11 @@ class VRAMManager:
                     for k, v in data.items()
                     if isinstance(v, (int, float)) and v > 0
                 }
+                declared_by = data.get(_MEASURED_DECLARED_KEY)
+                self._measured_declared = {
+                    str(k): [float(x) for x in v]
+                    for k, v in (declared_by.items() if isinstance(declared_by, dict) else ())
+                    if isinstance(v, list)}
                 modes = data.get(_MODES_KEY)
                 if isinstance(modes, dict):
                     # Row by row: one malformed row is skipped, never the whole file (review
@@ -416,10 +462,15 @@ class VRAMManager:
                     for k, v in modes.items():
                         try:
                             rtf = v.get('rtf') or []
+                            declared = v.get('declared')
                             self._modes[str(k)] = {
                                 'peak_gb': float(v.get('peak_gb') or 0.0),
                                 'rtf': [float(x) for x in rtf
-                                        if isinstance(x, (int, float)) and x > 0][-RTF_SAMPLES:]}
+                                        if isinstance(x, (int, float)) and x > 0][-RTF_SAMPLES:],
+                                # The load these were measured under (_mode_row); None for a
+                                # row written before rows carried it.
+                                'declared': ([float(x) for x in declared]
+                                             if isinstance(declared, list) else None)}
                         except (AttributeError, TypeError, ValueError) as e:
                             logger.debug(f"VRAM measured: mode row {k!r} skipped: {e}")
         except Exception as e:
@@ -432,7 +483,8 @@ class VRAMManager:
         try:
             tmp = self._measured_path.with_suffix('.json.tmp')
             tmp.write_text(
-                json.dumps({**self._measured, _MODES_KEY: self._modes}, indent=2),
+                json.dumps({**self._measured, _MODES_KEY: self._modes,
+                            _MEASURED_DECLARED_KEY: self._measured_declared}, indent=2),
                 encoding='utf-8',
             )
             tmp.replace(self._measured_path)
@@ -471,6 +523,7 @@ class VRAMManager:
                 return
             prev = self._measured.get(tool_name)
             self._measured[tool_name] = round(gb, 2)
+            self._measured_declared[tool_name] = _declaration(tool_name)
             self._persist_measured()
 
             declared = VRAM_BUDGETS.get(tool_name)
@@ -478,7 +531,8 @@ class VRAMManager:
                 logger.warning(
                     f"{tool_name} measured {gb:.1f} GB — 50%+ over declared "
                     f"{declared[1]:.1f} GB.  Consider raising VRAM_BUDGETS.  "
-                    f"can_fit() will use the measurement from now on."
+                    f"can_fit() books this reading until {tool_name}'s VRAM_BUDGETS "
+                    f"row changes; a changed row is booked as declared until its next load."
                 )
             elif prev is None:
                 logger.info(
@@ -504,7 +558,16 @@ class VRAMManager:
         declared = VRAM_BUDGETS.get(tool_name)
         if not declared:
             return None
-        measured_size = self._measured.get(tool_name)
+        measured_size = self._load_reading(tool_name)
+        # A request's peak (the 'gpu' mode's, record_mode_measurement) counts when it is larger
+        # than what is booked now: the post-load reading misses a clip's activations.  Live
+        # 2026-11-30 the phonetic worker read 1.18 GB at load and held 1663 MiB after clips, and
+        # booked at the load reading it filled the card beside the chat model.  A peak only ever
+        # raises a booking: the face's 0.535 GB peak is torch's allocator without the CUDA
+        # context, under both its declared size and its post-load reading.
+        peak, _rtf = self.mode_measurement(tool_name, 'gpu')
+        if peak is not None and peak > (declared[1] if measured_size is None else measured_size):
+            measured_size = peak
         if measured_size is None:
             return declared
         min_vram, _declared_size = declared
@@ -520,26 +583,121 @@ class VRAMManager:
                                 peak_gb: Optional[float] = None,
                                 rtf: Optional[float] = None) -> None:
         """A run of ``tool_name`` in ``mode`` on this machine: its CUDA peak (the MAX seen is
-        kept) and its real-time factor (the last RTF_SAMPLES are kept; the minimum decides).
+        kept) and its real-time factor (the last RTF_SAMPLES are kept; for a live face the minimum
+        decides an offload mode, the median (typical_rtf) the 'gpu' mode).
         Out-of-range values are ignored, as record_actual_usage ignores them."""
         if not tool_name or not mode:
             return
         with self._alloc_lock:
-            entry = self._modes.setdefault(f"{tool_name}@{mode}", {'peak_gb': 0.0, 'rtf': []})
+            entry = self._mode_row(tool_name, mode)
+            if entry is None:
+                # First run of this load (for 'gpu': a new declaration, or a row written
+                # before rows carried one): its readings start over (_mode_row).
+                entry = self._modes[f"{tool_name}@{mode}"] = {'peak_gb': 0.0, 'rtf': []}
+                if mode == 'gpu':
+                    entry['declared'] = _declaration(tool_name)
             if isinstance(peak_gb, (int, float)) and 0 < peak_gb <= 64.0:
                 entry['peak_gb'] = round(max(entry['peak_gb'], float(peak_gb)), 3)
             if isinstance(rtf, (int, float)) and 0 < rtf <= 100.0:
                 entry['rtf'] = (entry['rtf'] + [round(float(rtf), 3)])[-RTF_SAMPLES:]
             self._persist_measured()
 
+    def _load_reading(self, tool_name: str) -> Optional[float]:
+        """``tool_name``'s post-load reading (record_actual_usage), or None when it was taken
+        under another VRAM_BUDGETS row or before readings carried one: the same rule as a 'gpu'
+        mode row (_mode_row), for the same reason.  An fp32-era 1.18 GB reading booked under
+        phonetic's fp16 row (1.2, 0.65) asked for 1.48 GB free, so in the tight 7 GB regime the
+        first fp16 start was refused and no fp16 reading ever replaced it (review of 64aefb15f,
+        F1).  Until the new load is read, the tool is booked by its declaration."""
+        if not _same_load(self._measured_declared.get(tool_name), tool_name):
+            return None
+        return self._measured.get(tool_name)
+
+    def _mode_row(self, tool_name: str, mode: str) -> Optional[Dict[str, Any]]:
+        """The kept readings of ``tool_name`` in ``mode``, or None when there are none for the
+        load the code declares today.
+
+        A 'gpu' row belongs to the GPU load it was measured under, and the tool's VRAM_BUDGETS
+        declaration is the code's own statement of that load: whoever changes how a model loads
+        on the GPU changes it (aa81bfb4f: phonetic fp32 -> fp16, (2.0, 1.3) -> (1.2, 0.65)).  A
+        'gpu' row measured under another declaration, or written before rows carried one, is
+        another load's: its MAX-kept peak would keep booking the old load forever (review of
+        aa81bfb4f), so it is not read, and the next run measures again.  Other modes' rows are
+        not scoped: the declaration states the GPU load and says nothing about CPU speed (for
+        phonetic the CPU stays fp32), and dropping a CPU speed would let an unmeasured CPU take
+        live turns (cpu_keeps_up) against the owner's 11-30 rule (hartos-91, 12-01).
+
+        LIMIT: the declaration is a proxy for "the GPU load changed".  A load change made
+        without editing VRAM_BUDGETS (a weight or quant swap, a driver change) keeps the old
+        peak; VRAM_BUDGETS' own comment asks for the edit."""
+        entry = self._modes.get(f"{tool_name}@{mode}")
+        if not entry:
+            return None
+        if mode == 'gpu' and not _same_load(entry.get('declared'), tool_name):
+            return None
+        return entry
+
     def mode_measurement(self, tool_name: str, mode: str
                          ) -> Tuple[Optional[float], Optional[float]]:
         """(peak_gb, rtf) measured for ``tool_name`` in ``mode`` here, or None for each one not
         measured yet.  rtf is the minimum of the kept runs."""
-        entry = self._modes.get(f"{tool_name}@{mode}") or {}
+        entry = self._mode_row(tool_name, mode) or {}
         peak = entry.get('peak_gb') or None
         runs = entry.get('rtf') or []
         return peak, (min(runs) if runs else None)
+
+    def cpu_keeps_up(self, tool_name: str) -> bool:
+        """True when ``tool_name`` hears at real time or better on this machine's CPU: its typical
+        'cpu' speed (typical_rtf, the median once MIN_RUNS_FOR_SPEED runs are kept) is at least
+        LIVE_RTF; or it is not measured enough yet, so its own runs there measure it; or the hourly
+        retry is open (_speed_probe_open), so a reading taken while the CPU was busy is not kept
+        for good.  Read by the catalog's fit for a row tagged 'cpu-when-live', which puts it on
+        the CPU while the CPU keeps up (ModelEntry.matches_compute).  Owner 2026-11-30: "any AI
+        inference in CPU which is not realtime shd not be used for a realtime task"."""
+        rtf = self.typical_rtf(tool_name, 'cpu')
+        if rtf is None or rtf >= LIVE_RTF:
+            return True
+        return self._speed_probe_open(tool_name, 'cpu')
+
+    def _speed_probe_open(self, tool_name: str, mode: str = 'gpu') -> bool:
+        """The 'gpu' mode fits but its typical speed is under real time: try it once per
+        SPEED_PROBE_EVERY_S anyway, for SPEED_PROBE_WINDOW_S (long enough for the setup's own
+        second look), so new runs can replace old readings.  Without a way back, a machine whose
+        readings turned slow while it was busy stayed "heard" for good, since the face was never
+        run again to measure it (review of the typical-speed gate, 29 Nov).  A reply on a face
+        that cannot keep up is still heard by the page's own buffer rule.  In memory only: a
+        restart opens it again.  Keyed by tool, since each tool retries one mode (the face its
+        'gpu', the phonetic model its 'cpu': cpu_keeps_up); ``mode`` only names it in the log."""
+        import time
+        now = time.time()
+        probe = getattr(self, '_speed_probes', None)
+        if probe is None:
+            probe = self._speed_probes = {}
+        opened = probe.get(tool_name)
+        if opened is not None and now - opened < SPEED_PROBE_WINDOW_S:
+            return True
+        if opened is None or now - opened >= SPEED_PROBE_EVERY_S:
+            probe[tool_name] = now
+            logger.info(f"{tool_name}: its {mode} mode measured under real time here; trying it "
+                        f"once more to measure it again")
+            return True
+        return False
+
+    def typical_rtf(self, tool_name: str, mode: str) -> Optional[float]:
+        """The speed ``tool_name`` usually runs at in ``mode`` here: the median of the kept runs,
+        once at least MIN_RUNS_FOR_SPEED are kept; None before that (unmeasured).
+
+        For the live 'gpu' gate (_suggest_measured_mode).  The minimum let one slow run decide:
+        a face made while the chat model wrote the next message, or the first run of a cold model
+        (the warm session after setup), measured under real time, the gpu mode was then skipped,
+        nothing else qualified, the face was never set up again, and no new run could replace the
+        reading: every video turn on that machine was heard for good (critic review, 29 Nov).  A
+        machine that really runs under real time still measures so in most of its runs."""
+        runs = sorted((self._mode_row(tool_name, mode) or {}).get('rtf') or [])
+        if len(runs) < MIN_RUNS_FOR_SPEED:
+            return None
+        mid = len(runs) // 2
+        return runs[mid] if len(runs) % 2 else (runs[mid - 1] + runs[mid]) / 2
 
     # ── GPU Detection ────────────────────────────────────────────
 
@@ -1133,14 +1291,35 @@ class VRAMManager:
         else:
             return "cpu_only"
 
+    def mode_need_gb(self, tool_name: str, mode: str) -> Optional[float]:
+        """The free VRAM ``mode`` of a MODE_LADDER model needs to start here: its measured peak
+        + MODE_HEADROOM_GB; an unmeasured 'gpu' its budget's model size; an unmeasured offload
+        mode None (never guessed).  'gpu' also needs at least the budget's min_vram: that is
+        can_fit's floor, which _start_sidecar gates a 'gpu' start on, and the CUDA peak leaves the
+        CUDA context out (critic review, 29 Nov: 0.835-1.0 GB free picked 'gpu', the start said
+        "won't fit", and the setup counted as failed for 10 min).  The one rule the ladder and
+        the face's room report both read."""
+        min_vram, model_size = self.get_effective_budget(tool_name) or (0.0, 0.0)
+        peak, _rtf = self.mode_measurement(tool_name, mode)
+        if peak is None:
+            if mode != 'gpu':
+                return None
+            needed = model_size
+        else:
+            needed = peak + MODE_HEADROOM_GB
+        if mode == 'gpu':
+            needed = max(needed, min_vram)
+        return needed
+
     def _suggest_measured_mode(self, tool_name: str, need: str) -> str:
         """The best of the model's modes that fits the free VRAM now and meets ``need``.
 
         Every mode needs CUDA (these engines are CUDA-only: Metal never qualifies).  A mode
-        fits when the free VRAM covers its measured peak + MODE_HEADROOM_GB; an unmeasured mode
-        is tried only if it is 'gpu' (by the model's budget) -- an offload mode is never guessed
-        small or fast enough.  'live' also needs the measured speed >= LIVE_RTF (an unmeasured
-        'gpu' passes: its first run measures it).  Reads only the memo (detect_gpu /
+        fits when the free VRAM covers its measured peak + MODE_HEADROOM_GB, and 'gpu' also needs
+        the budget's min_vram (can_fit's floor, which _start_sidecar gates a 'gpu' start on); an
+        unmeasured mode is tried only if it is 'gpu' (by the model's budget) -- an offload mode
+        is never guessed small or fast enough.  'live' also needs the measured speed >= LIVE_RTF
+        (an unmeasured 'gpu' passes: its first run measures it).  Reads only the memo (detect_gpu /
         get_free_vram): no new GPU read.  Nothing fits: 'cpu_only', and the turn is heard.
         """
         if not self.detect_gpu().get("cuda_available"):
@@ -1148,15 +1327,16 @@ class VRAMManager:
         free = self.free_vram_for(tool_name)
         for mode in MODE_LADDER[tool_name]:
             peak, rtf = self.mode_measurement(tool_name, mode)
-            if peak is None:
-                if mode != 'gpu':
-                    continue
-                needed = (self.get_effective_budget(tool_name) or (0.0, 0.0))[1]
-            else:
-                needed = peak + MODE_HEADROOM_GB
+            if mode == 'gpu':
+                rtf = self.typical_rtf(tool_name, mode)
+            needed = self.mode_need_gb(tool_name, mode)
+            if needed is None:
+                continue
             if free < needed:
                 continue
             if need == 'live' and rtf is not None and rtf < LIVE_RTF:
+                if mode == 'gpu' and self._speed_probe_open(tool_name):
+                    return mode  # a fresh run re-measures it (_speed_probe_open)
                 continue
             if need == 'live' and rtf is None and mode != 'gpu':
                 continue

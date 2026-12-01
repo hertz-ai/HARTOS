@@ -75,6 +75,9 @@ TURN_POLL_S = 1.0
 #: 60 s of face at the measured 1.46x real time is ~41 s; this bounds a slow GPU.
 IDLE_READ_TIMEOUT_S = 300.0
 POST_TIMEOUT_S = 5.0
+#: After a read ends, how long make_clip waits for the sidecar to report the session finished
+#: (_wait_until_kept): saving a 60 s clip is a local file write of ~13 MB.
+SAVE_WAIT_S = 10.0
 IDLE_PREFIX = 'idle_'
 #: A warm session's silence (warm_session): one audio window, the 50 frames at 25 fps the sidecar's
 #: audio graph is captured for (stream_server: prepare_graphs(audio_frames=50)); shorter audio is
@@ -89,9 +92,12 @@ IDLE_PATH = '/avatar/idle/{prompt_id}.mp4'
 
 _lock = threading.Lock()
 _wanted = set()  # avatar ids waiting for a clip
-# 'interrupted': the clip being made was stopped by a turn (kept wanted, made in the next pause).
+# 'interrupted': the worker's clip did not run to its end -- a turn stopped it, or the one session
+# slot was busy -- so it stays wanted and backs off (the worker's own flag).
+# 'stopped': cancel_idle stopped the session being opened or read now (make_clip's own read: a
+# stopped stream is not waited for).  Two flags: one meaning per flag (review of the #43 race fix).
 _job = {'thread': None, 'sid': None, 'port': None, 'posting': False, 'cancel': False,
-        'interrupted': False, 'backoff_s': 0.0}
+        'interrupted': False, 'stopped': False, 'backoff_s': 0.0}
 
 
 def face_output_dir() -> Path:
@@ -162,6 +168,7 @@ def cancel_idle(reason: str = 'a live reply') -> bool:
             _job['cancel'] = True  # make_clip stops it as soon as its sid is known
         if sid or posting:
             _job['interrupted'] = True
+            _job['stopped'] = True
     if sid and port:
         _stop_session(port, sid)
     if sid or posting:
@@ -308,7 +315,7 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
             if not warm_seconds:
                 _job['interrupted'] = True
             return None
-        _job.update(posting=True, cancel=False)
+        _job.update(posting=True, cancel=False, stopped=False)
     sid, r = None, None
     try:
         r = pooled_post_once(f'http://127.0.0.1:{port}/session', timeout=POST_TIMEOUT_S, json={
@@ -346,6 +353,9 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
     finally:
         with _lock:
             _job.update(sid=None, port=None)
+            stopped = _job.get('stopped') or _job['cancel']
+    if not stopped:
+        _wait_until_kept(port)
     kept = out / f'{sid}.mp4'
     if not kept.is_file():  # stopped (a live reply) or incomplete: nothing kept, asked again later
         logger.info(f"{TOOL} idle: avatar {avatar_id}'s "
@@ -398,6 +408,25 @@ def warm_session(avatar_id, port) -> bool:
     except Exception as e:
         logger.info(f"{TOOL} idle: warm session for avatar {avatar_id} failed: {type(e).__name__}: {e}")
         return False
+
+
+def _wait_until_kept(port) -> None:
+    """Wait for the sidecar to finish the session it just streamed.  It keeps a complete stream
+    (stream_server.save_stream) AFTER the viewer's last byte, and only then reports running=False
+    on /health; reading <sid>.mp4 at once raced that write.  Live on build #9, 29 Nov 01:46:51: the
+    warm session's read ended at .231 and found no file, logged "not completed", and the file
+    landed a moment later and was left behind; the idle clip's first attempt on build #8 (19:58:39,
+    "not completed; asked again later") looks the same.  Bounded by SAVE_WAIT_S; an unreadable
+    /health stops the wait."""
+    from core.http_pool import pooled_get
+    deadline = time.monotonic() + SAVE_WAIT_S
+    while time.monotonic() < deadline:
+        try:
+            if not (pooled_get(f'http://127.0.0.1:{port}/health', timeout=2).json() or {}).get('running'):
+                return
+        except Exception:
+            return
+        time.sleep(0.1)
 
 
 def with_idle_face(fillers, prompt_id, avatar_id, phone_base: str = '') -> list:

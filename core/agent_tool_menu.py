@@ -165,8 +165,10 @@ COMMAND_TOOLS = frozenset({'Shell_Command'})
 #: or request_tools attaches.  Review of 123078e38 (M1): Agent_Browser rode
 #: the time and visual legs' full closure list onto every agent (~386
 #: schema tokens a leg).  command_tools() still hands a coding goal only the
-#: command tools.
-ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser'})
+#: command tools.  ask_agent (integrations.agentic_router.ask_agent_tool) too:
+#: a step that names it gets it; rv_ask F1 on d89ba714c, it rode the time and
+#: visual legs at 637 schema characters a leg.
+ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser', 'ask_agent'})
 
 CREATE_LEG_EXTRA_TOOLS = frozenset({
     'create_code_shard', 'get_coding_benchmarks',
@@ -460,7 +462,8 @@ def _hosted_turn_models(agent):
     return hosted_models(cfg.get('config_list') if isinstance(cfg, dict) else None)
 
 
-def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
+def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
+                      step_names_tools=False):
     """Defer tool schemas from ``agent`` until they fit the LIVE n_ctx.
 
     The budget half of :func:`defer_helper_schema`.  That function answers
@@ -530,7 +533,36 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
       4. everything else, in the order the agent already holds it (stable, so
          two turns with the same geometry prune the same way).
 
-    Returns the set of names deferred — empty when the set already fits, when
+    A STEP THAT NAMES ITS TOOLS (``step_names_tools=True``, the per-action
+    door when the step's own recipe names at least one tool) keeps groups 1
+    to 3 and defers group 4 whether or not it fits.  The room above is what
+    the schema MAY take, measured against a fixed floor for the messages; it
+    says nothing of what this step's messages need.  Live 28 Nov 2026, build
+    #8, News Channel agent, request 1795887518 (hartos-3b's RCA #319): the
+    crawl step named one tool ("Tier-1 named attach: action 1 names
+    ['crawl4ai_crawl'] -> 1 tools") and was sent 54, about 6.3k tokens of a
+    12,288 window, because 54 fit under the 8,704 room.  The wire trim then
+    cut the step's own crawl result to its 64-token floor, and the model
+    wrote three stories with links that do not exist.  The recipe is the
+    authority on what the step uses; everything else stays executable and
+    comes back through ``request_tools``.
+
+    WHAT THE AGENT WAS HANDED STAYS.  A fit that is not the per-action door
+    (``turn_protect`` False: request_tools, and the attach a turn's own words
+    cause) protects what was just attached; those names are remembered on
+    the agent (``_hart_given_tools``) and the step rule leaves them on.  The
+    door runs again on every re-steer of one action and right after the
+    turn's attach, so without the record it took back the tool the model had
+    just asked for, and a local model could loop: ask, re-steer, gone
+    (rv_menu1's review of c5017344f, probed with real agents).  They are
+    still deferred when the room itself is short, as before.  The record is
+    never cleared, as the parent never took such a tool back except for
+    room, and it holds everything a request attached, which the loose
+    matcher of request_tools makes wider than what was asked for (one
+    "delegate to specialist" handed over six tools, rv_menu1 on d8cdfd618).
+
+    Returns the set of names deferred — empty when nothing was deferred (the
+    set fits and no step rule applies), when
     the geometry cannot be read, when the agent has no schema, or when its
     model is not the local llama-server.  NEVER
     raises: it runs on the per-turn dispatch path, and a token optimisation may
@@ -559,6 +591,14 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
                 pass
         keep_first = ({'request_tools'} | asked
                       | set(getattr(agent, '_hart_turn_protect', None) or ()))
+        # Handed to the agent outside the per-action door: see the docstring.
+        given = set(getattr(agent, '_hart_given_tools', None) or ())
+        if asked and not turn_protect:
+            given |= asked
+            try:
+                agent._hart_given_tools = set(given)
+            except Exception:
+                pass
 
         if room is None:
             hosted = _hosted_turn_models(agent)
@@ -589,10 +629,18 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
             return (2, idx)
 
         ranked = sorted(enumerate(block), key=_rank)
-        used, kept, drop = 0, [], set()
+        used, kept, drop, by_step = 0, [], set(), set()
         for _idx, entry in ranked:
             name = ((entry.get('function') or {}).get('name')
                     if isinstance(entry, dict) else None)
+            if (step_names_tools and name and name not in given
+                    and _rank((_idx, entry))[0] == 2):
+                # Not named by the step, not in the leg's own set, not
+                # handed to the agent since: deferred whatever the room, so
+                # the step's messages keep theirs.
+                drop.add(name)
+                by_step.add(name)
+                continue
             cost = _schema_tokens({'tools': [entry]})
             if used + cost <= room:
                 used += cost
@@ -620,11 +668,17 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False):
             return set()
         removed = defer_helper_schema(agent, drop)
         if removed:
+            _for_step = len(set(removed) & by_step)
             tool_logger.info(
-                "tool schema bounded to the live n_ctx: kept ~%d tok of %d "
-                "available, deferred %d tool(s) -- still executable and "
+                "tool schema %s: kept ~%d tok of %d "
+                "available, deferred %d tool(s)%s -- still executable and "
                 "re-attachable via request_tools: %s",
-                used, room, len(removed), ', '.join(sorted(removed)))
+                ("bounded to the live n_ctx" if not _for_step
+                 else "narrowed to what the step names"),
+                used, room, len(removed),
+                (f" ({_for_step} the step does not name)" if _for_step
+                 else ""),
+                ', '.join(sorted(removed)))
         return removed
     except Exception as e:
         tool_logger.warning(f"tool schema ctx-fit skipped: {e}")
@@ -1093,6 +1147,29 @@ def named_function_names(names, registry):
     return out
 
 
+def attachable_tool_names(registry, core_tools=None):
+    """Every name a step can name a tool by that attach_for_names attaches:
+    each core closure's name, each service tool's name and each of its
+    endpoints' function names, from the same two sources attach_for_names
+    reads.  Read against a step's words by
+    hartos.lifecycle_hooks.text_named_tools, so CREATE's per-step attach
+    gives a step the tools its prose names ("Use crawl4ai to read ...") as
+    well as its `<tool>: <argument>` title.  Never raises: an unreadable
+    registry yields the core names, and says so."""
+    out = [str(t[0]) for t in (core_tools or []) if t and t[0]]
+    try:
+        from integrations.service_tools.registry import endpoint_function_name
+        for tool_name, tool in (getattr(registry, '_tools', None) or {}).items():
+            out.append(str(tool_name))
+            for ep_name in (getattr(tool, 'endpoints', None) or {}):
+                out.append(endpoint_function_name(tool_name, ep_name))
+    except Exception as err:
+        tool_logger.warning(
+            f"attachable_tool_names: service registry unreadable ({err!r}); "
+            f"a step's prose is read against the core tools only")
+    return list(dict.fromkeys(out))
+
+
 def attach_for_names(names, helper, executor, registry, attached_names,
                      core_tools=None):
     """Attach the tools a turn NAMES outright — registry AND core closures.
@@ -1254,3 +1331,37 @@ def register_request_tools(helper, executor, registry, attached_names):
             name='request_tools',
             description=REQUEST_TOOLS_DESCRIPTION)(request_tools)
     return request_tools
+
+
+def fit_background_leg(helper, executor, actions, registry):
+    """Fit a time or visual leg's Helper schema to the live window, keeping
+    the tools its ``actions`` name.  A leg built from the whole closure list
+    (unasked_tools, plus the channel tools) holds every tool on the Helper,
+    and nothing fitted it: live 2026-11-30 00:07 IST, agent 358's timed-job
+    review was refused by the llama-server, "the TOOL SCHEMA alone is 10161
+    tokens against an n_ctx of 12288 (63 tool(s))".
+
+    Three existing pieces, in the order the main legs use them:
+    request_tools (register_request_tools) so a tool left off the schema can
+    be asked back; the tools each action's words name
+    (lifecycle_hooks.action_named_tools, the rule the completion check holds
+    a step to) plus the send tool, kept first; then fit_schema_to_ctx, which
+    leaves the rest executable on ``executor``.  The kept set is recorded on
+    the Helper (turn_protect), so a later request_tools fit, which protects
+    only what it just attached, keeps them too; without the record the third
+    request on an 8,192 window took the job's own named tool off (rv_782d
+    F1).  One helper because CREATE's
+    create_time_agents and REUSE's time and visual legs need the same three
+    steps; inlined, each would carry its own copy of the protect set.  Never
+    raises: a token bound may not be why a leg fails to build.  Returns the
+    names left off the schema."""
+    try:
+        from hartos.lifecycle_hooks import SEND_TOOL, action_named_tools
+        register_request_tools(helper, executor, registry, set())
+        protect = {SEND_TOOL}
+        for action in actions or ():
+            protect.update(action_named_tools([helper, executor], action)[1])
+        return fit_schema_to_ctx(helper, protect=protect, turn_protect=True)
+    except Exception as e:
+        tool_logger.warning(f"background leg tool fit skipped: {e}")
+        return set()

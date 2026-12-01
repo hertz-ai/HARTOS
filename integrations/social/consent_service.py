@@ -384,6 +384,26 @@ def consent_prompt_push(data: dict, request_id) -> dict:
     return push
 
 
+#: A setup ask lists at most this many items on its card.
+_MAX_SETUP_ITEMS = 20
+
+
+def _setup_items(items) -> list:
+    """A setup ask's download list in the one shape the card reads: ``what``
+    as text (200 characters at most), ``bytes`` a whole number or None (size
+    not known), ``measured`` a bool.  Anything else in an item is dropped,
+    and a malformed item is skipped, so the ask itself never fails on it."""
+    out = []
+    for it in (items if isinstance(items, (list, tuple)) else [])[:_MAX_SETUP_ITEMS]:
+        if not isinstance(it, dict) or not str(it.get('what') or '').strip():
+            continue
+        size = it.get('bytes')
+        out.append({'what': str(it['what']).strip()[:200],
+                    'bytes': int(size) if isinstance(size, (int, float)) and size > 0 else None,
+                    'measured': bool(it.get('measured'))})
+    return out
+
+
 def ask_msg_id(row_id) -> str:
     """The stable msg_id of a consent row's ask ('consent.request:<row
     id>'): every send of it (request_consent) and the drop's forget of its
@@ -428,7 +448,7 @@ def _emit(topic: str, data: dict, msg_id: str = None):
             # agent_as_asker), so no surface words it a second way.
             for name_key in ('agent_name', 'agent_asker', 'requester_name',
                              'requester_fingerprint', 'requester_switch_from',
-                             'requester_reconfirm'):
+                             'requester_reconfirm', 'items'):
                 if data.get(name_key):
                     note[name_key] = data[name_key]
             if msg_id:
@@ -972,7 +992,7 @@ class ConsentService:
                         scope: str = '*', agent_id=None, reason: str = '',
                         requester_name: str = '', reask: bool = False,
                         fields=None, paired_user_id=None, switch_from=None,
-                        reconfirm=False):
+                        reconfirm=False, items=None):
         """Create a pending (not yet granted) consent record.
 
         Returns existing record if one already exists for this combination.
@@ -999,6 +1019,10 @@ class ConsentService:
         ``reconfirm``: the phone was allowed before v60 and its grant names
         no account; the card says so (requester_reconfirm).  Nothing for
         any other ask.
+        ``items``: what a setup ask will download, for the card to list
+        (model_catalog.setup_plan: ``{'what', 'bytes', 'measured'}`` each).
+        Display only, never an input (``fields`` is the input form); kept to
+        the ask the card is drawn from, not the phone's push.
 
         An ask central cannot use (central_lacks: central with no screen)
         is not filed: nothing is written or sent, and None is returned.
@@ -1024,6 +1048,9 @@ class ConsentService:
             ask['requester_name'] = requester_name
         if fields:
             ask['fields'] = list(fields)
+        plan = _setup_items(items)
+        if plan:
+            ask['items'] = plan
         fingerprint = device_fingerprint(scope) if consent_type == 'device_access' else None
         if fingerprint:
             ask['requester_fingerprint'] = fingerprint
@@ -1141,20 +1168,23 @@ class ConsentService:
     @staticmethod
     def check_or_request(db, user_id: str, consent_type: str,
                          scope: str = '*', agent_id=None,
-                         reason: str = '', requester_name: str = '') -> bool:
+                         reason: str = '', requester_name: str = '',
+                         items=None) -> bool:
         """True when the consent is active; otherwise file the ask (or send
         it again) and return False.
 
         The shape a polling gate needs: vision's screen capture and
         integrations.vlm.safety.computer_control_block.  request_consent
-        dedupes, so asking on every poll still shows one card.
+        dedupes, so asking on every poll still shows one card.  ``items``:
+        a setup ask's download list (request_consent).
         """
         if ConsentService.check_consent(db, user_id, consent_type,
                                         scope=scope, agent_id=agent_id):
             return True
         ConsentService.request_consent(db, user_id, consent_type, scope=scope,
                                        agent_id=agent_id, reason=reason,
-                                       requester_name=requester_name)
+                                       requester_name=requester_name,
+                                       items=items)
         return False
 
     @staticmethod
