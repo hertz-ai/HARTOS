@@ -242,6 +242,14 @@ def publish_agent_thought(last_speaker, messages, user_id):
         if not messages:
             return
         last = messages[-1]
+        # A tool's result is the tool's output, not the agent's thought: the
+        # working seat that holds the function writes it, so the seat check
+        # below lets it through.  Live 2026-12-01 16:13 IST (agent 355,
+        # bl1201-902829b0df) "Key not found in stored data ..." reached the
+        # parent as a Thinking bubble.  Same predicate REUSE already uses.
+        from hartos.reuse_recipe import _reuse_is_tool_result
+        if _reuse_is_tool_result(last):
+            return
         content = last.get('content') if isinstance(last, dict) else ''
         if not content or not isinstance(content, str):
             return

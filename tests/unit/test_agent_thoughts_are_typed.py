@@ -106,3 +106,31 @@ def test_a_delivery_ack_is_still_not_a_thought(published):
     _say(publish, 'Assistant',
          'Message sent successfully to user with request_id: bf716210')
     assert sent == []
+
+
+# Live 2026-12-01 16:13 IST, agent 355, request bl1201-902829b0df: the
+# parent saw a tool's result as a "Thinking" bubble.  A tool result is
+# written by the working seat that holds the function, so the seat check
+# lets it through; it is the tool's output, not the agent's thought.
+_KEY_NOT_FOUND = ("Key not found in stored data. Nothing is saved at "
+                  "home_language. This person has nothing saved in this memory "
+                  "yet. If nothing was saved yet, this is a first visit: carry "
+                  "on without it.")
+
+
+@pytest.mark.parametrize('seat', ['Helper', 'Assistant', 'Executor'])
+def test_a_tool_result_is_never_a_thought(published, seat):
+    sent, publish = published
+    publish(SimpleNamespace(name=seat),
+            [{'role': 'tool', 'name': seat, 'content': _KEY_NOT_FOUND,
+              'tool_responses': [{'tool_call_id': 'call_1', 'role': 'tool',
+                                  'content': _KEY_NOT_FOUND}]}], '10202')
+    assert sent == []
+
+
+def test_an_old_style_function_result_is_never_a_thought(published):
+    sent, publish = published
+    publish(SimpleNamespace(name='Helper'),
+            [{'role': 'function', 'name': 'get_data_by_key',
+              'content': _KEY_NOT_FOUND}], '10202')
+    assert sent == []
