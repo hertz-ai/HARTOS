@@ -1508,27 +1508,36 @@ def search_refused_result(said) -> str:
         retry=RETRY_FINISH_WITHOUT)
 
 
-def empty_search_result(said=(), refused=False) -> str:
-    """What a web search with no result tells the agent: EMPTY_SEARCH_RESULT
-    (an engine searched and found nothing) with one line under it naming
-    what each engine answered (``said``, the engine's own words: "mojeek: a
-    bot-check page ..."), or, when ``refused`` (no engine gave a usable
-    answer), search_refused_result.  With nothing to name it is
-    EMPTY_SEARCH_RESULT itself, as before."""
+# What the search refusal names when no engine left a word (none was asked,
+# or none answered within its time).
+NO_ENGINE_SAID: str = "no engine reported an answer"
+
+
+def empty_search_result(said=()) -> str:
+    """What a web search that gave no usable row tells the agent: the
+    search refusal (search_refused_result) naming what each engine answered
+    (``said``, the engine's own words: "mojeek: a bot-check page ...").
+
+    Owner 2026-12-01 (D1): an empty search counts as a failure.  An engine
+    that searched and found nothing used to get EMPTY_SEARCH_RESULT ("search
+    again with different words"); but ddgs reports a blocked engine (HTTP
+    403/429/202) as "No results found.", so found-nothing cannot be told
+    from refused, and on the desktop (2026-11-29 11:25-11:27) the agent
+    searched three times and then answered without a result, the owner
+    never told the search was blocked.  Now every empty search is the one
+    refusal: do not search again now, tell the person, and the owner's fix."""
     said = [str(s).strip() for s in (said or ()) if str(s).strip()]
-    if not said:
-        return EMPTY_SEARCH_RESULT
-    if refused:
-        return search_refused_result(said)
-    return EMPTY_SEARCH_RESULT + "\n" + SEARCH_ENGINES_SAID + _search_said_line(said) + '.'
+    return search_refused_result(said or [NO_ENGINE_SAID])
 
 
 def is_empty_search_result(body) -> bool:
-    """Is ``body`` a web search's "no result" answer, and nothing more:
-    EMPTY_SEARCH_RESULT alone or with its one line of what the engines
-    answered, or the refused answer (search_refused_result) whole?  The
-    refused answer reads as an empty lookup, as the sentence before it did,
-    so the gates that read one go on as they did."""
+    """Is ``body`` a web search's "no result" answer, and nothing more: the
+    refused answer (search_refused_result) whole, or EMPTY_SEARCH_RESULT
+    alone or with its one line of what the engines answered?  The refused
+    answer reads as an empty lookup, as the sentence before it did, so the
+    gates that read one go on as they did.  EMPTY_SEARCH_RESULT is no longer
+    answered (empty_search_result, D1); it is still read, because old
+    conversations and banked steps carry it."""
     s = str(body if body is not None else '').strip()
     head, _, said = s.partition("\n" + SEARCH_ENGINES_SAID)
     if head.strip() == EMPTY_SEARCH_RESULT.strip() and '\n' not in said:

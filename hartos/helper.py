@@ -989,11 +989,12 @@ def top5_results(query):
             current_app.logger.warning(
                 "top5_results: keyless search found nothing and no Google key "
                 f"is set, for: {query}")
-            # What each engine really answered goes with it: an engine that
-            # refused (a captcha, a bot check) is not one that found nothing,
-            # and the agent is told which and what to do.
-            said, refused = keyless_search_report()
-            return empty_search_result(said, refused)
+            # What each engine really answered goes with it, in the one
+            # search refusal (owner 2026-12-01, D1: an empty search counts
+            # as a failure): the agent is told which engine said what, not
+            # to search again now, and the owner's fix.
+            said, _refused = keyless_search_report()
+            return empty_search_result(said)
         try:
             top_2_search_res = search.results(query, 2) or []
         except Exception as e:
