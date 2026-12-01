@@ -516,5 +516,27 @@ def _safe_kill_and_close(
         pass
 
 
+#: The CUDA_VISIBLE_DEVICES value that hides every CUDA device from a CHILD
+#: process this app starts to run on the CPU.  The empty value used before
+#: does NOT hide the GPU on Windows: measured 2026-11-29 with the installed
+#: python and torch 2.6.0+cu124, unset -> cuda True, '' -> cuda True,
+#: '-1' -> cuda False.  Live the same day a phonetic worker the catalog
+#: called 'cpu' held 1343 MiB of the 8 GB card, unbooked, so the room rules
+#: counted it as free.  On Linux CUDA hides every device after an invalid
+#: id, so '-1' hides them all there too; macOS has no CUDA, and Metal/MPS do
+#: not read the variable (review rv_stt3).
+#:
+#: Used for the two fences that are a child's own environment: the GPU
+#: worker's CPU workers (gpu_worker) and the HevolveAI child
+#: (hevolveai_supervisor).  NOT used by the resource governor, which writes
+#: into THIS process's environment in battery-saving mode: that write is
+#: inherited by every child started while it stands, and they keep it for
+#: life.  It stays the empty value it always was (hides the GPU on Linux,
+#: does not on Windows); making it real on Windows is its own decision
+#: (rv_stt3 F2: model servers started on battery would stay on the CPU
+#: after the laptop is plugged in).
+NO_GPU = '-1'
+
+
 __all__ = ["BoundedResult", "run_bounded", "run_probe", "call_bounded",
-           "no_window_kwargs", "hidden_popen_kwargs"]
+           "no_window_kwargs", "hidden_popen_kwargs", "NO_GPU"]

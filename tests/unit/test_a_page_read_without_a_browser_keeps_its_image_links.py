@@ -232,7 +232,10 @@ def _agent_view(monkeypatch, html):
     _serve(monkeypatch, html)
     monkeypatch.setattr(wc, '_crawler_available', False)
     monkeypatch.setattr(wc, '_offer_setup', lambda log: None)
-    return wc.crawl_url_for_agent(PAGE).split('Content:\n', 1)[1]
+    # The page part: after 'Content:', before the crawl's progress, which
+    # follows the page (agent_page_text, task #319).
+    out = wc.crawl_url_for_agent(PAGE)
+    return out.split('Content:\n', 1)[1].split('\n--- Progress ---\n', 1)[0]
 
 
 CHART = '<img src="/media/charts/demand-2026.png" alt="Demand chart 2026">'

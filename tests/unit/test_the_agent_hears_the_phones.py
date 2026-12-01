@@ -443,7 +443,7 @@ class TestOneNameEverywhere:
         from integrations.service_tools.vram_manager import VRAM_BUDGETS
         cat = ModelCatalog.__new__(ModelCatalog)
         cat._entries = {}
-        cat.already_registered = lambda mid: mid in cat._entries
+        cat.already_registered = lambda mid, placement_tags=(): mid in cat._entries
         cat.register = lambda entry, persist=True: cat._entries.__setitem__(entry.id, entry)
         cat._populate_phonetic_models()
         row = cat._entries[PHONETIC_MODEL_ID]
@@ -471,3 +471,148 @@ class TestTheChecklistListsEveryType:
         types = [c['model_type'] for c in got['checklist']]
         assert types == list(model_catalog.MODEL_TYPES)
         assert {'phonetic', 'speaker', 'embodied'} <= set(types)
+
+
+@pytest.fixture
+def speeds(monkeypatch, tmp_path):
+    """The one vram_manager the phonetic tool and the catalog read, fresh, with its measured
+    store in tmp_path: never this machine's own vram_measured.json."""
+    import importlib
+    vm_mod = importlib.import_module('integrations.service_tools.vram_manager')
+    monkeypatch.setattr(vm_mod.VRAMManager, '_resolve_measured_path',
+                        staticmethod(lambda: tmp_path / 'vram_measured.json'))
+    fresh = vm_mod.VRAMManager()
+    monkeypatch.setattr(vm_mod, 'vram_manager', fresh)
+    return fresh
+
+
+def _phonetic_row():
+    """The row the catalog ships (its own populator), not a hand-made copy."""
+    from integrations.service_tools.model_catalog import ModelCatalog
+    from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
+    cat = ModelCatalog.__new__(ModelCatalog)
+    cat._entries = {}
+    cat.already_registered = lambda mid, placement_tags=(): mid in cat._entries
+    cat.register = lambda entry, persist=True: cat._entries.__setitem__(entry.id, entry)
+    cat._populate_phonetic_models()
+    return cat._entries[PHONETIC_MODEL_ID]
+
+
+class TestThePhoneticModelRunsWhereItKeepsUp:
+    """Owner 2026-11-30: "any AI inference in CPU which is not realtime shd not be used for a
+    realtime task".  Live 11-30 the row loaded on the GPU beside the 4B by free memory alone, held
+    1663 MiB while doing no work, and the 4B's prompt eval fell from ~2000 to 1.5-38 tok/s for 10
+    minutes; this laptop's CPU hears it at 3.2x real time (RTF 0.31, rv_asrB).  So it runs on the
+    CPU while the CPU keeps up here, measured, and the GPU decides once the CPU is measured slow.
+    Design: phonetic_cpu/design.md (hartos-91: GO).  Not mutation-tested (owner 11-30)."""
+
+    FREE = (6.0, 16.0, True)   # GPU GB free, RAM GB free, a GPU: room everywhere
+
+    def test_unmeasured_it_runs_on_the_cpu_with_the_gpu_free(self, speeds):
+        """No reading yet: the CPU, where its own first runs measure it."""
+        assert _phonetic_row().matches_compute(*self.FREE) == 'cpu'
+
+    def test_measured_real_time_on_the_cpu_it_stays_there(self, speeds):
+        from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
+        for _ in range(3):
+            speeds.record_mode_measurement(PHONETIC_MODEL_ID, 'cpu', rtf=3.2)
+        assert _phonetic_row().matches_compute(*self.FREE) == 'cpu'
+
+    def test_measured_slow_on_the_cpu_the_gpu_decides(self, speeds):
+        import time
+        from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
+        for _ in range(5):
+            speeds.record_mode_measurement(PHONETIC_MODEL_ID, 'cpu', rtf=0.5)
+        speeds._speed_probes = {PHONETIC_MODEL_ID: time.time() - 700}   # the last retry is over
+        assert _phonetic_row().matches_compute(*self.FREE) == 'gpu'
+
+    def test_a_slow_reading_is_measured_again_each_hour(self, speeds):
+        """A reading taken while the CPU was busy is not kept for good: the face's own retry
+        (_speed_probe_open) opens the CPU again for its window, so new runs replace it."""
+        import time
+        from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
+        for _ in range(5):
+            speeds.record_mode_measurement(PHONETIC_MODEL_ID, 'cpu', rtf=0.5)
+        speeds._speed_probes = {PHONETIC_MODEL_ID: time.time() - 4000}   # over an hour ago
+        assert _phonetic_row().matches_compute(*self.FREE) == 'cpu'
+        assert _phonetic_row().matches_compute(*self.FREE) == 'cpu'   # inside the new window
+
+    def test_only_a_row_that_says_so_and_has_the_ram_moves(self, speeds):
+        import dataclasses
+        row = _phonetic_row()
+        assert 'cpu_when_live' not in row.capabilities   # never in the chat prompt (rv_6e20 F2)
+        plain = dataclasses.replace(row, tags=[t for t in row.tags if t != 'cpu-when-live'])
+        assert plain.matches_compute(*self.FREE) == 'gpu'
+        assert row.matches_compute(6.0, row.ram_gb - 0.5, True) == 'gpu'
+
+    def test_each_clip_records_how_fast_it_was_heard_and_where(self, speeds, model):
+        from integrations.service_tools import phonetic_tool as pt
+        _wanted()
+        model.said = {'phones': 'b ɔ l', 'device': 'cpu', 'latency_ms': 500.0}
+        assert pt.phones(PERSON, [0.1] * (2 * pt.SAMPLE_RATE)) == 'b ɔ l'
+        assert speeds.mode_measurement(pt.PHONETIC_MODEL_ID, 'cpu') == (None, 4.0)
+        assert speeds.mode_measurement(pt.PHONETIC_MODEL_ID, 'gpu') == (None, None)
+        model.said = {'phones': 'b ɔ l', 'device': 'cuda', 'latency_ms': 250.0,
+                      'cuda_peak_gb': 1.66}
+        assert pt.phones(PERSON, [0.1] * (2 * pt.SAMPLE_RATE)) == 'b ɔ l'
+        assert speeds.mode_measurement(pt.PHONETIC_MODEL_ID, 'gpu') == (1.66, 8.0)
+
+    def test_a_clip_not_heard_records_nothing(self, speeds, model):
+        from integrations.service_tools import phonetic_tool as pt
+        model.said = {'phones': 'a', 'device': 'cpu', 'latency_ms': 500.0}
+        assert pt.phones(PERSON, [0.1] * pt.SAMPLE_RATE) == ''   # not wanted
+        _wanted()
+        model.said = {'error': 'worker died', 'latency_ms': 500.0}
+        assert pt.phones(PERSON, [0.1] * pt.SAMPLE_RATE) == ''
+        assert speeds.mode_measurement(pt.PHONETIC_MODEL_ID, 'cpu') == (None, None)
+
+    def test_on_the_gpu_the_worker_answers_its_cuda_peak(self, monkeypatch):
+        torch = pytest.importorskip('torch')
+        from integrations.service_tools import phonetic_tool as pt
+
+        class _Inputs:
+            def __init__(self):
+                self.input_values = self
+
+            def to(self, device, dtype=None):
+                return self
+
+        class _Processor:
+            def __call__(self, samples, sampling_rate, return_tensors):
+                return _Inputs()
+
+            def batch_decode(self, ids):
+                return [' b ɔ l ']
+
+        class _Model:
+            def __call__(self, values):
+                return SimpleNamespace(logits=torch.zeros(1, 3, 4))
+        monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda *a, **k: int(1.66 * 2 ** 30))
+        req = {'op': 'phones', 'pcm16': base64.b64encode(b'\x10\x00' * 1600).decode('ascii')}
+        on = lambda device: pt._synthesize(  # noqa: E731
+            SimpleNamespace(processor=_Processor(), model=_Model(), device=device,
+                            dtype=torch.float16 if device == 'cuda' else torch.float32), req)
+        assert on('cuda') == {'phones': 'b ɔ l', 'device': 'cuda', 'cuda_peak_gb': 1.66}
+        assert on('cpu') == {'phones': 'b ɔ l', 'device': 'cpu'}
+
+    def test_the_gpu_booking_is_its_measured_peak_not_its_load_reading(self, speeds):
+        """Live 11-30: 1.18 GB booked from the load-time reading, 1663 MiB held after clips."""
+        from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID as P
+        from integrations.service_tools.vram_manager import VRAM_BUDGETS
+        speeds.record_actual_usage(P, 1.18)
+        assert speeds.get_effective_budget(P)[1] == 1.18
+        speeds.record_mode_measurement(P, 'gpu', peak_gb=1.66)
+        floor, booked = speeds.get_effective_budget(P)
+        assert booked == 1.66
+        assert floor == pytest.approx(max(VRAM_BUDGETS[P][0], 1.66 + 0.3))
+        speeds.record_actual_usage(P, 0.88)   # a restart's load reading does not undo it
+        assert speeds.get_effective_budget(P)[1] == 1.66
+
+    def test_the_face_books_what_it_booked_before(self, speeds):
+        """The face's gpu peak (0.535, torch's allocator) sits under both its declared size and
+        its post-load reading: a peak only ever raises a booking."""
+        from integrations.service_tools.vram_manager import VRAM_BUDGETS
+        speeds.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535)
+        assert speeds.get_effective_budget('avatarforcing') == VRAM_BUDGETS['avatarforcing']
+        speeds.record_actual_usage('avatarforcing', 0.97)
+        assert speeds.get_effective_budget('avatarforcing')[1] == 0.97

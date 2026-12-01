@@ -53,6 +53,24 @@ from tests.unit.test_create_loop_end_to_end import (  # noqa: F401
     PROMPT_ID, UP, USER_ID, create_env, _run)
 
 
+@pytest.fixture(autouse=True)
+def no_real_model(monkeypatch):
+    """The made-up-name question goes through the one model door; in this
+    file it is a model that cannot be asked, so no test here posts to the
+    node's real model (review of 40388d50f: one test asked it 3 times)."""
+    import core.llm_json as llm_json
+    import hartos.lifecycle_hooks as lh
+    asked = []
+
+    def ask_model_json(content, schema, name, **_k):
+        asked.append(name)
+        return None
+    monkeypatch.setattr(llm_json, 'ask_model_json', ask_model_json)
+    monkeypatch.setattr(lh, '_name_judged', {})
+    monkeypatch.setattr(lh, '_name_unanswered', {})
+    return asked
+
+
 def _person_answers_at_step_one(env, said, saves=()):
     """At step 1 the agent asks and the person answers, then the agent
     saves what it heard: ``said`` is [(the agent's line, the answer)],

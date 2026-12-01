@@ -2365,16 +2365,25 @@ class SpeculativeDispatcher:
                     if hasattr(model, 'port') and model.port:
                         _port = model.port
                     if not _port:
+                        # The draft is the main model unless a separate draft is configured
+                        # (get_local_draft_url).  Never :8081: that is the 0.8B CAPTION server,
+                        # and under 10 GB of VRAM the 0.8B only captions (owner design,
+                        # restated 2026-11-29); a failed lookup falls back to the main port.
                         try:
                             from core.port_registry import get_local_draft_url, get_local_llm_url
                             _url = get_local_draft_url() or get_local_llm_url()
                             if _url:
-                                # Extract port from URL like http://127.0.0.1:8081/v1
                                 import re as _re
                                 _m = _re.search(r':(\d+)', _url)
-                                _port = int(_m.group(1)) if _m else 8081
+                                _port = int(_m.group(1)) if _m else None
                         except Exception:
-                            _port = 8081  # draft default
+                            _port = None
+                        if not _port:
+                            # Aliased: a plain `get_port` import here would make the name local
+                            # to the whole function and break the module-level get_port the
+                            # HTTP-mode branch below uses (UnboundLocalError; review rv_8081 H-1).
+                            from core.port_registry import get_port as _registry_port
+                            _port = _registry_port('llm')
                     _draft_url = f'http://127.0.0.1:{_port}/v1/chat/completions'
                     _draft_headers = {}
                     _draft_model = llm_http_target(draft=True)[2]

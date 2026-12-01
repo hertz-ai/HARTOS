@@ -675,7 +675,8 @@ from core.agent_tool_menu import (  # noqa: E402,F401 -- re-export
     MAIN_LEG_CORE_TOOLS, REQUEST_TOOLS_DESCRIPTION, attach_for_names,
     attach_for_tags, withheld_coding_tools,
     create_helper_keep, defer_helper_schema, discover_and_attach,
-    filter_service_tools, fit_schema_to_ctx, helper_tool_names,
+    filter_service_tools, fit_background_leg, fit_schema_to_ctx,
+    helper_tool_names,
     main_leg_core_tools, main_leg_tool_menu, register_core_tools,
     register_dual, register_request_tools, registered_tool_menu,
     _NEED_STOPWORDS, _attach_tool, _join_tool_menu, _need_names_tool,
@@ -1309,21 +1310,10 @@ def bracket_looks_like_code(blank: str) -> bool:
     return bool(blank.startswith('<') and _CODE_LIKE.fullmatch(inner) and (
         ',' in inner or '::' in inner or re.fullmatch(r'[A-Z]', inner)
         or re.search(r'[a-z][A-Z]', inner)))
-#: The element names of the HTML standard, current and obsolete (the WHATWG
-#: element index and its obsolete features), and its boolean attributes:
-#: what tells a tag of markup from words in brackets (_is_markup_tag).
-_HTML_ELEMENTS = frozenset(
-    'a abbr acronym address applet area article aside audio b base basefont bdi '
-    'bdo bgsound big blink blockquote body br button canvas caption center cite '
-    'code col colgroup data datalist dd del details dfn dialog dir div dl dt em '
-    'embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 '
-    'h5 h6 head header hgroup hr html i iframe image img input ins isindex kbd '
-    'keygen label legend li link listing main map mark marquee math menu menuitem '
-    'meta meter multicol nav nextid nobr noembed noframes noscript object ol '
-    'optgroup option output p param picture plaintext pre progress q rb rp rt rtc '
-    'ruby s samp script search section select slot small source spacer span '
-    'strike strong style sub summary sup svg table tbody td template textarea '
-    'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
+#: The element names of the HTML standard (core.constants.HTML_ELEMENTS, the
+#: one list) and its boolean attributes: what tells a tag of markup from
+#: words in brackets (_is_markup_tag).
+from core.constants import HTML_ELEMENTS as _HTML_ELEMENTS  # noqa: E402
 _HTML_BOOLEAN_ATTRIBUTES = frozenset(
     'allowfullscreen async autofocus autoplay checked compact controls declare '
     'default defer disabled formnovalidate hidden inert ismap itemscope loop '
@@ -3972,11 +3962,16 @@ def build_core_tool_closures(ctx):
         # sent, 00:02:19 the send failed (WinError 10061), and the agent
         # waited on a question the user never saw.  Both
         # send_message_to_user1 copies return "Message sent successfully ..."
-        # or "Failed to send message ...".
+        # or "Failed to send message ..."; REUSE's also answers a repeat of
+        # words confirmed delivered this request "Message already sent
+        # successfully ..." (lifecycle_hooks.send_delivered reads both as
+        # delivered), and a repeat of words not confirmed yet
+        # SEND_UNCONFIRMED_REPLY.
         result = send_message_to_user1(user_id, text, '', prompt_id)
         if isinstance(result, str) and result:
             return result
-        return 'Message handed to the sender; its delivery was not confirmed'
+        from hartos.lifecycle_hooks import SEND_UNCONFIRMED_REPLY
+        return SEND_UNCONFIRMED_REPLY
 
     tools.append((
         "send_message_to_user",
@@ -5317,6 +5312,18 @@ def build_core_tool_closures(ctx):
         tools.append((_name, _desc, log_tool_execution(_ask_fn)))
     except Exception as e:
         tool_logger.warning("ask_person tool not registered: %s", e)
+
+    # Another agent's part of the work, asked by its name and answered into
+    # this turn (owner 2026-11-29: agents compose; the podcast uses Story
+    # Narrator): integrations.agentic_router.ask_agent_tool.  Not on the main
+    # leg's always-on set: a step that names ask_agent gets it
+    # (attach_for_names, in CREATE and REUSE).
+    try:
+        from integrations.agentic_router import ask_agent_tool
+        _name, _desc, _ask_agent = ask_agent_tool(user_id, prompt_id)
+        tools.append((_name, _desc, log_tool_execution(_ask_agent)))
+    except Exception as e:
+        tool_logger.warning("ask_agent tool not registered: %s", e)
 
     return tools
 

@@ -299,3 +299,31 @@ def test_a_probe_that_itself_fails_still_leaves_the_cpu_answer(caplog, monkeypat
     lines = _cuda_decode_warnings(caplog, 'Library cublas64_12.dll is not found or cannot be loaded')
     assert len(lines) == 1
     assert 'cublas64_12.dll could not be probed (ValueError: loader exploded)' in lines[0]
+
+
+# ── the precision on the GPU ────────────────────────────────────────────
+# int8_float16 first: about 256 MiB less than float16 for the same words
+# (measured 2026-11-29, _gpu_compute_type).  Only out of what the card offers.
+
+@pytest.mark.parametrize('offered, picked', [
+    ({'int8', 'int8_float16', 'float16', 'float32'}, 'int8_float16'),
+    ({'int8', 'float16', 'float32'}, 'float16'),     # no fast int8 on this card
+    ({'float32'}, 'float32'),
+    (set(), 'float32'),
+])
+def test_the_gpu_precision_is_the_smallest_the_card_offers(orch, offered, picked):
+    eng = _Engine()
+    eng.ct.get_supported_compute_types = lambda dev: set(offered)
+    with _modules(eng):
+        wt._get_faster_whisper_model('small')
+    assert [(m.device, m.compute_type) for m in eng.models] == [('cuda', picked)]
+
+
+def test_the_card_is_asked_what_it_offers_for_cuda(orch):
+    eng = _Engine()
+    asked = []
+    eng.ct.get_supported_compute_types = (
+        lambda dev: asked.append(dev) or {'float16'})
+    with _modules(eng):
+        wt._get_faster_whisper_model('small')
+    assert asked == ['cuda']
