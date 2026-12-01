@@ -348,3 +348,256 @@ def test_reuse_reads_an_answered_card_the_same_way(selector):
                                          {'child_day': 'Busy'}) + s.group.messages[1:3]
     assert s.lh.window_asked(answered, 1, []) is False
     assert s.lh.window_asked(later, 1, []) is True
+
+
+# ── A freed run's step that asked waits on its first pending + no ───────────
+#
+# LIVE 2026-11-29 20:48-20:56 IST, installed build #16, a new "English Coach"
+# built on the person's own turn (a freed CREATE run, request ids
+# 1795965493 and 1795965797).  Action 3 sent the learner a sentence to say
+# back ("Perfect! Here's your next sentence: ... Your turn!"); the
+# StatusVerifier answered {"status": "pending",
+# "can_perform_without_user_input": "no", "message": "Waiting for the user
+# to p..."}, and the gate logged at 20:50:07 "[USER-INPUT-GATE] NOT flagging
+# action 3: verdict said 'no' on 'pending' ... freed run True".  The step
+# went back to the agent, which had nothing to do but ask again: the learner
+# got "I'm here and ready when you are! ..." five more times in one turn
+# (server.log SENDING DATA 20:53-20:56).  Budget Buddy's build (#326, 11-29
+# 13:52-14:11) took the same exception and re-posted its asking step three
+# times over 1191 s.
+#
+# The owner's 2026-11-04 freedom ("the verifier used to flip to "yes" on its
+# own so that it can progress autonomously when the creator has given it
+# freedom") is for a step that asked the person nothing (Reel Studio step 2);
+# it stays.  Owner 2026-11-29: "creation enforces if a step can't
+# autonomously continue" and a real question keeps waiting.  A step whose
+# question is out (step_open_question) on the person's own turn is held at
+# once; a daemon turn has nobody to ask and keeps retrying first.
+
+COACH_STEP = "get_data_by_key: Retrieve the user's reply."
+COACH_ASK = ('Perfect! Here\'s your next sentence: "She has been working here '
+             'for five years." Your turn!')
+
+
+@pytest.fixture
+def freed(test_user_id, test_prompt_id, mock_flask_app, sample_config_json,
+          monkeypatch):
+    """The REAL state_transition of a freed run (create_agents
+    autonomous=True, as chat() builds every CREATE run), on the person's own
+    request id, with the step's group log registered."""
+    from tests.unit.test_create_gate_stops_the_chat import _built_selector
+    from hartos.threadlocal import thread_local_data
+    import hartos.lifecycle_hooks as lh
+    previous_rid = thread_local_data.get_request_id()
+    thread_local_data.set_request_id('1795965493')
+    try:
+        with _built_selector(test_user_id, test_prompt_id, autonomous=True) as built:
+            log = [{'role': 'user', 'name': 'ChatInstructor',
+                    'content': f'Execute Action 1: {COACH_STEP} ,Latest User message: '}]
+            group = SimpleNamespace(messages=log, agents=[])
+            monkeypatch.setattr(lh, 'get_registered_groupchat', lambda _up: group)
+            lh.force_state_through_valid_path(built.up, 1, lh.ActionState.IN_PROGRESS,
+                                              'test')
+            built.group, built.lh, built.thread = group, lh, thread_local_data
+            yield built
+    finally:
+        thread_local_data.set_request_id(previous_rid or '')
+
+
+def _waiting(gate='no'):
+    return {'role': 'user', 'name': 'StatusVerifier', 'content': json.dumps({
+        'status': 'pending', 'action': COACH_STEP, 'action_id': 1,
+        'message': 'Waiting for the user to provide their reply.',
+        'can_perform_without_user_input': gate})}
+
+
+def test_a_freed_step_whose_question_is_out_waits_at_its_first_pending_no(freed):
+    s = freed
+    s.group.messages += _send('coach1', COACH_ASK)
+    s.group.messages.append(_waiting())
+    chosen = s.select(s.verify, s.group)
+    assert chosen is None, (
+        'the step asked the learner and the verifier said it needs her, but '
+        'the freed run handed it back to the agent (live 20:50:07, then five '
+        f'"I\'m here and ready" nudges); got {chosen!r}')
+    assert s.task._needs_user_input_action_id == 1, 'the step was not held for her reply'
+
+
+def test_a_freed_step_that_asked_nothing_still_goes_back_to_the_agent(freed):
+    """Owner 2026-11-04 kept: a step with no question out is the agent's."""
+    s = freed
+    s.group.messages += _send('note1', 'Saved your sentence list.', expects_reply=False)
+    s.group.messages.append(_waiting())
+    chosen = s.select(s.verify, s.group)
+    assert getattr(s.task, '_needs_user_input_action_id', None) is None
+    assert chosen is s.assistant
+
+
+def test_a_daemon_turns_freed_step_that_asked_still_retries_first(freed):
+    """A daemon goal turn has nobody to answer: retry first, then ask
+    (owner 2026-11-05), as before."""
+    s = freed
+    s.thread.set_request_id('daemon_goal_turn')
+    s.group.messages += _send('coach2', COACH_ASK)
+    s.group.messages.append(_waiting())
+    chosen = s.select(s.verify, s.group)
+    assert getattr(s.task, '_needs_user_input_action_id', None) is None
+    assert chosen is s.assistant
+
+
+# ── CREATE takes the person's recorded answer as the asking step's receipt ──
+#
+# LIVE 2026-11-29 21:56:10 IST, build #16, the owner's Spoken English Coach
+# (agent 357) on the tablet: step 2 "send_message_to_user: Please type your
+# reply below." asked, was held, and the person's reply resumed it; the
+# StatusVerifier said "completed"; commit_verified_action_completion logged
+# "Refusing ungrounded completed verdict for action 2" and the step went
+# GAVE_UP.  CREATE's receipt finder (derive_completion_evidence) knew only
+# tool receipts, and the step's one send was its question (send_is_ask: an
+# ask is never a receipt).  REUSE takes the person's reply as an ask step's
+# receipt (kind user_reply, _user_reply_is_the_evidence); CREATE never built
+# one, so every CREATE step that asks and is answered gave up, and no plan of
+# asking steps (tutor, speech coach, Story Narrator, #320) ever finished.
+
+REPLY_STEP = 'send_message_to_user: Please type your reply below.'
+
+
+@pytest.fixture
+def answered(selector, tmp_path, monkeypatch):
+    """The coach's step 2 on the real ledger: the question went out in the
+    person's turn msg_ask_turn and was recorded as the step's ask; the person
+    answered in turn msg_reply_turn (record_user_answer, the one writer, and
+    the user-proxy line that carries it); the verdict has arrived."""
+    from tests.unit.test_create_gate_stops_the_chat import _ledger_for
+    s = selector
+    with _ledger_for(s.up, tmp_path, in_progress=True) as led:
+        led.tasks['action_1'].description = REPLY_STEP
+        monkeypatch.setattr(s.lh, 'get_registered_ledger', lambda _up: led)
+        del s.group.messages[:]
+        s.group.messages.append({'role': 'user', 'name': 'ChatInstructor',
+                                 'content': f'Execute Action 1: {REPLY_STEP} ,Latest User message: '})
+        s.group.messages += _send('ask9', 'Please type your reply below.')
+        assert s.lh.record_ask_delivered(s.up, 1, 'msg_ask_turn', 2, 0,
+                                         via='send', question='Please type your reply below.')
+        assert s.lh.record_user_answer(s.up, 1, 'The sun rise in the east', 0,
+                                       request_id='msg_reply_turn')
+        s.group.messages.append({'role': 'user', 'name': 'UserProxy',
+                                 'content': 'The sun rise in the east'})
+        s.lh.force_state_through_valid_path(
+            s.up, 1, s.lh.ActionState.STATUS_VERIFICATION_REQUESTED, 'test')
+        s.led = led
+        yield s
+
+
+def _completes(s, evidence):
+    return s.lh._verifier_completion_has_conversation_evidence(
+        s.up, 1, {'status': 'completed', 'action_id': 1, 'evidence': evidence})
+
+
+def test_the_persons_recorded_answer_is_the_asking_steps_receipt(answered):
+    s = answered
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert evidence and evidence.get('kind') == 'user_reply', (
+        'the step asked and the person answered in a later turn, but CREATE '
+        f'found no receipt (live 21:56:10: gave up); got {evidence!r}')
+    assert evidence.get('reply') == 'The sun rise in the east'
+    assert evidence.get('request_id') == 'msg_reply_turn'
+    assert _completes(s, evidence), 'the gate refused the person\'s answer as the receipt'
+
+
+def test_an_answer_from_the_asking_turn_itself_is_no_receipt(answered):
+    """A retry of the asking request re-posts its words: not an answer."""
+    s = answered
+    s.led.tasks['action_1'].context['user_input_evidence'][-1]['request_id'] = 'msg_ask_turn'
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert not (evidence and _completes(s, evidence))
+
+
+def test_a_daemon_turns_words_are_no_receipt(answered):
+    s = answered
+    s.led.tasks['action_1'].context['user_input_evidence'][-1]['request_id'] = 'daemon_goal_1'
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert not (evidence and _completes(s, evidence))
+
+
+def test_a_step_that_names_another_tool_still_owes_it(answered):
+    """The reply stands in for the send only (tools_owed_after_reply)."""
+    s = answered
+    s.led.tasks['action_1'].description = (
+        'google_search: find a sentence, then ' + REPLY_STEP)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert not (evidence and _completes(s, evidence))
+
+
+# ── rv_f6b3's review of f6b37ae14 (REJECTED, forward fix) ──
+#
+# Action ids restart every flow while the ledger task carries over, so flow
+# 1's action_1 is the task that holds flow 0's answers, and the builder read
+# them all: probe P1, flow 0 answered, flow 1's step 1 dispatched and nothing
+# done, a 'completed' verdict -> COMPLETED with flow 0's words as the receipt
+# (the parent refused).
+
+def _flow_one_dispatched(s):
+    """Flow 1 starts: its action 1 is posted, and nothing has run yet."""
+    s.group.messages.append({
+        'role': 'user', 'name': 'ChatInstructor',
+        'content': 'Execute Action 1: send_message_to_user: Ask which story '
+                   'to tell tonight. ,Latest User message: '})
+
+
+def test_an_answer_from_an_earlier_flow_is_no_receipt(answered):
+    s = answered
+    _flow_one_dispatched(s)
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=1)
+    assert not (evidence and _completes(s, evidence)), (
+        "flow 0's answer completed flow 1's step 1 before it ran "
+        f'(rv_f6b3 P1); got {evidence!r}')
+
+
+def test_the_same_answer_still_completes_its_own_flow(answered):
+    """Nothing lost: the asking step's own flow still closes on the answer."""
+    s = answered
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert evidence and evidence.get('kind') == 'user_reply'
+    assert evidence.get('flow') == 0
+    assert _completes(s, evidence)
+
+
+def test_without_a_flow_no_answer_stands_in(answered):
+    """A caller that names no flow gets no person's answer as a receipt."""
+    s = answered
+    evidence = s.lh.derive_completion_evidence(s.up, 1)
+    assert not (evidence and evidence.get('kind') == 'user_reply'), evidence
+
+
+def test_the_answer_line_is_read_in_its_own_steps_window(answered):
+    """The same words posted again in a later step's window are skipped, and
+    the line in this step's window is the receipt (latest_dispatch_before;
+    rv_f6b3's mutant m2 dropped that check and survived every test)."""
+    s = answered
+    s.group.messages.append({
+        'role': 'user', 'name': 'ChatInstructor',
+        'content': 'Execute Action 2: send_message_to_user: Say goodnight. '
+                   ',Latest User message: '})
+    s.group.messages.append({'role': 'user', 'name': 'UserProxy',
+                             'content': 'The sun rise in the east'})
+    evidence = s.lh.derive_completion_evidence(s.up, 1, flow=0)
+    assert evidence and evidence.get('kind') == 'user_reply', evidence
+    assert evidence['message_index'] < len(s.group.messages) - 2, (
+        'the receipt pointed at the copy in action 2\'s window')
+    assert _completes(s, evidence)
+
+
+def test_a_completion_on_the_answer_records_it_once(answered):
+    """CREATE recorded the answer, with its request, when the held step
+    resumed; completing on it must not record a second, request-less entry
+    (rv_f6b3's finding 2)."""
+    s = answered
+    result = s.lh.lifecycle_hook_process_verifier_response(
+        s.up, {'status': 'completed', 'action_id': 1,
+               'can_perform_without_user_input': 'yes'},
+        SimpleNamespace(current_action=1), flow=0)
+    assert s.lh.get_action_state(s.up, 1) == s.lh.ActionState.COMPLETED, result
+    entries = s.led.tasks['action_1'].context['user_input_evidence']
+    assert [(e.get('answer'), e.get('request_id')) for e in entries] == [
+        ('The sun rise in the east', 'msg_reply_turn')], entries

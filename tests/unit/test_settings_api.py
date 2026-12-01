@@ -177,8 +177,9 @@ class TestSettingsProviderLogic(unittest.TestCase):
         self.assertIn('democratize_compute', body)
 
     def test_chat_handler_reads_task_source(self):
-        """POST /chat extracts and sets task_source."""
-        start = self.source.find('def chat(')
+        """POST /chat extracts and sets task_source.  The turn's body is
+        _chat_view since cb148f8ea; chat() only wraps it."""
+        start = self.source.find('def _chat_view(')
         end = self.source.find('\ndef ', start + 1)
         body = self.source[start:end]
         self.assertIn("task_source", body)

@@ -39,6 +39,7 @@ from core.constants import (
     CHAT_ACTION_STATUS,
     CHAT_ACTION_THINKING,
     CHAT_BUBBLE_PRIORITY,
+    CHAT_REPLY_PRIORITY,
 )
 
 logger = logging.getLogger(__name__)
@@ -547,7 +548,8 @@ def publish_agent_message(
     the Nunba gui_app.log 2026-09-26: WinError 10061, the agent's question
     never arrived).  The envelope is the one CREATE has published since
     2026-06-09 and chat-stream subscribers parse (text, request_id,
-    prompt_id, bot_type, options, page_image_url).
+    prompt_id, bot_type, options, page_image_url), plus the reply-row
+    ``priority`` (core.constants.CHAT_REPLY_PRIORITY, #339).
 
     ``persona``: the persona the person this message is for has with this
     agent, so their screen names it beside the agent's name (owner
@@ -594,8 +596,9 @@ def publish_agent_message(
     # the turn's record and the send's speech below keep them for the voice.
     from integrations.channels.media.tts_text_normalizer import (
         words_without_media_tags)
+    shown = words_without_media_tags(text_str)
     payload = {
-        'text': [words_without_media_tags(text_str)],
+        'text': [shown],
         'request_id': request_id,
         'prompt_id': prompt_id,
         'bot_type': 'Custom GPT',
@@ -606,6 +609,13 @@ def publish_agent_message(
         'probe': False,
         'inp': inp,
     }
+    # A reply row on every client (core.constants.CHAT_REPLY_PRIORITY), sent
+    # so no copy of the row is left without one (#339).  A send with no
+    # words to show (music-only, blank) keeps none: the phone drops a
+    # message with no priority and nothing to show, and with one it would
+    # draw an empty bubble (rv_0ff2 F1).
+    if shown.strip():
+        payload['priority'] = CHAT_REPLY_PRIORITY
     from core.flow_progress import persona_of
     persona = persona_of(user_id, prompt_id)
     if persona:

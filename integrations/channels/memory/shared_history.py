@@ -346,15 +346,20 @@ _CREATE_WORDS_MARK = ',Latest User message:'
 def _persons_words_in_step_line(content):
     """The person's words a step line carries ('' for none), or None when
     ``content`` is not a step line."""
-    from core.constants import ACTION_DISPATCH_PREFIX, ACTION_STEPS_SEPARATOR
+    from core.constants import (ACTION_DISPATCH_PREFIX, ACTION_STEPS_SEPARATOR,
+                                ORDER_RESULTS_LABEL)
     from hartos.lifecycle_hooks import dispatch_action_id
     if dispatch_action_id(content) is None:
         return None
+    # What earlier actions returned follows the words (results in the
+    # order, helper_ledger.order_with_results); it is the agents' work, not
+    # the person's words.
+    results = '\n\n' + ORDER_RESULTS_LABEL
     if content.lstrip().startswith(ACTION_DISPATCH_PREFIX):
-        head = content.split(ACTION_STEPS_SEPARATOR, 1)[0]
+        head = content.split(ACTION_STEPS_SEPARATOR, 1)[0].split(results, 1)[0]
         return head.split('\n\n', 1)[1].strip() if '\n\n' in head else ''
     if _CREATE_WORDS_MARK in content:
-        return content.split(_CREATE_WORDS_MARK, 1)[1].strip()
+        return content.split(_CREATE_WORDS_MARK, 1)[1].split(results, 1)[0].strip()
     return ''
 
 

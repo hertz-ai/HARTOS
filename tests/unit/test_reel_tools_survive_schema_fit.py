@@ -136,10 +136,9 @@ def test_on_central_a_turn_that_says_edit_my_clips_protects_nothing(
     real_fit = agent_tools.fit_schema_to_ctx
     protected = []
 
-    def spy(agent, protect=(), room=None, *, turn_protect=False):
+    def spy(agent, protect=(), room=None, **kw):
         protected.append(set(protect or ()))
-        return real_fit(agent, protect=protect, room=room,
-                        turn_protect=turn_protect)
+        return real_fit(agent, protect=protect, room=room, **kw)
     monkeypatch.setattr(agent_tools, 'fit_schema_to_ctx', spy)
     built.run()
     assert len(protected) == 2, 'both seats are fitted'

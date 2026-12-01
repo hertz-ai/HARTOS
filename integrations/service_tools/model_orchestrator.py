@@ -53,9 +53,26 @@ class ModelLoader:
         """Load the model. run_mode is 'gpu', 'cpu', or 'cpu_offload'."""
         raise NotImplementedError
 
-    def unload(self, entry: ModelEntry) -> None:
-        """Unload/release the model."""
+    def unload(self, entry: ModelEntry) -> Optional[bool]:
+        """Unload/release the model.
+
+        Return False when the model's process could not be stopped and is still
+        running (e.g. a stop by port where the socket table cannot be read):
+        ModelOrchestrator.unload then keeps the row loaded with its VRAM booked
+        and answers False.  None (no answer, as every loader before 2026-11-29)
+        or True: stopped.  Do not raise to report a failed stop: an exception is
+        logged and taken as stopped (review rv_capro of 1e14d8139)."""
         pass
+
+    def unload_stops_only_this_row(self, entry: ModelEntry) -> bool:
+        """True when unload(entry) stops exactly this row's process and nothing else.
+
+        The lifecycle (model_lifecycle._do_unload) unloads a row through its loader only then, or
+        when the loader is one HARTOS owns (HARTOS_LOADERS); every other row goes to
+        runtime_tool_manager.stop_tool.  Default False: Nunba's STT loader stops all of Whisper
+        (review of 5ecf725e8).  Nunba's VLMLoader answers True for the caption server's row, whose
+        unload stops that server on its port, so a swap of that row frees its VRAM (design 1125 M5)."""
+        return False
 
     def download(self, entry: ModelEntry) -> bool:
         """Download model files. Return True if successful."""
@@ -253,8 +270,16 @@ class ModelOrchestrator:
             except Exception as e:
                 logger.error(f'ensure_loaded_async: worker crashed: {e}')
 
+        # As this thread's request (hartos.threadlocal.carry, the one way to hand work to a
+        # worker): a load a turn asks for knows whose turn it is, so a notice it sends (the
+        # "Rerouting compute" card) reaches that person (review rv_face5 of design_d9 finding 6).
+        try:
+            from hartos.threadlocal import thread_local_data
+            _target = thread_local_data.carry(_worker)
+        except Exception:
+            _target = _worker
         threading.Thread(
-            target=_worker, daemon=True,
+            target=_target, daemon=True,
             name=f'ensure_loaded_{model_type}',
         ).start()
 
@@ -310,10 +335,53 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+        # A row gives the GPU up to the model types it lists (ModelEntry.gpu_yields_to, data on the
+        # rows) only when the two do not fit on it together: with room, both run (owner 2026-11-29:
+        # "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH MORE VRAM WE
+        # COULD BRING THEM UP SIMULTANEOUSLY").  Short of room, the row it yields to takes the GPU
+        # from it, before any other swap and only if that makes the GPU fit (a row that can also
+        # run on the CPU is answered 'cpu', not 'impossible', when the GPU is short); and such a
+        # row never takes the GPU from the row it yields to.  The taking is the lifecycle's own
+        # swap (request_swap with that row as the target), so the row comes back when the model
+        # that took its room idles (owner: "rerouting compute ... temporarily all using existing
+        # mechanisms"); never from a row a running reply holds (request_swap refuses it: a face
+        # mid-reply is not cut, review rv_face2); given straight back when the GPU still does not
+        # fit or the load fails (undo_swap); and the person is told once the load is on the GPU
+        # (review rv_face5 M1: never before the outcome).
+        moved = []
+        # Any swap made for this load (the yield above or the generic one below) is given back on
+        # every exit where the load does not end on the GPU (review rv_face5 G1).
+        undo_owed = False
+        if fit != 'gpu' and cs['gpu_available'] and entry.supports_gpu and entry.vram_gb > 0:
+            yielders = self.rows_yielding_to(entry)
+            freed = sum(o.vram_gb or 0.0 for o in yielders)
+            if yielders and entry.matches_compute(
+                    cs['vram_free_gb'] + freed, cs['ram_free_gb'], True) == 'gpu':
+                moved = [o for o in yielders if self._attempt_swap(entry, cs, evict_target=o)]
+                if len(moved) < len(yielders):
+                    logger.info(f"The GPU was not taken from "
+                                f"{', '.join(o.id for o in yielders if o not in moved)} for "
+                                f"{model_id}; {model_id} loads where it fits now")
+                if moved:
+                    undo_owed = True
+                    cs = self._get_compute_state()
+                    fit = entry.matches_compute(
+                        cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+                    if fit != 'gpu':
+                        self._undo_swap(entry, f'the GPU still does not fit it ({fit})')
+                        undo_owed, moved = False, []
+        if fit == 'impossible':
+            holder = self.gpu_yielded_to(entry)
+            if holder is not None:
+                logger.info(f"Not loading {model_id}: no room for it beside {holder.id} "
+                            f"({holder.model_type}) on the GPU, which it gives the GPU up to")
+                self._catalog.mark_error(model_id, f'No GPU room beside {holder.id}')
+                return None
         if fit == 'impossible':
             if cs['gpu_available'] and entry.vram_gb > 0:
                 swapped = self._attempt_swap(entry, cs)
                 if swapped:
+                    undo_owed = True
                     cs = self._get_compute_state()
                     fit = entry.matches_compute(
                         cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
@@ -321,25 +389,48 @@ class ModelOrchestrator:
             if fit == 'impossible':
                 logger.error(f"Cannot load {model_id}: insufficient compute "
                              f"(need {entry.vram_gb}GB VRAM or {entry.ram_gb}GB RAM)")
+                if undo_owed:
+                    self._undo_swap(entry, 'it still does not fit')
                 self._catalog.mark_error(model_id, 'Insufficient compute')
                 return None
 
         logger.info(f"Loading {model_id} ({entry.model_type}) in {fit} mode...")
 
         # Allocate VRAM BEFORE load so other models see the reservation.
-        # Rolled back on failure.
+        # Rolled back on failure.  A booking that stood before this load (a worker the loader
+        # stops and respawns, as Nunba's STT loader does, releasing it) is not this load's to
+        # judge "ran on the CPU" by (review rv_face5 follow-up).
+        pre_booked = self._still_booked(entry)
         if not self._register_vram(entry, fit):
             logger.warning(f"Skipping {model_id}: VRAM full")
+            if undo_owed:
+                self._undo_swap(entry, 'its VRAM could not be booked')
             return None
         try:
             success = self._dispatch_load(entry, fit)
             if success:
+                if (fit == 'gpu' and entry.vram_gb > 0 and not pre_booked
+                        and not self._still_booked(entry)):
+                    # The loader ran it on the CPU and gave its GPU booking back (the phonetic
+                    # loader does when this torch has no CUDA): record what it runs on, give back
+                    # any swap made for it, and tell no one the GPU was rerouted (review rv_face5
+                    # R9: the face was cut and the notice said phonetic used the GPU).
+                    logger.info(f"{model_id} runs on the CPU here: its loader gave its GPU "
+                                f"booking back")
+                    fit = 'cpu'
+                    if undo_owed:
+                        self._undo_swap(entry, 'it runs on the CPU here')
+                    undo_owed, moved = False, []
                 self._catalog.mark_loaded(model_id, device=fit)
                 self._register_lifecycle(entry)
                 self._register_service_tool(entry)
                 logger.info(f"Loaded {model_id} on {fit}")
+                if moved:
+                    self._tell_rerouted(entry, moved)
                 return entry
             else:
+                if undo_owed:
+                    self._undo_swap(entry, 'its load failed')
                 self._release_vram(entry)
                 # A loader that recorded a failed setup on the row
                 # (mark_setup_failed) has said why; mark_error would wipe
@@ -349,10 +440,87 @@ class ModelOrchestrator:
                     self._catalog.mark_error(model_id, 'Loader returned failure')
                 return None
         except Exception as e:
+            if undo_owed:
+                self._undo_swap(entry, 'its load failed')
             self._release_vram(entry)
             logger.error(f"Failed to load {model_id}: {e}")
             self._catalog.mark_error(model_id, str(e))
             return None
+
+    def _still_booked(self, entry: ModelEntry) -> bool:
+        """True while ``entry``'s GPU booking (_register_vram) stands; a loader that ran it on the
+        CPU gives it back.  True when the ledger cannot be read."""
+        try:
+            from integrations.service_tools.vram_manager import vram_manager
+            return self._vram_key(entry) in vram_manager.get_allocations()
+        except Exception:
+            return True
+
+    def _undo_swap(self, entry: ModelEntry, why: str) -> None:
+        """Give back what any swap evicted for ``entry`` (ModelLifecycleManager.undo_swap)."""
+        try:
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            back = get_model_lifecycle_manager().undo_swap(entry.id)
+            logger.info(f"Swap for {entry.id} undone ({why}); restarted: {back or 'none'}")
+        except Exception:
+            logger.exception(f"undo of the swap for {entry.id} failed")
+
+    @staticmethod
+    def _tell_rerouted(entry: ModelEntry, moved: List[ModelEntry]) -> None:
+        """Tell the person the GPU was rerouted, once it was (owner 11-29: "informing the user
+        saying rerouting compute from this to whatever"), through the in-process agent-UI push
+        (liquid_ui_service.push_agent_ui; review rv_face5 M3).  Never raises."""
+        for other in moved:
+            logger.info(f"Swapped {other.id} out for {entry.id} ({entry.model_type}): it fits the "
+                        f"GPU only without it, and it gives the GPU up to that type; it comes "
+                        f"back when {entry.id} has been idle")
+        try:
+            from integrations.agent_engine.liquid_ui_service import push_agent_ui
+            # The person whose turn made the load, when it runs as a turn: with no user_id the card
+            # goes to the node's single owner, which is nobody on a node with more than one person
+            # (liquid_ui_service.agent_ui_update; review hartos-91 design_d9 finding 6).
+            # Only inside a request: nothing clears a pooled thread's user, but the request
+            # teardown clears its request id (review rv_face5: a later admin load on a thread that
+            # served u1 sent u1 the card).
+            try:
+                from hartos.threadlocal import thread_local_data
+                uid = (thread_local_data.get_user_id()
+                       if thread_local_data.get_request_id() else None)
+            except Exception:
+                uid = None
+            names = ', '.join(o.name or o.id for o in moved)
+            push_agent_ui('system', {
+                'type': 'notification',
+                'title': 'Rerouting compute',
+                'message': (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
+                            f'It comes back once that has been idle for a while.'),
+                'severity': 'info',
+            }, user_id=str(uid) if uid else None)
+        except Exception:
+            logger.exception(f"the rerouting notice for {entry.id} was not shown")
+
+    #: Where a loaded row holds GPU memory (ModelEntry.device).
+    _ON_GPU = ('gpu', 'cpu_offload')
+
+    def rows_yielding_to(self, entry: ModelEntry) -> List[ModelEntry]:
+        """The rows on the GPU that give it up to ``entry``'s model type (their gpu_yields_to)."""
+        return [o for o in self._catalog.list_all()
+                if o.loaded and o.device in self._ON_GPU and o.id != entry.id
+                and str(entry.model_type) in [str(t) for t in (o.gpu_yields_to or [])]]
+
+    def gpu_yielded_to(self, entry: ModelEntry) -> Optional[ModelEntry]:
+        """The row on the GPU whose model type ``entry`` gives the GPU up to (its gpu_yields_to),
+        or None.  Short of room, ``entry`` never takes the GPU from that row (load(), and a caller
+        that starts the model itself: the face's reply path).  A row that runs on the CPU holds
+        no GPU memory, so it is never in the way."""
+        yields = [str(t) for t in (getattr(entry, 'gpu_yields_to', None) or [])]
+        if not yields:
+            return None
+        for other in self._catalog.list_all():
+            if (other.loaded and other.device in self._ON_GPU and other.id != entry.id
+                    and str(other.model_type) in yields):
+                return other
+        return None
 
     def unload(self, model_id: str) -> bool:
         """Unload a model and release its resources."""
@@ -361,9 +529,19 @@ class ModelOrchestrator:
             return False
 
         try:
-            self._dispatch_unload(entry)
+            stopped = self._dispatch_unload(entry)
         except Exception as e:
             logger.warning(f"Unload dispatch failed for {model_id}: {e}")
+            stopped = None
+        if stopped is False:
+            # The loader says its process is still up (a stop that could not act:
+            # e.g. the caption server's port stop where the socket table cannot be
+            # read).  The row stays loaded and its VRAM booked, so nothing reads a
+            # running server as gone (review rv_capro F1).  A loader that returns
+            # nothing (every loader before this) is taken as stopped, as before.
+            logger.warning(f"Unload of {model_id}: its loader could not stop it; "
+                           f"still loaded")
+            return False
 
         self._release_vram(entry)
         self._deregister_service_tool(entry)
@@ -562,7 +740,7 @@ class ModelOrchestrator:
         # Fallback: try RuntimeToolManager for sidecar-based tools
         return self._load_generic(entry, run_mode)
 
-    def _dispatch_unload(self, entry: ModelEntry) -> None:
+    def _dispatch_unload(self, entry: ModelEntry) -> Optional[bool]:
         """Route unloading to the registered loader; a row with none was started by _load_generic
         (RuntimeToolManager.setup_tool), so it is stopped the same way: _unload_generic.
 
@@ -572,9 +750,11 @@ class ModelOrchestrator:
         commit until its process tree was killed by hand."""
         loader = self._loaders.get(entry.model_type)
         if loader:
-            loader.unload(entry)
-            return
+            # False: the loader could not stop it (unload() keeps the row loaded).
+            # None (no answer, every loader before 11-29): stopped, as before.
+            return loader.unload(entry)
         self._unload_generic(entry)
+        return None
 
     def _unload_generic(self, entry: ModelEntry) -> None:
         """The mirror of _load_generic: stop the RuntimeToolManager sidecar the row names (the same
@@ -774,21 +954,21 @@ class ModelOrchestrator:
         """
         try:
             from integrations.service_tools.model_lifecycle import (
-                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority)
+                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority,
+                carry_crash_state)
             mlm = get_model_lifecycle_manager()
             device = (ModelDevice.GPU if entry.device == 'gpu'
                       else ModelDevice.CPU if entry.device in ('cpu', 'cpu_offload')
                       else ModelDevice.CPU)
-            # Map catalog names to offload table names (e.g., 'stt-whisper-large' → 'whisper')
-            offload_name = entry.id.split('-')[1] if '-' in entry.id else entry.id
-            # Use the offload table key if it exists, otherwise the catalog ID
-            from integrations.service_tools.model_lifecycle import CPU_OFFLOAD_TABLE
-            if offload_name not in CPU_OFFLOAD_TABLE:
-                offload_name = entry.id
+            offload_name = self._lifecycle_name(entry)
 
             # Eviction-policy flags. See the ModelState docstring for the
             # full rationale and the 2026-04-12 incident context.
-            _pinned = False
+            # The row's own pin (ModelEntry.pinned) holds for every model type: it was read
+            # nowhere, so a pinned row was idle-swept like any other.  vlm-qwen08b carries it
+            # (populate_vlm_catalog): the 0.8B caption server stays up from boot (owner 11-29),
+            # and only an explicit swap target (request_swap's evict_target) takes it out.
+            _pinned = bool(getattr(entry, 'pinned', False))
             _pressure_evict_only = False
             if entry.model_type == 'llm':
                 # Use catalog purpose assignment (admin-configurable).
@@ -846,11 +1026,13 @@ class ModelOrchestrator:
                 # The row's own idle timeout (0: no idle sweep).  Every record
                 # got a flat 300 s, whatever its row said (review of
                 # 5ecf725e8).  A row that names none keeps the default.
+                # A (re)start is not recovery: the crash record stays (review rv_58b).
+                carry_crash_state(_was, mlm._models[offload_name])
                 _idle_s = getattr(entry, 'idle_timeout_s', None)
                 if _idle_s is not None:
                     mlm._models[offload_name].idle_timeout_s = float(_idle_s)
             if hasattr(mlm, 'notify_access'):
-                mlm.notify_access(offload_name)
+                mlm.notify_access(offload_name, proves_health=False)
             _policy = ('pinned' if _pinned
                        else 'pressure_evict_only' if _pressure_evict_only
                        else 'default_idle_evict')
@@ -914,8 +1096,20 @@ class ModelOrchestrator:
 
     # ── Model swapping ──────────────────────────────────────────────
 
-    def _attempt_swap(self, needed: ModelEntry, cs: dict) -> bool:
-        """Try to free GPU VRAM by evicting a lower-priority model."""
+    @staticmethod
+    def _lifecycle_name(entry: ModelEntry) -> str:
+        """The name ModelLifecycleManager tracks this row under: its offload-table key when it
+        has one (e.g., 'stt-whisper-large' → 'whisper', 'video_gen-avatarforcing' →
+        'avatarforcing'), else its catalog id."""
+        from integrations.service_tools.model_lifecycle import CPU_OFFLOAD_TABLE
+        name = entry.id.split('-')[1] if '-' in entry.id else entry.id
+        return name if name in CPU_OFFLOAD_TABLE else entry.id
+
+    def _attempt_swap(self, needed: ModelEntry, cs: dict,
+                      evict_target: Optional[ModelEntry] = None) -> bool:
+        """Try to free GPU VRAM by evicting a lower-priority model, or ``evict_target`` (a row
+        that gives the GPU up to ``needed``'s type).  Either way the evicted model is queued
+        for restoration when ``needed`` idles (ModelLifecycleManager.request_swap)."""
         try:
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
@@ -923,13 +1117,16 @@ class ModelOrchestrator:
             swapped = mlm.request_swap(
                 needed_model=needed.id,
                 needed_type='gpu',
+                evict_target=self._lifecycle_name(evict_target) if evict_target else None,
             )
             if swapped:
                 logger.info(f"Swap initiated to make room for {needed.id}")
                 time.sleep(1.0)
                 try:
+                    # Forced: a row in an offload mode booked no VRAM, so its unload leaves the
+                    # cached reading "current" for up to its TTL (review rv4).
                     from integrations.service_tools.vram_manager import vram_manager
-                    vram_manager.refresh_gpu_info()
+                    vram_manager.refresh_gpu_info(force=True)
                 except Exception:
                     logger.exception("_attempt_swap: swallowed Exception")
                 return True
@@ -1151,6 +1348,7 @@ _orchestrator_lock = threading.Lock()
 HARTOS_LOADERS = {
     'speaker': ('integrations.audio.voiceprint', 'SpeakerLoader'),
     'phonetic': ('integrations.service_tools.phonetic_tool', 'PhoneticLoader'),
+    'speaker_turns': ('integrations.audio.speaker_turns', 'SpeakerTurnsLoader'),
 }
 
 

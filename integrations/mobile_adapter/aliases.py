@@ -62,6 +62,14 @@ ALIASES: tuple = (
     # route, so a frame this desktop does not take goes to the phone's vision
     # WebSocket instead.  A frame is stale in seconds: the phone waits 5.
     Alias('POST', CLOUD, '/api/vision/frame', '/api/vision/frame', 5),
+    # An agent's photo (Android Image_Upload_Api, the create flow's photo step: multipart
+    # image, user_id, vtoonify, request_id, name to central's MakeItTalk).  Central answered
+    # "being generated" and recorded no avatar for the owner's account since Jan 2025 (live
+    # 2026-12-01, Rumi), so a phone-made agent spoke with the default face.  The desktop's
+    # /upload/image is its canonical equivalent (Nunba routes/upload_routes.py): it records
+    # the avatar here as the phone's user and replies with the "response" the phone reads and
+    # the teacher_avatar_id the agent speaks as.
+    Alias('POST', CLOUD, '/makeit/upload_image/', '/upload/image'),
     # The answer to a consent ask this desktop filed (Android
     # ConsentOverlayService / ConsentAnswer: POST /api/social/consent with
     # the ask's request_id, /consent/decline for a no), and the read of that

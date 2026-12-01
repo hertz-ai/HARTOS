@@ -114,11 +114,17 @@ class CapabilityNotInstalled(RuntimeError):
     """
 
 
-def ask_owner_for_setup(capability: str, *, reason: str) -> str:
+def ask_owner_for_setup(capability: str, *, reason: str, items=None) -> str:
     """The owner's answer to setting ``capability`` up, asking once if none
     is on file.  The one consent check for installing a capability, used by
     the offer below and by the install tool itself (repair_backend_venv), so
     no caller can install without the owner's yes.
+
+    ``items``: what the setup downloads (model_catalog.setup_plan), listed on
+    the card so the owner sees what gets fetched before saying yes (owner
+    2026-11-28: "do let user know what are all needed to setup").  When a
+    caller passes none, it is worked out from the capability's own name
+    (_plan_for_capability), so every setup card lists what it can.
 
     Returns ``'granted'``, ``'asked'`` (the card is filed and waiting),
     ``'declined'`` (the owner said no; not asked again), or ``'unavailable'``
@@ -141,6 +147,8 @@ def ask_owner_for_setup(capability: str, *, reason: str) -> str:
             "capability setup for %s not offered: this node has no owner to "
             "ask (HEVOLVE_OWNER_USER_ID is not set)", capability)
         return 'unavailable'
+    if items is None:
+        items = _plan_for_capability(capability)
 
     try:
         from integrations.social.models import db_session
@@ -148,7 +156,7 @@ def ask_owner_for_setup(capability: str, *, reason: str) -> str:
         with db_session(commit=True) as db:
             if ConsentService.check_or_request(
                     db, owner, SETUP_CONSENT_TYPE, scope=capability,
-                    reason=reason):
+                    reason=reason, items=items):
                 answer = 'granted'
             elif ConsentService.declined(db, owner, SETUP_CONSENT_TYPE,
                                          scope=capability):
@@ -167,7 +175,7 @@ def ask_owner_for_setup(capability: str, *, reason: str) -> str:
 
 def request_capability_setup(capability: str, *, reason: str, category: str,
                              context: Optional[dict] = None,
-                             severity: str = 'low') -> str:
+                             severity: str = 'low', items=None) -> str:
     """Offer to set ``capability`` up, and raise the work once the owner has
     said yes.
 
@@ -183,6 +191,7 @@ def request_capability_setup(capability: str, *, reason: str, category: str,
             repair tool reads.
         severity: error_advice severity, driving the goal's spark budget.
             Missing a capability is not an incident; 'low' by default.
+        items: what the setup downloads, for the card (ask_owner_for_setup).
 
     Returns what happened, for the caller's log:
         ``'provisioning'`` consent is on file and the work was raised (or
@@ -192,7 +201,7 @@ def request_capability_setup(capability: str, *, reason: str, category: str,
         ``'unavailable'``  nobody could be asked, or consent could not be
                            reached at all.
     """
-    answer = ask_owner_for_setup(capability, reason=reason)
+    answer = ask_owner_for_setup(capability, reason=reason, items=items)
     if answer != 'granted':
         return answer
     capability = capability.strip()
@@ -256,3 +265,42 @@ def offer_voice_clone_setup(language: Optional[str] = None) -> str:
         context={'backend': engine_id,
                  'language': (language or 'en')[:2].lower()},
     )
+
+
+def _setup_plan(name: str) -> list:
+    """model_catalog.setup_plan, or nothing when the catalog cannot be read:
+    the card is then the reason alone, as before."""
+    try:
+        from integrations.service_tools.model_catalog import setup_plan
+        return setup_plan(name)
+    except Exception as e:
+        logger.debug("setup plan for %s not read: %s", name, e)
+        return []
+
+
+def _plan_for_capability(capability: str) -> list:
+    """What setting ``capability`` ('<family>:<id>') up downloads.  A voice
+    ('tts:<engine>') is its catalog entry (tts_router's own id rule) plus the
+    packages its spec installs into its own environment, of unknown size:
+    the weights alone under-told it.  Any other family is the catalog entry
+    or runtime tool row its id names ('music:acestep').  Nothing on record:
+    no list, and the card is the reason alone."""
+    family, _, ident = str(capability or '').partition(':')
+    if not ident:
+        return []
+    if family != 'tts':
+        return _setup_plan(ident)
+    try:
+        from integrations.channels.media.tts_router import (
+            ENGINE_REGISTRY, _engine_id_to_catalog_id,
+        )
+    except Exception as e:
+        logger.debug("voice setup plan for %s not read: %s", ident, e)
+        return []
+    items = _setup_plan(_engine_id_to_catalog_id(ident))
+    spec = ENGINE_REGISTRY.get(ident)
+    packages = [str(p) for p in (getattr(spec, 'pip_install_plan', None) or ())]
+    if packages:
+        items.append({'what': 'Its own Python environment with ' + ', '.join(packages),
+                      'bytes': None, 'measured': False})
+    return items

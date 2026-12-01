@@ -17,7 +17,8 @@ af = importlib.import_module('integrations.service_tools.avatarforcing_tool')
 def clean_job(monkeypatch):
     """The module's one job record starts each test empty (backoff, interruption)."""
     monkeypatch.setattr(idle, '_job', {'thread': None, 'sid': None, 'port': None, 'posting': False,
-                                       'cancel': False, 'interrupted': False, 'backoff_s': 0.0})
+                                       'cancel': False, 'interrupted': False, 'stopped': False,
+                                       'backoff_s': 0.0})
 
 
 @pytest.fixture
@@ -136,6 +137,64 @@ def test_a_live_reply_during_the_idle_post_stops_the_session_it_opens(out, portr
     monkeypatch.setattr(requests, 'get', lambda url, **k: read.append(url) or _Stream(out, 'x'))
     assert idle.make_clip(7, 4321) is None
     assert deleted == ['abcdef012345'] and read == []
+
+
+class _LateSave(_Stream):
+    """The sidecar keeps a complete stream AFTER the viewer's last byte (save, then running=False)."""
+    def iter_content(self, n):
+        yield b'x' * 10
+
+
+def _health_then_saved(monkeypatch, out, sid):
+    asked = []
+
+    class _H:
+        def __init__(self, running):
+            self.running = running
+
+        def json(self):
+            return {'ok': True, 'ready': True, 'running': self.running}
+
+    def get(url, timeout=None):
+        asked.append(url)
+        if len(asked) == 2:  # the save lands while the reader waits
+            (out / f'{sid}.mp4').write_bytes(b'face')
+        return _H(running=len(asked) < 3)
+    monkeypatch.setattr('core.http_pool.pooled_get', get)
+    return asked
+
+
+def test_a_stream_kept_after_its_last_byte_is_still_found(out, portrait, monkeypatch):
+    """Live on build #9, 29 Nov 01:46:51: the warm session's read ended, no <sid>.mp4 yet, "not
+    completed" -- and the file landed a moment later and was left behind.  The reader now waits
+    for the sidecar's own running=False before it looks."""
+    import requests
+    monkeypatch.setattr('core.http_pool.pooled_post_once', lambda *a, **k: _Post('abcdef012345'))
+    monkeypatch.setattr(requests, 'get', lambda url, **k: _LateSave(out, 'abcdef012345'))
+    asked = _health_then_saved(monkeypatch, out, 'abcdef012345')
+    got = idle.make_clip(7, 4321)
+    assert got == out / idle.clip_name(7, portrait) and got.read_bytes() == b'face'
+    assert len(asked) == 3 and all(u.endswith('/health') for u in asked)
+    # and a warm session removes its file instead of leaving it behind
+    asked.clear()
+    monkeypatch.setattr(idle, '_turn_in_flight', lambda: False)
+    monkeypatch.setattr(af, 'live_face_open', lambda: False)
+    assert idle.warm_session(7, 4321) is True
+    assert not (out / 'abcdef012345.mp4').exists()
+
+
+def test_a_stopped_stream_does_not_wait(out, portrait, monkeypatch):
+    import requests
+    monkeypatch.setattr('core.http_pool.pooled_post_once', lambda *a, **k: _Post('abcdef012345'))
+    monkeypatch.setattr(requests, 'delete', lambda url, **k: None)
+
+    class _Cut(_Stream):
+        def iter_content(self, n):
+            idle.cancel_idle('a live reply')
+            yield b'x'
+    monkeypatch.setattr(requests, 'get', lambda url, **k: _Cut(out, 'abcdef012345'))
+    monkeypatch.setattr('core.http_pool.pooled_get', lambda *a, **k: pytest.fail('no wait after a stop'))
+    assert idle.make_clip(7, 4321) is None
 
 
 # ── the warm session after a setup (#43; review of the warm design, 28 Nov) ─────────────────────
@@ -445,6 +504,30 @@ def test_the_agent_list_puts_the_local_idle_face_before_centrals(monkeypatch):
     assert seen == [[central]]  # called after the merge
     assert [f.get('source') for f in fillers] == ['local_face', None]
     assert fillers[0]['video_link'] == 'http://192.168.0.10:5000/avatar/idle/42.mp4'
+
+
+def test_a_face_agent_lists_its_avatars_portrait_until_its_idle_clip_is_made(monkeypatch):
+    """Live 1 Dec 02:47 IST: Einstein, made through the page's create form, is a face agent by its
+    teacher_avatar_id alone (image_url ''), and its idle clip waits for a quiet machine; the page
+    falls back to the agent's portrait (utils/idleFace), found none, and kept showing another face.
+    The list gives such an agent its avatar's portrait; an image the agent names stays its own, and
+    an avatar that cannot be looked up lists as before."""
+    from core import port_registry, teacher_avatar
+    agents = [('42', {'name': 'E', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': ''}),
+              ('43', {'name': 'O', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': 'https://own.test/o.png'}),
+              ('44', {'name': 'U', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 9})]
+    _listing(monkeypatch, agents)
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    monkeypatch.setattr(idle, 'with_idle_face', lambda fillers, *a, **k: list(fillers))
+    portraits = {7: '/uploads/avatars/e.jpg'}
+    monkeypatch.setattr(teacher_avatar, 'lookup_avatar',
+                        lambda aid, *a, **k: {'image_url': portraits.get(int(aid))})
+    resp = _prompts_client(lambda prompts, url: None).get('/prompts?user_id=u1')
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    got = {p['prompt_id']: p['image_url'] for p in resp.get_json()}
+    assert got == {'42': '/uploads/avatars/e.jpg', '43': 'https://own.test/o.png', '44': ''}
 
 
 def test_a_list_with_no_face_agent_never_asks_for_the_lan_address(monkeypatch):
