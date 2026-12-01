@@ -62,13 +62,18 @@ Every packet on UDP 6780 is:
 ### Probe (listener-initiated)
 
 - A client that wants discovery faster than `HEVOLVE_DISCOVERY_INTERVAL` MAY broadcast a `kind: "probe"` packet using the same wire format. HARTOS receivers SHOULD respond with an out-of-band unicast beacon to the probe's source address.
+- The answer goes to the probe's source **IP on the discovery port** (6780), not to the probe's source port: a prober listens on the discovery port and closes the socket it probed from (the Android app does). A probe carries no `timestamp` and is never admitted as a node.
+- HARTOS answers (`AutoDiscovery._answer_probe`, 2026-11-29; before that date it dropped probes as stale, whatever the table below said):
+  - only a private, link-local or loopback source: the timed broadcast never leaves the LAN, so neither does an answer;
+  - once per source address per 5 s, and at most 256 addresses per 5 s;
+  - with the beacon its sender last built, while that beacon is under 120 s old.
 - Mobile clients SHOULD probe on app foreground if their last-known peer hasn't beaconed within 60 s.
 
 ## Reference implementations
 
 | Repo | Path | Role |
 |---|---|---|
-| HARTOS (Python) | `integrations/social/peer_discovery.py` class `AutoDiscovery` | sender + receiver, signs + verifies |
+| HARTOS (Python) | `integrations/social/lan_discovery.py` class `AutoDiscovery` (re-exported by `peer_discovery.py`) | sender + receiver, signs + verifies, answers probes |
 | Hevolve_RN (Android Kotlin) | `android/app/src/main/java/com/hertzai/hevolve/peerlink/PeerLinkDiscovery.kt` | receiver + probe; no signature today |
 | Nunba-Companion-iOS (Swift) | *not yet implemented* — see parity gap below | — |
 | Nunba desktop (Python pywebview) | inherits HARTOS via bundled Python | sender + receiver |

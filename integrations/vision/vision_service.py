@@ -308,7 +308,18 @@ class VisionService:
         # backend's own `requires_gpu` flag instead.
         try:
             from integrations.service_tools.model_orchestrator import get_orchestrator
-            if self._vision_backend is not None:
+            from integrations.vision.lightweight_backend import Qwen08BBackend
+            if isinstance(self._vision_backend, Qwen08BBackend):
+                # The 0.8B runs in its llama-server, on the GPU wherever CUDA is (-ngl 99),
+                # not in this process: requires_gpu (False) said 'cpu' over orch.load's 'gpu'
+                # and hid the row from the face's yield (design face_pauses_captions_on_8gb,
+                # review rv_facecap item 1).  The write stays: it is also what announces
+                # "I can see" to the page (capability_update).
+                from integrations.service_tools.vram_manager import vram_manager
+                device = ('gpu' if vram_manager.detect_gpu().get('cuda_available')
+                          else 'cpu')
+                model_name_for_catalog = self._vision_backend.name
+            elif self._vision_backend is not None:
                 device = 'gpu' if self._vision_backend.requires_gpu else 'cpu'
                 model_name_for_catalog = self._vision_backend.name
             else:
@@ -1086,7 +1097,12 @@ class VisionService:
 
     def _describe_frame(
         self, user_id: str, frame_bytes: bytes,
-        prompt: str = 'describe what the user is doing in 20 words',
+        # The camera wording names no person.  Measured 2026-11-29 on the
+        # caption model the app runs: asked what "the user" is doing, it
+        # put a person into 12 of 26 pictures that show nobody, and gave 5
+        # of 9 portraits a "taking a selfie" nobody was doing; asked what it
+        # sees, it invented nobody and still named the person in all 9.
+        prompt: str = 'describe what you see in 20 words',
     ) -> Optional[str]:
         """Describe a frame using the active backend (MiniCPM or lightweight)."""
         if self._circuit_open:

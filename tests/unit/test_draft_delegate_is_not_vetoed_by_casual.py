@@ -99,10 +99,12 @@ _ENTRY = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
 
 
 def _hand_off_conditions(src):
-    """Every if/elif test inside chat() that calls _draft_delegates."""
+    """Every if/elif test inside /chat's turn that calls _draft_delegates.
+    The turn is _chat_view since cb148f8ea (chat() only wraps it); looking
+    in chat() found no hand-off branch and left this guard red since 11-28."""
     tree = _ast.parse(src)
     chat = next(n for n in _ast.walk(tree)
-                if isinstance(n, _ast.FunctionDef) and n.name == 'chat')
+                if isinstance(n, _ast.FunctionDef) and n.name == '_chat_view')
     out = []
     for node in _ast.walk(chat):
         if isinstance(node, _ast.If) and any(
@@ -127,7 +129,7 @@ def test_source_guard_the_chat_hand_off_gives_is_casual_no_vote():
     src = open(_ENTRY, encoding='utf-8').read()
     conds = _hand_off_conditions(src)
     assert len(conds) == 1, (
-        f'expected exactly one hand-off branch in chat(), found {len(conds)}')
+        f'expected exactly one hand-off branch in _chat_view(), found {len(conds)}')
     assert not _casual_votes(conds[0]), (
         'the /chat hand-off condition reads is_casual again: a draft that '
         'says delegate=local would be answered by its own text when it also '
@@ -138,7 +140,7 @@ def test_source_guard_can_fail_on_the_pre_fix_condition():
     """The guard is only worth something if it can go red: it must flag the
     literal condition 7824ed7b6 removed."""
     pre_fix = (
-        "def chat():\n"
+        "def _chat_view():\n"
         "    if x:\n        pass\n"
         "    elif (_draft_delegates(result)\n"
         "          and not result.get('is_casual')\n"

@@ -892,3 +892,60 @@ def test_a_real_child_out_of_windows_memory_keeps_its_voice(vault, tmp_path,
         "err.strerror += ' Error loading \"c10.dll\" or one of its dependencies.'",
         'raise err'])
     _keeps_its_voice(tw, 'OSError: [WinError 1455] ')
+
+
+# ── "no worker is running", as a field ──────────────────────────────
+# A caller that keeps a way to do the work itself when the worker cannot
+# START (Nunba's /voice/transcribe on a frozen macOS build) reads this
+# field, not the words.  A worker that did start never carries it: what
+# killed it would then run inside the caller.
+
+@pytest.mark.parametrize('why', [
+    "ModuleNotFoundError: No module named 'parler_tts'",   # broken
+    'OSError: [Errno 28] No space left on device',         # may pass
+])
+def test_a_start_that_failed_says_no_worker_is_running(vault, why):
+    assert _start_answer(gw.WorkerCrash(DIED), why).get('start_failed') is True
+
+
+def test_a_start_held_back_says_no_worker_is_running(vault, monkeypatch):
+    _clock(monkeypatch)
+    tw = _worker(gw.WorkerCrash(DIED),
+                 'OSError: [Errno 28] No space left on device')
+    tw.call({'text': 'a'})
+    held = tw.call({'text': 'a'})
+    assert held.get('held_back') is True
+    assert held.get('start_failed') is True
+
+
+def test_a_worker_that_started_never_says_it(vault):
+    tw = _worker()
+
+    class _Crashes:
+        def call(self, request):
+            raise gw.WorkerCrash('died mid-request')
+
+    class _Errors:
+        def call(self, request):
+            raise gw.WorkerError('bad request')
+
+    class _Answers:
+        def call(self, request):
+            return {'error': 'no speech model for this language'}
+    tw._notify = lambda event: None
+    for started in (_Crashes(), _Errors(), _Answers()):
+        tw._get_or_start = lambda started=started: started
+        assert 'start_failed' not in tw.call({'text': 'a'})
+
+
+def test_a_worker_that_stopped_before_the_call_says_none_is_running(vault):
+    # Review of fec453630 (rv_stt1, A8): it answered a bare "worker error".
+    tw = _worker()
+
+    class _Gone:
+        def call(self, request):
+            raise gw.WorkerNotReady('indic_parler: worker is not running')
+    tw._get_or_start = lambda: _Gone()
+    answer = tw.call({'text': 'a'})
+    assert answer.get('start_failed') is True
+    assert answer.get('transient') is True, 'the next call starts one'

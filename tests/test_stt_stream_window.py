@@ -125,7 +125,7 @@ class InterimWindowBoundTest(unittest.TestCase):
 
         seen_interim_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
             # keep_buffer=True is the interim path; record its byte length.
             if keep_buffer:
                 seen_interim_sizes.append(len(buf.getvalue()))
@@ -149,16 +149,18 @@ class InterimWindowBoundTest(unittest.TestCase):
     def test_final_control_decodes_full_buffer(self):
         """Part A — the 'final' control still transcribes the FULL buffer."""
         chunk = whisper_tool.STREAM_CHUNK_BYTES
-        # 4 chunks accumulated, then a 'final' control message.
+        # More chunks than one interim window holds, then a 'final' control
+        # message (counted from the window, so a change of tick keeps it true).
         import json as _json
-        messages = [_pcm(chunk) for _ in range(4)] + [
+        n = whisper_tool.STREAM_INTERIM_WINDOW_BYTES // chunk + 2
+        messages = [_pcm(chunk) for _ in range(n)] + [
             _json.dumps({"control": "final"})]
         ws = _FakeWS(messages)
 
         final_sizes = []
         interim_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
             if keep_buffer:
                 interim_sizes.append(len(buf.getvalue()))
             else:
@@ -171,7 +173,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         self.assertEqual(len(final_sizes), 1, "expected exactly one final decode")
         # The final decode must see the FULL accumulated buffer (4 chunks),
         # not just the interim window.
-        self.assertGreaterEqual(final_sizes[0], 4 * chunk - chunk)  # ~full
+        self.assertGreaterEqual(final_sizes[0], n * chunk - chunk)  # ~full
         self.assertGreater(final_sizes[0], whisper_tool.STREAM_INTERIM_WINDOW_BYTES)
         # A final is_final=True frame was sent.
         self.assertTrue(any('"is_final": true' in s for s in ws.sent))
@@ -190,7 +192,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         ws = _FakeWS(messages)
         seen_langs = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
             seen_langs.append(language)
             return ("ok", "hi")
 
@@ -210,7 +212,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         ws = _FakeWS(messages)
         seen_langs = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
             seen_langs.append(language)
             return ("ok", "en")
 
@@ -230,7 +232,7 @@ class InterimWindowBoundTest(unittest.TestCase):
 
         final_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
             if not keep_buffer:
                 final_sizes.append(len(buf.getvalue()))
             return ("flushed", "en")

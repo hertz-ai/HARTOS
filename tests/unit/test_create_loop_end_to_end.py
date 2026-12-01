@@ -643,3 +643,23 @@ def test_the_timeout_exit_answers_a_pause_made_in_the_last_round(create_env, mon
     replies = _run(env, turns=1)
     assert agent_tools.is_user_pause(replies[-1]), replies
     assert _action_file(env, 2) is None, 'the turn went on past the pause'
+
+
+def test_every_verdict_is_judged_in_the_flow_it_belongs_to(create_env, monkeypatch):
+    """rv_f6b3's review of f6b37ae14: a recorded answer stands as a step's
+    receipt only in its own flow, and only the create loop knows which flow
+    it is running (create_recipe.get_current_flow).  The verdict pickup hands
+    that flow to lifecycle_hook_process_verifier_response on every verdict;
+    a pickup that named none would leave every asking step without its
+    receipt again (#320)."""
+    env = create_env
+    seen = []
+    real = env.cr.lifecycle_hook_process_verifier_response
+
+    def _spy(user_prompt, json_obj, user_tasks, flow=None):
+        seen.append(flow)
+        return real(user_prompt, json_obj, user_tasks, flow=flow)
+    monkeypatch.setattr(env.cr, 'lifecycle_hook_process_verifier_response', _spy)
+    _run(env)
+    assert seen, 'no verdict reached the hook'
+    assert all(f == 0 for f in seen), seen
