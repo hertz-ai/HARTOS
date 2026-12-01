@@ -860,20 +860,16 @@ def _second_look():
     ten, and for the 8 that already passed, nothing or text the gate drops.
     Silence is refused as before and costs no decode.
 
-    Who catches that sentence, and who does not.  On the ALWAYS-ON mic a
-    final reaches /chat marked open_mic, and there the turn's model judges
-    it before the agent replies (integrations/audio/addressee).  The
-    judge's own question, put to the local model with that sentence and
-    three other texts Whisper invents ("Thank you for watching!", "I'll
-    see you in the next video.", "You"), called all of them room talk,
-    with and without an open question (8 of 8), while "Apple." under "Can
-    you say apple?" and "Nunba, can you hear me?" were taken as said to
-    the agent.
-
-    That judge does NOT stand in front of everything a decode reaches
-    (review of c9cce48b4, rv_stt3, F2).  These are older than the second
-    look; it raises how often non-speech gets to them (8 -> 19 of 70
-    sounds reach the model):
+    Who catches that sentence, and who does not.  Nothing after the decode
+    does: the open mic's "is this for me?" judge on /chat was removed
+    (agreed with the owner 2026-11-30 19:34 IST, owner 2026-12-01), so a
+    final the always-on mic sends is the person's turn like a typed
+    message, and these paths take the words as said too (review of
+    c9cce48b4, rv_stt3, F2).  These are older than the second look; it
+    raises how often non-speech gets to them (8 -> 19 of 70 sounds reach
+    the model):
+      * the always-on mic: its finals reach /chat marked open_mic and run
+        as the person's turn;
       * a mic the person clicked on, or the native mic: its finals carry
         no open_mic mark and are sent as the person's own words;
       * the voice window: every desktop-mic final is kept two minutes
@@ -881,10 +877,9 @@ def _second_look():
       * the learner (_maybe_ingest_audio_sensor): the sound is paired
         with the invented words as if they were said;
       * call streams (_maybe_enqueue_call_segment): no judge;
-      * a question the agent has open, when the judge cannot say (a busy
-        one-slot model): the words are answered as the reply, so in a
-        drill a chime's invented sentence can be taken for the child's
-        answer (addressee.decide_open_mic_turn);
+      * a question the agent has open: the words are answered as the reply,
+        so in a drill a chime's invented sentence can be taken for the
+        child's answer;
       * uploads: the phone route, Nunba's /voice/transcribe and its audio
         watchers, channel voice notes, the shell's voice route.
     The post-filter also keeps sherpa-onnx text on a second-look window,

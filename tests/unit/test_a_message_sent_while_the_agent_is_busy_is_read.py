@@ -19,12 +19,11 @@ conversation busy is answered at once with what happens to it, its files are
 the agent's at once, and every message kept meanwhile is read in ONE turn
 once the conversation is free: /chat again, through the same door and auth,
 its answer published as the agent's message (no request waits for it).  An
-open-mic final that finds it busy is not judged then (the judge needs the
-model the running turn holds): kept when the agent has a question open to the
-person, and judged when its turn runs; with no question open, recorded heard
-and judged once when the conversation is free (#303, hartos-91's review,
-2026-11-28: the night before, 18 of 18 finals answered on a judge that timed
-out were TV, room talk and decode loops, each a turn of its own).  Background
+open-mic final that finds it busy is kept and read exactly as a typed message
+is: no "is this for me?" judge decides it, nothing is recorded heard, and it
+is never answered "send the same message again" (agreed with the owner
+2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me, i
+thought we already removed as per yesterday's discussion").  Background
 work is held while a person's turn runs or waits, and one already running
 stops at its next round, since the waiting turn holds the foreground.
 
@@ -262,117 +261,74 @@ def test_a_photo_sent_while_busy_is_the_agents_for_the_kept_turn(hie, seam, stor
 
 # -- the open mic, and background work -------------------------------------------
 
-def _judge(verdicts, judged):
-    """decide_open_mic_turn's stand-in: each call takes the next verdict,
-    (respond, judge) where judge is 'yes', 'no' or 'unknown'."""
-    def decide(user_id, prompt_id, words, **_k):
-        judged.append(words)
-        respond, judge = verdicts.pop(0)
-        return respond, f'ask_open=0,last_agent_s=none,turns=0,judge={judge}', judge
-    return decide
+def _heard_rows():
+    """Every chat row written under the old "heard" role while it runs."""
+    from integrations.social import chat_messages
+    rows = []
+    real = chat_messages.persist
+
+    def persist(*a, **k):
+        if len(a) > 1 and a[1] == 'heard':
+            rows.append((a, k))
+        return real(*a, **k)
+    return rows, patch.object(chat_messages, 'persist', side_effect=persist)
 
 
-def test_room_talk_with_no_question_open_is_heard_then_judged_once_free(hie, seam):
-    """Agreed with #289, kept by #303: the room must never become the agent's
-    next turn on a guess, and the judge would wait for the model the running
-    turn holds (72 of 129 finals were never judged on 11-26).  With no
-    question open, the final is recorded heard at once and judged once when
-    the conversation is free; room talk then runs no turn."""
+# Owner 2026-11-30 19:34 IST (agreed) and 2026-12-01 ("i still see Heard - not
+# for me, i thought we already removed as per yesterday's discussion"): the
+# open mic's "is this for me?" judge is gone.  Every final the open mic sends
+# is a turn of that person's session, handled as a typed message is.  These
+# replace the four #303 tests that pinned the judge (room talk heard then
+# judged once free; an answer kept and judged; room talk kept under a
+# question and heard; a final judged again later).
+
+@pytest.mark.parametrize('words,request_id', [
+    ('We map, we map', 'msg_1795671100001_kkkkkk'),   # room talk, once a "no"
+    ('ball', 'msg_1795671100002_llllll'),             # an answer to "Say ball"
+])
+def test_an_open_mic_final_while_busy_is_kept_and_read_like_a_typed_one(
+        hie, seam, words, request_id):
+    """Heard while the conversation is busy: kept, with no judge and no heard
+    row; answered at once with nothing to say or speak (the person sent
+    nothing, so never "send the same message again"); read in its own turn
+    once the conversation is free."""
     first = _a_persons_turn_is_running(hie, seam)
-    judged, heard = [], []
-    with patch('integrations.audio.addressee.open_question', return_value=None), \
-            patch('integrations.audio.addressee.decide_open_mic_turn',
-                  side_effect=_judge([(False, 'no')], judged)), \
-            patch('integrations.audio.addressee.record_heard',
-                  side_effect=lambda *a, **k: heard.append((a, k))):
-        status, reply = _ask(hie, _body('We map, we map', 'msg_1795671100001_kkkkkk',
-                                        open_mic=True))
-        assert judged == [], 'the judge was asked while the conversation was busy'
-        assert reply.get('not_addressed') is True and status == 200, reply
-        assert heard and heard[0][0][1] == 'We map, we map'
-        seam.release.set()
-        first.join(WAIT)
-        _settle(hie)
-    assert judged == ['We map, we map'], 'judged other than once when free'
-    assert len(seam.turns) == 1, 'room talk became a turn'
-    assert len(heard) == 1, 'recorded heard twice'
-
-
-def test_an_answer_to_the_agents_question_while_busy_is_kept_and_answered(hie, seam):
-    """#303, hartos-91's review: the agent asked "Say ball" and its turn is
-    still running its rounds when the child says "ball".  The final is kept,
-    not recorded as room talk, judged when its turn runs, and answered."""
-    first = _a_persons_turn_is_running(hie, seam)
-    judged, heard = [], []
-    with patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
-            patch('integrations.audio.addressee.decide_open_mic_turn',
-                  side_effect=_judge([(True, 'yes')], judged)), \
-            patch('integrations.audio.addressee.record_heard',
-                  side_effect=lambda *a, **k: heard.append((a, k))):
-        status, reply = _ask(hie, _body('ball', 'msg_1795671100002_llllll',
-                                        open_mic=True))
+    rows, recording = _heard_rows()
+    with recording:
+        status, reply = _ask(hie, _body(words, request_id, open_mic=True))
         assert status == 200 and reply.get('kept') is True, reply
-        assert judged == [] and heard == []
+        assert 'not_addressed' not in reply and 'addressed' not in reply, reply
+        assert not (reply.get('response') or reply.get('text')), reply
         seam.release.set()
         first.join(WAIT)
-        assert seam.wait_for(2), 'the answer was never read'
+        assert seam.wait_for(2), 'the kept final was never read'
         _settle(hie)
-    assert judged == ['ball']
-    assert seam.turns[1]['prompt'] == 'ball'
-    assert seam.turns[1]['request_id'] == 'msg_1795671100002_llllll'
+    assert seam.turns[1]['prompt'] == words
+    assert seam.turns[1]['request_id'] == request_id
+    assert rows == [], 'the final was recorded heard'
 
 
-def test_room_talk_kept_under_an_open_question_is_heard_when_judged(hie, seam):
-    """Kept because a question was open, judged room talk when its turn runs:
-    no turn, and the words are on record as heard then."""
-    first = _a_persons_turn_is_running(hie, seam)
-    judged, heard = [], []
-    with patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
-            patch('integrations.audio.addressee.decide_open_mic_turn',
-                  side_effect=_judge([(False, 'no')], judged)), \
-            patch('integrations.audio.addressee.record_heard',
-                  side_effect=lambda *a, **k: heard.append((a, k))):
-        _ask(hie, _body('Yes. Bravo, guys. We will be right back.',
-                        'msg_1795671100003_mmmmmm', open_mic=True))
-        seam.release.set()
-        first.join(WAIT)
-        _settle(hie)
-    assert judged == ['Yes. Bravo, guys. We will be right back.']
-    assert len(seam.turns) == 1, 'room talk became a turn'
-    assert len(heard) == 1 and heard[0][1].get('request_id') == 'msg_1795671100003_mmmmmm'
-
-
-def test_a_free_conversations_final_the_judge_cannot_judge_is_judged_again(hie, seam):
-    """hartos-91: a judge that times out is no verdict.  With no question
-    open the final is heard, runs no turn, and is judged once more later
-    (_judge_heard_words_again); that verdict, if addressed, answers it once."""
+def test_an_open_mic_final_to_a_free_conversation_runs_as_its_turn(hie, seam):
+    """Nothing running: the final goes on at once as the person's own turn,
+    with no judge before it and no heard row."""
     seam.release.set()
-    judged, again = [], []
-    with patch('integrations.audio.addressee.decide_open_mic_turn',
-               side_effect=_judge([(False, 'unknown')], judged)), \
-            patch('integrations.audio.addressee.record_heard'), \
-            patch.object(hie, '_judge_heard_words_again',
-                         side_effect=lambda *a, **k: again.append(a)):
-        status, reply = _ask(hie, _body('can you help me', 'msg_1795671100004_nnnnnn',
-                                        open_mic=True))
-    assert reply.get('not_addressed') is True and status == 200, reply
-    assert seam.turns == [], 'a final nobody judged became a turn'
-    assert len(again) == 1 and again[0][4] == 'can you help me'
+    rows, recording = _heard_rows()
+    with recording:
+        _ask(hie, _body('can you help me', 'msg_1795671100004_nnnnnn', open_mic=True))
+    assert [t['prompt'] for t in seam.turns] == ['can you help me'], seam.turns
+    assert rows == [], 'the final was recorded heard'
 
-    read = []
-    with patch('integrations.audio.addressee.decide_open_mic_turn',
-               side_effect=_judge([(True, 'yes')], judged)), \
-            patch.object(hie, '_read_kept_messages',
-                         side_effect=lambda *a: read.append(a)):
-        with hie.app.test_request_context('/chat', json={}):
-            hie._judge_heard_words_again({'prompt': 'can you help me'}, 'u-busy',
-                                         'p-busy', 'msg_1795671100004_nnnnnn',
-                                         'can you help me')
-        deadline = time.monotonic() + WAIT
-        while not read and time.monotonic() < deadline:
-            time.sleep(0.05)
-    assert len(read) == 1
-    assert [k['words'] for k in read[0][2]] == ['can you help me']
+
+def test_no_open_mic_judge_is_left():
+    """The judge and its second look are gone; the readers it used stay for
+    the speaker-turns hint (speaker_turns_live.md S5, hartos-91's review)."""
+    import hart_intelligence_entry as hie_module
+    from integrations.audio import addressee
+    for name in ('decide_open_mic_turn', 'patient_judge', 'record_heard'):
+        assert not hasattr(addressee, name), f'addressee.{name} is still there'
+    for name in ('_judge_heard_words_again', '_kept_final_is_for_the_agent', '_REJUDGING'):
+        assert not hasattr(hie_module, name), f'hart_intelligence_entry.{name} is still there'
+    assert callable(getattr(addressee, 'open_question', None))
 
 
 def test_a_daemon_turn_is_held_while_a_persons_turn_runs(hie, seam):
@@ -620,45 +576,41 @@ def test_a_waiter_that_cannot_start_keeps_nothing(hie, seam):
     first.join(WAIT)
 
 
-def test_a_spoken_final_that_cannot_wait_is_heard_not_sent_back(hie, seam):
+def test_a_spoken_final_that_cannot_wait_is_never_told_to_send_again(hie, seam):
     """hartos-91 on MUST-1: when no waiting turn can start, a typed message
-    is held with the send-again line, but a person who spoke sent nothing:
-    the final is recorded heard and the page told it was not addressed."""
+    is held with the send-again line, but a person who spoke sent nothing,
+    so the final is answered with nothing to say, not kept, and logged.
+    Nothing is recorded heard and the page is not told it was not addressed
+    (the judge is gone, owner 2026-12-01)."""
     from hartos import helper
     first = _a_persons_turn_is_running(hie, seam)
-    heard = []
-    with patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
-            patch('integrations.audio.addressee.record_heard',
-                  side_effect=lambda *a, **k: heard.append((a, k))), \
+    rows, recording = _heard_rows()
+    with recording, \
             patch.object(helper.threading.Thread, 'start',
                          side_effect=RuntimeError("can't start new thread")):
         status, reply = _ask(hie, _body('ball', 'msg_1795671200006_tttttt', open_mic=True))
-    assert status == 200 and reply.get('not_addressed') is True, reply
-    assert reply.get('kept') is False, reply
-    assert SEND_AGAIN not in (reply.get('response') or ''), reply
-    assert len(heard) == 1 and heard[0][0][1] == 'ball'
+    assert status == 200 and reply.get('kept') is False, reply
+    assert 'not_addressed' not in reply, reply
+    assert not (reply.get('response') or reply.get('text')), reply
+    assert rows == [], 'the final was recorded heard'
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
     seam.release.set()
     first.join(WAIT)
 
 
 @pytest.mark.parametrize('agent', [None, ''])
-def test_a_chat_with_no_agent_gets_the_same_one_re_judge(hie, seam, agent):
-    """Review rv_303 m8: before #303 a plain chat's undecided final was
-    answered; heard and never judged again, the person's words would be
-    lost.  A chat with no agent gets the same one re-judge."""
+def test_a_chat_with_no_agent_runs_an_open_mic_final_as_its_turn(hie, seam, agent):
+    """A plain chat (no agent) is the same: the final runs as the person's
+    turn, with no judge and no heard row.  (Replaces rv_303 m8's "a chat with
+    no agent gets the same one re-judge"; the judge is gone, owner
+    2026-11-30 / 2026-12-01.)"""
     seam.release.set()
-    again = []
-    with patch('integrations.audio.addressee.decide_open_mic_turn',
-               side_effect=_judge([(False, 'unknown')], [])), \
-            patch('integrations.audio.addressee.record_heard'), \
-            patch.object(hie, '_judge_heard_words_again',
-                         side_effect=lambda *a, **k: again.append(a)):
-        status, reply = _ask(hie, _body('what time is it', 'msg_1795671200007_uuuuuu',
-                                        user='u-plain', agent=agent, open_mic=True))
-    assert reply.get('not_addressed') is True and status == 200, reply
-    assert seam.turns == [], 'a final nobody judged became a turn'
-    assert len(again) == 1 and again[0][4] == 'what time is it'
+    rows, recording = _heard_rows()
+    with recording:
+        _ask(hie, _body('what time is it', 'msg_1795671200007_uuuuuu',
+                        user='u-plain', agent=agent, open_mic=True))
+    assert [t['prompt'] for t in seam.turns] == ['what time is it'], seam.turns
+    assert rows == [], 'the final was recorded heard'
 
 
 def _kept_turn_recorder(helper, key):
@@ -799,117 +751,69 @@ def test_kept_messages_read_after_an_unfinished_turn_tell_the_person_first(hie):
     assert '—' not in published[0]
 
 
-def test_the_still_working_line_goes_only_for_words_sent_to_the_agent(hie):
-    """S1: the "still working" line is for messages the person sent; room
-    talk the open mic recorded as heard waits without a word.  It promises
-    no "now", and goes under the newest sent message's request id."""
+def test_the_still_working_line_goes_for_every_kept_message(hie):
+    """S1: the "still working" line goes for whatever the person sent while
+    the conversation was busy, an open-mic final as much as a typed one (no
+    heard rows to skip now, owner 2026-12-01).  It promises no "now", and
+    goes under the newest kept message's request id; nothing kept, nothing
+    said."""
     from core.agent_tools import still_answering_an_earlier_message_reply
     published = []
     with patch('core.peer_link.crossbar_publish.publish_agent_message',
                side_effect=lambda **k: published.append(k) or True):
+        hie._say_the_kept_messages_wait('u1', 'p1', [])
         hie._say_the_kept_messages_wait('u1', 'p1', [
-            {'request_id': 'msg_1795671200009_aaaaaa', 'words': 'the TV', 'heard': True}])
+            {'request_id': 'msg_1795671200009_aaaaaa', 'words': 'ball', 'open_mic': True}])
         hie._say_the_kept_messages_wait('u1', 'p1', [
             {'request_id': 'msg_1795671200010_bbbbbb', 'words': 'hello?'},
-            {'request_id': 'msg_1795671200011_cccccc', 'words': 'the TV', 'heard': True}])
+            {'request_id': 'msg_1795671200011_cccccc', 'words': 'ball', 'open_mic': True}])
+    line = still_answering_an_earlier_message_reply()
     assert [(p['text'], p['request_id']) for p in published] == [
-        (still_answering_an_earlier_message_reply(), 'msg_1795671200010_bbbbbb')]
-    assert ' now' not in published[0]['text'].lower()
+        (line, 'msg_1795671200009_aaaaaa'), (line, 'msg_1795671200011_cccccc')]
+    assert ' now' not in line.lower()
 
 
-def test_a_kept_finals_judge_runs_under_its_own_request(hie):
-    """MUST-2: the judge's model call goes as the person's call, under the
-    final's request id, not as daemon work; the thread's id is put back."""
-    seen = []
-    hie.thread_local_data.set_request_id(request_id=None)
-    with patch('integrations.audio.addressee.decide_open_mic_turn',
-               side_effect=lambda *a, **k: seen.append(
-                   (hie.thread_local_data.get_request_id(), k.get('heard_already')))
-               or (True, 'judge=yes', '')):
-        assert hie._kept_final_is_for_the_agent(
-            'u1', 'p1', {'words': 'ball', 'request_id': 'msg_1795671200003_qqqqqq'})
-    assert seen == [('msg_1795671200003_qqqqqq', False)]
-    assert hie.thread_local_data.get_request_id() is None
-
-
-def _the_model_says_no(asked):
-    """core.llm_json.ask_model_json's stand-in for the open-mic judge, so the
-    real decide_open_mic_turn picks its judge (review rv_gaps A: the tests
-    above replace decide_open_mic_turn whole and cannot see that choice)."""
-    def ask(content, schema, purpose, **kwargs):
-        asked.append(kwargs)
-        return {'for_the_agent': False, 'reason': 'a TV programme'}
-    return ask
-
-
-def _quiet_signals():
-    """The judge's other readers, off the disk and the mic."""
-    return (patch('integrations.audio.addressee._recent_turns', return_value=[]),
-            patch('integrations.audio.addressee._voice_hint', return_value=''),
-            patch('integrations.audio.addressee._agent_name', return_value=None))
-
-
-def test_tv_under_an_open_question_is_judged_patiently_and_heard_not_read(hie, seam):
-    """Review rv_gaps A, live 2026-11-27 23:38 IST: the TV's "ご視聴ありがとう
-    ございました" reached the speech agent unjudged while it waited on "Say
-    ball".  With the question open the patient judge (no 15 s one-try) says
-    no: the words are recorded heard, no turn runs, no later re-judge."""
+def test_words_under_an_open_question_are_the_persons_turn_with_no_judge(hie, seam):
+    """Live 2026-11-27 23:38 IST (review rv_gaps A): the TV's "ご視聴ありがとう
+    ございました" reached the speech agent while it waited on "Say ball".
+    The patient judge that then kept such words out is gone with the rest of
+    the judge (owner 2026-12-01).  This is the agreed cost: under an open
+    question the final runs as the person's turn, no model is asked whether
+    it was meant for the agent, and nothing is recorded heard; the agent's
+    own turn decides what the words mean."""
     seam.release.set()
-    asked, heard, again = [], [], []
-    recent, voice, name = _quiet_signals()
-    with patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
-            patch('core.llm_json.ask_model_json', side_effect=_the_model_says_no(asked)), \
-            recent, voice, name, \
-            patch('integrations.audio.addressee.record_heard',
-                  side_effect=lambda *a, **k: heard.append(a)), \
-            patch.object(hie, '_judge_heard_words_again',
-                         side_effect=lambda *a, **k: again.append(a)):
+    rows, recording = _heard_rows()
+    with recording, \
+            patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
+            patch('core.llm_json.ask_model_json',
+                  side_effect=AssertionError('a model judged the final')):
         status, reply = _ask(hie, _body('ご視聴ありがとうございました',
                                         'msg_1795671100009_ssssss', open_mic=True))
-    assert status == 200 and reply.get('not_addressed') is True, reply
-    assert seam.turns == [], 'the TV became a turn'
-    assert len(asked) == 1 and 'once' not in asked[0], asked
-    assert len(heard) == 1 and heard[0][1] == 'ご視聴ありがとうございました'
-    assert again == [], 'a final judged no was judged again'
+    assert 'not_addressed' not in reply, reply
+    assert [t['prompt'] for t in seam.turns] == ['ご視聴ありがとうございました'], seam.turns
+    assert rows == [], 'the final was recorded heard'
 
 
-def test_a_kept_final_under_an_open_question_is_judged_patiently(hie):
-    """The kept path (the final arrived while the agent was busy) picks the
-    same judge: one patient call, and a "no" records the words heard."""
-    asked, heard = [], []
-    recent, voice, name = _quiet_signals()
+def test_a_kept_final_under_an_open_question_is_read_with_the_typed_ones(hie):
+    """The kept path: a final heard while the agent was busy is read in the
+    next turn with every other kept message, in the order sent, under the
+    newest one's request id, and no model judges it first."""
+    replayed = []
+    kept = [{'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x', 'open_mic': True},
+             'request_id': 'msg_1795671200012_uuuuuu', 'words': 'Bravo, guys',
+             'open_mic': True, 'headers': {}, 'remote_addr': '127.0.0.1'},
+            {'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x'},
+             'request_id': 'msg_1795671200013_vvvvvv', 'words': 'ball',
+             'headers': {}, 'remote_addr': '127.0.0.1'}]
     with patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
-            patch('core.llm_json.ask_model_json', side_effect=_the_model_says_no(asked)), \
-            recent, voice, name, \
-            patch('integrations.audio.addressee.record_heard',
-                  side_effect=lambda *a, **k: heard.append((a, k))):
-        assert not hie._kept_final_is_for_the_agent(
-            'u1', 'p1', {'words': 'Bravo, guys', 'request_id': 'msg_1795671200011_tttttt'})
-    assert len(asked) == 1 and 'once' not in asked[0], asked
-    assert len(heard) == 1 and heard[0][1].get('request_id') == 'msg_1795671200011_tttttt'
-
-
-def test_one_re_judge_at_a_time_per_conversation(hie):
-    """Review rv_303 m4: each re-judge is a 4B call that evicts the turn's
-    cached prompt; a second heard final of the same conversation waits its
-    turn as heard, logged, while the first is judged."""
-    started = []
-    gate = threading.Event()
-
-    def slow_decide(*_a, **k):
-        started.append(k.get('heard_already'))
-        gate.wait(WAIT)
-        return False, 'judge=no', ''
-    with patch('integrations.audio.addressee.decide_open_mic_turn', side_effect=slow_decide):
-        with hie.app.test_request_context('/chat', json={}):
-            hie._judge_heard_words_again({}, 'u9', 'p9', 'msg_1795671200004_rrrrrr', 'one')
-            hie._judge_heard_words_again({}, 'u9', 'p9', 'msg_1795671200005_ssssss', 'two')
-        deadline = time.monotonic() + WAIT
-        while not started and time.monotonic() < deadline:
-            time.sleep(0.05)
-        gate.set()
-    assert started == [True], started
-    deadline = time.monotonic() + WAIT
-    while 'u9_p9' in hie._REJUDGING and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert 'u9_p9' not in hie._REJUDGING
+            patch('core.llm_json.ask_model_json',
+                  side_effect=AssertionError('a model judged the final')), \
+            patch.object(hie, '_replay_chat',
+                         side_effect=lambda body, *_a: replayed.append(body)
+                         or (200, {'response': 'Great, ball!'})), \
+            patch('core.peer_link.crossbar_publish.publish_agent_message', return_value=True):
+        hie._read_kept_messages('u1', 'p1', kept)
+    assert len(replayed) == 1, replayed
+    assert replayed[0]['prompt'] == 'Bravo, guys\nball'
+    assert replayed[0]['request_id'] == 'msg_1795671200013_vvvvvv'
+    assert 'open_mic' not in replayed[0]

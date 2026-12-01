@@ -1,22 +1,28 @@
-"""Words the always-on mic heard that were not said to the agent stay on
-record (the whole meeting, owner 2026-11-24/25), but they are never the
-person's turn.  They carry their own role, and every reader of the
-conversation table that feeds an agent or a device skips them unless it asks
-for heard speech; the open-mic judge reads them under their own label.
+"""Words the always-on mic heard that its "is this for me?" judge called not
+said to the agent stay on record, but they are never the person's turn.
+They carry their own role, and every reader of the conversation table that
+feeds an agent or a device skips them unless it asks for heard speech; the
+context reader (addressee._recent_turns) lists them apart.
 
-Review of 4e58dddcb (hartos-17, rv_mic5): record_heard wrote the words as
+The judge and its writer (addressee.record_heard) are gone (agreed with the
+owner 2026-11-30 19:34 IST; owner 2026-12-01), so nothing writes heard rows
+now.  The rows written before stay on the installed builds' disks, and these
+readers must keep skipping them (hartos-91's review of the removal: "keeping
+not_heard() is what keeps old overheard words ... out of the agent's history
+as the person's words").
+
+Review of 4e58dddcb (hartos-17, rv_mic5): the writer stored the words as
 role 'user' on channel open_mic_heard, so "my PIN is 4471, do not tell the
 kid" came back from the agent's get_chat_history tool
-(hartos.helper.get_time_based_history) as something the person said, and the
-next judge call listed it like a real turn.  pull_since (the cross-device
-feed) and the unified inbox (/api/social/channels/conversations) read the
-same table.
+(hartos.helper.get_time_based_history) as something the person said.
+pull_since (the cross-device feed) and the unified inbox
+(/api/social/channels/conversations) read the same table.
 
 Every reader here runs on a real conversation table (in-memory SQLite)
 holding one turn said to the agent and its reply, one overheard line written
-by record_heard, one overheard line written the way 4e58dddcb wrote them
-(role 'user' on the heard channel: such rows are on the installed build's
-disk), and one turn of another agent of the same person.
+as record_heard wrote it (HEARD_ROLE on the heard channel), one overheard
+line written the way 4e58dddcb wrote them (role 'user' on the heard channel),
+and one turn of another agent of the same person.
 """
 import json
 from types import SimpleNamespace
@@ -41,7 +47,6 @@ def table(monkeypatch):
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import StaticPool
 
-    from integrations.audio import addressee
     from integrations.social import chat_messages, models
 
     engine = create_engine('sqlite://', poolclass=StaticPool,
@@ -58,8 +63,7 @@ def table(monkeypatch):
 
     chat_messages.persist(USER, 'user', SAID, prompt_id=AGENT, request_id='r1')
     chat_messages.persist(USER, 'assistant', REPLY, prompt_id=AGENT, request_id='r1')
-    heard_row = addressee.record_heard(USER, OVERHEARD, prompt_id=AGENT,
-                                       request_id='r2')
+    heard_row = _write_heard(USER, OVERHEARD, AGENT, request_id='r2')
     db = Session()
     try:
         db.add(models.ConversationEntry(
@@ -74,13 +78,22 @@ def table(monkeypatch):
                            models=models)
 
 
+def _write_heard(user, words, prompt_id, request_id=None):
+    """A heard row as the removed addressee.record_heard wrote it: through
+    the one chat-history writer, HEARD_ROLE on HEARD_CHANNEL."""
+    from integrations.social import chat_messages
+    return chat_messages.persist(str(user), chat_messages.HEARD_ROLE, words,
+                                 prompt_id=str(prompt_id), request_id=request_id,
+                                 channel_type=chat_messages.HEARD_CHANNEL)
+
+
 def _contents(rows):
     return [r['content'] for r in rows]
 
 
-def test_record_heard_keeps_the_words_under_their_own_role(table):
-    """Kept word for word (the meeting is captured), as what the mic heard,
-    never as what the person said to the agent."""
+def test_a_heard_row_keeps_the_words_under_their_own_role(table):
+    """Kept word for word, as what the mic heard, never as what the person
+    said to the agent."""
     row = table.heard_row
     assert row is not None, 'the overheard words were not written'
     assert row['content'] == OVERHEARD
@@ -144,59 +157,42 @@ def test_the_unified_inbox_skips_overheard_words_unless_asked(table, monkeypatch
     assert sorted(_contents(asked['data'])) == sorted([OVERHEARD, OVERHEARD_BEFORE])
 
 
-def _judged_context(user, prompt_id, words):
-    """The context the open-mic judge gets when its own readers read the
-    table (no open ask, no voice window)."""
+def _context_turns(user, prompt_id):
+    """[(role, text)] the conversation-context reader gives (addressee
+    ._recent_turns, the speaker-turns hint's source)."""
     from integrations.audio import addressee
-    judge = mock.Mock(return_value=(True, 'reply'))
-    with mock.patch.object(addressee, '_open_ask_for', return_value=None), \
-            mock.patch.object(addressee, '_voice_hint', return_value=''):
-        addressee.decide_open_mic_turn(user, prompt_id, words, judge=judge)
-    return judge.call_args[0][1]
+    return [(role, text) for role, text, _ in addressee._recent_turns(user, prompt_id)]
 
 
-def test_the_judge_reads_said_to_you_and_heard_in_the_room_apart(table):
-    """The judge gets the overheard lines, labelled as heard in the room,
-    and the turns said to the agent, labelled as said to it."""
-    from integrations.audio import addressee
-    context = _judged_context(USER, AGENT, 'baw')
-    turns = context['recent_turns']
+def test_the_context_reader_lists_said_to_the_agent_and_heard_apart(table):
+    """The overheard lines come under their own role, the turns said to the
+    agent under theirs: never mixed."""
+    turns = _context_turns(USER, AGENT)
     assert ('user', SAID) in turns and ('assistant', REPLY) in turns
     assert ('heard', OVERHEARD) in turns and ('heard', OVERHEARD_BEFORE) in turns, (
-        f'overheard words reached the judge as the person speaking: {turns}')
-    with mock.patch('core.llm_json.ask_model_json',
-                    return_value={'for_the_agent': True, 'reason': 'r'}) as ask:
-        addressee._ask_the_turns_model('baw', context)
-    lines = ask.call_args[0][0].splitlines()
-    said_to_you = [ln for ln in lines if 'said to you:' in ln]
-    heard_in_room = [ln for ln in lines if 'heard in the room:' in ln]
-    assert any(SAID in ln for ln in said_to_you)
-    assert any(OVERHEARD in ln for ln in heard_in_room)
-    assert any(OVERHEARD_BEFORE in ln for ln in heard_in_room)
-    assert not any(OVERHEARD in ln or OVERHEARD_BEFORE in ln for ln in said_to_you)
+        f'overheard words were read as the person speaking: {turns}')
+    assert ('user', OVERHEARD) not in turns and ('user', OVERHEARD_BEFORE) not in turns
 
 
-def test_the_judge_reads_only_the_turns_agents_conversation(table):
+def test_the_context_reader_reads_only_the_turns_agents_conversation(table):
     """Another agent's turns with the same person are not this agent's
     context (review of bb839586d: the recent turns were the person's, of
     every agent)."""
-    context = _judged_context(USER, AGENT, 'baw')
-    assert OTHER_AGENTS_TURN not in [line for _, line in context['recent_turns']], (
-        "another agent's turn was given to the judge as this agent's chat")
-    other = _judged_context(USER, OTHER_AGENT, 'and then?')
-    assert [line for _, line in other['recent_turns']] == [OTHER_AGENTS_TURN]
+    assert OTHER_AGENTS_TURN not in [line for _, line in _context_turns(USER, AGENT)], (
+        "another agent's turn was read as this agent's chat")
+    assert [line for _, line in _context_turns(USER, OTHER_AGENT)] == [OTHER_AGENTS_TURN]
 
 
-def test_overheard_room_talk_never_pushes_the_agents_own_line_out(table):
-    """The agent's last line is read from its turns, so a burst of room talk
-    after it (a parent and a therapist talking) leaves it in the judge's
-    context: the child's one-word answer to it is judged with it."""
+def test_old_room_talk_never_pushes_the_agents_own_line_out(table):
+    """The agent's turns and the heard lines are read apart, so a burst of
+    heard rows after its last line (a parent and a therapist talking) leaves
+    that line in the context."""
     from integrations.audio import addressee
     for i in range(addressee.RECENT_TURNS + 2):
-        addressee.record_heard(USER, f'room talk {i}', prompt_id=AGENT)
-    context = _judged_context(USER, AGENT, 'baw')
-    assert context['last_agent_line'] == REPLY, (
-        "room talk pushed the agent's own last line out of the judge's context")
+        _write_heard(USER, f'room talk {i}', AGENT)
+    said = [text for role, text in _context_turns(USER, AGENT) if role == 'assistant']
+    assert said and said[-1] == REPLY, (
+        "room talk pushed the agent's own last line out of the context")
 
 
 def test_the_audit_trail_keeps_heard_speech_as_a_persons_words_coming_in(table):

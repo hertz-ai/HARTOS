@@ -1440,11 +1440,10 @@ def conversation_open_question(user_prompt: str) -> Optional[str]:
     with send_is_ask THE rule underneath), or None.  Open from the moment the
     send went out, before the ledger records the ask at the step's end.
 
-    For the open mic (integrations.audio.addressee.open_question): a final
-    heard while a turn runs is kept for the next turn when the agent asked
-    (the child's "ball" after "Say ball"), heard only otherwise (hartos-91's
-    review of #303, 2026-11-28).  Read-only; None when no session is
-    registered or no step is dispatched."""
+    Read through integrations.audio.addressee.open_question, whose consumer
+    is the speaker-turns hint (speaker_turns_live.md S5).  The open mic's
+    judge that read it before was removed (owner 2026-12-01).  Read-only;
+    None when no session is registered or no step is dispatched."""
     group_chat = get_registered_groupchat(user_prompt)
     messages = list(getattr(group_chat, 'messages', None) or []) if group_chat else []
     action_id = latest_dispatch_before(messages, len(messages)) if messages else None

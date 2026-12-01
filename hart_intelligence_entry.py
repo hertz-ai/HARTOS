@@ -11093,7 +11093,7 @@ _CHAT_TURN_GROUP = 'chat'
 _NOT_REPLAYED_HEADERS = frozenset({'content-length', 'content-type',
                                    'connection', 'transfer-encoding'})
 #: What the page shows under a final the open mic heard while the agent was
-#: answering an earlier message, kept because the agent had asked something.
+#: answering an earlier message: kept, and read in the conversation's next turn.
 _KEPT_FINAL_REASON = 'heard while answering; answered next'
 #: Where a /chat request keeps the conversation it was admitted to (_admit_
 #: chat_turn), released with that request (_leave_the_admitted_chat_turn).
@@ -11104,11 +11104,10 @@ _KEPT_FINAL_REASON = 'heard while answering; answered next'
 _ADMITTED_CHAT_TURN = 'hartos.admitted_chat_turn'
 
 
-def _kept_request(data, request_id, words, *, open_mic=False, heard=False):
+def _kept_request(data, request_id, words, *, open_mic=False):
     """A request kept for a conversation's next turn (_read_kept_messages):
     its body, its id, its words, the headers its replay carries, where it
-    came from, and for a final the open mic heard, whether it was recorded
-    heard.
+    came from, and whether it is a final the open mic heard.
 
     The headers (Host, X-Forwarded-For, the credential) and ``remote_addr``
     are what the API gate judged the request by, so the replay meets the
@@ -11116,7 +11115,7 @@ def _kept_request(data, request_id, words, *, open_mic=False, heard=False):
     all; nothing it decided then is carried past it (review rv_303 MUST-4
     and round 3)."""
     return {'body': dict(data), 'request_id': request_id, 'words': words,
-            'open_mic': open_mic, 'heard': heard,
+            'open_mic': open_mic,
             'remote_addr': request.remote_addr,
             'headers': {k: v for k, v in request.headers.items()
                         if k.lower() not in _NOT_REPLAYED_HEADERS}}
@@ -11160,14 +11159,13 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     finding a person's turn running or waiting is held, and its dispatcher
     retries it.
 
-    A final the page's open mic heard while the conversation is busy (#303,
-    hartos-91's review): kept only when the agent has a question open to the
-    person (addressee.open_question: the child's "ball" after "Say ball"),
-    and judged when its turn runs, by the patient judge, so a "no" leaves it
-    heard and a missing verdict still reads it; with no question open it is recorded
-    heard now and judged once when the conversation is free, so TV and room
-    talk never become a turn on a guess.  Either way the page shows it
-    heard, and any answer comes as the agent's message."""
+    A final the page's open mic heard while the conversation is busy is kept
+    and read exactly as a typed message is: no "is this for me?" judge
+    decides it and nothing is recorded heard (agreed with the owner
+    2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me,
+    i thought we already removed as per yesterday's discussion").  It is
+    answered at once with nothing to say or speak: the person spoke and sent
+    nothing, so it is never answered "send the same message again"."""
     if not user_id or prompt_id in (None, '', 0, '0'):
         return None
     from integrations.agent_engine.dispatch import is_genuine_user_request
@@ -11176,12 +11174,7 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     user_prompt = f'{user_id}_{prompt_id}'
     person = is_genuine_user_request(request_id)
     open_mic = bool(data.get('open_mic'))
-    asked = None
-    if person and open_mic:
-        from integrations.audio.addressee import open_question
-        asked = open_question(user_id, prompt_id) is not None
-    kept = _kept_request(data, request_id, prompt_text, open_mic=open_mic,
-                         heard=open_mic and not asked)
+    kept = _kept_request(data, request_id, prompt_text, open_mic=open_mic)
     verdict = admit_turn(user_prompt, _CHAT_TURN_GROUP, person=person, kept=kept,
                          run_kept=lambda requests, overdue=False: _read_kept_messages(
                              user_id, prompt_id, requests, overdue=overdue),
@@ -11192,25 +11185,16 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
         return None
     if open_mic:
         # A final the open mic heard: the person spoke and sent nothing, so
-        # it is never answered "send the same message again".  Kept under an
-        # open question, it waits for its turn; otherwise (no question, or
-        # held because no waiting turn could start, review rv_303) it is
-        # recorded heard, as room talk is.
-        kept_asked = verdict == 'kept' and asked
-        reason = _KEPT_FINAL_REASON if kept_asked else 'heard while answering'
-        if not kept_asked:
-            from integrations.audio.addressee import record_heard
-            try:
-                record_heard(user_id, prompt_text, prompt_id=prompt_id,
-                             request_id=request_id)
-            except Exception as _heard_err:  # noqa: BLE001
-                logger.warning(f"open-mic turn not recorded (request_id={request_id}): "
-                               f"{_heard_err}")
-        logger.info(f"open-mic turn heard while the conversation is busy, "
-                    f"{verdict} (request_id={request_id}, asked={asked})")
-        return jsonify({'text': '', 'response': '', 'addressed': False,
-                        'not_addressed': True, 'kept': verdict == 'kept',
-                        'reason': reason, 'request_id': request_id}), 200
+        # it is never answered "send the same message again".  Kept, it is
+        # read in the conversation's next turn as a typed message is; held
+        # (no waiting turn could start, review rv_303), it is logged.
+        if verdict != 'kept':
+            logger.warning(f"open-mic final not kept: the busy conversation "
+                           f"could not take it ({verdict}, request_id={request_id})")
+        logger.info(f"open-mic final heard while the conversation is busy, "
+                    f"{verdict} (request_id={request_id})")
+        return jsonify({'text': '', 'response': '', 'kept': verdict == 'kept',
+                        'reason': _KEPT_FINAL_REASON, 'request_id': request_id}), 200
     if verdict == 'kept' and data.get('attachments'):
         # Its files are the agent's now, so the turn that reads this message
         # finds them (get_user_uploaded_file): bound as the turn would bind
@@ -11223,51 +11207,14 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
                        history_request_id=[], prompt_id=prompt_id)
 
 
-def _kept_final_is_for_the_agent(user_id, prompt_id, one):
-    """Whether a final the open mic heard while the conversation was busy
-    joins the turn that reads the kept messages, judged now that it runs
-    (hartos-91's review of #303): one kept because the agent asked joins
-    unless the judge says it is room talk (then it is recorded heard); one
-    recorded heard joins only on a verdict that it was meant for the agent,
-    answered late.
-
-    The judge's model call goes under the final's own request id, as a
-    person's call, never as daemon work: on the waiter thread no id is bound,
-    and the llama scheduler would queue it up to 120 s, pre-empt it, and the
-    "unknown" that follows admits room talk under an open question (review
-    rv_303 MUST-2; chat() binds its id first for the same reason)."""
-    from integrations.audio.addressee import decide_open_mic_turn, record_heard
-    words = str(one.get('words') or '')
-    bound = thread_local_data.get_request_id()
-    thread_local_data.set_request_id(request_id=one.get('request_id'))
-    try:
-        respond, signals, _reason = decide_open_mic_turn(
-            user_id, prompt_id, words, heard_already=bool(one.get('heard')))
-    finally:
-        thread_local_data.set_request_id(request_id=bound)
-    if one.get('heard'):
-        respond = respond and 'judge=yes' in signals
-    elif not respond:
-        try:
-            record_heard(user_id, words, prompt_id=prompt_id,
-                         request_id=one.get('request_id'))
-        except Exception as _heard_err:  # noqa: BLE001
-            logger.warning(f"open-mic turn not recorded "
-                           f"(request_id={one.get('request_id')}): {_heard_err}")
-    logger.info(f"kept open-mic turn judged {'addressed' if respond else 'not addressed'} "
-                f"as its turn runs (request_id={one.get('request_id')}, "
-                f"signals={signals})")
-    return respond
-
-
 def _say_the_kept_messages_wait(user_id, prompt_id, kept):
     """The one line the person gets when the turn their kept messages wait
     for is still running at the age a person's turn is waited on (hartos
     .helper._run_the_waiting_turn; review rv_303 round 2 S1): plain, and
     promising no "now", since that turn is still working and its answer
-    comes first.  Only for messages the person sent the agent: room talk
-    the open mic recorded as heard waits without a word."""
-    sent = [one for one in kept if not one.get('heard')]
+    comes first.  A final the open mic heard is the person's message like
+    any other (the "is this for me?" judge is gone, owner 2026-12-01)."""
+    sent = list(kept or [])
     if not sent:
         return
     from core.agent_tools import still_answering_an_earlier_message_reply
@@ -11292,11 +11239,9 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
     id (the page's current turn, so the reply and its voice land on it), and
     every kept message's words in the order sent, a resend once (create_
     recipe._same_message, the rule kept words already use).  A final the
-    open mic heard is judged first (_kept_final_is_for_the_agent), the
-    newest of them only, so a long stretch of room talk costs the model a
-    bounded number of verdicts (the bound kept words already use, create_
-    recipe._newest_kept, reused on purpose: one number for "how many of a
-    person's words wait for a turn").  The replay is /chat for the person
+    open mic heard is read as a typed message is: no judge decides it (owner
+    2026-12-01), and the bound on how many of a person's words wait for a
+    turn is the one kept words already use downstream.  The replay is /chat for the person
     who sent them (_replay_chat carries the gate's verdict).  So
     everything a turn does after it runs as it would (the build, the
     interview, the agent's use, the reply's voice and mirror).  The reply
@@ -11304,17 +11249,11 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
     .publish_agent_message, which the chat page shows as the agent's
     message): the requests that carried the words were answered when they
     came, so no socket waits for it."""
-    from hartos.create_recipe import _newest_kept, _same_message
-    finals = {id(one) for one in _newest_kept(
-        [one for one in kept if one.get('open_mic')], 'kept open-mic finals')}
+    from hartos.create_recipe import _same_message
     words, read = [], []
     for one in kept:
         said = str(one.get('words') or '')
         if not said.strip():
-            continue
-        if one.get('open_mic') and (id(one) not in finals
-                                    or not _kept_final_is_for_the_agent(
-                                        user_id, prompt_id, one)):
             continue
         read.append(one)
         if not any(_same_message(said, w) for w in words):
@@ -11361,64 +11300,6 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
                                  request_id=newest['request_id'], prompt_id=prompt_id):
         logger.warning(f'kept messages of {user_id}_{prompt_id}: their answer '
                        f'could not be published')
-
-
-def _judge_heard_words_again(data, user_id, prompt_id, request_id, words):
-    """One more verdict, later, on an open-mic final whose judge could not
-    say and that no open question addressed (hartos-91's review of #303): it
-    was recorded heard and answered nothing.  On its own thread, once, the
-    judge is asked again with an ordinary model call's patience
-    (addressee.patient_judge); meant for the agent, the words are read as a
-    kept message (_read_kept_messages), through the door, so they wait for a
-    running turn like any other and the answer comes as the agent's message.
-
-    Its model call is background work on purpose (no request id on its
-    thread): it yields to any person's turn.  One at a time per conversation
-    (review rv_303 m4): each one is a 4B call that also evicts the turn's
-    cached prompt on the one-slot model, so a final heard while another
-    re-judge of the same conversation runs stays heard, logged.  Never
-    raises.  A chat with no agent gets the same one re-judge (review rv_303
-    m8): before #303 its undecided final was answered, so hearing it and
-    never judging it again would lose the person's words."""
-    conversation = f'{user_id}_{prompt_id or ""}'
-    with _REJUDGING_LOCK:
-        if conversation in _REJUDGING:
-            logger.info(f'open-mic turn not judged again: another final of '
-                        f'{conversation} is being judged (request_id={request_id})')
-            return
-        _REJUDGING.add(conversation)
-    kept = _kept_request(data, request_id, words)
-
-    def again():
-        try:
-            from integrations.audio.addressee import decide_open_mic_turn, patient_judge
-            respond, signals, _reason = decide_open_mic_turn(
-                user_id, prompt_id, words, judge=patient_judge, heard_already=True)
-            logger.info(f"open-mic turn judged again "
-                        f"{'addressed' if respond else 'not addressed'} "
-                        f"(request_id={request_id}, signals={signals})")
-            if respond and 'judge=yes' in signals:
-                _read_kept_messages(user_id, prompt_id, [kept])
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f'open-mic turn not judged again '
-                           f'(request_id={request_id}): {e}')
-        finally:
-            with _REJUDGING_LOCK:
-                _REJUDGING.discard(conversation)
-
-    try:
-        threading.Thread(target=again, name=f'judge-again-{request_id}',
-                         daemon=True).start()
-    except Exception as e:  # noqa: BLE001
-        with _REJUDGING_LOCK:
-            _REJUDGING.discard(conversation)
-        logger.warning(f'open-mic turn not judged again (request_id={request_id}): {e}')
-
-
-#: The conversations ('<user>_<agent>') whose heard final is being judged
-#: again right now (_judge_heard_words_again): one at a time each.
-_REJUDGING = set()
-_REJUDGING_LOCK = threading.Lock()
 
 
 @app.teardown_request
@@ -11776,49 +11657,19 @@ def _chat_view():
     except Exception:
         app.logger.warning('chat: request not bound on the audit trail', exc_info=True)
 
-    # A final the chat page's always-on mic heard unprompted (body open_mic,
-    # Nunba Demopage): the turn's own model judges, once, here, before the
-    # turn is dispatched, answered, spoken or stamped as user activity,
-    # whether the words were meant for the agent (integrations.audio
-    # .addressee; the open ask, the agent's last line and the last turns are
-    # its context, no counts decide).  Not meant for it: the words are still
-    # captured in the chat history as heard by the open mic (record_heard),
-    # and the page gets the agent's feedback (addressed false, a one-line
-    # reason) with no reply and no TTS.  Owner 2026-11-24/25: the mic is on by
-    # default, no wake word; the agent decides and tells the UI; the whole
-    # meeting is captured.
+    # A final the chat page's always-on mic heard (body open_mic, Nunba
+    # Demopage) is a turn of the person's session, handled as a typed message
+    # is: no "is this for me?" judge decides it and nothing is recorded heard
+    # (agreed with the owner 2026-11-30 19:34 IST; owner 2026-12-01: "i still
+    # see Heard - not for me, i thought we already removed as per yesterday's
+    # discussion").  The page still marks it open_mic: such a final is never
+    # answered "send the same message again".
     # One turn at a time per agent conversation, its person first: a message
     # that finds it busy is kept and read with the others in one turn once it
     # is free, never answered "send it again" (_admit_chat_turn, #288, #303).
-    # Before the open-mic judge, which needs the model the running turn holds.
     _admission = _admit_chat_turn(data, user_id, prompt_id, request_id, _prompt)
     if _admission is not None:
         return _admission
-
-    if data.get('open_mic'):
-        from integrations.audio.addressee import decide_open_mic_turn, record_heard
-        _om_respond, _om_signals, _om_reason = decide_open_mic_turn(
-            user_id, prompt_id, _prompt)
-        if not _om_respond:
-            try:
-                record_heard(user_id, _prompt, prompt_id=prompt_id,
-                             request_id=request_id)
-            except Exception as _om_err:  # noqa: BLE001
-                logger.warning(f"open-mic turn not recorded "
-                               f"(request_id={request_id}): {_om_err}")
-            logger.info(f"open-mic turn judged not addressed "
-                        f"(request_id={request_id}, signals={_om_signals})")
-            if 'judge=unknown' in _om_signals:
-                # The judge could not say and nothing asked: heard now, one
-                # more verdict later, never a turn on a guess (hartos-91);
-                # with an agent or without one (review rv_303 m8).
-                _judge_heard_words_again(data, user_id, prompt_id, request_id,
-                                         _prompt)
-            return jsonify({'text': '', 'response': '', 'addressed': False,
-                            'not_addressed': True, 'reason': _om_reason,
-                            'request_id': request_id}), 200
-        logger.info(f"open-mic turn judged addressed "
-                    f"(request_id={request_id}, signals={_om_signals})")
 
     create_agent = data.get('create_agent', None)
     # The caller's value, believed.  OWNER 2026-11-10: "do propr review and
