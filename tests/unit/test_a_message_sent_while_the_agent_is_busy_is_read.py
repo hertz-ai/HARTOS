@@ -163,6 +163,7 @@ def test_a_message_to_a_busy_conversation_is_kept_not_sent_back(hie, seam):
     assert SEND_AGAIN not in text, text
     assert text.startswith('This conversation is still answering an earlier message'), text
     assert 'I have this message too' in text
+    assert reply.get('held') is True, reply
     seam.release.set()
     first.join(WAIT)
 
@@ -299,6 +300,8 @@ def test_an_open_mic_final_while_busy_is_kept_and_read_like_a_typed_one(
         assert status == 200 and reply.get('kept') is True, reply
         assert 'not_addressed' not in reply and 'addressed' not in reply, reply
         assert not (reply.get('response') or reply.get('text')), reply
+        # The kept ack is not a held reply: the two marks stay apart.
+        assert 'held' not in reply, reply
         seam.release.set()
         first.join(WAIT)
         assert seam.wait_for(2), 'the kept final was never read'
@@ -599,6 +602,9 @@ def test_a_spoken_final_that_cannot_wait_is_asked_to_be_said_again(hie, seam):
         held_for_another_turn_reply(spoken=True)), reply
     assert SEND_AGAIN not in reply['response'], reply
     assert 'not_addressed' not in reply, reply
+    # Typed on the wire (rv_36c0 on ac7e4ba91): the marker is gone from the
+    # words, so the page reads `held` to keep the running turn current.
+    assert reply.get('held') is True, reply
     assert rows == [], 'the final was recorded heard'
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
     seam.release.set()

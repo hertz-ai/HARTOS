@@ -11205,10 +11205,15 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
         # them, under this request.
         from core.chat_attachments import bind_inbound, parse_inbound
         bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
+    # `held` types the reply on the wire: the person's words lose the held
+    # marker in _chat_reply, so a client reads this field, not the words, to
+    # keep the running turn current (rv_36c0 on 524b01f7 / ac7e4ba91: the
+    # page took a held open-mic final's reply as the turn and cut the
+    # running answer's voice).
     return _chat_reply(user_id, request_id,
                        held_for_another_turn_reply(kept=verdict == 'kept', spoken=open_mic),
                        intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
-                       history_request_id=[], prompt_id=prompt_id)
+                       history_request_id=[], prompt_id=prompt_id, held=True)
 
 
 def _say_the_kept_messages_wait(user_id, prompt_id, kept):
