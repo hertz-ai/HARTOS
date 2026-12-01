@@ -94,10 +94,13 @@ def agent_reply_body(turn_body, request_id, dynamic_data=None):
         client that does not know a key ignores it.
       * what a phone's native chat screen needs to show any reply.  Android
         parses this body as Revision_Response_Message, which has no `text`
-        field: the bubble is drawn from answerList, a message without a
-        priority is dropped (AbstractChatActivity.addNewMessage), answer
-        chips come from optionLists (the map's `options`) and the Teach
-        Yourself mode from `teachme`.  Derived the same way for every agent.
+        field: the bubble is drawn from answerList, `priority` 99 marks the
+        turn's final reply (AbstractChatActivity.addNewMessage gives a
+        message with none 0, a reply row, and drops it when empty; an
+        agent's mid-turn send carries core.constants.CHAT_REPLY_PRIORITY),
+        answer chips come from optionLists (the map's `options`) and the
+        Teach Yourself mode from `teachme`.  Derived the same way for every
+        agent.
     """
     body = dict(turn_body or {})
     # RN's CustomBotChatScreen shows `message` before `text`, so nothing but
@@ -215,6 +218,14 @@ def custom_gpt_turn(data, request_id, run_turn):
             {'text': "Request cannot be blank, Please enter something as request.."},
             request_id), 400
     prompt_id = data.get('prompt_id') or data.get('bot_id')
+    # The phone names the account's selected teacher on every turn.  An agent with its own face
+    # (stamped from its creation turn) speaks as it; a creation turn keeps the avatar the phone
+    # names, the one its record is stamped with; an agent with no face of its own, the phone's.
+    avatar = data.get('teacher_avatar_id')
+    if not data.get('create_agent'):
+        from core.platform_paths import get_recipe_prompts_dir
+        from core.prompt_files import agent_face
+        avatar = agent_face(get_recipe_prompts_dir(), prompt_id) or avatar
     turn = {
         'text': text,
         'user_id': data.get('user_id', 'guest'),
@@ -222,7 +233,7 @@ def custom_gpt_turn(data, request_id, run_turn):
         'conversation_id': (data.get('conversation_id')
                             or f'custom_{prompt_id or "default"}'),
         'create_agent': bool(data.get('create_agent')),
-        'teacher_avatar_id': data.get('teacher_avatar_id'),
+        'teacher_avatar_id': avatar,
         'draft_first': False,
     }
     if prompt_id not in (None, '', 0, '0'):

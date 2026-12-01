@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from core.constants import CHAT_REPLY_PRIORITY
 from core.peer_link import message_bus as mb
 from core.peer_link.crossbar_publish import publish_agent_message
 from tests.conftest import refuse_all_network
@@ -34,8 +35,10 @@ MEDIA = [{'kind': 'video', 'xid': XID, 'sha256': XID, 'mime': 'video/mp4',
           'size': 1234, 'reel_id': 'r1', 'prompt_id': '42', 'request_id': 'rid-1',
           'caption': 'Bridal look', 'hashtags': ['#bridal']}]
 
-#: The envelope publish_agent_message sends today, for a message with no media.
-TODAY = {'text': ['Your reel is ready'], 'request_id': 'rid-1', 'prompt_id': '42',
+#: The envelope publish_agent_message sends today, for a message with no media
+#: (``priority``: the reply-row priority every send carries, #339).
+TODAY = {'text': ['Your reel is ready'], 'priority': CHAT_REPLY_PRIORITY,
+         'request_id': 'rid-1', 'prompt_id': '42',
          'bot_type': 'Custom GPT', 'options': [], 'newoptions': [],
          'page_image_url': '', 'analogy_image_url': '', 'probe': False, 'inp': ''}
 

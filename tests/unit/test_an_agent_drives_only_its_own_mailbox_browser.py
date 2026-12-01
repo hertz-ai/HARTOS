@@ -313,3 +313,77 @@ def test_the_tool_is_offered_on_need_not_on_every_turn():
     for word in ('browser', 'mailbox', 'sign', 'window', 'click', 'type'):
         assert word in desc.lower()
     assert '{' not in desc and '}' not in desc   # LangChain tool text
+
+
+# --- ask_agent is offered on need too (rv_ask F1 on d89ba714c) ---------------
+# The time and visual legs register every closure unasked_tools lets through,
+# and ask_agent rode onto both (637 schema characters a leg), as the browser
+# did before 123078e38's M1 fix.
+
+class _Seat:
+    """An agent's registration surface: what reached its schema and what it
+    can run."""
+
+    def __init__(self):
+        self.on_schema, self.runs = [], []
+
+    def register_for_llm(self, name=None, description=None, **_):
+        def keep(func):
+            self.on_schema.append(name)
+            return func
+        return keep
+
+    def register_for_execution(self, name=None, **_):
+        def keep(func):
+            self.runs.append(name)
+            return func
+        return keep
+
+
+class _NoServiceTools:
+    _tools = {}
+
+
+def _core_tools():
+    return build_core_tool_closures({
+        'user_id': OWNER, 'prompt_id': AGENT, 'agent_data': {},
+        'helper_fun': None, 'user_prompt': f'{OWNER}_{AGENT}',
+        'request_id_list': {}, 'recent_file_id': None, 'scheduler': None,
+        'send_message_to_user1': lambda *a, **k: None,
+        'retrieve_json': json.loads, 'strip_json_values': lambda d: d,
+        'save_conversation_db': lambda *a, **k: None})
+
+
+def test_no_leg_registers_ask_agent_unasked():
+    from core.agent_tool_menu import unasked_tools
+    tools = _core_tools()
+    assert 'ask_agent' in [n for n, _d, _f in tools]
+    assert 'ask_agent' not in [n for n, _d, _f in unasked_tools(tools)]
+
+
+def test_a_step_that_names_ask_agent_gets_it():
+    from core.agent_tool_menu import attach_for_names
+    helper, executor = _Seat(), _Seat()
+    attached = set()
+    assert attach_for_names(['ask_agent'], helper, executor, _NoServiceTools(),
+                            attached, core_tools=_core_tools()) == 1
+    assert 'ask_agent' in helper.on_schema and 'ask_agent' in executor.runs
+
+
+def test_request_tools_can_attach_ask_agent():
+    from core.agent_tool_menu import discover_and_attach
+    helper, executor = _Seat(), _Seat()
+    out = discover_and_attach('ask another agent for its answer', helper,
+                              executor, _NoServiceTools(), set(),
+                              core_tools=_core_tools())
+    assert 'ask_agent' in helper.on_schema and 'ask_agent' in executor.runs
+    assert 'ask_agent' in out
+
+
+def test_command_tools_are_still_only_the_command_tools():
+    from core.agent_tool_menu import COMMAND_TOOLS, command_tools
+    # Empty on a node with no owner identity: Shell_Command is withheld there
+    # (CODING_TOOL_NEEDS 'runs_commands'), so only the subset is pinned.
+    names = [n for n, _d, _f in command_tools(_core_tools())]
+    assert set(names) <= set(COMMAND_TOOLS)
+    assert 'ask_agent' not in names and 'Agent_Browser' not in names

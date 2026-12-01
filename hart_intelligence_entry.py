@@ -524,7 +524,7 @@ load_dotenv()
 
 try:
     from hartos.create_recipe import recipe, time_based_execution as time_execution, visual_execution
-    from hartos.create_recipe import build_holds_a_step_for_the_person
+    from hartos.create_recipe import build_holds_a_step_for_the_person, build_turn_words
     from hartos.reuse_recipe import chat_agent, crossbar_multiagent, time_based_execution, visual_based_execution
 except ImportError as e:
     # print() went nowhere: frozen windowed builds have no real stdout, so the
@@ -539,6 +539,7 @@ except ImportError as e:
         "execution are DISABLED for this process: %s", e, exc_info=True)
     recipe = None
     build_holds_a_step_for_the_person = None
+    build_turn_words = None
     time_execution = None
     visual_execution = None
     chat_agent = None
@@ -7473,24 +7474,15 @@ def parse_link_for_crwalab(inp):
         else:
             # Website: crawl in-process, agent + UI see progress
             _publish_thinking(f"Crawling {input_url}...")
-            from integrations.web_crawler import crawl_url, _fit_for_agent
+            from integrations.web_crawler import crawl_url, agent_page_text
             result = crawl_url(input_url, timeout=30)
 
             if result['success']:
                 _publish_thinking(f"Extracted {result['word_count']} words from {input_url}")
-                # The crawl tool's own fit (crawl_url_for_agent): a row of
-                # pictures is thinned before the words are cut, and the cut
-                # never lands inside a picture link (rv_66web M1).
-                content = _fit_for_agent(result['markdown'], 8000, "\n[Content truncated]")
-                parts = []
-                if result.get('progress'):
-                    parts.append("--- Progress ---")
-                    parts.append(result['progress'])
-                    parts.append("--- Result ---")
-                parts.append(f"URL: {input_url}")
-                parts.append(f"Words extracted: {result['word_count']}")
-                parts.append(f"Content:\n{content}")
-                return "\n".join(parts)
+                # The crawl tool's own view (agent_page_text): the page
+                # fitted the same way, then the progress, so a cut keeps the
+                # page (task #319) and both tools read alike (rv_66web M1).
+                return agent_page_text(result, input_url)
             else:
                 _publish_thinking(f"Crawl failed: {result.get('error', 'unknown')}")
                 # A page that failed is answered without the crawl's
@@ -8832,6 +8824,29 @@ def _own_build_input(config):
     if isinstance(goal, str) and goal.strip():
         return goal
     return 'Continue building this agent from its saved plan.'
+
+
+def _build_turn_input(saved_input, prompt, user_id, prompt_id):
+    """(text, recipe() keyword arguments) for a person's turn that runs an
+    unfinished agent's build.  THE rule for both sites that run one (the
+    reuse route's unfinished-agent block and Phase 2), so they cannot drift.
+
+    The person's own words when the build holds a step for THIS person
+    (build_holds_a_step_for_the_person): their words are that step's answer.
+    Otherwise the build's saved input, which answers no step
+    (text_is_the_persons=False; the 11-10 protection).  With no saved input
+    the turn is an ordinary build turn on the person's words (a creator's own
+    turn mid-build), called exactly as before.
+
+    Live 2026-11-29 10:25 IST, agent 1795918179285: its build held step 1 for
+    the person's topic.  The person answered, the turn came through the reuse
+    route, which ran the build on its goal instead; it asked again and held
+    again, so the build could never finish.  Phase 2 already took the answer."""
+    if not saved_input or (
+            build_holds_a_step_for_the_person is not None
+            and build_holds_a_step_for_the_person(user_id, prompt_id)):
+        return prompt, {'autonomous': True}
+    return saved_input, {'autonomous': True, 'text_is_the_persons': False}
 
 
 def _stamp_agent_face(config, prompt_id, turn_avatar=None):
@@ -13208,16 +13223,11 @@ def _chat_view():
                 # it as the child's speech).  When the build asked this person
                 # for a step, their words are that answer and go as before.
                 _resume = resume_build_input.get(_ak)
-                _resumed = bool(_resume) and not (
-                    build_holds_a_step_for_the_person is not None
-                    and build_holds_a_step_for_the_person(user_id, prompt_id))
-                if _resumed:
-                    response = recipe(user_id, _resume['input'], prompt_id, file_id,
-                                      request_id, autonomous=True,
-                                      text_is_the_persons=False)
-                else:
-                    response = recipe(user_id, prompt, prompt_id, file_id, request_id,
-                                      autonomous=True)
+                _build_text, _build_how = _build_turn_input(
+                    (_resume or {}).get('input'), prompt, user_id, prompt_id)
+                _resumed = _build_how.get('text_is_the_persons') is False
+                response = recipe(user_id, _build_text, prompt_id, file_id,
+                                  request_id, **_build_how)
             finally:
                 try:
                     from integrations.agent_engine.dispatch import mark_create_end as _mce
@@ -13237,8 +13247,17 @@ def _chat_view():
                     app.logger.debug(f"Social agent bridge skipped: {e}")
                 _record_lifecycle('completed', user_id, prompt_id, 'Agent creation completed successfully')
                 _push_workflow_flowchart(user_id, prompt_id, request_id)
+                # The person's own build turn answers with the words its last
+                # step wrote on this turn, not the notice (#355, live 11-30
+                # agent 365: the lesson reached only the desktop's SSE).  A
+                # step closed by its send reached them already, and a resumed
+                # build answered its own input: both keep the notice.  recipe()
+                # read them before its finish moved the session's chat
+                # (create_recipe.build_turn_words; rv_4b88 F1).
+                _answer = (None if _resumed or build_turn_words is None
+                           else build_turn_words.get())
                 return _chat_reply(
-                    user_id, request_id, response,
+                    user_id, request_id, _answer or response,
                     intent=['FINAL_ANSWER'],
                     req_token_count=0, res_token_count=0, history_request_id=[],
                     Agent_status='completed',
@@ -13329,11 +13348,16 @@ def _chat_view():
             # parent typed to an unfinished speech agent and the build took
             # his words as the child's turn and praised them.  That input
             # answers no step (text_is_the_persons=False), and the next turns
-            # resume on it too (resume_build_input, read by Phase 2).
+            # resume on it too (resume_build_input, read by Phase 2).  A step
+            # the build asked THIS person for takes their words, as in Phase
+            # 2 (the one rule, _build_turn_input).
             _build_input = _own_build_input(created_json)
             resume_build_input[_ak] = {'input': _build_input, 'label': _agent_label}
-            response = recipe(user_id, _build_input, prompt_id, file_id, request_id,
-                              autonomous=True, text_is_the_persons=False)
+            _build_text, _build_how = _build_turn_input(
+                _build_input, prompt, user_id, prompt_id)
+            _resumed = _build_how.get('text_is_the_persons') is False
+            response = recipe(user_id, _build_text, prompt_id, file_id, request_id,
+                              **_build_how)
             if response in ('Agent Created Successfully',
                             'Agent Already Created Successfully'):
                 resume_build_input.pop(_ak, None)
@@ -13359,10 +13383,14 @@ def _chat_view():
             # A build that stopped or asked this person says so in its own
             # words; anything else answered its own input, not this person,
             # so they are told plainly where their agent stands (the one
-            # reply rule, shared with Phase 2: _resumed_build_reply).
+            # reply rule, shared with Phase 2: _resumed_build_reply).  A turn
+            # whose words answered a held step gets the build's own reply, as
+            # in Phase 2: the notice would say their message was not used
+            # (review of 091e56422, probe p3).
             return _chat_reply(
                 user_id, request_id,
-                _resumed_build_reply(response, user_id, prompt_id, _agent_label),
+                _resumed_build_reply(response, user_id, prompt_id, _agent_label)
+                if _resumed else response,
                 intent=['FINAL_ANSWER'],
                 req_token_count=0, res_token_count=0, history_request_id=[],
                 Agent_status='Creation Mode', prompt_id=prompt_id,
@@ -14442,6 +14470,16 @@ def get_prompts():
             _agent['fillers'] = _with_idle_face(
                 _agent.get('fillers') or [], _agent.get('prompt_id'),
                 _agent.get('teacher_avatar_id'), phone_base=_phone_base)
+            # Until its idle clip is made (a quiet machine), the page shows the agent's portrait
+            # (utils/idleFace).  An agent whose face is its avatar names no image of its own, so
+            # it is listed with its avatar's (core.teacher_avatar, cached); none found, as before.
+            if not _agent.get('image_url'):
+                try:
+                    from core.teacher_avatar import lookup_avatar
+                    _agent['image_url'] = lookup_avatar(
+                        _agent.get('teacher_avatar_id')).get('image_url') or ''
+                except Exception:
+                    app.logger.debug(f"/prompts: no portrait for agent {_agent.get('prompt_id')}")
 
     return jsonify(prompts)
 
@@ -15747,18 +15785,27 @@ def voice_transcribe():
             # 2026-11-19: tell the child's voice from the others in the room).
             # The phone sends its Bearer token here (DesktopTranscriber); with
             # no signed-in person nothing is heard.  A hint only.
+            # A clip Whisper wrote no words for is still heard while the
+            # person's agent works on speech (phonetic_tool.phones_wanted, the
+            # same check the desktop stream reads): its sounds reach the
+            # window on a line with no words (design asr_nothing_missed v3, B3).
             _speaker = None
-            if isinstance(result, dict) and str(result.get('text') or '').strip():
+            _spoken = isinstance(result, dict) and bool(str(result.get('text') or '').strip())
+            if isinstance(result, dict) and (_spoken or not result.get('error')):
                 _auth = request.headers.get('Authorization', '')
                 if _auth.startswith('Bearer '):
                     _db = None
                     try:
                         from integrations.social.auth import _get_user_from_token
                         _user, _db = _get_user_from_token(_auth[7:].strip())
+                        if _user is not None and not _spoken:
+                            from integrations.service_tools.phonetic_tool import phones_wanted
+                            if not phones_wanted(str(_user.id)):
+                                _user = None
                         if _user is not None:
                             from core.resonance_identifier import ResonanceIdentifier
                             _speaker = ResonanceIdentifier().hear_voice(
-                                str(_user.id), tmp_path, result.get('text'))
+                                str(_user.id), tmp_path, result.get('text') or '')
                     except Exception:
                         app.logger.warning('voice transcribe: speaker not told apart',
                                            exc_info=True)
@@ -15769,6 +15816,17 @@ def voice_transcribe():
                             _db.close()
             if isinstance(result, dict) and _speaker:
                 result['speaker'] = _speaker
+            if (isinstance(result, dict) and result.get('error')
+                    and not str(result.get('text') or '').strip()):
+                # The speech worker crashed, timed out or is held back: a
+                # failure, said as one.  As a 200 the watch read it as "heard
+                # nothing" and dropped the error (RN WearDataSyncService,
+                # WearSpeechService read only "text"); the phone call path
+                # treats any non-200 as it treated the 200-with-error, and
+                # falls back.  "Nothing was said" stays a 200 with empty
+                # text, so that audio is not sent anywhere else.  Same shape
+                # as Nunba's /voice/transcribe.
+                return jsonify({**result, 'success': False}), 503
             return jsonify(result)
         finally:
             os.unlink(tmp_path)

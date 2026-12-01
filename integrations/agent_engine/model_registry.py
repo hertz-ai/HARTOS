@@ -22,10 +22,13 @@ logger = logging.getLogger('hevolve_social')
 # ─── Model Tier ───
 
 class ModelTier(Enum):
-    DRAFT = "draft"        # Tiny (< 1B) models — first-responder / classifier
-                           # only. Always local. Used by draft-first dispatcher
-                           # to emit a standby reply + routing signal before
-                           # waking a heavier model.
+    DRAFT = "draft"        # First-responder / classifier tier. Always local.
+                           # Used by draft-first dispatcher to emit a standby
+                           # reply + routing signal before waking a heavier
+                           # model. Served at get_local_draft_url(): the main
+                           # model unless a separate draft (2B to half the
+                           # main, >= 10 GB VRAM) is set; never the 0.8B,
+                           # which is vision captioning only (owner 11-29).
     FAST = "fast"          # Hive compute / local models / ultrafast
     BALANCED = "balanced"  # Mid-tier API or learning models
     EXPERT = "expert"      # GPT-4, Claude, DeepSeek — slower, higher quality
@@ -612,8 +615,10 @@ def _register_defaults():
              HEVOLVE_LLM_ENDPOINT_URL / HEVOLVE_LLM_MODEL_NAME /
              HEVOLVE_LLM_API_KEY (Nunba's key vault exports exactly that) and
              nowhere else.
-      local  the node's own llama-server(s): the 0.8B draft when a draft
-             server listens, and the 4B main model.
+      local  the node's own llama-server: the main model, which also serves
+             the draft tier unless a separate draft server is set
+             (HEVOLVE_DRAFT_LLM_URL).  The 0.8B caption server is not a chat
+             model.
 
     claude-code (the copilot's subscription, the frontier tier) and the
     non-LLM media backends register in both kinds.
@@ -645,28 +650,26 @@ def _register_defaults():
         ))
 
     if _kind == 'local':
-        # 0. Local Qwen3.5 0.8B — DRAFT tier first-responder for the
-        #    draft-first dispatcher. Its job is to emit an immediate standby
-        #    reply plus a JSON routing signal saying whether the request can
-        #    be handled locally or needs delegation to the 4B or the hive.
-        #    ~200-400ms on consumer GPUs. Its interactions flow through
-        #    WorldModelBridge.record_interaction so HevolveAI's continual
-        #    learner can distill expert→draft over time (the draft gets
-        #    better at knowing when to delegate vs answer directly).
+        # 0. Local DRAFT tier — first-responder for the draft-first
+        #    dispatcher. Its job is to emit an immediate standby reply plus a
+        #    JSON routing signal saying whether the request can be handled
+        #    locally or needs delegation to the expert or the hive. Its
+        #    interactions flow through WorldModelBridge.record_interaction so
+        #    HevolveAI's continual learner can distill expert→draft over time.
         #
-        #    The draft runs on port 8081 (vlm_caption) — NOT the main LLM
-        #    port 8080 where the 4B lives. Both servers stay resident so
-        #    draft-first pays real draft latency (~300ms) and normal chat
-        #    pays 4B latency (~700ms) without swapping. Nunba's
-        #    LlamaConfig.start_caption_server owns the 0.8B process and
-        #    main.py kicks it off during _deferred_platform_init.
+        #    It is served at get_local_draft_url(): the MAIN model's URL unless
+        #    HEVOLVE_DRAFT_LLM_URL names a separate draft.  It is never the 0.8B
+        #    on :8081 — that is the vision caption model only.  Owner design
+        #    (2026-11-29): a separate draft is 2B to half the main model and
+        #    only at >= 10 GB VRAM; under that the main model is the draft.
+        #    (The model_id below keeps its old name: it is a stored key.)
         from core.port_registry import get_local_llm_url, get_local_draft_url
         _local_url = get_local_llm_url()
         _draft_url = get_local_draft_url()
 
         model_registry.register(ModelBackend(
             model_id='qwen3.5-0.8b-draft',
-            display_name='Qwen3.5 0.8B (Draft)',
+            display_name='Draft tier (the main model unless a separate draft is set)',
             tier=ModelTier.DRAFT,
             config_list_entry={
                 'model': 'Qwen3.5-0.8B-Instruct',

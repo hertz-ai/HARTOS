@@ -182,6 +182,36 @@ class TestValidateUrl:
         with pytest.raises(ValueError, match="cloud metadata"):
             self._validate_url(url)
 
+    def test_without_idna_the_hand_rule_drops_the_mongolian_selectors(self, monkeypatch, caplog):
+        """rv_br5 on 9454f9cb9 (measured with Chrome's parser): Chrome drops
+        U+180B from a host, so http://169.254.169.254<U+180B>/ reaches the
+        metadata address.  idna's UTS46 map drops it; the hand rule that runs
+        without idna did not, and the missing idna was hidden by a bare
+        `except Exception: pass`."""
+        import logging
+        monkeypatch.setitem(sys.modules, 'idna', None)      # import idna -> ImportError
+        caplog.set_level(logging.WARNING, logger='hevolve_security')
+        from security.sanitize import url_host
+        for ch in ('᠋', '᠌', '᠍', '᠎', '᠏'):
+            assert url_host(f"http://169.254.169.254{ch}/") == "169.254.169.254", repr(ch)
+        with pytest.raises(ValueError, match="cloud metadata"):
+            self._validate_url("http://169.254.169.254᠋/latest/meta-data/")
+        assert any('idna' in r.getMessage() for r in caplog.records), caplog.text
+
+    def test_a_host_uts46_refuses_is_logged_not_swallowed(self, monkeypatch, caplog):
+        """rv_br5 on 9454f9cb9: the UTS46 call sat in `except Exception: pass`.
+        A host it refuses (a private-use character, which Chrome refuses
+        too) is said in the log, and the hand rule still runs."""
+        import logging
+        import idna
+        def _refuse(*a, **k):
+            raise idna.IDNAError('Codepoint U+E000 not allowed')
+        monkeypatch.setattr(idna, 'uts46_remap', _refuse)
+        caplog.set_level(logging.DEBUG, logger='hevolve_security')
+        from security.sanitize import url_host
+        assert url_host("http://169.254.169.254­/") == "169.254.169.254"
+        assert any('UTS46' in r.getMessage() for r in caplog.records), caplog.text
+
     def test_validate_url_strict_reads_a_host_with_a_dropped_character(self):
         with pytest.raises(ValueError, match="private/reserved|localhost"):
             self._validate_url("http://127.0.0.1­/admin", allow_private=False)

@@ -448,6 +448,56 @@ def test_each_phone_has_its_own_rate_budget_on_the_desktop(desktop_app, phone, m
     assert call(tablet, second, 't-0') == 200
 
 
+def test_a_phones_agent_photo_runs_the_desktops_avatar_upload_and_its_id_reaches_the_phone(
+        monkeypatch, phone):
+    """Live 2026-12-01 (owner's Rumi, made on the Pad): the photo step's upload (Android
+    Image_Upload_Api: POST https://azurekong.hertzai.com/makeit/upload_image/, multipart image,
+    user_id, vtoonify, request_id, name) answered "being generated", and central recorded no
+    avatar for the account (its newest is from Jan 2025), so the agent spoke with the default
+    face.  The desktop's /upload/image is MakeItTalk's canonical equivalent (Nunba
+    routes/upload_routes.py: "replaces MakeItTalk /upload_image/"): this row runs it as the
+    phone's user with the multipart body as sent, and its reply -- the "response" the phone's
+    ImageResponse reads, with the teacher_avatar_id it names -- is the phone's reply."""
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    url = f'https://{CLOUD}/makeit/upload_image/'
+    assert aliases.resolve('POST', url) == '/upload/image'
+    app = Flask('nunba')
+    got = []
+
+    def upload_image():
+        got.append((request.files['image'].read(), request.form.to_dict(),
+                    getattr(g, 'auth_source', None)))
+        return jsonify({'response': 'Avatar uploaded successfully', 'teacher_avatar_id': 1000000029,
+                        'request_id': request.form.get('request_id')})
+    app.add_url_rule('/upload/image', 'upload_image', upload_image, methods=['POST'])
+    _apply_api_auth(app)
+    boundary = 'b0undary'
+    png = b'\x89PNG\r\n\x1a\n' + bytes(range(64))
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="c.jpg"\r\n'
+            f'Content-Type: */*\r\n\r\n').encode() + png + (
+            f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="request_id"\r\n\r\nr-1'
+            f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\nRumi'
+            f'\r\n--{boundary}--\r\n').encode()
+    frame = {'type': 'api_request', 'method': 'POST', 'url': url,
+             'device_token': phone.token(),
+             'headers': {'Content-Type': f'multipart/form-data; boundary={boundary}'},
+             'body_b64': base64.b64encode(body).decode()}
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(app)
+        assert f'POST {CLOUD} /makeit/upload_image/ 15' in \
+            PeerLink._get_local_capabilities()['mobile_paths']
+        link = _device_link(phone)
+        replies = _ask(link, frame)
+    assert len(replies) == 1 and replies[0]['status'] == 200, replies
+    reply = json.loads(base64.b64decode(replies[0]['body_b64']))
+    assert reply['response'] and reply['teacher_avatar_id'] == 1000000029
+    assert got and got[0][0] == png and got[0][1] == {'request_id': 'r-1', 'name': 'Rumi'}
+
+
 def test_a_phones_camera_frame_runs_the_desktops_frame_route_and_its_204_reaches_the_phone(
         monkeypatch, phone):
     """The shipped row for the phone's camera frames (Android

@@ -56,7 +56,7 @@ from typing import Dict, Optional
 from core.subprocess_safe import run_bounded
 
 from .model_storage import ModelStorageManager, NpmSetupFailed, model_storage
-from .vram_manager import VRAMManager, vram_manager
+from .vram_manager import MODE_LADDER, VRAMManager, vram_manager
 from .registry import service_tool_registry
 
 logger = logging.getLogger(__name__)
@@ -104,13 +104,60 @@ def _pip_setup_target(folder):
             os.path.join(_D_DRIVE_ROOT, folder) if folder else None)
 
 
-def _pip_importable(package: str) -> bool:
+def _pip_import_error(package: str) -> str:
+    """'' when ``package`` imports here; else why not, as the error's type
+    and first line.  Any error counts: a package whose dependency is the
+    wrong version raises AttributeError or RuntimeError on import, not
+    ImportError, and that must reach the caller as a reason, not escape."""
     import importlib
     try:
         importlib.import_module(package)
-        return True
-    except ImportError:
-        return False
+        return ''
+    except Exception as e:
+        first = (str(e).strip().splitlines() or [''])[0]
+        return f'{type(e).__name__}: {first}' if first else type(e).__name__
+
+
+def _pip_importable(package: str) -> bool:
+    return not _pip_import_error(package)
+
+
+def _pip_target_folder(site):
+    """The folder a pip setup writes into: ``site`` (the private D: site)
+    when there is one; else, in a frozen host, the host's own user site,
+    which its pip runner always names with --target
+    (tts.package_installer._run_pip); else None, pip's own default, where
+    pip itself skips a package it already has.  Review of d004480ca: with
+    no private D: site the check looked at no folder, and every start of
+    the app ran pip --target into the home site again."""
+    if site:
+        return site
+    if not getattr(sys, 'frozen', False):
+        return None
+    try:
+        from tts.package_installer import get_user_site_packages  # type: ignore
+        return get_user_site_packages()
+    except Exception as e:
+        logger.debug(f"no host user site to look in: {type(e).__name__}: {e}")
+        return None
+
+
+def _pip_installed_version(package: str, site) -> str:
+    """The version of ``package`` already in ``site``, the folder a pip
+    --target setup installs into (_pip_target_folder); '' when it is not
+    there or there is no such folder.  pip --target installs the package
+    and every dependency again over what is there."""
+    if not site:
+        return ''
+    from importlib import metadata
+    want = re.sub(r'[-_.]+', '-', package).lower()
+    try:
+        for dist in metadata.distributions(path=[str(site)]):
+            if re.sub(r'[-_.]+', '-', dist.metadata.get('Name') or '').lower() == want:
+                return dist.version or 'of an unknown version'
+    except Exception as e:
+        logger.warning(f"could not read what {site} holds: {type(e).__name__}: {e}")
+    return ''
 
 
 class PipSetupFailed(RuntimeError):
@@ -214,6 +261,36 @@ def _pip_failed(tool_name: str, what: str, output) -> PipSetupFailed:
     reason = _setup_reason(output)
     return PipSetupFailed(what + (f': {reason}. ' if reason else ' (its output is in the log). ')
                           + _PIP_REMEDY.format(tool=tool_name))
+
+
+#: What a setup says when its package is there and does not import: the
+#: internet and the disk are not the cause, and another pip would not help.
+_NOT_IMPORTABLE_REMEDY = ("Installing it again would not fix this: it needs a fix in the app. "
+                          "The whole error is in this computer's log.")
+
+
+def _not_importable(what: str, why: str) -> PipSetupFailed:
+    """A package that is installed and does not import, said as what is
+    wrong (``why`` held to _setup_reason's rule) and what to do."""
+    reason = _setup_reason(why)
+    return PipSetupFailed(what + (f': {reason}. ' if reason else ' (its error is in the log). ')
+                          + _NOT_IMPORTABLE_REMEDY)
+
+
+def _read_the_site_again() -> None:
+    """After a pip into the private D: site: the frozen host's own rule
+    puts that site on sys.path (tts.package_installer
+    .ensure_user_site_on_path, after the C: site).  The host ran it at the
+    app's start, so a site this setup made was not on the path, and what
+    was installed into it could not import until a restart."""
+    try:
+        from tts.package_installer import ensure_user_site_on_path  # type: ignore
+    except ImportError:
+        return
+    try:
+        ensure_user_site_on_path()
+    except Exception as e:
+        logger.warning(f"the D: site was not put on the path again: {type(e).__name__}: {e}")
 
 
 def setup_error(tool_name: str, error) -> str:
@@ -346,7 +423,14 @@ def _install_pip_tool_locked(tool_name: str, config: Dict) -> bool:
     """install_pip_tool's steps, under its per-tool lock.  A package that
     already imports (an earlier setup's pip step) is not installed again:
     only its prepare step is missing, and a second copy on another drive
-    would be shadowed by the first anyway."""
+    would be shadowed by the first anyway.
+
+    Nor is a package that is in the setup's folder and does not import, and
+    a pip that leaves the package unable to import is a failed setup.  Live
+    28-29 Nov 2026: crawl4ai 0.9.6 sat in D:\\.nunba\\site-packages and
+    never imported in the app; each setup said done, so every start of the
+    app ran pip --target into the D: site again, dependencies and all, and
+    put back the huggingface_hub that broke the bundled voices."""
     import importlib
     importlib.invalidate_caches()   # what another setup just installed is seen
     ready = config.get('pip_ready')
@@ -357,12 +441,34 @@ def _install_pip_tool_locked(tool_name: str, config: Dict) -> bool:
     module_args = config.get('pip_prepare')
     env_name, folder = config.get('pip_prepare_dir') or (None, None)
     site, prepare_dir = _pip_setup_target(folder)
-    if _pip_importable(package):
+    if site:
+        # The host put this site on sys.path at the app's start, and only
+        # if it existed then; read it again before anything in it is judged
+        # (review of d004480ca: a whole crawl4ai in a site the run had not
+        # read was answered "does not import" at every start).
+        _read_the_site_again()
+        importlib.invalidate_caches()
+        if ready and ready():
+            logger.info(f"{tool_name} setup: set up once its folder is read, nothing to install")
+            return True
+    why = _pip_import_error(package)
+    if not why:
         logger.info(f"{tool_name} setup: package present, running its prepare step only")
         return _pip_prepare(tool_name, module_args, env_name, prepare_dir) if module_args else True
+    target = _pip_target_folder(site)
+    installed = _pip_installed_version(package, target)
+    if installed:
+        logger.warning(f"{tool_name} setup: {package} {installed} is in {target} and does not "
+                       f"import ({why}); not installing it again")
+        raise _not_importable(f'{package} {installed} is installed but does not import', why)
     logger.info(f"{tool_name} setup: installing into {site or 'the user site'}")
     if not _pip_install(tool_name, package, site):
         return False
+    importlib.invalidate_caches()
+    why = _pip_import_error(package)
+    if why:
+        logger.warning(f"{tool_name} setup: pip installed {package} but it does not import: {why}")
+        raise _not_importable(f'pip installed {package} but it does not import', why)
     return _pip_prepare(tool_name, module_args, env_name, prepare_dir) if module_args else True
 
 
@@ -742,8 +848,10 @@ class RuntimeToolManager:
         if not capability:
             return 'granted'
         from integrations.agent_engine.capability_setup import ask_owner_for_setup
+        from .model_catalog import setup_plan
         return ask_owner_for_setup(
-            capability, reason=config.get('consent_reason') or f'Set {tool_name} up here?')
+            capability, reason=config.get('consent_reason') or f'Set {tool_name} up here?',
+            items=setup_plan(tool_name))
 
     def start_tool(self, tool_name: str) -> Dict:
         """Start a tool that's already downloaded."""
@@ -1023,6 +1131,15 @@ class RuntimeToolManager:
         # every tool in VRAM_BUDGETS.  A mode the advisor picked has already
         # been budget-checked at its own threshold; re-checking it against a
         # floor it is defined to be under is the wrong question.
+        # A model with measured modes (MODE_LADDER: CUDA-only engines) is picked 'cpu_only' when
+        # nothing it runs in fits now, and its server refuses that mode (avatarforcing_server exits
+        # 3 before announcing a port), so refuse it here, before spawning (review rv_face4).
+        if offload_mode == 'cpu_only' and tool_name in MODE_LADDER:
+            free_gb = self.vram.get_free_vram()
+            why = (f'no mode of {tool_name} can run on this machine right now: each needs CUDA, '
+                   f'room on the GPU and the speed its use asks for (GPU free {free_gb:.1f} GB)')
+            logger.info(f"Not starting {tool_name}: {why}")
+            return {'error': why, 'oom': True}
         if offload_mode == 'gpu' and not self.vram.can_fit(tool_name):
             free_gb = self.vram.get_free_vram()
             logger.warning(
