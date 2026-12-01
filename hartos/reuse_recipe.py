@@ -2497,15 +2497,16 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
         except Exception as e:
             current_app.logger.error(f'Got error as :{e} while checking for {helper_fun.safe_prompt_path(prompt_id, role_number, i)}')
 
-    # The Actions list every seat is shown: a trace-saved step names its tool
-    # and argument names, never the creation run's values, the same as the
-    # generalized-functions block above and the dispatch message
-    # (_saved_action_without_values).  The cafe coach 1793372451267 sent its
-    # creation run's "Of course, Meera! A cappuccino and croissant ..." to a
-    # new person from this list (build 75, 14 Nov, llm_outbound.jsonl).  The
-    # action titles are unchanged, so words a step quotes still reach the
-    # model; role_actions itself stays as saved for the ledger.
-    role_actions_shown = [_saved_action_without_values(a) for a in role_actions]
+    # The Actions list every seat is shown: each action's plan, not its steps
+    # (_action_plan).  The steps reach the model where they are used: the
+    # current action's in the step message (_build_reuse_action_message) and
+    # every action's in the recipe section below, both without the creation
+    # run's values (_saved_action_without_values; the cafe coach 1793372451267
+    # sent "Of course, Meera! A cappuccino ..." to a new person from this list,
+    # build 75, 14 Nov).  The action titles are unchanged, so words a step
+    # quotes still reach the model; role_actions itself stays as saved for the
+    # ledger.
+    role_actions_shown = [_action_plan(a) for a in role_actions]
 
     # Build experience hints from accumulated recipe experience data
     experience_hints = ''
@@ -10952,6 +10953,33 @@ def _step_without_values(step):
         if isinstance(args, dict):
             names = ', '.join(str(k) for k in args)
     return dict(step, steps=f'{tool}({names})')
+
+
+#: What a saved action holds besides its plan: its steps and the notes the
+#: build kept about them.  The Actions list every REUSE seat is shown leaves
+#: these out (_action_plan).
+_ACTION_STEP_KEYS = ('recipe', 'metadata')
+
+
+def _action_plan(action):
+    """A copy of a saved action as the Actions list shows it: its plan (id,
+    title, persona, whether it runs without the person, what it depends on,
+    its schedule and fallback), without its steps or their notes.  Any value
+    that is not a dict is returned as it is; the action itself is never
+    changed.
+
+    Owner 2026-12-01 (D6): the system prompt is never trimmed, and the KV
+    cache is respected.  Live the same day (agent 355, request bf716210,
+    llm_outbound.jsonl) the Assistant's system prompt was about 51,500
+    characters, because this list carried every action WITH its steps (flow
+    9: nine actions, 438 to 8,701 characters each); the wire cut 28,415 out
+    of its middle, rules 8-16 with it, and the cut differed call to call.
+    The steps are not lost: the current action's ride in the step message
+    (_build_reuse_action_message) and every action's in the recipe section.
+    The list is now the same bytes whatever the steps hold."""
+    if not isinstance(action, dict):
+        return action
+    return {k: v for k, v in action.items() if k not in _ACTION_STEP_KEYS}
 
 
 def _saved_action_without_values(action):
