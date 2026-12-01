@@ -363,8 +363,8 @@ def _call_turn_reply(agent_id: str, prompt: str, context: Dict) -> Optional[str]
     available here then it can run the same agent we are speaking to").  A
     call turn of one is no turn: the call hears the plain model, as before.
     A mention of an agent hidden from the writer never reaches here
-    (_dispatch_to_agent_worker dispatches nothing for it:
-    _hidden_from_writer).  The reply lands where the words came from
+    (social.mention_service MentionService.parse_and_record dispatches
+    nothing for it).  The reply lands where the words came from
     (_post_agent_reply), so /chat is asked for text only: a call's bridge
     speaks it into the room.
     """
@@ -567,30 +567,6 @@ def ask_agent_tool(user_id, prompt_id):
     return ASK_AGENT_TOOL, ASK_AGENT_DESCRIPTION, ask_agent
 
 
-def _hidden_from_writer(agent_id: str, context: Dict) -> bool:
-    """True when agent ``agent_id`` is another person's private agent, hidden
-    from the one who wrote (context 'author_id'): its User row names its
-    prompt (prompt_id_of), whose record on this node says who made it
-    private (core.prompt_files.agent_hidden_from, the one private rule
-    ask_agent and the @ list use).  Rows that cannot be read hide nothing
-    (said in a warning); nothing can then be posted under its name either,
-    as _post_agent_reply reads the same rows."""
-    from core.platform_paths import get_recipe_prompts_dir
-    from core.prompt_files import agent_hidden_from
-    from integrations.google_a2a.dynamic_agent_registry import prompt_id_of
-    try:
-        from integrations.social.models import User, db_session
-        with db_session() as db:
-            row = db.query(User.agent_id).filter(User.id == agent_id).first()
-    except Exception as e:
-        logger.warning("dispatch_to_agent: agent=%s: its row could not be read "
-                       "for the private rule (%s)", agent_id, e)
-        return False
-    return agent_hidden_from(get_recipe_prompts_dir(),
-                             prompt_id_of(row[0] if row else None),
-                             context.get('author_id'))
-
-
 def _dispatch_to_agent_worker(agent_id: str, prompt: str, context: Dict):
     """Worker body: guardrails → LLM → guardrails → post as Comment.
 
@@ -599,17 +575,6 @@ def _dispatch_to_agent_worker(agent_id: str, prompt: str, context: Dict):
     already persisted by MentionService so the conversation isn't lost.
     """
     if not agent_id or not prompt:
-        return
-
-    # 0. A mention of an agent hidden from the writer (another person's
-    # private agent) dispatches nothing, like a name that does not resolve:
-    # no turn, no fallback, nothing posted under its name (owner 12-01: "a
-    # private agent is simply not even listed").  Calls are not mentions:
-    # the agent is in the call by its owner's grant.
-    if ((context or {}).get('source_kind') != 'call'
-            and _hidden_from_writer(agent_id, context or {})):
-        logger.info("dispatch_to_agent: agent=%s is hidden from the writer; "
-                    "the mention is not answered", agent_id)
         return
 
     # 1. Pre-dispatch: Constitutional Filter + Ethos + circuit breaker.

@@ -156,8 +156,8 @@ def hidden_from(record, person_id):
     (record_made_private) and not ``person_id``'s (agent_account).  The one rule for which agents a
     person on this node never reaches: the agents an agent of theirs may ask
     (agentic_router._agents_a_person_may_ask), the agents an @mention of theirs is answered by
-    (agentic_router._hidden_from_writer) and the agents their @ list shows (social api
-    autocomplete_users)."""
+    (social.mention_service MentionService.parse_and_record) and the agents their @ list shows
+    (social api autocomplete_users)."""
     return record_made_private(record) and agent_account(record) != str(person_id)
 
 

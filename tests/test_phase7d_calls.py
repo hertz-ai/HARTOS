@@ -1829,6 +1829,20 @@ def _mention(agent, speaker, post, author_id=None):
                  'author_id': author_id or speaker.id, 'tenant_id': None})
 
 
+def _mention_in_the_post(db, monkeypatch, speaker, post):
+    """The post's mention as a person writes it: MentionService.parse_and_record,
+    the one place a mention decides whether its agent is dispatched, with the
+    dispatch run inline (its worker thread is not these tests' concern)."""
+    from integrations import agentic_router
+    from integrations.social.mention_service import MentionService
+    real = agentic_router.dispatch_to_agent
+    monkeypatch.setattr(agentic_router, 'dispatch_to_agent',
+                        lambda **kw: real(synchronous=True, **kw))
+    MentionService.parse_and_record(
+        db, source_kind='post', source_id=post.id, content=post.content,
+        author_id=speaker.id)
+
+
 def _comments(db, post):
     from sqlalchemy import text
     return [tuple(r) for r in db.execute(text(
@@ -1953,17 +1967,18 @@ def test_a_mention_with_chat_off_is_answered_by_the_plain_model(
 @pytest.mark.parametrize('chat_on', [True, False])
 def test_a_mention_of_another_persons_private_agent_is_not_answered(
         fresh_db, monkeypatch, chat_on):
-    """FAILS BEFORE THE FIX (a reply was posted under its name: this node's
-    assistant's with chat on, the plain model's with chat off).  Owner 12-01:
-    "a private agent is simply not even listed"; a reply under its name would
-    show it exists.  The one private rule (core.prompt_files, as ask_agent
-    uses) makes the mention dispatch nothing, like a name that does not
-    resolve: no turn, no fallback, no comment."""
+    """FAILS WITHOUT THE CHECK in MentionService.parse_and_record (a reply is
+    posted under its name: the agent's own turn with chat on, the plain
+    model's with chat off).  Owner 12-01: "a private agent is simply not even
+    listed"; a reply under its name would show it exists.  The one private
+    rule (core.prompt_files, as ask_agent uses), asked where a mention
+    decides whether its agent is dispatched, dispatches nothing, like a name
+    that does not resolve: no turn, no fallback, no comment."""
     db, _ = fresh_db
     agent, speaker, post, posts, plain, minted = _mention_rig(
         db, monkeypatch, chat_on=chat_on)
     _record_of_prompt_54(creator_user_id='someone-else', is_public=False)
-    _mention(agent, speaker, post)
+    _mention_in_the_post(db, monkeypatch, speaker, post)
     assert posts == [] and minted == []
     assert plain == []
     assert _comments(db, post) == []
@@ -1973,9 +1988,10 @@ def test_a_mention_of_the_persons_own_private_agent_runs_it(fresh_db, monkeypatc
     db, _ = fresh_db
     agent, speaker, post, posts, plain, _ = _mention_rig(db, monkeypatch)
     _record_of_prompt_54(creator_user_id=speaker.id, is_public=False)
-    _mention(agent, speaker, post)
+    _mention_in_the_post(db, monkeypatch, speaker, post)
     assert len(posts) == 1
     assert str(posts[0]['json']['prompt_id']) == '54'
+    assert plain == []
 
 
 def test_decide_media_mode_excludes_left_participants(monkeypatch):
