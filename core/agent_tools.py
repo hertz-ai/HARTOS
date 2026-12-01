@@ -277,10 +277,12 @@ def held_for_another_turn_reply(kept=False, spoken=False) -> str:
     held turn read nothing, and its message is in no history (review of
     0ad43fef4).  Written here, beside the predicate that recognises it.
 
-    ``kept``: the person's message was kept for the conversation's next turn
-    (hartos.helper.admit_turn), which reads it once the running turn ends and
-    sends its answer as a new message, so the sentence says that and asks for
-    nothing.  Owner 2026-11-26 on "Please send the same message again": "it
+    ``kept``: the person's message was kept (hartos.helper.admit_turn).  The
+    running turn reads it at its next round (hartos.helper.joins_kept_words)
+    and answers it in its own reply, or, when that turn cannot take it, the
+    conversation's next turn reads it once the running one ends.  So the
+    sentence promises an answer along with that one or right after it, not a
+    separate message (review rv_4c0b F3), and asks for nothing.  Owner 2026-11-26 on "Please send the same message again": "it
     shd be automatically associated and understood in n context".  Same
     marker either way, so every reader of a hold reads this one as held.
 
@@ -293,8 +295,8 @@ def held_for_another_turn_reply(kept=False, spoken=False) -> str:
                                 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX)
     if kept:
         return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}. "
-                f"I have this message too; my answer to it comes as a new message "
-                f"once that one is done.")
+                f"I have this message too and will answer it along with that one, "
+                f"or right after it.")
     if spoken:
         return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
                 f"so I could not take what you just said. Please say it again "

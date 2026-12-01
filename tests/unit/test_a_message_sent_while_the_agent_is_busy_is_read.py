@@ -163,6 +163,11 @@ def test_a_message_to_a_busy_conversation_is_kept_not_sent_back(hie, seam):
     assert SEND_AGAIN not in text, text
     assert text.startswith('This conversation is still answering an earlier message'), text
     assert 'I have this message too' in text
+    # rv_4c0b F3: the words may join the running turn (hartos.helper
+    # .joins_kept_words) and be answered in its reply, so the line promises
+    # no separate message.
+    assert 'as a new message' not in text, text
+    assert 'along with that one, or right after it' in text, text
     assert reply.get('held') is True, reply
     seam.release.set()
     first.join(WAIT)

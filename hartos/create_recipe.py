@@ -2495,6 +2495,20 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     helper.description = 'this is a helper agent that calls tools, facilitates task completion & assists other agents'
     verify.description = 'this is a verify status agent. which will verify the status of current action that will be called after ChatInstructor gives instruction to complete an action & assistant completes it, this agent will provide updates in a structured JSON format & then call user agent'
 
+    def record_round_line(message):
+        """One round's line into the person's conversation history
+        (helper.history): the person seat's ('UserProxy') as theirs, any
+        other seat's as the agent's.  state_transition records each round's
+        newest line; a join of words the person sent while busy
+        (helper.joins_kept_words) records the line the words come after,
+        which no selection sees (review rv_4c0b F1).  A history that cannot
+        be written is logged and never stops the round or the join."""
+        role = 'user' if message['name'] == 'UserProxy' else 'AI'
+        try:
+            helper_fun.history(user_id, prompt_id, role, message['content'])
+        except Exception as e:
+            current_app.logger.error(f"Error in history function: {e}")
+
     def state_transition(last_speaker, groupchat):
         """
         Determines the next speaker in the group chat based on various conditions.
@@ -2750,15 +2764,12 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
         if not messages:
             current_app.logger.warning("state_transition called with empty messages list")
             return assistant
-        new_role = 'user'
-        if messages[-1]['name'] != 'UserProxy':
-            new_role = 'AI'
+        record_round_line(messages[-1])
         try:
-            helper_fun.history(user_id, prompt_id, new_role, messages[-1]['content'])
             if last_speaker.name == 'UserProxy' and user_tasks[user_prompt].fallback:
                 current_action_id = set_fallback_received(user_prompt)
         except Exception as e:
-            current_app.logger.error(f"Error in history function: {e}")
+            current_app.logger.error(f"Error marking the fallback received: {e}")
 
         # Log the message content for debugging
         content_preview = messages[-1]["content"][:50] if len(messages[-1]["content"]) > 50 else messages[-1]["content"]
@@ -3415,9 +3426,11 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
         'max_round': 30,
         'select_speaker_prompt_template': f"Read the above conversation, select the next person from [Assistant, Helper, Executor, ChatInstructor, StatusVerifier & User] & only return the role as agent. Return User only if the previous message demands it",
         # What the person sent while this turn ran joins it at the next round
-        # (helper.joins_kept_words); the manager is built below.
+        # (helper.joins_kept_words); the manager is built below.  The line
+        # the words come after goes into the history first.
         'speaker_selection_method': helper_fun.joins_kept_words(
-            state_transition, user_prompt, lambda: manager),
+            state_transition, user_prompt, lambda: manager,
+            on_join=lambda groupchat: record_round_line(groupchat.messages[-1])),
         'allow_repeat_speaker': False,  # Prevent same agent speaking twice
         'send_introductions': False,
         'role_for_select_speaker_messages': 'user',  # Qwen3.5 Jinja template rejects system messages mid-conversation

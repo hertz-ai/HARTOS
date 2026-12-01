@@ -5473,7 +5473,7 @@ def give_back_kept_words(taken):
             waiting['kept'][0:0] = requests
 
 
-def joins_kept_words(select, user_prompt, manager_of):
+def joins_kept_words(select, user_prompt, manager_of, on_join=None):
     """The speaker selection ``select`` of a turn's main group chat, which
     at each round boundary first appends to the running turn, as the
     person's new message, what they sent while it ran.  Owner 2026-12-01: a
@@ -5495,11 +5495,16 @@ def joins_kept_words(select, user_prompt, manager_of):
     answers them, so they go back to the waiting turn (give_back_kept_words),
     which reads them as before: nothing a person sent is lost.  A group with
     no person seat takes nothing.  ``manager_of()`` returns the group's
-    manager, which is built after the group."""
+    manager, which is built after the group.
+
+    ``on_join(groupchat)``, when given, runs just before the words are
+    appended, while the line they come after is still the newest: no
+    selection sees that line once the words follow it, so a turn that keeps
+    each round's line (CREATE's conversation history, its state_transition
+    records the newest) records it there (review rv_4c0b F1)."""
     def selection(last_speaker, groupchat):
         messages = groupchat.messages
-        last = messages[-1] if messages else {}
-        if last.get('tool_calls') or last.get('function_call'):
+        if has_pending_tool_calls(messages):
             return select(last_speaker, groupchat)
         seat = next((a for a in groupchat.agents
                      if getattr(a, 'name', None) in PERSON_SEATS), None)
@@ -5521,6 +5526,8 @@ def joins_kept_words(select, user_prompt, manager_of):
             give_back_kept_words(taken)
             return select(last_speaker, groupchat)
         try:
+            if on_join is not None:
+                on_join(groupchat)
             manager = manager_of()
             seat.send('\n'.join(words), manager, request_reply=False, silent=True)
             message = manager.last_message(seat)

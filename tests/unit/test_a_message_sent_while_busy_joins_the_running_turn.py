@@ -536,7 +536,13 @@ def test_create_records_the_joined_words_as_the_persons_words(create_env, monkey
     conversation history, as the person's ('user') when the person seat
     spoke it.  The words go in before it runs, so they are recorded as the
     person's words, and it routes them to the Assistant.  The real
-    create_agents group and selector (the CREATE loop's own harness)."""
+    create_agents group and selector (the CREATE loop's own harness).
+
+    Review rv_4c0b F1: the agent's line the words come after is the newest
+    message no selection saw (the join appends the words before selecting),
+    so it was never recorded and the history read as if the agent had said
+    nothing.  The join records it first, through the one recorder
+    state_transition uses: the history holds both lines, in the order said."""
     from hartos import helper
     from hartos.helper import Action
     env = create_env
@@ -562,10 +568,45 @@ def test_create_records_the_joined_words_as_the_persons_words(create_env, monkey
     assert waiting.done.wait(WAIT)
     assert _settled(helper, UP)
 
-    assert ('user', 'and a cat') in recorded, recorded
-    assert ('AI', 'Collected the three sources.') not in recorded
+    assert recorded == [('AI', 'Collected the three sources.'), ('user', 'and a cat')], recorded
     assert chosen is assistant
     assert group.messages[-1]['name'] == author.name == 'UserProxy'
+    assert {'content': 'and a cat', 'role': 'user', 'name': 'UserProxy'} \
+        in assistant.chat_messages[manager]
+    assert waiting.got == [[]]
+
+
+def test_create_joins_the_words_when_the_history_cannot_be_written(create_env, monkeypatch):
+    """rv_4c0b F1, the guard on the new record: a history write that fails
+    (the person's memory store down) is logged as state_transition logs it,
+    and never stops the join.  The words still reach the Assistant and the
+    waiting turn reads nothing."""
+    from hartos import helper
+    from hartos.helper import Action
+    env = create_env
+
+    def store_down(*_a, **_k):
+        raise RuntimeError('memory store down')
+    monkeypatch.setattr(helper, 'history', store_down)
+    monkeypatch.setitem(env.cr.user_tasks, UP, Action(list(ACTIONS)))
+    waiting = _Recorder()
+    person = _Person(str(USER_ID), str(PROMPT_ID), run_kept=waiting)
+    with env.app.app_context():
+        _author, assistant, _executor, group, manager, _ci, _agents = env.cr.create_agents(
+            USER_ID, env.cr.user_tasks[UP], PROMPT_ID)
+        group.append({'role': 'user', 'content': 'Collected the three sources.'},
+                     assistant)
+        assert helper.admit_turn(UP, CHAT, person=True) == 'run'
+        try:
+            assert person.say('and a cat') == 'kept'
+            chosen = group.speaker_selection_method(assistant, group)
+        finally:
+            helper.leave_admitted_turn(UP, CHAT)
+    assert waiting.done.wait(WAIT)
+    assert _settled(helper, UP)
+
+    assert chosen is assistant
+    assert group.messages[-1]['name'] == 'UserProxy'
     assert {'content': 'and a cat', 'role': 'user', 'name': 'UserProxy'} \
         in assistant.chat_messages[manager]
     assert waiting.got == [[]]
