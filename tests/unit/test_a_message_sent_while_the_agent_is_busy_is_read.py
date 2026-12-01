@@ -576,12 +576,16 @@ def test_a_waiter_that_cannot_start_keeps_nothing(hie, seam):
     first.join(WAIT)
 
 
-def test_a_spoken_final_that_cannot_wait_is_never_told_to_send_again(hie, seam):
-    """hartos-91 on MUST-1: when no waiting turn can start, a typed message
-    is held with the send-again line, but a person who spoke sent nothing,
-    so the final is answered with nothing to say, not kept, and logged.
-    Nothing is recorded heard and the page is not told it was not addressed
-    (the judge is gone, owner 2026-12-01)."""
+def test_a_spoken_final_that_cannot_wait_is_asked_to_be_said_again(hie, seam):
+    """hartos-91 on 056c57d0e (2026-12-01): when no waiting turn can start
+    (MUST-1, nothing kept), a spoken final gets the answer a held typed
+    message gets, worded for speech: ONE reply asking the person to say it
+    again once the earlier answer arrives.  Owner 11-29: ignoring speech is
+    the worst error, so it is never answered with nothing.  Nothing is kept,
+    nothing is recorded heard, and the page is not told it was not
+    addressed."""
+    from core.agent_tools import (held_for_another_turn_reply,
+                                  held_reply_as_the_person_reads_it)
     from hartos import helper
     first = _a_persons_turn_is_running(hie, seam)
     rows, recording = _heard_rows()
@@ -589,13 +593,32 @@ def test_a_spoken_final_that_cannot_wait_is_never_told_to_send_again(hie, seam):
             patch.object(helper.threading.Thread, 'start',
                          side_effect=RuntimeError("can't start new thread")):
         status, reply = _ask(hie, _body('ball', 'msg_1795671200006_tttttt', open_mic=True))
-    assert status == 200 and reply.get('kept') is False, reply
+    assert status == 200, reply
+    # The person reads the held line without its marker (/chat's reply).
+    assert reply.get('response') == held_reply_as_the_person_reads_it(
+        held_for_another_turn_reply(spoken=True)), reply
+    assert SEND_AGAIN not in reply['response'], reply
     assert 'not_addressed' not in reply, reply
-    assert not (reply.get('response') or reply.get('text')), reply
     assert rows == [], 'the final was recorded heard'
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
     seam.release.set()
     first.join(WAIT)
+
+
+def test_the_spoken_held_line_is_a_held_reply_that_asks_to_say_it_again():
+    """The spoken wording keeps the held marker, so every reader of a hold
+    (is_held_for_another_turn, the page's held_reply_as_the_person_reads_it)
+    reads it as held, and asks for the words to be said, not sent."""
+    from core.agent_tools import (held_for_another_turn_reply,
+                                  held_reply_as_the_person_reads_it,
+                                  is_held_for_another_turn)
+    spoken = held_for_another_turn_reply(spoken=True)
+    assert is_held_for_another_turn(spoken)
+    said = held_reply_as_the_person_reads_it(spoken)
+    assert 'say it again' in said.lower(), said
+    assert SEND_AGAIN not in said
+    assert '—' not in said
+    assert held_for_another_turn_reply() != spoken
 
 
 @pytest.mark.parametrize('agent', [None, ''])
@@ -751,12 +774,14 @@ def test_kept_messages_read_after_an_unfinished_turn_tell_the_person_first(hie):
     assert '—' not in published[0]
 
 
-def test_the_still_working_line_goes_for_every_kept_message(hie):
-    """S1: the "still working" line goes for whatever the person sent while
-    the conversation was busy, an open-mic final as much as a typed one (no
-    heard rows to skip now, owner 2026-12-01).  It promises no "now", and
-    goes under the newest kept message's request id; nothing kept, nothing
-    said."""
+def test_the_still_working_line_goes_once_in_each_of_two_busy_stretches(hie):
+    """S1: helper._run_the_waiting_turn calls this once per busy stretch
+    (its ``told`` flag), with every message kept in that stretch; two calls
+    here are two busy stretches.  The line goes for whatever the person
+    sent, so a stretch holding only open-mic finals gets its one line too
+    (no heard rows to skip now, owner 2026-12-01; hartos-91: one line per
+    busy stretch).  It promises no "now", and goes under the newest kept
+    message's request id; nothing kept, nothing said."""
     from core.agent_tools import still_answering_an_earlier_message_reply
     published = []
     with patch('core.peer_link.crossbar_publish.publish_agent_message',

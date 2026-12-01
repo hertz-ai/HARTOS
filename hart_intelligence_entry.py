@@ -11163,9 +11163,12 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     and read exactly as a typed message is: no "is this for me?" judge
     decides it and nothing is recorded heard (agreed with the owner
     2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me,
-    i thought we already removed as per yesterday's discussion").  It is
-    answered at once with nothing to say or speak: the person spoke and sent
-    nothing, so it is never answered "send the same message again"."""
+    i thought we already removed as per yesterday's discussion").  Kept, it
+    is answered at once with nothing to say or speak, so the agent does not
+    talk over the room for each final (the busy stretch's one still-working
+    line is _say_the_kept_messages_wait).  Held (no waiting turn could
+    start), it gets the held answer a typed message gets, worded for
+    speech: "please say it again" (hartos-91 on 056c57d0e)."""
     if not user_id or prompt_id in (None, '', 0, '0'):
         return None
     from integrations.agent_engine.dispatch import is_genuine_user_request
@@ -11183,17 +11186,18 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     if verdict == 'run':
         request.environ[_ADMITTED_CHAT_TURN] = user_prompt
         return None
-    if open_mic:
-        # A final the open mic heard: the person spoke and sent nothing, so
-        # it is never answered "send the same message again".  Kept, it is
-        # read in the conversation's next turn as a typed message is; held
-        # (no waiting turn could start, review rv_303), it is logged.
-        if verdict != 'kept':
-            logger.warning(f"open-mic final not kept: the busy conversation "
-                           f"could not take it ({verdict}, request_id={request_id})")
+    if open_mic and verdict == 'kept':
+        # A final the open mic heard, kept: read in the conversation's next
+        # turn as a typed message is, with nothing said now.  A held one
+        # (no waiting turn could start, review rv_303 MUST-1) falls through
+        # to the held answer below, worded for speech: the old exception
+        # that answered it with nothing existed because room talk was
+        # judged not for the agent, and every final is the person's turn now
+        # (hartos-91 on 056c57d0e; owner 11-29: ignoring speech is the worst
+        # error).
         logger.info(f"open-mic final heard while the conversation is busy, "
-                    f"{verdict} (request_id={request_id})")
-        return jsonify({'text': '', 'response': '', 'kept': verdict == 'kept',
+                    f"kept (request_id={request_id})")
+        return jsonify({'text': '', 'response': '', 'kept': True,
                         'reason': _KEPT_FINAL_REASON, 'request_id': request_id}), 200
     if verdict == 'kept' and data.get('attachments'):
         # Its files are the agent's now, so the turn that reads this message
@@ -11202,7 +11206,7 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
         from core.chat_attachments import bind_inbound, parse_inbound
         bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
     return _chat_reply(user_id, request_id,
-                       held_for_another_turn_reply(kept=verdict == 'kept'),
+                       held_for_another_turn_reply(kept=verdict == 'kept', spoken=open_mic),
                        intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
                        history_request_id=[], prompt_id=prompt_id)
 
