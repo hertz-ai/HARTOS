@@ -1950,18 +1950,23 @@ def test_a_mention_with_chat_off_is_answered_by_the_plain_model(
     assert _comments(db, post) == [(agent.id, 'a plain answer')]
 
 
-def test_a_mention_of_another_persons_private_agent_does_not_run_it(
-        fresh_db, monkeypatch):
-    """FAILS BEFORE THE FIX.  Owner 12-01: "a private agent is simply not even
-    listed"; the one private rule (core.prompt_files, as ask_agent uses) keeps
-    its turn from running; this node's assistant answers instead."""
+@pytest.mark.parametrize('chat_on', [True, False])
+def test_a_mention_of_another_persons_private_agent_is_not_answered(
+        fresh_db, monkeypatch, chat_on):
+    """FAILS BEFORE THE FIX (a reply was posted under its name: this node's
+    assistant's with chat on, the plain model's with chat off).  Owner 12-01:
+    "a private agent is simply not even listed"; a reply under its name would
+    show it exists.  The one private rule (core.prompt_files, as ask_agent
+    uses) makes the mention dispatch nothing, like a name that does not
+    resolve: no turn, no fallback, no comment."""
     db, _ = fresh_db
-    agent, speaker, post, posts, plain, _ = _mention_rig(db, monkeypatch)
+    agent, speaker, post, posts, plain, minted = _mention_rig(
+        db, monkeypatch, chat_on=chat_on)
     _record_of_prompt_54(creator_user_id='someone-else', is_public=False)
     _mention(agent, speaker, post)
-    assert len(posts) == 1
-    assert posts[0]['json']['prompt_id'] is None
+    assert posts == [] and minted == []
     assert plain == []
+    assert _comments(db, post) == []
 
 
 def test_a_mention_of_the_persons_own_private_agent_runs_it(fresh_db, monkeypatch):
