@@ -4620,6 +4620,11 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 return
         except Exception:
             pass
+        # The same idea for the answer that ignores the "@user" form: text
+        # written after the synthesis steer is the reply ([SYNTHESIS] takes
+        # it, or the round's own send / honest report wins), never thinking.
+        if _reuse_answers_the_synthesis_steer(messages):
+            return
         from hartos.create_recipe import publish_agent_thought
         publish_agent_thought(last_speaker, messages, user_id)
 
@@ -6752,6 +6757,32 @@ _REUSE_SYNTHESIS_ANSWER_SHAPE = (
     "Address your reply to @user, and send one JSON object whose answer key is "
     "message2userfinal " + _REUSE_SYNTHESIS_ANSWER_VALUE
 )
+
+
+def _reuse_answers_the_synthesis_steer(messages):
+    """Whether the newest message was written in answer to the synthesis steer,
+    i.e. is the turn's reply and not the agent's thinking.
+
+    Walks back to the newest STEERING-seat message (_REUSE_STEER_INITIATOR_NAMES)
+    and asks whether it carries _REUSE_SYNTHESIS_ANSWER_VALUE, the clause both
+    synthesis steers end with (also after .format(unrun=...)): keyed on what the
+    steer says, never on the reply's wording.  The verifier is stepped past: its
+    verdict does not change what the Assistant was asked to write.  A newer
+    steering-seat message without the marker (the next action's dispatch)
+    means the text after it is work again.
+
+    Live 2026-12-01, request bf716210: the Assistant answered the INCOMPLETE
+    steer in plain prose after the StatusVerifier had spoken; that prose went
+    out as a thinking bubble at 12:27:12 and [SYNTHESIS] delivered the same
+    words as the reply at 12:27:53.  Fails open to False (the text is then
+    shown as thinking, as before)."""
+    try:
+        for m in reversed(list(messages or [])[:-1]):
+            if isinstance(m, dict) and str(m.get('name') or '') in _REUSE_STEER_INITIATOR_NAMES:
+                return _REUSE_SYNTHESIS_ANSWER_VALUE in str(m.get('content') or '')
+    except Exception:
+        return False
+    return False
 # "only key" until 19836e605's review: it contradicted the reply schema,
 # which now also offers `media`.  "answer key" leaves room for it.
 #
