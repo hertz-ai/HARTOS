@@ -92,6 +92,40 @@ def test_a_reuse_dispatch_is_stored_as_the_persons_words_only():
                      SESSION)], rows
 
 
+def _with_results(head, tail, monkeypatch):
+    """``head`` + an earlier action's receipt + ``tail``, as the order's real
+    producer (helper_ledger.order_with_results) writes it."""
+    from types import SimpleNamespace
+    import hartos.helper_ledger as hl
+    monkeypatch.setattr(hl, '_order_room', lambda seats: None)
+    done = SimpleNamespace(description='fetch the BBC feed', result='BBC item 0: headline',
+                           status=SimpleNamespace(value='completed'))
+    ledger = SimpleNamespace(get_task=lambda tid: done if tid == 'action_1' else None)
+    flow = [{'action_id': 1, 'action': 'fetch the BBC feed'},
+            {'action_id': 2, 'action': 'combine the feeds'}]
+    return hl.order_with_results(head, tail, ledger, flow, 2)
+
+
+def test_what_earlier_actions_returned_is_not_stored_as_the_persons_words(monkeypatch):
+    """Results in the order (stage 1) follow the person's words; they are the
+    agents' work and stay out of the person's rows, in REUSE and CREATE."""
+    import hartos.reuse_recipe as rr
+    from core.constants import ACTION_STEPS_SEPARATOR
+    from hartos.create_recipe import step_instruction
+    steps = f"{ACTION_STEPS_SEPARATOR}[]"
+    reuse_words = _with_results(f"{rr._REUSE_ACTION_MESSAGE_PREFIX}2:combine the feeds"
+                                f"\n\nOnly sports news please", steps, monkeypatch)
+    reuse_none = _with_results(f"{rr._REUSE_ACTION_MESSAGE_PREFIX}2:combine the feeds",
+                               steps, monkeypatch)
+    create = _with_results(step_instruction(2, 'combine the feeds', 'Only sports news please'),
+                           '', monkeypatch)
+    assert 'BBC item 0' in reuse_words and 'BBC item 0' in create
+    rows = _store(*({'role': 'user', 'name': 'ChatInstructor', 'content': c}
+                    for c in (reuse_words, reuse_none, create)))
+    assert rows == [('User', 'Only sports news please', SESSION),
+                    ('User', 'Only sports news please', SESSION)], rows
+
+
 def test_a_step_line_with_no_words_stores_nothing():
     import hartos.reuse_recipe as rr
     from core.constants import ACTION_STEPS_SEPARATOR

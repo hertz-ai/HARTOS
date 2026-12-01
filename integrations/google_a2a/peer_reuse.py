@@ -36,7 +36,9 @@ Privacy (mirrors the compute_mesh consent posture, fail-closed):
     advertised/exported ONLY when its prompt_id maps to a local
     autonomous AgentGoal, or the agent's prompt definition carries an
     explicit broadcast_agent opt-in. Human-created personal agents are
-    NEVER served to peers without that flag. The whole feature is
+    NEVER served to peers without that flag, and an agent its creator
+    made private (is_public False, core.prompt_files.made_private) is
+    served and listed to no peer, whatever its flag or goal link. The whole feature is
     gated by HEVOLVE_A2A_PEER_REUSE (default on: LAN hive peers are
     guardrail-admitted and the payloads are hive-internal artifacts).
 
@@ -61,6 +63,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.http_pool import pooled_get, pooled_post
+from core.prompt_files import made_private, record_made_private
 from core.recipe_sync import (
     SCHEMA_VERSION, build_envelope, envelope_checksum, rekey_envelope,
     write_envelope_files)
@@ -195,6 +198,12 @@ def _broadcast_opt_in(prompt_id: str,
             logger.info(
                 f'peer_reuse: broadcast check failed for {prompt_id}: {e}')
             return False
+    # The creator's private choice beats the plan model's broadcast_agent "yes": a private agent
+    # is offered to no peer (core.prompt_files.made_private, the one rule wherever an agent is
+    # offered beyond its creator; review rv_1128e of e2ac6facc: a record with is_public False and
+    # broadcast_agent 'yes' was still exported and listed to LAN peers).
+    if record_made_private(prompt_def):
+        return False
     val = prompt_def.get('broadcast_agent', False)
     if val is True:
         return True
@@ -205,12 +214,20 @@ def export_allowed(prompt_id) -> bool:
     """Server-side gate for serving recipe BYTES to a peer.
 
     Allowed only when the recipe is a hive work product (prompt_id maps
-    to a local AgentGoal) or the agent opted into broadcast_agent.
+    to a local AgentGoal) or the agent opted into broadcast_agent, and
+    never when its creator made it private (core.prompt_files.made_private).
     Fail-closed on every error path (see local_goal_identity_by_
     prompt_id / _broadcast_opt_in)."""
     if not peer_reuse_enabled():
         return False
     pid = str(prompt_id)
+    try:
+        from core.platform_paths import get_recipe_prompts_dir
+        if made_private(get_recipe_prompts_dir(), pid):
+            return False  # the creator's private choice beats a goal link too
+    except Exception as e:
+        logger.info(f'peer_reuse: private check failed for {pid}: {e}; not exported')
+        return False
     if pid in local_goal_identity_by_prompt_id():
         return True
     return _broadcast_opt_in(pid)
@@ -223,8 +240,8 @@ def build_agent_directory() -> List[Dict[str, Any]]:
     dir) so recipes banked AFTER boot are advertised without a restart,
     joined with the goal-identity map so peers can match across the
     md5-local prompt_id boundary. Privacy: only exportable agents
-    (goal-linked or broadcast_agent) appear; what we will not serve we
-    do not advertise."""
+    (goal-linked or broadcast_agent, and not made private by their
+    creator) appear; what we will not serve we do not advertise."""
     from .dynamic_agent_registry import DynamicAgentDiscovery
     discovery = DynamicAgentDiscovery()
     discovery.discover_all_agents()
@@ -233,6 +250,8 @@ def build_agent_directory() -> List[Dict[str, Any]]:
     for agent in discovery.get_all_agents():
         pid = str(agent.prompt_id)
         prompt_def = discovery.prompt_definitions.get(agent.prompt_id, {})
+        if record_made_private(prompt_def):
+            continue  # what we will not serve we do not advertise (export_allowed)
         gi = goal_map.get(pid)
         if gi is None and not _broadcast_opt_in(pid, prompt_def):
             continue

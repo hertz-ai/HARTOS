@@ -15,7 +15,8 @@ the Agentic_Router tool — no keyword heuristics needed.
 import json
 import logging
 import os
-from typing import Dict, List, Optional
+import threading
+from typing import Annotated, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -499,30 +500,167 @@ def _call_turn_reply(agent_id: str, prompt: str, context: Dict) -> Optional[str]
                        "no person on this node; answered by the plain model",
                        agent_id, speaker)
         return None
+    return agent_turn_reply(
+        speaker, prompt_id, prompt,
+        {'source_kind': 'call', 'source_id': context.get('source_id')},
+        f"dispatch_to_agent: agent={agent_id} call turn")
+
+
+def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
+                     who: str, request_id: Optional[str] = None) -> Optional[str]:
+    """What agent ``prompt_id`` answers ``prompt``, asked as ``person_id`` on
+    this node's own /chat, or None (with a warning starting ``who``) when
+    /chat is not reached or gives no reply.
+
+    The turn is built by the contract every turn sent for a person uses
+    (channels.chat_contract) and sent by the one /chat client
+    (core.chat_client.post_chat).  /chat is asked for text only (media_mode
+    'text'): the caller uses the reply -- a call's bridge speaks it into the
+    room, an agent that asked works it into its own answer -- so /chat and
+    Nunba's /chat must not voice it too.  An answer that is a failure notice
+    (chat_turn_answer) is no reply: it is never passed off as the agent's
+    words.  The caller has checked that the agent is complete here
+    (is_complete_here, so /chat REUSEs it) and whom the turn runs as.
+    Shared by a call turn (_call_turn_reply) and an agent asking another
+    (ask_agent_tool).  ``request_id``, when given, is the turn's id (a
+    background turn's daemon id, so it stays background); else
+    chat_turn_request mints a person's."""
     from core.chat_client import post_chat
     from core.port_registry import get_local_backend_url
     from integrations.channels.chat_contract import (
         agent_turn_timeout, chat_turn_answer, chat_turn_request, chat_turn_result)
     payload, headers = chat_turn_request(
-        speaker, prompt_id, prompt, create_agent=False, media_mode='text',
-        channel_context={'source_kind': 'call',
-                         'source_id': context.get('source_id')})
+        person_id, prompt_id, prompt, create_agent=False, media_mode='text',
+        channel_context=channel_context,
+        **({'request_id': request_id} if request_id else {}))
     try:
         response = post_chat(get_local_backend_url() + '/chat', payload,
                              headers=headers, timeout=agent_turn_timeout())
         status, body = chat_turn_result(response)
     except Exception as e:
-        logger.warning("dispatch_to_agent: agent=%s call turn: /chat not "
-                       "reached (%s)", agent_id, e)
+        logger.warning("%s: /chat not reached (%s)", who, e)
         return None
     reply = chat_turn_answer(status, body)
     if reply is None:
-        logger.warning("dispatch_to_agent: agent=%s call turn: /chat answered "
-                       "%s with no reply (%s)", agent_id, status,
+        logger.warning("%s: /chat answered %s with no reply (%s)", who, status,
                        str(body.get('error') or body.get('text')
                            or body.get('response') or sorted(body))[:200])
-        return None
     return reply
+
+
+#: The name an agent asks another agent by (ask_agent_tool).
+ASK_AGENT_TOOL = 'ask_agent'
+
+#: (person, prompt_id) of each agent waiting on an ask_agent answer now, with
+#: how many of its asks are in flight.  An agent that is waiting is not asked
+#: back: the podcast asks the narrator, the narrator asks the podcast, and
+#: neither turn would ever finish.
+_waiting_on_an_ask: Dict[tuple, int] = {}
+_waiting_lock = threading.Lock()
+
+
+def _agents_a_person_may_ask(person_id: str, asker_id: str) -> List[tuple]:
+    """``[(prompt_id, name)]`` of the agents on this node that ``person_id``'s
+    agent ``asker_id`` may ask, newest record first: the person's own
+    (core.prompt_files.agent_account) and every agent its creator did not
+    make private (core.prompt_files.record_made_private, the one private
+    rule, read from the record already in hand), never the asking agent
+    itself.  Read from the folder recipes are saved to and /chat reads
+    (core.platform_paths.get_recipe_prompts_dir)."""
+    from core.platform_paths import get_recipe_prompts_dir
+    from core.prompt_files import (
+        agent_account, local_agent_prompts, record_made_private)
+    folder = get_recipe_prompts_dir()
+    found = []
+    for pid, record in local_agent_prompts(folder):
+        if pid == asker_id:
+            continue
+        if agent_account(record) != person_id and record_made_private(record):
+            continue
+        try:
+            changed = os.path.getmtime(os.path.join(folder, f'{pid}.json'))
+        except OSError:
+            changed = 0.0
+        found.append((changed, pid, str(record.get('name') or pid)))
+    found.sort(reverse=True)
+    return [(pid, name) for _changed, pid, name in found]
+
+
+ASK_AGENT_DESCRIPTION = (
+    "Ask another agent on this computer for its part of your work and get its "
+    "answer back here, by its name: for example ask Story Narrator for a short "
+    "story on the topic. Say what you need and what it needs to know. Use its "
+    "answer in your own work. You may ask the person's own agents and the "
+    "shared ones.")
+
+
+def ask_agent_tool(user_id, prompt_id):
+    """``(ASK_AGENT_TOOL, description, function)`` for core.agent_tools.
+    build_core_tool_closures: agent ``prompt_id``, in a turn for ``user_id``,
+    asks another agent on this node and gets its answer back into the turn.
+
+    Owner 2026-11-29: content agents compose ("everything composable"; the
+    podcast uses Story Narrator).  The other agent's own turn runs as this
+    person on this node's /chat (agent_turn_reply, the core a call turn
+    uses), so /chat REUSEs that agent with what it keeps for this person.
+    Not the A2A executor (dispatch.local_chat_dispatch): it defers while a
+    person's turn runs, which is when an agent asks mid-turn.  Not
+    send_message_to_roles (answers about another person from saved notes)
+    nor delegate_to_specialist (passes work between one session's own
+    seats).  Another person's private agent is never asked, nor named in a
+    refusal.  Each refusal says what to do instead."""
+    person, asker = str(user_id), str(prompt_id)
+
+    def ask_agent(
+            agent: Annotated[str, "the other agent's name, or its id"],
+            request: Annotated[str, "what you ask it for, with what it needs to know"]) -> str:
+        askable = _agents_a_person_may_ask(person, asker)
+        want = str(agent or '').strip().lower()
+        named = [(pid, name) for pid, name in askable
+                 if want and want in (pid, name.strip().lower())]
+        if not named:
+            names = ', '.join(dict.fromkeys(name for _pid, name in askable[:12]))
+            return (f"No agent named {agent!r} that you may ask is on this "
+                    f"computer. Agents you may ask: {names or 'none'}. Ask one "
+                    f"of them by its name, or do this part yourself.")
+        from integrations.google_a2a.dynamic_agent_registry import is_complete_here
+        ready = [(pid, name) for pid, name in named if is_complete_here(pid)]
+        if not ready:
+            return (f"{named[0][1]} is not finished being built on this "
+                    f"computer, so it cannot be asked yet. Do this part yourself.")
+        pid, name = ready[0]
+        with _waiting_lock:
+            if _waiting_on_an_ask.get((person, pid)):
+                return (f"{name} is waiting on your answer already, so asking "
+                        f"it back would never finish. Do this part yourself.")
+            _waiting_on_an_ask[(person, asker)] = (
+                _waiting_on_an_ask.get((person, asker), 0) + 1)
+        # A background turn's ask stays background: its daemon id rides the
+        # ask (steward rule 2026-08-09; review of d89ba714c, F2).  A
+        # person's turn's ask is a person's turn, with its own fresh id.
+        from core.chat_client import DAEMON_PREFIX
+        from core.llm_outbound_logger import turn_request_id
+        asking_id = str(turn_request_id() or '')
+        try:
+            reply = agent_turn_reply(
+                person, pid, request,
+                {'source_kind': 'agent', 'source_id': asker},
+                f"ask_agent: agent {asker} asking agent {pid}",
+                request_id=asking_id if asking_id.startswith(DAEMON_PREFIX) else None)
+        finally:
+            with _waiting_lock:
+                left = _waiting_on_an_ask.get((person, asker), 1) - 1
+                if left > 0:
+                    _waiting_on_an_ask[(person, asker)] = left
+                else:
+                    _waiting_on_an_ask.pop((person, asker), None)
+        if reply is None:
+            return (f"{name} did not answer (its turn failed or this "
+                    f"computer's model was busy). Ask it once more, or do this "
+                    f"part yourself.")
+        return f"{name} answered:\n{reply}"
+
+    return ASK_AGENT_TOOL, ASK_AGENT_DESCRIPTION, ask_agent
 
 
 def _dispatch_to_agent_worker(agent_id: str, prompt: str, context: Dict):

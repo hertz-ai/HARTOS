@@ -1091,7 +1091,9 @@ def test_ft24_a_worker_off_the_gpu_books_no_vram_and_evicts_nobody():
 
     booked, evicted, env = start('cpu')
     assert (booked, evicted) == (0, 0), 'a CPU start booked VRAM or evicted a worker'
-    assert env.get('CUDA_VISIBLE_DEVICES') == '', 'the CPU worker could still see the GPU'
+    # '-1', not '': the empty value does not hide the GPU on Windows
+    # (measured 2026-11-29: a 'cpu' phonetic worker held 1343 MiB).
+    assert env.get('CUDA_VISIBLE_DEVICES') == '-1', 'the CPU worker could still see the GPU'
 
     # No run_mode (every other tool) and 'gpu' start exactly as before.
     for run_mode in (None, 'gpu'):
