@@ -95,6 +95,22 @@ RUNTIME_FILES_SHA256 = {
         'vcruntime140_1.dll': '1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f',
     },
 }
+#: The second reading of each label window, for this model build (rv_36c0 F2):
+#: the library's default segmentation dropped a lone 0.12 to 0.18 s "s" or "m"
+#: in every window.  Measured with phon_bench2.py (12-02) on rv_36c0's
+#: phon_clips, Windows TTS voices David and Zira, not a real child, scoring the
+#: sound's own span: every short sound labelled by at least 2 of 4 windows at
+#: levels 1.0 and 0.3, in both a synthetic and a real quiet room; 0 s of 110 s
+#: of quiet room called speech.  0.05 / 0.04 is the highest onset that keeps all
+#: four.  Replayed with the default reading on the 699 s timeline
+#: (replay_bench.py, ticks_dual_on005.json): 0 s of labelled speech lost, the
+#: closest cut 2.68 s before a first label, 236.9 of 396 s of room sent to
+#: Whisper (52.4 s more than the default alone), 2 room-only finals as before.
+#: min_duration_sec: the runtime reads 0 as "use the library default", so a
+#: true near-zero minimum is a tiny positive value.
+LABEL_SENSITIVE_SEGMENTS = {'onset': 0.05, 'offset': 0.04, 'pad_onset_sec': 0.0,
+                            'pad_offset_sec': 0.0, 'min_gap_sec': 0.0,
+                            'min_duration_sec': 1e-6}
 SAMPLE_RATE = 16000
 #: The open mic's speech labels (design D10): every LABEL_STEP_SECONDS of
 #: audio received, the last LABEL_WINDOW_SECONDS are labelled on their own by
@@ -247,6 +263,15 @@ class _Segment(ctypes.Structure):
                 ('speaker', ctypes.c_int32)]
 
 
+class _SegmentConfig(ctypes.Structure):
+    """How nemo_speech_diar_segments turns frame probabilities into spans
+    (its second argument; none is the library's default)."""
+    _fields_ = [('size', ctypes.c_size_t), ('onset', ctypes.c_float),
+                ('offset', ctypes.c_float), ('pad_onset_sec', ctypes.c_double),
+                ('pad_offset_sec', ctypes.c_double), ('min_gap_sec', ctypes.c_double),
+                ('min_duration_sec', ctypes.c_double)]
+
+
 def _bind(path: Path):
     if hasattr(os, 'add_dll_directory'):
         os.add_dll_directory(str(path.parent))
@@ -279,16 +304,20 @@ def _check(lib, status: int, what: str) -> None:
             what, status, (lib.nemo_speech_asr_last_error() or b'').decode('utf-8', 'replace')))
 
 
-def _segments_of(lib, handle) -> List[Tuple[float, float, int]]:
+def _segments_of(lib, handle, setting: Optional[dict] = None) -> List[Tuple[float, float, int]]:
     """Every stretch of speech a handle holds, as (start_s, end_s, speaker),
-    in order: a stream's so far, or one labelled window's."""
+    in order: a stream's so far, or one labelled window's.  ``setting``: how
+    the frame probabilities already computed are read into spans
+    (_SegmentConfig's fields); none is the library's default."""
+    config = (ctypes.byref(_SegmentConfig(size=ctypes.sizeof(_SegmentConfig), **setting))
+              if setting is not None else None)
     n = ctypes.c_size_t(0)
-    _check(lib, lib.nemo_speech_diar_segments(handle, None, None, 0, ctypes.byref(n)),
+    _check(lib, lib.nemo_speech_diar_segments(handle, config, None, 0, ctypes.byref(n)),
            'segments')
     if not n.value:
         return []
     out = (_Segment * n.value)()
-    _check(lib, lib.nemo_speech_diar_segments(handle, None, out, n.value, ctypes.byref(n)),
+    _check(lib, lib.nemo_speech_diar_segments(handle, config, out, n.value, ctypes.byref(n)),
            'segments')
     return [(s.start_time, s.end_time, int(s.speaker)) for s in out[:n.value]]
 
@@ -646,7 +675,14 @@ def _label(pcm: bytes) -> List[List[float]]:
     [[start_s, end_s], ...] from its first sample, labelled on its own by
     the runtime's stateless offline call with the model _open_native made
     (its left context as there).  No speaker numbers: they restart every
-    window, and nothing reads them yet."""
+    window, and nothing reads them yet.
+
+    The answer is read twice, with the library's default and with
+    LABEL_SENSITIVE_SEGMENTS (the same frame probabilities, no second model
+    call), and its speech is the union of the two (rv_36c0 F2).  So a short
+    sound either reading hears is kept, and a pause can only start after the
+    later of the two ends, never earlier than the default alone (what the
+    union costs: LABEL_SENSITIVE_SEGMENTS)."""
     import numpy as np
     samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype='<i2').astype('float32') / 32768.0
     if not len(samples):
@@ -656,9 +692,17 @@ def _label(pcm: bytes) -> List[List[float]]:
         _model_handle(), samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         len(samples), SAMPLE_RATE, ctypes.byref(handle)), 'label')
     try:
-        return [[round(s, 3), round(e, 3)] for s, e, _k in _segments_of(_lib, handle)]
+        heard = [(s, e) for s, e, _k in _segments_of(_lib, handle)]
+        heard += [(s, e) for s, e, _k in _segments_of(_lib, handle, LABEL_SENSITIVE_SEGMENTS)]
     finally:
         _lib.nemo_speech_diar_stream_close(handle)
+    union = []
+    for s, e in sorted(heard):
+        if union and s <= union[-1][1]:
+            union[-1][1] = max(union[-1][1], e)
+        else:
+            union.append([s, e])
+    return [[round(s, 3), round(e, 3)] for s, e in union]
 
 
 def _synthesize(_model, req: dict) -> dict:

@@ -436,6 +436,108 @@ class TheCeilingCarryAndTheCut(unittest.TestCase):
         self.assertLessEqual(kinds[-1][1], _kept_bound_bytes())
 
 
+class _HearingRuntime:
+    """The runtime's C calls the label op makes, answered like the model: a
+    span per run of voice in the window it was handed.  Read with the library
+    default (no config) it is tuned like the library's callhome setting: a run
+    shorter than ``shortest_s`` is dropped and each span is padded by
+    ``pad_s``.  Read with a segmentation config it keeps every run, unpadded
+    (``sensitive=False``: it answers the default reading either way).
+    ``once``: a short run is labelled by the first window that holds it and by
+    no other."""
+
+    def __init__(self, shortest_s=0.3, pad_s=0.0, sensitive=True, once=False):
+        self.shortest_s, self.pad_s = shortest_s, pad_s
+        self.sensitive, self.once = sensitive, once
+        self.windows, self.answers, self.next = {}, {}, 1
+        self.short_labelled = False
+
+    def nemo_speech_diar_offline_f32(self, model, samples, n, rate, handle_ref):
+        self.windows[self.next] = np.ctypeslib.as_array(samples, shape=(n,)).copy()
+        handle_ref._obj.value = self.next
+        self.next += 1
+        return 0
+
+    def _read(self, x, with_config):
+        loud = (np.abs(x) >= LINE / 32768.0).astype(np.int8)
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], loud, [0]))))
+        length, spans = len(x) / RATE, []
+        for s, e in zip(edges[::2] / RATE, edges[1::2] / RATE):
+            short = e - s < self.shortest_s
+            if not (with_config and self.sensitive):
+                if not short:
+                    spans.append((max(0.0, s - self.pad_s), min(length, e + self.pad_s)))
+            elif not (short and self.once and self.short_labelled):
+                spans.append((s, e))
+                self.short_labelled = self.short_labelled or short
+        return spans
+
+    def nemo_speech_diar_segments(self, handle, config, out, cap, n_ref):
+        key = (handle.value, config is not None)
+        if key not in self.answers:
+            self.answers[key] = self._read(self.windows[handle.value], config is not None)
+        spans = self.answers[key]
+        n_ref._obj.value = len(spans)
+        if out is not None:
+            for i, (s, e) in enumerate(spans[:cap]):
+                out[i].start_time, out[i].end_time, out[i].speaker = s, e, 0
+        return 0
+
+    def nemo_speech_diar_stream_close(self, handle):
+        self.windows.pop(handle.value, None)
+
+    def nemo_speech_asr_last_error(self):
+        return b''
+
+
+class AShortSoundTheDefaultReadingDrops(unittest.TestCase):
+    """rv_36c0 F2, probed on f99df51ef with the real model: a lone 0.14 to
+    0.16 s "s" or "m" was in no window's default reading, so rule 1 cut it
+    and Whisper never heard it.  Through the real label op (_label) on a
+    runtime stand-in; only the transport to the worker is left out."""
+
+    def _serve(self, runtime, messages):
+        decodes = []
+
+        def _speech_in(pcm):
+            return [tuple(span) for span in speaker_turns._label(pcm)]
+
+        with mock.patch.object(speaker_turns, '_lib', runtime), \
+                mock.patch.object(speaker_turns, '_model', 'model'):
+            socket = _serve_labelled(_Mic(messages), _speech_in, _transcriber(decodes))
+        return socket, decodes
+
+    def test_a_short_sound_one_window_labels_is_kept_and_decoded_after_a_pause(self):
+        sound = _audio(0.15, VOICE)
+        socket, decodes = self._serve(
+            _HearingRuntime(once=True),
+            [CONTINUOUS, *_frames(8.0, ROOM), *_frames_of(sound), *_frames(6.0, ROOM)])
+        heard = [(k, d) for k, d in decodes if k != 'interim' and len(_loud(d))]
+        self.assertEqual(len(heard), 1, 'the sound was cut before any decode heard it')
+        kind, data = heard[0]
+        self.assertEqual(kind, 'pause')
+        loud = _loud(data)
+        self.assertEqual(len(loud), len(_loud(sound)))
+        self.assertGreaterEqual(len(data) // 2 - 1 - loud[-1],
+                                int(wt.STREAM_PAUSE_SECONDS * RATE) - 1)
+        self.assertEqual(socket.finals(), [SAID])
+
+    def test_the_union_never_ends_an_utterance_before_the_default_reading_would(self):
+        # The default reading pads a span's end; the sensitive one does not,
+        # so on its own it would start the pause earlier.  The union ends
+        # where the later of the two does.
+        def _room_after_the_voice(runtime):
+            _socket, decodes = self._serve(runtime, [
+                CONTINUOUS, *_frames(8.0, ROOM), *_frames(1.0, VOICE), *_frames(6.0, ROOM)])
+            data = [d for k, d in decodes if k == 'pause' and len(_loud(d))][0]
+            return len(data) // 2 - 1 - _loud(data)[-1]
+
+        default_alone = _room_after_the_voice(_HearingRuntime(pad_s=0.5, sensitive=False))
+        union = _room_after_the_voice(_HearingRuntime(pad_s=0.5))
+        self.assertGreaterEqual(union, default_alone)
+        self.assertGreaterEqual(union, int((0.5 + wt.STREAM_PAUSE_SECONDS) * RATE))
+
+
 class WithoutLabels(unittest.TestCase):
     """No pinned runtime, no files, a test process, or a worker that never
     answers: the stream works as it did before labels."""

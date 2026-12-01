@@ -113,6 +113,38 @@ class _OfflineLib:
         return b''
 
 
+def _near(value, tolerance=1e-6):
+    """A float32 field read back as a Python float."""
+    class _Near:
+        def __eq__(self, other):
+            return abs(other - value) <= tolerance
+
+        def __repr__(self):
+            return '~%r' % value
+    return _Near()
+
+
+class _TwoReadingsLib(_OfflineLib):
+    """A runtime whose segments answer depends on the setting it is read
+    with: the library default (None) or a segmentation config."""
+
+    def __init__(self, default, sensitive):
+        super().__init__(default)
+        self.default, self.sensitive = default, sensitive
+        self.readings = []
+
+    def nemo_speech_diar_segments(self, handle, config, out, cap, n_ref):
+        if config is None:
+            self.readings.append(None)
+            self.segments = self.default
+        else:
+            c = config._obj
+            self.readings.append((c.onset, c.offset, c.pad_onset_sec, c.pad_offset_sec,
+                                  c.min_gap_sec, c.min_duration_sec))
+            self.segments = self.sensitive
+        return super().nemo_speech_diar_segments(handle, config, out, cap, n_ref)
+
+
 class TheWorkerLabelsOneWindowOnItsOwn(unittest.TestCase):
 
     def test_the_offline_call_labels_the_window_and_its_handle_is_closed(self):
@@ -136,6 +168,39 @@ class TheWorkerLabelsOneWindowOnItsOwn(unittest.TestCase):
                 'op': 'label', 'pcm': base64.b64encode(PCM).decode('ascii')})
         self.assertEqual(out, {'speech': []})
         self.assertEqual(lib.closed, [77])
+
+    def test_a_window_is_read_twice_and_its_spans_are_the_union(self):
+        # rv_36c0 F2: the library's default segmentation dropped a lone
+        # 0.12-0.18 s "s" or "m" in every window over it.  The same answer is
+        # read again with the sensitive setting, and either reading's speech
+        # is speech.
+        lib = _TwoReadingsLib(default=[(1.0, 2.5, 0)],
+                              sensitive=[(1.1, 2.6, 0), (3.0, 3.15, 1)])
+        with mock.patch.object(speaker_turns, '_lib', lib), \
+                mock.patch.object(speaker_turns, '_model', 'model'):
+            out = speaker_turns._synthesize(True, {
+                'op': 'label', 'pcm': base64.b64encode(PCM).decode('ascii')})
+        self.assertEqual(out, {'speech': [[1.0, 2.6], [3.0, 3.15]]})
+        self.assertEqual(len(lib.offline), 1, 'one model call per window')
+        self.assertIn(None, lib.readings, 'the library default was not read')
+        sensitive = [r for r in lib.readings if r is not None]
+        self.assertTrue(sensitive, 'the sensitive setting was not read')
+        want = speaker_turns.LABEL_SENSITIVE_SEGMENTS
+        self.assertEqual(sensitive[0], tuple(_near(want[k]) for k in (
+            'onset', 'offset', 'pad_onset_sec', 'pad_offset_sec', 'min_gap_sec',
+            'min_duration_sec')))
+        # The runtime reads a 0 minimum duration as its own default (which
+        # dropped the short sounds), so the minimum asked for is above 0.
+        self.assertGreater(sensitive[0][5], 0.0)
+        self.assertEqual(lib.closed, [77])
+
+    def test_the_stream_route_keeps_the_library_default(self):
+        # The 8-speaker route (Stream, turns_in) reads as before.
+        lib = _TwoReadingsLib(default=[(1.0, 2.5, 0)], sensitive=[(3.0, 3.15, 1)])
+        stream = speaker_turns.Stream.__new__(speaker_turns.Stream)
+        stream._lib, stream._handle = lib, ctypes.c_void_p(77)
+        self.assertEqual(stream.segments(), [(1.0, 2.5, 0)])
+        self.assertEqual(set(lib.readings), {None})
 
     def test_the_binding_declares_the_offline_call(self):
         # The argument types the window bench used (window_bench.py 12-01).
