@@ -478,6 +478,60 @@ def _test_process() -> bool:
         return False
 
 
+#: The pin checks' last answer in this process, with the size and mtime of
+#: every file they read.  They hash about 140 MB of runtime and weights (0.33
+#: to 0.44 CPU-seconds warm, 3.7 s cold, review rv_f99d F3), so they run again
+#: only when one of those files changed.
+_pins_seen = {}
+_pins_lock = threading.Lock()
+
+
+def _pinned_files_stamp() -> tuple:
+    """(path, size, mtime) of every file the pin checks read: each file in
+    the runtime's folder, and the weights."""
+    lib = _library_path()
+    files = sorted(f for f in lib.parent.iterdir() if f.is_file()) if lib is not None else []
+    stamp = []
+    for f in files + [model_path()]:
+        try:
+            st = f.stat()
+            stamp.append((str(f), st.st_size, st.st_mtime_ns))
+        except OSError:
+            stamp.append((str(f), None, None))
+    return tuple(stamp)
+
+
+def _on_an_event_loop() -> bool:
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _pins_hold() -> bool:
+    """runtime_is_the_pinned_one() and the weights' _verified(), answered
+    from what was kept while no file changed.  Never hashed on a thread that
+    runs an event loop (a stream's reader would stop reading): there only a
+    kept answer is given, and otherwise no."""
+    stamp = _pinned_files_stamp()
+    with _pins_lock:
+        if _pins_seen.get('files') == stamp:
+            return _pins_seen['ok']
+    if _on_an_event_loop():
+        logger.warning('speaker turns: the pin checks were asked on an event loop and '
+                       'nothing is kept; not hashed there, so no labels for this stream')
+        return False
+    ok = bool(runtime_is_the_pinned_one() and SpeakerTurnsLoader()._verified())
+    # Kept only when no file changed while it was hashed (_verified removes
+    # weights that are not the pinned file; the next check sees that).
+    if _pinned_files_stamp() == stamp:
+        with _pins_lock:
+            _pins_seen['files'], _pins_seen['ok'] = stamp, ok
+    return ok
+
+
 def labels_ready() -> bool:
     """Once per open-mic stream (the STT stream handler, off its event loop):
     may this stream ask speech_in for labels?
@@ -489,10 +543,11 @@ def labels_ready() -> bool:
     when the runtime or the weights on disk are not the pinned ones.  Those
     are the checks the worker's own start makes (_open_native), so a stream
     whose worker could not start never asks, and no worker is started again
-    and again for it (design D10 v3, MUST 5)."""
+    and again for it (design D10 v3, MUST 5).  They are hashed once per
+    process and again only when a file changed (_pins_hold)."""
     if _test_process() or runtime_asset() is None:
         return False
-    return bool(ready() and runtime_is_the_pinned_one() and SpeakerTurnsLoader()._verified())
+    return bool(ready() and _pins_hold())
 
 
 def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
@@ -501,8 +556,9 @@ def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
     the model heard nobody, None when there is no answer.  None in a test
     process, when the worker could not start (its start refuses a runtime
     or weights that are not the pinned ones), on an error, and when no
-    answer came within the worker's request time (one label step).  The
-    caller then goes on as if there were no labels.
+    answer came within the worker's request time.  The caller then goes on
+    as if there were no labels.  An answer later than one label step is the
+    caller's to count late; the worker is never restarted for being slow.
 
     For the app's process: the window goes to the speaker-turns worker, a
     process of its own (_worker); nothing native is opened here."""
@@ -657,12 +713,15 @@ def _worker():
             vram_budget=TURNS_MODEL_ID,
             output_subdir=TURNS_MODEL_ID,   # not used: turns are answered, not written
             engine='nemotron-3-diarization',
-            # A label answers within one step of the open mic (0.16 s per
-            # window, worst 0.34 s, replay_bench.py 12-01); later, it is of no
-            # use to the stream, which goes on as if there were no labels.
-            request_timeout=LABEL_STEP_SECONDS,
-            # Set before the worker imports anything, so its numeric pool is
-            # sized from it; an operator's own value wins.
+            # The worker's normal request time.  A label takes 0.16 s (worst
+            # 0.34 s, replay_bench.py 12-01); one later than a step is counted
+            # late by the stream, which goes on as without labels meanwhile and
+            # keeps the answer when it comes.  A request that runs out of its
+            # time has its worker killed and started again, model and all, so
+            # one step was too short a time (review rv_f99d F2).
+            #
+            # env: set before the worker imports anything, so its numeric pool
+            # is sized from it; an operator's own value wins.
             env={var: os.environ.get(var, value) for var, value in _LABEL_WORKER_ENV.items()},
         )
     return _tool

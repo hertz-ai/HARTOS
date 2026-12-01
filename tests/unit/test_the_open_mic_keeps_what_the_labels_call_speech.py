@@ -120,12 +120,12 @@ class _Mic(_Socket):
         return _gen()
 
 
-def _serve_labelled(socket, speech_in, transcribe, ready=True, asked=None):
+def _serve_labelled(socket, speech_in, transcribe, ready=True, asked=None, check=None):
     def _ready():
         if asked is not None:
             asked.append(1)
         return ready
-    with mock.patch.object(speaker_turns, 'labels_ready', _ready, create=True), \
+    with mock.patch.object(speaker_turns, 'labels_ready', check or _ready, create=True), \
             mock.patch.object(speaker_turns, 'speech_in', speech_in, create=True), \
             mock.patch.object(wt, '_transcribe_buffer', transcribe), \
             mock.patch.object(wt, '_maybe_ingest_audio_sensor'):
@@ -147,11 +147,14 @@ def _kept_bound_bytes():
 
 class TheRoomIsNeverDecoded(unittest.TestCase):
 
-    def test_ninety_seconds_of_room_give_no_decode_and_no_flush(self):
+    def test_ninety_seconds_of_room_give_no_flush_and_one_decode_of_the_first_second(self):
+        # The one decode is the stream's first second, never cut (every
+        # window over it starts at the stream's first sample): at most 1 s
+        # of room per connection, which Whisper finds no words in.
         decodes, asked = [], []
         socket = _serve_labelled(_Mic([CONTINUOUS, *_frames(90.0, ROOM)]), _labeller(),
                                  _transcriber(decodes), asked=asked)
-        self.assertEqual([k for k, _ in decodes], [])
+        self.assertEqual([(k, len(d)) for k, d in decodes], [('pause', 2 * RATE)])
         self.assertEqual(socket.sent, [])
         self.assertEqual(len(asked), 1, 'the check runs once per stream')
 
@@ -159,8 +162,8 @@ class TheRoomIsNeverDecoded(unittest.TestCase):
         decodes = []
         _serve_labelled(_Mic([CONTINUOUS, *_frames(90.0, ROOM), FINAL]), _labeller(),
                         _transcriber(decodes))
-        self.assertEqual([k for k, _ in decodes], ['client'])
-        self.assertLessEqual(len(decodes[0][1]), _kept_bound_bytes())
+        self.assertEqual([k for k, _ in decodes], ['pause', 'client'])
+        self.assertLessEqual(len(decodes[-1][1]), _kept_bound_bytes())
 
     def test_a_push_to_talk_stream_asks_for_no_labels(self):
         decodes, asked, windows = [], [], []
@@ -180,15 +183,17 @@ class SpeechThenALabelledPause(unittest.TestCase):
         self.assertEqual(socket.finals(), [SAID])
         self.assertEqual(socket.ends(), [])
         finals = [d for k, d in decodes if k != 'interim']
-        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause'])
-        loud = _loud(finals[0])
+        # The stream's first second on its own (at the first cut), then the speech.
+        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause', 'pause'])
+        self.assertEqual(finals[0], _audio(1.0, ROOM))
+        loud = _loud(finals[-1])
         self.assertEqual(len(loud), int(2.0 * RATE), 'the speech was cut')
         self.assertLess(loud[0], int(20.0 * RATE), 'the 20 s of room in front was never cut')
         # Room in front of the speech: nothing younger than one window and one
         # step is cut, so at least one window of it is kept (design v3 MUST 2).
         self.assertGreaterEqual(loud[0], int(_seconds('LABEL_WINDOW_SECONDS') * RATE))
         # And the pause that ended it.
-        self.assertGreaterEqual(len(finals[0]) // 2 - 1 - loud[-1],
+        self.assertGreaterEqual(len(finals[-1]) // 2 - 1 - loud[-1],
                                 int(wt.STREAM_PAUSE_SECONDS * RATE) - 1)
 
 
@@ -241,18 +246,79 @@ class WindowsEndOnTheSecond(unittest.TestCase):
 
 class TheFirstSecond(unittest.TestCase):
 
-    def test_the_streams_first_second_is_never_cut(self):
+    def test_the_streams_first_second_is_never_cut_and_is_decoded_on_its_own(self):
+        # At the first cut it goes to Whisper as an utterance of its own
+        # (rv_f99d F1): waiting for its buffer's final could be forever.
         first = _audio(1.0, 150)            # under the voice line, but not the room
         rest = _audio(30.0, ROOM)
         decodes = []
-        _serve_labelled(_Mic([CONTINUOUS, *_frames_of(first), *_frames_of(rest), FINAL]),
-                        _labeller(), _transcriber(decodes))
-        self.assertEqual([k for k, _ in decodes], ['client'])
-        data = decodes[0][1]
-        self.assertLess(len(data), len(first) + len(rest), 'nothing was cut')
-        self.assertEqual(data[:len(first)], first, 'the first second was cut')
-        # What follows it is the newest audio, whole: the cut left no gap.
-        self.assertEqual(data[len(first):], (first + rest)[-(len(data) - len(first)):])
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames_of(first), *_frames_of(rest), FINAL]),
+            _labeller(), _transcriber(decodes))
+        self.assertEqual([k for k, _ in decodes], ['pause', 'client'])
+        self.assertEqual(decodes[0][1], first, 'the first second was cut or not decoded')
+        self.assertEqual(socket.sent, [], 'a decode with no words did not end silently')
+        data = decodes[1][1]
+        self.assertLess(len(data), len(rest), 'nothing was cut')
+        # What the page's end decodes is the newest audio, whole: no gap.
+        self.assertEqual(data, (first + rest)[-len(data):])
+
+
+class SpeechAtTheStreamsFirstSample(unittest.TestCase):
+    """rv_f99d F1, probed on f99df51ef: 0.6 s of voice at sample 0 that the
+    labels missed was never decoded (9,600 samples), because the first
+    second waited for a final that a quiet open mic never gives."""
+
+    def test_a_word_the_labels_miss_at_sample_zero_is_decoded_as_a_final(self):
+        def _misses_the_streams_start(x, spans):
+            # Every window over the stream's first sample starts on it (the
+            # old 10-of-36 miss), and here every one of them misses it.
+            return [] if abs(int(x[0])) >= LINE else spans
+
+        voice = _audio(0.6, VOICE)
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames_of(voice), *_frames(15.0, ROOM)]),
+            _labeller(answer=_misses_the_streams_start), _transcriber(decodes))
+        self.assertEqual(socket.finals(), [SAID])
+        finals = [d for k, d in decodes if k != 'interim']
+        self.assertEqual(sum(len(_loud(d)) for d in finals), len(_loud(voice)))
+
+    def test_speech_from_sample_zero_past_the_first_second_loses_nothing(self):
+        # Missed where a window starts on the stream's first sample,
+        # labelled from 1.0 s on, by those windows and the ones after.
+        head, tail = _audio(1.0, 2500), _audio(0.5, VOICE)
+
+        def _from_one_second(x, spans):
+            if abs(int(x[0])) == 2500:
+                return [(max(s, 1.0), e) for s, e in spans if e > 1.0]
+            return spans
+
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames_of(head + tail), *_frames(12.0, ROOM)]),
+            _labeller(answer=_from_one_second), _transcriber(decodes))
+        self.assertEqual(socket.finals(), [SAID])
+        finals = [d for k, d in decodes if k != 'interim']
+        self.assertEqual(sum(len(_loud(d)) for d in finals), len(_loud(head + tail)))
+
+
+class TheCheckRunsOffTheReadingThread(unittest.TestCase):
+
+    def test_the_once_per_stream_check_never_runs_on_the_loop(self):
+        # rv_f99d F3: the check hashes the runtime and the weights; on the
+        # loop it would stop the stream reading frames.
+        ran_on, reader = [], []
+
+        def _check():
+            ran_on.append(threading.get_ident())
+            return False
+
+        _serve_labelled(_Mic([CONTINUOUS, *_frames(2.0, ROOM)],
+                             after={0: lambda: reader.append(threading.get_ident())}),
+                        _labeller(), _transcriber([]), check=_check)
+        self.assertEqual(len(ran_on), 1)
+        self.assertNotEqual(ran_on[0], reader[0])
 
 
 class ALateAnswer(unittest.TestCase):
@@ -306,6 +372,8 @@ class ASlowLabel(unittest.TestCase):
         self.assertTrue(seen, 'no label was asked')
         before, after = seen[0]
         self.assertGreaterEqual(after - before, 5, 'the reader stopped while a label ran')
+        # Counted late, not the end of the labels: they go on after it.
+        self.assertGreater(len(calls), 4, 'no label was asked after the slow one')
 
 
 class WordsShownForRoomEndOnThePage(unittest.TestCase):

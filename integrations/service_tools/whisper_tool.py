@@ -1714,7 +1714,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
 # real-room timeline (window_bench.py): child 20/20, soft 20/20,
 # slow+fan+quiet 48/48 found; 2.9 s of 396 s of room called speech; 0.34
 # CPU-seconds per audio second on one thread.  The stream's first second has
-# no window with audio in front of it, so it is never cut.
+# no window with audio in front of it, so it is never cut: it is decoded as an
+# utterance of its own.
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
@@ -2713,10 +2714,6 @@ async def _stt_stream_handler(websocket):
     # front of the open buffer, so no label rule acts (the buffer's start is
     # computed from its length).
     flush_task = None
-    # The stream's first second, taken out of the buffer when its head is
-    # first cut and put back in front of it at its final: it is never cut
-    # (_SpeechLabels.silent_until), and Whisper decides what it holds.
-    first_second = b''
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -2740,11 +2737,7 @@ async def _stt_stream_handler(websocket):
         # ``kind``: how the utterance ended ('client': the page ended it;
         # 'pause': the model's words stopped; 'flush': the buffer reached its
         # most), carried to the decode's log line.
-        nonlocal final_task, first_second
-        if first_second:
-            # As carried audio: a 'flush' never carries it again.
-            _carry_in_front(buf, first_second)
-            first_second = b''
+        nonlocal final_task
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
@@ -2798,7 +2791,6 @@ async def _stt_stream_handler(websocket):
                         _drop_utterance()
                         audio_buffer = io.BytesIO()
                         last_transcribe_size = 0
-                        first_second = b''      # dropped with the utterance it was in
                         continue
                     if ctrl.get('control') == 'final':
                         # The page ended the utterance: everything it sent is decoded,
@@ -2920,8 +2912,20 @@ async def _stt_stream_handler(websocket):
                             cut_to, _short = labels.silent_until(head, received)
                             if cut_to > head:
                                 if head < labels.step:
-                                    first_second = audio_buffer.getvalue()[:labels.step - head]
-                                if shown['words_for'] == shown['utterance']:
+                                    # The stream's first second is never cut:
+                                    # it goes to Whisper now as an utterance of
+                                    # its own, through the same final path and
+                                    # after what is still decoding.  Whisper
+                                    # decides what it holds; a decode with no
+                                    # words ends silently, as any final does,
+                                    # and words shown for this utterance end
+                                    # with it.  Kept for this buffer's own
+                                    # final, it waited for one a quiet open
+                                    # mic never gives (rv_f99d F1: a 0.6 s word
+                                    # at sample 0 was never decoded).
+                                    _finalize(io.BytesIO(
+                                        audio_buffer.getvalue()[:labels.step - head]), 'pause')
+                                elif shown['words_for'] == shown['utterance']:
                                     # Words were shown for it: they come off the page.
                                     _drop_utterance()
                                 _cut_head(audio_buffer, cut_to - head)

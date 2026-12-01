@@ -192,10 +192,43 @@ class TheWorkerRunsOnOneQuietThread(unittest.TestCase):
         _tool, spawned = self._spawn({'OMP_NUM_THREADS': '3'})
         self.assertEqual(spawned['env']['OMP_NUM_THREADS'], '3')
 
-    def test_a_label_waits_no_longer_than_one_step(self):
+    def test_a_label_gets_the_workers_normal_request_time(self):
+        # rv_f99d F2: one step was the whole request time, and a request that
+        # runs out of it has its worker killed and started again, model and
+        # all.  The stream copes with a late answer by itself.
+        import inspect
+        normal = inspect.signature(gw.ToolWorker.__init__).parameters['request_timeout'].default
         tool, spawned = self._spawn({})
-        self.assertEqual(tool.request_timeout, speaker_turns.LABEL_STEP_SECONDS)
-        self.assertEqual(spawned['request_timeout'], speaker_turns.LABEL_STEP_SECONDS)
+        self.assertEqual(tool.request_timeout, normal)
+        self.assertEqual(spawned['request_timeout'], normal)
+
+
+ECHO_MODULE = 'integrations.service_tools._test_echo_worker'
+
+
+class ASlowLabelKeepsItsWorker(unittest.TestCase):
+    """Through a real worker process: the speaker-turns worker's own
+    settings, with the test echo module standing in for the native one."""
+
+    def test_a_label_slower_than_one_step_does_not_restart_the_worker(self):
+        events = []
+        with mock.patch.object(speaker_turns, '_tool', None):
+            tool = speaker_turns._worker()
+            tool.tool_module = ECHO_MODULE
+            tool.add_observer(lambda name, event: events.append(event))
+            try:
+                with mock.patch.object(tool, '_allocate_vram', return_value=True), \
+                        mock.patch.object(tool, '_ensure_vram_headroom'):
+                    slow_s = 1.5 * speaker_turns.LABEL_STEP_SECONDS
+                    slow = tool.call({'op': 'sleep', 'sleep_s': slow_s})
+                    after = tool.call({'op': 'echo'})
+            finally:
+                tool.stop()
+        self.assertNotIn('error', slow)
+        self.assertEqual(slow.get('slept'), slow_s)
+        self.assertNotIn('error', after)
+        self.assertEqual(events.count('spawned'), 1, events)
+        self.assertNotIn('crashed', events)
 
 
 class AToolWorkersEnvGoesToItsProcess(unittest.TestCase):
@@ -228,6 +261,8 @@ class TheOncePerStreamCheck(unittest.TestCase):
                verified=True):
         called = []
         with mock.patch('core.platform_paths.under_test', lambda: test_process), \
+                mock.patch.object(speaker_turns, '_pins_seen', {}, create=True), \
+                mock.patch.object(speaker_turns, '_pinned_files_stamp', lambda: (), create=True), \
                 mock.patch.object(speaker_turns, 'runtime_asset', lambda: asset), \
                 mock.patch.object(speaker_turns, 'ready',
                                   lambda: called.append('ready') or ready), \
@@ -254,6 +289,85 @@ class TheOncePerStreamCheck(unittest.TestCase):
         ok, called = self._check()
         self.assertTrue(ok)
         self.assertEqual(called, ['ready', 'pinned', 'verified'])
+
+
+class ThePinChecksRunOncePerFileState(unittest.TestCase):
+    """rv_f99d F3: each new stream hashed about 140 MB of runtime and weights
+    (0.33-0.44 CPU-s warm, 3.7 s cold).  The answer is kept for the process
+    and the files are hashed again only when one's size or mtime changes."""
+
+    ASSET = 'nemo-speech-0.3.0-windows-x86_64-cpu.zip'
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        folder = Path(tempfile.mkdtemp())
+        self.lib = folder / 'runtime' / 'lib.dll'
+        self.lib.parent.mkdir()
+        self.lib.write_bytes(b'library')
+        self.weights = folder / 'weights.gguf'
+        self.weights.write_bytes(b'weights')
+        # Cleanups run last-added first: the files, then their folders
+        # (shutil.rmtree is not used: this venv's copy fails on Windows).
+        self.addCleanup(folder.rmdir)
+        self.addCleanup(self.lib.parent.rmdir)
+        self.addCleanup(lambda: [p.unlink() for p in (self.lib, self.weights) if p.exists()])
+        self.hashed = []
+        self.pinned = True
+        for p in (
+                mock.patch('core.platform_paths.under_test', lambda: False),
+                mock.patch.object(speaker_turns, 'runtime_asset', lambda: self.ASSET),
+                mock.patch.object(speaker_turns, 'ready', lambda: True),
+                mock.patch.object(speaker_turns, '_library_path', lambda: self.lib),
+                mock.patch.object(speaker_turns, 'model_path', lambda: self.weights),
+                mock.patch.object(speaker_turns, 'runtime_is_the_pinned_one',
+                                  lambda: self.hashed.append('runtime') or self.pinned),
+                mock.patch.object(speaker_turns.SpeakerTurnsLoader, '_verified',
+                                  lambda loader: self.hashed.append('weights') or True),
+                # Nothing remembered from another test.
+                mock.patch.object(speaker_turns, '_pins_seen', {}, create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _touch(self, path, seconds):
+        st = path.stat()
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + int(seconds * 1e9)))
+
+    def test_two_streams_hash_once(self):
+        self.assertTrue(speaker_turns.labels_ready())
+        self.assertTrue(speaker_turns.labels_ready())
+        self.assertEqual(self.hashed, ['runtime', 'weights'])
+
+    def test_a_changed_mtime_hashes_again(self):
+        speaker_turns.labels_ready()
+        self._touch(self.weights, 1)
+        speaker_turns.labels_ready()
+        self.assertEqual(len(self.hashed), 4)
+        self._touch(self.lib, 2)
+        speaker_turns.labels_ready()
+        self.assertEqual(len(self.hashed), 6)
+
+    def test_a_no_is_kept_too_until_a_file_changes(self):
+        self.pinned = False
+        self.assertFalse(speaker_turns.labels_ready())
+        self.assertFalse(speaker_turns.labels_ready())
+        self.assertEqual(self.hashed, ['runtime'])
+        self.pinned = True
+        self._touch(self.lib, 1)
+        self.assertTrue(speaker_turns.labels_ready())
+
+    def test_an_event_loop_thread_never_hashes(self):
+        import asyncio
+
+        async def _on_the_loop():
+            return speaker_turns.labels_ready()
+
+        self.assertFalse(asyncio.run(_on_the_loop()))
+        self.assertEqual(self.hashed, [])
+        # An answer already kept is given there without hashing.
+        self.assertTrue(speaker_turns.labels_ready())
+        self.assertTrue(asyncio.run(_on_the_loop()))
+        self.assertEqual(self.hashed, ['runtime', 'weights'])
 
 
 class ReadyAsksSetupOnlyWhereARuntimeIsPinned(unittest.TestCase):
