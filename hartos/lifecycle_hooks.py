@@ -3266,6 +3266,50 @@ def _open_card_question(messages, action_id, answers=()):
     return None
 
 
+def step_open_card(user_prompt: str, action_id: int):
+    """(message index, ask id) of the newest consent card ``action_id``'s
+    window put to its person that is still open, or None.  Open is read live
+    from the one ask store (person_ask.ask_state, read-only): a card that can
+    no longer be answered (dismissed, expired, not found) holds nothing.  A
+    card whose result or the step's recorded answers hold an answer closes it
+    and every card before it, as _open_card_question reads it.  The card's
+    own words are not needed: the ask is what is open.
+
+    Owner 2026-12-01 09:51 IST: "a blocking question gets asked via consent
+    card while a non conversation blocking question gets asked in the flow
+    of conversation"; so a card is the one thing that holds a step for its
+    person (_verdict_the_question_holds), never a chat send that asked."""
+    group_chat = get_registered_groupchat(user_prompt)
+    if group_chat is None:
+        return None
+    messages = list(getattr(group_chat, 'messages', None) or [])
+    names = tool_call_names([messages])
+    answered = {str(request)[len(CARD_ANSWER_KEY):]
+                for _words, request in (_answer_and_request(a) for a in
+                                        recorded_answer_requests(user_prompt, action_id))
+                if str(request or '').startswith(CARD_ANSWER_KEY)}
+    from integrations.agent_engine.person_ask import ask_state
+    user_id = str(user_prompt).rsplit('_', 1)[0]
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if not isinstance(msg, dict) or msg.get('role') != 'tool':
+            continue
+        if latest_dispatch_before(messages, index + 1) != action_id:
+            break
+        for _call_id, name, body in _tool_results(msg, names):
+            if name != ASK_PERSON_TOOL:
+                continue
+            ask_id, answer = card_answer(body)
+            if answer is not None or (ask_id and ask_id in answered):
+                return None
+            if not ask_id:
+                continue        # a refused card reached nobody
+            state = ask_state(ask_id, user_id) or {}
+            if str(state.get('status') or '').strip().lower() == 'open':
+                return index, ask_id
+    return None
+
+
 def _card_words(messages, call_id) -> str:
     """The words the agent put on card ``call_id`` (its ask_person call's
     component): the title, then the description; '' when unreadable."""
@@ -3424,6 +3468,17 @@ def verdict_waits_on_person(verdict) -> bool:
             or autonomy_needs_user(verdict.get('can_perform_without_user_input')))
 
 
+def verdict_owes_person_nothing(verdict) -> bool:
+    """This run's verdict says the step is done and needs nothing from the
+    person: status 'completed' (or 'success') with an explicit 'yes' for
+    can_perform_without_user_input (action_is_autonomous).  A missing value
+    is neither this nor verdict_waits_on_person.  Read by send_is_ask."""
+    if not isinstance(verdict, dict):
+        return False
+    return (str(verdict.get('status') or '').strip().lower() in ('completed', 'success')
+            and action_is_autonomous(verdict.get('can_perform_without_user_input')))
+
+
 def send_is_ask(messages, call_id, verdict=None) -> bool:
     """THE ONE RULE for whether a send asked the person something, read by
     every reader of a send (the gate's _work_results, user_output_receipt,
@@ -3437,7 +3492,22 @@ def send_is_ask(messages, call_id, verdict=None) -> bool:
     A send is an ask unless it declared expects_reply=false, and a declared
     delivery is an ask too when this run's verdict says the step waits on the
     person.  Undeclared counts as an ask: the fail-safe is a person
-    answering "ok", never a step closed on its own question."""
+    answering "ok", never a step closed on its own question.
+
+    No send is an ask when this run's verdict says the step is completed
+    and needs nothing from the person (an explicit 'yes', action_is_autonomous):
+    whether the step's question must be answered is the verifier's call
+    (owner 2026-12-01 09:51 IST, superseding the 476bbd5d8 rule: "it's the
+    verifiers job to mark as complete or not nothing deterministic can
+    enforce it ... a non conversation blocking question gets asked in the
+    flow of conversation like what would you like to do next").  A blocking
+    question goes on a consent card, which holds the verdict itself
+    (_verdict_the_question_holds).  Live 2026-12-01 02:48-03:01 IST, the
+    Einstein agent on build #18: every answer ended "What would you like to
+    explore next?", the verifier said completed + yes each time, and the
+    step never completed."""
+    if verdict_owes_person_nothing(verdict):
+        return False
     return (send_expects_reply(messages, call_id) is not False
             or verdict_waits_on_person(verdict))
 
@@ -4158,7 +4228,7 @@ def _tools_this_action_names(user_prompt: str, action_id: int):
 
 def _receipt_is_real_work(user_prompt: str, action_id: int, messages,
                           message: dict, steers_spent=False,
-                          came_back=None) -> bool:
+                          came_back=None, verdict=None) -> bool:
     """Whether a role='tool' receipt shows the action's work being done.
 
     Four things a tool message can carry that are not that work:
@@ -4196,6 +4266,8 @@ def _receipt_is_real_work(user_prompt: str, action_id: int, messages,
     reads it; ``steers_spent`` is the committing pipeline's own budget
     (choice_member_came_back_empty).  ``came_back``: what came back, built
     once by a caller that judges many receipts (derive_completion_evidence).
+    ``verdict``: this run's verdict, which decides whether a send that asked
+    is an ask (send_is_ask).
     """
     action_text, named = _tools_this_action_names(user_prompt, action_id)
     if came_back is None:
@@ -4204,7 +4276,7 @@ def _receipt_is_real_work(user_prompt: str, action_id: int, messages,
             action_id))
     return any(True for _ in _work_results(
         message, tool_call_names([messages]), action_text, named, messages,
-        came_back=came_back, steers_spent=steers_spent))
+        came_back=came_back, steers_spent=steers_spent, verdict=verdict))
 
 
 def _tool_results(message: dict, names: Dict[str, str]):
@@ -4229,12 +4301,12 @@ def _tool_results(message: dict, names: Dict[str, str]):
 
 def _work_results(message: dict, names: Dict[str, str], action_text: str,
                   named, messages=None, skip_calls=(), came_back=None,
-                  steers_spent=False):
+                  steers_spent=False, verdict=None):
     """The tool name of each result in a role='tool' ``message`` that is the
     action's work, by _receipt_is_real_work's rule (its docstring gives the
     four exclusions), and never a send that asked the person something
-    (send_is_ask, read in ``messages``, the message's list): a question is
-    not the action done, whatever the verifier wrote.  None for a result
+    (send_is_ask, read in ``messages``, the message's list, with this run's
+    ``verdict``: a verifier's completed + yes makes no send an ask).  None for a result
     whose function cannot be resolved, which only an action naming no tool
     accepts.  ``names`` is tool_call_names of the message's list;
     ``action_text`` and ``named`` are _tools_this_action_names of the
@@ -4263,7 +4335,7 @@ def _work_results(message: dict, names: Dict[str, str], action_text: str,
                 or choice_member_came_back_empty(
                     action_text, named, name, body, came_back, steers_spent)):
             continue
-        if name == SEND_TOOL and (send_is_ask(messages, call_id)
+        if name == SEND_TOOL and (send_is_ask(messages, call_id, verdict)
                                   or delivered_text(messages, call_id, body) is None):
             # An ask is not the action done; a send that reached nobody, or
             # carried no written work, is no work at all (delivered_text).
@@ -4345,7 +4417,7 @@ def _verifier_completion_has_conversation_evidence(
         return (message.get('role') == 'tool'
                 and _receipt_is_real_work(user_prompt, action_id, messages,
                                           message, steers_spent=steers_spent,
-                                          came_back=came_back))
+                                          came_back=came_back, verdict=json_obj))
     # A written answer is only ever cited from the group log, and is the work
     # only of an action that names no tool: "I will read the error log file
     # and share what I find" was accepted as the read itself (#147).
@@ -4673,7 +4745,8 @@ def _derive_written_answer(user_prompt: str, action_id: int,
 
 
 def user_output_receipt(user_prompt: str, action_id: int, group_chat,
-                        seen=(), waits_on_person=False) -> Optional[dict]:
+                        seen=(), waits_on_person=False,
+                        verdict=None) -> Optional[dict]:
     """The send that delivered a no-tool action's output to the person, as
     evidence, or None.  The one rule both projectors read after their
     written-answer miss (derive_completion_evidence for CREATE,
@@ -4710,6 +4783,10 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
     refuses a send for an action that names a tool (_receipt_is_real_work),
     whose receipt is that tool's work; both callers reach this only for an
     action that names none.  Never raises: it sits on the verdict path.
+
+    ``verdict``: this run's verdict, when the caller holds one (CREATE's
+    completion owner): a verifier's completed + yes makes a send that asked
+    the step's output (send_is_ask), here and at the gate.
     """
     try:
         if waits_on_person:
@@ -4732,14 +4809,15 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
                 for call_id, name, body in _tool_results(msg, names):
                     body = str(body or '')
                     if (name != SEND_TOOL
-                            or send_is_ask(msgs, call_id)
+                            or send_is_ask(msgs, call_id, verdict)
                             or call_id in seen
                             or delivered_text(msgs, call_id, body) is None):
                         continue
                     candidate = {**(source or {}), 'message_index': index,
                                  'kind': 'tool_receipt'}
                     if _verifier_completion_has_conversation_evidence(
-                            user_prompt, action_id, {'evidence': candidate}):
+                            user_prompt, action_id,
+                            {**(verdict or {}), 'evidence': candidate}):
                         logger.info(
                             "[COMPLETION-RECEIPT] action %s in %s: no written "
                             "answer; the send that delivered its output (call "
@@ -4761,7 +4839,8 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
 
 def derive_completion_evidence(user_prompt: str, action_id: int,
                                waits_on_person=False,
-                               steers_spent=False, flow=None) -> Optional[dict]:
+                               steers_spent=False, flow=None,
+                               verdict=None) -> Optional[dict]:
     """The action's own tool receipt, found by the pipeline.
 
     A completion has to cite a result from this action's dispatch window
@@ -4796,6 +4875,10 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
 
     ``flow`` is the flow the step runs in; only that flow's recorded answers
     can stand as its receipt (recorded_reply_evidence).
+
+    ``verdict``: this run's verdict (the completion owner's, settled).  Every
+    candidate faces the gate with it, so a verifier's completed + yes makes
+    a send that asked the step's output (send_is_ask, owner 12-01 09:51).
     """
     try:
         group_chat = get_registered_groupchat(user_prompt)
@@ -4807,12 +4890,17 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
         # its receipt.
         if not _tools_this_action_names(user_prompt, action_id)[1]:
             # A question out and no answer yet: nothing in the window is the
-            # action's output (step_open_question); its answer will be.
-            if step_open_question(user_prompt, action_id) is not None:
+            # action's output; its answer will be.  A question asked in the
+            # chat is the verifier's to weigh (send_is_ask with ``verdict``);
+            # an open consent card holds (step_open_card), as the hold reads it.
+            if (step_open_card(user_prompt, action_id) is not None
+                    or (not verdict_owes_person_nothing(verdict)
+                        and step_open_question(user_prompt, action_id) is not None)):
                 return None
             return (_derive_written_answer(user_prompt, action_id, group_chat)
                     or user_output_receipt(user_prompt, action_id, group_chat,
-                                           waits_on_person=waits_on_person)
+                                           waits_on_person=waits_on_person,
+                                           verdict=verdict)
                     or recorded_reply_evidence(user_prompt, action_id,
                                                group_chat, flow))
         looked = []
@@ -4836,7 +4924,8 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
                 candidate = {**(source or {}), 'message_index': index,
                              'kind': 'tool_receipt'}
                 if _verifier_completion_has_conversation_evidence(
-                        user_prompt, action_id, {'evidence': candidate},
+                        user_prompt, action_id,
+                        {**(verdict or {}), 'evidence': candidate},
                         steers_spent=steers_spent, came_back=came_back):
                     logger.info(
                         "[COMPLETION-RECEIPT] action %s in %s: the verdict "
@@ -5067,45 +5156,50 @@ def verdict_the_tool_settles(user_prompt: str, action_id: int, verdict):
 def _verdict_the_question_holds(user_prompt: str, action_id: int, verdict):
     """verdict_the_tool_settles' completed case: ``verdict`` itself, or a copy
     whose can_perform_without_user_input reads 'no' when the step's words
-    name no tool but send_message_to_user and the question it put to its
-    person is still out (step_open_question, send_is_ask's rule, closed by a
-    recorded answer or an answered card).  The #158 hold
+    name no tool but send_message_to_user and a consent card it put to its
+    person is still open (step_open_card).  The #158 hold
     (create_recipe._completed_verdict_still_waits) then holds the step until
-    the answer comes.  A step naming another tool is settled by that tool's
-    receipt, as before; the judge's dict is never changed; a check that
-    fails leaves the verdict as it is.
+    the card is answered.  A question asked in the chat never holds: whether
+    the step needs its answer is the verifier's call (owner 2026-12-01 09:51
+    IST: "it's the verifiers job to mark as complete or not nothing
+    deterministic can enforce it ... a blocking question gets asked via
+    consent card while a non conversation blocking question gets asked in
+    the flow of conversation").  A step naming another tool is settled by
+    that tool's receipt, as before; the judge's dict is never changed; a
+    check that fails leaves the verdict as it is.
 
-    Live 2026-11-26 (agent 95568353503, flow 7, action 4 "send_message_to_
-    user: Ask the parent in English about the child's day ..., and save
-    daily_routine."): 13 sends that asked and three cards had no answer; the
-    agent then sent one note declaring expects_reply false ("Waiting for
-    your reply to save the daily routine information!"), and the judge
-    answered completed + yes, its message saying it was "currently awaiting
-    the parent's reply".  The completion owner took the note as the step's
-    receipt, banked the step and closed its three cards unanswered at
-    12:21:12; the parent answered at 12:27:16."""
+    Live 2026-12-01 02:48-03:01 IST (installed build #18, the Einstein agent,
+    prompt 1796072370280): every answer ended "What would you like to
+    explore next?" with expects_reply true, the verifier said completed +
+    yes, and the hold then read the newest send's question and turned each
+    verdict to "no"; the step never completed and no recipe was banked.
+
+    Still held, as before (live 2026-11-26, agent 95568353503, flow 7,
+    action 4): asking sends and three cards with no answer, then a note
+    "Waiting for your reply ..." and completed + yes.  The cards are open,
+    so the step waits for the parent."""
     if autonomy_needs_user(verdict.get('can_perform_without_user_input')):
         return verdict
     try:
         if set(_tools_this_action_names(user_prompt, action_id)[1] or ()) - {SEND_TOOL}:
             return verdict
-        question = step_open_question(user_prompt, action_id)
+        card = step_open_card(user_prompt, action_id)
     except Exception:
         logger.warning(
-            "[OPEN-QUESTION] action %s in %s: the open-question check failed; "
+            "[OPEN-QUESTION] action %s in %s: the open-card check failed; "
             "the verdict stands", action_id, user_prompt, exc_info=True)
         return verdict
-    if question is None:
+    if card is None:
         return verdict
     logger.info(
         "[OPEN-QUESTION] action %s in %s: the verdict said %r with "
-        "can_perform_without_user_input %r, but the step's question to its "
-        "person (message %s) has no answer yet; the step waits for it",
-        action_id, user_prompt, verdict.get('status'),
-        verdict.get('can_perform_without_user_input'), question[0])
+        "can_perform_without_user_input %r, but the consent card this step "
+        "put to its person (ask %s, message %s) is still open; the step "
+        "waits for it", action_id, user_prompt, verdict.get('status'),
+        verdict.get('can_perform_without_user_input'), card[1], card[0])
     held = dict(verdict)
     held['can_perform_without_user_input'] = (
-        'no - the person has not answered the question this step asked')
+        'no - the person has not answered the card this step put to them')
     return held
 
 
@@ -5385,8 +5479,13 @@ def commit_verified_action_completion(user_prompt: str, action_id: int,
                                       claimed_action_id=None, *,
                                       request_id=None, is_ask_step=None,
                                       answered_in_writing=None,
-                                      steers_spent=False) -> bool:
+                                      steers_spent=False,
+                                      needs_user=None) -> bool:
     """Commit one evidence-backed successful action through the canonical FSM.
+
+    ``needs_user``: the run's verdict's can_perform_without_user_input, read
+    by the gate below (a verifier's 'yes' means a send that asked is no ask,
+    send_is_ask).  The recorded verdict does not carry it.
 
     CREATE and REUSE use different non-deterministic conversations, but a
     successful action has one deterministic boundary: it must already be in
@@ -5430,7 +5529,9 @@ def commit_verified_action_completion(user_prompt: str, action_id: int,
         'evidence': evidence,
     }
     if not _verifier_completion_has_conversation_evidence(
-            user_prompt, action_id, verdict,
+            user_prompt, action_id,
+            verdict if needs_user is None else
+            {**verdict, 'can_perform_without_user_input': needs_user},
             request_id=request_id, is_ask_step=is_ask_step,
             answered_in_writing=answered_in_writing,
             steers_spent=steers_spent):
@@ -5562,12 +5663,13 @@ def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict,
                 user_prompt, current_action_id,
                 waits_on_person=autonomy_needs_user(
                     json_obj.get('can_perform_without_user_input')),
-                steers_spent=spent, flow=flow) or evidence
+                steers_spent=spent, flow=flow, verdict=json_obj) or evidence
         if not commit_verified_action_completion(
                 user_prompt, current_action_id, evidence,
                 "hook tracking lifecycle_hook_process_verifier_response",
                 claimed_action_id=json_obj.get('action_id'),
-                steers_spent=spent):
+                steers_spent=spent,
+                needs_user=json_obj.get('can_perform_without_user_input')):
             # Bounded, on the same per-action counter a 'pending' verdict
             # uses: an unverifiable claim is not a completion, and repeating
             # it must not loop.  After the bound the action is recorded
