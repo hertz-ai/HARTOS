@@ -999,8 +999,20 @@ _NAME_JUDGE_SCHEMA = {
     'type': 'object',
     'properties': {'one_persons_own_name': {'type': 'boolean'}},
     'required': ['one_persons_own_name'], 'additionalProperties': False}
-#: What the model already said about a value, by the value, for this process.
-_name_judged = {}
+#: What the model already said about a value saved under a key, by (value,
+#: key).  By the value alone, "Teddy" judged under child.favorite_toy_name
+#: answered for a made-up child called "Teddy" under child_name too, and that
+#: name was banked unblanked without the model being asked (review of
+#: 40388d50f, rv_40388, 2026-11-29).  Bounded and aged like the ledger
+#: registry beside it.  A question the model did not answer is remembered
+#: as None, so one banking pass does not wait out the timeout once per use
+#: of the value; it is asked again when the entry ages out.
+_name_judged = TTLCache(ttl_seconds=28800, max_size=10000, name='name_judged')
+#: How long an unanswered question is not asked again: the ask's own wait,
+#: taken twenty times.
+_NAME_ASK_TIMEOUT = 15.0
+_name_unanswered = TTLCache(ttl_seconds=int(_NAME_ASK_TIMEOUT * 20),
+                            max_size=10000, name='name_unanswered')
 
 
 def _model_says_it_is_no_name(text, path) -> bool:
@@ -1016,17 +1028,24 @@ def _model_says_it_is_no_name(text, path) -> bool:
     language, not for a word list (owner 2026-11-26).
 
     One stateless question through the one model door (core.llm_json.
-    ask_model_json), only for a value nobody said that already reads as a
-    name, so it is rare.  The value is one the model made up, so no person's
-    word leaves with it.  False when the model cannot be asked or does not
-    say: the value then stays what _reads_as_a_name took it for."""
-    key = str(text).strip().casefold()
-    if key in _name_judged:
-        return _name_judged[key]
+    ask_model_json), only for a value nobody said in those words that
+    already reads as a name, so it is rare.  The question goes to the node's
+    own configured model, the one the build's turns already go to.  False
+    when the model cannot be asked or does not say: the value then stays
+    what _reads_as_a_name took it for."""
+    key = (str(text).strip().casefold(), str(path))
+    known = _name_judged.get(key)
+    if known is not None:
+        return known
+    # Membership, not get(): a read through get() renews the entry
+    # (core.session_cache.TTLCache), so a value banked every few minutes
+    # was never asked about again and stayed a blank (review of 4b58e013d).
+    if key in _name_unanswered:
+        return False
     try:
         from core.llm_json import ask_model_json
         reply = ask_model_json(
-            f'An assistant that teaches a child to speak saved the value '
+            f'An assistant saved the value '
             f'"{text}" in its notes under the key "{path}".  Is "{text}" the '
             f'own given name of one particular person (like "Liam" or '
             f'"Meena"), or is it a word people call someone by, such as a '
@@ -1034,12 +1053,14 @@ def _model_says_it_is_no_name(text, path) -> bool:
             f'word for a thing?  Answer one_persons_own_name true only for '
             f'the own given name of one particular person.',
             _NAME_JUDGE_SCHEMA, 'made_up_name', max_tokens=20,
-            timeout=15.0, once=True)
+            timeout=_NAME_ASK_TIMEOUT, once=True)
     except Exception as e:
         logger.debug(f'made-up name: the model could not be asked: {e}')
+        _name_unanswered[key] = True
         return False
     verdict = (reply or {}).get('one_persons_own_name')
     if not isinstance(verdict, bool):
+        _name_unanswered[key] = True
         return False
     _name_judged[key] = not verdict
     return not verdict
@@ -1735,7 +1756,9 @@ def _user_reply_is_the_evidence(user_prompt: str, action_id: int, evidence: dict
                     "and WhatsApp turns carry no id, #46)", action_id,
                     user_prompt, request_id)
         return False
-    ask = ledger_open_ask(user_prompt, action_id, evidence.get('flow'))
+    ask = (ledger_open_ask(user_prompt, action_id, evidence.get('flow'))
+           or _ask_this_reply_closed(user_prompt, action_id,
+                                     evidence.get('flow'), request_id))
     if ask is None or str(ask.get('request_id') or '') == request_id:
         return False
     action_text, named = _tools_this_action_names(user_prompt, action_id)
@@ -1743,6 +1766,44 @@ def _user_reply_is_the_evidence(user_prompt: str, action_id: int, evidence: dict
                                       action_text, named,
                                       evidence.get('calls_before'),
                                       steers_spent=steers_spent)
+
+
+def _ask_this_reply_closed(user_prompt: str, action_id: int, flow,
+                           request_id) -> Optional[dict]:
+    """The ask of this action in ``flow`` that stands for the one the
+    person's reply in request ``request_id`` closed, read only when no ask is
+    open: the NEWEST answered, unabandoned ask recorded in another request,
+    when an answer from ``request_id`` is recorded in that flow.  Which ask
+    that reply closed is not kept (record_user_answer closes the oldest open
+    ask in the same save and records no link), so this is the newest answered
+    one, not necessarily that very ask; the judge needs only an earlier
+    request's ask (_user_reply_is_the_evidence).  None otherwise.
+
+    CREATE records the reply when the held step resumes, before its verdict
+    arrives, so by the time _user_reply_is_the_evidence reads the ask it is
+    closed; REUSE records it after the gate (the verifier hook), so its ask is
+    still open and this is never reached for it.  Live 2026-11-29 21:56:10,
+    agent 357 step 2: with only the open ask read, the person's answer to a
+    held CREATE step could never be its receipt, and the step gave up."""
+    rid = str(request_id or '')
+    if not rid:
+        return None
+    if not any(str(entry.get('request_id') or '') == rid
+               for entry in _recorded_answer_entries(user_prompt, action_id, flow)):
+        return None
+    ledger = _ledger_registry.get(user_prompt)
+    task = ledger.tasks.get(f"action_{action_id}") if ledger else None
+    context = getattr(task, 'context', None) if task is not None else None
+    if not isinstance(context, dict):
+        return None
+    wanted = None if flow is None else _flow_index(flow)
+    for entry in reversed(context.get(ASK_DELIVERED_KEY) or []):
+        if (isinstance(entry, dict) and entry.get('answered')
+                and not entry.get('abandoned')
+                and (wanted is None or entry.get('flow') == wanted)
+                and str(entry.get('request_id') or '') != rid):
+            return entry
+    return None
 
 
 def resume_from_user_input(user_prompt: str, action_id: int,
@@ -2857,15 +2918,30 @@ def sent_text(messages, call_id) -> Optional[str]:
 #: send message to user ...", "Message directed to @x agent, not sending to
 #: user", "... its delivery was not confirmed".
 SEND_DELIVERED_PREFIX = 'Message sent successfully to user'
+#: REUSE's copy's reply to a second send of the same text in the same
+#: request once the first is confirmed delivered: it publishes nothing,
+#: because the person already got those words.  Live 2026-11-30 04:25 IST
+#: (agent 351, Speech Flow 6): action 4's send was this repeat, the step
+#: found no receipt and GAVE_UP, and the turn's reply became the model's
+#: report about the turn.
+SEND_REPEAT_DELIVERED_PREFIX = 'Message already sent successfully to user'
+#: The send tool's reply when it cannot say the person got the words: the
+#: send was handed on with no confirmation, or (REUSE's copy) a repeat came
+#: while the first send of the same words was still under way or its outcome
+#: stayed unknown (rv_c96a's review of c96aec1b0, finding 1).  Not a delivery.
+SEND_UNCONFIRMED_REPLY = 'Message handed to the sender; its delivery was not confirmed'
 
 
 def send_delivered(body) -> bool:
     """The send's result says the person got it: the tool's own success
-    reply and nothing else.  hartos-00's review of 476bbd5d8 (critical):
-    failure was judged by tool_reply_failed, which misses the tool's own
-    non-delivery replies, so a send that reached nobody completed the step
-    and "Failed to send message ..." was promoted as a verified success."""
-    return str(body or '').strip().startswith(SEND_DELIVERED_PREFIX)
+    reply, or its reply to a repeat of words confirmed delivered earlier in
+    the request, and nothing else.  hartos-00's review of 476bbd5d8
+    (critical): failure was judged by tool_reply_failed, which misses the
+    tool's own non-delivery replies, so a send that reached nobody completed
+    the step and "Failed to send message ..." was promoted as a verified
+    success."""
+    return str(body or '').strip().startswith(
+        (SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX))
 
 
 def delivered_text(messages, call_id, body) -> Optional[str]:
@@ -3498,11 +3574,27 @@ def action_named_tools(agents, action_text, where=''):
             if _cn:
                 names.add(_cn)
     text = action_own_text(action_text).lower()
-    referenced = [n for n in names if _text_names_tool(text, n)]
+    referenced = text_named_tools(text, names)
     for fn in _service_functions_named_by_tool(text, names, referenced, where):
         if fn not in referenced:
             referenced.append(fn)
     return names, referenced
+
+
+def text_named_tools(action_text, candidates):
+    """The names among ``candidates`` that an action's words name, in
+    ``candidates`` order: _text_names_tool's reading of action_own_text.
+
+    THE rule action_named_tools holds a step to.  CREATE's per-step attach
+    (create_recipe._attach_named_for_create_step) reads the step's words
+    with it too, so a step is given every tool the check will hold it to.
+    Live 2026-11-29 23:49 IST, agent 358 "Daily News Channel" on the tablet:
+    step 1 "Use crawl4ai to read the BBC World RSS feed at http://..." gave
+    the title-only reader (reuse_recipe._tool_name_candidates) nothing, so
+    the step got no crawler, and the model posted 45 ask_person cards to
+    the person over 15 minutes instead of reading the feed."""
+    text = action_own_text(action_text).lower()
+    return [n for n in (candidates or ()) if _text_names_tool(text, n)]
 
 
 def _where_for_log(where=''):
@@ -4342,13 +4434,15 @@ def tool_result_is_action_work(user_prompt: str, action_id: int,
         return False
 
 
-def send_result_is_action_work(user_prompt: str, action_id: int) -> bool:
-    """Whether a step that names no tool has had its send to its person come
-    back, so CREATE's speaker selector hands it to the StatusVerifier as it
-    hands a tool step's own work (tool_result_is_action_work): the question
-    the step put to its person (step_open_question; the verifier then holds
-    the step for the answer) or the send that put its output in front of the
-    person (user_output_receipt).  A step that names a tool goes on to that
+def send_result_is_action_work(user_prompt: str, action_id: int,
+                               at_its_result: bool = False) -> bool:
+    """Whether a step that names no tool, or names only the send, has had its
+    send to its person come back, so CREATE's speaker selector hands it to
+    the StatusVerifier as it hands a tool step's own work
+    (tool_result_is_action_work): the question the step put to its person
+    (step_open_question; the verifier then holds the step for the answer) or
+    the send that put its output in front of the person
+    (user_output_receipt).  A step that names another tool goes on to that
     tool's work, whose result is judged as before; a send there is not its
     work (send_is_ask counts an undeclared send as a question, so judging
     it would hold the step before its tool ran).
@@ -4358,9 +4452,24 @@ def send_result_is_action_work(user_prompt: str, action_id: int) -> bool:
     Assistant, which wrote "@user I've sent a warm welcome message ...";
     '@User' ended the round with the step still open, the pending loop
     posted the step again, and the person got the same greeting three times
-    in 14 s.  Never raises: it sits on the speaker-selection path."""
+    in 14 s.
+
+    ``at_its_result``: asked when a tool result comes back, not when the
+    Assistant turns to the person.  Only a step whose named tool is the send
+    is judged then: its send is its own work, and a question in it waits for
+    the person.  A no-tool step is not (False): its "Let me check that" may
+    come before the search or page read it goes on to (review of e15546f92).
+    Live 2026-11-30 06:24 IST, agent 361 "Tamil Speech Practice" action 1
+    ("send_message_to_user: Display one simple Tamil word ... and ask the
+    child to say it."): the question came back to the Assistant, which
+    praised an attempt the child never made and went on to the next word:
+    ten sends in 49 s before attempt 2's verifier held the step.  Never
+    raises: it sits on the speaker-selection path."""
     try:
-        if _tools_this_action_names(user_prompt, action_id)[1]:
+        named = _tools_this_action_names(user_prompt, action_id)[1]
+        if any(not tool_name_in(name, (SEND_TOOL,)) for name in named):
+            return False
+        if at_its_result and not named:
             return False
         if step_open_question(user_prompt, action_id) is not None:
             return True
@@ -4653,7 +4762,7 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
 
 def derive_completion_evidence(user_prompt: str, action_id: int,
                                waits_on_person=False,
-                               steers_spent=False) -> Optional[dict]:
+                               steers_spent=False, flow=None) -> Optional[dict]:
     """The action's own tool receipt, found by the pipeline.
 
     A completion has to cite a result from this action's dispatch window
@@ -4685,6 +4794,9 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
 
     It never raises -- it sits on the verdict path -- and a miss says what
     was looked at.
+
+    ``flow`` is the flow the step runs in; only that flow's recorded answers
+    can stand as its receipt (recorded_reply_evidence).
     """
     try:
         group_chat = get_registered_groupchat(user_prompt)
@@ -4701,7 +4813,9 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
                 return None
             return (_derive_written_answer(user_prompt, action_id, group_chat)
                     or user_output_receipt(user_prompt, action_id, group_chat,
-                                           waits_on_person=waits_on_person))
+                                           waits_on_person=waits_on_person)
+                    or recorded_reply_evidence(user_prompt, action_id,
+                                               group_chat, flow))
         looked = []
         # Built once for every candidate below, not once per candidate
         # (hartos-73's review of eac3fe98e: 1.28 s against the parent's
@@ -4737,10 +4851,66 @@ def derive_completion_evidence(user_prompt: str, action_id: int,
             "[COMPLETION-RECEIPT] action %s in %s: no tool result of this "
             "action's work in %s", action_id, user_prompt,
             ', '.join(looked) or 'any list')
+        # A step that asked the person is done by their answer, as REUSE
+        # takes it; the gate still owes every other tool its words name.
+        return recorded_reply_evidence(user_prompt, action_id, group_chat, flow)
     except Exception:
         logger.warning(
             "[COMPLETION-RECEIPT] action %s in %s: the receipt search failed",
             action_id, user_prompt, exc_info=True)
+    return None
+
+
+def recorded_reply_evidence(user_prompt: str, action_id: int,
+                            group_chat, flow=None) -> Optional[dict]:
+    """CREATE's user_reply receipt: the person's newest answer recorded for
+    this action in ``flow`` (record_user_answer, the one writer), pointing at
+    the person-seat line in the group log that carries it, inside this
+    action's window, in the shape REUSE builds from its own capture
+    (reuse_recipe._reuse_reply_evidence).  None when no answer with a
+    request is recorded in that flow, or no such line is found.
+
+    Only ``flow``'s answers: action ids restart every flow while the ledger
+    task carries over, so action_1 of flow 1 is the task that holds flow 0's
+    answers, and the window check below cannot tell the flows apart.  Read
+    across flows, flow 0's answer completed flow 1's step 1 before it ran
+    (rv_f6b3's probe P1 on f6b37ae14).  No ``flow``, no receipt: the caller
+    (lifecycle_hook_process_verifier_response, from CREATE's verdict pickup)
+    names the flow it is in.
+
+    Two builders because the reply arrives two ways (REUSE seeds it into the
+    step's dispatch and keeps it in _reuse_pending_reply; CREATE posts it from
+    the user proxy and records it on the held step's resume); ONE judge,
+    _user_reply_is_the_evidence: a genuine request, an ask from an earlier
+    request, and no named tool other than the send still owed (calls_before
+    None: every such tool is owed, so only an asking step closes on the
+    reply).  Live 2026-11-29 21:56:10 IST, agent 357 step 2: without this a
+    CREATE step that asked and was answered had no receipt and gave up (#320)."""
+    if flow is None:
+        return None
+    entries = _recorded_answer_entries(user_prompt, action_id, flow)
+    if not entries:
+        return None
+    entry = entries[-1]
+    answer = str(entry.get('answer') or '')
+    request_id = str(entry.get('request_id') or '')
+    messages = getattr(group_chat, 'messages', None)
+    if not request_id or not isinstance(messages, list):
+        return None
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if (isinstance(msg, dict) and msg.get('role') == 'user'
+                and str(msg.get('name') or '') in _PERSON_SEATS
+                and dispatch_action_id(msg.get('content')) is None
+                and _carries_recorded_answer(msg.get('content'), [answer])
+                and latest_dispatch_before(messages, index + 1) == action_id):
+            logger.info(
+                "[COMPLETION-RECEIPT] action %s in %s: the person's answer "
+                "at group log message %s stands in", action_id, user_prompt,
+                index)
+            return {'message_index': index, 'kind': 'user_reply',
+                    'request_id': request_id, 'reply': answer,
+                    'flow': entry.get('flow'), 'calls_before': None}
     return None
 
 
@@ -4938,6 +5108,66 @@ def _verdict_the_question_holds(user_prompt: str, action_id: int, verdict):
     held['can_perform_without_user_input'] = (
         'no - the person has not answered the question this step asked')
     return held
+
+
+def committed_answer_words(user_prompt: str, action_id: int,
+                           since: Optional[datetime] = None) -> Optional[str]:
+    """The words of the Assistant answer the completion gate accepted for
+    ``action_id`` on THIS run, or None.
+
+    ``since`` (an aware datetime): the record must also have been made at or
+    after it, by its own ``timestamp``; a record without a readable one is
+    not shown to be that recent, and gives None.  /chat's build turn passes
+    the moment the turn began (create_recipe.build_turn_answer, #355).
+
+    All of these must hold, else None:
+      * the action's NEWEST durable evidence record (_record_verifier_evidence
+        appends one per accepted receipt), of any kind, is of kind
+        'user_visible_result' (the Assistant's own answer).  A newer record
+        of another kind means the action was last closed some other way: a
+        send (tool_receipt) or the person's reply (user_reply).  Taking the
+        newest record of the written kind instead skipped that record and
+        handed back an older written answer (review of 0096be5bb, critical:
+        12 desktop tasks across 10 agents carry that order);
+      * its receipt, read back through resolve_receipt, sits AFTER the
+        action's latest dispatch in the same message list
+        (latest_dispatch_index, the receipt finder's own rule).  CREATE keeps
+        one group chat across flows and a warm REUSE session one across runs
+        (clear_history=False, nothing trims them), so an earlier flow's or
+        run's record still points at its own message and still hashes right:
+        only its place before this run's dispatch tells it apart;
+      * the message read back hashes to the record's receipt_sha256 (a log
+        trimmed or resynced since points the index elsewhere).
+
+    Not task.result: a later completion of the same action on the same ledger
+    leaves it at the first run's words (_auto_sync_to_ledger skips a
+    COMPLETED task; review of bc9660552: 157 such tasks on the owner's
+    desktop, agent 356 at 13 runs)."""
+    ledger = get_registered_ledger(user_prompt)
+    task = (getattr(ledger, 'tasks', None) or {}).get(f'action_{action_id}') if ledger else None
+    records = (getattr(task, 'context', None) or {}).get('verification_evidence') or []
+    record = next((r for r in reversed(records)
+                   if isinstance(r, dict) and r.get('action_id') == action_id), None)
+    if record is None or (record.get('evidence') or {}).get('kind') != 'user_visible_result':
+        return None
+    if since is not None:
+        try:
+            made = datetime.fromisoformat(str(record.get('timestamp') or ''))
+        except ValueError:
+            return None
+        if made.tzinfo is None or made < since:
+            return None
+    resolved = resolve_receipt(user_prompt, record.get('evidence'))
+    if resolved is None:
+        return None
+    messages, index, message, _agent = resolved
+    dispatched_at = latest_dispatch_index(messages, action_id)
+    if dispatched_at is None or index <= dispatched_at:
+        return None
+    content = str((message or {}).get('content') or '')
+    if hashlib.sha256(content.encode('utf-8')).hexdigest() != record.get('receipt_sha256'):
+        return None
+    return receipt_result_text(resolved) or None
 
 
 def _record_verifier_evidence(user_prompt: str, action_id: int,
@@ -5238,8 +5468,18 @@ def commit_verified_action_completion(user_prompt: str, action_id: int,
         # It lands after the COMPLETED write and cannot undo it, so a refusal
         # is said at error: ledger_user_answered then reads False for a step
         # that did take its answer, and the ask stays open.
-        if not record_user_answer(user_prompt, action_id, evidence.get('reply'),
-                                  evidence.get('flow')):
+        # CREATE's receipt IS a recorded answer (recorded_reply_evidence:
+        # the create loop recorded it, with its request, on the held step's
+        # resume), so recording it again only added a second entry without
+        # its request (rv_f6b3's finding 2 on f6b37ae14).  REUSE records with
+        # no request (here and reuse_recipe's ask-only step), so a REUSE
+        # reply never matches a request-carrying record and is recorded as
+        # before.
+        _rid = str(evidence.get('request_id') or '')
+        _already = bool(_rid) and (str(evidence.get('reply') or ''), _rid) in (
+            recorded_answer_requests(user_prompt, action_id, evidence.get('flow')))
+        if not _already and not record_user_answer(
+                user_prompt, action_id, evidence.get('reply'), evidence.get('flow')):
             logger.error("[REUSE-WAIT] action %s in %s completed on the person's "
                          "reply but the answer record (and the ask's close) "
                          "was refused", action_id, user_prompt)
@@ -5251,8 +5491,13 @@ def commit_verified_action_completion(user_prompt: str, action_id: int,
     return True
 
 
-def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict, user_tasks) -> dict:
-    """4-6. Process verifier response: completed/pending/error"""
+def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict,
+                                             user_tasks, flow=None) -> dict:
+    """4-6. Process verifier response: completed/pending/error.
+
+    ``flow`` is the flow CREATE is running (create_recipe.get_current_flow),
+    so a recorded answer stands as a step's receipt only in its own flow
+    (recorded_reply_evidence); None leaves the person's answers out."""
     # isinstance before the membership test: helper.retrieve_json returns
     # json.loads(repair_json(...)), and repair_json turns model prose into a
     # LIST as readily as a dict.  On a list `'status' not in json_obj` is an
@@ -5318,7 +5563,7 @@ def lifecycle_hook_process_verifier_response(user_prompt: str, json_obj: dict, u
                 user_prompt, current_action_id,
                 waits_on_person=autonomy_needs_user(
                     json_obj.get('can_perform_without_user_input')),
-                steers_spent=spent) or evidence
+                steers_spent=spent, flow=flow) or evidence
         if not commit_verified_action_completion(
                 user_prompt, current_action_id, evidence,
                 "hook tracking lifecycle_hook_process_verifier_response",
@@ -5576,6 +5821,19 @@ def latest_dispatch(messages, before=None, user_turns_only=False,
                 joined and isinstance(content, str)
                 and _JOINED_DISPATCH_MARKER.search(content)):
             return m
+    return None
+
+
+def latest_dispatch_index(messages, action_id) -> Optional[int]:
+    """The index of ``action_id``'s latest dispatch marker in ``messages``
+    (dispatch_action_id, the one parser), or None.  The one copy: REUSE's
+    receipt finder and ask readers read it through
+    reuse_recipe._reuse_latest_dispatch_index, and committed_answer_words
+    holds a receipt to it."""
+    for idx in range(len(messages or ()) - 1, -1, -1):
+        m = messages[idx]
+        if isinstance(m, dict) and dispatch_action_id(m.get('content')) == action_id:
+            return idx
     return None
 
 

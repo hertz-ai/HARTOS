@@ -101,7 +101,10 @@ def test_one_malformed_mode_row_never_empties_the_other_measurements(vm, tmp_pat
     persist wrote that loss back).  Now only the bad row is skipped."""
     (tmp_path / 'vram_measured.json').write_text(json.dumps({
         'whisper': 1.2,
-        '__modes__': {'avatarforcing@gpu': {'peak_gb': 0.55, 'rtf': [1.46]},
+        # The good 'gpu' row carries the load it was measured under, as every row written
+        # since the stale-peak fix does (a row without one is re-measured: _mode_row).
+        '__modes__': {'avatarforcing@gpu': {'peak_gb': 0.55, 'rtf': [1.46],
+                                            'declared': vm_mod._declaration('avatarforcing')},
                       'avatarforcing@cpu_audio': {'peak_gb': 'lots', 'rtf': [0.4]},
                       'broken': 'not a row'}}), encoding='utf-8')
     fresh = vm_mod.VRAMManager()
@@ -123,7 +126,8 @@ def _this_laptop(vm):
 
 @pytest.mark.parametrize('free,live,later', [
     (2.0, 'gpu', 'gpu'),                                # room: the full face
-    (0.83, 'cpu_only', 'cpu_audio'),                    # gpu needs 0.535 + 0.3 = 0.835: no room
+    (0.83, 'cpu_only', 'cpu_audio'),                    # gpu needs the budget's 1.0 (whole process)
+    (0.90, 'cpu_only', 'cpu_audio'),                    # over peak + 0.3, under the 1.0 floor
     (0.76, 'cpu_only', 'cpu_audio'),                    # cpu_audio fits (0.75); not real time
     (0.60, 'cpu_only', 'cpu_audio_ft_int8'),            # only int8 fits (0.572)
     (0.40, 'cpu_only', 'cpu_only'),                     # nothing fits
@@ -133,6 +137,29 @@ def test_this_laptop_measured(vm, free, live, later):
     vm.state['free'] = free
     assert vm.suggest_offload_mode('avatarforcing', need='live') == live
     assert vm.suggest_offload_mode('avatarforcing', need='async') == later
+
+
+@pytest.mark.parametrize('free', [0.80, 0.84, 0.90, 0.95, 0.99, 1.0, 1.2, 2.0])
+def test_a_gpu_face_the_ladder_picks_is_one_the_start_lets_run(vm, free):
+    """Critic review, 29 Nov: with 0.835-1.0 GB free the ladder picked 'gpu' by the CUDA peak
+    (0.535 + 0.3) and _start_sidecar's can_fit (the budget's 1.0 GB: the whole process, CUDA context
+    included) refused that start, so it counted as a failed setup for 10 min.  One answer for both."""
+    _this_laptop(vm)
+    vm.state['free'] = free
+    for need in ('live', 'async'):
+        picked = vm.suggest_offload_mode('avatarforcing', need=need)
+        assert picked != 'gpu' or vm.can_fit('avatarforcing'), (need, free, picked)
+        floor = vm.get_effective_budget('avatarforcing')[0]  # can_fit's min_vram
+        assert (picked == 'gpu') == (free >= floor), (need, free, picked)  # this laptop: fast gpu
+
+
+def test_a_measured_peak_over_the_budget_still_decides(vm):
+    """The budget is a floor, never a cap: a machine whose face really needs more waits for it."""
+    vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.9, rtf=1.5)
+    vm.state['free'] = 1.1
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'  # needs 0.9 + 0.3
+    vm.state['free'] = 1.25
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'
 
 
 def test_a_machine_whose_offload_is_real_time_gets_it_live(vm):
@@ -150,11 +177,61 @@ def test_with_no_measurement_live_takes_gpu_by_the_budget_only(vm):
     assert vm.suggest_offload_mode('avatarforcing', need='async') == 'cpu_only'
 
 
+def _probe_just_closed(vm):
+    """A speed probe was opened and its window has passed: the next one is an hour away."""
+    import time
+    vm._speed_probes = {'avatarforcing': time.time() - vm_mod.SPEED_PROBE_WINDOW_S - 1}
+
+
 def test_a_gpu_measured_under_real_time_is_not_live(vm):
-    vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=0.8)
+    for r in (0.8, 0.85, 0.82):  # it usually runs under real time here
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
     vm.state['free'] = 4.0
+    _probe_just_closed(vm)
     assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'
     assert vm.suggest_offload_mode('avatarforcing', need='async') == 'gpu'
+
+
+def test_one_slow_gpu_run_never_turns_the_live_face_off_for_good(vm):
+    """Critic review 29 Nov: the minimum of the kept runs let one slow run (a face made while the
+    chat model wrote, or the cold first run after setup) skip 'gpu' for good: nothing else
+    qualified, the face was never set up again, and no later run could replace the reading."""
+    vm.state['free'] = 4.0
+    vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=0.7)  # cold first run
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # 1 run: not judged yet
+    for r in (1.3, 1.25):
+        vm.record_mode_measurement('avatarforcing', 'gpu', rtf=r)
+    assert vm.typical_rtf('avatarforcing', 'gpu') == 1.25  # median of 0.7, 1.25, 1.3
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'
+    assert vm.mode_measurement('avatarforcing', 'gpu')[1] == 0.7  # the minimum is kept as before
+
+
+def test_most_runs_slow_is_heard(vm):
+    vm.state['free'] = 4.0
+    for r in (0.7, 0.8, 1.3):
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
+    _probe_just_closed(vm)
+    assert vm.typical_rtf('avatarforcing', 'gpu') == 0.8
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'
+
+
+def test_a_slow_gpu_is_tried_again_once_an_hour_so_new_runs_can_replace_old_ones(vm, monkeypatch):
+    """Review of the typical-speed gate: without a way back the face was never run again, so its
+    slow readings could never be replaced."""
+    import time
+    vm.state['free'] = 4.0
+    for r in (0.7, 0.8, 0.75):
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
+    now = [1_000_000.0]
+    monkeypatch.setattr(time, 'time', lambda: now[0])
+    vm._speed_probes = {}
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # the probe opens
+    now[0] += 60
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # same window: setup's 2nd look
+    now[0] += vm_mod.SPEED_PROBE_WINDOW_S
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'  # window over
+    now[0] += vm_mod.SPEED_PROBE_EVERY_S
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # an hour on: again
 
 
 def test_no_cuda_is_heard_and_never_tries_a_mode(vm):

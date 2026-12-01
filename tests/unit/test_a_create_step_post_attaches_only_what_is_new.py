@@ -237,6 +237,40 @@ def test_a_core_tool_the_seats_lack_is_still_attached(attach, probes):
     assert len(probes) == 2
 
 
+PROSE_STEP = ("Use crawl4ai to read the BBC World RSS feed at "
+              "http://feeds.bbci.co.uk/news/world/rss.xml")
+
+
+def test_a_step_naming_its_tool_in_prose_is_given_it(attach, probes):
+    """Live 2026-11-29 23:49 IST, agent 358 "Daily News Channel" on the
+    tablet (task #336): this is its step 1, word for word.  The title reader
+    found no `<tool>:` in it, so the step got no crawler; request_tools put
+    crawl4ai_crawl on the Helper only, and the Assistant posted 45
+    ask_person cards to the person over 15 minutes.  The completion check
+    reads the same
+    words as naming crawl4ai (lifecycle_hooks.text_named_tools); the attach
+    now reads them by that rule, so the Assistant can call the crawler."""
+    helper, assistant = _pair()
+    assert attach(helper, assistant, PROSE_STEP) == 1
+    assert 'crawl4ai_crawl' in assistant.names()
+    assert 'crawl4ai_crawl' in assistant._function_map
+    assert 'crawl4ai_crawl' in helper.names()
+    for seat in (helper, assistant):
+        assert 'crawl4ai_crawl' in seat._hart_turn_protect
+
+
+def test_a_plain_word_tool_in_prose_is_given_only_where_written_as_a_call(attach, probes):
+    """A tool named by a plain English word counts only where the step
+    writes it as a call, as the completion check reads it, so prose that
+    merely uses the word attaches nothing."""
+    helper, assistant = _pair(core_extra=[('remember', 'keep a note for later')])
+    assert attach(helper, assistant, 'Remember which three stories were picked') == 0
+    assert 'remember' not in helper.names()
+    assert 'remember' not in assistant._function_map
+    assert attach(helper, assistant, 'Call remember to keep the three picks') == 1
+    assert 'remember' in assistant._function_map
+
+
 def test_a_tool_the_helper_offers_but_the_assistant_cannot_run_is_attached(attach, probes):
     helper, assistant = _pair()
     del assistant._function_map['google_search']

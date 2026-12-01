@@ -169,7 +169,8 @@ def truncate_text_to_tokens(text: str, max_tokens: int,
 
 
 def fit_texts_to_token_budget(texts: List[Any], budget: int,
-                              model: Optional[str] = None) -> List[str]:
+                              model: Optional[str] = None,
+                              mark=None) -> List[str]:
     """Cut ``texts`` so that together they fit ``budget`` tokens.
 
     Left as they are when they already fit. Otherwise the budget is shared:
@@ -179,6 +180,10 @@ def fit_texts_to_token_budget(texts: List[Any], budget: int,
     cut only by what shares its message, never by the bundling alone (#104
     review: an even split cut a search result from 840 to 500 tokens inside
     a bundle that fit).
+
+    ``mark``, when given, is called with a text that is cut and returns what
+    ends the cut (a pointer to the whole, or a plain mark); the mark is paid
+    for out of that text's own share.  Without it a cut text just ends.
     """
     texts = [t if isinstance(t, str) else str(t) for t in texts]
     counts = [count_tokens_for_text(t, model) for t in texts]
@@ -190,5 +195,14 @@ def fit_texts_to_token_budget(texts: List[Any], budget: int,
         caps[i] = min(counts[i], remaining // left)
         remaining -= caps[i]
         left -= 1
-    return [t if caps[i] >= counts[i] else truncate_text_to_tokens(t, caps[i], model)
-            for i, t in enumerate(texts)]
+    out = []
+    for i, t in enumerate(texts):
+        if caps[i] >= counts[i]:
+            out.append(t)
+        elif mark is None:
+            out.append(truncate_text_to_tokens(t, caps[i], model))
+        else:
+            end = mark(t)
+            keep = max(0, caps[i] - count_tokens_for_text(end, model))
+            out.append(truncate_text_to_tokens(t, keep, model) + end)
+    return out

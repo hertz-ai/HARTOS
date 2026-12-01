@@ -586,8 +586,8 @@ class A2AProtocolServer:
             replays the proven recipe. Payload is the canonical
             core.recipe_sync envelope (schema_version 1), built from
             the live prompts dir. Fail-closed gates: feature knob +
-            export_allowed (goal-linked or broadcast_agent opt-in),
-            plus the same basename hardening the /prompts/sync routes
+            export_allowed (goal-linked or broadcast_agent opt-in, never
+            an agent its creator made private), plus the same basename hardening the /prompts/sync routes
             use (Flask permits '..' after URL-decode).
             """
             try:
@@ -606,8 +606,9 @@ class A2AProtocolServer:
                 return jsonify({'error': 'unsafe agent_id'}), 400
             if not export_allowed(prompt_id):
                 logger.info(f'A2A recipe export refused for '
-                            f'prompt_id={prompt_id} (not a hive goal '
-                            f'recipe / no broadcast opt-in / disabled)')
+                            f'prompt_id={prompt_id} (made private by its '
+                            f'creator / not a hive goal recipe / no '
+                            f'broadcast opt-in / disabled)')
                 return jsonify({'error': 'recipe not exportable',
                                 'code': 'export_refused'}), 403
             try:
@@ -623,8 +624,22 @@ class A2AProtocolServer:
 
         @self.app.route('/a2a/<agent_id>/.well-known/agent.json', methods=['GET'])
         def get_agent_card(agent_id):
-            """Agent Card discovery endpoint"""
+            """Agent Card discovery endpoint.  A card carries the agent's
+            persona and recipe steps, and /a2a/ is open to the LAN, so an agent
+            its creator made private answers exactly as an unknown one
+            (core.prompt_files.made_private; review rv_priv of the e2ac6facc
+            forward fix: the card of a private agent was served to anyone)."""
             if agent_id not in self.agent_cards:
+                return jsonify({"error": f"Agent {agent_id} not found"}), 404
+            try:
+                from core.platform_paths import get_recipe_prompts_dir
+                from core.prompt_files import made_private
+                from .dynamic_agent_registry import prompt_id_of
+                private = made_private(get_recipe_prompts_dir(), prompt_id_of(agent_id))
+            except Exception as e:
+                logger.warning(f'A2A card {agent_id}: private check failed: {e}; not served')
+                private = True
+            if private:
                 return jsonify({"error": f"Agent {agent_id} not found"}), 404
 
             agent_card = self.agent_cards[agent_id]

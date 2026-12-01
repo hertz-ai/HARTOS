@@ -206,9 +206,10 @@ def _host_address(hostname: str):
 
 
 def url_host(url: str) -> str:
-    """The host an HTTP client reaches for ``url``, lower case, '' when it
-    has none.  Every check of a URL's host reads this, never
-    urlparse(url).hostname.
+    """The host a browser reaches for ``url``, as it maps it (UTS46),
+    lower case, '' when it has none.  Every check of a URL's host reads
+    this, never urlparse(url).hostname.  (requests refuses some of these
+    spellings outright; the check is for the reader that does not.)
 
     A browser and requests read an address differently from urlparse:
     "\\" is "/" in an http(s) address (so http://169.254.169.254\\@example.com/
@@ -229,12 +230,20 @@ def url_host(url: str) -> str:
     # selector), so http://169.254.169.254<soft hyphen>/ is the metadata
     # address to Chrome (rv_br5 on 9103f437a, measured with Chrome's own
     # parser).  idna is requests' own dependency; without it, the format
-    # characters are dropped by hand.
+    # characters are dropped by hand (_ignored_in_host).  Neither case is
+    # silent (rv_br5 on 9454f9cb9: a bare `except Exception: pass` hid a
+    # missing idna, and then U+180B reached the metadata address).
     try:
         import idna
         host = idna.uts46_remap(host, std3_rules=False, transitional=False)
-    except Exception:
-        pass
+    except ImportError:
+        logger.warning("url_host: idna is not installed; a host is mapped by "
+                       "the hand rule only (_ignored_in_host)")
+    except idna.IDNAError as e:
+        # A host UTS46 refuses (a private-use or control character) is one
+        # the browser refuses too (rv_br5 measured Chrome on each); the hand
+        # rule below still drops what it drops.
+        logger.debug(f"url_host: UTS46 refused {host!r}: {e}")
     host = ''.join(ch for ch in host if not _ignored_in_host(ch))
     host = host.replace('。', '.')       # NFKC leaves the ideographic stop
     return host.rstrip('.').lower()
@@ -243,10 +252,13 @@ def url_host(url: str) -> str:
 def _ignored_in_host(ch: str) -> bool:
     """A character a browser drops from a host: a format character (soft
     hyphen, zero-width space and joiners, word joiner, byte-order mark),
-    a variation selector, or the combining grapheme joiner."""
+    a variation selector, a Mongolian free variation selector or vowel
+    separator (U+180B-U+180F: Chrome drops U+180B, measured by rv_br5 on
+    9454f9cb9), or the combining grapheme joiner."""
     code = ord(ch)
     return (unicodedata.category(ch) == 'Cf' or 0xFE00 <= code <= 0xFE0F
-            or 0xE0100 <= code <= 0xE01EF or code == 0x034F)
+            or 0xE0100 <= code <= 0xE01EF or 0x180B <= code <= 0x180F
+            or code == 0x034F)
 
 
 def validate_url(url: str, allow_private: bool = True) -> str:

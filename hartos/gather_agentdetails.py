@@ -64,6 +64,7 @@ Memory:
   - get_chat_history            chat history for a date range
   - search_visual_history       search past camera/screen descriptions
   - send_message_to_roles       ask another person's agent, answered from its notes (delivers no message)
+  - ask_agent                   ask another agent on this computer by its name (e.g. Story Narrator) and use its answer
 
 Media generation:
   - text_2_image                generate an image from a text prompt
@@ -129,6 +130,13 @@ def select_autonomous_tool_catalog() -> str:
 #: recipe for reproducability".  Measured that day: Reel Studio (342) was
 #: planned with no tool shown, got 9 steps no tool does one at a time, and
 #: CREATE stalled on step 2 asking her for clips it already had.
+#: Owner 2026-11-29: "why would a poscaster ask question to user? If the user
+#: wants to say something though they can personalise the experiemnce".
+#: Measured that day: Podcast Host v2's plan wrote "When given a topic, ...",
+#: so its step 1 asked for a topic, held, and the build never finished.
+#: The things to ask for are examples, and a practice reply is one: read as a
+#: closed list, the rule told a speech or language agent's planner its drill
+#: step need not wait for the child (review of cfb330a1d, finding 1).
 #: No braces: the autonomous system message is an f-string.
 PLAN_WAYS_RULE = """
 EVERY STEP NAMES ITS WAY - if there is a will there is a way. Write each action as
@@ -138,7 +146,12 @@ tool does a step, name the way you know: an open-source program or library (ffmp
 OpenCV, a GitHub project) found with google_search or crawl4ai and run with
 execute_coding_task, so the commands that worked are saved and replayed. Use as few
 steps as the tools need. Never write a step with no way, and never ask for something
-already given or that a tool can get.
+already given or that a tool can get. A step never waits for the person to choose
+what the agent can choose itself (a topic, a theme, a style, a length): the agent
+chooses, and whatever the person says shapes that run. Ask only for what the person
+alone has and the work cannot be done without, for example their own details, their
+own reply in a practice or a lesson (a child saying a word, a learner's sentence), a
+credential or a consent.
 """
 
 
