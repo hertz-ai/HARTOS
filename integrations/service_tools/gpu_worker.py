@@ -1450,6 +1450,7 @@ class ToolWorker:
         request_timeout: float = 120.0,
         idle_timeout: float = 300.0,
         python_exe: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
         # Back-compat aliases — callers on the old API still work
         worker_module: Optional[str] = None,
         worker_args: Optional[list] = None,
@@ -1485,6 +1486,10 @@ class ToolWorker:
                         `_get_or_start` time, so callers may set
                         `tool.python_exe = '...'` after construction
                         before first synth.
+            env: Variables the worker's process starts with, over this
+                 process's own (GPUWorker's env).  Read at each start, so a
+                 numeric pool is sized from them before anything is
+                 imported (speaker_turns: one OpenMP thread).
 
             worker_module / worker_args: DEPRECATED — legacy aliases. If
                 `tool_module` is not given, we fall back to `worker_module`.
@@ -1512,6 +1517,7 @@ class ToolWorker:
         self.request_timeout = request_timeout
         self.idle_timeout = idle_timeout
         self.python_exe = python_exe
+        self.env: Dict[str, str] = dict(env or {})
         # The device the orchestrator decided ('gpu', 'cpu'), handed over by
         # the model's loader before the start and read at _get_or_start time.
         # None (a tool started any other way) books VRAM as before.
@@ -1925,6 +1931,10 @@ class ToolWorker:
                     self.python_exe
                     or _resolve_backend_venv_python(self.tool_name)
                 )
+                # The tool's own variables; a worker put off the GPU sees no GPU.
+                env = dict(self.env)
+                if not on_gpu:
+                    env['CUDA_VISIBLE_DEVICES'] = NO_GPU
                 self._worker = GPUWorker(
                     name=self.tool_name,
                     module=self._DISPATCHER,
@@ -1932,7 +1942,7 @@ class ToolWorker:
                     request_timeout=self.request_timeout,
                     python_exe=spawn_python,
                     args=cli_args,
-                    env=None if on_gpu else {'CUDA_VISIBLE_DEVICES': NO_GPU},
+                    env=env or None,
                 )
                 self._worker.start()
                 spawned = True

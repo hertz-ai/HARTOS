@@ -1,0 +1,395 @@
+"""The open mic keeps what the speech labels call speech (design D10 v4, A).
+
+What broke (triage D10, 12-01): 349 decodes of a full 60 s of room sound, each
+"Detected language 'jw'"; 0 finals for 28 of 30 stream-rerun clips, because
+each of those flushes held the one-at-a-time speech worker a median 21.3 s.
+Owner 2026-12-01: "we added NeMo for exactly this and benchmarked".
+
+The rules, through the real stream handler with a socket that hands over
+microphone frames (0.256 s each) and a scripted speech_in that hears like the
+model (a span wherever a window holds a voice):
+  * every second of audio received, the last 4 s are labelled fresh, ending
+    exactly on the second;
+  * a 0.05 s piece of the buffer is cut only when it is older than 5 s and 3
+    or more answered windows called it silent; a piece left with fewer
+    answers (skipped ticks) gets a catch-up window, so the cut never stalls;
+  * the stream's first second is never cut (every window over it starts at
+    the stream's first sample);
+  * no interim decode while the buffer holds no labelled speech;
+  * a labelled pause of STREAM_PAUSE_SECONDS ends the utterance;
+  * an answer is placed by its own window's time, and acts on nothing once
+    the utterance it was asked for has ended;
+  * a stream with no labels behaves as it did before them.
+"""
+import asyncio
+import os
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from integrations.audio import speaker_turns  # noqa: E402
+from integrations.service_tools import whisper_tool as wt  # noqa: E402
+from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
+    CONTINUOUS, FINAL, RATE, ROOM, SAID, VOICE, _audio, _frames, _serve, _Socket)
+
+FRAME_BYTES = 4096 * 2
+LINE = 200          # the stand-ins' voice line: a sample at or over it is a voice
+
+
+def _frames_of(pcm):
+    return [pcm[i:i + FRAME_BYTES] for i in range(0, len(pcm), FRAME_BYTES)]
+
+
+def _marked_room(seconds):
+    """Room sound under the voice line whose samples say where they are: the
+    second they belong to (0..97), plus 100 on each second's first and last
+    sample, so a window shows which seconds it starts and ends on."""
+    i = np.arange(int(seconds * RATE))
+    edge = (i % RATE == 0) | (i % RATE == RATE - 1)
+    return ((i // RATE) % 98 + np.where(edge, 100, 0)).astype('<i2').tobytes()
+
+
+def _grid_end(x):
+    """The second a window ends on, or None when it does not end on one."""
+    if len(x) and x[0] >= 100 and x[-1] >= 100:
+        return int(x[-1]) - 100 + 1
+    return None
+
+
+def _loud(data):
+    x = np.frombuffer(data[:len(data) - len(data) % 2], dtype='<i2').astype(np.int32)
+    return np.flatnonzero(np.abs(x) >= LINE)
+
+
+def _labeller(windows=None, answer=None):
+    """A stand-in for speaker_turns.speech_in that hears like the model: one
+    span per run of voice, in seconds from the window's first sample.
+    ``windows`` collects each window's samples; ``answer(x, spans)`` may change
+    one window's answer (None: no answer for it)."""
+    def _speech_in(pcm):
+        x = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype='<i2')
+        loud = (np.abs(x.astype(np.int32)) >= LINE).astype(np.int8)
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], loud, [0]))))
+        spans = [(s / RATE, e / RATE) for s, e in zip(edges[::2], edges[1::2])]
+        if windows is not None:
+            windows.append(x)
+        return answer(x, spans) if answer is not None else spans
+    return _speech_in
+
+
+def _transcriber(decodes, interim_text=None):
+    """A stand-in decode that hears like a model and records every decode as
+    (the final's kind or 'interim', its audio): words where a voice is, and
+    how long ago its last word ended."""
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        data = buf.getvalue()
+        loud = _loud(data)
+        decodes.append(('interim' if keep_buffer else kind, data))
+        if keep_buffer:
+            wt._decode_timing.quiet_s = (
+                None if not len(loud) else (len(data) // 2 - 1 - loud[-1]) / float(RATE))
+            if interim_text is not None:
+                return (interim_text, 'en')
+            return ('hel' if len(loud) else '', 'en')
+        return (SAID if len(loud) else '', 'en')
+    return _transcribe
+
+
+class _Mic(_Socket):
+    """Frames spaced out as a microphone's are (shortened), so a label answer
+    arrives between frames; ``after[i]`` runs once message ``i`` was read."""
+
+    def __init__(self, messages, path='/', after=None):
+        super().__init__(messages, path=path)
+        self.after = after or {}
+
+    def __aiter__(self):
+        async def _gen():
+            for i, m in enumerate(self._messages):
+                await asyncio.sleep(0.01)
+                self.consumed += 1
+                yield m
+                if i in self.after:
+                    self.after[i]()
+        return _gen()
+
+
+def _serve_labelled(socket, speech_in, transcribe, ready=True, asked=None):
+    def _ready():
+        if asked is not None:
+            asked.append(1)
+        return ready
+    with mock.patch.object(speaker_turns, 'labels_ready', _ready, create=True), \
+            mock.patch.object(speaker_turns, 'speech_in', speech_in, create=True), \
+            mock.patch.object(wt, '_transcribe_buffer', transcribe), \
+            mock.patch.object(wt, '_maybe_ingest_audio_sensor'):
+        _serve(socket)
+    return socket
+
+
+def _seconds(name):
+    return getattr(speaker_turns, name)
+
+
+def _kept_bound_bytes():
+    """What the open buffer may hold in a room: the stream's first second,
+    the 5 s (one window and one step) no piece is cut before, and up to two
+    steps more between answers."""
+    step, window = _seconds('LABEL_STEP_SECONDS'), _seconds('LABEL_WINDOW_SECONDS')
+    return int((step + window + step + 2 * step) * RATE) * 2
+
+
+class TheRoomIsNeverDecoded(unittest.TestCase):
+
+    def test_ninety_seconds_of_room_give_no_decode_and_no_flush(self):
+        decodes, asked = [], []
+        socket = _serve_labelled(_Mic([CONTINUOUS, *_frames(90.0, ROOM)]), _labeller(),
+                                 _transcriber(decodes), asked=asked)
+        self.assertEqual([k for k, _ in decodes], [])
+        self.assertEqual(socket.sent, [])
+        self.assertEqual(len(asked), 1, 'the check runs once per stream')
+
+    def test_the_room_the_page_ends_holds_only_a_few_seconds(self):
+        decodes = []
+        _serve_labelled(_Mic([CONTINUOUS, *_frames(90.0, ROOM), FINAL]), _labeller(),
+                        _transcriber(decodes))
+        self.assertEqual([k for k, _ in decodes], ['client'])
+        self.assertLessEqual(len(decodes[0][1]), _kept_bound_bytes())
+
+    def test_a_push_to_talk_stream_asks_for_no_labels(self):
+        decodes, asked, windows = [], [], []
+        _serve_labelled(_Mic([*_frames(3.0, VOICE), FINAL]), _labeller(windows),
+                        _transcriber(decodes), asked=asked)
+        self.assertEqual((asked, windows), ([], []))
+        self.assertIn('client', [k for k, _ in decodes])
+
+
+class SpeechThenALabelledPause(unittest.TestCase):
+
+    def test_one_final_with_the_speech_and_the_room_in_front_of_it(self):
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames(20.0, ROOM), *_frames(2.0, VOICE), *_frames(3.0, ROOM)]),
+            _labeller(), _transcriber(decodes))
+        self.assertEqual(socket.finals(), [SAID])
+        self.assertEqual(socket.ends(), [])
+        finals = [d for k, d in decodes if k != 'interim']
+        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause'])
+        loud = _loud(finals[0])
+        self.assertEqual(len(loud), int(2.0 * RATE), 'the speech was cut')
+        self.assertLess(loud[0], int(20.0 * RATE), 'the 20 s of room in front was never cut')
+        # Room in front of the speech: nothing younger than one window and one
+        # step is cut, so at least one window of it is kept (design v3 MUST 2).
+        self.assertGreaterEqual(loud[0], int(_seconds('LABEL_WINDOW_SECONDS') * RATE))
+        # And the pause that ended it.
+        self.assertGreaterEqual(len(finals[0]) // 2 - 1 - loud[-1],
+                                int(wt.STREAM_PAUSE_SECONDS * RATE) - 1)
+
+
+class SkippedTicksNeverStallTheCut(unittest.TestCase):
+
+    def _run(self, skipped):
+        windows, failed, decodes = [], [], []
+
+        def _answer(x, spans):
+            end = _grid_end(x)
+            if end in skipped and end not in failed:
+                failed.append(end)
+                return None
+            return spans
+
+        # Longer than the 60 s ceiling: a cut that stalled would flush.
+        _serve_labelled(_Mic([CONTINUOUS, *_frames_of(_marked_room(75.0)), FINAL]),
+                        _labeller(windows, _answer), _transcriber(decodes))
+        self.assertEqual(sorted(failed), sorted(skipped), 'the ticks were not skipped')
+        kinds = [k for k, _ in decodes]
+        self.assertNotIn('flush', kinds)
+        self.assertEqual(kinds.count('client'), 1)
+        page_end = [d for k, d in decodes if k == 'client'][0]
+        self.assertLessEqual(len(page_end), _kept_bound_bytes())
+        return windows
+
+    def test_one_skipped_tick(self):
+        self._run({20})
+
+    def test_two_skipped_ticks_get_a_catch_up_window(self):
+        windows = self._run({20, 21})
+        catch_up = [x for x in windows if _grid_end(x) is None]
+        self.assertTrue(catch_up, 'no catch-up window was asked')
+        window = int(_seconds('LABEL_WINDOW_SECONDS') * RATE)
+        self.assertTrue(all(len(x) == window for x in catch_up))
+
+
+class WindowsEndOnTheSecond(unittest.TestCase):
+
+    def test_quarter_second_frames_give_windows_on_the_exact_second(self):
+        windows = []
+        # Half a second past the last window, so its answer is in before the end.
+        _serve_labelled(_Mic([CONTINUOUS, *_frames_of(_marked_room(12.5))]),
+                        _labeller(windows), _transcriber([]))
+        self.assertEqual([_grid_end(x) for x in windows], list(range(1, 13)))
+        window = int(_seconds('LABEL_WINDOW_SECONDS') * RATE)
+        self.assertEqual([len(x) for x in windows],
+                         [min(k * RATE, window) for k in range(1, 13)])
+
+
+class TheFirstSecond(unittest.TestCase):
+
+    def test_the_streams_first_second_is_never_cut(self):
+        first = _audio(1.0, 150)            # under the voice line, but not the room
+        rest = _audio(30.0, ROOM)
+        decodes = []
+        _serve_labelled(_Mic([CONTINUOUS, *_frames_of(first), *_frames_of(rest), FINAL]),
+                        _labeller(), _transcriber(decodes))
+        self.assertEqual([k for k, _ in decodes], ['client'])
+        data = decodes[0][1]
+        self.assertLess(len(data), len(first) + len(rest), 'nothing was cut')
+        self.assertEqual(data[:len(first)], first, 'the first second was cut')
+        # What follows it is the newest audio, whole: the cut left no gap.
+        self.assertEqual(data[len(first):], (first + rest)[-(len(data) - len(first)):])
+
+
+class ALateAnswer(unittest.TestCase):
+
+    def test_an_answer_that_comes_after_the_page_ended_the_utterance_ends_nothing_after_it(self):
+        # The voice ends on the 8th second; the window that ends there answers
+        # only after the page has ended the utterance (the agent started
+        # speaking).  Placed by its own window's time, its speech is before the
+        # next utterance, so the room after the page's end is never decoded.
+        room, voice = _frames(6.0, ROOM), _frames(2.0, VOICE)
+        final_at = 1 + len(room) + len(voice)
+        released = threading.Event()
+        calls = []
+
+        def _answer(x, spans):
+            calls.append(1)
+            if len(calls) == 8:
+                released.wait(5.0)
+            return spans
+
+        decodes = []
+        socket = _Mic([CONTINUOUS, *room, *voice, FINAL, *_frames(6.0, ROOM)],
+                      after={final_at + 2: released.set})
+        _serve_labelled(socket, _labeller(answer=_answer), _transcriber(decodes))
+        kinds = [k for k, _ in decodes]
+        self.assertIn('client', kinds)
+        self.assertEqual(kinds[kinds.index('client') + 1:], [],
+                         'the room after the page ended the utterance was decoded')
+        self.assertEqual(socket.finals(), [SAID])
+        self.assertGreaterEqual(len(calls), 8)
+
+
+class ASlowLabel(unittest.TestCase):
+
+    def test_reading_never_waits_on_a_slow_label(self):
+        seen, calls = [], []
+        box = []
+
+        def _answer(x, spans):
+            calls.append(1)
+            if len(calls) == 3:
+                before = box[0].consumed
+                time.sleep(0.3)
+                seen.append((before, box[0].consumed))
+            return spans
+
+        # Long enough that frames are still coming when the slow call returns.
+        socket = _Mic([CONTINUOUS, *_frames(30.0, ROOM)])
+        box.append(socket)
+        _serve_labelled(socket, _labeller(answer=_answer), _transcriber([]))
+        self.assertTrue(seen, 'no label was asked')
+        before, after = seen[0]
+        self.assertGreaterEqual(after - before, 5, 'the reader stopped while a label ran')
+
+
+class WordsShownForRoomEndOnThePage(unittest.TestCase):
+
+    def test_a_cut_after_shown_words_sends_the_empty_final(self):
+        # The first two windows get no answer, so interims run as before
+        # labels and show the decode's words for the room; once three answered
+        # windows call it silent it is cut, and the words come off the page.
+        calls = []
+
+        def _answer(x, spans):
+            calls.append(1)
+            return None if len(calls) <= 2 else spans
+
+        socket = _serve_labelled(_Mic([CONTINUOUS, *_frames(12.0, ROOM)]),
+                                 _labeller(answer=_answer),
+                                 _transcriber([], interim_text='Thank you.'))
+        shown = [i for i, m in enumerate(socket.sent)
+                 if not m.get('is_final') and m.get('text') == 'Thank you.']
+        self.assertTrue(shown, 'no words were shown')
+        self.assertEqual(socket.finals(), [])
+        ends = [i for i, m in enumerate(socket.sent) if m.get('is_final') and not m.get('text')]
+        self.assertTrue(ends, 'the shown words stayed on the page')
+        self.assertGreater(ends[0], shown[0])
+
+
+class TheCeilingCarryAndTheCut(unittest.TestCase):
+
+    def test_no_speech_is_lost_across_the_carry_and_the_room_after_is_cut(self):
+        from tests.unit.test_the_long_cut_never_splits_a_sentence import (
+            _speech, _wordy_model, _words)
+        layout = [(3.0, 'room'), *_words(107, 0.5, 0.1), (8.0, 'room')]
+        pcm = _speech(layout)
+        kinds, heard = [], []
+        model = _wordy_model()
+
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+            if not keep_buffer:
+                kinds.append((kind, len(buf.getvalue())))
+            return model(buf, keep_buffer=keep_buffer, language=language, kind=kind)
+
+        with mock.patch.object(wt, '_hear_voice',
+                               lambda user_id, data, words: heard.append((data, words))), \
+                mock.patch.object(wt, '_phones_wanted', lambda user_id: False):
+            socket = _serve_labelled(_Mic([CONTINUOUS, *_frames_of(pcm), FINAL],
+                                          path='/?user_id=42'),
+                                     _labeller(), _transcribe)
+            for _ in range(100):
+                if sum(1 for _d, w in heard if w) >= 2:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.1)
+        self.assertIn('flush', [k for k, _ in kinds], 'the ceiling was never reached')
+        self.assertEqual(sum(len(f.split()) for f in socket.finals()), 107)
+        self.assertEqual(sum(len(_loud(d)) for d, _w in heard), len(_loud(pcm)),
+                         'speech was lost')
+        # The room after the speech ended its utterance and was cut down.
+        self.assertIn('pause', [k for k, _ in kinds], 'no labelled pause ended the speech')
+        self.assertEqual(kinds[-1][0], 'client')
+        self.assertLessEqual(kinds[-1][1], _kept_bound_bytes())
+
+
+class WithoutLabels(unittest.TestCase):
+    """No pinned runtime, no files, a test process, or a worker that never
+    answers: the stream works as it did before labels."""
+
+    def _today(self, ready, speech_in):
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames(1.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM)]),
+            speech_in, _transcriber([]), ready=ready)
+        self.assertEqual(socket.finals(), [SAID])
+        decodes = []
+        _serve_labelled(_Mic([CONTINUOUS, *_frames(62.0, ROOM)]), speech_in,
+                        _transcriber(decodes), ready=ready)
+        kinds = [k for k, _ in decodes]
+        self.assertIn('interim', kinds)
+        self.assertIn('flush', kinds)
+
+    def test_a_stream_the_check_says_no_to(self):
+        self._today(False, _labeller())
+
+    def test_labels_that_never_answer(self):
+        self._today(True, lambda pcm: None)
+
+
+if __name__ == '__main__':
+    unittest.main()

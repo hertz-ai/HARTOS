@@ -1699,15 +1699,22 @@ def _run_engine_chain(audio_path: str, language: str = None,
     return json.dumps({"error": "No STT engine available (install faster-whisper)"})
 
 
-# Who spoke when (integrations/audio/speaker_turns.py) is NOT asked here.
-# HARTOS 36c049749 asked it about every window before the decode and skipped
-# the decode when it answered "nobody".  Review rv_36c0 (30 Nov 2026), then
-# reproduced: a word that starts at the first sample of a window is missed
-# (10 of 36 cases; every case is found with 0.1 s of audio in front of it),
-# so that skip dropped a child's word said as the mic opened; and asking
-# about the whole window on every call cost 0.4 s at 6 s of audio and 4 s at
-# 20 s.  It comes back fed one stream per microphone, so the model always
-# has what came before, and as a label for the agent, never as a drop.
+# Who spoke when (integrations/audio/speaker_turns.py) is NOT asked here: a
+# window handed to the decode is decoded.  HARTOS 36c049749 asked it about
+# every window before the decode and skipped the decode when it answered
+# "nobody"; a word that starts at the first sample of a window was missed (10
+# of 36 cases, review rv_36c0, 30 Nov 2026), and asking about the whole
+# window cost 0.4 s at 6 s of audio and 4 s at 20 s.
+#
+# On an open mic its labels now decide what is kept, earlier, in the stream
+# handler (_SpeechLabels).  Owner 2026-12-01, on 60 s of room sound decoded as
+# 'jw': "we added NeMo for exactly this and benchmarked".  Fresh 4 s windows
+# stepping 1 s answer the first-sample miss: every second is labelled in 4
+# windows and 3 of them have audio in front of it.  Measured 12-01 on a 699 s
+# real-room timeline (window_bench.py): child 20/20, soft 20/20,
+# slow+fan+quiet 48/48 found; 2.9 s of 396 s of room called speech; 0.34
+# CPU-seconds per audio second on one thread.  The stream's first second has
+# no window with audio in front of it, so it is never cut.
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
@@ -2031,6 +2038,11 @@ STREAM_INTERIM_WINDOW_BYTES = (
 # When a stream ends, its last interim/final may still be decoding; the
 # handler waits this long for it (the worker's own bound is 180 s).
 STREAM_DRAIN_TIMEOUT_S = 30
+# An open mic's speech labels are counted per this much audio: the resolution
+# the label rules were replayed at on the 699 s real-room timeline
+# (replay_bench.py 12-01: 0 s of labelled speech cut, the closest cut 2.31 s
+# before a clip's first label).
+STREAM_LABEL_BIN_SECONDS = 0.05
 
 
 def _transcribe_final(audio_buffer, language=None, kind='final'):
@@ -2053,6 +2065,19 @@ def _carry_in_front(buf, carried: bytes) -> None:
     # The next ceiling never carries this audio again (_cut_at_longest_quiet,
     # not_before_s), so no audio is decoded more than twice.
     buf.carried_bytes = len(carried)
+
+
+def _cut_head(buf, nbytes: int) -> None:
+    """Take ``nbytes`` off the front of ``buf``, in the same object, so
+    whoever holds it keeps it; audio carried in front of it
+    (_carry_in_front) is less by what went."""
+    rest = buf.getvalue()[nbytes:]
+    buf.seek(0)
+    buf.truncate(0)
+    buf.write(rest)
+    carried = getattr(buf, 'carried_bytes', 0)
+    if carried:
+        buf.carried_bytes = max(0, carried - nbytes)
 
 
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
@@ -2403,6 +2428,207 @@ def _maybe_ingest_audio_sensor(
             "(subject=%s): %s", subject, e)
 
 
+def _speech_labels_ready() -> bool:
+    """speaker_turns.labels_ready, for a thread: any error is a no."""
+    try:
+        from integrations.audio import speaker_turns
+        return bool(speaker_turns.labels_ready())
+    except Exception:
+        logger.warning('STT stream: could not tell whether speech labels can run',
+                       exc_info=True)
+        return False
+
+
+class _SpeechLabels:
+    """Where one open mic's audio holds speech, as the speaker-turns model
+    labels it, for the stream handler's label rules (design D10).
+
+    Owner 2026-12-01, on 60 s of room sound decoded as 'jw' (349 such decodes
+    in one triage, and 0 finals for 28 of 30 clips stuck behind them): "we
+    added NeMo for exactly this and benchmarked".
+
+    * Every LABEL_STEP_SECONDS of audio received, the last LABEL_WINDOW_SECONDS
+      are labelled on their own (speaker_turns.speech_in), ending exactly on
+      the step.  The page's 0.256 s frames cross a step mid-frame; windows on
+      frame edges drift 1.024 s a step, which left about one bin in ten with
+      too few windows, and the cut stalled there.
+    * One label call at a time, on a thread, so the reader never waits.  A
+      step passed while a call was in flight is skipped; a catch-up window
+      fills what it would have labelled.
+    * Places are connection bytes (spans in connection seconds).  A window's
+      spans are placed by the window's own start, so an answer that comes
+      late lands where its audio was, and the buffer's start is always
+      computed from its length (received minus buffered).
+    * Every answer that arrives counts, late or not; the utterance it was
+      asked for decides only whether it may act (the handler checks that).
+    """
+
+    def __init__(self, received: int):
+        import asyncio
+        from integrations.audio import speaker_turns
+        self._turns = speaker_turns
+        self._loop = asyncio.get_running_loop()
+        self.bps = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE
+        self.window = int(speaker_turns.LABEL_WINDOW_SECONDS * self.bps)
+        self.step = int(speaker_turns.LABEL_STEP_SECONDS * self.bps)
+        # A bin is judged once every window over it has had its step to
+        # answer (5 s)...
+        self.settled = self.window + self.step
+        # ...and cut when all but one of those windows answered (3 of 4), so
+        # one skipped or late step delays a cut and never stops it.
+        self.needed = self.window // self.step - 1
+        self.bin = int(round(STREAM_LABEL_BIN_SECONDS * self.bps))
+        # 8 s: the earliest catch-up window of a bin just settled (ending one
+        # step after it) starts this far back.
+        self.ring_max = self.settled + self.window - self.step
+        self.ring = bytearray()
+        self.spans = []            # (start_s, end_s) of labelled speech
+        self.answers = {}          # bin -> windows that answered over it
+        self.answered_ends = set()  # where the windows that answered ended
+        self.grid = received - received % self.step   # the last step asked
+        self.task = None           # (future, utterance, start, end, asked at)
+        self.lapsed = False        # the newest window got no answer
+        self._said = False
+        # The once-per-stream check, off the loop (it reads the files).
+        self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
+
+    def on(self) -> bool:
+        """The once-per-stream check said yes."""
+        if not self.gate.done():
+            return False
+        ok = bool(self.gate.result())
+        if not self._said:
+            self._said = True
+            logger.info('STT stream: speech labels %s', 'on' if ok else
+                        'off (a test process, no pinned runtime, or the files are not here)')
+        return ok
+
+    def hear(self, pcm: bytes) -> None:
+        self.ring += pcm
+        if len(self.ring) > self.ring_max:
+            del self.ring[:len(self.ring) - self.ring_max]
+
+    def harvest(self):
+        """Keep what the label call in flight answered, if it has: its spans
+        and the bins it labelled.  Returns (the utterance it was asked for,
+        the connection byte its window ended at), or None."""
+        if self.task is None or not self.task[0].done():
+            return None
+        future, utterance, start, end, _asked_at = self.task
+        self.task = None
+        try:
+            answer = future.result()
+        except Exception:
+            logger.warning('STT stream: a label call failed', exc_info=True)
+            answer = None
+        if answer is None:
+            if not self.lapsed:
+                logger.info('STT stream: a window got no speech labels; the stream goes '
+                            'on as without them until one does')
+            self.lapsed = True
+            return None
+        self.lapsed = False
+        a, b = start / self.bps, end / self.bps
+        for s, e in answer:
+            s, e = max(a, a + s), min(b, a + e)
+            if e > s:
+                self.spans.append((s, e))
+        for i in range(-(-start // self.bin), end // self.bin):
+            self.answers[i] = self.answers.get(i, 0) + 1
+        self.answered_ends.add(end)
+        return utterance, end
+
+    def acting(self, received: int) -> bool:
+        """Labels arrive: the check said yes, the newest window answered, and
+        the call in flight is not past its step."""
+        if not self.on() or self.lapsed:
+            return False
+        return self.task is None or received - self.task[4] < self.step
+
+    def holds_speech(self, head: int) -> bool:
+        head_s = head / self.bps
+        return any(e > head_s for _s, e in self.spans)
+
+    def paused(self, head: int, end: int) -> bool:
+        """Rule 3: the buffer holds labelled speech, and the window that
+        ended at ``end``, STREAM_PAUSE_SECONDS or more after its last span,
+        labelled nothing after it."""
+        head_s = head / self.bps
+        ends = [e for _s, e in self.spans if e > head_s]
+        return bool(ends) and end / self.bps >= max(ends) + STREAM_PAUSE_SECONDS
+
+    def silent_until(self, head: int, received: int):
+        """Rule 1, for a buffer that holds no labelled speech (so every window
+        that answered over it called it silent): how far its head may be cut,
+        and the first settled bin that stopped the cut for want of answers
+        (None when none did).  The stream's first step (its first second) is
+        never cut: every window over it starts at the stream's first sample,
+        where a word was missed in 10 of 36 cases (rv_36c0)."""
+        start = max(head, self.step)
+        limit = received - self.settled
+        i = start // self.bin
+        while (i + 1) * self.bin <= limit and self.answers.get(i, 0) >= self.needed:
+            i += 1
+        short = i if (i + 1) * self.bin <= limit else None
+        end = i * self.bin
+        return (end if end > start else head), short
+
+    def ask(self, received: int, utterance: int, buf=None) -> None:
+        """Send the next label call when none is in flight: the newest window
+        ending on the step grid, if one is due; else, given the open buffer
+        (``buf``, while rule 1 may cut it), a catch-up window for the first
+        settled bin with too few answers."""
+        if self.task is not None or not self.on():
+            return
+        ring_start = received - len(self.ring)
+        grid = received - received % self.step
+        if grid > self.grid:
+            self.grid = grid
+            start = max(grid - self.window, ring_start, 0)
+            if grid > start:
+                self._send(utterance, start, grid,
+                           bytes(self.ring[start - ring_start:grid - ring_start]), received)
+            return
+        if buf is None:
+            return
+        head = received - buf.getbuffer().nbytes
+        _end, short = self.silent_until(head, received)
+        if short is None:
+            return
+        # The bin sits 2 s into the catch-up window, with audio on both sides
+        # of it; if that window already answered, 1 s or 3 s in.
+        half = self.window // 2
+        for ahead in (half, half - self.step, half + self.step):
+            end = (short + 1) * self.bin + ahead
+            if end in self.answered_ends or end > received:
+                continue
+            start = max(end - self.window, 0)
+            if start >= ring_start or head >= ring_start:
+                start = max(start, ring_start)
+                pcm = bytes(self.ring[start - ring_start:end - ring_start])
+            else:
+                # The ring no longer reaches back (labels were away a while):
+                # the open buffer holds the same audio further back.
+                start = max(start, head)
+                pcm = buf.getvalue()[start - head:end - head]
+            if pcm:
+                self._send(utterance, start, end, pcm, received)
+            return
+
+    def _send(self, utterance, start, end, pcm, received) -> None:
+        future = self._loop.run_in_executor(None, self._turns.speech_in, pcm)
+        self.task = (future, utterance, start, end, received)
+
+    def prune(self, head: int) -> None:
+        """Forget what lies before the buffer's start."""
+        head_s = head / self.bps
+        self.spans = [(s, e) for s, e in self.spans if e > head_s]
+        first = head // self.bin
+        for i in [i for i in self.answers if i < first]:
+            del self.answers[i]
+        self.answered_ends = {e for e in self.answered_ends if e > head}
+
+
 async def _stt_stream_handler(websocket):
     """Handle a single streaming STT WebSocket connection.
 
@@ -2476,6 +2702,21 @@ async def _stt_stream_handler(websocket):
     # reader skips a final with no text (Nunba useSpeechRecognition and
     # Demopage both guard on the text); only the live words read it.
     shown = {'utterance': 0, 'words_for': None}
+    # The label lane (design D10, _SpeechLabels): the speaker-turns model's
+    # speech labels decide what an open mic keeps and when its utterance
+    # ends.  Made on the first audio of a stream nobody releases (a call, a
+    # continuous mic); its rules act only while labels arrive, so a stream
+    # with no labels (no pinned runtime, no files, a test process, a worker
+    # that does not answer) goes on exactly as without them.
+    labels = None
+    # The last 'flush' final: until it is done it may still carry audio in
+    # front of the open buffer, so no label rule acts (the buffer's start is
+    # computed from its length).
+    flush_task = None
+    # The stream's first second, taken out of the buffer when its head is
+    # first cut and put back in front of it at its final: it is never cut
+    # (_SpeechLabels.silent_until), and Whisper decides what it holds.
+    first_second = b''
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -2499,7 +2740,11 @@ async def _stt_stream_handler(websocket):
         # ``kind``: how the utterance ended ('client': the page ended it;
         # 'pause': the model's words stopped; 'flush': the buffer reached its
         # most), carried to the decode's log line.
-        nonlocal final_task
+        nonlocal final_task, first_second
+        if first_second:
+            # As carried audio: a 'flush' never carries it again.
+            _carry_in_front(buf, first_second)
+            first_second = b''
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
@@ -2553,6 +2798,7 @@ async def _stt_stream_handler(websocket):
                         _drop_utterance()
                         audio_buffer = io.BytesIO()
                         last_transcribe_size = 0
+                        first_second = b''      # dropped with the utterance it was in
                         continue
                     if ctrl.get('control') == 'final':
                         # The page ended the utterance: everything it sent is decoded,
@@ -2599,10 +2845,15 @@ async def _stt_stream_handler(websocket):
                 # Raw PCM16 mono 16kHz
                 chunk_pcm = bytes(message)
             if chunk_pcm:
+                if (call_id or continuous) and labels is None:
+                    labels = _SpeechLabels(received)
                 audio_buffer.write(chunk_pcm)
                 received += len(chunk_pcm)
+                if labels is not None:
+                    labels.hear(chunk_pcm)
 
             buf_size = audio_buffer.getbuffer().nbytes
+            labels_act = False
 
             # The 60 s ceiling: the final is cut in the longest quiet the model
             # heard, and what follows the cut goes in front of the next buffer
@@ -2610,6 +2861,7 @@ async def _stt_stream_handler(websocket):
             if buf_size >= STREAM_MAX_BUFFER_BYTES:
                 next_buffer = io.BytesIO()
                 _finalize(audio_buffer, 'flush', carry_into=next_buffer)
+                flush_task = final_task
                 audio_buffer = next_buffer
                 last_transcribe_size = 0
                 continue
@@ -2631,21 +2883,70 @@ async def _stt_stream_handler(websocket):
             # pause would split one utterance into two chat submissions.  An
             # open mic has no release: without this its only final was the
             # 30 s flush (owner 2026-11-24, "Nunba, hello" could wait 30 s).
+            #
+            # While speech labels arrive (_SpeechLabels, design D10), they
+            # decide instead, and the words' pause waits: no loudness rule
+            # either way.  Until 2026-11-30 audio under a loudness line was cut
+            # down to the newest interim window here, so a quiet voice lost
+            # everything older than ~6 s before any model heard it (owner
+            # 2026-11-30); what is cut now is only what the model's own labels
+            # called silent, in 3 or more windows.
             if (call_id or continuous) and chunk_pcm:
-                if pause_due['utterance'] == shown['utterance']:
+                heard = labels.harvest() if labels is not None else None
+                labels_act = (labels is not None and labels.acting(received)
+                              and (flush_task is None or flush_task.done()))
+                if labels_act:
+                    pause_due['utterance'] = None
+                    head = received - buf_size          # the buffer's start, computed
+                    labels.prune(head)
+                    # The utterance an answer was asked for guards what it
+                    # does: one asked before the utterance ended acts on
+                    # nothing after it (its spans and bins still count).
+                    if heard is not None and heard[0] == shown['utterance']:
+                        if labels.holds_speech(head):
+                            # Rule 3: a labelled pause ends the utterance.
+                            if labels.paused(head, heard[1]):
+                                _finalize(audio_buffer, 'pause')
+                                audio_buffer = io.BytesIO()
+                                last_transcribe_size = 0
+                                continue
+                        else:
+                            # Rule 1: what every answered window called
+                            # silent is cut from the head, in place (whoever
+                            # holds the buffer keeps it).  Only while the
+                            # buffer holds no labelled speech, so the room
+                            # before speech stays in front of it (nothing
+                            # younger than a window and a step is cut).
+                            cut_to, _short = labels.silent_until(head, received)
+                            if cut_to > head:
+                                if head < labels.step:
+                                    first_second = audio_buffer.getvalue()[:labels.step - head]
+                                if shown['words_for'] == shown['utterance']:
+                                    # Words were shown for it: they come off the page.
+                                    _drop_utterance()
+                                _cut_head(audio_buffer, cut_to - head)
+                                # The interim tick counts bytes received since
+                                # the last interim: a cut comes off its mark too.
+                                last_transcribe_size -= cut_to - head
+                                buf_size -= cut_to - head
+                    labels.ask(received, shown['utterance'],
+                               buf=None if labels.holds_speech(received - buf_size)
+                               else audio_buffer)
+                elif pause_due['utterance'] == shown['utterance']:
                     pause_due['utterance'] = None
                     _finalize(audio_buffer, 'pause')
                     audio_buffer = io.BytesIO()
                     last_transcribe_size = 0
                     continue
-                # Nothing is trimmed while "nobody has spoken": until 2026-11-30
-                # audio under the loudness line was cut down to the newest interim
-                # window here, so a quiet voice on an open mic lost everything
-                # older than ~6 s before any model heard it (owner 2026-11-30).
-                # The buffer is decoded whole at the pause, at the page's end, or
-                # at the long-buffer flush above, as on 2026-10-30.
+                elif labels is not None:
+                    # Asked on while they do not act, so they come back.
+                    labels.ask(received, shown['utterance'])
 
             # Interim transcription every STREAM_CHUNK_BYTES.
+            #
+            # Rule 2 of the labels: while they act, no interim is decoded for a
+            # buffer that holds no labelled speech, so room sound never reaches
+            # Whisper on the way.
             #
             # Realtime fix: decode ONLY the most-recent
             # STREAM_INTERIM_WINDOW_BYTES of audio, not the whole buffer
@@ -2658,7 +2959,8 @@ async def _stt_stream_handler(websocket):
             # on the newest window once it is done, so interims never queue up
             # behind the speaker.
             if (buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
-                    and (interim_task is None or interim_task.done())):
+                    and (interim_task is None or interim_task.done())
+                    and not (labels_act and not labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size

@@ -96,6 +96,19 @@ RUNTIME_FILES_SHA256 = {
     },
 }
 SAMPLE_RATE = 16000
+#: The open mic's speech labels (design D10): every LABEL_STEP_SECONDS of
+#: audio received, the last LABEL_WINDOW_SECONDS are labelled on their own by
+#: the runtime's stateless offline call (speech_in).  Measured 12-01 on a 699 s
+#: real-room timeline (window_bench.py, CPU, one thread): child 20/20, soft
+#: 20/20, slow+fan+quiet 48/48 clips found; 2.9 s of 396 s of room called
+#: speech; 0.34 CPU-seconds per audio second; 0.16 s per window (p95 0.25 s).
+LABEL_WINDOW_SECONDS = 4.0
+#: Stepping 2 s found soft speech in 19 of 20 clips instead of 20 (same bench).
+LABEL_STEP_SECONDS = 1.0
+#: The label worker's numeric pool: one OpenMP thread that sleeps when idle.
+#: One thread labelled a window as fast as two (166 vs 175 ms, window_bench.py
+#: 12-01).  An operator's own value wins (as hevolveai_supervisor.py does).
+_LABEL_WORKER_ENV = {'OMP_NUM_THREADS': '1', 'OMP_WAIT_POLICY': 'PASSIVE'}
 
 _lock = threading.Lock()
 _lib = None
@@ -247,6 +260,10 @@ def _bind(path: Path):
         p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_int32]
     lib.nemo_speech_diar_stream_finish.argtypes = [p]
     lib.nemo_speech_diar_stream_close.argtypes = [p]
+    # One window labelled on its own; its handle is read like a finished
+    # stream's and closed the same way.
+    lib.nemo_speech_diar_offline_f32.argtypes = [
+        p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(p)]
     lib.nemo_speech_diar_frame_count.restype = ctypes.c_int64
     lib.nemo_speech_diar_frame_count.argtypes = [p]
     lib.nemo_speech_diar_seconds_per_frame.restype = ctypes.c_double
@@ -260,6 +277,20 @@ def _check(lib, status: int, what: str) -> None:
     if status != 0:
         raise RuntimeError('speaker turns: %s failed (%s): %s' % (
             what, status, (lib.nemo_speech_asr_last_error() or b'').decode('utf-8', 'replace')))
+
+
+def _segments_of(lib, handle) -> List[Tuple[float, float, int]]:
+    """Every stretch of speech a handle holds, as (start_s, end_s, speaker),
+    in order: a stream's so far, or one labelled window's."""
+    n = ctypes.c_size_t(0)
+    _check(lib, lib.nemo_speech_diar_segments(handle, None, None, 0, ctypes.byref(n)),
+           'segments')
+    if not n.value:
+        return []
+    out = (_Segment * n.value)()
+    _check(lib, lib.nemo_speech_diar_segments(handle, None, out, n.value, ctypes.byref(n)),
+           'segments')
+    return [(s.start_time, s.end_time, int(s.speaker)) for s in out[:n.value]]
 
 
 class Stream:
@@ -299,15 +330,7 @@ class Stream:
         order; times count from the first sample fed.  Empty = nobody spoke."""
         if not self._handle:
             return []
-        n = ctypes.c_size_t(0)
-        _check(self._lib, self._lib.nemo_speech_diar_segments(
-            self._handle, None, None, 0, ctypes.byref(n)), 'segments')
-        if not n.value:
-            return []
-        out = (_Segment * n.value)()
-        _check(self._lib, self._lib.nemo_speech_diar_segments(
-            self._handle, None, out, n.value, ctypes.byref(n)), 'segments')
-        return [(s.start_time, s.end_time, int(s.speaker)) for s in out[:n.value]]
+        return _segments_of(self._lib, self._handle)
 
     def finish(self) -> None:
         """No more audio is coming: label the tail the model was still holding."""
@@ -428,10 +451,12 @@ def ready() -> bool:
     setup is asked for them (on need, in the background) and this answers
     False, so speech goes on being decoded without speaker turns.
 
-    Nothing calls this today (review rv_36c0 of 27d5af136).  A direct call
-    asks model setup for the 107 MB weights every time they are missing,
-    also on a platform with no pinned runtime, where they can never run;
-    read feed()'s docstring before calling either."""
+    Called once per open-mic stream through labels_ready().  A call asks
+    model setup for the 107 MB weights every time they are missing; where no
+    runtime is pinned for this platform it asks nothing and answers False,
+    since the weights could never run there (review rv_36c0 of 27d5af136)."""
+    if runtime_asset() is None:
+        return False
     if _fetched or SpeakerTurnsLoader().is_downloaded(None):
         return True
     try:
@@ -441,6 +466,66 @@ def ready() -> bool:
         logger.warning('speaker turns: model setup could not be asked for the model',
                        exc_info=True)
     return False
+
+
+def _test_process() -> bool:
+    """A test process never starts the real worker (core.platform_paths)."""
+    try:
+        from core.platform_paths import under_test
+        return under_test()
+    except Exception:
+        logger.debug('speaker turns: could not tell a test process', exc_info=True)
+        return False
+
+
+def labels_ready() -> bool:
+    """Once per open-mic stream (the STT stream handler, off its event loop):
+    may this stream ask speech_in for labels?
+
+    No in a test process, which never starts the real worker (asked first,
+    so a test that wants no ready() call sees none); no where no runtime is
+    pinned for this platform (nothing is asked of model setup); no while the
+    files are not on this machine (ready() asks model setup for them); and no
+    when the runtime or the weights on disk are not the pinned ones.  Those
+    are the checks the worker's own start makes (_open_native), so a stream
+    whose worker could not start never asks, and no worker is started again
+    and again for it (design D10 v3, MUST 5)."""
+    if _test_process() or runtime_asset() is None:
+        return False
+    return bool(ready() and runtime_is_the_pinned_one() and SpeakerTurnsLoader()._verified())
+
+
+def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
+    """Where speech is in one window of the microphone (PCM16 mono 16 kHz):
+    ``[(start_s, end_s), ...]`` from the window's first sample, ``[]`` when
+    the model heard nobody, None when there is no answer.  None in a test
+    process, when the worker could not start (its start refuses a runtime
+    or weights that are not the pinned ones), on an error, and when no
+    answer came within the worker's request time (one label step).  The
+    caller then goes on as if there were no labels.
+
+    For the app's process: the window goes to the speaker-turns worker, a
+    process of its own (_worker); nothing native is opened here."""
+    if _test_process():
+        return None
+    import base64
+    try:
+        answer = _worker().call({'op': 'label',
+                                 'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
+    except Exception:
+        logger.warning('speaker turns: a window was not labelled', exc_info=True)
+        return None
+    speech = answer.get('speech') if isinstance(answer, dict) else None
+    if not isinstance(speech, list) or answer.get('error'):
+        logger.debug('speaker turns: no labels for a window: %s',
+                     answer.get('error') if isinstance(answer, dict) else answer)
+        return None
+    try:
+        return [(float(s), float(e)) for s, e in speech]
+    except (TypeError, ValueError):
+        logger.warning('speaker turns: the worker answered spans that are not numbers: %r',
+                       speech[:3])
+        return None
 
 
 def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
@@ -484,6 +569,10 @@ def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
 # word at the first sample of a window fed alone was missed in 10 of 36
 # cases; with 0.1 s in front, 0 of 36).  If it dies the streams are lost and
 # its speaker numbers start again; nothing else is.
+#
+# The open mic's speech labels (design D10, owner 12-01) come through this
+# worker too, as 'label' requests: one window at a time, labelled on its own
+# with no stream state, so nothing grows with time.
 
 _streams = {}
 
@@ -496,11 +585,33 @@ def _load():
     return True
 
 
+def _label(pcm: bytes) -> List[List[float]]:
+    """Worker side: where speech is in one window (PCM16 mono 16 kHz), as
+    [[start_s, end_s], ...] from its first sample, labelled on its own by
+    the runtime's stateless offline call with the model _open_native made
+    (its left context as there).  No speaker numbers: they restart every
+    window, and nothing reads them yet."""
+    import numpy as np
+    samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype='<i2').astype('float32') / 32768.0
+    if not len(samples):
+        return []
+    handle = ctypes.c_void_p()
+    _check(_lib, _lib.nemo_speech_diar_offline_f32(
+        _model_handle(), samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        len(samples), SAMPLE_RATE, ctypes.byref(handle)), 'label')
+    try:
+        return [[round(s, 3), round(e, 3)] for s, e, _k in _segments_of(_lib, handle)]
+    finally:
+        _lib.nemo_speech_diar_stream_close(handle)
+
+
 def _synthesize(_model, req: dict) -> dict:
-    """Worker side: push audio to a microphone's stream, read its turns, or
-    close it."""
+    """Worker side: label one window, push audio to a microphone's stream,
+    read its turns, or close it."""
     import base64
     op, key = req.get('op'), str(req.get('stream') or '')
+    if op == 'label':
+        return {'speech': _label(base64.b64decode(req.get('pcm') or ''))}
     if not key:
         return {'error': 'no stream named'}
     if op == 'close':
@@ -546,6 +657,13 @@ def _worker():
             vram_budget=TURNS_MODEL_ID,
             output_subdir=TURNS_MODEL_ID,   # not used: turns are answered, not written
             engine='nemotron-3-diarization',
+            # A label answers within one step of the open mic (0.16 s per
+            # window, worst 0.34 s, replay_bench.py 12-01); later, it is of no
+            # use to the stream, which goes on as if there were no labels.
+            request_timeout=LABEL_STEP_SECONDS,
+            # Set before the worker imports anything, so its numeric pool is
+            # sized from it; an operator's own value wins.
+            env={var: os.environ.get(var, value) for var, value in _LABEL_WORKER_ENV.items()},
         )
     return _tool
 
@@ -631,8 +749,8 @@ def feed(key) -> Optional[Feed]:
     3. The queue to the worker (_send) has no bound: about 160 MB an hour
        whenever the worker is slower than the microphone, and turns() waits
        behind it.
-    4. ready() asks model setup for the 107 MB weights at every call, also
-       on platforms with no pinned runtime, where they can never run.
+    4. ready() asks model setup for the 107 MB weights at every call while
+       they are missing (no longer where no runtime is pinned: D10).
     """
     try:
         from core.platform_paths import under_test
