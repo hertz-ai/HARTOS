@@ -1788,6 +1788,191 @@ def test_a_call_turn_chat_cannot_answer_falls_to_the_plain_model_and_says_so(
         'a plain answer']
 
 
+# ── An @mention is a turn of the agent: its own prompt through /chat ──────
+#
+# Owner 12-01: "An @mention of a finished agent runs that agent's own turn as
+# the person who mentioned it along with what they said as input.  If agent is
+# not available here then it can run the same agent we are speaking to."  On
+# the desktop (Nunba turns HEVOLVE_FLAG_DISPATCH_VIA_CHAT on) the mention went
+# through a second /chat sender that dialled localhost:6777, where the desktop
+# never listens; these pin the one sender a call turn already uses.
+
+MENTION_WORDS = 'teach me fractions'
+
+
+def _mention_rig(db, monkeypatch, chat_on=True, **rig):
+    """_call_turn_rig, a post by the speaker the mention is in, and no
+    outbound publish (NotificationService's realtime hook).  Returns (agent,
+    speaker, post, posts, plain, minted)."""
+    agent, speaker, posts, plain, minted = _call_turn_rig(db, monkeypatch, **rig)
+    from integrations.social import realtime
+    monkeypatch.setattr(realtime, 'on_notification', lambda *a, **kw: None)
+    monkeypatch.setattr(realtime, 'publish_event', lambda *a, **kw: None)
+    monkeypatch.setattr(realtime, '_get_publisher', lambda: None)
+    if chat_on:
+        monkeypatch.setenv('HEVOLVE_FLAG_DISPATCH_VIA_CHAT', 'true')
+    from integrations.social.models import Post
+    com = _seed_community(db, speaker.id)
+    post = Post(id=str(uuid.uuid4()), author_id=speaker.id, community_id=com.id,
+                title='fractions', content=f'@{agent.username} {MENTION_WORDS}',
+                content_type='text')
+    db.add(post)
+    db.commit()
+    return agent, speaker, post, posts, plain, minted
+
+
+def _mention(agent, speaker, post, author_id=None):
+    from integrations import agentic_router
+    agentic_router.dispatch_to_agent(
+        agent_id=agent.id, prompt=MENTION_WORDS, synchronous=True,
+        context={'source_kind': 'post', 'source_id': post.id,
+                 'author_id': author_id or speaker.id, 'tenant_id': None})
+
+
+def _comments(db, post):
+    from sqlalchemy import text
+    return [tuple(r) for r in db.execute(text(
+        "SELECT author_id, content FROM comments WHERE post_id = :pid"),
+        {'pid': post.id}).fetchall()]
+
+
+def _record_of_prompt_54(**fields):
+    """Rewrite the rig's agent record (prompt 54, two flows) with ``fields``."""
+    import json as _json
+    import core.platform_paths
+    path = os.path.join(core.platform_paths.get_recipe_prompts_dir(), '54.json')
+    with open(path, 'w') as f:
+        _json.dump(dict({'flows': [{'flow_name': 'f0'}, {'flow_name': 'f1'}]},
+                        **fields), f)
+
+
+def test_a_mention_with_chat_on_is_the_mentioned_agents_own_turn(
+        fresh_db, monkeypatch):
+    """FAILS BEFORE THE FIX: the mention went out to localhost:6777 as the
+    default prompt, with no 'text' key, no token and no request id."""
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, minted = _mention_rig(db, monkeypatch)
+    _mention(agent, speaker, post)
+
+    assert len(posts) == 1, 'the mention reached this node\'s /chat once'
+    sent = posts[0]
+    assert sent['url'] == 'http://this-node/chat'
+    body = sent['json']
+    assert str(body['prompt_id']) == '54'
+    assert body['user_id'] == speaker.id
+    assert body['prompt'] == body['text'] == MENTION_WORDS
+    assert body['create_agent'] is False
+    assert body['media_mode'] == 'text'
+    assert body['channel_context'] == {'source_kind': 'post',
+                                       'source_id': post.id}
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    assert is_genuine_user_request(body['request_id'])
+    assert minted == [{'user_id': speaker.id, 'role': 'user', 'lane': None,
+                       'rid': None}]
+    assert sent['headers'] == {'Authorization': 'Bearer t'}
+    assert plain == []
+    assert _comments(db, post) == [(agent.id, 'Halves are two equal parts.')]
+
+
+@pytest.mark.parametrize('body', [
+    'hartos-generic-error',
+    {'text': 'Your local AI is busy with another task right now. '
+             'Send your message again in a moment.',
+     'error': 'local_llm_starting', 'success': False},
+])
+def test_a_mention_failure_notice_is_never_posted_as_the_agents_words(
+        fresh_db, monkeypatch, body):
+    """FAILS BEFORE THE FIX (the generic error case): a /chat answer that
+    says it failed is no reply (chat_turn_answer); the plain model answers."""
+    db, _ = fresh_db
+    if body == 'hartos-generic-error':
+        body = _hartos_generic_error()
+    agent, speaker, post, posts, plain, _ = _mention_rig(
+        db, monkeypatch, chat_body=body)
+    _mention(agent, speaker, post)
+    assert len(posts) == 1
+    assert plain == [MENTION_WORDS]
+    assert _comments(db, post) == [(agent.id, 'a plain answer')]
+
+
+def test_a_mention_reads_the_bundled_desktops_text_answer(fresh_db, monkeypatch):
+    """FAILS BEFORE THE FIX: Nunba's /chat answers under 'text'."""
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, _ = _mention_rig(
+        db, monkeypatch, chat_body={'text': 'From the desktop.'})
+    _mention(agent, speaker, post)
+    assert plain == []
+    assert _comments(db, post) == [(agent.id, 'From the desktop.')]
+
+
+@pytest.mark.parametrize('author', ['unknown', 'agent'])
+def test_a_mention_by_no_person_here_sends_no_turn(fresh_db, monkeypatch, author):
+    """FAILS BEFORE THE FIX: a turn runs as the person who wrote; an author
+    who is no person here is never minted a token, so /chat is not asked."""
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, minted = _mention_rig(db, monkeypatch)
+    _mention(agent, speaker, post,
+             author_id=agent.id if author == 'agent' else author)
+    assert posts == [] and minted == []
+    assert plain == [MENTION_WORDS]
+
+
+@pytest.mark.parametrize('prompt_file,flows_built', [(False, 0), (True, 1)])
+def test_a_mention_of_an_agent_not_finished_here_is_answered_by_this_nodes_assistant(
+        fresh_db, monkeypatch, prompt_file, flows_built):
+    """FAILS BEFORE THE FIX.  Owner 12-01: "If agent is not available here
+    then it can run the same agent we are speaking to": this node's own
+    assistant (prompt_id None), as the person, not the plain model."""
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, minted = _mention_rig(
+        db, monkeypatch, prompt_file=prompt_file, flows_built=flows_built)
+    _mention(agent, speaker, post)
+    assert len(posts) == 1
+    body = posts[0]['json']
+    assert posts[0]['url'] == 'http://this-node/chat'
+    assert body['prompt_id'] is None
+    assert body['user_id'] == speaker.id
+    assert body['prompt'] == body['text'] == MENTION_WORDS
+    assert minted and minted[0]['user_id'] == speaker.id
+    assert plain == []
+    assert _comments(db, post) == [(agent.id, 'Halves are two equal parts.')]
+
+
+def test_a_mention_with_chat_off_is_answered_by_the_plain_model(
+        fresh_db, monkeypatch):
+    """The flag off (standalone and central default) keeps the plain model."""
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, _ = _mention_rig(
+        db, monkeypatch, chat_on=False)
+    _mention(agent, speaker, post)
+    assert posts == []
+    assert plain == [MENTION_WORDS]
+    assert _comments(db, post) == [(agent.id, 'a plain answer')]
+
+
+def test_a_mention_of_another_persons_private_agent_does_not_run_it(
+        fresh_db, monkeypatch):
+    """FAILS BEFORE THE FIX.  Owner 12-01: "a private agent is simply not even
+    listed"; the one private rule (core.prompt_files, as ask_agent uses) keeps
+    its turn from running; this node's assistant answers instead."""
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, _ = _mention_rig(db, monkeypatch)
+    _record_of_prompt_54(creator_user_id='someone-else', is_public=False)
+    _mention(agent, speaker, post)
+    assert len(posts) == 1
+    assert posts[0]['json']['prompt_id'] is None
+    assert plain == []
+
+
+def test_a_mention_of_the_persons_own_private_agent_runs_it(fresh_db, monkeypatch):
+    db, _ = fresh_db
+    agent, speaker, post, posts, plain, _ = _mention_rig(db, monkeypatch)
+    _record_of_prompt_54(creator_user_id=speaker.id, is_public=False)
+    _mention(agent, speaker, post)
+    assert len(posts) == 1
+    assert str(posts[0]['json']['prompt_id']) == '54'
+
+
 def test_decide_media_mode_excludes_left_participants(monkeypatch):
     """Active count uses left_at IS NULL — left rows don't count."""
     monkeypatch.delenv('LIVEKIT_MESH_THRESHOLD', raising=False)
