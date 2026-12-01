@@ -14505,16 +14505,22 @@ def get_prompts():
             _agent['fillers'] = _with_idle_face(
                 _agent.get('fillers') or [], _agent.get('prompt_id'),
                 _agent.get('teacher_avatar_id'), phone_base=_phone_base)
-            # Until its idle clip is made (a quiet machine), the page shows the agent's portrait
-            # (utils/idleFace).  An agent whose face is its avatar names no image of its own, so
-            # it is listed with its avatar's (core.teacher_avatar, cached); none found, as before.
-            if not _agent.get('image_url'):
-                try:
-                    from core.teacher_avatar import lookup_avatar
-                    _agent['image_url'] = lookup_avatar(
-                        _agent.get('teacher_avatar_id')).get('image_url') or ''
-                except Exception:
-                    app.logger.debug(f"/prompts: no portrait for agent {_agent.get('prompt_id')}")
+        # Until its idle clip is made (a quiet machine), the page shows the agent's portrait
+        # (utils/idleFace).  An agent whose face is its avatar names no image of its own, so
+        # it is listed with its avatar's (core.teacher_avatar, cached); none found, as before.
+        # Each avatar is asked once and all at the same time, and the list waits at most
+        # LISTING_BUDGET_S (lookup_avatars; review rv_36c0 F1 on 3628e3fcb).
+        _no_portrait = [_a for _a in _face_agents if not _a.get('image_url')]
+        if _no_portrait:
+            try:
+                from core.teacher_avatar import avatar_id_from, lookup_avatars
+                _portraits = lookup_avatars([_a.get('teacher_avatar_id') for _a in _no_portrait])
+            except Exception:
+                avatar_id_from, _portraits = (lambda _v: None), {}
+                app.logger.debug("/prompts: portraits skipped", exc_info=True)
+            for _agent in _no_portrait:
+                _answer = _portraits.get(avatar_id_from(_agent.get('teacher_avatar_id'))) or {}
+                _agent['image_url'] = _answer.get('image_url') or ''
 
     return jsonify(prompts)
 
