@@ -13,7 +13,9 @@ live, 31 of 34 such utterances kept nothing.  Text that survived was dropped
 once more after the decode when the VAD had heard nothing.
 
 What stays is the model's own filter with the library's defaults
-(no_speech 0.6, avg_logprob -1.0).
+(no_speech 0.6, avg_logprob -1.0).  The detector's code went on 2026-12-01
+(owner: "remove all junk filters we agreed to remove"), so nothing here
+patches it any more: there is nothing left to ask.
 """
 import json
 import os
@@ -46,12 +48,9 @@ class TheDecodeRefusesNothing(unittest.TestCase):
 
     def _decode(self, segments, **call):
         model = _Model(segments)
-        # A VAD that hears no speech: it must change nothing.
         with mock.patch.object(wt, '_decode_on_faster_whisper',
                                lambda size, decode: decode(model)), \
-                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'), \
-                mock.patch.object(wt, '_speech_in', lambda path: (object(), 0.0)), \
-                mock.patch.object(wt, '_fits_one_decode_window', lambda audio: True):
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
             raw = wt._faster_whisper_transcribe('clip.wav', **call)
         return model, json.loads(raw)
 
@@ -63,6 +62,26 @@ class TheDecodeRefusesNothing(unittest.TestCase):
     def test_no_token_cap_is_put_on_the_decode(self):
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertNotIn('max_new_tokens', model.calls[0][1])
+
+    def test_the_model_is_handed_the_clip_itself(self):
+        # Not audio a detector decoded and cut first.
+        model, _ = self._decode([_segment(' hello', 0.05)])
+        self.assertEqual(model.calls[0][0], 'clip.wav')
+
+    def test_no_language_is_pinned(self):
+        # Owner 2026-11-27: "multilanguage lang agnostic".  Moved here from
+        # test_stt_decodes_only_speech_and_is_bounded.py when its VAD and
+        # token-bound tests went with that code (2026-12-01).
+        model, _ = self._decode([_segment(' hello', 0.05)])
+        kw = model.calls[0][1]
+        self.assertNotIn('language', kw)
+        self.assertIs(kw['multilingual'], True)
+
+    def test_a_language_the_caller_names_is_kept(self):
+        model, _ = self._decode([_segment(' vanakkam', 0.05)], language='ta')
+        kw = model.calls[0][1]
+        self.assertEqual(kw['language'], 'ta')
+        self.assertNotIn('multilingual', kw)
 
     def test_an_interim_window_is_decoded_whatever_a_detector_says(self):
         model, out = self._decode([_segment(' ball', 0.2)], closed=False)
@@ -112,8 +131,7 @@ class NothingDropsTheTextAfterTheDecode(unittest.TestCase):
 
     def test_text_is_kept_when_a_detector_heard_no_speech_in_the_audio(self):
         raw = json.dumps({'text': 'hello can you hear me', 'language': 'en'})
-        with mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: raw), \
-                mock.patch.object(wt, '_no_speech_in', lambda path: True):
+        with mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: raw):
             out = json.loads(wt._transcribe_impl('clip.wav'))
         self.assertEqual(out['text'], 'hello can you hear me')
 

@@ -18,10 +18,8 @@ Models downloaded lazily on first use to ~/.hevolve/models/stt/
 100% local, zero cloud costs — Nunba is forever free.
 """
 
-import array
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -31,8 +29,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-import wave
-from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -652,20 +648,9 @@ def _decode_on_faster_whisper(model_size: str, decode):
 # model's internal silence definition rather than inventing new numbers.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
-# How sure the model itself must be that a window it was asked about, where
-# the VAD heard no speech, holds speech (_faster_whisper_transcribe, a closed
-# utterance only).  Measured 2026-11-29 on the installed build's model (small,
-# int8, CPU, this module's decode) over the 20 room clips and Windows' 70
-# system sounds (D:/claude_scratch/66e67cad/build16_1129/stt_no_precheck.json):
-# of the two words the VAD refused, "dog" came back "Dog." at no_speech_prob
-# 0.121 and "mama" came back "Amen." at 0.133 (misheard: the line cannot
-# tell a right word from a wrong one), and the two texts the model wrote
-# for alarms ("You") at 0.546 and 0.592.  A measured bound, picked on those clips, not one derived from the
-# model; it is re-measured on audio it was not picked on before it ships.
-NO_SPEECH_PROB_SURE = 0.3
 
 
-def _filter_speech_text(segments, no_speech_max: float = NO_SPEECH_PROB_MAX) -> str:
+def _filter_speech_text(segments) -> str:
     """Join only the segments that are real speech; drop silence/noise.
 
     ``segments`` is an iterable of ``(text, no_speech_prob, avg_logprob)``.
@@ -673,228 +658,22 @@ def _filter_speech_text(segments, no_speech_max: float = NO_SPEECH_PROB_MAX) -> 
     and openai-whisper (legacy) transcribe paths — no parallel filter.  A
     segment is kept only when BOTH signals look like speech; a missing signal
     (None) is treated as speech so we never over-drop when a backend doesn't
-    report it.  ``no_speech_max`` is NO_SPEECH_PROB_SURE where the VAD heard
-    no speech in the window and the model alone is asked.
+    report it.
     """
     kept = []
     for text, no_speech_prob, avg_logprob in segments:
-        if _segment_is_speech(no_speech_prob, avg_logprob, no_speech_max):
+        if _segment_is_speech(no_speech_prob, avg_logprob):
             kept.append((text or '').strip())
     return " ".join(t for t in kept if t).strip()
 
 
-def _segment_is_speech(no_speech_prob, avg_logprob,
-                       no_speech_max: float = NO_SPEECH_PROB_MAX) -> bool:
+def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
     """The model's own line for one segment: the one test _filter_speech_text
     keeps text by and the pause is timed by, so a segment the filter drops
     can never count as the last word said."""
     nsp = no_speech_prob if no_speech_prob is not None else 0.0
     alp = avg_logprob if avg_logprob is not None else 0.0
-    return nsp <= no_speech_max and alp >= AVG_LOGPROB_MIN
-
-
-# Whisper tokens per second of speech, measured 2026-11-27 on the installed
-# faster-whisper small (CPU int8, this module's own decode settings) over
-# synthetic Tamil, English and Tamil-then-English clips at a normal and a
-# fast speaking rate (D:/claude_scratch/66e67cad/stt_lang_agnostic/measure/
-# results.json): Tamil emitted at most 18.6 tokens per second of speech
-# after the VAD (median 12.5), English 6.1, the mixed clips 7.7.  A decode
-# may emit twice the fastest, so a fast Tamil speaker is never cut, while a
-# decode that loops on noise (11-27 12:52-12:53: 21 and 27 s per window,
-# holding every window behind it) stops after a few seconds' worth.
-_DECODE_TOKENS_PER_SPEECH_SECOND = 2 * 18.6
-# What the library does with max_new_tokens, measured 2026-11-28 by rv_fwd on
-# ctranslate2 4.7.1 and 4.9.1 (15 of 15 cut windows on each, and every capped
-# attempt of a 65 s clip: 221 at max_length 443, 107 at 214): a window
-# stopped by the bound emits floor((max_new_tokens + prompt) / 2) tokens,
-# prompt being start-of-transcript, language and task.  So the figure passed
-# is not the figure emitted.  _decode_token_bound asks for the max_new_tokens
-# whose real cap is the tokens wanted, and _decode_emit_cap is that real cap,
-# the one a cut is recognised by.
-_DECODE_PROMPT_TOKENS = 3
-# Whisper decodes at most 448 positions per window and its prompt
-# (start-of-transcript, language, task) takes the first few.
-_DECODE_TOKENS_MAX = 440
-# The shortest word still needs a few tokens, timestamps around it included.
-_DECODE_TOKENS_MIN = 8
-# The VAD-cannot-run warning has been logged in this process.
-_vad_failure_warned = False
-
-
-def _decode_emit_cap(max_new_tokens: int) -> int:
-    """The tokens a window really emits when ``max_new_tokens`` stops it."""
-    return (int(max_new_tokens) + _DECODE_PROMPT_TOKENS) // 2
-
-
-def _decode_token_bound(speech_seconds: float) -> int:
-    """The max_new_tokens for a decode of ``speech_seconds`` of speech: the
-    value whose real cap (_decode_emit_cap) is the tokens that much speech
-    may emit, inside what one Whisper window holds."""
-    wanted = max(_DECODE_TOKENS_MIN,
-                 math.ceil(speech_seconds * _DECODE_TOKENS_PER_SPEECH_SECOND))
-    return int(min(_DECODE_TOKENS_MAX, 2 * wanted - _DECODE_PROMPT_TOKENS))
-
-
-# Windows this process has seen cut at their token bound (decode_cuts()).
-_decode_cut_windows = 0
-
-
-def decode_cuts() -> int:
-    """How many decode windows were cut at their token bound since start."""
-    return _decode_cut_windows
-
-
-# What the speech model reads in one go: Whisper's own window, at the rate
-# _speech_in decodes to.  Not a limit of ours.
-_DECODE_WINDOW_SAMPLES = 30 * 16000
-
-
-def _fits_one_decode_window(audio) -> bool:
-    """Is ``audio`` (16 kHz mono, as _speech_in returns it) no longer than
-    the one window the speech model reads at a time?  Longer audio holds
-    whole windows that may be silent, and a silent window is where Whisper
-    invents text, so it keeps the VAD's cut.  Audio whose length cannot be
-    read keeps the cut too."""
-    try:
-        return len(audio) <= _DECODE_WINDOW_SAMPLES
-    except TypeError:
-        return False
-
-
-#: What the VAD last said, (audio path, seconds of speech): the decode asks
-#: it (_faster_whisper_transcribe) and the post-filter reads the same answer
-#: for the same clip instead of running the VAD a second time (_no_speech_in).
-#: One tuple, replaced whole and read once, so a reader never pairs one
-#: clip's path with another's seconds.
-_vad_said = (None, None)
-
-
-def _no_speech_in(audio_path) -> bool:
-    """True when the clip holds no speech, by the VAD's word (_speech_in:
-    the bundled Silero model).  The post-filter's guard against text an
-    engine invents from an empty room (_transcribe_impl).
-
-    It was a loudness line: peak RMS under 400 called the clip silent
-    (_audio_is_silent).  Speech is judged by models, not by loudness (owner,
-    2026-11-26), and the line cut real words: "ball" said at RMS about 297
-    came back '' (review of Nunba 713d4658, rv_stt1, C2), with ordinary
-    room clips only 11-13 dB above it.  The loudness reading is kept for
-    the one install that has no VAD to ask (no faster_whisper: sherpa-onnx
-    or openai-whisper alone), where the choice is that or no guard.  Fails
-    open like the line it replaces: a clip the VAD cannot read is not
-    called empty."""
-    said_of, seconds = _vad_said
-    if said_of == audio_path and seconds is not None:
-        return seconds <= 0
-    try:
-        return _speech_in(audio_path)[1] <= 0
-    except ImportError:
-        return _audio_is_silent(audio_path)
-    except Exception:
-        return False
-
-
-def _speech_in(audio_path):
-    """(audio, seconds of speech) for ``audio_path``: the clip as 16 kHz mono
-    float, and how much of it the bundled Silero VAD hears as speech.  It is
-    faster-whisper's own get_speech_timestamps with its default options, the
-    VAD transcribe runs itself (vad_filter), asked once before any decode.
-    Raises when the audio or the VAD cannot be read."""
-    from faster_whisper.audio import decode_audio
-    from faster_whisper.vad import get_speech_timestamps
-    global _vad_heard_with
-    audio = decode_audio(audio_path, sampling_rate=16000)
-    chunks, heard_with = get_speech_timestamps(audio), None
-    if not chunks:
-        # Nothing at the VAD's start threshold.  Before the window is called
-        # empty (an interim or a long window is then refused; a closed
-        # utterance of one window goes to the model alone), the VAD is asked
-        # once more at its own lower threshold (_second_look): quiet or flat
-        # speech sits between the two.
-        heard_with = _second_look()
-        chunks = get_speech_timestamps(audio, heard_with)
-    _vad_heard_with = heard_with if chunks else None
-    return audio, sum(c['end'] - c['start'] for c in chunks) / 16000.0
-
-
-#: The VAD options the last _speech_in heard its speech with: None at the
-#: first look (the library's defaults), the second look's options where only
-#: that heard it.  The decode of audio longer than one window keeps the
-#: library's own cut (vad_filter) and must cut with the same options, or it
-#: finds nothing in audio the pre-check let through (review of c9cce48b4,
-#: rv_stt3, F3: one model pass for an empty answer).
-_vad_heard_with = None
-
-
-#: Silero's own gap between the probability at which speech STARTS and the
-#: one at which it ENDS: faster_whisper.vad uses ``threshold - 0.15`` for
-#: ``neg_threshold`` when none is given.  It is that library's number, not a
-#: tuning of ours; the second look reads VadOptions' own value where set.
-_VAD_END_GAP = 0.15
-
-
-def _second_look():
-    """VadOptions for the second look of the speech pre-check: speech may
-    START at the probability the VAD itself treats as "still speech" (its
-    lower, ending threshold).
-
-    Why: a window the VAD hears no speech in is refused (a live interim, or
-    audio longer than one window) or put to the model alone under the sure
-    line (a closed utterance, _faster_whisper_transcribe).  At the start
-    threshold alone it refused real speech.
-    Measured 2026-11-29 on the 20 room clips (build #14, the app at 31 of
-    48 words): five clips came back empty, 13 of the 17 wrong words.  Their
-    highest VAD probability was 0.25-0.50, under the 0.5 start threshold; an
-    empty room peaks at 0.07.  With the second look three of the five are
-    heard (2.1-2.8 s of speech each: "apple", "I want the red ball." twice),
-    which the model alone transcribes right.  Two ("dog", "mama", peak 0.25)
-    are still not heard by the VAD.  As closed utterances they go to the
-    model alone: "dog" comes back "Dog." (no speech 0.121, right), "mama"
-    comes back "Amen." (0.133, wrong, where it was empty before).
-
-    The cost, measured the same day on Windows' 70 system sounds (decoded
-    on the CPU, int8): 19 reach the model where 8 did, so 11 more decodes of
-    sounds that are not speech.  Behind the segment gate the model wrote
-    text for one of the 11 (a ringtone: "Let me know what you think in the
-    comments down below and I'll see you in the next one."); for the other
-    ten, and for the 8 that already passed, nothing or text the gate drops.
-    Silence is refused as before and costs no decode.
-
-    Who catches that sentence, and who does not.  Nothing after the decode
-    does: the open mic's "is this for me?" judge on /chat was removed
-    (agreed with the owner 2026-11-30 19:34 IST, owner 2026-12-01), so a
-    final the always-on mic sends is the person's turn like a typed
-    message, and these paths take the words as said too (review of
-    c9cce48b4, rv_stt3, F2).  These are older than the second look; it
-    raises how often non-speech gets to them (8 -> 19 of 70 sounds reach
-    the model):
-      * the always-on mic: its finals reach /chat marked open_mic and run
-        as the person's turn;
-      * a mic the person clicked on, or the native mic: its finals carry
-        no open_mic mark and are sent as the person's own words;
-      * the voice window: every desktop-mic final is kept two minutes
-        (_hear_voice) and read into the agent's next prompt;
-      * the learner (_maybe_ingest_audio_sensor): the sound is paired
-        with the invented words as if they were said;
-      * call streams (_maybe_enqueue_call_segment): no judge;
-      * a question the agent has open: the words are answered as the reply,
-        so in a drill a chime's invented sentence can be taken for the
-        child's answer;
-      * uploads: the phone route, Nunba's /voice/transcribe and its audio
-        watchers, channel voice notes, the shell's voice route.
-    The post-filter also keeps sherpa-onnx text on a second-look window,
-    and sherpa has no no_speech gate of its own (F4).
-
-    Speech is judged by the model and the context, not by a line of ours
-    (owner 2026-11-26), and a modality is not filtered ahead of that
-    judgment (owner 2026-11-29): this moves the refusal to where the VAD
-    itself stops calling it speech."""
-    from faster_whisper.vad import VadOptions
-    first = VadOptions()
-    lower = getattr(first, 'neg_threshold', None)
-    if lower is None:
-        lower = first.threshold - _VAD_END_GAP
-    return VadOptions(threshold=lower)
+    return nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
@@ -908,10 +687,9 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     ``closed`` is truthy for a finished utterance and False for a live
     interim; the stream and the upload route pass how it ended ('pause',
-    'client', 'flush', 'upload') so the log can count each kind.  A closed
-    utterance the VAD hears no speech in is still put to the model, and a
-    segment is kept only when the model is sure it is speech
-    (NO_SPEECH_PROB_SURE).
+    'client', 'flush', 'upload').  Only the stream's 60 s ceiling final
+    ('flush') is answered differently: its answer carries the kept words
+    (KEPT_WORDS).
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -923,11 +701,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     if _whisper_load_breaker is not None and _whisper_load_breaker.is_open():
         return None
 
-    # Anti-hallucination params (fixes the "1.5% 1.5% 1.5%…" repetition
-    # loop on silence/non-speech, reported 2026-06-12):
-    #   - vad_filter=True → Silero VAD strips non-speech BEFORE decoding,
-    #     so a silent/noise window transcribes to '' instead of a
-    #     hallucinated repeated token. This is the #1 fix.
+    # Decode params:
+    #   - vad_filter=False → nothing strips audio before the model; the
+    #     model decides what is speech (tests/unit/test_the_model_decides_
+    #     what_is_speech.py).
     #   - condition_on_previous_text=False → don't feed the model its own
     #     prior output back; that feedback is what makes whisper get stuck
     #     repeating a token in an autoregressive loop.
@@ -953,12 +730,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # inside one window is an open defect of the model, not fixed here.
         kwargs["multilingual"] = True
 
-    # No speech, no decode (D22): the VAD runs first.  A window it hears no
-    # speech in is answered '' at once: no model load, no decode, and no
-    # language guessed from room noise (11-27: 'ko', 'nn', 'jw', 'ml' at
-    # 0.16-0.47 on noise, each followed by a long decode).  A window with
-    # speech is decoded with a bound that grows with its speech seconds.
-    # A VAD that cannot run leaves the decode as it was.
     # No rule stands between the audio and the model (owner 2026-11-30:
     # "remove all the frigging hand crafted filters which fails").  Until
     # then Silero ran before the decode and again inside it (vad_filter),
@@ -977,17 +748,11 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     def _decode(model):
         segments, info = model.transcribe(source, **kwargs)
-        # Tokens each window emitted (faster-whisper stamps every segment
-        # with its window's seek and its tokens); the bound is per window.
-        emitted = {}
         last_word_end = [None]
         kept_words.clear()
 
         def _counted():
             for seg in segments:
-                seek = getattr(seg, 'seek', 0)
-                emitted[seek] = emitted.get(seek, 0) + len(
-                    getattr(seg, 'tokens', None) or ())
                 words = getattr(seg, 'words', None) or ()
                 end = words[-1].end if words else getattr(seg, 'end', None)
                 nsp = getattr(seg, 'no_speech_prob', None)
@@ -1014,7 +779,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         text = _filter_speech_text(_counted())
         return text, info, (last_word_end[0] if text else None)
 
-    started = time.monotonic()
     try:
         text, info, word_end = _decode_on_faster_whisper(
             model_size or faster_whisper_model_size(), _decode)
@@ -1040,11 +804,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         out[KEPT_WORDS] = list(kept_words)
     return json.dumps(out)
 
-
-#: The mark _faster_whisper_transcribe puts on text the model was sure of in
-#: a window the VAD heard no speech in.  Only that decode sets it, and
-#: _transcribe_impl removes it before any caller sees the result.
-_MODEL_HEARD_SPEECH = 'model_heard_speech'
 
 #: Seconds of the decoded audio that came after the model's last kept word.
 #: The stream ends an utterance on it (STREAM_PAUSE_SECONDS): the pause is
@@ -1852,8 +1611,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
     ``model_size`` is the faster-whisper size the parent decided for this
     worker (see ``_stt_call``); the other engines pick their own.
 
-    Returns JSON string with 'text' and 'language' keys.  Callers should go
-    through _transcribe_impl, which post-filters this result.
+    Returns JSON string with 'text' and 'language' keys.  Callers go
+    through _transcribe_impl, which hands this result on as it is.
     """
     # 1. Try faster-whisper (preferred — CTranslate2, 4x faster, multilingual)
     try:
@@ -1957,34 +1716,19 @@ def _transcribe_impl(audio_path: str, language: str = None,
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
-    The ONE place every engine's result is post-filtered.  Both callers reach
+    The one place every engine's result leaves through.  Both callers reach
     STT through here (`whisper_transcribe` for files, `_transcribe_buffer` for
-    the realtime stream that feeds the composer), so the annotation gate covers
-    the whole surface and an engine added to the ladder later cannot skip it —
-    unlike the per-segment gate, which `_sherpa_transcribe` has never applied.
+    the realtime stream that feeds the composer); engine selection stays in
+    `_run_engine_chain`.
 
     Returns JSON string with 'text' and 'language' keys.
     """
-    raw = _run_engine_chain(audio_path, language, model_size, closed=closed)
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-    if 'text' not in payload:
-        return raw                       # {"error": ...} — pass through verbatim
-    # Text the model was sure of in a window the VAD heard no speech in
-    # (_faster_whisper_transcribe, closed utterances only).  The mark is
-    # read here and never leaves: the VAD's word does not drop it again.
-    model_heard = bool(payload.pop(_MODEL_HEARD_SPEECH, False))
-    if model_heard:
-        raw = json.dumps(payload)
-
     # Nothing drops or rewrites the model's text after the decode (owner
     # 2026-11-30: "ingest each seperated source so that the agent decides
     # what to respond to").  Until then an "energy gate" emptied it when a
     # voice detector had heard no speech, and a text rule emptied lines that
     # were only a sound tag such as "(applause)".
-    return raw
+    return _run_engine_chain(audio_path, language, model_size, closed=closed)
 
 
 # The faster-whisper size the live worker was spawned for.  Decided by
@@ -2237,7 +1981,7 @@ def unload_whisper():
 
 
 # ═══════════════════════════════════════════════════════════════
-# Streaming STT WebSocket Server (faster-whisper with VAD)
+# Streaming STT WebSocket Server (faster-whisper)
 #
 # Pattern: same as diarization_server.py — standalone asyncio WebSocket
 # server started as a daemon thread by DiarizationService-style manager.
@@ -2247,8 +1991,8 @@ def unload_whisper():
 #                     binary WebM/Opus blobs (auto-detected, converted via ffmpeg)
 #   Server → Client: JSON {"text": "...", "language": "en", "is_final": true/false}
 #
-# The server accumulates audio in a per-connection buffer. When VAD detects
-# a speech pause (or buffer exceeds 30s), it transcribes the buffer with
+# The server accumulates audio in a per-connection buffer. When the model's
+# words stop (or the buffer reaches its ceiling), it transcribes the buffer with
 # faster-whisper and sends back the result. Partial results are sent
 # every 2s of accumulated audio for low-latency interim display.
 # ═══════════════════════════════════════════════════════════════
@@ -2288,270 +2032,6 @@ STREAM_INTERIM_WINDOW_BYTES = (
 # handler waits this long for it (the worker's own bound is 180 s).
 STREAM_DRAIN_TIMEOUT_S = 30
 
-# ── Server-side VAD pause-finalization (#131) ────────────────────────
-# The streaming server finalizes on three signals: an explicit client
-# {control:final}, a 30s max-buffer flush, OR — added here — a detected
-# end-of-utterance silence.  The first relied entirely on the client being
-# smart enough to send {control:final}; a raw-PCM feeder (or a client that
-# never signals end-of-speech) would otherwise only ever finalize on the 30s
-# overflow.  Energy-based silence detection lets a client that never sends
-# {control:final} still finalize on time, without changing the client-driven
-# path (both still fire).
-STREAM_VAD_RMS_THRESHOLD = 400      # PCM16 RMS below this == silence (speech ~1-5k)
-STREAM_VAD_SILENCE_MS = 800         # trailing silence after speech that ends an utterance
-# Require this much speech first (ignore leading silence).  One page frame
-# (4096 samples, 256 ms) is a word: a child's "yes" or one syllable of a drill
-# often fits in it, and at 300 it was forgotten like a click and waited for
-# the 30 s flush (rv_1c17 on 1c1792a2f).
-STREAM_VAD_MIN_SPEECH_MS = 250
-# The pause gate hears the room (owner 2026-11-24: "it shd be adaptive based
-# on voice activity and energy").  Speech is sound this many times louder than
-# the room's own noise floor, and never quieter than STREAM_VAD_RMS_THRESHOLD:
-# that one line is also what _audio_is_silent calls silence (one definition;
-# it is what stopped Whisper inventing sentences from 0-173 RMS noise on
-# 2026-08-17).  A fixed 400 never saw a pause in a room whose fan sits above
-# 400, so every utterance there waited for the 30 s flush.
-STREAM_VAD_SPEECH_OVER_FLOOR = 1.4  # speech at 1.5x the room is heard
-STREAM_VAD_WARMUP_MS = 1000         # the room is heard this long before any decision
-# ...and longer, up to this, while every chunk heard is at or above the
-# silence line: a first second that is all speech would otherwise become the
-# floor, so "hello" said as the mic opens was never speech (rv_1c17).  The
-# first chunk under the silence line (STREAM_VAD_RMS_THRESHOLD) ends the
-# warm-up; a room at or above that line (a fan, or a room at 450) ends it
-# here, so speech at mic-open there gets its final when the warm-up ends,
-# not at its own pause (rv_987c).
-STREAM_VAD_WARMUP_MAX_MS = 5000
-STREAM_VAD_FLOOR_RISE_MS = 4000     # on chunks that are not speech the floor may at most double this often
-STREAM_VAD_ROOM_WINDOW_MS = 20000   # a room louder than the floor for this long becomes the floor
-STREAM_VAD_NEAR_FLOOR = 1.2         # only audio this close to the floor is quiet enough to drop
-# Cap the per-chunk RMS sum to a bounded tail so the GIL-held Python loop on
-# the async STT handler doesn't scale with chunk size (~100ms @ 16kHz).
-STREAM_RMS_MAX_SAMPLES = int(os.environ.get('HEVOLVE_STT_RMS_MAX_SAMPLES', '1600'))
-
-
-def _pcm_rms(pcm: bytes) -> float:
-    """Root-mean-square amplitude of PCM16LE mono ``pcm`` (0.0 == digital silence).
-
-    Pure + stdlib-only (``array``) so ``_StreamVadGate`` stays unit-testable
-    without numpy / faster-whisper loaded.  Single source for "how loud is this
-    chunk" — the handler calls this, not its own inline RMS.
-    """
-    n = len(pcm) - (len(pcm) % 2)
-    if n <= 0:
-        return 0.0
-    samples = array.array('h')
-    samples.frombytes(pcm[:n])
-    if not samples:
-        return 0.0
-    # Bound the GIL-held sum to a recent tail — end-of-utterance VAD only needs
-    # recent energy, and an unbounded per-chunk loop on the async handler would
-    # grow with chunk size.
-    if len(samples) > STREAM_RMS_MAX_SAMPLES:
-        samples = samples[-STREAM_RMS_MAX_SAMPLES:]
-    acc = 0
-    for s in samples:
-        acc += s * s
-    return math.sqrt(acc / len(samples))
-
-
-def _pcm_peak_rms(pcm: bytes, window_samples: int = STREAM_RMS_MAX_SAMPLES) -> float:
-    """Highest windowed RMS across ``pcm`` — "was there speech ANYWHERE?".
-
-    The whole-file counterpart to _pcm_rms, which answers a different question
-    and must not be used here: _pcm_rms reads only the trailing
-    STREAM_RMS_MAX_SAMPLES (~100ms), because end-of-utterance VAD only cares
-    about recent energy.  On a file, that would score speech ending in a quiet
-    tail as silence.
-
-    A single RMS over the whole file is also wrong: 2s of speech inside 30s of
-    silence averages below the threshold, so a real utterance would be dropped.
-    Peak-over-windows has neither failure — it asks whether ANY window carried
-    speech energy.
-
-    Same units and threshold as _pcm_rms (PCM16LE mono, compare against
-    STREAM_VAD_RMS_THRESHOLD), so there is one definition of "how loud is
-    silence" in this module.
-    """
-    n = len(pcm) - (len(pcm) % 2)
-    if n <= 0:
-        return 0.0
-    samples = array.array('h')
-    samples.frombytes(pcm[:n])
-    if not samples:
-        return 0.0
-    win = max(1, int(window_samples))
-    peak = 0.0
-    for start in range(0, len(samples), win):
-        chunk = samples[start:start + win]
-        if not chunk:
-            break
-        acc = 0
-        for s in chunk:
-            acc += s * s
-        rms = math.sqrt(acc / len(chunk))
-        if rms > peak:
-            peak = rms
-    return peak
-
-
-def _audio_is_silent(audio_path: str) -> bool:
-    """True when ``audio_path`` carries no speech-level energy in any window.
-
-    Whisper invents fluent, grammatical sentences from silence and scores them
-    as confident speech, so neither existing gate catches them:
-    _filter_speech_text keys on no_speech_prob / avg_logprob, and
-    _drop_non_speech_text keys on annotation shape (brackets, music notes).
-    Live 2026-08-17 conv 730fa326 answered four such phantom utterances on a
-    voice turn; the inputs measured 0-86 RMS against a threshold of 400.
-
-    FAILS OPEN.  Only WAV is decoded here (stdlib ``wave``); whisper_transcribe
-    also accepts WebM/MP3, and calling an undecodable container "silent" would
-    swallow real speech.  Anything unreadable returns False so the transcript
-    survives.  The realtime path already converts container chunks to PCM16
-    via ffmpeg (_container_to_pcm) and wraps them in WAV, and the file path
-    writes WAV temp files, so the common cases are covered.
-    """
-    try:
-        with wave.open(audio_path, 'rb') as w:
-            if w.getsampwidth() != 2:
-                return False          # not PCM16 — _pcm_peak_rms assumes it
-            channels = w.getnchannels() or 1
-            pcm = w.readframes(w.getnframes())
-    except Exception:
-        return False
-    if not pcm:
-        return False
-    if channels > 1:
-        # Take one channel; interleaved frames are channel-major per sample.
-        samples = array.array('h')
-        samples.frombytes(pcm[:len(pcm) - (len(pcm) % 2)])
-        pcm = samples[::channels].tobytes()
-    return _pcm_peak_rms(pcm) < STREAM_VAD_RMS_THRESHOLD
-
-
-class _StreamVadGate:
-    """Energy-based end-of-utterance detector for the streaming STT server.
-
-    Pure decision logic (no I/O, no model) so it is unit-testable in isolation:
-    feed each chunk's RMS energy + duration; ``update`` returns True exactly
-    once per utterance — when enough speech has been seen AND a trailing
-    silence gap then exceeds the threshold.  Fires once, then re-arms on the
-    next speech (auto-reset), so continued silence does not re-fire.
-
-    What counts as speech follows the room.  For its first
-    STREAM_VAD_WARMUP_MS the gate only listens: the floor is the quietest
-    chunk heard, and those chunks are then judged against the line that floor
-    sets (so a stream that opens on a fan never finalizes the fan).  While
-    every chunk so far is at or above the silence line it listens on, up to
-    STREAM_VAD_WARMUP_MAX_MS, so speech from the moment the mic opens is
-    judged against the quiet after it, not taken for the room.  After
-    that the floor drops at once to any quieter chunk and rises, at most 2x
-    per STREAM_VAD_FLOOR_RISE_MS, only on chunks that are not speech, so
-    speech never lifts the line over itself; a room that stays louder than
-    the floor for STREAM_VAD_ROOM_WINDOW_MS (a fan switched on) becomes the
-    floor.  Speech is STREAM_VAD_SPEECH_OVER_FLOOR times the floor and never
-    under ``rms_threshold``, the line _audio_is_silent also uses.
-    """
-
-    def __init__(self, rms_threshold: float = STREAM_VAD_RMS_THRESHOLD,
-                 silence_ms: float = STREAM_VAD_SILENCE_MS,
-                 min_speech_ms: float = STREAM_VAD_MIN_SPEECH_MS):
-        self.rms_threshold = rms_threshold
-        self.silence_ms = silence_ms
-        self.min_speech_ms = min_speech_ms
-        self._speech_ms = 0.0
-        self._silence_ms = 0.0
-        self._floor = None
-        self._heard_ms = 0.0
-        # (rms, ms) heard while the room is learned, judged when the warm-up
-        # ends; None once it has.
-        self._warmup = []
-        self._room = deque()        # (rms, ms) of the last STREAM_VAD_ROOM_WINDOW_MS
-        self._room_ms = 0.0
-
-    def speech_line(self) -> float:
-        """The RMS at or above which a chunk is speech in this room now."""
-        if self._floor is None:
-            return self.rms_threshold
-        return max(self.rms_threshold, self._floor * STREAM_VAD_SPEECH_OVER_FLOOR)
-
-    @property
-    def floor(self) -> Optional[float]:
-        """The room's floor now (None before the first chunk)."""
-        return self._floor
-
-    def near_floor(self, rms: float, floor: Optional[float] = None) -> bool:
-        """Quiet enough to be the room itself: nothing here is speech by any
-        line this module uses, so it may be dropped while nobody speaks.
-        ``floor`` is the room's floor to judge by; left out, the floor now."""
-        if floor is None:
-            floor = self._floor if self._floor is not None else 0.0
-        return rms < max(self.rms_threshold, floor * STREAM_VAD_NEAR_FLOOR)
-
-    @property
-    def heard_speech(self) -> bool:
-        """Speech has been heard since the last final."""
-        return self._speech_ms > 0
-
-    def update(self, rms: float, chunk_ms: float) -> bool:
-        """Feed one audio chunk. Returns True iff this chunk completes an
-        end-of-utterance pause (speech seen, then silence ≥ threshold)."""
-        self._heard_ms += chunk_ms
-        self._room.append((rms, chunk_ms))
-        self._room_ms += chunk_ms
-        while self._room and self._room_ms - self._room[0][1] >= STREAM_VAD_ROOM_WINDOW_MS:
-            self._room_ms -= self._room.popleft()[1]
-        if self._warmup is not None:
-            self._floor = rms if self._floor is None else min(self._floor, rms)
-            self._warmup.append((rms, chunk_ms))
-            if self._heard_ms < STREAM_VAD_WARMUP_MS:
-                return False
-            if (self._floor >= self.rms_threshold
-                    and self._heard_ms < STREAM_VAD_WARMUP_MAX_MS):
-                return False   # all loud so far: wait for a quieter chunk
-            # The room is heard: judge what came in meanwhile by its line.
-            # Ended by the chunk that reaches the warm-up, whatever its size
-            # (the page sends 256 ms frames, which never land on 1000 ms).
-            line, fired = self.speech_line(), False
-            heard, self._warmup = self._warmup, None
-            for r, ms in heard:
-                fired = self._account(r >= line, ms) or fired
-            return fired
-        is_speech = rms >= self.speech_line()
-        if rms < self._floor:
-            self._floor = rms
-        elif not is_speech:
-            self._floor = min(self._floor * 2 ** (chunk_ms / STREAM_VAD_FLOOR_RISE_MS), rms)
-        if self._room_ms >= STREAM_VAD_ROOM_WINDOW_MS - chunk_ms:
-            self._floor = max(self._floor, min(r for r, _ in self._room))
-        return self._account(is_speech, chunk_ms)
-
-    def _account(self, is_speech: bool, chunk_ms: float) -> bool:
-        """Speech/silence bookkeeping for one judged chunk."""
-        if is_speech:
-            self._speech_ms += chunk_ms
-            self._silence_ms = 0.0
-            return False
-        # Silence only counts after speech, so leading silence never
-        # finalizes an empty buffer.  Speech too short to be an utterance (a
-        # click) is forgotten after the same pause, instead of holding the
-        # stream in "speech heard" until the 30 s flush.
-        if self._speech_ms <= 0:
-            return False
-        self._silence_ms += chunk_ms
-        if self._silence_ms >= self.silence_ms:
-            fired = self._speech_ms >= self.min_speech_ms
-            self.reset()  # one final per utterance; next speech re-arms
-            return fired
-        return False
-
-    def reset(self):
-        """Forget the utterance (what the room sounds like is kept)."""
-        self._speech_ms = 0.0
-        self._silence_ms = 0.0
-        if self._warmup is not None:
-            self._warmup = []
-
 
 def _transcribe_final(audio_buffer, language=None, kind='final'):
     """One final decode on this thread: (words, language, the model's kept
@@ -2580,10 +2060,10 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 30s
-    max-buffer flush, and VAD pause-finalize paths so all three behave
+    max-buffer flush, and pause-finalize paths so all three behave
     identically (no parallel finalization logic — #131 Gate-2/4).  Returns
-    whether a non-empty transcription was sent.  Caller resets the buffer +
-    VAD gate (those are caller-local).
+    whether a non-empty transcription was sent.  Caller resets the buffer
+    (it is caller-local).
 
     The learner's read of the utterance's PCM (``pcm``, handed to
     _maybe_ingest_audio_sensor below) comes BEFORE the transcribe:
@@ -2950,7 +2430,7 @@ async def _stt_stream_handler(websocket):
         crashes and returns empty strings on failure.  Where no worker
         could be started the decode is in this process, and a C-level
         crash in it is not isolated.
-      - Protocol-level code (websocket frames, VAD, buffering) runs
+      - Protocol-level code (websocket frames, buffering) runs
         in the daemon thread with an outer try/except (below) so
         Python exceptions are caught and the connection closes cleanly.
       - Remaining risks are C-level crashes in the websockets library
@@ -2964,10 +2444,6 @@ async def _stt_stream_handler(websocket):
 
     audio_buffer = io.BytesIO()
     last_transcribe_size = 0
-    # Server-side VAD: auto-finalizes on a detected end-of-utterance silence
-    # so finalization no longer depends solely on the client sending
-    # {control:final} (#131).  Re-arms after each final.
-    vad = _StreamVadGate()
     # Connection-level forced language, honoured from a {"type":"config",
     # "language":"<code>"} control message (the docstring's promise — the code
     # previously ignored it).  None => faster-whisper auto-detects per utterance.
@@ -2991,13 +2467,10 @@ async def _stt_stream_handler(websocket):
     final_task = None
     received = 0
     ended_by = None
-    # (bytes, rms) of each chunk now in audio_buffer, for a stream that ends
-    # at pauses: what may be dropped while nobody speaks is decided per chunk.
-    held = deque()
     # Which utterance is open (counted from 0), and the one the page was last
     # shown words for by an interim.  An utterance it was shown words for
     # always ends on the page: with its final's words, or, when it ends with
-    # none kept (nothing left after the gates, only the room, dropped), with
+    # none kept (the model wrote no words, or the page reset), with
     # {"text": "", "is_final": true}.  Without that the page kept the last
     # interim on screen for good (rv_livemic MF-1, 2026-11-29).  Every page
     # reader skips a final with no text (Nunba useSpeechRecognition and
@@ -3024,7 +2497,7 @@ async def _stt_stream_handler(websocket):
 
     def _finalize(buf, kind, carry_into=None):
         # ``kind``: how the utterance ended ('client': the page ended it;
-        # 'pause': the gate heard a pause; 'flush': the buffer reached its
+        # 'pause': the model's words stopped; 'flush': the buffer reached its
         # most), carried to the decode's log line.
         nonlocal final_task
         # A final leaves after the final before it and after any interim
@@ -3047,9 +2520,9 @@ async def _stt_stream_handler(websocket):
         final_task = asyncio.ensure_future(_run())
 
     def _drop_utterance():
-        # The open utterance is dropped undecoded (only the room was held, or
-        # the page reset): its shown words come off the page, in order after
-        # anything still being decoded.
+        # The open utterance is dropped undecoded (the page reset): its shown
+        # words come off the page, in order after anything still being
+        # decoded.
         nonlocal final_task
         before = [t for t in (final_task, interim_task) if t is not None]
         utterance = _close_utterance()
@@ -3079,9 +2552,7 @@ async def _stt_stream_handler(websocket):
                     if ctrl.get('control') == 'reset':
                         _drop_utterance()
                         audio_buffer = io.BytesIO()
-                        held.clear()
                         last_transcribe_size = 0
-                        vad.reset()
                         continue
                     if ctrl.get('control') == 'final':
                         # The page ended the utterance: everything it sent is decoded,
@@ -3093,9 +2564,7 @@ async def _stt_stream_handler(websocket):
                         # audio holds is the model's to say.
                         _finalize(audio_buffer, 'client')
                         audio_buffer = io.BytesIO()
-                        held.clear()
                         last_transcribe_size = 0
-                        vad.reset()
                         continue
                     if ctrl.get('type') == 'config':
                         # Honour the documented {type:config, language} message:
@@ -3142,15 +2611,17 @@ async def _stt_stream_handler(websocket):
                 next_buffer = io.BytesIO()
                 _finalize(audio_buffer, 'flush', carry_into=next_buffer)
                 audio_buffer = next_buffer
-                held.clear()
                 last_transcribe_size = 0
-                vad.reset()
                 continue
 
-            # VAD pause-finalize: when this chunk completes an end-of-utterance
-            # silence, flush a final immediately (don't wait for the client's
-            # {control:final} or the 30s overflow).  Energy on the decoded PCM
-            # of THIS chunk; chunk_ms = bytes / (16kHz * 2 bytes/ms).
+            # Pause-finalize: the pause is the model's own.  An interim decode
+            # said its words have been stopped for STREAM_PAUSE_SECONDS
+            # (_quiet_heard); the final is flushed here, in the reader, never
+            # inside the interim's own task (a final waits for the interim
+            # that is running).  No loudness rule decides it (owner
+            # 2026-11-30: "ideally the pause shd decide them"); until
+            # 2026-12-01 a loudness meter still ran on every chunk here with
+            # its answer thrown away.
             #
             # GATED to streams nobody releases: voice-room calls (call_id
             # present) and a mic that stays open (continuous).  The
@@ -3161,32 +2632,10 @@ async def _stt_stream_handler(websocket):
             # open mic has no release: without this its only final was the
             # 30 s flush (owner 2026-11-24, "Nunba, hello" could wait 30 s).
             if (call_id or continuous) and chunk_pcm:
-                chunk_ms = len(chunk_pcm) / (
-                    STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE / 1000.0)
-                rms = _pcm_rms(chunk_pcm)
-                # Each held chunk keeps the level the pause gate hears (its
-                # last 100 ms), its loudest 100 ms window (the silence gate's
-                # own measure) and the room's floor before this chunk could
-                # move it.  The quiet trim below drops the room by the first,
-                # as the pause gate hears it, so a knock early in a frame goes
-                # with the room and never holds the front until the 30 s
-                # flush (hartos-17 on 861465ab5).  A client final judges "only
-                # the room" by the other two: a syllable early in a frame, or a
-                # soft voice that lifted the floor, is not the room.
-                held.append((len(chunk_pcm), rms, _pcm_peak_rms(chunk_pcm), vad.floor))
-                # The loudness gate still hears the room, but it no longer
-                # decides anything (owner 2026-11-30: no hand-written rule
-                # decides; "ideally the pause shd decide them").  The pause
-                # is the model's own: an interim decode said its words have
-                # been stopped for STREAM_PAUSE_SECONDS (_quiet_heard).  It
-                # is acted on here, in the reader, never inside the interim's
-                # own task (a final waits for the interim that is running).
-                vad.update(rms, chunk_ms)
                 if pause_due['utterance'] == shown['utterance']:
                     pause_due['utterance'] = None
                     _finalize(audio_buffer, 'pause')
                     audio_buffer = io.BytesIO()
-                    held.clear()
                     last_transcribe_size = 0
                     continue
                 # Nothing is trimmed while "nobody has spoken": until 2026-11-30
