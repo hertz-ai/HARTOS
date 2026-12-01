@@ -5247,7 +5247,10 @@ def _reuse_action_declares_tool(user_prompt, action_id, group_chat=None):
     execute", and says in its own docstring that it never touches "prose
     actions that name no tool".  For an action whose deliverable IS the text
     there is nothing for it to check, so `completed` rests on the model's
-    word.  This predicate is what tells the two shapes apart at the gate.
+    word.  This predicate tells the two shapes apart at the gate only among
+    steps whose words name a tool (_reuse_step_referenced_tools): a step whose
+    words name none is a text step whatever it banked (news agent 358 step 3,
+    2026-12-02).
 
     The words count because the recipe field can be empty for a step that
     names its tools outright.  Live 2026-11-21 12:43-12:47 IST, speech agent
@@ -9570,19 +9573,25 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # output, and it gave up after three "no output" steers on a
             # person's turn (rv_8693's probe, hartos-17, 2026-11-24; the
             # 11-21 speech agent banked every step of flow 0 with recipe: []).
-            _named_beside_send = not _reuse_names_only_the_ask_tool(
-                _reuse_step_referenced_tools(user_prompt, current_action_id, _gc))
+            _referenced = _reuse_step_referenced_tools(user_prompt, current_action_id, _gc)
+            _named_beside_send = not _reuse_names_only_the_ask_tool(_referenced)
             _tool_step_asked = ((_names_tool or _named_beside_send) and not _ask_step
                                 and _reuse_asked_this_run(user_prompt, current_action_id, _gc))
-            # The text rule's exemption stays the words-only one: a banked
-            # tool step was never a text step, on any turn (rv_2da7 F1).
+            # A step that asked, with nothing banked (_words_asked), is under
+            # the text rule on a turn nobody can answer (rv_2da7 F1).  A
+            # banked step whose words name its tool stays exempt on any turn.
             _words_asked = _tool_step_asked and not _banked_tool
             _owes_after_reply = _tool_step_asked and _turn_is_a_persons
-            # A step that names no save stays under the text rule (F2: a read
-            # owes the sentence it answers from) unless it holds for a
-            # person's reply; on a turn nobody can answer it is judged as on
-            # the parent.
-            _text_rule = ((not _names_tool and not _owes_after_reply)
+            # A step whose words name no tool is under the text rule whatever
+            # it banked: the tool check and the receipt finder read only its
+            # words (the 10-21 rule, lifecycle_hooks.action_own_text), so its
+            # banked tools give it no receipt.  Live 2026-12-02, news agent
+            # 358 step 3 banked the build run's calls, wrote nothing, and gave
+            # up with no steer.  A step that names no save stays under it too
+            # (F2: a read owes the sentence it answers from) unless it holds
+            # for a person's reply; on a turn nobody can answer it is judged
+            # as on the parent.
+            _text_rule = ((not (_names_tool and _referenced) and not _owes_after_reply)
                           or (_words_asked and not _turn_is_a_persons))
             _reply = (_reuse_reply_evidence(
                           user_prompt, current_action_id,
@@ -9602,7 +9611,7 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                     _gc,
                     action_own_text(user_tasks[user_prompt].get_action(
                         current_action_id - 1)),
-                    _reuse_step_referenced_tools(user_prompt, current_action_id, _gc),
+                    _referenced,
                     _reply.get('calls_before'),
                     steers_spent=_reuse_steers_spent(user_prompt, current_action_id))
             else:
