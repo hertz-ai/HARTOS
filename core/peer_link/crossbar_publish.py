@@ -33,7 +33,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping
 
 from core.constants import (
     CHAT_ACTION_STATUS,
@@ -293,67 +293,6 @@ _turn_spoken: 'dict[str, list]' = {}
 # Turns whose sends went over the speech bound: their later sends are left
 # to the turn's end too, so the turn is heard in order (_send_voice).
 _turn_cut: 'dict[str, bool]' = {}
-
-#: Background turns that are never an agent's push to its person: a peer
-#: agent's turn (A2A) and the timed-job review run (hartos-91 on #20-D).
-_NOT_A_PUSH = ('daemon_a2a_', 'daemon_job-review-')
-
-
-def _agent_of_the_persons_own(prompt_id) -> bool:
-    """Whether agent ``prompt_id`` is one of the person's own: its record
-    (prompts/<id>.json, core.cache_loaders.load_agent_config, the reader
-    persona_of uses) names a persona or a face.  A system goal's agent
-    (self-heal, coding, hive) names neither."""
-    if prompt_id in (None, ''):
-        return False
-    try:
-        from core.cache_loaders import load_agent_config
-        record = load_agent_config(prompt_id) or {}
-    except Exception:
-        logger.debug('push: agent %s record unread', prompt_id, exc_info=True)
-        return False
-    personas = record.get('personas')
-    named = isinstance(personas, list) and any(
-        isinstance(p, dict) and p.get('name') for p in personas)
-    return bool(named or record.get('teacher_avatar_id'))
-
-
-def push_person(user_id, request_id, prompt_id) -> Optional[str]:
-    """The person an agent's own push goes to, or None when ``request_id``
-    is not one (#20-D, owner 2026-12-01 ~12:5x IST: "for autonomous push
-    from agent it shd be across all devices with same persona ... or send
-    notification").
-
-    A background goal's turn ('daemon_<goal>', or a send of it) runs under
-    an AGENT account (dispatch.dispatch_goal: "the daemon dispatches with
-    agent['user_id'], an agent account"), which no client holds, so its
-    messages, its saved reply and its voice reached no one.  For an agent of
-    the person's own (_agent_of_the_persons_own) they go to the goal's
-    person, resolved by the one resolver asks use (person_ask.person_to_ask
-    -> event_attribution.person_for: the goal's owner, a system account's
-    node owner, and no guess on a node of several people).
-
-    None, so the turn keeps its user: a person's turn, a scheduled run (an
-    empty id: it already runs as its person), a system goal, a peer agent's
-    turn or the job review run (_NOT_A_PUSH), and a goal whose person cannot
-    be read."""
-    turn = str(request_id or '').partition(_TURN_SEND_MARK)[0]
-    try:
-        from core.chat_client import DAEMON_PREFIX
-    except Exception:
-        return None
-    if not turn.startswith(DAEMON_PREFIX) or turn.startswith(_NOT_A_PUSH):
-        return None
-    if not _agent_of_the_persons_own(prompt_id):
-        return None
-    try:
-        from integrations.agent_engine.person_ask import person_to_ask
-        person = person_to_ask(user_id, turn)
-    except Exception:
-        logger.warning('push: the person of goal turn %s could not be read; '
-                       'it keeps its own user', turn, exc_info=True)
-        return None
-    return str(person) if person else None
 
 
 def turn_voice(body, request_id):
@@ -677,10 +616,6 @@ def publish_agent_message(
     # draw an empty bubble (rv_0ff2 F1).
     if shown.strip():
         payload['priority'] = CHAT_REPLY_PRIORITY
-    # An agent's own push goes to its person, not to the agent account the
-    # background turn runs under (#20-D, push_person); every other message
-    # keeps its user.  The persona is the person's in this agent.
-    user_id = push_person(user_id, request_id, prompt_id) or user_id
     from core.flow_progress import persona_of
     persona = persona_of(user_id, prompt_id)
     if persona:

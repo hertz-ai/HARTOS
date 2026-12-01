@@ -10070,24 +10070,6 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             "_chat_reply: the turn's sends are not spoken, the reply alone "
             f"is: {type(_ts_err).__name__}: {_ts_err}")
         _spoken_text = response_text
-    # An agent's own push to its person (#20-D): a background goal's turn of
-    # an agent of the person's own runs under an agent account, which no
-    # client holds; its reply is saved for and named for the goal's person
-    # (crossbar_publish.push_person, the one resolver).  Nothing is spoken for
-    # it here: an agent speaks only where it is the active agent, which only
-    # the device knows.  None for every other turn, which keeps its user.
-    _push_person = None
-    if response_text:
-        try:
-            from core.peer_link.crossbar_publish import push_person
-            from flask import has_request_context as _push_hrc
-            from flask import request as _push_req
-            _push_pid = payload.get('prompt_id') or (
-                (_push_req.get_json(silent=True) or {}).get('prompt_id')
-                if _push_hrc() else None)
-            _push_person = push_person(user_id, request_id, _push_pid)
-        except Exception as _pp_err:
-            app.logger.debug(f"_chat_reply: push audience unread: {_pp_err}")
     if response_text:
         # media_mode honor: the Nunba adapter has forwarded the user's
         # chosen mode ('audio'|'video'|'text') in the /chat body all
@@ -10267,10 +10249,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # preserves existing behaviour for every other caller.
             _chan_type = (payload.get('channel_type')
                           or _req_body.get('channel_type') or 'chat')
-            # An agent's own push (#20-D) is saved for its person, and only
-            # its reply: the goal's prompt is the daemon's, never something
-            # the person said.
-            if _prompt and not _push_person:
+            if _prompt:
                 _cm.persist_and_publish_async(
                     str(user_id), 'user', _prompt,
                     agent_id=_agent, prompt_id=_prompt_id,
@@ -10284,12 +10263,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             if _media:
                 from core.chat_attachments import media_to_mirror
                 _reply_atts = media_to_mirror(_media) or None
-            if _push_person:
-                from core.agent_tools import held_reply_as_the_person_reads_it
             _cm.persist_and_publish_async(
-                str(_push_person or user_id), 'assistant',
-                (held_reply_as_the_person_reads_it(response_text)
-                 if _push_person else response_text),
+                str(user_id), 'assistant', response_text,
                 agent_id=_agent, prompt_id=_prompt_id,
                 request_id=_rid, device_id=_dev,
                 lang=_lang_hint, attachments=_reply_atts,
@@ -10310,7 +10285,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
     _persona_pid = payload.get('prompt_id') or (
         (_persona_req.get_json(silent=True) or {}).get('prompt_id')
         if _persona_hrc() else None)
-    _persona = persona_of(_push_person or user_id, _persona_pid)
+    _persona = persona_of(user_id, _persona_pid)
     if _persona:
         payload['persona'] = _persona
     payload['served_by'] = _served_by
