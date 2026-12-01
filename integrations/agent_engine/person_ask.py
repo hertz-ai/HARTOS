@@ -1348,16 +1348,26 @@ def ask_person_tool(user_id, prompt_id, agent_id=None, request_id=None):
         # rule dispatch uses): its ask is background work's.
         background = not is_user_turn({'request_id': rid})
         asker = agent_id if agent_id is not None else prompt_id
-        # The person's own turn outside a build (a REUSE turn): they are in
-        # this agent's chat now, and a card offers them only a box to type
-        # into, so the question goes in the chat instead, the step's own send,
+        # The person's own turn, CREATE and REUSE alike: they are in this
+        # agent's chat now, and a card offers them only a box to type into,
+        # so the question goes in the chat instead, the step's own send,
         # which their device speaks and their voice answers (#295: four quiz
         # cards in 80 s to a three-year-old after her "amma", live 2026-11-26
         # 17:01-17:02 IST).  Asked before ask(), so the card never exists: no
         # card, row or push, and nothing for the open-ask limit to count.  A
         # file request keeps its card (a file needs a picker), a secret still
-        # goes to the vault (ask() refuses it), and a build (create_run) and
-        # background work ask as before.
+        # goes to the vault (ask() refuses it), and background work asks as
+        # before.
+        # A build is no exception (owner 2026-12-01 12:05 IST "but voice
+        # conversation blocking card", 12:10 IST "all questions shd be part of
+        # conversation itself").  Live 11:37:08 IST: Einstein had banked no
+        # recipe, so every turn was a CREATE run, and on the person's own
+        # video turn a flow step put a blocking form card ("What concept would
+        # you like explained?") over the conversation.  create_run wraps only
+        # recipe()'s plan steps and _review_job_run; the design interview runs
+        # outside it, so an ask inside a build is a flow step's or a timed
+        # review's, and close_create_run_asks still closes what a build left
+        # open.
         # "Own turn" is the RUNNING turn's own id (is_a_persons_request of
         # turn_request_id, the camera tools' rule, turn_may_see_the_camera),
         # never rid: request_id() is the session's LATEST /chat id, which a
@@ -1365,8 +1375,7 @@ def ask_person_tool(user_id, prompt_id, agent_id=None, request_id=None):
         # their questions keep their cards (rv_f6, M1).  chat_agent's
         # with_llm_context binds that id on the thread autogen runs this tool
         # on; a run with no bound turn is not the person's.
-        if (_create_run_of.get() is None
-                and is_a_persons_request(turn_request_id())):
+        if is_a_persons_request(turn_request_id()):
             pre = _refusal(comp, prompt_id)  # types a typeless card as ask() does
             if pre != 'secrets_go_to_the_vault' and not (
                     isinstance(comp, dict) and comp.get('type') == 'file_request'):
