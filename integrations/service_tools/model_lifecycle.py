@@ -188,6 +188,22 @@ class ModelState:
         }
 
 
+#: A model's crash record: kept when its record is rebuilt on a (re)start, cleared only by a
+#: real use (notify_access).  Every start used to build a fresh record with crash_count 0, so
+#: max_crash_restarts never tripped and a sidecar that opens its port and then dies (the face
+#: does, its port before its model load) restarted forever (review rv_58b of a21ac349a).
+CRASH_STATE_FIELDS = ('crash_count', 'last_crash_time', 'last_exit_code', 'restart_backoff_s',
+                      'downgraded')
+
+
+def carry_crash_state(previous: Optional['ModelState'], state: 'ModelState') -> None:
+    """Copy ``previous``'s crash record onto the rebuilt ``state`` (nothing when there is none)."""
+    if previous is None:
+        return
+    for field_name in CRASH_STATE_FIELDS:
+        setattr(state, field_name, getattr(previous, field_name))
+
+
 # ═══════════════════════════════════════════════════════════════
 # Configuration Tables
 # ═══════════════════════════════════════════════════════════════
@@ -435,7 +451,10 @@ class ModelLifecycleManager:
             try:
                 self._tick()
             except Exception as e:
-                logger.debug(f"Model lifecycle tick error: {e}")
+                # WARNING with the traceback: an error in phases 1-9 ends the tick before the
+                # process health check (phase 10) and the restart queue, so a crashed sidecar would
+                # go unseen; at debug it left no line in any log.
+                logger.warning(f"Model lifecycle tick error: {e}", exc_info=True)
 
     def _wd_heartbeat(self):
         """Send heartbeat to watchdog between potentially blocking phases."""
@@ -574,6 +593,8 @@ class ModelLifecycleManager:
 
         offload_info = CPU_OFFLOAD_TABLE.get(tool_name, (False, 0.0, 'none'))
         timeout = DEFAULT_IDLE_TIMEOUTS.get(tool_name, 300.0)
+        with self._lock:
+            previous = self._models.get(tool_name)
 
         # Override timeout from env
         env_timeout = os.environ.get(
@@ -619,6 +640,7 @@ class ModelLifecycleManager:
                 vram_gb=vram_gb,
                 ram_gb=ram_gb,
             )
+            carry_crash_state(previous, state)
             # Apply persisted-from-previous-boot hints so warm-start
             # preference survives restart.  This is the J211 fix for
             # the cold-load penalty after Nunba is killed + relaunched.
@@ -807,11 +829,14 @@ class ModelLifecycleManager:
                     state.active_inference_count = max(
                         0, state.active_inference_count - 1)
 
-    def notify_access(self, tool_name: str):
+    def notify_access(self, tool_name: str, proves_health: bool = True):
         """Lightweight access notification. Updates timestamps + counters.
 
         Also resets crash count on successful access — confirms recovery.
-        """
+        ``proves_health`` False for a mark that is not a use (the orchestrator's
+        registration right after a start): a start is not recovery, or a
+        sidecar that opens its port and then dies would restart forever
+        (review rv_58b)."""
         with self._lock:
             state = self._models.get(tool_name)
             if state:
@@ -819,7 +844,7 @@ class ModelLifecycleManager:
                 state.access_count += 1
                 state.access_count_session += 1
                 # Successful access = process is healthy, reset crash state
-                if state.crash_count > 0:
+                if proves_health and state.crash_count > 0:
                     logger.info(f"Model {tool_name} recovered after "
                                 f"{state.crash_count} crash(es)")
                     state.crash_count = 0
@@ -836,10 +861,23 @@ class ModelLifecycleManager:
         except Exception:
             logger.exception("_refresh_memory_state: swallowed Exception")
 
-        # Sync with RTM's actual process state
+        # Sync with RTM's actual process state.  A sidecar whose process has EXITED is left to the
+        # process health check (phase 10), which reports it, classifies the exit, releases its
+        # VRAM and catalog row and queues its restart.  Marking it unloaded here first made phase
+        # 10 skip it, with no line in any log (build #14: the face, ended with exit code 1, was
+        # never reported and its row stayed loaded, #58; review rv_58).  A process that is up but
+        # not serving its port is still recorded as unloaded here, now with a line.  Each tool on
+        # its own: one tool's error no longer ends the sync for the tools after it.
         try:
             from .runtime_manager import runtime_tool_manager, TOOL_CONFIGS
-            for tool_name in TOOL_CONFIGS:
+        except Exception:
+            logger.exception("_refresh_memory_state: RTM state unavailable")
+            TOOL_CONFIGS = {}
+        for tool_name in list(TOOL_CONFIGS):
+            try:
+                proc = runtime_tool_manager._processes.get(tool_name)
+                if proc is not None and proc.poll() is not None:
+                    continue  # exited: phase 10 reports and handles it
                 is_alive = runtime_tool_manager._is_server_alive(tool_name)
                 with self._lock:
                     state = self._models.get(tool_name)
@@ -848,8 +886,9 @@ class ModelLifecycleManager:
                         state.priority = ModelPriority.IDLE
                         state.vram_gb = 0.0
                         state.ram_gb = 0.0
-        except Exception:
-            logger.exception("_refresh_memory_state: swallowed Exception")
+                        logger.info(f"Lifecycle: '{tool_name}' is not serving; recorded as unloaded")
+            except Exception:
+                logger.exception(f"_refresh_memory_state: '{tool_name}' not synced")
 
     def _update_priorities(self):
         """Recalculate priority for every tracked model.
@@ -1105,26 +1144,51 @@ class ModelLifecycleManager:
 
     # ── Load/Unload/Offload operations ────────────────────────
 
-    def _do_unload(self, tool_name: str):
+    @staticmethod
+    def _loader_says_live(loader, entry) -> bool:
+        """The loader's own live probe (ModelLoader.is_loaded); a probe that fails is not live."""
+        try:
+            return getattr(loader, 'is_loaded', lambda _e: False)(entry) is True
+        except Exception as e:
+            logger.debug(f"Lifecycle: is_loaded probe failed for {getattr(entry, 'id', entry)}: {e}")
+            return False
+
+    def _do_unload(self, tool_name: str) -> bool:
         """Unload a model via RuntimeToolManager, or through the orchestrator
         when it is a row of a loader HARTOS owns (model_orchestrator.
         HARTOS_LOADERS, which stamp their own use): that loader stops what it
         started, where stop_tool knows only runtime tools and, for such a
         row, stopped nothing and only marked the record unloaded (design 1125
-        M1).  Every other loader's row still goes to stop_tool: through its
-        loader, Nunba's STT row stopped Whisper (review of 5ecf725e8)."""
+        M1).  A loader also gets a row whose unload stops exactly that row
+        (ModelLoader.unload_stops_only_this_row: the caption server's row,
+        design 1125 M5).  Every other loader's row still goes to stop_tool:
+        through its loader, Nunba's STT row stopped Whisper (review of 5ecf725e8).
+
+        Returns False only when such a row is still running after its loader's
+        stop: its record is then left as it was, so nothing reads a running
+        model as gone.  Otherwise True (before 2026-11-30 it answered nothing)."""
         try:
             from . import model_orchestrator
             # The live orchestrator only: with none in this process no loader
             # is registered, and none is built from here.
             orch = getattr(model_orchestrator, '_orchestrator_instance', None)
             entry = orch._catalog.get(tool_name) if orch is not None else None
-            if (entry is not None and entry.model_type in model_orchestrator.HARTOS_LOADERS
-                    and entry.model_type in orch._loaders):
-                orch.unload(tool_name)
+            loader = orch._loaders.get(entry.model_type) if entry is not None else None
+            if loader is not None and (
+                    entry.model_type in model_orchestrator.HARTOS_LOADERS
+                    or getattr(loader, 'unload_stops_only_this_row', lambda _e: False)(entry) is True):
+                # orch.unload answers False both when the loader's stop could not act (the row
+                # stays loaded) and when the catalog had the row unloaded already; a server
+                # started around the orchestrator may still serve then, so the loader's own
+                # probe decides.  Read after the call: a concurrent unload may have stopped it.
+                if not orch.unload(tool_name) and (
+                        getattr(entry, 'loaded', False) or self._loader_says_live(loader, entry)):
+                    logger.warning(f"Lifecycle: '{tool_name}' is still running after its "
+                                   f"loader's stop; its record is left as it was")
+                    return False
                 self._on_tool_stopped(tool_name)
                 logger.info(f"Lifecycle: unloaded '{tool_name}' through its loader")
-                return
+                return True
         except Exception as e:
             logger.warning(f"Lifecycle: unloading '{tool_name}' through its loader "
                            f"failed, stopping it as a runtime tool: {e}")
@@ -1135,6 +1199,7 @@ class ModelLifecycleManager:
             logger.info(f"Lifecycle: unloaded '{tool_name}'")
         except Exception as e:
             logger.debug(f"Lifecycle unload error for {tool_name}: {e}")
+        return True
 
     def _do_offload_to_cpu(self, tool_name: str) -> bool:
         """Migrate a GPU model to CPU."""
@@ -1220,10 +1285,16 @@ class ModelLifecycleManager:
         """
         dead_models = []
 
-        # Check RTM-managed sidecar processes
+        # Check RTM-managed sidecar processes.  Each tool is checked on its own: one tool's error
+        # used to end the scan for every tool after it, at debug level, so their deaths would go
+        # unseen with no line in any log.
         try:
             from .runtime_manager import runtime_tool_manager, TOOL_CONFIGS
-            for tool_name in TOOL_CONFIGS:
+        except Exception as e:
+            logger.warning(f"Health check RTM scan unavailable: {e}", exc_info=True)
+            TOOL_CONFIGS = {}
+        for tool_name in list(TOOL_CONFIGS):
+            try:
                 with self._lock:
                     state = self._models.get(tool_name)
                     if not state or state.device == ModelDevice.UNLOADED:
@@ -1243,8 +1314,8 @@ class ModelLifecycleManager:
                 else:
                     # No process object but state says loaded — stale state
                     dead_models.append((tool_name, None, 'orphan'))
-        except Exception as e:
-            logger.debug(f"Health check RTM scan error: {e}")
+            except Exception as e:
+                logger.warning(f"Health check RTM scan error on {tool_name}: {e}", exc_info=True)
 
         # Check LLM (llama.cpp) process — not managed by RTM
         try:
@@ -1824,6 +1895,44 @@ class ModelLifecycleManager:
             else:
                 restart_mode = old_device      # Same mode as before
 
+            # A model with measured modes (vram_manager.MODE_LADDER) is not put back on the
+            # generic downgrade: an OOM-class exit restarted avatarforcing in 'cpu_offload'
+            # (0.40x real time on the measuring laptop), and every live reply after it stalled
+            # with its face (critic review, 29 Nov).  For such a model:
+            #   * an OOM-class exit: no restart.  The measured pick right after it may be the
+            #     mode that just ran out, and a successful start resets crash_count, so it would
+            #     restart without end beside the LLM (review rv2).  Its next use starts it
+            #     through its setup, whose back-off bounds the tries;
+            #   * any other exit: the mode its own start would get now (the pick setup_tool and
+            #     start_tool make); 'cpu_only' is no mode it runs in, so no restart;
+            #   * a pick that cannot be read: no restart, never the old guess.
+            skip = None
+            ladder = False
+            if name != 'llm':
+                try:
+                    from .vram_manager import MODE_LADDER
+                    ladder = name in MODE_LADDER
+                except Exception:
+                    ladder = False
+            if ladder:
+                try:
+                    from .runtime_manager import TOOL_CONFIGS, runtime_tool_manager
+                    if downgrade:
+                        skip = "it ran out of memory"
+                    else:
+                        restart_mode = runtime_tool_manager.vram.suggest_offload_mode(
+                            name, need=(TOOL_CONFIGS.get(name) or {}).get('offload_need'))
+                        if restart_mode == 'cpu_only':
+                            skip = "no mode of it fits or runs fast enough here now"
+                except Exception as e:
+                    skip = f"its mode could not be chosen ({type(e).__name__}: {e})"
+            if skip:
+                logger.warning(f"Not restarting {name}: {skip}; its next use starts it")
+                with self._lock:
+                    self._restart_pending.pop(name, None)
+                self._emit_event('model.restart_skipped', {'model': name, 'reason': skip})
+                continue
+
             logger.info(f"Restarting {name} in {restart_mode} mode"
                         f" (was {old_device}, downgrade={downgrade})")
 
@@ -2167,11 +2276,18 @@ class ModelLifecycleManager:
         Called by orchestrator when a model can't fit alongside current loads.
         The evicted model is queued for restoration when the new model idles.
 
-        Returns True if swap was initiated, False if nothing can be evicted.
+        Returns True if swap was initiated, False if nothing can be evicted or
+        the model it picked is still running after its stop.
         """
         with self._lock:
             # Find eviction candidate: lowest priority, non-ACTIVE GPU model
             if evict_target:
+                target = self._models.get(evict_target)
+                if target is not None and target.active_inference_count > 0:
+                    # A running inference holds it (the face holds one for a whole streamed
+                    # reply): never cut it, whoever asks (review rv_face2 F2 / rv_face5 S2).
+                    logger.info(f"Swap for {needed_model} refused: '{evict_target}' is in use")
+                    return False
                 candidates = [evict_target]
             else:
                 # LLMs are owned by llama-server (separate process); evicting
@@ -2196,15 +2312,25 @@ class ModelLifecycleManager:
         logger.info(f"Swap: evicting '{evicted}' to make room for '{needed_model}'")
 
         # Record in swap queue BEFORE eviction
-        self._swap_queue.append({
+        queued = {
             'name': evicted,
             'device': 'gpu',
             'evicted_for': needed_model,
             'timestamp': time.time(),
-        })
+        }
+        self._swap_queue.append(queued)
 
-        # Evict
-        self._do_unload(evicted)
+        # Evict.  A loader that could not stop it (still running) freed nothing:
+        # no swap, so the caller does not load beside it (design 1125 M5).
+        # Only an explicit False is a failed stop: None (an override or stub that answers nothing)
+        # is taken as stopped, as before - the same reading as ModelLoader.unload's contract.
+        if self._do_unload(evicted) is False:
+            try:
+                self._swap_queue.remove(queued)
+            except ValueError:
+                logger.debug(f"Swap queue: the entry for '{evicted}' was already gone")
+            logger.warning(f"Swap for {needed_model} failed: '{evicted}' is still running")
+            return False
 
         self._emit_event('model.swapped', {
             'evicted': evicted,
@@ -2212,6 +2338,29 @@ class ModelLifecycleManager:
             'swap_queue_depth': len(self._swap_queue),
         })
         return True
+
+    def undo_swap(self, evicted_for: str) -> List[str]:
+        """Give back now what request_swap evicted for ``evicted_for`` when the load it made room
+        for failed or still did not fit (review rv_face5 M1): the same restart the swap queue
+        makes on restore, and the entries leave the queue.  Returns the names restarted."""
+        with self._lock:
+            entries = [e for e in self._swap_queue if e.get('evicted_for') == evicted_for]
+            for e in entries:
+                self._swap_queue.remove(e)
+        restarted = []
+        for e in entries:
+            name = e.get('name')
+            logger.info(f"Swap undone: restoring '{name}' (the load of '{evicted_for}' it made "
+                        f"room for did not take the GPU)")
+            if self._restart_rtm_tool(name, e.get('device', 'gpu')):
+                restarted.append(name)
+            else:
+                # No room yet (the failed load may still hold memory): back in the queue, to be
+                # restored as soon as there is room (review rv_face5 R10: it was dropped).
+                logger.info(f"Swap undo: '{name}' not restarted yet; it stays queued")
+                with self._lock:
+                    self._swap_queue.append(dict(e, undone=True))
+        return restarted
 
     def ensure_inference_headroom(self, needed_gb: float = 1.0,
                                    requester: str = 'tts') -> bool:
@@ -2295,7 +2444,16 @@ class ModelLifecycleManager:
             with self._lock:
                 # Check if the model that caused the eviction has become idle
                 displacer = self._models.get(evicted_for)
-                if displacer and displacer.priority in (
+                if entry.get('undone'):
+                    pass  # its displacer's load did not take the GPU: restore once there is room
+                elif (displacer is not None
+                        and displacer.last_access_time < entry.get('timestamp', 0)):
+                    # A record from before the swap: the displacer is still starting (its own
+                    # record is written when its load returns), so its old IDLE / UNLOADED is
+                    # not "idle now" (review rv_face5 M2: the face came back mid-load).  A load
+                    # that fails gives the evicted model back through undo_swap.
+                    continue
+                elif displacer and displacer.priority in (
                         ModelPriority.IDLE, ModelPriority.EVICTABLE):
                     pass  # Displacer is idle — consider restoring
                 elif displacer and displacer.device == ModelDevice.UNLOADED:

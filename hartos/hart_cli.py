@@ -2199,13 +2199,32 @@ def voice_transcribe(ctx, audio_file, language):
 
     try:
         with open(audio_file, 'rb') as f:
-            files = {'audio_file': (os.path.basename(audio_file), f)}
+            files = {'audio': (os.path.basename(audio_file), f)}
             data = {'language': language}
             resp = pooled_post(
                 f'{server}/api/voice/transcribe',
                 files=files, data=data, timeout=120,
+                # An upload, not JSON.  The shared session labels every
+                # request application/json (core.http_pool), and requests
+                # keeps a session Content-Type over the multipart one it
+                # would set, so the route saw JSON and refused the upload
+                # (400) every time; None here drops the session's label for
+                # this request.  A multipart POST is then asked for the
+                # custom header a web form cannot set
+                # (security.middleware.csrf_check); this is a command-line
+                # client, not a page, and says so.
+                headers={'Content-Type': None, 'X-CSRF-Token': 'hart-cli'},
             )
-            result = resp.json()
+            try:
+                result = resp.json()
+            except ValueError:
+                result = {'error': f'HTTP {resp.status_code}: {resp.text[:200]}'}
+
+        if resp.status_code >= 400:
+            # The route answers a failure as a failure (4xx/503); the command
+            # printed its JSON and exited 0 as if it had transcribed.
+            _error_exit(str(result.get('error') or f'HTTP {resp.status_code}'),
+                        json_output)
 
         if json_output:
             click.echo(json.dumps(result, indent=2, default=str))

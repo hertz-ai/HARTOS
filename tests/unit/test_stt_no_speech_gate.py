@@ -55,7 +55,6 @@ import wave
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 
 import integrations.service_tools.whisper_tool as wt
 
@@ -149,76 +148,16 @@ def test_legacy_speech_returns_text_and_language():
     assert out["language"] == "en"
 
 
-# ══ GATE 2: the textual gate — annotations gate 1 is blind to (#604) ═══════
-#
-# Every string below was produced by the live shipped build, not invented.
-@pytest.mark.parametrize("annotation", [
-    "(sad music)",                              # composer, 04:39
-    "(audience laughing)",                      # auto-sent; the assistant replied
-    "(audience chattering)",
-    "(air whooshing)",
-    "(swoosh) (swoosh) (swoosh) (swoosh)",      # repeated → still all annotation
-    "[Music]",
-    "[silence]",
-    "[BLANK_AUDIO]",
-    "[ Applause ]",                             # padded
-    "♪ ♪",                                      # music glyphs, no words
-    "(音楽)",                                    # Whisper annotates in-language too
-    "  [Music]  \n ",                           # surrounding whitespace
-    "(swoosh).",                                # trailing punctuation only
-    # ── DECISION FLIPPED 2026-08-07: unclosed annotation fragments ──────
-    # "(swoosh" used to sit in the KEEP list below ("unmatched bracket →
-    # keep") — the conservative default.  Three live incidents priced that
-    # default: the streaming path truncates an annotation MID-TOKEN, the
-    # missing ")" defeats the balanced-span regex, and the fragment reaches
-    # chat as a user turn.  Shipped-build evidence: composer "(swoosh"
-    # (2026-08-04), composer "(sizzling) (sizzling) (s" (#615, 2026-08-04),
-    # and auto-SENT "(crick" answered by the assistant with a
-    # "Crickets/Cricket/cramp?" reply (2026-08-07, installed app).  An
-    # utterance that is ENTIRELY an unclosed annotation fragment is now
-    # annotation; real words before the fragment still win (kept, below).
-    "(crick",                                   # the 2026-08-07 auto-sent turn
-    "(swoosh",                                  # was in the keep-list; flipped
-    "(sizzling) (sizzling) (s",                 # #615 — balanced pair + tail
-    "[Mus",                                     # square-bracket variant
-])
-def test_pure_annotation_is_dropped(annotation):
-    assert wt._drop_non_speech_text(annotation) == ""
-
-
-# The conservative half of the contract, and the more important one: a false
-# positive here DELETES a user's sentence.  Anything with a word outside the
-# brackets comes back byte-identical.
-@pytest.mark.parametrize("speech", [
-    "hello there",
-    "I paid fifty (fifty!) dollars",            # real parenthetical aside
-    "the [main] point is this",
-    "Hello [Music] world",                      # mixed → keep, don't half-strip
-    "こんにちは",                                 # CJK is \w — must not be dropped
-    "नमस्ते",                                    # Devanagari likewise
-    "I paid fifty (fifty",                      # real words BEFORE an unclosed
-                                                # fragment → byte-identical, the
-                                                # all-or-nothing rule unchanged
-])
-def test_real_speech_is_returned_untouched(speech):
-    assert wt._drop_non_speech_text(speech) == speech
-
-
-def test_empty_and_none_are_safe():
-    assert wt._drop_non_speech_text("") == ""
-    assert wt._drop_non_speech_text(None) == ""
-
-
-# ── the chokepoint: applies to whatever the engine chain returned ──────────
-def test_chokepoint_drops_annotation_and_disowns_the_language():
-    """Mirrors gate 1's own convention: nothing spoken → language 'unknown',
-    never the language Whisper inferred from music."""
+# A line that is only a sound tag is the model's text like any other: nothing
+# strips it after the decode (owner 2026-11-30: "ingest each seperated source
+# so that the agent decides what to respond to vs what not to respond to").
+def test_a_sound_tag_is_handed_on_as_the_model_wrote_it():
     with patch.object(wt, '_run_engine_chain',
                       return_value=json.dumps({"text": "(sad music)",
                                                "language": "en"})):
         out = json.loads(wt._transcribe_impl("/tmp/x.wav"))
-    assert out["text"] == ""
-    assert out["language"] == "unknown"
+    assert out["text"] == "(sad music)"
+    assert out["language"] == "en"
 
 
 def test_chokepoint_passes_real_speech_through_unchanged():
@@ -345,21 +284,6 @@ def test_missing_file_fails_open():
     assert wt._audio_is_silent(r'C:\nope\does\not\exist.wav') is False
 
 
-def test_transcribe_impl_drops_prose_from_silent_audio():
-    """The live case end to end: fluent prose over silent audio is dropped,
-    and the language is not reported as if a human had spoken it."""
-    p = _wav_path([0] * 16000 * 6)
-    with patch.object(wt, '_run_engine_chain',
-                      return_value=json.dumps(
-                          {'text': "I'm really happy with the reaction.",
-                           'language': 'en'})):
-        out = json.loads(wt._transcribe_impl(p))
-    assert out['text'] == '', (
-        f'silent audio produced {out["text"]!r} — the hallucination still '
-        f'reaches chat')
-    assert out['language'] == 'unknown'
-
-
 def test_transcribe_impl_keeps_text_from_real_speech():
     """Zero-regression: real speech passes through untouched."""
     p = _wav_path(_tone(16000 * 2, 6000))
@@ -370,3 +294,59 @@ def test_transcribe_impl_keeps_text_from_real_speech():
         out = json.loads(wt._transcribe_impl(p))
     assert out['text'] == 'turn on the kitchen light'
     assert out['language'] == 'en'
+
+
+# ── the gate asks the VAD, not the loudness ─────────────────────────────
+# Review of Nunba 713d4658 (rv_stt1, C2): "ball" said at RMS about 297 came
+# back '' because the gate called anything under RMS 400 silence.  Speech is
+# judged by models (owner, 2026-11-26): the gate now reads the bundled VAD.
+
+def _impl_with_vad(path, text, vad):
+    """_transcribe_impl on ``path`` with an engine that answers ``text``
+    and a VAD that answers ``vad`` (seconds of speech, or an exception)."""
+    asked = []
+
+    def _vad(p):
+        asked.append(p)
+        if isinstance(vad, Exception):
+            raise vad
+        return object(), vad
+    wt._vad_said = (None, None)
+    with patch.object(wt, '_speech_in', side_effect=_vad), \
+         patch.object(wt, '_run_engine_chain',
+                      return_value=json.dumps({'text': text, 'language': 'en'})):
+        return json.loads(wt._transcribe_impl(path)), asked
+
+
+def test_a_quiet_word_the_vad_hears_is_kept():
+    quiet = _wav_path(_tone(16000 * 2, 297))
+    assert wt._audio_is_silent(quiet) is True, 'the old line would cut it'
+    out, _ = _impl_with_vad(quiet, 'ball', 0.4)
+    assert out == {'text': 'ball', 'language': 'en'}
+
+
+def test_the_vad_is_not_asked_twice_about_one_clip():
+    p = _wav_path(_tone(16000 * 2, 6000))
+    wt._vad_said = (p, 1.1)      # what the decode's own check left
+    with patch.object(wt, '_speech_in',
+                      side_effect=AssertionError('asked again')), \
+         patch.object(wt, '_run_engine_chain',
+                      return_value=json.dumps({'text': 'say ball', 'language': 'en'})):
+        out = json.loads(wt._transcribe_impl(p))
+    assert out['text'] == 'say ball'
+    wt._vad_said = (None, None)
+
+
+def test_what_the_vad_said_of_another_clip_is_not_used():
+    p = _wav_path(_tone(16000 * 2, 6000))
+    wt._vad_said = ('some other clip.wav', 0.0)
+    out, asked = _impl_with_vad(p, 'say ball', 0.9)
+    wt._vad_said = (None, None)
+    assert out['text'] == 'say ball'
+
+
+def test_a_vad_that_cannot_read_the_clip_drops_nothing():
+    p = _wav_path([0] * 16000 * 2)
+    out, _ = _impl_with_vad(p, 'say ball', RuntimeError('undecodable'))
+    assert out['text'] == 'say ball', 'fails open, as the line it replaces'
+

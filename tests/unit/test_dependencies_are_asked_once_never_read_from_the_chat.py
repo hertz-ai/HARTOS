@@ -178,7 +178,7 @@ def test_a_step_that_gave_up_is_left_out_of_the_flow_end_not_a_crash(
     from hartos.lifecycle_hooks import ActionState
     real_hook = env.cr.lifecycle_hook_process_verifier_response
 
-    def gate(user_prompt, json_obj, user_tasks):
+    def gate(user_prompt, json_obj, user_tasks, flow=None):
         if (user_prompt == UP and env.cr.get_current_flow(UP) == 0
                 and env.cr.user_tasks[UP].current_action == 2):
             env.lh.force_state_through_valid_path(
@@ -187,7 +187,7 @@ def test_a_step_that_gave_up_is_left_out_of_the_flow_end_not_a_crash(
             return {'action': 'gave_up', 'message': (
                 'Action 2 could not be verified: no completed verdict for it '
                 'cited a real result.')}
-        return real_hook(user_prompt, json_obj, user_tasks)
+        return real_hook(user_prompt, json_obj, user_tasks, flow=flow)
     monkeypatch.setattr(env.cr, 'lifecycle_hook_process_verifier_response', gate)
     asked = []
 

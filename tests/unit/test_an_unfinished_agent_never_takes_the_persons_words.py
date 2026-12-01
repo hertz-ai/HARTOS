@@ -88,7 +88,8 @@ def _unfinished_agent_block():
 
 # The module-level pieces both resuming sites share (review of cfa9e29ee:
 # one recogniser set, one reply rule, one label rule), taken from the source.
-_HELPERS = ('_own_build_input', '_unfinished_agent_label', '_resumed_build_reply')
+_HELPERS = ('_own_build_input', '_unfinished_agent_label', '_resumed_build_reply',
+            '_build_turn_input')
 
 
 @functools.lru_cache(maxsize=1)
@@ -139,6 +140,10 @@ def _names(recipe_reply, calls, holds=False, **extra):
         '_record_lifecycle': lambda *a, **k: None,
         '_push_workflow_flowchart': lambda *a, **k: None,
         '_chat_reply': lambda uid, rid, text, **payload: (text, payload),
+        # Phase 2 answers with the last step's words recipe() carried for
+        # the turn (create_recipe.build_turn_words, #355); none here, so the
+        # notice stays the reply as these tests expect.
+        'build_turn_words': None,
     }
     ns.update(extra)
     exec(_helpers(), ns)
@@ -326,6 +331,51 @@ class TestEveryStopReplyIsShownAsWritten:
     def test_the_same_question_unasked_reads_as_not_finished(self):
         text, _, _, _ = _run(_BUILD_ASKS, holds=False)
         assert text != _BUILD_ASKS and 'not finished' in text, text
+
+
+# ── The reuse route gives a held step the person's answer, as Phase 2 does ──
+# MEASURED live 2026-11-29, agent 1795918179285 (a podcast host): its build
+# held step 1 for the person's topic (09:24:16 IST, "held for the person").
+# The person's next turn, "The topic is: ...", came through this block
+# (10:25:20, "has a config but no flow-0 recipe — routing this reuse turn into
+# creation"), the build ran on the agent's goal instead, asked again word for
+# word and held again (10:25:29): it could never finish.  Phase 2 already gave
+# such a turn the person's words (test_the_answer_to_a_step_it_asked_for_goes_
+# to_the_build below); both sites now ask one rule (_build_turn_input).
+
+class TestTheReuseRouteGivesAHeldStepThePersonsAnswer:
+
+    def test_the_answer_to_a_step_it_asked_for_goes_to_the_build(self):
+        text, _, calls, _ = _run(_BUILD_ASKS, holds=True)
+        assert len(calls) == 1, calls
+        a, k = calls[0]
+        assert a == ('u1', _TURN, _PID, None, 'req-person-1'), a
+        assert k == {'autonomous': True}, k
+        assert text == _BUILD_ASKS, text
+
+    def test_the_next_turns_still_resume_on_the_agents_own_input(self):
+        _, _, _, ns = _run(_BUILD_ASKS, holds=True)
+        assert ns['resume_build_input'][f'u1_{_PID}'] == {
+            'input': _GOAL, 'label': f'"{_LABEL}"'}
+
+    def test_an_answer_the_build_took_is_never_called_unused(self):
+        """FAILS BEFORE THE FIX (review of 091e56422, rv_held finding 1, probe
+        p3).  The held step took the person's words, the build went on and
+        stopped unfinished without holding again, and the person read
+        "Messages you send before it is finished are not given to it" about
+        the message it had just used.  Phase 2 shows the build's own reply
+        then; so does this block."""
+        held = iter([True])     # held before the build ran, not after it
+        calls = []
+        ns = _names(_BUILD_CHATTER, calls,
+                    build_holds_a_step_for_the_person=lambda uid, pid: next(held, False),
+                    _flow_recipe_exists=lambda pid: False,
+                    created_json=_speech_config())
+        exec(_unfinished_agent_block(), ns)
+        text, payload = ns['_unfinished_turn']()
+        assert _build_text(calls[0]) == _TURN, calls
+        assert text == _BUILD_CHATTER, text
+        assert payload['Agent_status'] == 'Creation Mode'
 
 
 # ── Phase 2: the second message (probe c2a) and the creator's own turns ────

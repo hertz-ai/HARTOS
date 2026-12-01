@@ -868,12 +868,15 @@ def _autonomous_create_block():
     venv (it starts the whole backend), so its block runs with the names it
     reads bound to fakes."""
     tree = ast.parse(io.open(_HIE, encoding='utf-8', errors='replace').read())
+    # /chat's turn is _chat_view since cb148f8ea: chat() only wraps it to
+    # release the turn's admission mark, so the block is looked for there
+    # (looking in chat() found none and left these tests red since 11-28).
     chat = next(n for n in ast.walk(tree)
-                if isinstance(n, ast.FunctionDef) and n.name == 'chat')
+                if isinstance(n, ast.FunctionDef) and n.name == '_chat_view')
     blocks = [n for n in ast.walk(chat)
               if isinstance(n, ast.If) and isinstance(n.test, ast.Name)
               and n.test.id == 'autonomous']
-    assert len(blocks) == 1, f'expected one `if autonomous:` in chat(), found {len(blocks)}'
+    assert len(blocks) == 1, f'expected one `if autonomous:` in _chat_view(), found {len(blocks)}'
     fn = ast.parse('def _autonomous_turn():\n    pass\n').body[0]
     fn.body = [blocks[0]]
     module = ast.Module(body=[fn], type_ignores=[])
