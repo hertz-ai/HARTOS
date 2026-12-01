@@ -1071,22 +1071,30 @@ class TestTheHiveWorkerReleasesAPausedTurn:
 
 # ─── The collapse ships its guard ─────────────────────────────────────────────
 
+def _selector_named(value):
+    """The selector function a speaker_selection_method value names: ``fn``
+    itself, or the ``fn`` that helper.joins_kept_words(fn, ...) runs first at
+    every round (the main groups, where a person's words join the turn)."""
+    if (isinstance(value, ast.Call) and value.args
+            and getattr(value.func, 'attr', getattr(value.func, 'id', None)) == 'joins_kept_words'):
+        value = value.args[0]
+    return {value.id} if isinstance(value, ast.Name) else set()
+
+
 def _selectors(path):
     """Every function a GroupChat in ``path`` is given as speaker_selection_method."""
     tree = ast.parse(open(path, encoding='utf-8').read())
     names = set()
     for node in ast.walk(tree):
         # GroupChat(speaker_selection_method=fn) ...
-        if (isinstance(node, ast.keyword) and node.arg == 'speaker_selection_method'
-                and isinstance(node.value, ast.Name)):
-            names.add(node.value.id)
+        if isinstance(node, ast.keyword) and node.arg == 'speaker_selection_method':
+            names |= _selector_named(node.value)
         # ... and GroupChat(**{'speaker_selection_method': fn, ...}), the shape
         # create_agents builds its kwargs in.
         if isinstance(node, ast.Dict):
             for k, v in zip(node.keys, node.values):
-                if (isinstance(k, ast.Constant) and k.value == 'speaker_selection_method'
-                        and isinstance(v, ast.Name)):
-                    names.add(v.id)
+                if isinstance(k, ast.Constant) and k.value == 'speaker_selection_method':
+                    names |= _selector_named(v)
     found = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in names:

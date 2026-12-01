@@ -28,8 +28,8 @@ from core.optional_import import lazy_module
 # The fabrication gate in reuse_recipe keys on this EXACT string to tell a
 # back-filled stand-in from a real tool result — one definition, no drift.
 from core.constants import (
-    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, empty_search_result,
-    outline_marker)
+    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, PERSON_SEATS,
+    empty_search_result, outline_marker)
 from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, finish_without_marker,
                                refusal_lets_step_finish)
 # This module's own ``autogen`` proxy is bound below on_autogen_import, its
@@ -5432,6 +5432,115 @@ def leave_admitted_turn(user_prompt, group):
                 if not persons:
                     del PERSON_TURNS[key]
     _leave_turn(key, me)
+
+
+def take_kept_words(user_prompt):
+    """Take, in the order sent, every request kept (admit_turn) for a
+    conversation of ``user_prompt`` whose running turn is this thread's, as
+    (key, request) pairs.  They leave the waiting turn's input, so that turn
+    then reads no words and runs nothing (_read_kept_messages returns on
+    none) unless they are given back (give_back_kept_words).  Any other
+    thread takes nothing: the words go only to the turn that holds their
+    conversation."""
+    me = threading.get_ident()
+    taken = []
+    with _TURNS_IN_FLIGHT_LOCK:
+        for key, waiting in TURN_WAITERS.items():
+            if key[0] == user_prompt and me in (TURNS_IN_FLIGHT.get(key) or {}):
+                taken.extend((key, one) for one in waiting['kept'])
+                waiting['kept'].clear()
+    return taken
+
+
+def give_back_kept_words(taken):
+    """Put requests take_kept_words took back into the waiting turn they
+    came from, ahead of anything kept since, so it reads them all in the
+    order sent.  The waiting entry outlives the running turn (it leaves
+    TURN_WAITERS only when the waiting turn enters), and the running turn is
+    the thread giving them back, so it is still there; were it gone, the
+    error names how many requests were not given back."""
+    by_key = {}
+    for key, one in taken:
+        by_key.setdefault(key, []).append(one)
+    with _TURNS_IN_FLIGHT_LOCK:
+        for key, requests in by_key.items():
+            waiting = TURN_WAITERS.get(key)
+            if waiting is None:
+                _safe_log('error', f'[TURN] {key[0]} {key[1]}: {len(requests)} kept '
+                                   f'message(s) could not go back; their waiting '
+                                   f'turn is gone')
+                continue
+            waiting['kept'][0:0] = requests
+
+
+def joins_kept_words(select, user_prompt, manager_of):
+    """The speaker selection ``select`` of a turn's main group chat, which
+    at each round boundary first appends to the running turn, as the
+    person's new message, what they sent while it ran.  Owner 2026-12-01: a
+    message sent while busy is added "part of its next request to LLM while
+    still processing previous message ... this is just a check before if
+    there is a response for last request and append as new user message".
+
+    While the group's last message carries a pending tool call nothing is
+    taken (its result must directly follow it): ``select`` chooses as
+    before.  Otherwise the words this thread's turn holds (take_kept_words),
+    a resend once (create_recipe._same_message), are recorded as ONE message
+    of the person seat (core.constants.PERSON_SEATS) the way autogen's
+    run_chat records a speaker's: the seat sends it to the manager, the
+    group appends it, and the manager sends it to every other seat.  Then
+    ``select(seat, groupchat)`` chooses who answers them, seeing the person
+    spoke last, as it does for any message of theirs (CREATE records it as
+    the person's in the history and both route it to the Assistant).  When
+    that selection ends the chat (None) or raises, nobody in this turn
+    answers them, so they go back to the waiting turn (give_back_kept_words),
+    which reads them as before: nothing a person sent is lost.  A group with
+    no person seat takes nothing.  ``manager_of()`` returns the group's
+    manager, which is built after the group."""
+    def selection(last_speaker, groupchat):
+        messages = groupchat.messages
+        last = messages[-1] if messages else {}
+        if last.get('tool_calls') or last.get('function_call'):
+            return select(last_speaker, groupchat)
+        seat = next((a for a in groupchat.agents
+                     if getattr(a, 'name', None) in PERSON_SEATS), None)
+        if seat is None:
+            return select(last_speaker, groupchat)
+        taken = take_kept_words(user_prompt)
+        if not taken:
+            return select(last_speaker, groupchat)
+        from hartos.create_recipe import _same_message
+        words, sent = [], 0
+        for _key, one in taken:
+            said = str((one or {}).get('words') or '')
+            if not said.strip():
+                continue
+            sent += 1
+            if not any(_same_message(said, w) for w in words):
+                words.append(said)
+        if not words:
+            give_back_kept_words(taken)
+            return select(last_speaker, groupchat)
+        try:
+            manager = manager_of()
+            seat.send('\n'.join(words), manager, request_reply=False, silent=True)
+            message = manager.last_message(seat)
+            groupchat.append(message, seat)
+            for agent in groupchat.agents:
+                if agent != seat:
+                    manager.send(message, agent, request_reply=False, silent=True)
+            _safe_log('info', f'[TURN] {user_prompt}: {sent} message(s) sent while '
+                              f'busy joined the running turn')
+            chosen = select(seat, groupchat)
+        except BaseException:
+            give_back_kept_words(taken)
+            raise
+        if chosen is None:
+            give_back_kept_words(taken)
+            _safe_log('info', f'[TURN] {user_prompt}: the round ended on the '
+                              f'{sent} message(s) sent while busy; they go back to '
+                              f'the waiting turn')
+        return chosen
+    return selection
 
 
 def _run_the_waiting_turn(user_prompt, group, waiting):

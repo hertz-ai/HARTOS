@@ -3414,7 +3414,10 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
         'messages': _seed_msgs,
         'max_round': 30,
         'select_speaker_prompt_template': f"Read the above conversation, select the next person from [Assistant, Helper, Executor, ChatInstructor, StatusVerifier & User] & only return the role as agent. Return User only if the previous message demands it",
-        'speaker_selection_method': state_transition,  # using an LLM to decide
+        # What the person sent while this turn ran joins it at the next round
+        # (helper.joins_kept_words); the manager is built below.
+        'speaker_selection_method': helper_fun.joins_kept_words(
+            state_transition, user_prompt, lambda: manager),
         'allow_repeat_speaker': False,  # Prevent same agent speaking twice
         'send_introductions': False,
         'role_for_select_speaker_messages': 'user',  # Qwen3.5 Jinja template rejects system messages mid-conversation

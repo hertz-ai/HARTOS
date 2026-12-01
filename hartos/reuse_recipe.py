@@ -4652,7 +4652,10 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # so the {agentlist} token survives to autogen's .format(agentlist=...).
         select_speaker_prompt_template="Read the above conversation, select the next person from {agentlist} & only return the role as agent. Return User only if the previous message demands it",
         select_speaker_transform_messages=select_speaker_transforms,
-        speaker_selection_method=state_transition,  # using an LLM to decide
+        # What the person sent while this turn ran joins it at the next round
+        # (helper.joins_kept_words); the manager is built below.
+        speaker_selection_method=helper_fun.joins_kept_words(
+            state_transition, user_prompt, lambda: manager),
         allow_repeat_speaker=False,  # Prevent same agent speaking twice
         send_introductions=False,
         role_for_select_speaker_messages='user',
