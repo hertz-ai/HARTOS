@@ -906,3 +906,29 @@ def test_weights_on_disk_do_not_stand_in_for_a_running_server(
         assert backend.ensure_running() is False
     assert 'vlm_caption.requested' in emitted, (
         'a server that is not running was never asked for')
+
+
+def test_the_eye_going_off_never_stops_a_caption_server_this_backend_did_not_start():
+    """VisionService.stop (the eye button, the owner's No, an unload of any vlm
+    row) calls the backend's stop().  A 0.8B server Nunba started also serves
+    page reads and reels, so that stop must not ask anyone to stop it: it used
+    to emit 'vlm_caption.stop', a no-op in the bundle only because Nunba's
+    handler stopped nothing (design face_pauses_captions_on_8gb, rv_facecap).
+    Only the server this backend launched itself (standalone) is stopped."""
+    from unittest.mock import MagicMock, patch
+    from integrations.vision.lightweight_backend import Qwen08BBackend
+
+    emitted = []
+    with patch('core.platform.events.emit_event',
+               side_effect=lambda topic, data: emitted.append(topic)):
+        bundled = Qwen08BBackend(port=59995)       # Nunba's server: no _server_proc
+        bundled.stop()
+        own = MagicMock(pid=4322)
+        standalone = Qwen08BBackend(port=59994)
+        standalone._server_proc = own              # one this backend launched
+        standalone.stop()
+
+    assert 'vlm_caption.stop' not in emitted, (
+        'stopping the camera asked Nunba to stop the shared caption server')
+    assert own.terminate.called or own.kill.called, (
+        'the server this backend launched itself was left running')

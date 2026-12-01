@@ -3357,6 +3357,79 @@ class ToolMessageHandler:
             f"({len(messages)} msgs -> {len(out)})")
         return out
 
+    def verdicts_carry_committed_words(self, messages: List[Dict]) -> List[Dict]:
+        """``messages`` with the LATEST completed StatusVerifier verdict of
+        each action whose accepted receipt on this run is the Assistant's own
+        answer carrying that answer's words as its "message"
+        (lifecycle_hooks.committed_answer_words); every other message as it
+        was.
+
+        The verdict's "message" is what the later steps read for the action
+        (the verifier prompt says so).  For a step whose work is the
+        Assistant's own writing there is no tool result to copy, and the 4B
+        verifier wrote new content there: live 2026-11-30 03:40 (agent 359,
+        request f6f0be83) the Assistant wrote the turtle story the person
+        asked for, the gate accepted it, the verdict carried a new elephant
+        story from the step text's build-time theme, and action 2 sent the
+        elephant.  Paired against each verifier call's own input, 3 of 24
+        completed verdicts of 17+ words were the judge's writing, all three
+        bedtime stories.  A tool-receipt step keeps the verifier's summary:
+        it copies the tool result the later steps need.  An earlier verdict
+        of the same action still in the history (an earlier run) is left as
+        it was said.
+
+        Review of bc9660552 (REJECTED): the words come from this run's
+        receipt, never task.result, which a later completion of the action on
+        the same ledger leaves at the first run's words.
+
+        Reads the ledger and the group log; changes nothing stored (autogen
+        hands the transform a deep copy).  A ledger, receipt or verdict it
+        cannot read leaves the message as it was."""
+        if not self.user_prompt:
+            return messages
+        try:
+            from hartos.lifecycle_hooks import claimed_action_int, committed_answer_words
+        except Exception as e:
+            current_app.logger.warning(f"[VERDICT-WORDS] not loaded; verdicts sent as written: {e}")
+            return messages
+        latest = {}
+        for i, msg in enumerate(messages):
+            if not isinstance(msg, dict) or msg.get('name') != 'StatusVerifier':
+                continue
+            content = msg.get('content')
+            if not isinstance(content, str) or 'completed' not in content.lower():
+                continue
+            verdict = retrieve_json(content)
+            if (not isinstance(verdict, dict)
+                    or str(verdict.get('status', '')).lower() != 'completed'):
+                continue
+            raw = verdict.get('action_id')
+            aid = None if isinstance(raw, bool) else claimed_action_int(raw)
+            if aid is not None:
+                latest[aid] = (i, verdict)
+        out = None
+        for aid, (i, verdict) in latest.items():
+            try:
+                words = committed_answer_words(self.user_prompt, aid)
+            except Exception as e:
+                current_app.logger.warning(
+                    f"[VERDICT-WORDS] action {aid}: receipt not read; verdict sent as written: {e}")
+                continue
+            if not words or verdict.get('message') == words:
+                continue
+            from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
+            from core.token_utils import fit_texts_to_token_budget
+            words = fit_texts_to_token_budget([words], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+            current_app.logger.info(
+                f"[VERDICT-WORDS] action {aid}: the verdict carries this run's accepted "
+                f"answer ({len(words)} chars), not the verifier's "
+                f"{len(str(verdict.get('message') or ''))} chars")
+            if out is None:
+                out = list(messages)
+            out[i] = dict(messages[i], content=json.dumps(dict(verdict, message=words),
+                                                          ensure_ascii=False))
+        return messages if out is None else out
+
     def apply_transform(self, messages: List[Dict]) -> List[Dict]:
         """Applies the tool message handling transformation to ensure valid tool call/response pairings."""
         if not messages:
@@ -3374,6 +3447,11 @@ class ToolMessageHandler:
         # Drop announcements left behind by actions that are already finished,
         # before anything downstream counts them as needing an answer.
         messages = self.drop_stale_phantom_tool_calls(messages)
+
+        # A verdict on a step whose result is the Assistant's own words
+        # carries those words, before the role-order guard joins it to the
+        # next dispatch (#345 b).
+        messages = self.verdicts_carry_committed_words(messages)
 
         current_app.logger.info(f"ToolMessageHandler: Processing {len(messages)} messages")
         # DEBUGGING: Print the entire conversation structure with full message details
