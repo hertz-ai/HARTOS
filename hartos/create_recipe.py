@@ -165,6 +165,62 @@ def _push_thinking(user_id, text):
     publish_to_crossbar_new_action_start(text, user_id)
 
 
+def _without_answer_objects(text):
+    """``text`` with every JSON object that carries an answer key
+    (lifecycle_hooks.ANSWER_KEYS) or a status verdict taken out.
+
+    The answer reaches the person through the reply channel (REUSE's
+    selector sends it, the turn's reply carries it); a verdict is pipeline
+    control.  Neither is the agent's thinking.  Objects are found with the
+    standard decoder (json.JSONDecoder.raw_decode), which reads strings and
+    nested braces correctly.  A text that still holds a brace the decoder
+    cannot read (the model's single-quoted JSON) is judged whole by
+    retrieve_json, the parse every answer reader uses: if that reads an
+    answer or a verdict, nothing of it is a thought (fails closed: raw JSON
+    is never shown as thinking)."""
+    from hartos.lifecycle_hooks import ANSWER_KEYS
+
+    def _is_answer_or_verdict(obj):
+        return isinstance(obj, dict) and (
+            any(k in obj for k in ANSWER_KEYS) or 'status' in obj)
+
+    decoder = json.JSONDecoder()
+    kept, i, unread = [], 0, False
+    while True:
+        j = text.find('{', i)
+        if j < 0:
+            kept.append(text[i:])
+            break
+        try:
+            obj, end = decoder.raw_decode(text, j)
+        except ValueError:
+            kept.append(text[i:j + 1])
+            i, unread = j + 1, True
+            continue
+        kept.append(text[i:j] if _is_answer_or_verdict(obj) else text[i:end])
+        i = end
+    rest = ''.join(kept)
+    if unread and _is_answer_or_verdict(retrieve_json(rest)):
+        return ''
+    return rest
+
+
+def _thought_text(speaker_name, content):
+    """What of one group message the person may see as the agent's thinking:
+    the working seats' own words, never a control seat's text
+    (core.constants.CONTROL_SEATS: the steers and the verdicts), never the
+    person's own seat, never an answer or verdict object, never TERMINATE.
+    Empty when nothing is left."""
+    from core.constants import CONTROL_SEATS, PERSON_SEATS
+    if speaker_name in PERSON_SEATS or speaker_name in CONTROL_SEATS:
+        return ''
+    text = _without_answer_objects(content)
+    text = re.sub(r'\bTERMINATE\b', '', text)
+    # A code fence left empty once its JSON is gone.
+    text = re.sub(r'```[A-Za-z]*\s*```', '', text)
+    return text.strip()
+
+
 def publish_agent_thought(last_speaker, messages, user_id):
     """Module-level version of the nested ``publish_intermediate_thoughts_to_user``
     closure inside create_agents().
@@ -187,9 +243,14 @@ def publish_agent_thought(last_speaker, messages, user_id):
             return
         last = messages[-1]
         content = last.get('content') if isinstance(last, dict) else ''
-        if not content:
+        if not content or not isinstance(content, str):
             return
-        if last_speaker.name in ('UserProxy', 'User'):
+        # Typed, not mirrored: only a working seat's own words are thinking
+        # (_thought_text).  Live 2026-12-01 (request bf716210) the
+        # StatusVerifier's {"message2userfinal": ...} and the ChatInstructor's
+        # steer both reached the person as "Thinking" bubbles.
+        content = _thought_text(last_speaker.name, content)
+        if not content:
             return
         # Skip our own delivery-ack messages to avoid echo loops.  Anywhere
         # in the text, not only at its start: an ack can sit inside a

@@ -156,6 +156,18 @@ ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # (core.llm_outbound_logger._task_turn) reads it with no hartos import
 # (74668cc85); hartos.lifecycle_hooks reads it from here.
 PERSON_SEATS: frozenset = frozenset({'UserProxy', 'User'})
+# The group chat's control seats, the same names in CREATE and REUSE: the seat
+# that steers the Assistant (its dispatches, re-steers and the "write the
+# answer now" steer) and the seat that judges it.  What either writes is
+# pipeline text, never the agent's words to the person and never its
+# thinking (2026-12-01, request bf716210: the StatusVerifier wrote the reply
+# JSON and it reached the person as a "Thinking" bubble).  REUSE's reply
+# filter reads the two parts (reuse_recipe._REUSE_STEER_INITIATOR_NAMES,
+# _REUSE_VERIFIER_SEATS); the thinking publisher
+# (create_recipe.publish_agent_thought) reads the whole.
+STEERING_SEATS: tuple = ('ChatInstructor',)
+VERIFIER_SEATS: tuple = ('StatusVerifier',)
+CONTROL_SEATS: frozenset = frozenset(STEERING_SEATS + VERIFIER_SEATS)
 # Seed injected at the wire when an outbound body carries no role='user'
 # turn.  llama-server's Qwen3 chat template raises a hard 500 "No user
 # query found in messages." whenever the messages array reaches it without

@@ -4955,7 +4955,9 @@ from core.constants import (
 # the group log begins — which is what `_reuse_written_answer` reads it for.
 # The one message of this seat that opens no span is the verifier re-ask
 # (`_reuse_is_verifier_reask`): it asks for a verdict on the answer before it.
-_REUSE_STEER_INITIATOR_NAMES = ("ChatInstructor",)
+# The seat names live in core.constants (STEERING_SEATS), which the thinking
+# publisher also reads.
+from core.constants import STEERING_SEATS as _REUSE_STEER_INITIATOR_NAMES  # noqa: E402
 
 # Seats whose voice is never the user's answer: the steering seat above, plus
 # StatusVerifier.  The verifier was missing, measured live
@@ -5009,8 +5011,9 @@ _REUSE_STEER_INITIATOR_NAMES = ("ChatInstructor",)
 # returns ''.
 # The verifier seat on its own, so the answer predicate can refuse it above
 # the message2userfinal test while the steering seat keeps key-first order.
-# The literal this set always carried, moved into a name -- not a second copy.
-_REUSE_VERIFIER_SEATS = ("StatusVerifier",)
+# The literal this set always carried, moved into a name -- not a second copy;
+# the name itself lives in core.constants (VERIFIER_SEATS).
+from core.constants import VERIFIER_SEATS as _REUSE_VERIFIER_SEATS  # noqa: E402
 _REUSE_NON_ANSWER_SEATS = _REUSE_STEER_INITIATOR_NAMES + _REUSE_VERIFIER_SEATS
 
 # How every action dispatch this module posts begins.  ONE definition:
