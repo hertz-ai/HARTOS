@@ -296,23 +296,21 @@ def test_a_setup_a_video_turn_started_warms_its_avatar_once_the_model_is_ready(m
 
     def run_setup(result):
         fut = concurrent.futures.Future()
+        monkeypatch.setattr(af, '_begin_load', lambda: fut)  # the orchestrator's load (F-D3-1)
 
         class _Rtm:
-            def setup_tool_async(self, tool):
-                return fut
-
             def get_tool_port(self, tool):
                 return 5123
         af._setup['started_at'] = 0.0
         af._start_setup(_Rtm(), 'req1', 7)
         fut.set_result(result)
 
-    run_setup({'port': 5123})
+    run_setup(object())  # the row, loaded
     for t in started:
         t.join(timeout=10)
     assert warmed == [(7, 5123)] and [t.name for t in started] == ['avatar-warm']
     warmed.clear()
-    run_setup({'error': 'no room'})
+    run_setup(None)  # not loaded: no room it could make
     assert warmed == [] and len(started) == 1
 
 

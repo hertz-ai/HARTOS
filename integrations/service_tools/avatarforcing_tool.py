@@ -25,7 +25,7 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Optional
 
@@ -460,12 +460,21 @@ def _tell_face_off(holder_id: str, user_id=None) -> None:
     threading.Thread(target=_send, name='avatar-face-off-notice', daemon=True).start()
 
 
-def _can_run_here(rtm) -> bool:
-    """An NVIDIA GPU with room for the model: the engine is CUDA-only (a Mac's Metal, which
-    the VRAM advisor also calls 'gpu', cannot run it)."""
+def _has_cuda(rtm) -> bool:
+    """An NVIDIA GPU: the engine is CUDA-only (a Mac's Metal, which the VRAM advisor also calls
+    'gpu', cannot run it)."""
     try:
-        if not (rtm.vram.detect_gpu() or {}).get('cuda_available'):
-            return False
+        return bool((rtm.vram.detect_gpu() or {}).get('cuda_available'))
+    except Exception as e:
+        logger.debug(f"{TOOL}: GPU check failed: {e}")
+        return False
+
+
+def _can_run_here(rtm) -> bool:
+    """An NVIDIA GPU with room for the model now (_has_cuda)."""
+    if not _has_cuda(rtm):
+        return False
+    try:
         # a mode a person can watch live: gpu, or an offload mode measured at real time here
         return rtm.vram.suggest_offload_mode(TOOL, need='live') != 'cpu_only'
     except Exception as e:
@@ -557,11 +566,43 @@ def _refused(error) -> bool:
     return isinstance(error, ConnectionError)
 
 
+def _begin_load() -> Future:
+    """The face's catalog row loaded through the orchestrator on a thread of its own; the Future
+    gets the row (None: not loaded) or the exception a bug raised.
+
+    Fold review F-D3-1 (hartos-91, 29 Nov): on a GPU short of room, load() makes room with the
+    lifecycle's own swap (the idlest evictable model leaves and is given back when the face
+    idles); it refuses beside a model the face gives the GPU up to (gpu_yields_to, owner
+    2026-11-29), and gives the swap back when the setup fails (RTM.setup_tool, which load() runs
+    for this row, refuses a live face that would run on the CPU).  Before, the setup refused on
+    a short GPU itself, so the swap was never offered."""
+    future: Future = Future()
+
+    def _load():
+        try:
+            from .model_orchestrator import get_orchestrator
+            from .runtime_manager import TOOL_CONFIGS
+            row_id = (TOOL_CONFIGS.get(TOOL) or {}).get('catalog_id')
+            future.set_result(get_orchestrator().load(row_id) if row_id else None)
+        except Exception as e:
+            future.set_exception(e)
+
+    # As this thread's request (hartos.threadlocal.carry, the one way to hand work to a worker),
+    # as ensure_loaded_async does, so the swap's "Rerouting compute" card knows whose turn it is.
+    try:
+        from hartos.threadlocal import thread_local_data
+        target = thread_local_data.carry(_load)
+    except Exception:
+        target = _load
+    threading.Thread(target=target, name='avatar-setup', daemon=True).start()
+    return future
+
+
 def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
-    """Set the model up in the background for the video turns after this one: only where it
-    can run (a GPU with room for it), and not again within SETUP_RETRY_S of the last attempt
-    (SETUP_RETRY_AFTER_FAILURE_S after one that failed).  setup_tool_async joins a setup
-    already running.  Each way out logs why this turn is heard (``request_id`` names it).
+    """Set the model up in the background for the video turns after this one (_begin_load: the
+    orchestrator's load, which makes room on a short GPU), and not again within SETUP_RETRY_S of
+    the last attempt (SETUP_RETRY_AFTER_FAILURE_S after one that failed; a load that returned
+    None is a failed one).  Each way out logs why this turn is heard (``request_id`` names it).
     ``avatar_id``: the face this turn asked for; once the setup succeeds and the model is ready,
     one warm session is run for it (_warm_when_ready)."""
     now = time.time()
@@ -576,31 +617,30 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
                     f"{wait:.0f} s ({'it failed' if _setup['failed'] else 'it ended'})"))
             return
         _setup['started_at'] = now
-    if not _can_run_here(rtm):
-        _say(request_id, f"not set up: no CUDA GPU with room for it here now "
-                         f"({_room_report(rtm)}); video turns are heard")
-        return
 
     def _done(future):
+        why = None
         try:
-            result = future.result()
+            entry = future.result()
         except Exception as e:
-            result = {'error': str(e)}
-        failed = not result or bool(result.get('error'))
+            entry, why = None, f"{type(e).__name__}: {e}"
+        failed = entry is None
         with _lock:
             _setup['failed'] = failed
         if failed:
             logger.warning(f"{TOOL}: setup failed; video turns are heard for "
-                           f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: {(result or {}).get('error')}")
+                           f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: "
+                           f"{why or 'the orchestrator could not load it (no room it could make, or its setup failed)'}")
         else:
             # Up, not yet ready: the model loads in the background.  The setup counts only once
             # /health says ready (_warm_when_ready); a server that dies first is a failed setup.
-            logger.info(f"{TOOL}: started on port {result.get('port')}; loading its model")
-            threading.Thread(target=_warm_when_ready, args=(rtm, result.get('port'), avatar_id),
+            port = rtm.get_tool_port(TOOL)
+            logger.info(f"{TOOL}: started on port {port}; loading its model")
+            threading.Thread(target=_warm_when_ready, args=(rtm, port, avatar_id),
                              name='avatar-warm', daemon=True).start()
 
     _say(request_id, "not running; setting it up for the next video turns")
-    future = rtm.setup_tool_async(TOOL)
+    future = _begin_load()
     with _lock:
         _setup['future'] = future
     future.add_done_callback(_done)
@@ -636,15 +676,21 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
         return None
     port = rtm.get_tool_port(TOOL)
     if not port and not _can_run_here(rtm):
-        # nothing to set up here; no portrait lookup either.  With room the face runs beside a
-        # model it gives the GPU up to; short of room it never takes it from one (the catalog
-        # row's gpu_yields_to, the orchestrator's rule; owner 2026-11-29).
+        # With room the face runs beside a model it gives the GPU up to; short of room it never
+        # takes it from one (the catalog row's gpu_yields_to, the orchestrator's rule; owner
+        # 2026-11-29), and on a node with no CUDA GPU it can never run: nothing to set up and no
+        # portrait lookup.  Any other GPU short of room goes on to the setup, whose orchestrator
+        # load makes room (F-D3-1).
         holder = _gpu_given_up_to()
-        _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
-             if holder else f"not running, and it cannot run here now ({_room_report(rtm)})")
-        if holder:
-            _tell_face_off(holder, user_id)
-        return None
+        if holder or not _has_cuda(rtm):
+            _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
+                 if holder else f"not running, and it cannot run here ({_room_report(rtm)})")
+            if holder:
+                _tell_face_off(holder, user_id)
+            return None
+        # the figures the swap is asked to fix, beside the turn's own reason line
+        logger.info(f"{TOOL}: request {request_id}: short of room now ({_room_report(rtm)}); "
+                    f"the setup's orchestrator load makes room")
     face = _portrait(avatar_id)
     if not face:
         _say(request_id, f"avatar {avatar_id} has no portrait here")

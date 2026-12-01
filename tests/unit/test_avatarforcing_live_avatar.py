@@ -182,12 +182,12 @@ class TestAutoSetup:
         monkeypatch.setattr(rm.runtime_tool_manager.vram, 'suggest_offload_mode', lambda t, need=None: 'gpu')
         monkeypatch.setattr(rm.runtime_tool_manager.vram, 'detect_gpu', lambda: {'cuda_available': True})
 
-        def setup_async(tool, result=None):
-            calls.append(tool)
+        def begin_load():  # the orchestrator's load of the face's row (F-D3-1); None: not loaded
+            calls.append('avatarforcing')
             f = Future()
-            f.set_result(result or {'error': 'no CUDA device'})
+            f.set_result(None)
             return f
-        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool_async', setup_async)
+        monkeypatch.setattr(af, '_begin_load', begin_load)
         return calls
 
     def test_starts_once_then_waits(self, bundle, audio, not_running, monkeypatch):
@@ -204,10 +204,13 @@ class TestAutoSetup:
         af.add_live_avatar(bundle, audio_path=audio, avatar_id=7, media_mode='video')
         assert not_running == ['avatarforcing', 'avatarforcing']
 
-    def test_never_on_a_node_that_cannot_run_it(self, bundle, audio, not_running, monkeypatch):
+    def test_a_short_gpu_asks_the_orchestrator_to_make_room(self, bundle, audio, not_running,
+                                                             monkeypatch):
+        """Fold review F-D3-1: no room NOW is not 'cannot run here'; the orchestrator's load
+        swaps an idle model out (build #12, 11-29: two video turns heard beside whisper)."""
         monkeypatch.setattr(rm.runtime_tool_manager.vram, 'suggest_offload_mode', lambda t, need=None: 'cpu_only')
         af.add_live_avatar(bundle, audio_path=audio, avatar_id=7, media_mode='video')
-        assert not_running == []  # no CUDA venv, no weights, for a model that cannot start
+        assert not_running == ['avatarforcing']
 
     def test_never_on_a_mac_whose_metal_the_advisor_calls_gpu(self, bundle, audio, not_running, monkeypatch):
         monkeypatch.setattr(rm.runtime_tool_manager.vram, 'detect_gpu',

@@ -431,3 +431,95 @@ def test_the_rule_reaches_a_face_row_an_earlier_build_persisted(world):
     cat.override(FACE, gpu_yields_to=[], vram_gb=1.7)  # an older row + an owner's admin edit
     ma.populate_videogen_catalog(cat)
     assert cat.get(FACE).gpu_yields_to == ['phonetic'] and cat.get(FACE).vram_gb == 1.7
+
+
+# -- Fold review F-D3-1 (hartos-91, 29 Nov): the face's setup on a GPU short of room is offered the
+# orchestrator's own load, whose swap makes room, instead of refusing.  Only a model the face gives
+# the GPU up to (owner 2026-11-29), or a node with no CUDA GPU, keeps a video turn heard.
+
+class _Inline:
+    """The setup's own threads, run at once (with their args) so a test reads what they did."""
+
+    def __init__(self, target, args=(), kwargs=None, name=None, daemon=None):
+        self._target, self._args, self._kwargs = target, args, kwargs or {}
+
+    def start(self):
+        self._target(*self._args, **self._kwargs)
+
+
+class _CudaRtm:
+    """runtime_tool_manager as the reply path sees it: a CUDA GPU, the face not running."""
+
+    class vram:
+        @staticmethod
+        def detect_gpu():
+            return {'cuda_available': True}
+
+    def tool_enabled(self, t):
+        return True
+
+    def get_tool_port(self, t):
+        return None
+
+
+@pytest.fixture
+def setup_world(world, monkeypatch):
+    monkeypatch.setattr(af, 'threading', type('T', (), {'Thread': _Inline}))
+    monkeypatch.setattr(af, '_setup', {'future': None, 'started_at': 0.0, 'failed': False})
+    warmed = []
+    monkeypatch.setattr(af, '_warm_when_ready', lambda rtm, port, aid: warmed.append(aid))
+    world['warmed'] = warmed
+    return world
+
+
+def _idle_whisper_on_the_gpu(w, frees_gb):
+    """An idle speech model on the GPU, the kind of model a swap may take room from."""
+    w['mlm']._models['whisper'] = ml.ModelState(
+        name='whisper', model_type='stt', device=ml.ModelDevice.GPU, priority=ml.ModelPriority.WARM)
+    real = w['mlm']._do_unload
+
+    def unload(name):
+        if name == 'whisper':
+            w['events'].append(('unload', 'whisper'))
+            w['gpu']['free'] += frees_gb
+            return
+        real(name)
+    w['mlm']._do_unload = unload
+
+
+def test_a_short_gpu_makes_room_for_the_face_with_the_lifecycle_swap(setup_world, monkeypatch):
+    """Live on build #12 (board 04:17Z, 29 Nov): with whisper resident (GPU 7662/8192 MiB) two
+    video turns were heard; the face ran only after whisper was unloaded by hand."""
+    w = setup_world
+    _idle_whisper_on_the_gpu(w, 2.0)
+    w['gpu']['free'] = w['face'].vram_gb - 1.0
+    monkeypatch.setattr(af, '_can_run_here', lambda rtm: False)  # no room for it right now
+    af._start_setup(_CudaRtm(), 'r1', 7)
+    assert ('unload', 'whisper') in w['events']
+    assert ('load', FACE, 'gpu') in w['events']
+    # the lifecycle's own swap: whisper is queued to come back when the face idles
+    assert [(q['name'], q['evicted_for']) for q in w['mlm']._swap_queue] == [('whisper', FACE)]
+    assert af._setup['failed'] is False and w['warmed'] == [7]
+
+
+def test_a_short_gpu_held_by_the_phonetic_model_still_refuses_the_face(setup_world):
+    """load()'s own refusal beside the model the face yields to: the owner's 11-29 rule holds."""
+    w = setup_world
+    _on(w, PHON)
+    w['gpu']['free'] = w['face'].vram_gb - 1.0
+    af._start_setup(_CudaRtm(), 'r1', 7)
+    assert ('load', FACE, 'gpu') not in w['events']
+    assert af._setup['failed'] is True and w['warmed'] == []
+
+
+def test_a_video_turn_on_a_short_gpu_with_no_yield_holder_goes_to_setup(world, monkeypatch, tmp_path):
+    monkeypatch.setattr('integrations.service_tools.runtime_manager.runtime_tool_manager', _CudaRtm())
+    monkeypatch.setattr(af, '_can_run_here', lambda rtm: False)
+    monkeypatch.setattr(af, '_portrait', lambda a: str(tmp_path / 'face.png'))
+    monkeypatch.setattr(af, '_say', lambda rid, why: None)
+    setups = []
+    monkeypatch.setattr(af, '_start_setup', lambda rtm, rid, aid: setups.append(rid))
+    audio = tmp_path / 'reply.wav'
+    audio.write_bytes(b'wav')
+    af.live_session(str(audio), 7, 'video', request_id='r1', user_id='u9')
+    assert setups == ['r1']
