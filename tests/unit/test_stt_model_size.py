@@ -257,7 +257,7 @@ def test_no_other_direct_caller_of_the_worker():
 def test_worker_dispatch_hands_the_stamped_size_to_the_engine(monkeypatch):
     seen = {}
 
-    def _impl(audio_path, language=None, model_size=None):
+    def _impl(audio_path, language=None, model_size=None, closed=False):
         seen['transcribe'] = (audio_path, language, model_size)
         return json.dumps({'text': 'hi', 'language': 'en'})
 
@@ -292,3 +292,46 @@ def test_engine_loads_the_stamped_size_and_resolves_when_unstamped(monkeypatch):
     wt._faster_whisper_transcribe('a.wav', None, model_size='medium')
     wt._faster_whisper_transcribe('a.wav', None)          # a legacy caller
     assert loads == ['medium', 'small']
+
+
+# ── the bigger pick is fetched, and a fetch answers from the disk ──────────
+# Owner 2026-11-29, live: Tamil "nan pesurathu kekutha" came back from
+# 'small' as English ("I will basically take it out.").  large-v3 could not
+# reach this machine: the model page's download fetched no weights, and
+# this resolver fetched only the floor.
+
+def test_a_bigger_pick_that_is_not_on_disk_is_fetched_in_the_background(_no_real_fetch):
+    orch, _ = _orch('stt-faster-whisper-large')
+    on_disk = {'small'}
+    with patch('integrations.service_tools.model_orchestrator.get_orchestrator',
+               return_value=orch), \
+         patch.object(wt, '_faster_whisper_model_cached',
+                      side_effect=lambda size: size in on_disk):
+        assert wt.faster_whisper_model_size() == 'small', \
+            'this worker life stays on what is on disk'
+        assert _no_real_fetch == ['faster-whisper:large-v3'], \
+            'the pick was never fetched: the node stays on the floor for good'
+        on_disk.add('large-v3')
+        assert wt.faster_whisper_model_size() == 'large-v3'
+
+
+def test_a_pick_at_the_floor_starts_no_second_fetch(_no_real_fetch):
+    orch, _ = _orch('stt-faster-whisper-small')
+    with patch('integrations.service_tools.model_orchestrator.get_orchestrator',
+               return_value=orch), \
+         patch.object(wt, '_faster_whisper_model_cached', return_value=True):
+        assert wt.faster_whisper_model_size() == 'small'
+    assert _no_real_fetch == []
+
+
+def test_a_fetch_answers_from_the_disk_not_from_the_call_returning(monkeypatch):
+    import huggingface_hub
+    asked = []
+    monkeypatch.setattr(huggingface_hub, 'snapshot_download',
+                        lambda repo_id, **k: asked.append(repo_id))
+    monkeypatch.setattr(wt, '_faster_whisper_model_cached', lambda size: False)
+    assert wt.fetch_faster_whisper('large-v3') is False, \
+        'a fetch that left nothing on disk was called a success'
+    monkeypatch.setattr(wt, '_faster_whisper_model_cached', lambda size: True)
+    assert wt.fetch_faster_whisper('large-v3') is True
+    assert asked == ['Systran/faster-whisper-large-v3'] * 2

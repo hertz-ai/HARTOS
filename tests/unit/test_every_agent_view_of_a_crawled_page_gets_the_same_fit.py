@@ -176,12 +176,18 @@ def _extraction_tool():
     return ns['parse_link_for_crwalab']
 
 
+def _page_part(text):
+    """The page an agent view carries: after 'Content:', before the crawl's
+    progress, which follows the page (agent_page_text, task #319)."""
+    return text.split('Content:\n', 1)[1].split('\n--- Progress ---\n', 1)[0]
+
+
 def _crawl_tool(serve):
-    return wc.crawl_url_for_agent(URL).split('Content:\n', 1)[1]
+    return _page_part(wc.crawl_url_for_agent(URL))
 
 
 def _data_extraction(serve):
-    return _extraction_tool()(URL + ', website').split('Content:\n', 1)[1]
+    return _page_part(_extraction_tool()(URL + ', website'))
 
 
 def _search_with_a_link(serve):

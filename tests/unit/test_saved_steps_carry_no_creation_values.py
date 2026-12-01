@@ -158,3 +158,50 @@ def test_the_assistant_prompt_and_its_one_action_narrow_carry_no_value(
     on_disk = json.loads((_env.prompts / f'{PROMPT_ID}_0_1.json').read_text(
         encoding='utf-8'))
     assert on_disk['recipe'][0]['steps'] == _SAVED_SEND
+
+
+# -- The same call back to back is shown once (29 Nov 2026) -----------------
+# Live: News Channel 1795883185646, prompts/1795883185646_0_3.json (saved
+# from the trace).  In its "combine the results" action the creation run
+# crawled the two feeds again, seven times in a row (BBC, Verge, BBC, ...).
+# With the values gone that is "crawl4ai_crawl(url)" seven times in every
+# replay's dispatch: 1,351 characters on 29 Nov 01:59 IST, in a turn left
+# about 1,000 tokens for the whole conversation, and the replay was told to
+# crawl seven times.  A call shown back to back with the same arguments is
+# one step; a call repeated around another (write, read, write) is kept.
+
+_BBC = 'http://feeds.bbci.co.uk/news/world/rss.xml'
+_VERGE = 'https://www.theverge.com/rss/index.xml'
+
+
+def _crawl(url):
+    return dict(_SEND_STEP, tool_name='crawl4ai_crawl',
+                steps='crawl4ai_crawl({"url":"' + url + '"})')
+
+
+def _news_combine_action():
+    return {'action_id': 1, 'recipe_source': 'execution_trace',
+            'recipe': [_crawl(_BBC), _crawl(_VERGE)] * 3 + [_crawl(_BBC), dict(_SEND_STEP)]}
+
+
+def test_a_call_saved_back_to_back_with_other_values_is_shown_once(monkeypatch):
+    action = _news_combine_action()
+    steps = _message(monkeypatch, action).split(ACTION_STEPS_SEPARATOR, 1)[1]
+    assert steps.count('crawl4ai_crawl(url)') == 1, steps
+    assert steps.index('crawl4ai_crawl(url)') < steps.index(
+        'send_message_to_user(text, avatar_id)')
+    assert 'bbci' not in steps and 'theverge' not in steps
+    # Read-only: the session's recipe keeps all eight saved calls.
+    assert len(action['recipe']) == 8
+
+
+def test_the_prompts_recipe_block_shows_it_once_too():
+    shown = rr._saved_action_without_values(_news_combine_action())
+    assert [s['steps'] for s in shown['recipe']] == [
+        'crawl4ai_crawl(url)', 'send_message_to_user(text, avatar_id)']
+
+
+def test_a_model_authored_recipe_keeps_its_repeated_steps(monkeypatch):
+    action = dict(_news_combine_action())
+    action.pop('recipe_source')
+    assert _message(monkeypatch, action) == _old_message(action)

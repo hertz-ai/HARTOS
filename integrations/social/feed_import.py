@@ -324,7 +324,8 @@ class FeedImporter:
         XML (a bare '&', an undefined entity) ends the read the same way,
         and metadata.stopped_early says where, so a reader can tell the
         person the feed was read in part (rv_feed1 on 06d464676: 9 of 30
-        items, said nowhere)."""
+        items, said nowhere).  A break after the feed's root element has
+        closed (junk a server appends) is logged and the read stays whole."""
         import xml.etree.ElementTree as ET
         if '<!ENTITY' in content.upper():
             raise ValueError('the feed declares XML entities')
@@ -333,9 +334,15 @@ class FeedImporter:
             return el.tag.rsplit('}', 1)[-1] if isinstance(el.tag, str) else ''
 
         parser = ET.XMLPullParser(events=('start', 'end'))
-        state = {'root': None, 'ended': set(), 'stopped': ''}
+        state = {'root': None, 'closed': False, 'ended': set(), 'stopped': ''}
 
         def stopped(sentence, e):
+            # Text after the root element has closed (a server's PHP
+            # warning, a second document appended) loses nothing: every
+            # item was read, so the read is whole (rv_feed1 on c2781d728).
+            if state['closed']:
+                logger.info(f"Feed {url}: ignored what follows the feed's end ({e})")
+                return
             # The first stop is the one that matters: after a break the
             # close below fails too.
             if not state['stopped']:
@@ -347,6 +354,8 @@ class FeedImporter:
                 for event, el in parser.read_events():
                     if event == 'start' and state['root'] is None:
                         state['root'] = el
+                    elif event == 'end' and el is state['root']:
+                        state['closed'] = True
                     elif event == 'end' and local(el) in ('item', 'entry'):
                         state['ended'].add(id(el))
             except ET.ParseError as e:
