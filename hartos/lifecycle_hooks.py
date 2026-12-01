@@ -3235,15 +3235,15 @@ def _window_open_question(messages, action_id, answers=()):
     return (sent[0], sent[1], False) if sent is not None else None
 
 
-def _open_card_question(messages, action_id, answers=()):
-    """(message index, the card's own words) of the newest card in
-    ``action_id``'s window of ``messages`` that reached its person and has no
-    answer, or None.  A card reached them when its ask_person result names
-    an ask (a refused card names none); it has no answer when neither its
-    result (card_answer) nor the step's recorded answers (record_card_answers,
-    under CARD_ANSWER_KEY) hold one.  An answered card closes every card
-    before it, as window_question reads it.  The words are those the agent
-    put on it (_card_words)."""
+def _unanswered_cards(messages, action_id, answers=()):
+    """(message index, call id, ask id) of each card in ``action_id``'s window
+    of ``messages`` that reached its person and has no answer, newest first.
+    A card reached them when its ask_person result names an ask (a refused
+    card names none); it has no answer when neither its result (card_answer)
+    nor the step's recorded answers (record_card_answers, under
+    CARD_ANSWER_KEY) hold one.  An answered card closes every card before it,
+    so the walk ends there, as window_question reads it.  The one walk under
+    _open_card_question and step_open_card."""
     names = tool_call_names([messages or []])
     answered = {str(request)[len(CARD_ANSWER_KEY):]
                 for _words, request in (_answer_and_request(a) for a in (answers or ()))
@@ -3253,16 +3253,26 @@ def _open_card_question(messages, action_id, answers=()):
         if not isinstance(msg, dict) or msg.get('role') != 'tool':
             continue
         if latest_dispatch_before(messages, index + 1) != action_id:
-            break
+            return
         for call_id, name, body in _tool_results(msg, names):
             if name != ASK_PERSON_TOOL:
                 continue
             ask_id, answer = card_answer(body)
             if answer is not None or (ask_id and ask_id in answered):
-                return None
-            words = _card_words(messages, call_id) if ask_id else ''
-            if words:
-                return index, words
+                return
+            if ask_id:
+                yield index, call_id, ask_id
+
+
+def _open_card_question(messages, action_id, answers=()):
+    """(message index, the card's own words) of the newest card in
+    ``action_id``'s window of ``messages`` that reached its person and has no
+    answer (_unanswered_cards), or None.  The words are those the agent put
+    on it (_card_words); a card whose words cannot be read is passed over."""
+    for index, call_id, _ask_id in _unanswered_cards(messages, action_id, answers):
+        words = _card_words(messages, call_id)
+        if words:
+            return index, words
     return None
 
 
@@ -3270,10 +3280,11 @@ def step_open_card(user_prompt: str, action_id: int):
     """(message index, ask id) of the newest consent card ``action_id``'s
     window put to its person that is still open, or None.  Open is read live
     from the one ask store (person_ask.ask_state, read-only): a card that can
-    no longer be answered (dismissed, expired, not found) holds nothing.  A
-    card whose result or the step's recorded answers hold an answer closes it
-    and every card before it, as _open_card_question reads it.  The card's
-    own words are not needed: the ask is what is open.
+    no longer be answered (dismissed, expired, not found) holds nothing.  The
+    cards are _unanswered_cards'; the card's own words are not needed: the
+    ask is what is open.  The person is the session's, as record_card_answers
+    reads a card: a card filed for another person (a goal's owner while the
+    session runs as an agent row) reads not_found in both, a gap they share.
 
     Owner 2026-12-01 09:51 IST: "a blocking question gets asked via consent
     card while a non conversation blocking question gets asked in the flow
@@ -3283,30 +3294,13 @@ def step_open_card(user_prompt: str, action_id: int):
     if group_chat is None:
         return None
     messages = list(getattr(group_chat, 'messages', None) or [])
-    names = tool_call_names([messages])
-    answered = {str(request)[len(CARD_ANSWER_KEY):]
-                for _words, request in (_answer_and_request(a) for a in
-                                        recorded_answer_requests(user_prompt, action_id))
-                if str(request or '').startswith(CARD_ANSWER_KEY)}
     from integrations.agent_engine.person_ask import ask_state
     user_id = str(user_prompt).rsplit('_', 1)[0]
-    for index in range(len(messages) - 1, -1, -1):
-        msg = messages[index]
-        if not isinstance(msg, dict) or msg.get('role') != 'tool':
-            continue
-        if latest_dispatch_before(messages, index + 1) != action_id:
-            break
-        for _call_id, name, body in _tool_results(msg, names):
-            if name != ASK_PERSON_TOOL:
-                continue
-            ask_id, answer = card_answer(body)
-            if answer is not None or (ask_id and ask_id in answered):
-                return None
-            if not ask_id:
-                continue        # a refused card reached nobody
-            state = ask_state(ask_id, user_id) or {}
-            if str(state.get('status') or '').strip().lower() == 'open':
-                return index, ask_id
+    for index, _call_id, ask_id in _unanswered_cards(
+            messages, action_id, recorded_answer_requests(user_prompt, action_id)):
+        state = ask_state(ask_id, user_id) or {}
+        if str(state.get('status') or '').strip().lower() == 'open':
+            return index, ask_id
     return None
 
 
@@ -3492,24 +3486,35 @@ def send_is_ask(messages, call_id, verdict=None) -> bool:
     A send is an ask unless it declared expects_reply=false, and a declared
     delivery is an ask too when this run's verdict says the step waits on the
     person.  Undeclared counts as an ask: the fail-safe is a person
-    answering "ok", never a step closed on its own question.
-
-    No send is an ask when this run's verdict says the step is completed
-    and needs nothing from the person (an explicit 'yes', action_is_autonomous):
-    whether the step's question must be answered is the verifier's call
-    (owner 2026-12-01 09:51 IST, superseding the 476bbd5d8 rule: "it's the
-    verifiers job to mark as complete or not nothing deterministic can
-    enforce it ... a non conversation blocking question gets asked in the
-    flow of conversation like what would you like to do next").  A blocking
-    question goes on a consent card, which holds the verdict itself
-    (_verdict_the_question_holds).  Live 2026-12-01 02:48-03:01 IST, the
-    Einstein agent on build #18: every answer ended "What would you like to
-    explore next?", the verifier said completed + yes each time, and the
-    step never completed."""
-    if verdict_owes_person_nothing(verdict):
-        return False
+    answering "ok", never a step closed on its own question.  Whether a
+    send that asked still keeps CREATE's step from being done by it is
+    send_holds_its_step's question, which reads this run's verdict."""
     return (send_expects_reply(messages, call_id) is not False
             or verdict_waits_on_person(verdict))
+
+
+def send_holds_its_step(messages, call_id, verdict=None) -> bool:
+    """Whether a send keeps its step from being done by it: it asked the
+    person (send_is_ask, read WITHOUT the verdict, so a verdict here only
+    ever releases and never adds a hold the receipt readers did not have)
+    and this run's verdict did not release it (verdict_owes_person_nothing:
+    completed with an explicit 'yes').  Read by CREATE's receipt readers,
+    _work_results and user_output_receipt.
+
+    Owner 2026-12-01 09:51 IST: "it's the verifiers job to mark as complete
+    or not nothing deterministic can enforce it ... a non conversation
+    blocking question gets asked in the flow of conversation like what would
+    you like to do next".  A blocking question goes on a consent card, which
+    holds the verdict itself (_verdict_the_question_holds).  Live 2026-12-01
+    02:48-03:01 IST, the Einstein agent on build #18: every answer ended
+    "What would you like to explore next?", the verifier said completed +
+    yes each time, and the step never completed.
+
+    REUSE passes no verdict and keeps the old rule: its verdicts are not per
+    action (_reuse_latest_verdict), so a yes for one step must not release
+    another step's question (review of 305ea825b, P3/P4)."""
+    return (send_is_ask(messages, call_id)
+            and not verdict_owes_person_nothing(verdict))
 
 
 def longest_answer(candidates, text_of=str, accept=None):
@@ -4335,7 +4340,7 @@ def _work_results(message: dict, names: Dict[str, str], action_text: str,
                 or choice_member_came_back_empty(
                     action_text, named, name, body, came_back, steers_spent)):
             continue
-        if name == SEND_TOOL and (send_is_ask(messages, call_id, verdict)
+        if name == SEND_TOOL and (send_holds_its_step(messages, call_id, verdict)
                                   or delivered_text(messages, call_id, body) is None):
             # An ask is not the action done; a send that reached nobody, or
             # carried no written work, is no work at all (delivered_text).
@@ -4511,7 +4516,8 @@ def send_result_is_action_work(user_prompt: str, action_id: int,
     send to its person come back, so CREATE's speaker selector hands it to
     the StatusVerifier as it hands a tool step's own work
     (tool_result_is_action_work): the question the step put to its person
-    (step_open_question; the verifier then holds the step for the answer) or
+    (step_open_question; the verifier then judges whether the step waits for
+    the answer, and an open consent card holds it) or
     the send that put its output in front of the person
     (user_output_receipt).  A step that names another tool goes on to that
     tool's work, whose result is judged as before; a send there is not its
@@ -4809,7 +4815,7 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
                 for call_id, name, body in _tool_results(msg, names):
                     body = str(body or '')
                     if (name != SEND_TOOL
-                            or send_is_ask(msgs, call_id, verdict)
+                            or send_holds_its_step(msgs, call_id, verdict)
                             or call_id in seen
                             or delivered_text(msgs, call_id, body) is None):
                         continue
@@ -5117,9 +5123,10 @@ def verdict_the_tool_settles(user_prompt: str, action_id: int, verdict):
     open with no step to take its answer (review of a0c9ee91).
 
     And the other way, for a 'completed' (or 'success') verdict: a step whose
-    words name no tool but send_message_to_user waits on its person while
-    the question it put to them is still out (step_open_question), whatever
-    the judge's flag says (_verdict_the_question_holds)."""
+    words name no tool but send_message_to_user waits on its person while a
+    consent card it put to them is still open (step_open_card), whatever the
+    judge's flag says (_verdict_the_question_holds).  A question it asked in
+    the chat is the verifier's to weigh (owner 2026-12-01 09:51 IST)."""
     if not isinstance(verdict, dict):
         return verdict
     status = str(verdict.get('status') or '').strip().lower()

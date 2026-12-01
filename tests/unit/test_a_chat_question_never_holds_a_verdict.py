@@ -275,3 +275,63 @@ def test_a_verdict_that_says_no_is_left_as_it_is(selector, monkeypatch):
     s.group.messages += _card('card5', 'C5', 'waiting_for_person')
     verdict = json.loads(_verdict(gate='no - the parent answers this step')['content'])
     assert s.lh.verdict_the_tool_settles(s.up, 1, verdict) is verdict
+
+
+# ── rv_305e (review of 305ea825b): the verdict only ever releases, and REUSE
+#    keeps the old rule ──────────────────────────────────────────────────────
+
+from tests.unit.test_reuse_reply_is_evidence import speech  # noqa: E402,F401
+
+DELIVERED = "Here is today's summary: three new words, all said clearly."
+
+
+def test_a_declared_delivery_still_completes_under_a_no_verdict(
+        selector, tmp_path, monkeypatch):
+    """rv_305e P8/P11: before 305ea825b the completion gate never read the
+    verdict, so a step whose output went out as a declared delivery
+    (expects_reply false) completed whatever can_perform_without_user_input
+    said.  305ea825b fed the verdict into send_is_ask, whose 'waits on the
+    person' clause turned that delivery into an ask: force_completion, then
+    verification requested until it gave up (a daemon goal's step).  The
+    verdict may only release a send that asked (completed + yes), never add
+    a hold the gate did not have."""
+    state, result = _through_the_completion_owner(
+        selector, tmp_path, monkeypatch, EINSTEIN_STEP, [(DELIVERED, False)],
+        {'status': 'completed',
+         'can_perform_without_user_input': 'no - mislabelled'})
+    assert state == selector.lh.ActionState.COMPLETED, (state, result)
+
+
+def test_reuse_keeps_the_old_rule_for_a_send_that_asks(speech):
+    """rv_305e P4 (Einstein's turn 2 runs in REUSE): the step is banked
+    'yes', its send asks, and the verifier says completed + yes.  REUSE keeps
+    the old rule (agreed divergence: its verdicts are not per action, P3):
+    the send is the step's question and the step waits after ONE send.  On
+    305ea825b REUSE's ask finder released the send while its receipt finder
+    still refused it as output, so the step was neither held nor done: 4
+    sends, 5 'NOT complete' steers, GAVE_UP."""
+    from agent_ledger.core import TaskStatus
+    ask = {'action': EINSTEIN_STEP, 'action_id': 1,
+           'can_perform_without_user_input': 'yes',
+           'recipe': [{'steps': 'answer', 'tool_name': 'send_message_to_user'}]}
+
+    def assistant(state, aid, content):
+        if aid != 1:
+            return None
+        return {'content': '', 'tool_calls': [{
+            'id': f'ein_{len(state["sends"])}', 'type': 'function',
+            'function': {'name': 'send_message_to_user',
+                         'arguments': json.dumps({'text': EINSTEIN,
+                                                  'expects_reply': True})}}]}
+
+    def verdict(state, aid, content):
+        if aid != 1:
+            return None
+        return json.dumps({'status': 'completed', 'action_id': 1,
+                           'can_perform_without_user_input': 'yes'})
+
+    run = speech(ask_action=ask, assistant_script=assistant, verdict_script=verdict)
+    run.turn('what is relativity?', 'request-ein-2')
+    assert run.state['sends'] == [EINSTEIN], run.state['sends']
+    assert run.ledger.tasks['action_1'].status == TaskStatus.BLOCKED, (
+        run.ledger.tasks['action_1'].status)
