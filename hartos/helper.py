@@ -5346,7 +5346,9 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
       waiting turn's input, and the first kept request starts that turn: a
       plain thread, never a request's, so no request waits and none pins a
       server thread (Nunba :5000, 2026-11-26 12:14-12:17 IST: 118 held
-      re-sends).  When the conversation falls free it enters it, atomically,
+      re-sends); only when no thread can start is the request's own thread
+      that turn, so its words are still read (owner 12-02: never ask the
+      person to repeat them).  When the conversation falls free it enters it, atomically,
       and calls ``run_kept(requests, overdue=...)`` with every request kept
       meanwhile, in order; the caller reads them as ONE turn and delivers its
       reply.  ``overdue`` is True when a running turn ended without leaving,
@@ -5392,16 +5394,14 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
             threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, start),
                              name=f'kept-turn-{user_prompt}', daemon=True).start()
         except Exception as e:
-            # No waiter, no keeping: a waiting entry nobody reads would keep
-            # every later message of the conversation for an answer that
-            # never comes (review rv_303 MUST-1; "can't start new thread"
-            # at under 1 GB free commit).  This message is held as before.
-            with _TURNS_IN_FLIGHT_LOCK:
-                if TURN_WAITERS.get(key) is start:
-                    TURN_WAITERS.pop(key, None)
+            # No thread for the waiting turn (review rv_303 MUST-1; "can't
+            # start new thread" at under 1 GB free commit): this request's
+            # own thread is the waiting turn, so the kept words are still
+            # read and nobody is asked to send or say them again (owner
+            # 12-02: "just do a simple replay retry").
             _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn could '
-                               f'not start ({e}); this message is held, not kept')
-            verdict = 'held'
+                               f'not start ({e}); this request waits and reads it')
+            _run_the_waiting_turn(user_prompt, group, start)
     if verdict != 'run':
         _safe_log('info', f'[TURN] {user_prompt} {group}: a turn is running or '
                           f'waiting; this {"message is kept for the waiting turn" if verdict == "kept" else "background turn is held"}')

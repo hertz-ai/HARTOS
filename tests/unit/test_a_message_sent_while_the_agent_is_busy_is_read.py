@@ -572,66 +572,76 @@ def test_the_admission_mark_leaves_with_chat_itself(hie, seam):
         assert key not in helper.PERSON_TURNS
 
 
-def test_a_waiter_that_cannot_start_keeps_nothing(hie, seam):
-    """MUST-1: a thread that cannot start leaves no waiting entry, so later
-    messages are not kept for an answer that never comes."""
+def _no_waiting_thread_can_start():
+    """Thread.start refused for a waiting turn's thread only ("can't start new
+    thread" at under 1 GB free commit, review rv_303 MUST-1); every other
+    thread, the test's own included, starts."""
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name.startswith('kept-turn-'):
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+    from hartos import helper
+    return patch.object(helper.threading.Thread, 'start', start)
+
+
+def _ask_on_a_thread(hie, body):
+    """_ask on its own thread, with what it answered."""
+    out = {}
+
+    def run():
+        out['status'], out['reply'] = _ask(hie, body)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, out
+
+
+def test_a_message_whose_waiting_turn_cannot_start_is_still_read(hie, seam):
+    """Owner 12-02: "Please say it again as if the server does not have a way
+    get what user said the first time and just do a simple replay retry".
+    When no thread can start for the waiting turn (MUST-1), the request's own
+    thread is that waiting turn: once the running turn ends, the kept words
+    are read as /chat again (the same replay), and nobody is asked to send
+    them again.  No waiting entry is left behind for later messages."""
     from hartos import helper
     first = _a_persons_turn_is_running(hie, seam)
-    with patch.object(helper.threading.Thread, 'start',
-                      side_effect=RuntimeError("can't start new thread")):
-        status, reply = _ask(hie, _body('are you there', 'msg_1795671200002_pppppp'))
+    with _no_waiting_thread_can_start():
+        asking, out = _ask_on_a_thread(hie, _body('are you there', 'msg_1795671200002_pppppp'))
+        time.sleep(0.5)
+        assert asking.is_alive(), 'the message was answered before it was read'
+        seam.release.set()
+        first.join(WAIT)
+        asking.join(WAIT)
+    assert seam.wait_for(2), 'the kept message was never read'
+    assert seam.turns[1]['prompt'] == 'are you there'
+    assert seam.turns[1]['request_id'] == 'msg_1795671200002_pppppp'
+    text = out['reply'].get('response') or out['reply'].get('text') or ''
+    assert SEND_AGAIN not in text and 'say it again' not in text.lower(), out
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
-    assert SEND_AGAIN in (reply.get('response') or ''), reply
-    seam.release.set()
-    first.join(WAIT)
 
 
-def test_a_spoken_final_that_cannot_wait_is_asked_to_be_said_again(hie, seam):
-    """hartos-91 on 056c57d0e (2026-12-01): when no waiting turn can start
-    (MUST-1, nothing kept), a spoken final gets the answer a held typed
-    message gets, worded for speech: ONE reply asking the person to say it
-    again once the earlier answer arrives.  Owner 11-29: ignoring speech is
-    the worst error, so it is never answered with nothing.  Nothing is kept,
-    nothing is recorded heard, and the page is not told it was not
-    addressed."""
-    from core.agent_tools import (held_for_another_turn_reply,
-                                  held_reply_as_the_person_reads_it)
-    from hartos import helper
+def test_a_spoken_final_whose_waiting_turn_cannot_start_is_still_read(hie, seam):
+    """The same for a final the open mic heard: read in the replay like a
+    typed message, never answered "say it again", nothing recorded heard
+    (hartos-91 on 056c57d0e asked for a spoken held line; owner 12-02 asks
+    for the words to be read instead)."""
     first = _a_persons_turn_is_running(hie, seam)
     rows, recording = _heard_rows()
-    with recording, \
-            patch.object(helper.threading.Thread, 'start',
-                         side_effect=RuntimeError("can't start new thread")):
-        status, reply = _ask(hie, _body('ball', 'msg_1795671200006_tttttt', open_mic=True))
-    assert status == 200, reply
-    # The person reads the held line without its marker (/chat's reply).
-    assert reply.get('response') == held_reply_as_the_person_reads_it(
-        held_for_another_turn_reply(spoken=True)), reply
-    assert SEND_AGAIN not in reply['response'], reply
-    assert 'not_addressed' not in reply, reply
-    # Typed on the wire (rv_36c0 on ac7e4ba91): the marker is gone from the
-    # words, so the page reads `held` to keep the running turn current.
-    assert reply.get('held') is True, reply
+    with recording, _no_waiting_thread_can_start():
+        asking, out = _ask_on_a_thread(
+            hie, _body('ball', 'msg_1795671200006_tttttt', open_mic=True))
+        time.sleep(0.5)
+        seam.release.set()
+        first.join(WAIT)
+        asking.join(WAIT)
+    assert seam.wait_for(2), 'the final was never read'
+    assert seam.turns[1]['prompt'] == 'ball'
+    assert out['status'] == 200, out
+    said = out['reply'].get('response') or out['reply'].get('text') or ''
+    assert 'say it again' not in said.lower() and SEND_AGAIN not in said, out
+    assert out['reply'].get('kept') is True, out
     assert rows == [], 'the final was recorded heard'
-    assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
-    seam.release.set()
-    first.join(WAIT)
-
-
-def test_the_spoken_held_line_is_a_held_reply_that_asks_to_say_it_again():
-    """The spoken wording keeps the held marker, so every reader of a hold
-    (is_held_for_another_turn, the page's held_reply_as_the_person_reads_it)
-    reads it as held, and asks for the words to be said, not sent."""
-    from core.agent_tools import (held_for_another_turn_reply,
-                                  held_reply_as_the_person_reads_it,
-                                  is_held_for_another_turn)
-    spoken = held_for_another_turn_reply(spoken=True)
-    assert is_held_for_another_turn(spoken)
-    said = held_reply_as_the_person_reads_it(spoken)
-    assert 'say it again' in said.lower(), said
-    assert SEND_AGAIN not in said
-    assert '—' not in said
-    assert held_for_another_turn_reply() != spoken
 
 
 @pytest.mark.parametrize('agent', [None, ''])

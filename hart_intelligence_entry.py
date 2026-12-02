@@ -11117,9 +11117,10 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     i thought we already removed as per yesterday's discussion").  Kept, it
     is answered at once with nothing to say or speak, so the agent does not
     talk over the room for each final (the busy stretch's one still-working
-    line is _say_the_kept_messages_wait).  Held (no waiting turn could
-    start), it gets the held answer a typed message gets, worded for
-    speech: "please say it again" (hartos-91 on 056c57d0e)."""
+    line is _say_the_kept_messages_wait).  A person's message is never
+    held: when no thread can start for the waiting turn, the request's own
+    thread is that turn (hartos.helper.admit_turn; owner 12-02: never ask
+    the person to say or send it again)."""
     if not user_id or prompt_id in (None, '', 0, '0'):
         return None
     from integrations.agent_engine.dispatch import is_genuine_user_request
@@ -11139,13 +11140,9 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
         return None
     if open_mic and verdict == 'kept':
         # A final the open mic heard, kept: read in the conversation's next
-        # turn as a typed message is, with nothing said now.  A held one
-        # (no waiting turn could start, review rv_303 MUST-1) falls through
-        # to the held answer below, worded for speech: the old exception
-        # that answered it with nothing existed because room talk was
-        # judged not for the agent, and every final is the person's turn now
-        # (hartos-91 on 056c57d0e; owner 11-29: ignoring speech is the worst
-        # error).
+        # turn as a typed message is, with nothing said now.  Every final is
+        # the person's turn (hartos-91 on 056c57d0e; owner 11-29: ignoring
+        # speech is the worst error), so it is never held (owner 12-02).
         logger.info(f"open-mic final heard while the conversation is busy, "
                     f"kept (request_id={request_id})")
         return jsonify({'text': '', 'response': '', 'kept': True,
@@ -11162,7 +11159,7 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     # page took a held open-mic final's reply as the turn and cut the
     # running answer's voice).
     return _chat_reply(user_id, request_id,
-                       held_for_another_turn_reply(kept=verdict == 'kept', spoken=open_mic),
+                       held_for_another_turn_reply(kept=verdict == 'kept'),
                        intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
                        history_request_id=[], prompt_id=prompt_id, held=True)
 

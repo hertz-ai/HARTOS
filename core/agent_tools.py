@@ -270,7 +270,7 @@ def is_user_pause(reply) -> bool:
     return reply.strip().startswith(PAUSED_FOR_USER_REPLY_PREFIX)
 
 
-def held_for_another_turn_reply(kept=False, spoken=False) -> str:
+def held_for_another_turn_reply(kept=False) -> str:
     """The sentence a turn answers when it did not start because another turn
     of the same conversation is still running (core.constants
     .HELD_FOR_ANOTHER_TURN_REASON).  It asks for the same message again: the
@@ -284,23 +284,13 @@ def held_for_another_turn_reply(kept=False, spoken=False) -> str:
     sentence promises an answer along with that one or right after it, not a
     separate message (review rv_4c0b F3), and asks for nothing.  Owner 2026-11-26 on "Please send the same message again": "it
     shd be automatically associated and understood in n context".  Same
-    marker either way, so every reader of a hold reads this one as held.
-
-    ``spoken``: the held words were said to the open mic, not typed, so the
-    person is asked to say them again rather than send them (hartos-91 on
-    056c57d0e: a spoken final is the person's turn, so a held one gets the
-    held answer, worded for speech; owner 11-29: ignoring speech is the
-    worst error)."""
+    marker either way, so every reader of a hold reads this one as held."""
     from core.constants import (HELD_FOR_ANOTHER_TURN_REASON,
                                 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX)
     if kept:
         return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}. "
                 f"I have this message too and will answer it along with that one, "
                 f"or right after it.")
-    if spoken:
-        return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
-                f"so I could not take what you just said. Please say it again "
-                f"once that answer arrives.")
     return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
             f"so this message was not read. Please send the same message again "
             f"once that answer arrives.")
