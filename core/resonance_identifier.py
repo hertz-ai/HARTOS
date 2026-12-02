@@ -1,43 +1,24 @@
 """
-ResonanceIdentifier — Thin proxy for biometric user identification.
+ResonanceIdentifier — Thin proxy for biometric operations.
 
 All biometric ML (face embedding extraction, voice embedding extraction,
-cosine similarity matching) lives in the HevolveAI sibling repo.
+cosine similarity matching) lives in the HevolveAI sibling repo, or runs as
+a model tool (hear_voice, integrations/audio/voiceprint.py).
 
-HARTOS dispatches raw biometric data (frame bytes, audio bytes) to
-HevolveAI via WorldModelBridge and receives identification results back.
-When HevolveAI is unavailable, all operations gracefully return None/False
-and the system falls back to channel identity (user_id from API/WebSocket).
-
-Priority:
-  1. Channel identity (user_id from API/WebSocket) — always available
-  2. Face match (dispatched to HevolveAI)
-  3. Voice match (dispatched to HevolveAI)
+HARTOS dispatches enrollment samples (frame bytes, audio bytes) to HevolveAI
+via WorldModelBridge.  When HevolveAI is unavailable, enrollment returns
+False.  Who the person is comes from the channel identity (user_id from
+API/WebSocket); which voice spoke is a hint from hear_voice, never a gate.
 """
 
 import base64
 import logging
-from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 
 class ResonanceIdentifier:
     """Dispatch biometric operations to HevolveAI. No local ML."""
-
-    def identify_by_face(self, frame_bytes: bytes) -> Optional[Tuple[str, float]]:
-        """Request face identification from HevolveAI.
-
-        Returns (user_id, confidence) or None if HevolveAI unavailable.
-        """
-        return self._dispatch_identification('face', frame_bytes)
-
-    def identify_by_voice(self, audio_bytes: bytes) -> Optional[Tuple[str, float]]:
-        """Request voice identification from HevolveAI.
-
-        Returns (user_id, confidence) or None if HevolveAI unavailable.
-        """
-        return self._dispatch_identification('voice', audio_bytes)
 
     def hear_voice(self, user_id: str, audio_path, words: str = ''):
         """Which voice on ``user_id``'s device said ``words`` (the audio file
@@ -66,28 +47,6 @@ class ResonanceIdentifier:
                      base_dir: str = None) -> bool:
         """Dispatch voice enrollment to HevolveAI."""
         return self._dispatch_enrollment('voice', user_id, audio_bytes)
-
-    def _dispatch_identification(self, modality: str,
-                                  raw_bytes: bytes) -> Optional[Tuple[str, float]]:
-        """Send biometric data to HevolveAI for identification."""
-        try:
-            from integrations.agent_engine.world_model_bridge import get_world_model_bridge
-            bridge = get_world_model_bridge()
-            bridge.record_interaction(
-                user_id='biometric_probe',
-                prompt_id='biometric_identification',
-                prompt=base64.b64encode(raw_bytes[:4096]).decode('ascii'),
-                response='',
-                model_id=f'biometric_{modality}_identify',
-            )
-            # HevolveAI processes asynchronously; result flows back
-            # via apply_hevolveai_corrections() in resonance_tuner
-            return None
-        except ImportError:
-            return None
-        except Exception as e:
-            logger.debug(f"Biometric identification dispatch failed: {e}")
-            return None
 
     def _dispatch_enrollment(self, modality: str, user_id: str,
                               raw_bytes: bytes) -> bool:
