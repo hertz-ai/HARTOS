@@ -498,11 +498,12 @@ class AIKeyVault:
         logger.info("credential %s: %d answer(s) taken back (%s); %s",
                     name, taken, why, left)
         try:
+            from integrations.agent_engine.capability_setup import setup_owner
             from security.audit_trail import current_request_id, record
             record('action', direction='sys', actor='system',
                    text=f'the value a consent answer stored for {name} was '
                         f'taken back: {why}; {left}',
-                   user_id=os.environ.get('HEVOLVE_OWNER_USER_ID') or None,
+                   user_id=setup_owner(),
                    request_id=current_request_id(), via='take_back_answer',
                    name=name, answers=taken, outcome=left)
         except Exception:
@@ -575,7 +576,8 @@ class AIKeyVault:
         """The names the owner granted on the consent card, as the consent
         table says now.  Raises when it cannot be read; each name read is
         also added to _granted_seen, which mask_secrets keeps masking."""
-        owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+        from integrations.agent_engine.capability_setup import setup_owner
+        owner = setup_owner()
         if not owner:
             return set()
         from integrations.social.consent_service import (
@@ -1061,7 +1063,8 @@ def request_credential(resource_description, agent_id=None, *,
 
     # Whose vault the value goes into: this computer's owner, as for every
     # other ask of this machine (vlm.safety, capability_setup).
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         # Only an owner-entered credential is "stored": answering for any
         # environment variable told the agent which ones exist.

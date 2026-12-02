@@ -414,7 +414,8 @@ def _store_owner_credential(uid: str, ask: UserConsent, value) -> tuple:
     the vault's save fails, secrets.enc keeps the value until a later save
     succeeds; and the value stays masked in this process's logs."""
     from .consent_service import CREDENTIAL_SCOPE_PREFIX
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner or str(owner) != uid:
         return None, ('only the owner of this computer can enter its credentials', 403)
     scope = ask.scope or ''
@@ -488,7 +489,8 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
     starts nothing.  The values are never logged or returned, and are masked
     out of what register_channel says."""
     import json
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner or str(owner) != uid:
         return ('only the owner of this computer can enter its credentials', 403)
     from integrations.channels.agent_tools import (

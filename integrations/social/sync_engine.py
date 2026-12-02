@@ -810,7 +810,8 @@ class SyncEngine:
         cloud id, a central's origin, a node that is not central), and the
         account is then tried again on a later tick.  Off this loop's
         thread: each agent is up to three calls to central."""
-        owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+        from integrations.agent_engine.capability_setup import setup_owner
+        owner = setup_owner()
         if not owner or owner in self._agents_resent_for:
             return
         if not central_login_for(owner, target_url):
@@ -1288,7 +1289,8 @@ def adopt_agent(prompts_dir, prompt_id):
     import re
     from core.file_cache import atomic_json_write
     from core.prompt_files import agent_account
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     pid = str(prompt_id or '')
     if not owner:
         return (f"agent {pid} is not adopted: nobody is signed in on this "

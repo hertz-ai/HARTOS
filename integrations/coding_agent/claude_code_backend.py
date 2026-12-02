@@ -466,7 +466,8 @@ def switch_copilot(enabled):
     as before, so a consent problem never costs the owner their switch."""
     global _copilot_on_unrecorded
     enabled = bool(enabled)
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         logger.warning("copilot switch: no owner on this node, so the answer "
                        "is kept by the marker alone")
@@ -566,7 +567,8 @@ def reconcile_copilot_switch(force=False):
 def _tell_owner_copilot_is_off_again():
     """One notice to the owner that their OFF was found undone and is back,
     with where to turn the copilot on.  Never raises."""
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         logger.warning("copilot switch: no owner on this node to tell")
         return

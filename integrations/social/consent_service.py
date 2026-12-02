@@ -2147,7 +2147,8 @@ def turned_off_for(consent_type: str, prompt_id) -> bool:
     refuses: an agent nobody answered for reads False, as before this
     check existed.  Reads only.  No owner, no agent, or a store that cannot
     be read (logged) is False."""
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     agent = known_agent_id(prompt_id)
     if not owner or agent is None:
         return False
@@ -2207,7 +2208,8 @@ def ask_owner(consent_type: str, reason: str = '', prompt_id=None, *,
     """
     if central_lacks(consent_type):
         return NOT_HERE
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         return NO_OWNER
     if turn_user is not None and str(turn_user).strip() != owner:
@@ -2334,7 +2336,8 @@ def _turn_off(consent_type: str, prompt_id, turn_user):
     NOT_ON: 'already_off' (this agent's own no stands) or 'never_allowed';
     ASK_FAILED: the error itself, masked (_what_went_wrong);
     else None.  Never raises."""
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         return NO_OWNER, None
     if turn_user is None or not str(turn_user).strip():
@@ -2367,7 +2370,8 @@ def _turn_off(consent_type: str, prompt_id, turn_user):
 def _allow_all_stands(consent_type: str):
     """Whether the owner's "Allow ALL agents" for ``consent_type`` stands:
     True, False, or None when it could not be read (logged)."""
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner() or ''
     try:
         from .models import db_session
         with db_session(commit=False) as db:
