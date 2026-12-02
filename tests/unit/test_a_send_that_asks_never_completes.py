@@ -243,18 +243,15 @@ class TestAQuestionIsNeverTheReceipt(_BothProjectors):
 
     def test_the_ask_a_yes_step_records_is_its_question_not_its_delivery(self):
         """It asked, then told: its ask is the question, with the text the
-        person read.  A step flagged 'no' takes its latest send, as before."""
+        person read, whatever was saved for the step (owner 2026-12-02, D3)."""
         log = [_dispatch(), *_send('ask', True, 'Which topic today?'),
                *_send('tell', False)]
         self.assertEqual(
-            rr._reuse_ask_index(self.gc, log, 0, written_counts=False, step_waits=False),
+            rr._reuse_ask_index(self.gc, log, 0, written_counts=False),
             (2, 'send', 'Which topic today?'))
-        self.assertEqual(
-            rr._reuse_ask_index(self.gc, log, 0, written_counts=False, step_waits=True),
-            (4, 'send', _TELLS))
         self.assertIsNone(rr._reuse_ask_index(
             self.gc, [_dispatch(), *_send('tell', False)], 0,
-            written_counts=False, step_waits=False))
+            written_counts=False))
 
     def test_a_line_written_after_a_question_is_not_the_steps_output(self):
         """hartos-00's review of 7043d635e, finding 3, in both projectors: a

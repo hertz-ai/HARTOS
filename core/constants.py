@@ -1719,13 +1719,14 @@ def tool_reply_is_step_work(content, tool=None) -> bool:
     return refusal_lets_step_finish(content, tool)
 
 
-# ── A recipe action's can_perform_without_user_input: the TWO questions ──
-# One rule each, here in core.constants so every reader can ask without
-# importing the pipeline (hartos.lifecycle_hooks pulls hartos.helper:
-# autogen + langchain, 7.35 s cold on the A2A card's first read, review of
-# cc1393825).  hartos.lifecycle_hooks re-exports both.  A missing value is
-# NEITHER autonomous NOR a request for the user.  Guarded, with a source
-# guard against private copies, by tests/unit/test_is_autonomous_is_one_rule.py.
+# ── The StatusVerifier's can_perform_without_user_input: the TWO questions ──
+# One rule each.  Read only of CREATE's verdict now: a saved recipe's copy of
+# the field decides nothing (owner 2026-12-02, D3: whether a step runs
+# without the person and whether it asks are two sides of one coin, so the
+# run's own ask decides, lifecycle_hooks.send_is_ask and ask_person).
+# hartos.lifecycle_hooks re-exports both.  A missing value is NEITHER
+# autonomous NOR a request for the user.  Guarded, with a source guard
+# against private copies, by tests/unit/test_is_autonomous_is_one_rule.py.
 
 def autonomy_needs_user(value) -> bool:
     """True when a ``can_perform_without_user_input`` value says the action
@@ -1733,8 +1734,7 @@ def autonomy_needs_user(value) -> bool:
     need user's likes and dislike"), so the rule is a leading 'no', not
     equality: 1 of the 15 explicit 'no' values in the banked recipes is
     'no - requires specific dish constraints, ...'.  A missing value is not
-    a 'no'.  One rule for every reader of the question (the verifier hook,
-    REUSE's declared-pause check, CREATE's should_continue_autonomously)."""
+    a 'no'.  One rule for every reader of the verdict's value."""
     return str(value or '').strip().lower().startswith('no')
 
 
@@ -1743,22 +1743,9 @@ def action_is_autonomous(value) -> bool:
     run without the user: an explicit 'yes', ignoring case and surrounding
     space.  Missing, None, 'no' and 'no - <reason>' are all False, so an
     action the recipe does not clearly mark is never auto-driven.  Not the
-    negation of autonomy_needs_user: a missing value is neither.
-
-    One rule for every reader (REUSE's session reader and both of its
-    state_transitions, CREATE's timer paths, the A2A agent card).  Those were
-    ten private ``== 'yes'`` compares, raw or strip().lower(); every value in
-    the banked recipes (census 2026-09-26: 'yes', 'no', missing, None,
-    'no - ...') gets the same answer from each."""
+    negation of autonomy_needs_user: a missing value is neither.  Read of
+    the verdict only (verdict_owes_person_nothing)."""
     return str(value or '').strip().lower() == 'yes'
-
-
-#: The one value the trace bank stamps on a banked action the person answered
-#: at creation (#160).  Reads as a pause to both rules above (a leading 'no').
-#: A constant, never the verifier's or the person's words: a recipe bundle
-#: leaves the node (CREATE's push_recipe, peer_reuse's export) and the owner's
-#: rule of 2026-10-17 is that CREATE shares templates, never a person's data.
-USER_ANSWERS_THIS_STEP = 'no - the person answers this step'
 
 
 # ── Where a chat reply came from: the THREE values a client badge reads ──

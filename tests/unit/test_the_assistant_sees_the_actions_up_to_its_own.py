@@ -114,3 +114,23 @@ def test_the_list_grows_again_when_the_ledger_advances(create_env, monkeypatch):
         assert _ids(assistant.system_message) == [1, 2, 3, 4, 5]
     finally:
         _clean(rr)
+
+
+def test_one_trim_cuts_the_recipe_and_the_actions_list():
+    """Owner 12-02 (D6): the system prompt's trims live in one place.  The
+    same call cuts the recipe section to the action and, given the whole
+    list, the Actions list to 1..action; the list is cut whether or not the
+    action has a recipe entry."""
+    from hartos.reuse_recipe import _recipe_section_for_action
+    shown = [{'action_id': i, 'action': t} for i, t in enumerate(_TITLES, 1)]
+    recipe = [{'action_id': i, 'recipe': [{'steps': t}]}
+              for i, t in enumerate(_TITLES, 1)]
+    system = ('Actions: <actionsStart>' + str(shown) + '<actionEnd>\n'
+              'Recipe: <recipeStart><generalized_functionsStart>' + str(recipe)
+              + '<generalized_functionsEnd><recipeEnd>')
+    out = _recipe_section_for_action(system, recipe, 4, actions_shown=shown)
+    assert _ids(out) == [1, 2, 3, 4]
+    kept = out.split('<generalized_functionsStart>', 1)[1].split(
+        '<generalized_functionsEnd>', 1)[0]
+    assert [r['action_id'] for r in ast.literal_eval(kept)] == [4]
+    assert _ids(_recipe_section_for_action(system, [], 4, actions_shown=shown)) == [1, 2, 3, 4]

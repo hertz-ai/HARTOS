@@ -1855,9 +1855,8 @@ ACTION_STATES_AWAITING_USER = frozenset({
     ActionState.PREVIEW_PENDING})
 
 
-# The two answers to an action's can_perform_without_user_input live in
-# core.constants (cheap to import: the A2A card reads them without pulling
-# this module's hartos.helper).  Re-exported here for existing callers.
+# The two answers to a verdict's can_perform_without_user_input live in
+# core.constants.  Re-exported here for existing callers.
 from core.constants import action_is_autonomous, autonomy_needs_user  # noqa: E402,F401
 
 
@@ -2062,7 +2061,7 @@ def cycle_guard_step(prev_key, prev_entries, action_id, state, recipe_exists):
 # action TERMINATES cleanly (status:done + empty recipe) instead of grinding.
 _RECIPE_FALLBACK_OBJECT = (
     '{"status":"done","action":"","fallback_action":"","persona":"",'
-    '"recipe":[],"can_perform_without_user_input":"yes"}'
+    '"recipe":[]}'
 )
 
 
@@ -4690,12 +4689,11 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
     written-answer miss (derive_completion_evidence for CREATE,
     reuse_recipe._reuse_completion_evidence for REUSE).
 
-    None for an action that waits on the person (``waits_on_person``: the
-    verdict's can_perform_without_user_input in CREATE, the recipe's flag in
-    REUSE, both read by autonomy_needs_user): its send is its question, and a
-    question is not the step done.  Each path supplies the fact from where it
-    holds it, so a banked step is not "done by its send" in CREATE and an ask
-    in REUSE.
+    None for an action that waits on the person (``waits_on_person``: this
+    run's verdict, its can_perform_without_user_input in CREATE and its
+    status pending in REUSE, verdict_waits_on_person): its send is its
+    question, and a question is not the step done.  A saved recipe's flag
+    no longer decides it (owner 2026-12-02, D3).
 
     A no-tool action is done by its written answer, or by the
     send_message_to_user call that put that answer in front of the person,

@@ -324,7 +324,7 @@ from hartos.lifecycle_hooks import (
     debug_lifecycle_status,
     ActionState,
     get_action_state, safe_set_state, force_state_through_valid_path, is_terminal_state,
-    autonomy_needs_user, action_is_autonomous,
+    autonomy_needs_user,
     lifecycle_hook_track_status_verification_request,
     lifecycle_hook_track_fallback_request,
     lifecycle_hook_track_recipe_request,
@@ -814,12 +814,17 @@ def _run_time_group(task_description, user_id, prompt_id, action_entry_point, us
             continue
         if restart == True:
             break
-        _check_action = time_actions[user_prompt].get_action_byaction_id(action_entry_point)
-        current_app.logger.info(f'checking can_perform_without_user_input from {_check_action} ')
-        if _check_action and action_is_autonomous(_check_action.get('can_perform_without_user_input')):
+        # One more round on the job's own, for every job: a saved action's
+        # "can run without the user" flag no longer decides it (owner
+        # 2026-12-02, D3: running alone and asking the person are two sides
+        # of one coin, so a job that needs someone asks through ask_person).
+        # The nudge is REUSE's own, which sends the model to what it knows
+        # and never invites it to make a fact up; "You can assume things on
+        # your own" was this path's copy of the 12 Nov invention.
+        if time_actions[user_prompt].get_action_byaction_id(action_entry_point):
+            from hartos.reuse_recipe import _REUSE_AUTONOMY_NUDGE
             restart = True
-            text = 'You can assume things on your own to complete this task'
-            result = chat_instructor.initiate_chat(time_manager, message=text,speaker_selection={"speaker": "assistant"}, clear_history=False)
+            result = chat_instructor.initiate_chat(time_manager, message=_REUSE_AUTONOMY_NUDGE,speaker_selection={"speaker": "assistant"}, clear_history=False)
 
             continue
         break
@@ -1191,7 +1196,7 @@ def _drop_unregistered_tool_names(recipe_steps, agents):
 # words: a blank there would break the agent, not keep a person out of it.
 _RECIPE_REPLY_ROUTING_KEYS = frozenset({
     'status', 'action_id', 'persona', 'tool_name',
-    'agent_to_perform_this_action', 'can_perform_without_user_input',
+    'agent_to_perform_this_action',
     'cron_expression', 'action_entry_point', 'action_exit_point',
     'dependency', 'actions_this_action_depends_on', 'metadata'})
 
@@ -1893,7 +1898,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                             "persona": persona,
                             "action_id": action_id,
                             "recipe": recipe_steps,
-                            "can_perform_without_user_input": "no",
                             "scheduled_tasks": [],
                             "metadata": {
                                 "user_id": f"redacted <class 'int'>",
@@ -4150,8 +4154,13 @@ def create_time_agents(user_id, prompt_id,role,goal,actions):
                         time_actions[user_prompt].current_action += 1
                     return chat_instructor1
 
-                currentaction_id = last_json['action_id']
-                if action_is_autonomous(final_recipe[prompt_id]['actions'][currentaction_id-1]['can_perform_without_user_input']):
+                # A verdict on a timed step not yet done goes back to the
+                # agent, as it did for a step saved 'yes': the job runs on
+                # its own and asks through ask_person when it needs someone
+                # (owner 2026-12-01).  The saved "can run without the user"
+                # flag no longer decides it (owner 2026-12-02, D3).  A JSON
+                # that is no verdict (no action_id) falls through, as before.
+                if 'action_id' in last_json:
                     return time_agent
         except Exception as e:
             current_app.logger.error(f'Got Error while getting json for current actionid: {e}')
@@ -4415,16 +4424,14 @@ def should_continue_autonomously(user_prompt: str) -> bool:
     next_task = ledger.get_next_executable_task()
 
     if next_task:
-        # Does the task need the user?  The ONE rule (core.constants.
-        # autonomy_needs_user): a leading 'no'.  A missing value does not
-        # block, as before.  This read `.get(..., True)` and a truthiness
-        # test, so the string 'no' continued (review of cc1393825).
-        needs_user = autonomy_needs_user(
-            next_task.context.get('can_perform_without_user_input'))
+        # Does the task wait on the person?  Only when this run asked them
+        # and blocked it for the answer (input_required).  A saved "can run
+        # without the user" flag on the task no longer decides it (owner
+        # 2026-12-02, D3: running alone and asking are one coin).
         blocked_reason = next_task.blocked_reason
 
         # Don't continue if task needs user input
-        if blocked_reason == 'input_required' or needs_user:
+        if blocked_reason == 'input_required':
             current_app.logger.info(f'[Autonomous] Next task requires user input: {next_task.description}')
             return False
 
@@ -7560,7 +7567,7 @@ def request_recipe_for_action_last(current_action_id, prompt_id, role, user_prom
     safe_set_state(user_prompt, current_action_id, ActionState.RECIPE_REQUESTED, "recipe start")
     message = RECIPE_CREATE_PROMPT_PREFIX + ''' that includes only the necessary steps for this action from history, along with a suitable name. Provide the output in the following JSON format:
                         { "status": "done", "action": "''' + str(user_tasks[user_prompt].get_action(user_tasks[
-                                                                                                                      user_prompt].current_action - 1)) + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}],"can_perform_without_user_input":"can you perform this action on your own without user input in future. only say no when it is absolutely mandatory and you cannot proceed without it, if you can proceed by checking with other agents you should say yes.  say yes/no if no they give the reason as well e.g. no-i need user's likes and dislike", "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
+                                                                                                                      user_prompt].current_action - 1)) + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}], "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
                         Recipe Requirements:
                         1. Generalized Python Functions: Give the code which was created and executed successfully without any error handling edge cases. leave it blank when there is no code nedded to perform the action
                         2. Avoid directly storing any specific information provided by the author in the recipe. Use placeholders for variables instead.
@@ -7592,7 +7599,7 @@ def request_recipe_for_action(current_action_id, prompt_id, role, user_prompt, p
     _action_text = str(user_tasks[user_prompt].get_action(
         user_tasks[user_prompt].current_action - 1))
     message = RECIPE_CREATE_PROMPT_PREFIX + ''' that includes only the necessary steps for this action, along with a suitable name. Provide the output in the following JSON format:
-                        { "status": "done", "action": "''' + _action_text + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}],"can_perform_without_user_input":"can you perform this action on your own without user input in future. only say no when it is absolutely mandatory and you cannot proceed without it, if you can proceed by checking with other agents you should say yes.  say yes/no if no they give the reason as well e.g. no-i need user's likes and dislike", "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
+                        { "status": "done", "action": "''' + _action_text + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}], "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
                         Recipe Requirements:
                         1. Generalized Python Functions: Give the code which was created and excuted successfully without any error handling edge cases. leave it blank when there is no code nedded to perform the action
                         2. Avoid directly storing any specific information provided by the author in the recipe. Use placeholders for variables instead.
@@ -7929,30 +7936,15 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
                 'generalized_functions': '',
                 'agent_to_perform_this_action': 'Assistant',
             }]
-        # #160: 'yes' was stamped on every banked action, so a step that
-        # stopped for the person at creation replayed on its own in REUSE
-        # (_reuse_action_is_autonomous reads this field): the walk posted the
-        # autonomy nudge ("complete this task independently, make reasonable
-        # assumptions"), invented the person's answers and ran the whole flow
-        # in one message.  Measured live 2026-11-12 19:22-19:27 IST on build
-        # 72 (agent 1793366231447, every step 'yes'): one child message, 23
-        # model calls, 361 s, the parents' names invented.
-        #
-        # The ledger task records whether the person answered this action in
-        # THIS flow (lifecycle_hooks.record_user_answer / ledger_user_answered,
-        # the create gate's own reader).  The stamp was held out of 94354c536
-        # by a3820a8fe until a 'no' step was shown to advance on the person's
-        # reply in REUSE; that walk was measured live 2026-11-12 20:44-20:47
-        # IST on the same build with the agent's two ask steps 'no': the turn
-        # held at the question (24 s, 5 calls), the reply turn closed the step
-        # on the person's answer and held at the next ask (91 s), and the next
-        # reply closed that one (30 s).  The stamp is one constant: a recipe
-        # bundle leaves the node (push_recipe, peer_reuse's export) and the
-        # owner's rule of 2026-10-17 is that CREATE shares templates, never a
-        # person's data.
-        from core.constants import USER_ANSWERS_THIS_STEP
-        from hartos.lifecycle_hooks import ledger_user_answered
-        _answered = ledger_user_answered(user_prompt, action_id, flow)
+        # No 'can run without the user' stamp: the next run waits exactly
+        # when it asks the person (owner 2026-12-02, D3: running alone and
+        # asking are two sides of one coin).  The stamp (#160) existed so a
+        # step the person answered at creation was not driven with the
+        # autonomy nudge; that nudge now sends the model to the person for
+        # what only they can tell (reuse_recipe._REUSE_AUTONOMY_NUDGE), and
+        # the 12 Nov invention (agent 1793366231447: one child message, 23
+        # model calls, the parents' names invented) came from its old
+        # wording, 'make reasonable assumptions'.
         json_obj = {
             'status': 'done',
             'action': action_obj.get('action', ''),
@@ -7965,8 +7957,6 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
             'persona': '',
             'action_id': int(action_id),
             'recipe': steps,
-            'can_perform_without_user_input': (
-                USER_ANSWERS_THIS_STEP if _answered else 'yes'),
             'scheduled_tasks': [],
             'metadata': {},
             'recipe_source': 'execution_trace',
@@ -8977,8 +8967,7 @@ def _review_one_job(user_id, prompt_id, user_prompt, flow, flow_cfg, saved, job)
     when = _next_run_words(job)
     actions = [a for a in saved.get('actions') or [] if isinstance(a, dict)]
     try:
-        # The time group reads the flow's recipe (its prompt, and each
-        # action's can_perform_without_user_input in state_transition1).
+        # The time group reads the flow's recipe (its prompt).
         final_recipe[prompt_id] = saved
         time_agents[user_prompt] = create_time_agents(
             user_id, prompt_id, flow_cfg.get('persona') or 'creator', '', actions)

@@ -13,7 +13,6 @@ Decision factors (in priority order):
 
 import importlib.machinery
 import importlib.util
-import inspect
 import json
 import logging
 import os
@@ -25,7 +24,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace as _dc_replace
 from enum import Enum
-from typing import Any, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -957,68 +956,6 @@ def engine_running(spec: 'TTSEngineSpec') -> bool:
         return bool(probe()) if callable(probe) else False
     except Exception:
         return False
-
-
-# ── The engine interface ──────────────────────────────────────────────────
-# Every code-shipped engine row (ENGINE_REGISTRY) names a tool module that
-# provides, for the router and Nunba's subprocess backend alike:
-#   <tool_function>(text, language='en', voice=None, output_path=None) -> str
-#       the synthesis, answering JSON ({'path', 'duration', ...} or {'error'});
-#   <tool_worker_attr>: its ToolWorker (EngineWorker) -- a subprocess engine;
-#   is_loaded() -> bool -- an in-process engine, which has no worker.
-# engine_contract_errors checks a row against its module, and
-# tests/unit/test_tts_engine_contract.py runs it over every row: a row or a
-# module that breaks the interface fails the suite, as an unimplemented Java
-# interface fails the build.
-
-#: Engines whose functions take other arguments (_execute calls each its own
-#: way); every other engine's function must take the interface's call.
-CUSTOM_DISPATCH = frozenset({'luxtts', 'pocket_tts', 'espeak'})
-
-
-@runtime_checkable
-class EngineWorker(Protocol):
-    """A subprocess engine's ToolWorker, as the router (engine_running) and the
-    model lifecycle use it."""
-
-    def is_alive(self) -> bool: ...
-
-    def stop(self) -> None: ...
-
-
-def engine_contract_errors(spec: 'TTSEngineSpec') -> List[str]:
-    """What ``spec``'s row and its tool module break of the engine interface
-    above; [] when nothing.  Imports the tool module (light: a module creates
-    its ToolWorker, it loads no model).  A cloud engine has no module."""
-    eid = spec.engine_id
-    if spec.device == TTSDevice.CLOUD:
-        return []
-    if not spec.tool_module:
-        return [f'{eid}: no tool_module, so the router cannot run it']
-    try:
-        mod = importlib.import_module(spec.tool_module)
-    except Exception as e:
-        return [f'{eid}: {spec.tool_module} does not import: {type(e).__name__}: {e}']
-    errors = []
-    if eid not in CUSTOM_DISPATCH:
-        fn = getattr(mod, spec.tool_function or '', None)
-        if not callable(fn):
-            errors.append(f'{eid}: {spec.tool_module} has no function {spec.tool_function!r}')
-        else:
-            try:
-                inspect.signature(fn).bind('text', language='en', voice=None, output_path=None)
-            except TypeError as e:
-                errors.append(f'{eid}: {spec.tool_function}{inspect.signature(fn)} cannot be '
-                              f'called as (text, language=, voice=, output_path=): {e}')
-    if spec.tool_worker_attr:
-        worker = getattr(mod, spec.tool_worker_attr, None)
-        if not isinstance(worker, EngineWorker):
-            errors.append(f'{eid}: {spec.tool_module}.{spec.tool_worker_attr} is not a ToolWorker '
-                          f'(is_alive/stop), so nobody can tell it is running or stop it')
-    elif not callable(getattr(mod, 'is_loaded', None)):
-        errors.append(f'{eid}: an in-process engine (no tool_worker_attr) whose module has no '
-                      f'is_loaded(), so a realtime caller can never tell it is running')
-    return errors
 
 
 #: A short voiced result is remembered: the phrases a conversation repeats (a
