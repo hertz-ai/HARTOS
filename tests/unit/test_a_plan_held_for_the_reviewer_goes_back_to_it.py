@@ -273,7 +273,8 @@ def test_the_owners_answer_wins_over_the_reviewer(real, answer):
 
 
 def test_a_hold_for_another_reason_is_put_to_the_owner_again(real):
-    """The yo-yo hold is the plan's own trouble, not the reviewer's."""
+    """A plan held after three rounds without agreement is the plan's own
+    trouble, not the reviewer's."""
     _disagree(real)
     real.call(**DAEMON)
     assert _held(real)[1]['why'] not in REASONS
