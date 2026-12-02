@@ -542,7 +542,12 @@ def test_a_linked_phone_gets_each_portrait_as_its_links_cloud_url(monkeypatch):
                       'image_url': ''}),
               ('43', {'name': 'O', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
                       'image_url': 'https://own.test/o.png'}),
-              ('44', {'name': 'U', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 9})]
+              ('44', {'name': 'U', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 9}),
+              # A desktop-made agent's id (13 digits, like Einstein's 1796072370280): the phone
+              # reads prompt_id as a 32-bit int, and this one row failed its whole list
+              # (review of 07a6d6307, F1: Gson JsonSyntaxException, no agents shown).
+              ('1796072370280', {'name': 'D', 'goal': 'g', 'status': 'completed',
+                                 'teacher_avatar_id': 7, 'image_url': ''})]
     _listing(monkeypatch, agents)
     monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
     monkeypatch.setattr(idle, 'with_idle_face', lambda fillers, *a, **k: list(fillers))
@@ -562,7 +567,11 @@ def test_a_linked_phone_gets_each_portrait_as_its_links_cloud_url(monkeypatch):
     cloud = 'https://azurekong.hertzai.com/uploads/avatars/e.jpg'
     assert got == {'42': (cloud, cloud),
                    '43': ('https://own.test/o.png', 'https://own.test/o.png'),
-                   '44': ('', 'https://central.test/stock.png')}
+                   '44': ('', 'https://central.test/stock.png')}   # no 1796072370280
+    for row in resp.get_json():   # every id the phone gets fits its 32-bit int
+        assert 0 < int(row['prompt_id']) <= 2147483647
+    page = _prompts_client(merge, central='https://central.test').get('/prompts?user_id=u1')
+    assert '1796072370280' in [p['prompt_id'] for p in page.get_json()]   # the page lists it
 
 
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):

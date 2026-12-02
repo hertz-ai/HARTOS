@@ -14333,23 +14333,28 @@ def get_prompts():
             for _agent in _no_portrait:
                 _answer = _portraits.get(avatar_id_from(_agent.get('teacher_avatar_id'))) or {}
                 _agent['image_url'] = _answer.get('image_url') or ''
-        # A linked phone reads this list over the device link (mobile_adapter: GET mailer
-        # /getprompt_userid/; owner 12-02 "when linked hybrid just like desktop") and loads the
-        # portrait with its image loader through the same link, so a path this node serves is
-        # handed to it as the alias row's cloud URL (aliases.cloud_url_for): it reaches the phone
-        # on the LAN, on the relay and with no internet.  The phone's card reads image_url, its
-        # chat teacher_image_url.  The page's own call keeps its same-origin path.
-        if getattr(g, 'auth_source', None) == 'device':
-            from integrations.mobile_adapter.aliases import cloud_url_for
-            for _agent in _face_agents:
-                for _field in ('image_url', 'teacher_image_url'):
-                    _url = _agent.get(_field) or ''
-                    if _url.startswith('/'):
-                        _agent[_field] = cloud_url_for(_url.split('?')[0]) or ''
-                # Its own portrait is the face its chat shows (a merged agent's central
-                # teacher_image_url is the stock face); with none, the chat keeps what it had.
-                if _agent.get('image_url'):
-                    _agent['teacher_image_url'] = _agent['image_url']
+    # A linked phone reads this list over the device link (mobile_adapter: GET mailer
+    # /getprompt_userid/; owner 12-02 "when linked hybrid just like desktop") and loads the
+    # portrait with its image loader through the same link, so a path this node serves is
+    # handed to it as the alias row's cloud URL (aliases.cloud_url_for): it reaches the phone
+    # on the LAN, on the relay and with no internet.  The phone's card reads image_url, its
+    # chat teacher_image_url.  The page's own call keeps its same-origin path and every row.
+    if getattr(g, 'auth_source', None) == 'device':
+        from integrations.mobile_adapter.aliases import cloud_url_for
+        from integrations.social.sync_engine import central_prompt_id
+        # The phone reads prompt_id as a 32-bit int, and one desktop id (11-13 digits) fails
+        # its whole list: it gets the agents whose id is central's, a desktop-made agent as
+        # the central-numbered copy sync lists (review of 07a6d6307, F1).
+        prompts = [_p for _p in prompts if central_prompt_id(_p.get('prompt_id')) is not None]
+        for _agent in _face_agents:
+            for _field in ('image_url', 'teacher_image_url'):
+                _url = _agent.get(_field) or ''
+                if _url.startswith('/'):
+                    _agent[_field] = cloud_url_for(_url.split('?')[0]) or ''
+            # Its own portrait is the face its chat shows (a merged agent's central
+            # teacher_image_url is the stock face); with none, the chat keeps what it had.
+            if _agent.get('image_url'):
+                _agent['teacher_image_url'] = _agent['image_url']
 
     return jsonify(prompts)
 

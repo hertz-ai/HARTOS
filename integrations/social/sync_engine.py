@@ -1106,16 +1106,25 @@ def list_agent_on_central(record, user_id, login):
 _CENTRAL_PROMPT_ID_MAX = 2147483647
 
 
+def central_prompt_id(prompt_id) -> Optional[int]:
+    """``prompt_id`` as an int when it can be one of central's ids (1 ..
+    _CENTRAL_PROMPT_ID_MAX), else None: a desktop id, or no number at all.
+    A phone reads prompt_id as that same 32-bit int (Android
+    CustomChatViewResponse), so its list is held to it too (get_prompts)."""
+    try:
+        pid = int(str(prompt_id))
+    except (TypeError, ValueError):
+        return None
+    return pid if 0 < pid <= _CENTRAL_PROMPT_ID_MAX else None
+
+
 def _central_row_of(prompt_id, account, login):
     """``prompt_id`` as an int when central's prompt list already holds it
     as ``account``'s row (core.recipe_sync.central_prompt_row), else None.
     A desktop id is not asked about; a row of another account, no row, or a
     store that cannot be read is None, and the agent is listed as before."""
-    try:
-        pid = int(str(prompt_id))
-    except (TypeError, ValueError):
-        return None
-    if not 0 < pid <= _CENTRAL_PROMPT_ID_MAX:
+    pid = central_prompt_id(prompt_id)
+    if pid is None:
         return None
     from core.recipe_sync import central_prompt_row
     row = central_prompt_row(pid, bearer=login)
