@@ -80,6 +80,25 @@ def test_describe_asks_ensure_running_before_it_sends_a_frame(ready):
         post.assert_not_called()
 
 
+def test_a_caption_request_turns_thinking_off():
+    """describe() asks with thinking off, as _vision_complete does: a hybrid model (Qwen3.5) otherwise spends its
+    100-token budget in reasoning_content and answers ''.  Measured 2026-11-30 (D8d): the 0.8B on the CPU returned ''
+    for every caption until the request turned thinking off."""
+    from core.constants import LLM_THINKING_OFF_KWARGS
+    backend = lvb.Qwen08BBackend(port=PORT)
+    with patch.object(lvb.Qwen08BBackend, 'ensure_running', autospec=True, return_value=True), \
+         patch.object(lvb, 'pooled_post', return_value=_answer()) as post:
+        assert backend.describe(_jpeg(), 'what is here?') == 'a bride at a mirror'
+    body = post.call_args.kwargs['json']
+    assert body['chat_template_kwargs'] == LLM_THINKING_OFF_KWARGS
+    assert body['chat_template_kwargs'] is not LLM_THINKING_OFF_KWARGS, (
+        'a caller mutating the request must not change the shared constant')
+    assert (body['model'], body['max_tokens'], body['temperature']) == ('local', 100, 0.1)
+    text, image = body['messages'][0]['content']
+    assert text == {'type': 'text', 'text': 'what is here?'}, 'the prompt first, as before'
+    assert image['image_url']['url'].startswith('data:image/jpeg;base64,'), 'then the frame, as before'
+
+
 @pytest.mark.parametrize('ready', [False, True])
 def test_read_document_asks_ensure_running_before_it_sends_a_page(ready):
     backend = lvb.Qwen08BBackend(port=PORT)

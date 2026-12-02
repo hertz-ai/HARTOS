@@ -1232,9 +1232,23 @@ class SpeculativeDispatcher:
                     + "\n\n"
                 )
 
+        # Singing (owner 28 Nov 2026): a turn the person hears is told how
+        # to sing, whatever the agent was made for; the tags sit inside the
+        # reply text of the JSON (no attributes, so no quotes to escape).
+        sing_block = ''
+        try:
+            from hartos.threadlocal import thread_local_data
+            from integrations.channels.media.tts_text_normalizer import (
+                SING_TAG_INSTRUCTION)
+            if thread_local_data.get_turn_voice():
+                sing_block = SING_TAG_INSTRUCTION + "\n\n"
+        except Exception:
+            sing_block = ''
+
         return (
             persona_block
             + lang_block
+            + sing_block
             # ── Job + answering rules — size-agnostic, identity-free ─────
             # Same wording works whether the draft is 0.8B, 4B, or 27B.
             # The model in this slot does NOT see the full tool registry
@@ -2332,16 +2346,25 @@ class SpeculativeDispatcher:
                     if hasattr(model, 'port') and model.port:
                         _port = model.port
                     if not _port:
+                        # The draft is the main model unless a separate draft is configured
+                        # (get_local_draft_url).  Never :8081: that is the 0.8B CAPTION server,
+                        # and under 10 GB of VRAM the 0.8B only captions (owner design,
+                        # restated 2026-11-29); a failed lookup falls back to the main port.
                         try:
                             from core.port_registry import get_local_draft_url, get_local_llm_url
                             _url = get_local_draft_url() or get_local_llm_url()
                             if _url:
-                                # Extract port from URL like http://127.0.0.1:8081/v1
                                 import re as _re
                                 _m = _re.search(r':(\d+)', _url)
-                                _port = int(_m.group(1)) if _m else 8081
+                                _port = int(_m.group(1)) if _m else None
                         except Exception:
-                            _port = 8081  # draft default
+                            _port = None
+                        if not _port:
+                            # Aliased: a plain `get_port` import here would make the name local
+                            # to the whole function and break the module-level get_port the
+                            # HTTP-mode branch below uses (UnboundLocalError; review rv_8081 H-1).
+                            from core.port_registry import get_port as _registry_port
+                            _port = _registry_port('llm')
                     _draft_url = f'http://127.0.0.1:{_port}/v1/chat/completions'
                     _draft_headers = {}
                     _draft_model = llm_http_target(draft=True)[2]
@@ -2450,7 +2473,11 @@ class SpeculativeDispatcher:
             publish_async = safe_hartos_attr('publish_async')
             if publish_async is not None:
                 topic = chat_topic_for(user_id)
-                publish_async(topic, response)
+                # Read without its <sing>/<music> tags; spoken below with
+                # them (owner 28 Nov 2026, singing; design review 1, 2b).
+                from integrations.channels.media.tts_text_normalizer import (
+                    words_without_media_tags)
+                publish_async(topic, words_without_media_tags(response))
                 logger.info(
                     "Expert chat publish: spec=%s user=%s topic=%s len=%d",
                     speculation_id, user_id, topic, len(response or ''),

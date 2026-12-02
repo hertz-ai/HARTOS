@@ -13,6 +13,7 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     AUTOGEN_HISTORY_LIMIT,
     HELP_EXPERT_REPLY_PREFIX,
     HELP_PAUSED_REPLY_PREFIX,
+    SCHEDULER_JOB_DEFAULTS,
     USER_INPUT_GATE_AWAITING_REPLY,
     USER_INPUT_GATE_HUMAN_REQUIRED,
     USER_INPUT_GATE_RECOVERABLE_STALL,
@@ -58,7 +59,7 @@ from core.file_cache import atomic_json_write  # canonical atomic write (tmp + f
 import uuid
 import asyncio
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 import time
 import re
 import json
@@ -190,9 +191,11 @@ def publish_agent_thought(last_speaker, messages, user_id):
             return
         if last_speaker.name in ('UserProxy', 'User'):
             return
-        # Skip our own delivery-ack messages to avoid echo loops.
-        if ('Message already sent successfully to user with request_id' in content
-                or 'Message sent successfully to user with request_id' in content):
+        # Skip our own delivery-ack messages to avoid echo loops.  Anywhere
+        # in the text, not only at its start: an ack can sit inside a
+        # StatusVerifier JSON (so not lifecycle_hooks.send_delivered).
+        if any(f'{prefix} with request_id' in content
+               for prefix in (SEND_REPEAT_DELIVERED_PREFIX, SEND_DELIVERED_PREFIX)):
             return
         # Pull the real request_id from threadlocal — the /chat handler
         # set it via thread_local_data.set_request_id (hart_intelligence_
@@ -244,7 +247,7 @@ from agent_ledger.factory import create_production_ledger, get_or_create_ledger
 # Add to your create_recipe.py after imports
 from hartos.lifecycle_hooks import (
     get_registered_groupchat, hand_goal_to_its_person, window_question,
-    recorded_answers,
+    recorded_answers, SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX,
     stale_for_unstarted_action, settled_action_id,
     initialize_deterministic_actions,
     lifecycle_hook_track_action_assignment,
@@ -275,6 +278,7 @@ from hartos.lifecycle_hooks import (
     recipe_correction_directive,  # Escalating "emit ONLY JSON" recipe fix (#89)
     is_recipe_creation_request,   # Deterministic recipe-prompt detector (speaker routing)
     tool_result_is_action_work,   # The action's own tool result -> StatusVerifier (#220)
+    send_result_is_action_work,   # The step's send to its person came back -> StatusVerifier
     verdict_the_tool_settles,     # The step's own finish-without refusal settles the verdict
     RECIPE_CREATE_PROMPT_PREFIX,  # canonical recipe-prompt prefix (single source)
 )
@@ -430,7 +434,7 @@ from core.cache_loaders import (
     load_current_flow,
 )
 
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(job_defaults=SCHEDULER_JOB_DEFAULTS)
 scheduler.start()
 
 # Zombie task reaper — clears IN_PROGRESS ledger entries that have not
@@ -569,11 +573,18 @@ def send_message_to_user1(user_id, response, inp, prompt_id, media_refs=None):
     from core.llm_outbound_logger import strip_elided_pointers
     response = strip_elided_pointers(response)
     user_prompt = f'{user_id}_{prompt_id}'
+    # Filed under the turn this thread serves, numbered per send
+    # (crossbar_publish.send_request_id): '<turn>-intermediate' alone named
+    # every send of a turn the same, and the session's newest turn filed an
+    # older overlapping turn's sends under a turn they were not part of.
+    from core.peer_link.crossbar_publish import send_request_id
     try:
-        request_id = f'{request_id_list[user_prompt]}-intermediate'
+        session_turn = request_id_list[user_prompt]
     except (KeyError, NameError):
-        request_id = f'{user_prompt}-intermediate'
-    sent = f'Message sent successfully to user with request_id: {request_id}'
+        session_turn = user_prompt
+    request_id = send_request_id(session_turn)
+    from hartos.lifecycle_hooks import SEND_DELIVERED_PREFIX as _delivered
+    sent = f'{_delivered} with request_id: {request_id}'
     failed = f'Failed to send message to user with request_id: {request_id}'
 
     if is_bundled():
@@ -1234,7 +1245,10 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
             _role = AGENT_ROLE
             _goal = config.get('goal', task if isinstance(task, str) else '')
             _agent_name = config.get('agent_name', '')
-            _agent_personality = generate_personality(str(_role), str(_goal), _agent_name)
+            # With the greeting, tone and traits the plan writer wrote in
+            # the config (core.agent_personality._take_written, #332).
+            _agent_personality = generate_personality(str(_role), str(_goal), _agent_name,
+                                                      written=config.get('personality'))
             save_personality(str(prompt_id), _agent_personality)
             tool_logger.info(f"Generated personality '{_agent_personality.persona_name}' for prompt {prompt_id}")
         # The agent speaks the name the person gave it, never its internal id
@@ -2777,6 +2791,16 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                     f'[OWN-WORK] action {current_action_id}: every tool it '
                     f'names has returned its work -> StatusVerifier')
                 return verify
+            # A step whose named tool is the send: its question came back,
+            # and the verifier holds the step for the person's answer.  Back
+            # to the Assistant, it praised an attempt the child never made
+            # and sent the next word (live 2026-11-30, agent 361 action 1).
+            if send_result_is_action_work(user_prompt, current_action_id,
+                                          at_its_result=True):
+                current_app.logger.info(
+                    f'[OWN-SEND] action {current_action_id}: the send it '
+                    f'names came back -> StatusVerifier')
+                return verify
             current_app.logger.info('Message role is tool returning assistant')
             return assistant
 
@@ -2787,6 +2811,29 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
         pattern3 = r"@StatusVerifier"
         try:
             if re.search(pattern2, messages[-1]["content"], re.IGNORECASE):
+                # A no-tool step whose send to its person already came back
+                # (its question, or the send that delivers its output) is
+                # judged here, when the Assistant turns to the person about
+                # it.  '@User' used to end the round with the step still
+                # open: the 4B wrote "@user I've sent a warm welcome message
+                # ...", the pending loop posted the step again, and the
+                # person got the same greeting three times in 14 s (live
+                # 2026-11-28 08:56 IST, agent 13, msg_1795836371079_28klty).
+                # Asked HERE and not when the send's result arrives: a step
+                # may send "Let me check that" and then go on to its search
+                # or page read, and those results go back to the Assistant
+                # as before (review of e15546f92).  Only the Assistant's own
+                # '@user' asks it: the verifier's "@user ..." would send the
+                # step to the verifier again, round after round (review of
+                # 2ae5e5d7a).
+                if (str(messages[-1].get('name') or '') == 'Assistant'
+                        and send_result_is_action_work(user_prompt,
+                                                       current_action_id)):
+                    current_app.logger.info(
+                        f'[OWN-SEND] action {current_action_id}: its send to '
+                        f'the person came back and the Assistant turned to '
+                        f'the person -> StatusVerifier')
+                    return verify
                 current_app.logger.info("String contains @User returning author")
                 return author
             if re.search(pattern3, messages[-1]["content"], re.IGNORECASE):
@@ -3743,7 +3790,7 @@ def instantiate_assistant_agent(list_of_persona, user_prompt, personality=None, 
             5. If you want to send some pre synthesized realistic videos to user then ask helper agent to use send_presynthesized_video_to_user tool.
             6. the response of Generate_video tool will be conv_id you should save that conv_id along with the text you used to generate video so that the next you can use the conv_id to use the pre synthesized generated video if it is successful.
             7. If you receive a request to perform a task or action on the user's computer, or if the request is related to Chrome or any browser, you should ask @Helper to use the `execute_windows_or_android_command` tool.
-            8. If you want the user's ID then ask the @Helper to use 'get_user_id' tool and do not prompt the user for their user_id, never mention the user_id to the user. Important: Get the user Id yourself always, Do not ask the user_id from User ever.
+            8. The user's ID is internal. Only when a tool or the step asks for a user_id, ask the @Helper to use the 'get_user_id' tool. Never ask the user for their user_id and never mention the user_id to the user.
             9. If you want to do a google search then you should ask the @Helper to use the 'google_search' tool.
 
         •Error Handling:
@@ -3938,6 +3985,12 @@ def create_time_agents(user_id, prompt_id,role,goal,actions):
         register_channel_tools(helper1, time_agent, _tool_ctx_time)
     except Exception:
         pass
+    # Every tool registered above sits on helper1's schema; fit it to the
+    # live window, keeping what these actions name (job-review-358 was
+    # refused at 63 tools, 10,161 schema tokens of a 12,288 window).
+    from core.agent_tool_menu import fit_background_leg
+    from integrations.service_tools import service_tool_registry
+    fit_background_leg(helper1, time_agent, actions, service_tool_registry)
 
     context_handling = transform_messages.TransformMessages(
         transforms=[
@@ -4594,6 +4647,19 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
     `no` (the step has asked the person, _completed_verdict_still_waits) is
     still the gate's on every run.
 
+    The freedom is for a step that asked nothing.  A freed step whose
+    question is already out to the person (step_open_question) on her own
+    turn waits at its first `pending` + `no`, as it would at the attempts
+    bound anyway: handed back, the agent has nothing to do but ask again.
+    Live 2026-11-29 on build #16, an English Coach built on the person's
+    turn: action 3 sent the learner a sentence, the gate logged "NOT
+    flagging action 3 ... freed run True" at 20:50:07, and the learner got
+    "I'm here and ready when you are!" five more times in that turn; Budget
+    Buddy (#326) re-posted its asking step three times over 1191 s.  Owner
+    2026-11-29: creation enforces a step that cannot continue on its own,
+    and a real question keeps waiting.  A daemon turn has nobody to answer
+    (_a_persons_turn) and still retries first.
+
     Only an action that still has work left can be waiting on the USER.  A
     TERMINAL action is over — nothing the user types can change its outcome — so
     flagging one blocks the build on a question that can never resolve.
@@ -4634,7 +4700,9 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
     """
     if not autonomy_needs_user(gate_value):
         return False
-    if autonomous and status == 'pending':
+    if (autonomous and status == 'pending'
+            and not (_a_persons_turn()
+                     and step_open_question(user_prompt, action_id) is not None)):
         return False
     try:
         if is_terminal_state(get_action_state(user_prompt, action_id)):
@@ -4644,6 +4712,19 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
         # previous behaviour (block), which is the safe side of this gate.
         return True
     return True
+
+
+def _a_persons_turn() -> bool:
+    """Whether the turn in flight is a person's (someone can answer the
+    step's question): not a daemon or flywheel dispatch, by the one request
+    discriminator (dispatch.is_current_request_autonomous).  An unreadable
+    request kind degrades to the person's side, the interactive one.  Read
+    by _should_block_on_user_input and _completed_verdict_still_waits."""
+    try:
+        from integrations.agent_engine.dispatch import is_current_request_autonomous
+        return not is_current_request_autonomous()
+    except Exception:
+        return True
 
 
 def _completed_verdict_still_waits(user_prompt, action_id, gate_value):
@@ -4681,13 +4762,8 @@ def _completed_verdict_still_waits(user_prompt, action_id, gate_value):
     _should_block_on_user_input's, downstream."""
     if not autonomy_needs_user(gate_value):
         return False
-    try:
-        from integrations.agent_engine.dispatch import is_current_request_autonomous
-        if is_current_request_autonomous():
-            return False
-    except Exception:
-        # An unreadable request kind degrades to asking, the interactive side.
-        pass
+    if not _a_persons_turn():
+        return False
     if not ledger_user_answered(user_prompt, action_id,
                                 get_current_flow(user_prompt)):
         return True
@@ -5420,7 +5496,17 @@ def _attach_named_for_create_step(agents_object, action_text, user_prompt):
     crawl4ai to call; the model asked the person instead, and the step was
     banked with an empty tool.  The per-turn attach (_attach_for_create_turn)
     reads only the person's words, once per turn, and a creation turn walks
-    several steps.  Returns the number of tools attached; never raises."""
+    several steps.
+
+    A step's prose names its tools too, read by the rule the completion
+    check holds it to (lifecycle_hooks.text_named_tools over every name the
+    attach can attach).  Live 2026-11-29 23:49 IST, agent 358 "Daily News
+    Channel" on the tablet: step 1 "Use crawl4ai to read the BBC World RSS
+    feed at http://..." gave the title reader nothing, so no crawler was
+    attached; request_tools put crawl4ai_crawl on the Helper only, and the
+    Assistant posted 45 ask_person cards to the person over 15 minutes
+    before a second request happened to name the crawler.  Returns the
+    number of tools attached; never raises."""
     try:
         assistant = agents_object['assistant']
         helper = agents_object['helper']
@@ -5428,14 +5514,20 @@ def _attach_named_for_create_step(agents_object, action_text, user_prompt):
         if attached is None:
             return 0
         from hartos.reuse_recipe import _tool_name_candidates
+        from core.agent_tool_menu import (
+            attach_for_names, attachable_tool_names, fit_schema_to_ctx,
+            helper_tool_names, named_function_names)
+        from hartos.lifecycle_hooks import (
+            SEND_TOOL, action_named_tools, text_named_tools)
+        from integrations.service_tools import service_tool_registry
         names = _tool_name_candidates(action_text)
+        for _named in text_named_tools(action_text, attachable_tool_names(
+                service_tool_registry,
+                getattr(assistant, '_hart_core_tools', None))):
+            if _named not in names:
+                names.append(_named)
         if not names:
             return 0
-        from core.agent_tool_menu import (
-            attach_for_names, fit_schema_to_ctx, helper_tool_names,
-            named_function_names)
-        from hartos.lifecycle_hooks import SEND_TOOL, action_named_tools
-        from integrations.service_tools import service_tool_registry
         # This step's own tools: the functions its names stand for, and every
         # function the completion check demands of it.  The same protect set
         # as REUSE's _fit (core.agent_tool_menu.named_function_names), so the
@@ -5513,6 +5605,20 @@ def step_instruction(action_no, action_text, user_text) -> str:
     consult_expert tool), never put on every agent.
     """
     return f'Execute Action {action_no}: {action_text} ,Latest User message: {user_text}'
+
+
+def _order_with_results(user_prompt, action_no, text):
+    """CREATE's order ``text`` for action ``action_no`` with what the earlier
+    actions of the flow returned after it: the one builder REUSE's order
+    uses too (helper_ledger.order_with_results).  CREATE writes a flow's
+    dependencies only at the flow end (_write_action_dependencies), so every
+    CREATE order carries every earlier action of the flow."""
+    from hartos.helper_ledger import order_with_results, session_seats
+    task = user_tasks[user_prompt]
+    return order_with_results(text, '', getattr(task, 'ledger', None),
+                              getattr(task, 'actions', None), action_no,
+                              user_id=str(user_prompt).split('_', 1)[0],
+                              seats=session_seats(user_prompt))
 
 
 def _next_flow_reply(user_id, text, prompt_id, autonomous):
@@ -5687,7 +5793,9 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
             current_state = get_action_state(user_prompt, current_action_id)
             _attach_named_for_create_step(agents_object, message, user_prompt)
 
-            message = step_instruction(user_tasks[user_prompt].current_action, message, text)
+            message = _order_with_results(
+                user_prompt, user_tasks[user_prompt].current_action,
+                step_instruction(user_tasks[user_prompt].current_action, message, text))
             _push_thinking(user_id, f'Executing action {user_tasks[user_prompt].current_action} of {_action_count}...')
             # No second publish here.  `message` at this point is the raw model
             # instruction — 'Execute Action N: <prompt> ,Latest User message:
@@ -5947,8 +6055,11 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                 json_obj = retrieve_json(group_chat.messages[-2]["content"])
 
                 # LIFECYCLE HOOK - Check if JSON status is valid
-                hook_result = lifecycle_hook_process_verifier_response(user_prompt, json_obj,
-                                                                       user_tasks)  # 4-6. Process verifier response
+                # 4-6. Process verifier response, in the flow it belongs to: a
+                # recorded answer is a step's receipt only in its own flow.
+                hook_result = lifecycle_hook_process_verifier_response(
+                    user_prompt, json_obj, user_tasks,
+                    flow=get_current_flow(user_prompt))
 
                 if hook_result['action'] == 'gave_up':
                     # The gate refused this action's completion claims to its
@@ -6590,7 +6701,8 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                     current_app.logger.info(f'[EXECUTE-PENDING] Starting action {_ca_pending} (attempt {_attempt}): {actions_prompt}')
                     safe_set_state(user_prompt, _ca_pending, ActionState.IN_PROGRESS, "executing pending action")
                     _attach_named_for_create_step(agents_object, actions_prompt, user_prompt)
-                    _exec_msg = step_instruction(_ca_pending, actions_prompt, text)
+                    _exec_msg = _order_with_results(
+                        user_prompt, _ca_pending, step_instruction(_ca_pending, actions_prompt, text))
                     try:
                         result = chat_instructor.initiate_chat(
                             recipient=manager, message=_exec_msg, clear_history=False, silent=False)
@@ -7325,7 +7437,7 @@ def get_execute_next_action_message( prompt_id, user_prompt):
     message = user_tasks[user_prompt].get_action(user_tasks[user_prompt].current_action - 1)
     task_time[prompt_id]['timer'] = time.time()
     message = f'Execute Action {user_tasks[user_prompt].current_action}: {message} '
-    return message
+    return _order_with_results(user_prompt, user_tasks[user_prompt].current_action, message)
 
 
 def begin_agent_convo_to_get_schedulers_not_last(assistant_agent, chat_instructor,  manager, prompt_id,  updated_actions, user_prompt):
@@ -7714,7 +7826,7 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
         # "execute_coding_task: read error log file ...", and the coding
         # daemon replays it.
         from hartos.lifecycle_hooks import action_named_tools
-        from core.constants import tool_name_in
+        from core.constants import NO_TOOL_STEP_RECORD, tool_name_in
         _named = action_named_tools(getattr(group_chat, 'agents', None),
                                     _action_text)[1]
         # By either of a tool's names, as the completion gate reads it.
@@ -7727,7 +7839,7 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
             return False
         if not steps:
             steps = [{
-                'steps': 'no-op: action completed without tool execution',
+                'steps': NO_TOOL_STEP_RECORD,
                 'tool_name': '',
                 'generalized_functions': '',
                 'agent_to_perform_this_action': 'Assistant',
@@ -7967,6 +8079,14 @@ request_id_list = TTLCache(ttl_seconds=7200, max_size=500, name='create_request_
 import contextvars  # noqa: E402
 turn_text_is_the_persons = contextvars.ContextVar(
     'create_turn_text_is_the_persons', default=True)
+# The words the build's last step wrote as its answer on this turn
+# (build_turn_answer), or None.  recipe() clears it at every call and fills
+# it as soon as the build's rounds return, before its finish: the timer
+# agents that finish builds register their own group chat under the
+# session's key (create_time_agents), and the receipt cannot be read back
+# after that (review rv_4b88 of 4b889d5b5, F1).  /chat's build turn answers
+# with it once recipe() returns, in the same thread (#355).
+build_turn_words = contextvars.ContextVar('create_build_turn_words', default=None)
 recipe_for_persona = TTLCache(
     ttl_seconds=7200, max_size=500,
     name='create_recipe_for_persona',
@@ -8341,6 +8461,8 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
     user_prompt = f'{user_id}_{prompt_id}'
     request_id_list[user_prompt] = request_id
     turn_text_is_the_persons.set(bool(text_is_the_persons))
+    build_turn_words.set(None)
+    began = datetime.now(timezone.utc)
     # A turn begins with no pause pending (helper_fun.clear_pause_request).
     helper_fun.clear_pause_request()
     current_app.logger.info('--' * 100)
@@ -8380,6 +8502,11 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
             current_app.logger.error(f"Error occurred in create Recipe stack trace:\n{error_message}")
             last_response = get_response_group(user_id, text, prompt_id, True, e, autonomous=autonomous)
 
+    # The last step's written answer, read while the build's own chat still
+    # holds its receipt: the finish below builds the timer agents, whose chat
+    # takes the session's slot (build_turn_words).
+    build_turn_words.set(build_turn_answer(user_id, prompt_id, since=began))
+
     # Rest of the function remains the same...
     if scheduler_check.get(user_prompt) is True:
         current_app.logger.info('WORKING on TIMER AGENTS')
@@ -8417,6 +8544,44 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
         pass
 
     return last_response
+
+
+def build_turn_answer(user_id, prompt_id, since):
+    """The words the build's last step wrote as its accepted answer on this
+    turn, or None.
+
+    A build turn on the person's own words ends in recipe()'s notice
+    ('Agent Created Successfully'), and /chat answered that notice, so a step
+    whose output is the Assistant's own writing never reached the person.
+    Live 2026-11-30 13:26 IST (agent 365 'Quick Lesson', one plain-text step,
+    request 5c090953): the creator asked why leaves change colour, the step
+    wrote the lesson, the gate accepted it, and the tablet showed only the
+    notice; the lesson went out on the desktop's SSE stream alone (#355).
+    A step that sent its output reached them through the send.
+
+    The last step of the last flow, read by committed_answer_words: its
+    newest record is the Assistant's written answer (a send's or the
+    person's reply's record gives None), made ``since`` the turn began.
+    None too for an agent with no steps, and for anything unreadable.
+
+    recipe() calls it as soon as the build's rounds return and carries the
+    result for the turn (build_turn_words): read after recipe()'s finish, the
+    session's chat slot holds the timer agents' chat and the receipt no
+    longer resolves (rv_4b88 F1)."""
+    try:
+        flows = (get_prompt_config_json(prompt_id) or {}).get('flows') or []
+        actions = (flows[-1] or {}).get('actions') if flows else None
+        if not actions:
+            return None
+        from hartos import lifecycle_hooks
+        return lifecycle_hooks.committed_answer_words(
+            f'{user_id}_{prompt_id}', len(actions), since=since)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            '[BUILD-TURN-ANSWER] %s_%s: the last step\'s answer could not be '
+            'read; the build notice is the reply', user_id, prompt_id,
+            exc_info=True)
+        return None
 
 
 def initialise_current_flow_to_zero(user_prompt):

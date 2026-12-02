@@ -78,6 +78,7 @@ class ModelType(str, Enum):
     EMBODIED  = 'embodied'   # VLA / world-model robot policy (Qwen RobotSuite class)
     SPEAKER   = 'speaker'    # speaker voiceprints (integrations/audio/voiceprint.py)
     PHONETIC  = 'phonetic'   # sounds as IPA (integrations/service_tools/phonetic_tool.py)
+    SPEAKER_TURNS = 'speaker_turns'  # who spoke when (integrations/audio/speaker_turns.py)
 
     @property
     def label(self) -> str:
@@ -99,6 +100,7 @@ _MODEL_TYPE_LABELS = {
     ModelType.EMBODIED:  'Embodied VLA / World Model',
     ModelType.SPEAKER:   'Speaker Voiceprint',
     ModelType.PHONETIC:  'Phonetic Transcription (IPA)',
+    ModelType.SPEAKER_TURNS: 'Speaker Turns (who spoke when)',
 }
 
 # Backwards-compatible dict for code that iterates MODEL_TYPES
@@ -644,6 +646,66 @@ def model_weight_provenance(file_name: str) -> Optional[str]:
     return row[1] if row else None
 
 
+def setup_plan(name: str) -> List[Dict[str, Any]]:
+    """What setting ``name`` up fetches onto this computer, for the owner's consent card.
+
+    Owner 2026-11-28: "do let user know what are all needed to setup so that user is aware of what
+    gets downloaded and setup, this shd be model agnostic for any model that gets set up".
+
+    ``name`` is a catalog model id, or a runtime tool row (runtime_manager.TOOL_CONFIGS, which
+    names its catalog row by ``catalog_id``).  Each item is ``{'what', 'bytes', 'measured'}``:
+    ``bytes`` is None when nothing on record gives the size (the card then says the size is not
+    known; a guess is never shown as one), and ``measured`` is True only for a size that came from
+    a real file (MODEL_WEIGHT_BYTES' provenance).  Built only from what the catalog row and the tool
+    row already hold: nothing is read from the network and nothing is downloaded.  Never raises;
+    an unknown name gives an empty plan.
+    """
+    items: List[Dict[str, Any]] = []
+    try:
+        try:
+            from .runtime_manager import TOOL_CONFIGS
+        except Exception:
+            TOOL_CONFIGS = {}
+        row = TOOL_CONFIGS.get(name) or {}
+        catalog_id = row.get('catalog_id') if row else name
+        entry = get_catalog().get(catalog_id) if catalog_id else None
+        if entry is not None:
+            files = [f for f in (entry.files or {}).values() if isinstance(f, str) and f]
+            for f in files:
+                prov = model_weight_provenance(f) or ''
+                items.append({'what': f, 'bytes': model_weight_bytes(f),
+                              'measured': prov.lower().startswith('measured')})
+            if not files:
+                # 'local' and 'api' name no place a download comes from.
+                where = ('' if entry.source in ('local', 'api')
+                         else SOURCES.get(entry.source, entry.source or ''))
+                items.append({
+                    'what': f"{entry.name} model files" + (f" ({where})" if where else ''),
+                    'bytes': int(entry.disk_gb * _GIB) if entry.disk_gb else None,
+                    'measured': False})
+        if row.get('hf_repo_id') and entry is None:
+            items.append({'what': f"Model files from {row['hf_repo_id']}", 'bytes': None,
+                          'measured': False})
+        if row.get('repo_url'):
+            items.append({'what': f"Program code from {row['repo_url']}", 'bytes': None,
+                          'measured': False})
+        if row.get('git_prepare'):
+            items.append({'what': 'Its own Python environment and the files its setup '
+                                  'script fetches', 'bytes': None, 'measured': False})
+        if row.get('pip_package'):
+            items.append({'what': f"Python package {row['pip_package']}", 'bytes': None,
+                          'measured': False})
+        if row.get('pip_prepare'):
+            items.append({'what': 'Then: ' + ' '.join(str(p) for p in row['pip_prepare']),
+                          'bytes': None, 'measured': False})
+        if row.get('npm_project'):
+            items.append({'what': 'Node packages for ' + os.path.basename(str(row['npm_project'])),
+                          'bytes': row.get('npm_min_free_bytes'), 'measured': False})
+    except Exception as e:
+        logger.debug("setup plan for %s not built: %s", name, e)
+    return items
+
+
 # ── Is a downloaded weight file complete? ONE rule, beside the table ─────
 #
 # Nunba wrote it first, in LlamaInstaller.get_model_path (+ _is_gguf_complete):
@@ -777,6 +839,12 @@ class ModelEntry:
     auto_load: bool = False
     pinned: bool = False
     purposes: List[str] = field(default_factory=list)  # e.g. ['draft', 'main', 'caption']
+    # Model TYPES this row gives the GPU up to when the two do not fit on it together: such a row
+    # takes the GPU from this one (only if that makes it fit), and this one never takes the GPU from
+    # such a row (model_orchestrator.load).  With room, both run.  Data, so a pair needs no code
+    # (owner 2026-11-29: "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH
+    # MORE VRAM WE COULD BRING THEM UP SIMULTANEOUSLY").
+    gpu_yields_to: List[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """Serialize to JSON-safe dict (excludes runtime state).  A setup
@@ -880,6 +948,17 @@ class ModelEntry:
 
         Returns: 'gpu', 'cpu', 'cpu_offload', or 'impossible'
         """
+        # A row tagged 'cpu-when-live' runs on the CPU while the CPU keeps up
+        # live here, measured (vram_manager.cpu_keeps_up), with or without room on the GPU.  Owner
+        # 2026-11-30: "any AI inference in CPU which is not realtime shd not be used for a realtime
+        # task".  Live that day the phonetic row loaded on the GPU beside the 4B by free memory
+        # alone, and the 4B's prompt eval fell from ~2000 to 1.5-38 tok/s for 10 minutes, while
+        # this laptop's CPU hears it at 3.2x real time.  Measured slow, the arms below decide.
+        if ('cpu-when-live' in (self.tags or []) and self.supports_cpu
+                and budget_ram_gb >= self.ram_gb):
+            from .vram_manager import vram_manager
+            if vram_manager.cpu_keeps_up(self.id):
+                return 'cpu'
         # The GPU arm is gguf_fits_gpu's to answer -- the same function the
         # installer asks, so selection and install cannot drift apart. This
         # row is downloaded, so it passes the MEASURED split: vram_gb is the
@@ -895,7 +974,10 @@ class ModelEntry:
                          vram_need_gb=self.vram_gb,
                          ram_need_gb=self.ram_gb):
             return 'gpu'
-        if self.supports_cpu_offload and gpu_available and budget_vram_gb >= self.vram_gb * 0.5:
+        # THE offload rule (vram_manager.offload_fits), the same one suggest_offload_mode asks:
+        # this was a second 0.5 written out here (review: fold the two into one).
+        from .vram_manager import offload_fits
+        if self.supports_cpu_offload and gpu_available and offload_fits(budget_vram_gb, self.vram_gb):
             return 'cpu_offload'
         if self.supports_cpu and budget_ram_gb >= self.ram_gb:
             return 'cpu'
@@ -1007,9 +1089,17 @@ class ModelCatalog:
         """Get a model by ID."""
         return self._entries.get(model_id)
 
-    def already_registered(self, model_id: str) -> bool:
+    def already_registered(self, model_id: str, placement_tags=()) -> bool:
         """Whether ``model_id`` is in the catalogue -- the question a
         populator asks about an entry it has emitted before.
+
+        ``placement_tags``: the placement tags the code gives this row today
+        (e.g. 'cpu-when-live').  A saved row that lacks one gains it; nothing
+        else on the row changes, so what the owner set stays.  A populator
+        skips a saved row, so without this a tag added in a later version never
+        reached an install that already had the row: the owner's catalogue,
+        saved 2026-11-29, kept the phonetic row untagged and the model still
+        took the GPU beside the chat model after the upgrade (rv_6e20 F3).
 
         Asking during a populate run also CLAIMS the entry.  A populator
         that skips an id to preserve the owner's admin-UI edits still owns
@@ -1023,9 +1113,17 @@ class ModelCatalog:
         Outside a populate run it is just a question and records nothing,
         so no caller elsewhere can accidentally protect an entry.
         """
-        present = self._entries.get(model_id) is not None
+        entry = self._entries.get(model_id)
+        present = entry is not None
         if present and self._claimed_this_run is not None:
             self._claimed_this_run.add(model_id)
+        if present and placement_tags:
+            missing = [t for t in placement_tags if t not in (entry.tags or [])]
+            if missing:
+                with self._lock:
+                    entry.tags = list(entry.tags or []) + missing
+                    self._dirty = True
+                logger.info(f"{model_id}: saved row gains placement tag(s) {missing}")
         return present
 
     def list_all(self) -> List[ModelEntry]:
@@ -1544,6 +1642,7 @@ class ModelCatalog:
             added += self._populate_audiogen_models()
             added += self._populate_speaker_models()
             added += self._populate_phonetic_models()
+            added += self._populate_speaker_turns_models()
             claimed = self._claimed_this_run
         finally:
             # Claims never outlive the run that made them, or an entry
@@ -2045,6 +2144,35 @@ class ModelCatalog:
         ), persist=False)
         return 1
 
+    def _populate_speaker_turns_models(self) -> int:
+        """The speaker-turns row (owner 2026-11-30: "CAM++ is replaced by
+        Nemotron-3-Diarization"; CAM++ stays only to name the persona).  It
+        marks speech and tells voices apart, in any language, before any
+        words are written.  Model setup fetches the weights and the runtime
+        for this platform on need through the orchestrator's 'speaker_turns'
+        loader (integrations/audio/speaker_turns.py, SpeakerTurnsLoader);
+        nothing bundled, nothing fetched by hand.  CPU only: 107 MB of
+        weights, about 155 MB of RAM, no GPU memory (measured 30 Nov)."""
+        from integrations.audio.speaker_turns import (
+            RUNTIME_LICENSE, RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID,
+            TURNS_REPO)
+        if self.already_registered(TURNS_MODEL_ID):
+            return 0
+        self.register(ModelEntry(
+            id=TURNS_MODEL_ID, name='Speaker turns (Nemotron-3-Diarization)',
+            model_type=ModelType.SPEAKER_TURNS, version=RUNTIME_VERSION,
+            source='huggingface', repo_id=TURNS_REPO, files={'model': TURNS_FILE},
+            vram_gb=0.0, ram_gb=0.2, disk_gb=0.14,
+            backend='sidecar', supports_gpu=False, supports_cpu=True,
+            idle_timeout_s=0,
+            capabilities={'speech_activity': True, 'speaker_turns': True},
+            quality_score=0.8, speed_score=0.9,
+            languages=['multilingual'],
+            tags=['local', 'speaker', 'cpu-friendly', f'license:{TURNS_LICENSE}',
+                  f'runtime-license:{RUNTIME_LICENSE}'],
+        ), persist=False)
+        return 1
+
     def _populate_phonetic_models(self) -> int:
         """The phonetic row (owner 2026-11-25: a model that writes the sounds a
         person made, beside multilingual Whisper).  Model setup fetches it on
@@ -2053,16 +2181,20 @@ class ModelCatalog:
         repo at one pinned revision (the row's version).  Pasketti: WavLM Large
         with a CTC head, fp32 only, IPA out, trained on English-speaking
         children, so 'en' and never multilingual; its own type keeps every
-        speech-to-text pick off it.  The room it runs in is its VRAM budget's
-        floor, on either device, so the orchestrator says 'gpu' only when that
-        booking succeeds.  Idle timeout: the speaker's session window,
-        imported, not retyped."""
+        speech-to-text pick off it.  It runs on the CPU while the CPU keeps up
+        live here, measured (tag 'cpu-when-live', matches_compute; owner 11-30);
+        the GPU decides once the CPU is measured slow.  A tag, not a capability:
+        capabilities are printed into the chat model's prompt (rv_6e20 F2).  The room it runs in is its
+        VRAM budget's floor, on either device, so the orchestrator says 'gpu'
+        only when that booking succeeds.  Idle timeout: the speaker's session
+        window, imported, not retyped."""
         from integrations.audio.voiceprint import IDLE_S
         from integrations.service_tools.phonetic_tool import (
             PHONETIC_FILES, PHONETIC_LICENSE, PHONETIC_MODEL_ID, PHONETIC_REPO,
             PHONETIC_REVISION, PHONETIC_WEIGHTS)
         from integrations.service_tools.vram_manager import VRAM_BUDGETS
-        if self.already_registered(PHONETIC_MODEL_ID):
+        placement = ['cpu-when-live']
+        if self.already_registered(PHONETIC_MODEL_ID, placement_tags=placement):
             return 0
         room_gb = VRAM_BUDGETS[PHONETIC_MODEL_ID][0]
         self.register(ModelEntry(
@@ -2076,7 +2208,7 @@ class ModelCatalog:
             idle_timeout_s=IDLE_S,
             capabilities={'phonetic_ipa': True},
             languages=['en'],
-            tags=['local', 'phonetic', f'license:{PHONETIC_LICENSE}'],
+            tags=['local', 'phonetic', *placement, f'license:{PHONETIC_LICENSE}'],
         ), persist=False)
         return 1
 

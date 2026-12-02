@@ -128,6 +128,20 @@ WIRE_TRIM_MARKER: str = '\n...[truncated middle]...\n'
 # 2026-09-27, liveprobe_reuse_1: a fixed half/half cut lost the middle of
 # the user's words).
 ACTION_STEPS_SEPARATOR: str = '\n follow these steps: '
+# The line that opens an order's results: what the actions it depends on
+# returned (hartos.helper_ledger.order_with_results), after a blank line,
+# behind the order's head and the person's words and before
+# ACTION_STEPS_SEPARATOR.  Read by shared_history._persons_words_in_step_line,
+# which ends the person's words there.
+ORDER_RESULTS_LABEL: str = 'Results of the actions this one uses:'
+# What the trace bank saves for an action that ran no tool
+# (create_recipe's banker).  It is a record for the file, not a step: REUSE
+# shows the model no step for it (reuse_recipe._saved_action_without_values).
+# Shown as a step, "action completed" told the local 4B the reply was already
+# done (live 2026-11-28 12:36:59, agent 13: "The action is complete." and a
+# get_user_id call on a plain "Respond to user").  Saved recipes hold this
+# text, so it never changes.
+NO_TOOL_STEP_RECORD: str = 'no-op: action completed without tool execution'
 # How every REUSE dispatch turn begins ("Perform this action -> Action #N:").
 # Written by reuse_recipe._build_reuse_action_message, whose module keeps the
 # same literal as _REUSE_ACTION_MESSAGE_PREFIX (its extract-and-exec tests need
@@ -432,10 +446,16 @@ NUNBA_WEB_FETCH_POLICY: str = (
 # them (hartos-00's ruling on 7043d635e, finding 4).  It names the mixed case
 # because the live send that started this both told the person something and
 # ended "Ready to begin?" (agent 45620673143 action 3, 2026-10-31 17:13 IST).
+# An optional offer after finished work waits on nothing (owner 2026-11-29:
+# "If the user wants to say something though they can personalise the
+# experiemnce"): declared true, "want another one?" held a finished step and
+# was repeated on every held turn (Story Narrator v1, step 2 held four times).
+# A question the work needs still holds (send_is_ask is unchanged).
 EXPECTS_REPLY_RULE: str = (
-    "Every call sets expects_reply: true whenever the message waits for the "
-    "person's answer, even if it also tells them something; false only when "
-    "it asks nothing."
+    "Every call sets expects_reply: true whenever the work waits for the "
+    "person's answer, even if the message also tells them something; false "
+    "when it asks nothing, or only makes an optional offer the finished work "
+    "does not need (such as 'want another one?')."
 )
 
 NUNBA_BRAND_IDENTITY: str = (
@@ -714,6 +734,19 @@ CHAT_ACTION_THINKING: str = 'Thinking'
 # Canned pipeline PROGRESS (publish_chat_stage / routing status) → drives the
 # "analysing…" spinner ONLY, never a Step.
 CHAT_ACTION_STATUS: str = 'Status'
+# An agent's message to the person as this node publishes it
+# (crossbar_publish.publish_agent_message: send_message_to_user, a
+# kept-messages turn's reply and its status lines; on central,
+# chatbot_pipeline publishes the same send with its own 99, not changed
+# here): a reply row, neither thinking (49) nor the turn's final /chat reply
+# (99, which the phone takes as the person's own turn id).  0 is what the
+# phone already gives a message that carries none
+# (AbstractChatActivity.addNewMessage, owner 2026-10-20); Nunba web draws
+# any value but 48/49/50 as it draws none.  Sent explicitly so no client
+# copy of the row is left without a priority (#339: a row kept at null never
+# got its text and reply look).  A send with no words to show carries none
+# (rv_0ff2 F1; publish_agent_message).
+CHAT_REPLY_PRIORITY: int = 0
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1899,3 +1932,34 @@ MEMORY_ITEM_MAX_CHARS: int = 16000
 # hevolve_database.db 2026-09-24: human 287, guest 21, agent 285, system 1.
 # Guests are people (the desktop's own UI account is a guest).
 NON_PERSON_USER_TYPES: frozenset = frozenset({'agent', 'system'})
+
+# The element names of the HTML standard, current and obsolete (the WHATWG
+# element index and its obsolete features).  The one list for every reader
+# that tells a tag of markup from words in brackets: core.agent_tools
+# (_is_markup_tag, in what an agent writes) and integrations.web_crawler
+# (_looks_like_html, a feed's titles).
+HTML_ELEMENTS: frozenset = frozenset(
+    'a abbr acronym address applet area article aside audio b base basefont bdi '
+    'bdo bgsound big blink blockquote body br button canvas caption center cite '
+    'code col colgroup data datalist dd del details dfn dialog dir div dl dt em '
+    'embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 '
+    'h5 h6 head header hgroup hr html i iframe image img input ins isindex kbd '
+    'keygen label legend li link listing main map mark marquee math menu menuitem '
+    'meta meter multicol nav nextid nobr noembed noframes noscript object ol '
+    'optgroup option output p param picture plaintext pre progress q rb rp rt rtc '
+    'ruby s samp script search section select slot small source spacer span '
+    'strike strong style sub summary sup svg table tbody td template textarea '
+    'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
+
+
+# The job defaults of every APScheduler scheduler HARTOS builds (create_recipe
+# and reuse_recipe) -- ONE source.  APScheduler's own default
+# misfire_grace_time is 1 s: a job that starts more than 1 s late is dropped
+# with only a log warning.  On the installed desktop that lateness is routine
+# (server.log / gui_app.log 2026-11-28..30: about 30 "Run time of job ... was
+# missed by 0:00:01.0" to 1.97), so a person's timed message, an agent's
+# scheduled run or the REUSE send mark's clear could silently not happen.
+# None runs a late job however late; coalesce (APScheduler's default, kept)
+# folds several missed runs of one job into a single run.  rv_e11c's review
+# of e11cc32d7.
+SCHEDULER_JOB_DEFAULTS = {'misfire_grace_time': None}

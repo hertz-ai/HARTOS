@@ -21,6 +21,7 @@ published with its audio alone, never later than that.
 """
 
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict, deque
@@ -79,10 +80,231 @@ def _say(request_id, reason: str) -> None:
     log(f"{TOOL}: request {request_id} heard, not seen: {reason}")
 
 
-def stream_owner(sid):
-    """The user a stream belongs to, or None (unknown or forgotten)."""
+def face_links(path: str, *, page_base: str = '', phone_base: str = '') -> tuple:
+    """(the page's URL, a phone's URL) of a face path this node serves: the ONE builder, used by the
+    live bundle (add_live_avatar) and the idle filler (avatarforcing_idle).  The page's is same-origin
+    when ``page_base`` is empty (its loopback origin is what the LAN gate trusts); a phone's is
+    absolute on the address this node advertises."""
+    return (f"{(page_base or '').rstrip('/')}{path}", f"{(phone_base or '').rstrip('/')}{path}")
+
+
+def face_output_dir() -> Path:
+    """The face sidecar's output folder, where a finished face is kept (stream_server.save_stream):
+    <models root>/avatarforcing/output, the model folder RuntimeToolManager gives the sidecar."""
+    from .model_storage import get_base_dir
+    return get_base_dir() / TOOL / 'output'
+
+
+def _owner_file(sid) -> Optional[Path]:
+    """Where a stream's owner is kept beside its face, or None for a sid that is not one."""
+    import re
+    if not isinstance(sid, str) or not re.fullmatch(r'[0-9a-f]{12}', sid):
+        return None
+    return face_output_dir() / f'{sid}.owner'
+
+
+def _write_owner_record(sid, record: dict) -> bool:
+    """Write ``<sid>.owner`` (JSON).  The one writer of the file; True when it is on disk."""
+    path = _owner_file(sid)
+    if path is None:
+        return False
+    try:
+        import json
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + '.part')
+        part.write_text(json.dumps(record), encoding='utf-8')
+        os.replace(part, path)
+        return True
+    except OSError as e:
+        logger.info(f"{TOOL}: owner record of {sid} not kept on disk ({e})")
+        return False
+
+
+_MALFORMED = object()  # a record that names nobody: removed by settle_faces, never blocks the rest
+
+
+def _read_owner_record(path):
+    """A ``.owner`` record as ``{user, request_id, started_at, audited}``; None when it cannot be read
+    now (a disk error: tried again later); _MALFORMED when it never will be.  The first format (the
+    user id as plain text, before the record carried the audit fields) still reads: its request id
+    is unknown and its start is the file's time."""
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    import json
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        user = text.strip()
+        if not user or any(c.isspace() for c in user) or len(user) > 128:
+            return _MALFORMED
+        return {'user': user, 'request_id': None, 'started_at': mtime, 'audited': False}
+    if isinstance(rec, (int, str)) and not isinstance(rec, bool):
+        # the first format: a numeric user id parses as a JSON number (review rv_face2 D1)
+        user = str(rec).strip()
+        if not user or any(c.isspace() for c in user) or len(user) > 128:
+            return _MALFORMED
+        return {'user': user, 'request_id': None, 'started_at': mtime, 'audited': False}
+    if not isinstance(rec, dict):
+        return _MALFORMED
+    try:
+        started = float(rec.get('started_at') or mtime)
+    except (TypeError, ValueError):
+        started = mtime
+    user = rec.get('user')
+    return {'user': None if user in (None, '') else str(user),
+            'request_id': rec.get('request_id'), 'agent_id': rec.get('agent_id'),
+            'started_at': started, 'audited': rec.get('audited') is True}
+
+
+def _remember_owner(sid, user, request_id=None) -> None:
+    """The ONE writer of a stream's owner (review hartos-17 MUST 2): the in-memory map, which is a
+    read-through cache, and ``<sid>.owner`` beside the face, written at the session's start, so a kept
+    face is still its owner's after a restart.  The record is also the face's audit source (MUST 4):
+    ``{user, request_id, started_at, audited}``, settled by settle_faces.  A disk that refuses loses
+    only the restart case and the audit line, logged."""
+    owner = None if user is None else str(user)
     with _lock:
-        return _owners.get(sid)
+        _owners[sid] = owner
+        while len(_owners) > OWNERS_KEPT:
+            _owners.popitem(last=False)
+    try:  # the agent the turn was bound to, kept on disk so a restart keeps it (rv_face2 D3)
+        from security.audit_trail import bound
+        agent_id = bound(request_id).get('agent_id')
+    except Exception:
+        agent_id = None
+    _write_owner_record(sid, {'user': owner, 'request_id': None if request_id is None else str(request_id),
+                              'agent_id': agent_id, 'started_at': time.time(), 'audited': False})
+
+
+def _being_made(path, rec, now) -> bool:
+    """A reply's face session still being made, by its owner record ``path`` / ``rec``: no finished
+    ``<sid>.mp4``, and a ``.part`` on disk or a start younger than STALE_PART_S: the AUDIT's
+    conservative rule (settle_faces leaves such a session for later).  Not "being made now":
+    live_face_open asks the sidecar."""
+    from core.spoken_media import STALE_PART_S
+    sid = path.stem
+    if path.with_name(f'{sid}.mp4').is_file():
+        return False
+    return path.with_name(f'{sid}.mp4.part').exists() or now - rec['started_at'] <= STALE_PART_S
+
+
+#: A reply's face whose session is open but whose viewer has not started reading it yet: the sidecar
+#: generates only for a reader, so /health says not running for these few seconds.  An owner record
+#: this young counts as a face being made (review hartos-17); the audit's own window (STALE_PART_S,
+#: an hour) is far too long for "now" and stays settle_faces' alone.
+FACE_START_GRACE_S = 30.0
+
+
+def live_face_open() -> bool:
+    """True while a talking face is being made on this node, so an idle clip waits for it
+    (avatarforcing_idle; review hartos-17: never compete with a reply's face).  Asked before the
+    idle job opens its own session, never during it.
+
+    The sidecar's own answer first: GET /health ``running`` (it makes one stream at a time).  Then
+    the gap before a reply's viewer starts reading: an owner record younger than FACE_START_GRACE_S
+    with no finished face.  A sidecar that is down or does not answer: no face is being made."""
+    port = sidecar_port()
+    if not port:
+        return False
+    try:
+        from core.http_pool import pooled_get
+        if (pooled_get(f'http://127.0.0.1:{port}/health', timeout=2).json() or {}).get('running'):
+            return True
+    except Exception:
+        return False
+    now = time.time()
+    try:
+        owners = list(face_output_dir().glob('*.owner'))
+    except OSError:
+        return False
+    for path in owners:
+        try:
+            rec = _read_owner_record(path)
+            if (isinstance(rec, dict) and not rec.get('audited')
+                    and now - rec['started_at'] <= FACE_START_GRACE_S
+                    and not path.with_name(f'{path.stem}.mp4').is_file()):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def settle_faces() -> int:
+    """Put every finished face session on the audit trail once (review hartos-17 MUST 4).  Called by
+    the lifecycle's disk phase BEFORE it prunes, so no face is pruned unaudited.  For each ``.owner``
+    not yet audited: a ``<sid>.mp4`` (renamed into place only when complete) is recorded 'complete'
+    with its hash; no face and no ``.part`` after STALE_PART_S is recorded 'stopped' (the person saw
+    its frames live), with no hash.  Then the record is marked audited by its one writer.  The number
+    recorded; never raises."""
+    try:
+        from security.audit_trail import record, sha256_file
+    except Exception as e:
+        logger.debug(f"{TOOL}: no audit trail here ({e}); faces not settled")
+        return 0
+    done = 0
+    try:
+        owners = list(face_output_dir().glob('*.owner'))
+    except OSError:
+        return 0
+    now = time.time()
+    for path in owners:
+        try:  # one record never blocks the rest (review hartos-17)
+            rec = _read_owner_record(path)
+            if rec is _MALFORMED or _owner_file(path.stem) is None:
+                # still on the trail, with no owner, before it goes (review rv_face2 D2)
+                face = path.with_name(f'{path.stem}.mp4')
+                sha, size = sha256_file(face) if face.is_file() else (None, None)
+                record('video_out', direction='out', ref=str(face) if face.is_file() else None,
+                       sha256=sha, size=size, mime='video/mp4', model=TOOL,
+                       outcome='unknown_owner', sid=path.stem)
+                logger.warning(f"{TOOL}: owner record {path.name} names nobody; recorded and removed")
+                path.unlink()
+                continue
+            if rec is None or rec['audited']:
+                continue
+            sid = path.stem
+            face = path.with_name(f'{sid}.mp4')
+            if face.is_file():
+                outcome, ref = 'complete', str(face)
+            elif _being_made(path, rec, now):
+                continue  # still being made, or stopped too recently to tell
+            else:
+                outcome, ref = 'stopped', None
+            # hashed HERE, before it is marked audited: phase 6 prunes right after this, and the
+            # writer's own later read could find the file gone (review rv_face2 D4)
+            sha, size = sha256_file(ref) if ref else (None, None)
+            record('video_out', direction='out', ref=ref, sha256=sha, size=size, mime='video/mp4',
+                   model=TOOL, request_id=rec['request_id'], user_id=rec['user'],
+                   agent_id=rec.get('agent_id'), outcome=outcome, sid=sid)
+            rec['audited'] = True  # record() queues and logs rather than raises: it is called
+            if _write_owner_record(sid, rec):
+                done += 1
+        except Exception as e:
+            logger.warning(f"{TOOL}: face {path.name} not settled: {type(e).__name__}: {e}")
+    return done
+
+
+def stream_owner(sid):
+    """The user a stream belongs to, or None (unknown or forgotten).  The map first; after a restart
+    the map is empty, so the owner kept beside the face is read (and cached)."""
+    with _lock:
+        if sid in _owners:
+            return _owners[sid]
+    path = _owner_file(sid)
+    if path is None:
+        return None
+    rec = _read_owner_record(path)
+    if rec is None or rec is _MALFORMED:
+        return None
+    owner = rec['user']
+    with _lock:
+        _owners[sid] = owner
+        while len(_owners) > OWNERS_KEPT:
+            _owners.popitem(last=False)
+    return owner
 
 
 def sidecar_port() -> Optional[int]:
@@ -125,8 +347,9 @@ def _room_report(rtm) -> str:
     and changed what other decisions read next)."""
     try:
         cuda = bool((rtm.vram.detect_gpu() or {}).get('cuda_available'))
-        mode = rtm.vram.suggest_offload_mode(TOOL)
+        mode = rtm.vram.suggest_offload_mode(TOOL, need='live')
         read = rtm.vram.get_free_vram()
+        floor = rtm.vram.mode_need_gb(TOOL, 'gpu')
     except Exception as e:
         return f"the GPU check failed ({type(e).__name__}: {e})"
     if getattr(rtm.vram, '_gpu_info', None) is None:
@@ -135,7 +358,106 @@ def _room_report(rtm) -> str:
         taken = getattr(rtm.vram, '_gpu_info_ts', 0) or 0
         age = f"read {time.monotonic() - taken:.0f} s ago" if taken else "age unknown"
         free = f"free {read} GB ({age})"
-    return f"cuda={cuda}, offload answer {mode!r} (a face needs 'gpu'), {free}"
+    need = f"; a gpu start needs {floor:.2f} GB free" if floor else ""
+    return (f"cuda={cuda}, live mode answer {mode!r} (a live face needs gpu or a mode measured at "
+            f"real time here{need}), {free}")
+
+
+#: The engine placement a sidecar reports in /stats -> the mode it is (vram_manager.MODE_LADDER).
+def _mode_of(engine) -> Optional[str]:
+    if not isinstance(engine, dict):
+        return None
+    audio_cpu = engine.get('audio_device') == 'cpu'
+    ft_cpu = engine.get('ft_device') == 'cpu'
+    if not audio_cpu and not ft_cpu:
+        return 'gpu'
+    if audio_cpu and not ft_cpu:
+        return 'cpu_audio'
+    if audio_cpu and ft_cpu and engine.get('cpu_int8'):
+        return 'cpu_audio_ft_int8'
+    return None
+
+
+#: The sidecar session last measured, so one finished session is recorded once.
+_measured_session = {'n': None}
+#: A real-time factor is frames made per frame shown; the engine streams at 25 fps.
+STREAM_FPS = 25.0
+
+
+def _record_last_run(port) -> None:
+    """Record the last finished session of the running sidecar (its CUDA peak and speed, against
+    the mode it reports) in vram_manager's measured store, so the next mode choice is MEASURED on
+    this machine.  One local GET with a short timeout; any failure records nothing."""
+    try:
+        from core.http_pool import pooled_get
+        st = pooled_get(f'http://127.0.0.1:{port}/stats', timeout=0.5).json()
+        mode = _mode_of(st.get('engine'))
+        n = st.get('session')
+        if not mode or n is None or n == _measured_session['n'] or st.get('running'):
+            return
+        _measured_session['n'] = n
+        peak = (st.get('cuda_peak_mb') or 0) / 1024.0 or None
+        # A sidecar's first session runs cold (the warm session after setup, or a first reply:
+        # face detection, set_reference, first-run GPU work); its speed is not this machine's
+        # speed, and counted it pulled the live gate toward "heard" on every setup (review of the
+        # typical-speed gate, 29 Nov).  Its CUDA peak is still a real peak.
+        rtf = None if n == 1 else ((st.get('rate_fps') or 0) / STREAM_FPS or None)
+        from .runtime_manager import runtime_tool_manager as rtm
+        rtm.vram.record_mode_measurement(TOOL, mode, peak_gb=peak, rtf=rtf)
+    except Exception as e:
+        logger.debug(f"{TOOL}: last run not measured: {e}")
+
+
+def _gpu_given_up_to() -> Optional[str]:
+    """The id of a model on the GPU that the face gives the GPU up to (its catalog row's
+    gpu_yields_to, the orchestrator's own gpu_yielded_to), or None.  The live orchestrator only:
+    with none in this process, or no row, nothing is given up."""
+    try:
+        from . import model_orchestrator
+        from .model_catalog import get_catalog
+        from .runtime_manager import TOOL_CONFIGS
+        orch = getattr(model_orchestrator, '_orchestrator_instance', None)
+        row_id = (TOOL_CONFIGS.get(TOOL) or {}).get('catalog_id')
+        entry = get_catalog().get(row_id) if orch is not None and row_id else None
+        holder = orch.gpu_yielded_to(entry) if entry is not None else None
+        return holder.id if holder is not None else None
+    except Exception as e:
+        logger.debug(f"{TOOL}: GPU yield rule not read: {e}")
+        return None
+
+
+#: Seconds between two "the face is off" notices about the same model: one per stretch, not one per
+#: turn.
+FACE_OFF_NOTICE_EVERY_S = 300.0
+_face_off_told = {}
+
+
+def _tell_face_off(holder_id: str, user_id=None) -> None:
+    """Tell the person the face is off while ``holder_id`` has the GPU (owner 11-29: "informing the
+    user saying rerouting compute from this to whatever"; review rv_face2: the turn only logged), at
+    most once per FACE_OFF_NOTICE_EVERY_S for the same model.  Sent from its own thread, never on
+    the reply's path (review rv_face5 S1: a slow push held the reply's audio), through the
+    in-process agent-UI push (liquid_ui_service.push_agent_ui, review rv_face5 M3)."""
+    now = time.monotonic()
+    if now - _face_off_told.get(holder_id, -1e9) < FACE_OFF_NOTICE_EVERY_S:
+        return
+    _face_off_told[holder_id] = now
+
+    def _send():
+        try:
+            from .model_catalog import get_catalog
+            from integrations.agent_engine.liquid_ui_service import push_agent_ui
+            row = get_catalog().get(holder_id)
+            push_agent_ui('system', {
+                'type': 'notification',
+                'title': 'Rerouting compute',
+                'message': (f'The video face is off while {(row.name if row else None) or holder_id} '
+                            f'uses the GPU; replies are voice only until that has been idle.'),
+                'severity': 'info',
+            }, user_id=str(user_id) if user_id else None)
+        except Exception:
+            logger.exception(f"{TOOL}: the face-off notice was not shown")
+    threading.Thread(target=_send, name='avatar-face-off-notice', daemon=True).start()
 
 
 def _can_run_here(rtm) -> bool:
@@ -144,17 +466,104 @@ def _can_run_here(rtm) -> bool:
     try:
         if not (rtm.vram.detect_gpu() or {}).get('cuda_available'):
             return False
-        return rtm.vram.suggest_offload_mode(TOOL) == 'gpu'
+        # a mode a person can watch live: gpu, or an offload mode measured at real time here
+        return rtm.vram.suggest_offload_mode(TOOL, need='live') != 'cpu_only'
     except Exception as e:
         logger.debug(f"{TOOL}: GPU check failed: {e}")
         return False
 
 
-def _start_setup(rtm, request_id=None) -> None:
+#: How long a warm session (_warm_when_ready) waits for the sidecar's /health ``ready`` after its
+#: setup returned: the setup ends when the server is up, and the model then loads in the background.
+WARM_READY_WAIT_S = 300.0
+
+
+#: A sidecar whose /health refuses this many looks in a row (one a second) after its setup has
+#: stopped: it announced its port and died while loading the model.
+DEAD_AFTER_REFUSALS = 5
+
+
+def _setup_did_not_finish(why: str) -> None:
+    """A setup that returned but whose model never became ready counts as a FAILED setup, so the
+    failure back-off (SETUP_RETRY_AFTER_FAILURE_S) applies, not the short one (critic review,
+    29 Nov: a sidecar that printed its port and then died was recorded as set up, and every video
+    turn started it again)."""
+    with _lock:
+        _setup['failed'] = True
+        _setup['started_at'] = time.time()
+    logger.warning(f"{TOOL}: setup failed: {why}; video turns are heard for "
+                   f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min")
+
+
+def _warm_when_ready(rtm, port, avatar_id) -> None:
+    """After a setup returned: wait for the model to finish loading (the sidecar's own /health
+    ``ready``).  Ready: the setup is done, and, when a video turn started it, one warm session runs
+    for that turn's avatar (avatarforcing_idle.warm_session), so the person's next video reply
+    starts warm.  Not ready within WARM_READY_WAIT_S, or a sidecar that stops answering: the setup
+    FAILED (_setup_did_not_finish).  Runs on its own daemon thread, never under _lock and never on
+    the single session worker, so a real reply is never queued behind it."""
+    from core.http_pool import pooled_get
+    port = port or rtm.get_tool_port(TOOL)
+    if not port:
+        _setup_did_not_finish("the face server reported no port")
+        return
+    deadline = time.monotonic() + WARM_READY_WAIT_S
+    refused = 0
+    said_failed = False
+    while time.monotonic() < deadline:
+        # The lifecycle restarts a crashed sidecar itself, possibly on a new port: follow it.
+        now_port = rtm.get_tool_port(TOOL) or port
+        if now_port != port:
+            port, refused = now_port, 0
+        try:
+            ready = (pooled_get(f'http://127.0.0.1:{port}/health', timeout=2).json() or {}).get('ready')
+            refused = 0
+        except Exception as e:
+            ready = False
+            # Only a REFUSED connection is a dead server: a read timeout is a load holding the
+            # GIL (unpickling, prepare_graphs) on a slow machine, not death (review of the fix).
+            if _refused(e):
+                refused += 1
+            logger.debug(f"{TOOL}: /health not read (refused {refused}): {e}")
+            if refused >= DEAD_AFTER_REFUSALS and not said_failed:
+                said_failed = True
+                _setup_did_not_finish(f"the face server on port {port} stopped before its model "
+                                      f"was ready")
+        if ready:
+            if said_failed:  # the lifecycle's restart came up after all
+                with _lock:
+                    _setup['failed'] = False
+            logger.info(f"{TOOL}: ready on port {port}; the next video turn has a face")
+            if avatar_id is not None:
+                from .avatarforcing_idle import warm_session
+                warm_session(avatar_id, port)
+            return
+        time.sleep(1.0)
+    if not said_failed:
+        _setup_did_not_finish(f"the model was not ready within {WARM_READY_WAIT_S:.0f} s "
+                              f"(port {port})")
+
+
+def _refused(error) -> bool:
+    """True for a connection the sidecar's port refused (nothing listens); False for a timeout."""
+    try:
+        import requests
+        if isinstance(error, requests.exceptions.Timeout):
+            return False
+        if isinstance(error, requests.exceptions.ConnectionError):
+            return True
+    except ImportError:
+        pass
+    return isinstance(error, ConnectionError)
+
+
+def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
     """Set the model up in the background for the video turns after this one: only where it
     can run (a GPU with room for it), and not again within SETUP_RETRY_S of the last attempt
     (SETUP_RETRY_AFTER_FAILURE_S after one that failed).  setup_tool_async joins a setup
-    already running.  Each way out logs why this turn is heard (``request_id`` names it)."""
+    already running.  Each way out logs why this turn is heard (``request_id`` names it).
+    ``avatar_id``: the face this turn asked for; once the setup succeeds and the model is ready,
+    one warm session is run for it (_warm_when_ready)."""
     now = time.time()
     with _lock:
         wait = SETUP_RETRY_AFTER_FAILURE_S if _setup['failed'] else SETUP_RETRY_S
@@ -184,7 +593,11 @@ def _start_setup(rtm, request_id=None) -> None:
             logger.warning(f"{TOOL}: setup failed; video turns are heard for "
                            f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: {(result or {}).get('error')}")
         else:
-            logger.info(f"{TOOL}: set up on port {result.get('port')}; the next video turn has a face")
+            # Up, not yet ready: the model loads in the background.  The setup counts only once
+            # /health says ready (_warm_when_ready); a server that dies first is a failed setup.
+            logger.info(f"{TOOL}: started on port {result.get('port')}; loading its model")
+            threading.Thread(target=_warm_when_ready, args=(rtm, result.get('port'), avatar_id),
+                             name='avatar-warm', daemon=True).start()
 
     _say(request_id, "not running; setting it up for the next video turns")
     future = rtm.setup_tool_async(TOOL)
@@ -202,7 +615,7 @@ def _not_a_video_turn(media_mode, audio_path, avatar_id) -> Optional[str]:
     return None
 
 
-def live_session(audio_path, avatar_id, media_mode, request_id=None) -> Optional[dict]:
+def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=None) -> Optional[dict]:
     """Start the live stream of one spoken reply: {'sid', 'frames', 'fps'}, or None.
 
     None, and the reply is heard as audio, unless all of these hold: a video turn
@@ -223,16 +636,28 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None) -> Optional
         return None
     port = rtm.get_tool_port(TOOL)
     if not port and not _can_run_here(rtm):
-        # nothing to set up here; no portrait lookup either
-        _say(request_id, f"not running, and it cannot run here now ({_room_report(rtm)})")
+        # nothing to set up here; no portrait lookup either.  With room the face runs beside a
+        # model it gives the GPU up to; short of room it never takes it from one (the catalog
+        # row's gpu_yields_to, the orchestrator's rule; owner 2026-11-29).
+        holder = _gpu_given_up_to()
+        _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
+             if holder else f"not running, and it cannot run here now ({_room_report(rtm)})")
+        if holder:
+            _tell_face_off(holder, user_id)
         return None
     face = _portrait(avatar_id)
     if not face:
         _say(request_id, f"avatar {avatar_id} has no portrait here")
         return None
     if not port:
-        _start_setup(rtm, request_id)
+        _start_setup(rtm, request_id, avatar_id)
         return None
+    _record_last_run(port)
+    try:  # a live reply takes the GPU from an idle clip being made (review hartos-17 I2)
+        from .avatarforcing_idle import cancel_idle
+        cancel_idle()
+    except Exception as e:
+        logger.debug(f"{TOOL}: idle clip not stopped: {e}")
     from core.http_pool import pooled_post_once
     try:
         # file: URLs -- the sidecar runs on this machine and reads them itself.
@@ -259,7 +684,80 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None) -> Optional
         get_model_lifecycle_manager().notify_access(TOOL)
     except Exception as e:
         logger.debug(f"{TOOL}: lifecycle access not marked: {e}")
-    return {'sid': s['sid'], 'frames': int(s.get('frames') or 0), 'fps': int(s.get('fps') or 25)}
+    frames, fps = int(s.get('frames') or 0), int(s.get('fps') or 25)
+    threading.Thread(target=_hold_while_streaming, args=(port, s['sid'], frames, fps),
+                     name='avatar-face-hold', daemon=True).start()
+    return {'sid': s['sid'], 'frames': frames, 'fps': fps}
+
+
+#: How long the in-use hold waits for a reply's viewer to start reading (the sidecar generates
+#: only for a reader); the same grace live_face_open gives a face that has not started yet.
+HOLD_START_GRACE_S = FACE_START_GRACE_S
+#: Never hold longer than this: the sidecar cuts any one session at its MAX_SESSION_S (300 s),
+#: and a reply's face can queue behind one other face (GPU_RUN) before its own.
+HOLD_MAX_S = 2 * 300.0 + HOLD_START_GRACE_S
+#: The speed a face's own generation is assumed to beat when nothing is measured here yet
+#: (a third of real time); a measured speed replaces it (vram_manager.mode_measurement).
+HOLD_FLOOR_RTF = 1 / 3
+
+
+def _measured_rtf() -> float:
+    """The face's slowest measured speed on this machine (vram_manager's kept runs, the gpu mode
+    a reply runs in), or HOLD_FLOOR_RTF when none is measured; never below a tenth of real time."""
+    try:
+        from .vram_manager import vram_manager
+        rtf = vram_manager.mode_measurement(TOOL, 'gpu')[1]
+    except Exception:
+        rtf = None
+    return max(0.1, rtf or HOLD_FLOOR_RTF)
+
+
+def _hold_while_streaming(port, sid, frames, fps) -> None:
+    """Hold the lifecycle's own in-use count (model_lifecycle.inference_guard) while this reply's
+    face is being made, so a swap or the headroom sweep never evicts the model mid-reply.
+    notify_access alone left the face WARM with no active work, and request_swap may evict that:
+    the stream then ends early and the rest of the spoken reply is lost (critic review, 29 Nov).
+
+    Only THIS session counts: the sidecar's /health names the session it is generating ('sid'),
+    and another reply's face or an idle clip running is a wait for ours, not ours (review of the
+    fix: a shared 'running' let go too early on back-to-back replies).  The hold ends when the
+    sidecar keeps the finished face (<sid>.mp4), when ours stops running, when no viewer starts
+    within HOLD_START_GRACE_S of the sidecar being free, when ours runs twice as long as the
+    measured speed allows, or at HOLD_MAX_S, so a lost viewer never pins the model."""
+    try:
+        from .model_lifecycle import get_model_lifecycle_manager
+        from core.http_pool import pooled_get
+        guard = get_model_lifecycle_manager().inference_guard(TOOL)
+    except Exception as e:
+        logger.debug(f"{TOOL}: in-use hold not taken for {sid}: {e}")
+        return
+    seconds = (frames / fps) if frames and fps else 0.0
+    own_bound = 2 * seconds / _measured_rtf() + HOLD_START_GRACE_S
+    t0 = time.monotonic()
+    waited_from = t0  # the start grace runs only while the sidecar is free
+    ours_from = None
+    kept = face_output_dir() / f'{sid}.mp4'
+    with guard:
+        while time.monotonic() - t0 < HOLD_MAX_S:
+            if kept.is_file():
+                return
+            try:
+                h = pooled_get(f'http://127.0.0.1:{port}/health', timeout=2).json() or {}
+            except Exception:
+                return  # the sidecar is gone: nothing left to hold for
+            now = time.monotonic()
+            running = bool(h.get('running'))
+            if running and h.get('sid') == sid:
+                ours_from = ours_from or now
+                if now - ours_from > own_bound:
+                    return  # far slower than this machine measured: never pin the model
+            elif ours_from is not None:
+                return  # ours ran and ended (its kept file lands a moment later)
+            elif running:
+                waited_from = now  # another face holds the sidecar: ours waits its turn
+            elif now - waited_from > HOLD_START_GRACE_S:
+                return  # no viewer came for it
+            time.sleep(0.5)
 
 
 def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id=None,
@@ -283,7 +781,7 @@ def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id
         logger.info(f"{TOOL}: request {rid} heard, not seen: the sidecar did not answer a moment "
                     f"ago ({_backoff['until'] - time.time():.0f} s of back-off left)")
         return False
-    future = _worker.submit(live_session, audio_path, avatar_id, media_mode, rid)
+    future = _worker.submit(live_session, audio_path, avatar_id, media_mode, rid, user_id)
     try:
         session = future.result(timeout=SESSION_BUDGET_S)
     except FutureTimeout:
@@ -299,15 +797,13 @@ def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id
         return False
     if not session:
         return False
-    with _lock:
-        _owners[session['sid']] = None if user_id is None else str(user_id)
-        while len(_owners) > OWNERS_KEPT:
-            _owners.popitem(last=False)
+    _remember_owner(session['sid'], user_id, rid)
     path = STREAM_PATH.format(sid=session['sid'])
-    payload['generated_video_url'] = f"{(page_base or '').rstrip('/')}{path}"
+    page_url, phone_url = face_links(path, page_base=page_base, phone_base=phone_base)
+    payload['generated_video_url'] = page_url
     payload['video_seconds'] = round(session['frames'] / max(1, session['fps']), 2)
     link = payload.get('video_link')
     if isinstance(link, dict):
-        link['video'] = f"{(phone_base or '').rstrip('/')}{path}"
+        link['video'] = phone_url
         link['stream'] = 'live'
     return True

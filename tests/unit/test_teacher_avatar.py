@@ -45,6 +45,12 @@ def _fake_db(image=None, voice=None, image_exc=None, voice_exc=None):
     return fake, calls
 
 
+@pytest.fixture(autouse=True)
+def _fresh_lookups(monkeypatch):
+    """lookup_avatar remembers default-path answers (rv_face2 B): each test starts with none."""
+    monkeypatch.setattr(ta, '_lookups', {})
+
+
 # ── avatar_id_from ────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('value, expected', [
@@ -210,7 +216,7 @@ def _posted_body(db_fake, realtime):
         posted['url'] = url
         posted['body'] = json.loads(data)
     with patch.object(ta, 'pooled_get', db_fake), \
-            patch('core.agent_tools.pooled_post', fake_post), \
+            patch('core.http_pool.pooled_post_once', fake_post), \
             patch('core.config_cache.get_db_url', return_value=DB):
         generate(text='hello there', avatar_id=5, realtime=realtime)
     assert posted['url'] == f'{DB}/video_generate_save'
@@ -269,3 +275,69 @@ def test_a_reply_voice_comes_only_from_its_avatar():
     must not come back."""
     hie = Path(ta.__file__).resolve().parents[1] / 'hart_intelligence_entry.py'
     assert 'agent_voice' not in hie.read_text(encoding='utf-8')
+
+
+# ── lookup_avatars: a listing's portraits within a time budget ────────────
+# Review rv_36c0 F1 on 3628e3fcb: GET /prompts looked up each face agent's
+# portrait in the request, one after another, and an avatar central does not
+# answer costs up to DEFAULT_TIMEOUT (3 s connect, 15 s read), again every
+# LOOKUP_MISS_TTL_S.  A listing now asks each distinct avatar once, all at the
+# same time, through lookup_avatar (so its cache is the one cache), and waits
+# no longer than the budget.
+
+def test_a_listing_asks_each_distinct_avatar_once_and_all_at_the_same_time(monkeypatch):
+    import threading
+    both_running = threading.Barrier(2, timeout=2)   # only passed if the two lookups overlap
+    asked = []
+    lock = threading.Lock()
+
+    def lookup(aid, *a, **k):
+        with lock:
+            asked.append(aid)
+        both_running.wait()
+        return {'image_url': f'/uploads/avatars/{aid}.jpg'}
+
+    monkeypatch.setattr(ta, 'lookup_avatar', lookup)
+    got = ta.lookup_avatars([7, '7', 9, 7, None, 'x', 0], budget_s=5)
+    assert sorted(asked) == [7, 9]
+    assert got == {7: {'image_url': '/uploads/avatars/7.jpg'},
+                   9: {'image_url': '/uploads/avatars/9.jpg'}}
+
+
+def test_an_avatar_not_back_within_the_budget_is_left_out_and_lands_in_the_cache(monkeypatch):
+    import threading
+    release = threading.Event()
+    calls = []
+
+    def fake(url, *args, **kwargs):
+        calls.append(url)
+        if url.endswith('/get_image_by_id/9'):
+            release.wait(5)                      # central is slow for this one
+        return _Resp({'image_url': url.rsplit('/', 1)[-1] + '.jpg', 'voice_id': None})
+
+    monkeypatch.setattr(ta, 'pooled_get', fake)
+    monkeypatch.setattr('core.config_cache.get_db_url', lambda: DB)
+    monkeypatch.setattr('core.config_cache.get_central_db_url', lambda: DB)
+    try:
+        got = ta.lookup_avatars([7, 9], budget_s=0.3)
+        assert set(got) == {7}                    # 9 is not waited for
+        assert got[7]['image_url'] == '7.jpg'
+    finally:
+        release.set()
+    # The slow lookup finishes on the pool and fills lookup_avatar's cache, so
+    # the next listing has it without asking any store.
+    for _ in range(100):
+        if any(k[0] == 9 for k in ta._lookups):
+            break
+        threading.Event().wait(0.05)
+    asked_before = len(calls)
+    again = ta.lookup_avatars([9], budget_s=0.3)
+    assert again[9]['image_url'] == '9.jpg'
+    assert len(calls) == asked_before
+
+
+def test_a_listing_with_no_avatar_asks_nothing(monkeypatch):
+    monkeypatch.setattr(ta, 'lookup_avatar',
+                        lambda *a, **k: pytest.fail('no avatar id: no lookup'))
+    assert ta.lookup_avatars([None, '', 'x', 0, True]) == {}
+    assert ta.lookup_avatars([]) == {}

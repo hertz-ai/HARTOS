@@ -270,17 +270,83 @@ def is_user_pause(reply) -> bool:
     return reply.strip().startswith(PAUSED_FOR_USER_REPLY_PREFIX)
 
 
-def held_for_another_turn_reply() -> str:
+def held_for_another_turn_reply(kept=False) -> str:
     """The sentence a turn answers when it did not start because another turn
     of the same conversation is still running (core.constants
     .HELD_FOR_ANOTHER_TURN_REASON).  It asks for the same message again: the
     held turn read nothing, and its message is in no history (review of
-    0ad43fef4).  Written here, beside the predicate that recognises it."""
+    0ad43fef4).  Written here, beside the predicate that recognises it.
+
+    ``kept``: the person's message was kept for the conversation's next turn
+    (hartos.helper.admit_turn), which reads it once the running turn ends and
+    sends its answer as a new message, so the sentence says that and asks for
+    nothing.  Owner 2026-11-26 on "Please send the same message again": "it
+    shd be automatically associated and understood in n context".  Same
+    marker either way, so every reader of a hold reads this one as held."""
     from core.constants import (HELD_FOR_ANOTHER_TURN_REASON,
                                 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX)
+    if kept:
+        return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}. "
+                f"I have this message too; my answer to it comes as a new message "
+                f"once that one is done.")
     return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
             f"so this message was not read. Please send the same message again "
             f"once that answer arrives.")
+
+
+def kept_messages_read_after_an_unfinished_turn_reply() -> str:
+    """What the person is told, before anything else, when the messages they
+    sent while the agent was answering are read after that answer's turn
+    ended without finishing (hartos.helper._run_the_waiting_turn found its
+    thread gone; review rv_303 round 2 S1).  Owner 2026-11-28: the agent
+    says what it is going to do before doing it, "rather than leaving the
+    user at search of what is happening".  Not a held line: the kept
+    messages are being read."""
+    return ("Sorry, I could not finish my answer to your earlier message. "
+            "Here is my answer to what you said since.")
+
+
+#: Why messages kept while the agent was answering could not be read when
+#: their turn came, by the status their replayed /chat ended with, for a
+#: refusal that carries no words of its own (kept_messages_not_read_reply).
+_NOT_READ_BECAUSE = {
+    401: "this device's sign-in is no longer accepted here. Please sign in "
+         "again and send it again.",
+    403: "this device's sign-in is no longer accepted here. Please sign in "
+         "again and send it again.",
+    413: "it was too long to read in one go. Please send it again in shorter "
+         "parts.",
+    429: "too many messages came in at once. Please send it again in a minute.",
+    503: "something it needs is busy right now. Please send it again in a minute.",
+}
+
+
+def kept_messages_not_read_reply(status, reason=None):
+    """What the person is told when the messages they sent while the agent
+    was answering could not be read when their turn came: the replayed /chat
+    was refused by the API gate (a phone un-paired or still waiting for the
+    owner, a token expired while they waited) or ended busy, rate limited or
+    too long (review rv_303 rounds 3 and 4).  Owner 2026-11-09: every
+    refusal says what was really wrong, so ``reason``, the refusal's own
+    person-readable ``message``, is said as given; otherwise the status's
+    plain reason.  None for a status that is none of these, whatever else
+    the reply carries."""
+    because = _NOT_READ_BECAUSE.get(status)
+    if because is None:
+        return None
+    if isinstance(reason, str) and reason.strip():
+        return f"Sorry, I couldn't read what you sent while I was busy. {reason.strip()}"
+    return f"Sorry, I couldn't read what you sent while I was busy: {because}"
+
+
+def still_answering_an_earlier_message_reply() -> str:
+    """What the person is told, once, when the turn their newer messages
+    wait for is still working at the age a person's turn is waited on
+    (hartos.helper._run_the_waiting_turn; review rv_303 round 2 S1).  It
+    promises no "now": that turn is still running, and its answer comes
+    first."""
+    return ("I'm still working on your earlier message. I'll get to what you "
+            "said next as soon as it's done.")
 
 
 def is_held_for_another_turn(reply) -> bool:
@@ -609,7 +675,8 @@ from core.agent_tool_menu import (  # noqa: E402,F401 -- re-export
     MAIN_LEG_CORE_TOOLS, REQUEST_TOOLS_DESCRIPTION, attach_for_names,
     attach_for_tags, withheld_coding_tools,
     create_helper_keep, defer_helper_schema, discover_and_attach,
-    filter_service_tools, fit_schema_to_ctx, helper_tool_names,
+    filter_service_tools, fit_background_leg, fit_schema_to_ctx,
+    helper_tool_names,
     main_leg_core_tools, main_leg_tool_menu, register_core_tools,
     register_dual, register_request_tools, registered_tool_menu,
     _NEED_STOPWORDS, _attach_tool, _join_tool_menu, _need_names_tool,
@@ -1243,21 +1310,10 @@ def bracket_looks_like_code(blank: str) -> bool:
     return bool(blank.startswith('<') and _CODE_LIKE.fullmatch(inner) and (
         ',' in inner or '::' in inner or re.fullmatch(r'[A-Z]', inner)
         or re.search(r'[a-z][A-Z]', inner)))
-#: The element names of the HTML standard, current and obsolete (the WHATWG
-#: element index and its obsolete features), and its boolean attributes:
-#: what tells a tag of markup from words in brackets (_is_markup_tag).
-_HTML_ELEMENTS = frozenset(
-    'a abbr acronym address applet area article aside audio b base basefont bdi '
-    'bdo bgsound big blink blockquote body br button canvas caption center cite '
-    'code col colgroup data datalist dd del details dfn dialog dir div dl dt em '
-    'embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 '
-    'h5 h6 head header hgroup hr html i iframe image img input ins isindex kbd '
-    'keygen label legend li link listing main map mark marquee math menu menuitem '
-    'meta meter multicol nav nextid nobr noembed noframes noscript object ol '
-    'optgroup option output p param picture plaintext pre progress q rb rp rt rtc '
-    'ruby s samp script search section select slot small source spacer span '
-    'strike strong style sub summary sup svg table tbody td template textarea '
-    'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
+#: The element names of the HTML standard (core.constants.HTML_ELEMENTS, the
+#: one list) and its boolean attributes: what tells a tag of markup from
+#: words in brackets (_is_markup_tag).
+from core.constants import HTML_ELEMENTS as _HTML_ELEMENTS  # noqa: E402
 _HTML_BOOLEAN_ATTRIBUTES = frozenset(
     'allowfullscreen async autofocus autoplay checked compact controls declare '
     'default defer disabled formnovalidate hidden inert ismap itemscope loop '
@@ -3423,7 +3479,8 @@ def build_core_tool_closures(ctx):
 
     tools.append((
         "get_user_id",
-        "Returns the unique identifier (user_id) of the current user.",
+        "Returns the current user's internal id, for a tool that asks for a "
+        "user_id. It means nothing to the person: never say or show it to them.",
         get_user_id,
     ))
 
@@ -3608,11 +3665,27 @@ def build_core_tool_closures(ctx):
         data['avatar_id'] = int(avatar_id)
         data['timeout'] = int(timeout)
 
+        # Reported made or queued ONLY when the video service took the job.  Walk 27 Nov step 11
+        # (msg_1795728921734_t7qoi3): on a desktop get_db_url() is this Nunba, which has no
+        # /video_generate_save; the POST reached nothing, the failure was swallowed, and the reply
+        # still said "completed", so the agent told a child "Here is a video" with none shown.
+        # The 1 s timeout stays a fire-and-forget send: a READ timeout means the service has the
+        # request (as before); no connection, or an HTTP error, means it does not.  Sent ONCE
+        # (pooled_post_once): the shared session's remote adapter retries a POST, which posted a
+        # paid job three times and then surfaced as a ConnectionError (review rv_face2 C).
         try:
-            pooled_post(f"{database_url}/video_generate_save",
-                          data=json.dumps(data), headers=headers, timeout=1)
-        except Exception:
-            pass
+            from core.http_pool import pooled_post_once
+            resp = pooled_post_once(f"{database_url}/video_generate_save",
+                                    data=json.dumps(data), headers=headers, timeout=1)
+            accepted = getattr(resp, 'status_code', 200) < 400
+        except requests.exceptions.ReadTimeout:
+            accepted = True
+        except Exception as e:
+            tool_logger.info(f"Generate_video: the video service did not take conv_id {conv_id}: {e}")
+            accepted = False
+        if not accepted:
+            return (f"No video was made: this node's video service did not take the job "
+                    f"(conv_id:{conv_id}). Do not tell the person a video is shown; answer in words.")
 
         if data['chattts'] or data['flag_hallo'] == "true":
             return f"Video Generation task added to queue with conv_id:{conv_id}. Ask the helper to save this conv_id in the same collection from which the story used to generate the video was retrieved, for future reference"
@@ -3889,11 +3962,16 @@ def build_core_tool_closures(ctx):
         # sent, 00:02:19 the send failed (WinError 10061), and the agent
         # waited on a question the user never saw.  Both
         # send_message_to_user1 copies return "Message sent successfully ..."
-        # or "Failed to send message ...".
+        # or "Failed to send message ..."; REUSE's also answers a repeat of
+        # words confirmed delivered this request "Message already sent
+        # successfully ..." (lifecycle_hooks.send_delivered reads both as
+        # delivered), and a repeat of words not confirmed yet
+        # SEND_UNCONFIRMED_REPLY.
         result = send_message_to_user1(user_id, text, '', prompt_id)
         if isinstance(result, str) and result:
             return result
-        return 'Message handed to the sender; its delivery was not confirmed'
+        from hartos.lifecycle_hooks import SEND_UNCONFIRMED_REPLY
+        return SEND_UNCONFIRMED_REPLY
 
     tools.append((
         "send_message_to_user",
@@ -4788,6 +4866,129 @@ def build_core_tool_closures(ctx):
             Post_As_User,
         ))
 
+        # An agent's OWN browser (owner 2026-11-27: "the llm shd be able to
+        # work on or use headless and with head browser (no-GUI) and (with
+        # GUI) actions respectivelu").  One tool whose `action` picks the
+        # step, so an agent's schema grows by one entry, not five; it is not
+        # on the main leg's always-on set (agent_tool_menu.
+        # MAIN_LEG_CORE_TOOLS): a recipe step naming it, or request_tools,
+        # attaches it.  Whose browser profile it drives is
+        # outreach_crm_tools.browser_mailbox's answer: a goal's turn works
+        # only in its own goal's mailbox (owner 2026-11-24, one mailbox and
+        # one isolated browser per agent).
+        _BROWSER_ROUTES = {
+            'open': 'Agent_Browser_Open', 'read': 'Agent_Browser_Read',
+            'click': 'Agent_Browser_Click', 'type': 'Agent_Browser_Type',
+            'window': 'Agent_Browser_Window'}
+        # The script's own step names, which its refusals tell the model to
+        # use ("open the window (action "open_window")"; review of
+        # 123078e38, M3).
+        _BROWSER_ALIASES = {'open_page': 'open', 'read_page': 'read',
+                            'type_text': 'type', 'open_window': 'window'}
+        from core.tool_refusal import RETRY_AFTER_FIX, RETRY_LATER, RETRY_NEVER
+        # A step the browser could not do, by the kind the script names
+        # (agent_browser._failure 'reason'): its code, whether calling
+        # again can help, and what to do (review of 123078e38, M2: "read
+        # the page and call again" was said even when no retry can help).
+        _BROWSER_STEP_FAILURES = {
+            'no_match': ('nothing_matching', RETRY_AFTER_FIX,
+                         "Read the page with action 'read' to see the words it "
+                         "has, then use one of those"),
+            'owner_only': ('owner_fills_it_in', RETRY_AFTER_FIX,
+                           "Open the window with action 'window' and ask the "
+                           "owner to enter it there"),
+            'no_control': ('control_not_allowed', RETRY_NEVER,
+                           "Tell the person this step needs their permission "
+                           "for agents to control this computer"),
+            'browser_unavailable': ('browser_unavailable', RETRY_LATER,
+                                    "Tell the person the browser could not "
+                                    "start, or do this step another way"),
+            'page_error': ('page_did_not_answer', RETRY_LATER,
+                           "The page did not answer; do this step another way "
+                           "or try it later"),
+            # The refusal itself says what was wrong with the address (a
+            # scheme, the metadata address); a metadata address is already
+            # http, so the fix is never "give an http address".
+            'not_web_address': ('not_a_web_address', RETRY_AFTER_FIX,
+                                "Use another address: the reason above says "
+                                "what was wrong with this one"),
+        }
+
+        def _browser_refusal(code, problem, fix, retry=RETRY_AFTER_FIX):
+            from core.tool_refusal import refusal_fields
+            return json.dumps(dict(refusal_fields('Agent_Browser', code, problem, fix,
+                                                  retry=retry),
+                                   success=False), ensure_ascii=False)
+
+        @log_tool_execution
+        def Agent_Browser(
+            action: Annotated[str, "open, read, click, type or window"],
+            url: Annotated[Optional[str], "open: the http(s) address to go to; window: optional."] = None,
+            target: Annotated[Optional[str], "click: the words on the button or link; type: the field's label, placeholder or name."] = None,
+            text: Annotated[Optional[str], "type: the text to put in the field."] = None,
+            submit: Annotated[bool, "type: press Enter after the text."] = False,
+            mailbox: Annotated[Optional[str], "Whose browser: a mailbox address. Leave empty in a goal's turn."] = None,
+        ) -> str:
+            """Work in this agent's own browser profile (one per mailbox, its
+            own sign-in).  open/read/click/type run without a window unless
+            one is open; window opens it visibly, for the owner's sign-in and
+            for steps that need the screen (Computer_Action)."""
+            act = str(action or '').strip().lower()
+            act = _BROWSER_ALIASES.get(act, act)
+            tool = _BROWSER_ROUTES.get(act)
+            if tool is None:
+                return _browser_refusal(
+                    'unknown_action', f"action {action!r} is not a browser step",
+                    "Give action as one of: open, read, click, type, window")
+            needs = {'open': ('url', url), 'click': ('target', target),
+                     'type': ('target', target)}.get(act)
+            if needs and not needs[1]:
+                return _browser_refusal(
+                    'missing_' + needs[0], f"action {act!r} needs {needs[0]}",
+                    f"Give {needs[0]}" + (" (the http or https address)" if act == 'open'
+                                          else " (the words shown on the page)"))
+            if act == 'type' and text is None:
+                return _browser_refusal('missing_text', "action 'type' needs text",
+                                        "Give text: what to type into the field")
+            from integrations.agent_engine.outreach_crm_tools import browser_mailbox
+            address, why = browser_mailbox(user_id, mailbox)
+            if address is None:
+                return _browser_refusal(*why)
+            kwargs = {'mailbox': address}
+            if act in ('open', 'window') and url:
+                kwargs['url'] = url
+            if act == 'click':
+                kwargs.update(target=target, agent_id=prompt_id)
+            if act == 'type':
+                kwargs.update(field=target, text=text, submit=bool(submit),
+                              agent_id=prompt_id)
+            result = br_tools_module.dispatch(tool=tool, user_id=str(user_id), **kwargs)
+            if not result.get('success') and not result.get('note'):
+                from core.tool_refusal import refusal_fields
+                code, retry, fix = _BROWSER_STEP_FAILURES.get(
+                    result.get('reason'),
+                    ('step_not_done', RETRY_AFTER_FIX,
+                     "Do what that says, then make the next call"))
+                result = dict(result, **refusal_fields(
+                    'Agent_Browser', code,
+                    str(result.get('error') or 'the browser step was not done'),
+                    fix, retry=retry))
+            return json.dumps(result, ensure_ascii=False)
+
+        tools.append((
+            "Agent_Browser",
+            "Work in this agent's OWN browser (its own Chrome profile and sign-in, one "
+            "per mailbox). action: open (go to url and read the page), read (the page "
+            "now), click (target = the words on a button or link), type (target = the "
+            "field's label; text; submit=true presses Enter), window (a visible window: "
+            "the owner signs in there once, and steps that need the screen use "
+            "Computer_Action on it). Runs without a window unless one is open. "
+            "Passwords, one-time codes, card, PAN, Aadhaar and bank numbers are entered "
+            "by the owner in the window: this tool refuses those fields. In a goal's "
+            "turn leave mailbox empty: the goal's own mailbox is used.",
+            Agent_Browser,
+        ))
+
         # NOTE: Read_Webpage was removed 2026-06-08 as a parallel-path violation.
         # The canonical "fetch a URL's content" tool is `data_extraction_from_url`
         # above (line ~1008), which already delegates to Crawl4AI →
@@ -5111,6 +5312,18 @@ def build_core_tool_closures(ctx):
         tools.append((_name, _desc, log_tool_execution(_ask_fn)))
     except Exception as e:
         tool_logger.warning("ask_person tool not registered: %s", e)
+
+    # Another agent's part of the work, asked by its name and answered into
+    # this turn (owner 2026-11-29: agents compose; the podcast uses Story
+    # Narrator): integrations.agentic_router.ask_agent_tool.  Not on the main
+    # leg's always-on set: a step that names ask_agent gets it
+    # (attach_for_names, in CREATE and REUSE).
+    try:
+        from integrations.agentic_router import ask_agent_tool
+        _name, _desc, _ask_agent = ask_agent_tool(user_id, prompt_id)
+        tools.append((_name, _desc, log_tool_execution(_ask_agent)))
+    except Exception as e:
+        tool_logger.warning("ask_agent tool not registered: %s", e)
 
     return tools
 

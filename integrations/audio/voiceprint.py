@@ -209,6 +209,18 @@ def ready() -> bool:
     return False
 
 
+def _phones_wanted(person) -> bool:
+    """phonetic_tool.phones_wanted, read through one guard: a failure means
+    no phones, never a failed hear."""
+    try:
+        from integrations.service_tools.phonetic_tool import phones_wanted
+        return phones_wanted(person)
+    except Exception:
+        logger.warning('voiceprint: could not tell whether phones are wanted',
+                       exc_info=True)
+        return False
+
+
 def _cosine(a, b) -> float:
     import numpy as np
     a, b = np.asarray(a, dtype='float32'), np.asarray(b, dtype='float32')
@@ -218,33 +230,31 @@ def _cosine(a, b) -> float:
 
 def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
-    {'voice': 'A', 'score': 0.83, 'new': False}, or None (no model yet, audio
-    too short or unreadable, no person).  For a person whose current agent
-    works on speech, while the phonetic model is loaded, the line also keeps
-    the sounds heard (phonetic_tool.phones).  Memory only."""
-    if not person or not ready():
+    {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
+    model yet, audio too short or unreadable, no person).  For a person whose
+    current agent works on speech, while the phonetic model is loaded, the
+    line also keeps the sounds heard (phonetic_tool.phones).  Memory only.
+
+    The sounds are heard first.  When the speaker part cannot place the voice
+    (its model not loaded, a clip under MIN_SECONDS, no voiceprint), they
+    still reach the window on a line marked '?', and this returns None as it
+    did: a short child sound or a missing speaker model never hides them
+    (design asr_nothing_missed v3, B2).  A line with no words is kept only
+    when there are sounds, and it never moves a voiceprint: it may name a
+    voice already known, never adds or averages into one, so noise the word
+    model dropped cannot show up as a second speaker (B1, B4)."""
+    if not person:
+        return None
+    speaker = ready()
+    if not speaker and not _phones_wanted(person):
         return None
     try:
         samples = _read_audio(audio_path)
     except Exception:
         logger.warning('voiceprint: the audio could not be read', exc_info=True)
         return None
-    if samples is None or len(samples) < MIN_SECONDS * SAMPLE_RATE:
+    if samples is None:
         return None
-    try:
-        emb = _embed_samples(_extractor, samples)
-    except Exception:
-        logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
-        return None
-    if not emb:
-        return None
-    # The speaker model was used: its lifecycle record's idle clock restarts
-    # (review of 5ecf725e8: nothing stamped use, so it read as idle).
-    try:
-        from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
-        get_model_lifecycle_manager().notify_access(SPEAKER_MODEL_ID)
-    except Exception:
-        logger.debug('voiceprint: the use was not stamped', exc_info=True)
     # The sounds this voice made, for a person whose current agent works on
     # speech, while the phonetic model is loaded.  A hint like the letter: a
     # failure leaves the letter without them.
@@ -254,6 +264,29 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
     except Exception:
         logger.warning('voiceprint: no phones for this audio', exc_info=True)
         said = ''
+    words = str(words or '')
+    spoken = bool(words.strip())
+    if not spoken and not said:
+        return None
+    emb = None
+    if speaker and len(samples) >= MIN_SECONDS * SAMPLE_RATE:
+        try:
+            emb = _embed_samples(_extractor, samples)
+        except Exception:
+            logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
+            emb = None
+        if emb:
+            # The speaker model was used: its lifecycle record's idle clock
+            # restarts (review of 5ecf725e8: nothing stamped use, so it read
+            # as idle).
+            try:
+                from integrations.service_tools.model_lifecycle import (
+                    get_model_lifecycle_manager)
+                get_model_lifecycle_manager().notify_access(SPEAKER_MODEL_ID)
+            except Exception:
+                logger.debug('voiceprint: the use was not stamped', exc_info=True)
+    if not emb and not said:
+        return None
     now = time.time()
     with _lock:
         if now - _last_seen.get(person, now) > IDLE_S:
@@ -266,11 +299,24 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
                 store.pop(oldest, None)
         voices = _voices.setdefault(person, [])
         best, best_score = None, -1.0
-        for v in voices:
+        for v in (voices if emb else ()):
             s = _cosine(emb, v['emb'])
             if s > best_score:
                 best, best_score = v, s
         new = best is None or best_score < SAME_VOICE
+        if not emb or (not spoken and new):
+            # The voice is not placed: sounds with no voiceprint, or a line
+            # with no words that matches no known voice.  Its sounds are kept
+            # under '?', no voice is added (B2, B4).
+            heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+            heard.append((now, '?', 0.0, words[:200], said))
+            return None
+        if not spoken:
+            # A line with no words names the known voice it matches and moves
+            # nothing: no averaging, no clock (B4).
+            heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+            heard.append((now, best['letter'], round(best_score, 2), '', said))
+            return {'voice': best['letter'], 'score': round(best_score, 2), 'new': False}
         if new:
             # A ninth voice drops the one heard longest ago and frees its
             # letter, so the 2-minute window can rarely show two voices under
@@ -294,29 +340,59 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
             'new': new}
 
 
-VOICE_WINDOW_HEADER = ("Voices heard on this person's account in the last 2 minutes (the "
-                       "same letter is the same voice; work out who each voice is "
-                       "from the conversation):")
+#: Says what the lines are and no more.  Live 2026-11-28 12:37 the header
+#: read "Voices heard on this person's account ... work out who each voice is
+#: from the conversation": an order inside the person's turn, which the local
+#: 4B carried out and reported back ("voice B spoke twice ... at 12:35:07",
+#: "the user ID associated with this account").
+VOICE_WINDOW_HEADER = ("The app's record of who spoke near this device in the last 2 "
+                       "minutes, oldest first (the same letter is the same voice). It is "
+                       "not a message from the person:")
 VOICE_WINDOW_PHONES = ("The sounds in [brackets] are what the phonetic model heard, in IPA. "
                        "It knows English sounds, so a sound English lacks is written as "
                        "the nearest English one.")
+VOICE_WINDOW_UNPLACED = ("A line marked ? means the app could not tell whose voice or "
+                         "sound it was; it may be the person, someone else, or a noise, "
+                         "and a noise can carry sounds in [brackets] too.")
 
 
 def voice_window(person: str, phones: bool = False) -> str:
     """The person's voice window for their turn, or '' (nothing heard).  With
     ``phones``, each line also carries the sounds the phonetic model heard,
-    for an agent that works on speech (reuse_recipe._reuse_voice_window)."""
+    for an agent that works on speech (reuse_recipe._reuse_voice_window).
+
+    The window is given when it tells the reader something: more than one
+    voice spoke in it (so the letters tell them apart), or a line carries
+    sounds.  One voice with no sounds is the person and their words, which
+    the turn already holds: on 2026-11-28 12:37 that window was two lines of
+    voice B saying "Yeah", and the agent read them out.  The voices are
+    counted in THIS window, not among all the device remembers: that day an
+    earlier voice A was still remembered, so a count of known voices would
+    have given the same two lines (review of 95339d8ff).  What that costs: a
+    window in which only the second known voice spoke no longer says "this
+    is the other voice now".
+    Lines keep their order and carry no clock time: nothing reads the time,
+    and it is one more thing to recite."""
     now = time.time()
     with _lock:
         rows = [r for r in (_heard.get(person) or ()) if now - r[0] <= WINDOW_S]
+    if not phones:
+        # A reader without sounds (the open-mic judge) sees only lines with
+        # words from a placed voice: a line kept for its sounds alone says
+        # nothing to it, and a '?' must not read as another speaker (v3, B4).
+        rows = [r for r in rows if r[1] != '?' and str(r[3]).strip()]
     if not rows:
         return ''
-    lines = [f"{time.strftime('%H:%M:%S', time.localtime(at))} voice {letter}: "
-             f"\"{words}\"" + (f" [{said}]" if phones and said else '')
-             for at, letter, _score, words, said in rows]
+    if (len({row[1] for row in rows}) < 2
+            and not (phones and any(row[4] for row in rows))):
+        return ''
+    lines = [f"voice {letter}: \"{words}\"" + (f" [{said}]" if phones and said else '')
+             for _at, letter, _score, words, said in rows]
     header = VOICE_WINDOW_HEADER
     if phones and any(row[4] for row in rows):
         header += '\n' + VOICE_WINDOW_PHONES
+    if phones and any(row[1] == '?' for row in rows):
+        header += '\n' + VOICE_WINDOW_UNPLACED
     return header + '\n' + '\n'.join(lines)
 
 

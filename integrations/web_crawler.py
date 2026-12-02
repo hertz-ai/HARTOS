@@ -143,10 +143,14 @@ def _check_available() -> bool:
 
 
 def _crawl4ai_importable() -> bool:
+    """Any error counts as no: a crawl4ai whose dependency is the wrong
+    version raises AttributeError or RuntimeError on import, and that must
+    not break the crawl that asked.  The setup says why
+    (runtime_manager._pip_import_error)."""
     try:
         import crawl4ai  # noqa: F401
         return True
-    except ImportError:
+    except Exception:
         return False
 
 
@@ -713,6 +717,95 @@ def _page_text(html: str, page_url: str) -> str:
     return ' '.join(c for c in chunks if c)
 
 
+#: Characters kept from each feed item's summary, its markup dropped.
+_FEED_SUMMARY_CHARS = 120
+
+
+_CLOSE_TAG_OR_ENTITY = re.compile(r'</[A-Za-z][\w-]*\s*>|&#?\w+;')
+_TAG_NAME = re.compile(r'</?(\w+)')
+_ENTITY_NAME = re.compile(r'&(\w+);')
+#: HTML elements whose content is not words a title shows.
+_NOT_TITLE_MARKUP = frozenset(('script', 'style'))
+
+
+def _looks_like_html(text: str) -> bool:
+    """Whether a feed title is HTML, feedparser's whole test: it has a
+    closing tag or an entity reference, every tag names an HTML element
+    (core.constants.HTML_ELEMENTS) other than script and style, and every
+    named entity is an HTML one.  The first part alone (rv_feed1 on
+    c2781d728) read "impl<T> Foo for Bar</T>" as markup and dropped "<T>",
+    and "Q&A; session" lost its ';'."""
+    from html.entities import name2codepoint
+    from core.constants import HTML_ELEMENTS
+    if not _CLOSE_TAG_OR_ENTITY.search(text):
+        return False
+    if any(name.lower() not in HTML_ELEMENTS or name.lower() in _NOT_TITLE_MARKUP
+           for name in _TAG_NAME.findall(text)):
+        return False
+    return all(name in name2codepoint for name in _ENTITY_NAME.findall(text))
+
+
+def _plain(markup: str) -> str:
+    """The words of a piece of feed HTML, one line.  Inline tags keep a word
+    whole and block tags part words, as on a page (_keep_words_apart):
+    get_text(' ') read "C<sub>2</sub>H<sub>4</sub>" as "C 2 H 4" (rv_feed1
+    on 06d464676)."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(markup or '', 'html.parser')
+    _keep_words_apart(soup)
+    return ' '.join(soup.get_text().split())
+
+
+def _feed_title(title: str) -> str:
+    """A feed's or an item's title, one line.  RSS titles are plain text by
+    the spec: read as markup every time, a programming feed's
+    "std::vector<int>" lost "<int>" and "Use the <div> tag" lost "<div>"
+    (rv_feed1 on 06d464676).  So a title is read as markup only when it
+    looks like HTML (_looks_like_html)."""
+    if _looks_like_html(title or ''):
+        return _plain(title)
+    return ' '.join((title or '').split())
+
+
+def _feed_items_text(body: str, url: str, cut: bool = False):
+    """``(text, item_count)`` when ``body`` is an RSS, Atom or JSON feed
+    (integrations.social.feed_import.read_feed, the one feed reader), else
+    None, and the body is read as a page.  ``cut``: the body stopped at the
+    read limit, so the feed is longer than its items here, and the first
+    line says so; so it does when the reader stopped at a break in the
+    feed's XML (metadata.stopped_early).
+
+    One line per item, in the feed's order: its title (markup dropped),
+    date and link; then up to _FEED_SUMMARY_CHARS characters of its
+    summary as plain words.  Read as page text, a feed is mostly
+    its items' HTML bodies, and the first few thousand characters the agent
+    keeps hold one or two stories.  News Channel demo, 28 Nov 2026: The
+    Verge's feed was 412,067 characters of page text, the model received
+    3,027 of them (one story) and made up two more with links that do not
+    exist."""
+    from integrations.social.feed_import import read_feed
+    feed = read_feed(body, url)
+    if feed is None:
+        return None
+    metadata, items = feed
+    if cut:
+        more = ', cut at the read limit: the feed has more'
+    elif metadata.stopped_early:
+        more = f', read only in part: {metadata.stopped_early}'
+    else:
+        more = ''
+    lines = [f"Feed: {_feed_title(metadata.title) or url} ({len(items)} items{more})"]
+    for n, item in enumerate(items, 1):
+        when = item.published.strftime('%Y-%m-%d %H:%M') if item.published else ''
+        head = ' | '.join(p for p in (_feed_title(item.title), when, item.link or '') if p)
+        lines.append(f"{n}. {head}")
+        words = _plain(item.content)
+        if words:
+            lines.append('   ' + words[:_FEED_SUMMARY_CHARS]
+                         + ('...' if len(words) > _FEED_SUMMARY_CHARS else ''))
+    return '\n'.join(lines), len(items)
+
+
 def _bounded_text(resp) -> tuple:
     """``(text, bytes_read, cut)``: the body of a streamed requests response
     read up to core.constants.MAX_PAYLOAD_BYTES (the node's one body limit,
@@ -767,6 +860,13 @@ def _fallback_fetch(url: str, timeout: int, log: _ProgressLog) -> dict:
         html, size, cut = _bounded_text(resp)
         log.step(f"HTTP {resp.status_code}, {size} bytes received"
                  + (" (a longer page: read up to the size limit)" if cut else ""))
+
+        feed = _feed_items_text(html, getattr(resp, 'url', None) or url, cut=cut)
+        if feed is not None:
+            text, count = feed
+            log.step(f"Read as a feed: {count} items")
+            return {'success': True, 'url': url, 'markdown': text,
+                    'word_count': len(text.split())}
 
         cleaned = _page_text(html, getattr(resp, 'url', None) or url)
         # Too little content is judged on the words alone: a page whose HTML
@@ -1135,58 +1235,77 @@ def crawl_urls(urls: List[str], timeout: int = 30, max_concurrent: int = 3) -> L
     return results
 
 
+def agent_page_text(result: dict, url: str) -> str:
+    """What an agent reads for a page crawl_url read: the page first, fitted
+    to the agent's window (_fit_for_agent), then the crawl's progress.
+
+    The page comes first because a reader that cuts a long tool result keeps
+    its head and tail (the wire trim).  With the progress first, the cut kept
+    "--- Progress --- crawl4ai not installed ... Fetching" and the feed's
+    last item, and the model made up two stories with links that do not
+    exist (task #319, News Channel, 28 Nov 2026 23:08 IST).  The one format
+    for the crawl tool (crawl_url_for_agent) and the data extraction tool
+    (hart_intelligence_entry), which carried a copy of it."""
+    content = _fit_for_agent(result['markdown'], 8000, "\n[Content truncated]")
+    parts = [f"URL: {url}",
+             f"Words extracted: {result['word_count']}",
+             f"Content:\n{content}"]
+    if result.get('progress'):
+        parts += ["--- Progress ---", result['progress']]
+    return "\n".join(parts)
+
+
+#: What an agent is told to do when a page could not be read.  Owner rule
+#: 2026-11-09: a refusal says what to do.  Live 2026-11-16 the desktop 4B
+#: crawled two page paths it made up (both 404) and the step was given up
+#: with nothing telling it why.  The one-page and the list crawl say it.
+_WHAT_TO_DO_ON_A_FAILED_READ = (
+    "What to do: crawl a link exactly as the search results gave it; "
+    "never guess or edit a page path. If no result link can be read, "
+    "say so plainly instead of answering from memory.")
+
+
 def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
     """
     Crawl a URL and return a string for the LangChain agent.
 
-    The agent sees every intermediate step (progress log) followed by content.
+    A page read is the page and then the crawl's progress
+    (agent_page_text); a failed read is the progress, then why it failed
+    and what to do.
     """
     result = crawl_url(url, timeout)
-    parts = []
+    if result['success']:
+        return agent_page_text(result, url)
 
-    # Intermediate progress — agent sees each step
+    parts = []
+    # Intermediate progress: the steps that led to the failure
     if result.get('progress'):
         parts.append("--- Progress ---")
         parts.append(result['progress'])
         parts.append("--- Result ---")
 
-    if result['success']:
-        # Fitted to the agent's context window
-        content = _fit_for_agent(result['markdown'], 8000, "\n[Content truncated]")
-        parts.append(f"URL: {url}")
-        parts.append(f"Words extracted: {result['word_count']}")
-        parts.append(f"Content:\n{content}")
-    else:
-        parts.append(f"FAILED: {url}")
-        parts.append(f"Error: {result['error']}")
-        # Owner rule 2026-11-09: a refusal says what to do.  Live 2026-11-16
-        # the desktop 4B crawled two page paths it made up (both 404) and the
-        # step was given up with nothing telling it why.
-        parts.append(
-            "What to do: crawl a link exactly as the search results gave it; "
-            "never guess or edit a page path. If no result link can be read, "
-            "say so plainly instead of answering from memory.")
-        note = _not_searched_note(url)
-        if note:
-            parts.append(note)
-
+    parts.append(f"FAILED: {url}")
+    parts.append(f"Error: {result['error']}")
+    parts.append(_WHAT_TO_DO_ON_A_FAILED_READ)
+    note = _not_searched_note(url)
+    if note:
+        parts.append(note)
     return "\n".join(parts)
 
 
 def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
     """
-    Crawl multiple URLs and return combined agent-readable output.
-    Includes progress log so agent sees intermediate steps.
+    Crawl multiple URLs and return combined agent-readable output: each
+    page (or why it failed), then the batch's progress.
+
+    The pages come first for the reason agent_page_text puts one page
+    first: a reader that cuts a long tool result keeps its head.  With the
+    progress first, the first story of a crawled feed began at character
+    400 (BBC World) or 393 (The Verge), so a head cut held no story
+    (rv_feed1 on 1d0025e91, task #319).
     """
     results = crawl_urls(urls, timeout)
     parts = []
-
-    # Shared progress log (all results have the same batch progress)
-    if results and results[0].get('progress'):
-        parts.append("--- Progress ---")
-        parts.append(results[0]['progress'])
-        parts.append("--- Results ---")
-
     success_count = 0
     for r in results:
         if r['success']:
@@ -1197,6 +1316,15 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
             note = _not_searched_note(r['url'])
             parts.append(f"\n## {r['url']}\nFailed: {r['error']}"
                          + (f"\n{note}" if note else ''))
+    # Said once, after the pages, when one failed (rv_feed1 on c4209c97a:
+    # the list said only "Failed: <error>").
+    if success_count < len(results):
+        parts.append(_WHAT_TO_DO_ON_A_FAILED_READ)
+
+    # Shared progress log (all results have the same batch progress)
+    if results and results[0].get('progress'):
+        parts.append("--- Progress ---")
+        parts.append(results[0]['progress'])
 
     header = f"Crawled {success_count}/{len(urls)} URLs successfully"
     return header + "\n" + "\n".join(parts)

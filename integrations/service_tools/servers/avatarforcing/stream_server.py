@@ -95,6 +95,61 @@ REF_CACHE = OrderedDict()  # (portrait path, mtime, size) -> cropped reference (
 #: A finished reply's whole stream, by (portrait version, audio digest): the same words in the same
 #: face (a conversation repeats its short phrases: a greeting, praise, "try again") are replayed
 #: from memory at once, with no GPU.  Only a complete stream is kept; the oldest goes first.
+#: A finished reply's face is kept like its voice (owner 2026-11-26: "just like audio we could store the
+#: generated video after live stream"): <model dir>/output/<sid>.mp4, in the ~/.hevolve/models/*/output
+#: family HARTOS's one spoken-media reader serves and its one pruner caps (core.spoken_media).  Written
+#: under a .part name and renamed only when every frame and the audio are in, so a reader never sees half
+#: a stream; a stopped or cancelled stream is never saved (only complete streams reach save_stream).
+OUTPUT_DIR = os.path.join(ROOT, "output")
+
+
+def save_stream(sid, chunks):
+    """Write one COMPLETE stream to OUTPUT_DIR/<sid>.mp4 (via <sid>.mp4.part, then an atomic rename).
+    Returns the path, or None (no sid, nothing to write, or the disk refused: the reply was seen live,
+    only its replay is lost)."""
+    if not sid or not chunks:
+        return None
+    part = os.path.join(OUTPUT_DIR, f"{sid}.mp4.part")
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        with open(part, "wb") as f:
+            for c in chunks:
+                f.write(c)
+        final = os.path.join(OUTPUT_DIR, f"{sid}.mp4")
+        os.replace(part, final)
+        return final
+    except Exception as e:
+        sys.stderr.write(f"[live] s{sid} not kept for replay: {type(e).__name__}: {e}" + chr(10))
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return None
+
+
+#: memo key -> a face kept on disk for it (this process): a replay of the same words in the same face
+#: is linked to it, not written again (review rv_face2: every replay wrote a full copy).
+_KEPT_BY_MEMO = {}
+
+
+def keep_replay(sid, key, chunks):
+    """Keep a memo-hit session's face under its own sid: a hard link to a face already kept for the
+    same memo key when one is on disk (no second copy), else a written copy (save_stream)."""
+    prior = _KEPT_BY_MEMO.get(key) if key is not None else None
+    if prior and os.path.isfile(prior):
+        try:
+            final = os.path.join(OUTPUT_DIR, f"{sid}.mp4")
+            os.link(prior, final)
+            os.utime(final)  # a link shares the old face's mtime; a replay is fresh (review rv_face2)
+            return final
+        except OSError:
+            pass
+    path = save_stream(sid, chunks)
+    if path and key is not None:
+        _KEPT_BY_MEMO[key] = path
+    return path
+
+
 STREAM_MEMO = OrderedDict()
 STREAM_MEMO_BYTES = 64 * 2**20
 MEMO_LOCK = threading.Lock()
@@ -141,7 +196,8 @@ def _memo_key(image, audio):
     if image:
         st = os.stat(image)
         face = (os.path.abspath(image), st.st_mtime_ns, st.st_size)
-    return face, hashlib.sha1(np.ascontiguousarray(audio, dtype=np.float32).tobytes()).hexdigest()
+    return face, hashlib.sha1(np.ascontiguousarray(audio, dtype=np.float32).tobytes(),
+                              usedforsecurity=False).hexdigest()  # a memo key, not security (Bandit B324)
 
 
 def remember_stream(key, chunks):
@@ -154,7 +210,8 @@ def remember_stream(key, chunks):
         STREAM_MEMO.move_to_end(key)
         total = sum(s for _, s in STREAM_MEMO.values())
         while total > STREAM_MEMO_BYTES and len(STREAM_MEMO) > 1:
-            _, (_, s) = STREAM_MEMO.popitem(last=False)
+            old, (_, s) = STREAM_MEMO.popitem(last=False)
+            _KEPT_BY_MEMO.pop(old, None)  # bounded with the memo itself (review rv_face2)
             total -= s
 
 
@@ -183,9 +240,13 @@ def new_session(ctx, audio_url, image_url):
     image = _local_path(image_url) if image_url else None
     sid = uuid.uuid4().hex[:12]
     key = _memo_key(image, audio)
+    buf = remembered_stream(key)  # heard before in this face: no generation
     SESSIONS[sid] = {"sid": sid, "audio": audio, "image": image, "memo": key,
-                     "T": int(np.ceil(len(audio) * FPS / SR)),
-                     "buf": remembered_stream(key)}  # heard before in this face: no generation
+                     "T": int(np.ceil(len(audio) * FPS / SR)), "buf": buf}
+    if buf is not None:  # its face is complete already: kept under this sid too, like a made one,
+        # off the request thread so a replay still answers at once (review rv_face2)
+        threading.Thread(target=keep_replay, args=(sid, key, list(buf.chunks)), daemon=True,
+                         name='keep-face').start()
     for old in list(SESSIONS)[:-KEEP_SESSIONS]:
         SESSIONS.pop(old, None)
     return SESSIONS[sid]
@@ -220,6 +281,9 @@ def generate(ctx, buf, session, t_req, sess=None):
         if buf.cancel.is_set():  # its viewers left while it waited for the GPU
             return
         LIVE["generating"] = buf
+        # Which session this is, for /health: a reply's in-use hold (avatarforcing_tool
+        # ._hold_while_streaming) counts only its own session, never another reply's face.
+        LIVE["generating_sid"] = sess.get("sid") if sess is not None else None
         if sess is not None:  # a reply: the avatar's face speaking its TTS audio, nobody on camera
             ref = face_reference(ctx, sess["image"]) if sess["image"] else ctx["ref"]
             audio, user_audio, user_frame, T = sess["audio"], np.zeros_like(sess["audio"]), None, sess["T"]
@@ -236,6 +300,9 @@ def generate(ctx, buf, session, t_req, sess=None):
         if (sess is not None and buf.complete and not buf.cancel.is_set()
                 and STATE.get("frames_sent", 0) >= T):
             remember_stream(sess.get("memo"), buf.chunks)
+            kept = save_stream(sess.get("sid"), buf.chunks)
+            if kept and sess.get("memo") in STREAM_MEMO:
+                _KEPT_BY_MEMO[sess.get("memo")] = kept  # its replay, kept like its voice
     except Exception as e:  # never let a generation error take the server down
         sys.stderr.write(f"[live] s{session} generation stopped: {type(e).__name__}: {e}" + chr(10))
     finally:
@@ -243,6 +310,7 @@ def generate(ctx, buf, session, t_req, sess=None):
         STATE["running"] = False
         if LIVE.get("generating") is buf:
             LIVE["generating"] = None
+            LIVE["generating_sid"] = None
         GPU_RUN.release()
 
 
@@ -412,7 +480,8 @@ def make_handler(ctx):
                 return
             path = self.path.split("?")[0]
             if path == "/health":
-                return self._json({"ok": True, "ready": bool(ctx.get("ready")), "running": STATE["running"]})
+                return self._json({"ok": True, "ready": bool(ctx.get("ready")), "running": STATE["running"],
+                                   "sid": LIVE.get("generating_sid") if STATE["running"] else None})
             if path == "/stats":
                 b = STATE["blocks"]
                 steady = [x for x in b if x["t"] > 0]
@@ -425,7 +494,11 @@ def make_handler(ctx):
                                    "rate_fps": (b[-1]["t_end"] - b[-6]["t_end"]) / max(1e-3, b[-1]["wall_s"] - b[-6]["wall_s"]) if len(b) > 6 else None,
                                    "gpu_ms_p50": float(np.median(gm)) if gm else None,
                                    "blocks_over_400ms": int(sum(g > 400 for g in gm)),
-                                   "latency_ms_last": b[-1]["latency_ms"] if b else None, "per_block": b[-40:]})
+                                   "latency_ms_last": b[-1]["latency_ms"] if b else None,
+                                   "cuda_peak_mb": torch.cuda.max_memory_allocated() / 2**20 if ctx.get("ready") else None,
+                                   "cuda_reserved_mb": torch.cuda.memory_reserved() / 2**20 if ctx.get("ready") else None,
+                                   "engine": ctx.get("engine"),
+                                   "per_block": b[-40:]})
             if path == "/live.mp4":
                 if not ctx.get("ready"):
                     return self._json({"error": "loading"}, 503)
@@ -557,9 +630,23 @@ def main(argv=None):
     ap.add_argument("--ctx_reserve_mb", type=int, default=260)
     ap.add_argument("--demo", action="store_true", help="also serve the --ref/--avatar_audio demo "
                     "(GET /live.mp4 without sid, GET /view); off for the HARTOS sidecar")
+    ap.add_argument("--audio_device", default="cuda:0", choices=["cuda:0", "cpu"],
+                    help="cpu: wav2vec2's transformer on the CPU (its conv front-end stays on the GPU)")
+    ap.add_argument("--ft_device", default="cuda:0", choices=["cuda:0", "cpu"],
+                    help="cpu: the flow transformer (sampler) and audio projection on the CPU, eager fp32; "
+                    "only the face encoder/decoder stay on the GPU")
+    ap.add_argument("--cpu_int8", action="store_true",
+                    help="dynamic int8 Linear layers for every transformer placed on the CPU")
+    ap.add_argument("--cpu_threads", type=int, default=0, help="torch CPU threads (0 = torch's default)")
     args = ap.parse_args(argv)
+    if args.cpu_threads:
+        torch.set_num_threads(args.cpu_threads)
 
-    ctx = {"demo": args.demo}
+    # Where this start runs each part (its offload mode), reported by /stats so HARTOS can record the
+    # measured peak and speed against the mode that produced them (vram_manager.record_mode_measurement).
+    ctx = {"demo": args.demo,
+           "engine": {"audio_device": args.audio_device, "ft_device": args.ft_device,
+                      "cpu_int8": bool(args.cpu_int8)}}
     # Claim the port and start answering before the slow model load. --port 0 takes a free port and
     # prints PORT=N: the contract of HARTOS's RuntimeToolManager sidecars (it waits for that line, then
     # TCP-probes). Until the model is loaded, /health says ready=false and streams answer 503.
@@ -590,11 +677,16 @@ def main(argv=None):
     T = min(int(np.ceil(max(len(avatar_audio), len(user_audio)) * FPS / SR)), int(args.max_seconds * FPS))
     cfg = OmegaConf.load("configs/inference.yaml")
     cfg.rank, cfg.ngpus = 0, 1
-    eng = LowVRAMAvatar(cfg, device="cuda:0", out_res=args.res, audio_device="cuda:0", graph_frames=1)
+    eng = LowVRAMAvatar(cfg, device="cuda:0", out_res=args.res, audio_device=args.audio_device, graph_frames=1,
+                        ft_device=args.ft_device, cpu_int8=args.cpu_int8)
     eng.set_reference(ref)
     eng.reset()
     eng.audio_features(torch.zeros(2, 50 * SPF), 50)
     eng.prepare_graphs(audio_frames=50)
+    sys.stderr.write(f"[live] engine audio={args.audio_device} ft={args.ft_device} cpu_int8={args.cpu_int8} "
+                     f"threads={torch.get_num_threads()}: CUDA allocated {torch.cuda.memory_allocated() / 2**20:.0f} MB, "
+                     f"peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MB, reserved "
+                     f"{torch.cuda.memory_reserved() / 2**20:.0f} MB" + chr(10))
     ctx.update({"eng": eng, "ref": ref, "cropper": fc, "cur_ref": ref, "avatar_audio": avatar_audio, "user_audio": user_audio,
                 "user_frame": user_frame if user_frames else None, "T": T, "seed": args.seed,
                 "pace": args.pace, "ready": True})
