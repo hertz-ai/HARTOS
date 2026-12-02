@@ -10294,6 +10294,116 @@ def _speak_in_voice(text, language, voice, realtime=False):
     return result.path
 
 
+def _synth_path(raw):
+    """The audio file synthesize_text answered with: it returns a path, or a
+    dict / JSON string carrying {"path": ...}."""
+    if isinstance(raw, dict):
+        return raw.get('path', '')
+    if isinstance(raw, str) and raw.startswith('{'):
+        try:
+            return json.loads(raw).get('path', '')
+        except (json.JSONDecodeError, AttributeError):
+            logging.getLogger(__name__).debug(
+                "_synth_path: swallowed json.JSONDecodeError, AttributeError",
+                exc_info=True)
+    return raw
+
+
+def _speak_by_sentence(clean, language, synthesize_text, publish):
+    """Speak ``clean`` one sentence at a time, each clip published as soon as
+    it can be; True when the reply was spoken so (hevolve-66e6 #121).
+
+    Live 2026-12-02: a reply of 708 characters spent 21.4 s in one
+    synthesize call and went out as one file after the page had said the
+    text, so the face was dropped, while the engine says 31 s of audio in
+    about 3 s.  The engine's own SentencePipeline (Nunba tts.tts_engine) is
+    fed the reply run by run (tts_text_normalizer.speech_runs: a sung part
+    or a part in another language is one run) and makes one sentence at a
+    time on its one worker.  Each sentence is said by synthesize_text as the
+    whole reply was (the turn's language, the same speed, its segments, a
+    sung part with no singer spoken), so a sentence keeps its parts.
+
+    ``publish(path, words, (index, final))`` sends one clip.  A clip waits
+    only until the next sentence starts, then goes out as not the last,
+    before that sentence is made; the last goes out when the reply ends,
+    marked final.  When no sentence after a clip gives audio, that clip goes
+    out once more, marked final, with nothing new to play, so the page still
+    learns the reply ended.
+
+    False leaves the reply to the whole-reply path, as before: an engine
+    module with no pipeline (the tests inject one), or nothing the pipeline
+    would say (a one-word reply such as 'No')."""
+    try:
+        from tts.tts_engine import SentencePipeline
+    except ImportError:
+        return False
+    import wave
+    from integrations.channels.media.tts_text_normalizer import (
+        nothing_to_say, speech_runs,
+    )
+    started = time.monotonic()
+    held, sent, made = [], [], [0]
+
+    def _release(final):
+        if not held:
+            return
+        path, words = held.pop()
+        try:
+            publish(path, words, (len(sent), final))
+        except Exception as e:
+            app.logger.error(f"TTS async: sentence {len(sent)} not published: {e}",
+                             exc_info=True)
+        sent.append((path, words))
+
+    def _seconds(path):
+        try:
+            with wave.open(path, 'rb') as w:
+                return round(w.getnframes() / float(w.getframerate()), 2)
+        except Exception:
+            return None  # a float WAV or another format: not measured here
+
+    def _synth(sentence, scratch):
+        try:
+            os.unlink(scratch)  # the pipeline's file; the engine writes its own, as before
+        except OSError:
+            pass
+        if nothing_to_say(sentence):
+            return None
+        _release(final=False)  # a sentence after it: it is not the last
+        n, made[0] = made[0], made[0] + 1
+        t0 = time.monotonic()
+        try:
+            path = _synth_path(synthesize_text(sentence, language=language))
+        except Exception as e:
+            app.logger.warning(f"TTS sentence {n}: no audio ({e})")
+            return None
+        made_ok = bool(path) and os.path.isfile(path)
+        app.logger.info(
+            f"TTS sentence {n}: synth_ms={(time.monotonic() - t0) * 1000:.0f} "
+            f"audio_s={_seconds(path) if made_ok else None} chars={len(sentence)} "
+            f"since_reply_start_ms={(time.monotonic() - started) * 1000:.0f}")
+        return path if made_ok else None
+
+    pipe = SentencePipeline(_synth, lambda path, words: held.append((path, words)))
+    try:
+        for run in speech_runs(clean):
+            pipe.feed(run)
+        pipe.flush()
+        pipe.wait()
+    finally:
+        pipe.shutdown()
+    if not made[0]:
+        return False
+    if held:
+        _release(final=True)
+    elif sent:
+        path, words = sent[-1]
+        publish(path, words, (len(sent) - 1, True))
+    else:
+        app.logger.warning("TTS async: no sentence of the reply gave audio")
+    return True
+
+
 def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                                 avatar_id=None, media_mode=None, realtime=True,
                                 llm_rewrite=True):
@@ -10452,25 +10562,11 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 except Exception as _ne:  # never let normalization block speech
                     app.logger.debug(f"TTS: normalization skipped ({_ne})")
 
-                # The default voice: synthesize_text never receives a voice
-                # reference (_speak_in_voice says why).
-                from core.tool_logging import timed_stage as _timed_stage
-                with _timed_stage('tts.synthesize', logger=app.logger,
-                                  warn_over_ms=3000, chars=len(_clean),
-                                  lang=language):
-                    _raw = synthesize_text(_clean, language=language)
-                app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
-                # synthesize_text may return a file path string OR a JSON dict/string
-                # with {"path": "...", "duration": ...}. Normalize to a file path.
-                audio_path = _raw
-                if isinstance(_raw, dict):
-                    audio_path = _raw.get('path', '')
-                elif isinstance(_raw, str) and _raw.startswith('{'):
-                    try:
-                        audio_path = json.loads(_raw).get('path', '')
-                    except (json.JSONDecodeError, AttributeError):
-                        logging.getLogger(__name__).debug("_bg: swallowed json.JSONDecodeError, AttributeError", exc_info=True)
-            if audio_path and os.path.isfile(audio_path):
+            def _publish(audio_path, words, part=None):
+                """One clip out.  ``words``: what it says.  ``part``: (index,
+                final) of a reply spoken one sentence at a time
+                (_speak_by_sentence); None for a reply spoken whole, whose
+                bundle is as it always was."""
                 audio_filename = os.path.basename(audio_path)
                 # Use absolute URL if this node's external URL is known —
                 # required when the request was delegated from a remote peer,
@@ -10481,7 +10577,9 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     audio_url = f'{_ext_url}/tts/audio/{audio_filename}'
                 else:
                     audio_url = f'/tts/audio/{audio_filename}'
-                app.logger.info(f"TTS async: publishing audio {audio_url} to pupit.{user_id}")
+                app.logger.info(f"TTS async: publishing audio {audio_url} to pupit.{user_id}"
+                                + ('' if part is None else
+                                   f" (sentence {part[0]}{', the last' if part[1] else ''})"))
                 # A phone reads the bundle shape central's lip-sync service
                 # publishes (Android VideoUrl: aud_url + face data); with
                 # aud_url alone it plays the voice over the idle avatar
@@ -10509,7 +10607,7 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 from integrations.channels.media.tts_text_normalizer import (
                     words_without_media_tags)
                 _tts_payload = {
-                    'text': [words_without_media_tags(text)[:200]],
+                    'text': [words_without_media_tags(words)[:200]],
                     'generated_audio_url': audio_url,
                     'request_id': str(request_id),
                     'action': 'TTS',
@@ -10521,6 +10619,18 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                         'priority': 0,
                     },
                 }
+                if part is not None:
+                    # One sentence of the reply: the turn's id as before, which
+                    # sentence this is and whether it is the last.  Its own
+                    # msg_id: the page drops an event whose msg_id, or with
+                    # none its request_id, it saw a moment ago
+                    # (realtimeService._isDuplicate), and one id on WAMP and
+                    # SSE keeps the two copies of a clip one clip.
+                    index, final = part
+                    _which = {'sentence_index': index, 'sentence_final': final}
+                    _tts_payload.update(
+                        _which, msg_id=f'{request_id}:{index}' + (':final' if final else ''))
+                    _tts_payload['video_link'].update(_which)
                 # A video turn of an avatar with a face: the same bundle also
                 # carries the live talking-avatar stream of this audio
                 # (avatarforcing_tool.add_live_avatar); otherwise it is heard.
@@ -10546,6 +10656,24 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 if not broadcast_sse_safe('message', _tts_payload, user_id=user_id):
                     app.logger.debug("TTS SSE: broadcast_sse_event unavailable (Nunba main not loaded)")
                 app.logger.info(f"TTS async: published successfully")
+
+            if not audio_path:
+                # The default voice: synthesize_text never receives a voice
+                # reference (_speak_in_voice says why).  Said one sentence at
+                # a time where the engine has its pipeline, each clip out as
+                # soon as it can be (_speak_by_sentence); else whole.
+                from core.tool_logging import timed_stage as _timed_stage
+                with _timed_stage('tts.synthesize', logger=app.logger,
+                                  warn_over_ms=3000, chars=len(_clean),
+                                  lang=language):
+                    if _speak_by_sentence(_clean, language, synthesize_text,
+                                          _publish):
+                        return
+                    _raw = synthesize_text(_clean, language=language)
+                app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
+                audio_path = _synth_path(_raw)
+            if audio_path and os.path.isfile(audio_path):
+                _publish(audio_path, text)
             else:
                 app.logger.warning(f"TTS async: no audio file — path={audio_path}, exists={os.path.isfile(audio_path) if audio_path else False}")
         except ImportError:
