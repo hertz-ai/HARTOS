@@ -497,24 +497,183 @@ def _device_may_act_as_owner() -> bool:
             and not path.startswith(DEVICE_SOCIAL_EXCLUDED))
 
 
-def _device_social_refusal(verdict):
-    """The 403 for a phone the owner has not allowed (yet), in the API
-    gate's words and reasons (#306), or None for any other verdict."""
+def check_device_token(db, token: str, owner: str) -> dict:
+    """verify_device_jwt, and for a phone the owner has not answered about,
+    the owner's ask filed (file_device_access_ask), paced per CLIENT with
+    the gossip announce limiter (discovery.check_client_rate): filing is
+    what an unauthenticated peer can trigger.  Past the limit the ask is not
+    filed and the verdict is still ``pending``, which an honest phone
+    retries.  The caller commits.  Shared by the API gate
+    (security.middleware) and the Social routes (_owner_from_device), so
+    both admit a phone by one rule (review of #147)."""
+    verdict = verify_device_jwt(db, token, owner)
+    if verdict['status'] == 'pending':
+        from .discovery import check_client_rate
+        if check_client_rate():
+            file_device_access_ask(db, owner, verdict['public_key'],
+                                   verdict.get('claims') or {})
+        else:
+            from core.auth_local import client_key
+            logger.warning("device ask from %s not filed: rate limit",
+                           client_key())
+    return verdict
+
+
+def device_verdict_refusal(verdict):
+    """``(body, 403)`` for a phone that is not admitted, in words that say
+    what the phone can do (#306), or None for ``ok`` and for anything that
+    is not a device token (the caller's own refusal stands for that)."""
     status, reason = verdict.get('status'), verdict.get('reason')
+    if status == 'pending' and reason == REALLOW:
+        return {'error': 'consent_pending', 'reason': REALLOW,
+                'message': "This desktop's owner needs to allow "
+                           "this phone again, for the account it "
+                           "is signed in as"}, 403
+    if status == 'denied' and reason == REALLOW_DENIED:
+        return {'error': 'consent_denied', 'reason': REALLOW_DENIED,
+                'message': "This desktop's owner did not confirm "
+                           "this phone for the account it is "
+                           "signed in as"}, 403
+    if status == 'pending' and reason == SWITCH:
+        return {'error': 'consent_pending', 'reason': SWITCH,
+                'message': "This phone is allowed on this desktop "
+                           "for another account. Its owner has "
+                           "been asked to switch it to the "
+                           "account it is signed in as now"}, 403
     if status == 'pending':
-        body = {'error': 'consent_pending',
-                'message': "Waiting for this desktop's owner to allow this "
-                           "phone, for the account it is signed in as"}
-    elif status == 'denied':
-        body = {'error': 'consent_denied',
-                'message': "This desktop's owner has not allowed this phone"}
-    elif status == UPDATE_APP:
-        body = {'error': UPDATE_APP, 'message': UPDATE_APP_WORDS}
-    else:
-        return None
-    if reason:
-        body['reason'] = reason
-    return jsonify(body), 403
+        return {'error': 'consent_pending',
+                'message': "Waiting for this desktop's owner to "
+                           "allow this phone, for the account it "
+                           "is signed in as"}, 403
+    if status == 'denied' and reason == SWITCH_DENIED:
+        return {'error': 'consent_denied', 'reason': SWITCH_DENIED,
+                'message': "This desktop's owner did not allow "
+                           "this phone for the account it is "
+                           "signed in as. Sign in on the phone as "
+                           "the account it was allowed for"}, 403
+    if status == 'denied':
+        return {'error': 'consent_denied',
+                'message': "This desktop's owner has not allowed "
+                           "this phone"}, 403
+    if status == UPDATE_APP:
+        return {'error': UPDATE_APP, 'message': UPDATE_APP_WORDS}, 403
+    return None
+
+
+def device_user_naming_refusal(verdict, token_user, body_must_name_user=True):
+    """``(body, status)`` when an admitted phone names a user other than
+    its token's, or None.  An admitted device acts only as the token's
+    user: a JSON body must carry that ``user_id`` and no other (#51), so no
+    route's default user can stand in for it.  A body that parses as a JSON
+    object is held the same way whatever Content-Type it is sent under: many
+    routes read JSON so (``get_json(force=True)``).  A user named beside the
+    body, in the query's ``user_id`` or the ``X-User-Id`` header, is held to
+    the token too: a body that is not JSON (a camera frame is a JPEG) names
+    its user there.  So is a form's ``user_id`` field, multipart or
+    urlencoded: an upload names its user there.  Every value is held, not
+    the first: a name sent twice is two names.  Naming no user there is
+    fine: the route acts as the token's.  ``token_user`` is
+    device_token_user(payload): None for a token that names no user, which
+    matches no name at all.
+
+    ``body_must_name_user``: the API gate (True) also refuses a JSON object
+    that names no user, so no route's default user can stand in for the
+    token's.  The Social routes (False) act as the request's signed-in user
+    (g.user) and never read a default one, and the phone apps' Social bodies
+    (a location ping, a post) name none; there a body naming ANOTHER user is
+    still refused."""
+    from werkzeug.exceptions import RequestEntityTooLarge
+    from core.constants import MAX_PAYLOAD_BYTES
+    payload = verdict.get('payload') or {}
+    # The body is kept as read: reading JSON or a form uses it up, and a
+    # route that reads it again, or passes it on as sent (Nunba's
+    # /api/social proxy), must still find it there.
+    raw = request.get_data(cache=True)
+    # A body is JSON to a route that reads it whatever its Content-Type says
+    # (request.get_json(force=True), in some 170 routes), so it is read here
+    # the same way.  A body that says it is JSON is parsed once: the parse
+    # is kept for the route (cache), which reads the same answer from it.
+    # One that does not say so is not kept: get_json answers from a kept
+    # parse before it looks at the Content-Type, and what a route's own
+    # get_json answers for this Content-Type stays its own.  A body not
+    # declared JSON is parsed up to the body cap a remote caller has
+    # (MAX_PAYLOAD_BYTES); a larger one that opens like a JSON object is
+    # refused, not parsed and not let by.
+    body = None
+    if request.is_json or len(raw) <= MAX_PAYLOAD_BYTES:
+        try:
+            body = request.get_json(force=True, silent=True,
+                                    cache=request.is_json)
+        except RecursionError:
+            # Nested too deep to parse (100,000 '['): silent covers a
+            # ValueError only, and this was a 500 from the gate.  It is a
+            # body that is no JSON object, like any other that does not
+            # parse; a route that parses it meets the same error from
+            # deeper in the stack.
+            body = None
+    elif raw.lstrip(b' \t\r\n\x00\xef\xbb\xbf\xff\xfe')[:1] == b'{':
+        logger.warning("device %s... sent %d bytes that open like JSON "
+                       "under Content-Type %r; refused",
+                       verdict['public_key'][:16], len(raw),
+                       request.content_type)
+        return {'error': (
+            "This body opens like JSON and is too large to check for "
+            "a user_id unless it says so: send it with Content-Type "
+            "application/json.")}, 413
+    if isinstance(body, dict):
+        asked_as = body.get('user_id')
+        if ((asked_as is None and body_must_name_user)
+                or (asked_as is not None and str(asked_as) != token_user)):
+            logger.warning("device %s... acting as user %s, token says "
+                           "%s; refused", verdict['public_key'][:16],
+                           asked_as, payload.get('user_id'))
+            return {'error': 'user_id must be the token\'s user'}, 403
+    # Reading the form applies the form limits here, to every phone call,
+    # where a route that never reads the form was not held to them: a form
+    # whose text fields pass max_form_memory_size, or with more parts than
+    # max_form_parts, is a 413.  It says what was too large and what to do;
+    # the limits' own answer is a page of HTML that says neither (review
+    # rv1b04).  The limits are the request's own: Werkzeug 3.1, which Nunba
+    # ships, holds text fields to 500,000 bytes and a form to 1,000 parts;
+    # 2.3, which HARTOS pins, has no limit on text fields.
+    try:
+        in_form = request.form.getlist('user_id')
+    except RequestEntityTooLarge:
+        logger.warning("device %s... sent a form past the form "
+                       "limits (%d bytes, Content-Type %r); refused",
+                       verdict['public_key'][:16], len(raw),
+                       request.content_type)
+        limits = [words % limit for words, limit in (
+            ("its text fields hold more than %d bytes",
+             request.max_form_memory_size),
+            ("it has more than %d parts", request.max_form_parts))
+            if limit is not None]
+        return {'error': (
+            "This form is too large to check for a user_id: "
+            f"{', or '.join(limits)}. Send large content as a file "
+            "part (a part with a filename), and keep the form under "
+            "that.")}, 413
+    for where, named in (
+            ('query', request.args.getlist('user_id')),
+            ('X-User-Id', [request.headers.get('X-User-Id')]),
+            ('form', in_form)):
+        for asked_as in named:
+            if asked_as and str(asked_as) != token_user:
+                logger.warning("device %s... acting as user %s (%s), "
+                               "token says %s; refused",
+                               verdict['public_key'][:16], asked_as,
+                               where, payload.get('user_id'))
+                return {'error': (
+                    "This phone acts as its own user only: drop "
+                    "user_id, or send the user its token names.")}, 403
+    return None
+
+
+def _social_refusal(refusal):
+    """A Social route's 403/413: the shared answer with ``success: false``,
+    as every Social API answer carries it."""
+    body, status = refusal
+    return jsonify({'success': False, **body}), status
 
 
 def _owner_from_device(db, token: str):
@@ -524,47 +683,37 @@ def _owner_from_device(db, token: str):
     the owner (#306: a phone is held to the account it was allowed as, so it
     speaks for the owner only when allowed as the owner; allowed_device_owner
     applies the same rule); ``(None, response)`` for a phone that is pending,
-    denied, told to update, or names another user in its body;
-    ``(None, None)`` otherwise.  A pending phone gets the owner's ask filed,
-    paced per client like the API gate.
+    denied, told to update, or names another user (body, query, X-User-Id or
+    form); ``(None, None)`` otherwise.  The checks are the API gate's own
+    (check_device_token, device_verdict_refusal, device_user_naming_refusal).
     """
     owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
     if not token or not owner or not _device_may_act_as_owner():
         return None, None
     try:
-        verdict = verify_device_jwt(db, token, owner)
+        verdict = check_device_token(db, token, owner)
         if verdict['status'] == 'pending':
-            from .discovery import check_client_rate
-            if check_client_rate():
-                file_device_access_ask(db, owner, verdict['public_key'],
-                                       verdict.get('claims') or {})
-                db.commit()
-            else:
-                from core.auth_local import client_key
-                logger.warning("device ask from %s not filed: rate limit",
-                               client_key())
+            db.commit()
     except Exception:
         logger.warning("device credential check failed; refusing",
                        exc_info=True)
         return None, None
-    refusal = _device_social_refusal(verdict)
+    refusal = device_verdict_refusal(verdict)
     if refusal is not None:
-        return None, refusal
+        return None, _social_refusal(refusal)
     if verdict['status'] != 'ok':
         return None, None
     payload = verdict.get('payload') or {}
-    if str(payload.get('user_id') or '') != owner:
+    token_user = device_token_user(payload)
+    if token_user != owner:
         logger.warning("device %s... signed as user %r, not this desktop's "
                        "owner; not the owner on Social",
                        verdict['public_key'][:16], payload.get('user_id'))
         return None, None
-    body = request.get_json(silent=True) if request.is_json else None
-    if isinstance(body, dict) and body.get('user_id') is not None \
-            and str(body.get('user_id')) != owner:
-        logger.warning("device acting as user %s, token says %s; refused",
-                       body.get('user_id'), owner)
-        return None, (jsonify({'error': "user_id must be the token's user"}),
-                      403)
+    refusal = device_user_naming_refusal(verdict, token_user,
+                                         body_must_name_user=False)
+    if refusal is not None:
+        return None, _social_refusal(refusal)
     from .models import User
     user = db.query(User).filter(User.id == owner).first()
     if user_refusal(user) is not None:

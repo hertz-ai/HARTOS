@@ -835,10 +835,13 @@ ICEBREAKER_SOURCE = 'encounter_icebreaker'
 # serialise a desktop's request threads (SQLite ignores FOR UPDATE).
 # Across processes they do nothing, and the FOR UPDATE on the match row
 # does not cover a new DM either: ConversationService.create commits
-# before send_message posts the opener, and on PostgreSQL that commit
-# releases the row lock.  Two of central's workers can therefore both
-# pass the sent-check for a match whose DM does not exist yet and post
-# two openers (review of #147, by reading; not run on PostgreSQL).
+# before send_message posts the opener, and on a server database (MySQL
+# or PostgreSQL, where with_for_update() locks) that commit releases the
+# row lock.  Two of central's workers can therefore both pass the
+# sent-check for a match whose DM does not exist yet and post two openers.
+# STILL OPEN, not fixed here: found by reading (review of #147), not run
+# on a server database; it needs a cross-process guard (a unique row per
+# match's opener, or holding the lock across the DM create).
 _SEND_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 

@@ -226,3 +226,81 @@ def test_the_desktops_own_admin_session_keeps_admin_routes():
         response = social_client().get('/api/social/admin/users',
                                        headers=_bearer(token), environ_base=LAN)
     assert response.status_code == 200
+
+
+# ── one rule with the API gate (review of #147, 29 Nov) ───────────────────
+# The Social routes hold a phone with the gate's own checks
+# (auth.device_user_naming_refusal / device_verdict_refusal), not a copy.
+
+def test_phone_cannot_name_another_user_in_the_query_of_a_real_social_route():
+    phone = admin_owner_phone()
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}):
+        response = social_client().get('/api/social/auth/me?user_id=u-2',
+                                       headers=_bearer(phone.token()), environ_base=LAN)
+    assert response.status_code == 403
+    assert response.json['success'] is False
+    assert 'acts as its own user' in response.json['error']
+
+
+def test_phone_cannot_name_another_user_in_a_header_or_a_form():
+    phone = owner_phone()
+    _allow(phone)
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}):
+        by_header = client().get('/api/social/test', environ_base=LAN,
+                                 headers={**_bearer(phone.token()), 'X-User-Id': 'someone-else'})
+        by_form = client().post('/api/social/test', environ_base=LAN,
+                                headers=_bearer(phone.token()),
+                                data={'user_id': 'someone-else'})
+    for response in (by_header, by_form):
+        assert response.status_code == 403
+        assert response.json['success'] is False
+        assert 'acts as its own user' in response.json['error']
+
+
+def test_json_sent_under_another_content_type_is_held_too():
+    # Social routes read JSON with get_json(force=True) (api_common._get_json).
+    phone = owner_phone()
+    _allow(phone)
+    response = client().post('/api/social/test', environ_base=LAN,
+                             headers={**_bearer(phone.token()), 'Content-Type': 'text/plain'},
+                             data='{"user_id": "someone-else"}')
+    assert response.status_code == 403
+    assert response.json == {'success': False, 'error': "user_id must be the token's user"}
+
+
+def test_naming_the_owner_is_fine():
+    phone = owner_phone()
+    _allow(phone)
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}):
+        response = client().get(f'/api/social/test?user_id={OWNER}', environ_base=LAN,
+                                headers=_bearer(phone.token()))
+    assert response.status_code == 200
+    assert response.json['id'] == OWNER
+
+
+def test_a_grant_from_before_the_desktop_kept_the_account_gets_the_gates_words():
+    # A grant with no ask on file (before #306) is asked again: the phone
+    # is told so, as on the API gate, not the generic "waiting" words.
+    from integrations.social.consent_service import ConsentService, device_scope
+    phone = owner_phone()
+    with db_session() as db:
+        ConsentService.grant_consent(db, OWNER, 'device_access',
+                                     scope=device_scope(phone.public_hex))
+    with patch('integrations.social.consent_service._emit'), \
+            patch('integrations.social.discovery.check_client_rate', return_value=True):
+        response = client().get('/api/social/test', headers=_bearer(phone.token()),
+                                environ_base=LAN)
+    assert response.status_code == 403
+    assert response.json['success'] is False
+    assert response.json['error'] == 'consent_pending'
+    assert response.json['reason'] == 'reallow'
+    assert 'allow this phone again' in response.json['message']
+
+
+def test_consent_refusals_on_social_say_success_false():
+    phone = owner_phone()
+    with patch('integrations.social.consent_service._emit'):
+        response = client().get('/api/social/test', headers=_bearer(phone.token()),
+                                environ_base=LAN)
+    assert response.status_code == 403
+    assert response.json['success'] is False

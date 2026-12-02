@@ -181,8 +181,9 @@ def find_icebreaker_match(db_session, match_id: str, kind: str = 'ble',
     ProximityMatch id>).  A GPS match still pending names nobody, so it
     can't be broken into yet, and an expired one is gone (the same rule
     ProximityService.get_matches lists by).  Returns None when there is no
-    such row.  ``for_update`` locks the Encounter row FOR UPDATE on
-    PostgreSQL (a no-op on SQLite) until the session's next commit."""
+    such row.  ``for_update`` locks the Encounter row FOR UPDATE on a
+    server database (MySQL or PostgreSQL; a no-op on SQLite) until the
+    session's next commit."""
     if kind == 'proximity':
         from datetime import datetime
         live = db_session.query(ProximityMatch.id).filter(
