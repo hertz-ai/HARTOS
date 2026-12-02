@@ -582,7 +582,9 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
     getprompt_onlyuserid (own rows, no face, no videos): measured for one account, 43 rows where
     central gives 63, all 33 public agents gone (review rv_07a6 F2).  A device caller's central leg
     is the list the phone reads unlinked, through the one merge (the node's copy first, central's
-    face and videos grafted onto it); the page's call keeps the account's own agents, as before."""
+    face and videos grafted onto it).  Owner 12-02 again: "always local + central if internet
+    available and only local agents if without internet": the page's call reads the same list,
+    and with no internet every caller gets the node's agents only."""
     import ast
     import copy
     import logging
@@ -632,10 +634,19 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
         assert rows[pid]['teacher_image_url'] == media['teacher_image_url'], pid
         assert rows[pid]['fillers'] == media['fillers'], pid
 
+    # The desktop page lists the same: owner 12-02 (via avatar-lowvram) "always local + central
+    # if internet available and only local agents if without internet".
     page = _prompts_client(merge, central='https://central.test')
-    assert sorted(str(p['prompt_id']) for p in page.get('/prompts?user_id=u1').get_json()) == ['42', '50']
-    assert asked == ['https://central.test/getprompt_userid/?user_id=u1',
-                     'https://central.test/getprompt_onlyuserid/?user_id=u1']
+    page_rows = {str(p['prompt_id']): p for p in page.get('/prompts?user_id=u1').get_json()}
+    assert sorted(page_rows) == ['42', '50', '60']
+    assert page_rows['42']['source'] == 'local' and page_rows['60']['source'] == 'cloud'
+    assert asked == ['https://central.test/getprompt_userid/?user_id=u1'] * 2
+
+    def no_internet(url, timeout=None):
+        raise ConnectionError('central unreachable')
+    ns['pooled_get'] = no_internet
+    offline = _prompts_client(merge, central='https://central.test')
+    assert [str(p['prompt_id']) for p in offline.get('/prompts?user_id=u1').get_json()] == ['42']
 
 
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):

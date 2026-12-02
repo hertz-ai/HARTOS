@@ -14340,7 +14340,8 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
 def get_prompts():
     """List prompts for a user.  Local files (filtered by whose agent it is,
     core.prompt_files.agent_account: its adopter, else its creator) merged
-    with the user's cloud-side prompts via _merge_prompts_with_cloud."""
+    with central's list for the user (their agents and every public one) via
+    _merge_prompts_with_cloud; with central unreachable, the local ones alone."""
     req_user_id = request.args.get('user_id', '')
     if not req_user_id:
         return jsonify({'error': 'user_id required'}), 400
@@ -14395,16 +14396,16 @@ def get_prompts():
     # collapses to http://localhost:5000 (this same Flask process), so
     # merging would just hit our own /getprompt_onlyuserid handler and
     # see the same local prompts again — silent no-op.
-    # A linked phone's list is hybrid (owner 12-02 "when linked hybrid just like desktop, when
-    # not linked only central"): central's leg is the list the phone reads unlinked,
-    # getprompt_userid (the account's agents, every other account's public one, their faces
-    # and idle videos), never the own-rows list, which carries neither (review rv_07a6 F2).
+    # Every caller's list is hybrid: the node's agents plus everything central lists for the
+    # account (owner 12-02, "always local + central if internet available and only local
+    # agents if without internet"; earlier "when linked hybrid just like desktop").  Central's
+    # leg is getprompt_userid (the account's agents, every other account's public one, their
+    # faces and idle videos), never the own-rows list, which carries neither (review rv_07a6
+    # F2).  With no internet the merge's call fails and the list is the node's agents alone.
     if CENTRAL_DB_URL:
-        _central_list = ('getprompt_userid' if getattr(g, 'auth_source', None) == 'device'
-                         else 'getprompt_onlyuserid')
         _merge_prompts_with_cloud(
             prompts,
-            f'{CENTRAL_DB_URL}/{_central_list}/?user_id={req_user_id}')
+            f'{CENTRAL_DB_URL}/getprompt_userid/?user_id={req_user_id}')
 
     # 3. A face agent's idle face, made by the live face's own model (owner 27 Nov;
     # avatarforcing_idle): AFTER the cloud merge, so central's fillers are grafted
