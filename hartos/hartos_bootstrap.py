@@ -134,7 +134,8 @@ def _install_device_verifier() -> None:
         from integrations.social.models import db_session
 
         def verify(token: str, peer_address: str) -> dict:
-            owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+            from integrations.agent_engine.capability_setup import setup_owner
+            owner = setup_owner()
             if not owner:
                 return {'status': 'invalid'}
             with db_session(commit=True) as db:
@@ -194,7 +195,8 @@ def _install_peer_admission_ask() -> None:
         from integrations.social.models import db_session
 
         def ask(peer_id: str, peer_address: str) -> bool:
-            owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+            from integrations.agent_engine.capability_setup import setup_owner
+            owner = setup_owner()
             if not owner:
                 return False
             host = (peer_address or '').rsplit(':', 1)[0] or 'unknown'

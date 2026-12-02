@@ -345,7 +345,8 @@ class VisionService:
         if central_lacks('screen_capture'):
             logger.info("Screen capture idle: central has no screen")
             return
-        if not os.environ.get('HEVOLVE_OWNER_USER_ID'):
+        from integrations.agent_engine.capability_setup import setup_owner
+        if not setup_owner():
             logger.info("Screen capture idle: no HEVOLVE_OWNER_USER_ID "
                         "identity to consent-ask or file frames under")
             return
@@ -367,7 +368,8 @@ class VisionService:
             # sign-out, and a captured value kept asking the boot-time guest
             # (no subscriber) after the real user signed in.  The owner who
             # consents this tick is the one its frame is filed under.
-            owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+            from integrations.agent_engine.capability_setup import setup_owner
+            owner = setup_owner()
             state['owner'] = owner
             if not owner:
                 return False
