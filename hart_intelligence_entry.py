@@ -2296,59 +2296,10 @@ threading.Thread(
     target=_wire_vision_to_learning, daemon=True,
     name='vision_learning_wire').start()
 
-
-# ============================================================================
-# Speaker Diarization Pipeline (sidecar subprocess)
-# ============================================================================
-_diarization_service = None
-
-
-def _init_diarization_service():
-    """Start DiarizationService in standalone mode only.
-
-    In bundled mode (Nunba), Nunba owns the lifecycle.
-    Skips if HEVOLVE_DIARIZATION_URL is already set (external service).
-    """
-    global _diarization_service
-    if _is_bundled():
-        logging.getLogger(__name__).info(
-            "[Diarization] Bundled mode — Nunba owns lifecycle")
-        return
-
-    # If user already configured an external diarization URL, don't start sidecar
-    if os.environ.get('HEVOLVE_DIARIZATION_URL', '').strip():
-        logging.getLogger(__name__).info(
-            "[Diarization] External URL configured — skipping sidecar")
-        return
-
-    try:
-        from integrations.audio import DiarizationService
-        _diarization_service = DiarizationService()
-        _diarization_service.start()
-        logging.getLogger(__name__).info(
-            "[Diarization] DiarizationService starting (standalone mode)")
-    except ImportError:
-        logging.getLogger(__name__).info(
-            "[Diarization] audio module not available — disabled")
-    except Exception as e:
-        logging.getLogger(__name__).warning(
-            f"[Diarization] DiarizationService failed to start: {e}")
-
-
-def get_diarization_service():
-    """Get the active DiarizationService instance."""
-    if _diarization_service is not None:
-        return _diarization_service
-    main_mod = sys.modules.get('__main__')
-    if main_mod:
-        return getattr(main_mod, '_diarization_service', None)
-    return None
-
-
-# Boot diarization sidecar in background
-threading.Thread(
-    target=_init_diarization_service, daemon=True,
-    name='diarization_init').start()
+# Who spoke when is the speaker-turns worker's (integrations/audio/
+# speaker_turns.py, C3): no sidecar is started here.  The pyannote/whisperx
+# sidecar this module started in standalone mode is deleted (rv_c3 F1): no
+# client used its :8004 socket and no install shipped whisperx.
 
 # task scheduling and logging
 
@@ -15165,24 +15116,13 @@ def health_readiness():
 
     # Check 6: who spoke when.  The speaker-turns worker says it (C3): where
     # it runs, or that it is not running.  Until 12-02 this line read the
-    # pyannote sidecar, which no desktop install runs (no whisperx); that one
-    # is a temporary second path and keeps a line of its own.
+    # pyannote sidecar, which no desktop install ran (no whisperx); that
+    # sidecar is deleted (rv_c3 F1).
     try:
         from integrations.audio import speaker_turns
         checks['diarization'] = speaker_turns.readiness()
     except Exception as e:
         checks['diarization'] = f'fail: {e}'
-    try:
-        diar = get_diarization_service()
-        if diar is None:
-            checks['diarization_sidecar'] = 'unavailable'
-        else:
-            # A sidecar start() left off (no token, a vault that cannot be
-            # read) is not starting: its own reason is printed.
-            checks['diarization_sidecar'] = ('ready' if diar.is_ready() else
-                                             (diar.get_status().get('reason') or 'starting'))
-    except Exception as e:
-        checks['diarization_sidecar'] = f'fail: {e}'
 
     status_code = 200 if all_ok else 503
     return jsonify({

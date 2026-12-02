@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from integrations.audio import speaker_turns, voiceprint  # noqa: E402
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
-    CONTINUOUS, RATE, ROOM, VOICE, _audio, _frames, _serve)
+    CONTINUOUS, FINAL, RATE, ROOM, VOICE, _audio, _frames, _serve)
 from tests.unit.test_the_open_mic_keeps_what_the_labels_call_speech import (  # noqa: E402
     _frames_of, _labeller, _Mic)
 
@@ -120,6 +120,30 @@ class _TimedMic(_Mic):
         self.sent_at.append(time.perf_counter())
 
 
+class _TheAgentSpeaks(_TimedMic):
+    """The page while the agent's voice plays (Demopage.js:4002-4020): the
+    open utterance is ended ({control: final}) and no frame comes for
+    ``quiet_s``.  ``quiet`` is that stretch, (start, end)."""
+
+    def __init__(self, *a, quiet_s=0.5, **k):
+        super().__init__(*a, **k)
+        self.quiet_s, self.quiet = quiet_s, None
+
+    def __aiter__(self):
+        import asyncio
+
+        async def _gen():
+            for m in self._messages:
+                await asyncio.sleep(0.01)
+                self.consumed += 1
+                yield m
+                if m == FINAL:
+                    t0 = time.perf_counter()
+                    await asyncio.sleep(self.quiet_s)
+                    self.quiet = (t0, time.perf_counter())
+        return _gen()
+
+
 def _embed(_extractor, samples):
     """CAM++ stood in for: the share of the first voice and of the second."""
     k = _kind((np.asarray(samples) * 32768).astype(np.int32))
@@ -127,10 +151,11 @@ def _embed(_extractor, samples):
     return [float((k == 0).sum()) / n, float((k == 1).sum()) / n]
 
 
-def _open_mic(test, messages, diarizer, label_s=0.0):
+def _open_mic(test, messages, diarizer, label_s=0.0, mic=None):
     """The real handler on an open mic for PERSON.  Returns (socket, the
     decodes' audio, the ingested finals' audio, the _hear_voice calls, the
-    label calls' (start, end))."""
+    label calls' (start, end)).  ``mic``: the page's socket class
+    (_TimedMic by default)."""
     finals, ingested, heard, labels = [], [], [], []
     real_hear = wt._hear_voice
     labeller = _labeller()
@@ -149,7 +174,7 @@ def _open_mic(test, messages, diarizer, label_s=0.0):
 
     voiceprint.forget(PERSON)
     test.addCleanup(voiceprint.forget, PERSON)
-    socket = _TimedMic(messages, path='/?user_id=%s' % PERSON)
+    socket = (mic or _TimedMic)(messages, path='/?user_id=%s' % PERSON)
     with mock.patch.object(speaker_turns, 'labels_ready', lambda: True), \
             mock.patch.object(speaker_turns, 'speech_in', _speech_in), \
             mock.patch.object(speaker_turns, 'diarize', diarizer, create=True), \
@@ -226,6 +251,25 @@ class ASlowDiarizer(unittest.TestCase):
         self.assertLess(final_at[0], slow.spans[0][1], 'the final waited for the diarizer')
         self.assertEqual([w for _u, _p, w in heard], ['hello there good morning'])
         self.assertEqual(_window_lines(), [])
+
+
+class AFinalJustBeforeTheAgentSpeaks(unittest.TestCase):
+    """rv_c3 F2: the page ends the utterance when the agent's voice starts
+    and sends no frame while it plays.  The request waited for the next
+    frame, so the final's voice lines waited for the whole reply."""
+
+    def test_its_request_goes_out_without_another_frame(self):
+        """RED at a90f17371: sent at the first frame after the reply."""
+        messages = [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(1.5, OTHER),
+                    FINAL, *_frames(1.0, ROOM)]
+        diarizer = Diarizer()
+        socket, _f, _i, heard, _l = _open_mic(self, messages, diarizer, mic=_TheAgentSpeaks)
+        self.assertEqual(socket.finals(), ['hello there good morning'])
+        self.assertEqual(len(diarizer.spans), 1, 'no diarize request was made')
+        _quiet_from, quiet_to = socket.quiet
+        self.assertLess(diarizer.spans[0][0], quiet_to,
+                        'the request waited for a frame after the agent spoke')
+        self.assertEqual([w for _u, _p, w in heard], ['hello there', 'good morning'])
 
 
 class GateLabelsGoFirst(unittest.TestCase):

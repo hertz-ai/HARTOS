@@ -58,7 +58,10 @@ class EveryWindowIsDecoded(unittest.TestCase):
             w.setsampwidth(2)
             w.setframerate(16000)
             w.writeframes(b'\x10\x00' * 16000)
-        with mock.patch.object(speaker_turns, 'turns_in', _nobody), \
+        # The speaker model's two entries in the app (speech_in, diarize;
+        # turns_in is deleted, rv_c3 F3): neither is asked on a decode.
+        with mock.patch.object(speaker_turns, 'speech_in', _nobody), \
+                mock.patch.object(speaker_turns, 'diarize', _nobody), \
                 mock.patch.object(wt, '_run_engine_chain', _chain):
             out = json.loads(wt._transcribe_impl(clip))
         self.assertEqual(len(decodes), 1, 'a window was refused before the recogniser')
@@ -134,7 +137,7 @@ class TheAppFetchesAndTheWorkerOpens(unittest.TestCase):
                 mock.patch.object(speaker_turns, '_fetch', lambda *a: fetched.append(a)), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, 'download',
                                   lambda self, entry: fetched.append(1) or False):
-            self.assertIsNone(speaker_turns.turns_in(b'\x00\x00' * 16000))
+            self.assertFalse(speaker_turns._open_native())
         self.assertEqual(fetched, [])
 
 

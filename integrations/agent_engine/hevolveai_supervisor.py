@@ -293,7 +293,7 @@ def _resolve_python_exe() -> str:
     """Pick the interpreter the child should run under.
 
     ``core.venv_paths.venv_creator_python``, the one answer every worker
-    spawn uses (gpu_worker, diarization_service): frozen Nunba's bundled
+    spawn uses (gpu_worker, this supervisor): frozen Nunba's bundled
     python-embed, found beside the resolved app binary; ``sys.executable``
     from source.  Using ``sys.executable`` on a frozen build would launch
     a new Nunba GUI instead of Python, so that is only the last resort

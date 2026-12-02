@@ -211,37 +211,18 @@ class TestSpawnPath:
 class TestOneAnswerForTheWorkerInterpreter:
     """Review of 02931fdd4: hevolveai_supervisor and diarization_service each
     joined dirname(sys.executable)/python-embed/python.exe themselves.  Every
-    worker spawn now asks venv_creator_python, the answer the venv check uses."""
+    worker spawn now asks venv_creator_python, the answer the venv check uses.
+    (diarization_service, the pyannote sidecar, is deleted: rv_c3 F1.)"""
 
     def _supervisor(self):
         from integrations.agent_engine import hevolveai_supervisor as sup
         return sup._resolve_python_exe()
-
-    def _diarization(self, monkeypatch):
-        from integrations.audio import diarization_service as ds
-        seen = []
-
-        class _Proc:
-            stdout = None
-
-        monkeypatch.setattr(ds.subprocess, "Popen",
-                            lambda cmd, **kw: seen.append(cmd) or _Proc())
-        # frozen_app sets sys.platform='win32'; on a Linux runner the
-        # Windows-only flag the win32 branch reads does not exist.
-        monkeypatch.setattr(ds.subprocess, "CREATE_NO_WINDOW", 0x08000000,
-                            raising=False)
-        svc = ds.DiarizationService.__new__(ds.DiarizationService)
-        svc._port = 1
-        svc._process = None
-        svc._start_subprocess()
-        return seen[0][0]
 
     def test_frozen_workers_run_python_embed(self, frozen_app, monkeypatch):
         app, embed = frozen_app
         want = venv_paths.venv_creator_python()
         assert want == os.path.realpath(embed / "python.exe")
         assert self._supervisor() == want
-        assert self._diarization(monkeypatch) == want
 
     def test_a_symlinked_frozen_app_is_one_answer_everywhere(
             self, frozen_app, tmp_path, monkeypatch):
@@ -255,12 +236,10 @@ class TestOneAnswerForTheWorkerInterpreter:
         monkeypatch.setattr(sys, "executable", str(link_dir / "Nunba.exe"))
         want = os.path.realpath(embed / "python.exe")
         assert self._supervisor() == want
-        assert self._diarization(monkeypatch) == want
 
     def test_source_workers_run_this_interpreter(self, monkeypatch):
         monkeypatch.setattr(sys, "frozen", False, raising=False)
         assert self._supervisor() == sys.executable
-        assert self._diarization(monkeypatch) == sys.executable
 
 
 class TestPublicNames:

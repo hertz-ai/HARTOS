@@ -2008,8 +2008,7 @@ def unload_whisper():
 # ═══════════════════════════════════════════════════════════════
 # Streaming STT WebSocket Server (faster-whisper)
 #
-# Pattern: same as diarization_server.py — standalone asyncio WebSocket
-# server started as a daemon thread by DiarizationService-style manager.
+# Pattern: a standalone asyncio WebSocket server started in a daemon thread.
 #
 # Protocol:
 #   Client → Server: binary PCM16 audio chunks (16kHz mono) OR
@@ -2211,9 +2210,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # core.resonance_identifier; a hint for the agent's turn, never a
         # gate).  The phone's transcribe route already does this; the desktop
         # mic's stream never did, so nothing it heard reached the window.  A
-        # call's speakers are told apart by the diarization sidecar instead.
-        # An open mic with speech labels hears each voice of the final on
-        # its own line, after this send (C3, _SpeechLabels.diarize).
+        # call stream is not heard here.  An open mic with speech labels
+        # hears each voice of the final on its own line, after this send
+        # (C3, _SpeechLabels.diarize): that line, one voice or several, the
+        # sounds a speech agent reads included, waits for the who-spoke-when
+        # answer or DIARIZE_TIMEOUT_S, where it was heard at once before C3.
         if user_id and not call_id:
             if lane is not None:
                 lane.diarize(pcm, words, text, user_id)
@@ -2599,8 +2600,9 @@ class _SpeechLabels:
     * Who spoke when (C3): each final it kept words for is handed here after
       its send (diarize) and its voices are heard here, off the reply path.
       One request at a time, over the stream's history and the utterance, at
-      most DIARIZE_MAX_SECONDS, sent only when no label is in flight or due
-      (ask), so labels go first on the worker they share.
+      most DIARIZE_MAX_SECONDS, sent only when no label call is running
+      (at the hand-over) or in flight or due (ask), so labels go first on
+      the worker they share.
     """
 
     def __init__(self, received: int):
@@ -2782,7 +2784,8 @@ class _SpeechLabels:
         ceiling's cut) and ``words`` the words sent, with Whisper's times from
         its first sample.  The request is the stream's history and this audio
         together, at most DIARIZE_MAX_SECONDS, ending with this audio; it goes
-        out at the next ask with no label in flight or due.
+        out now when no label call is running, else at the next ask with no
+        label in flight or due.
 
         Heard whole at once, as before C3, when there are no word times or
         the utterance alone is longer than the request may be.  A final still
@@ -2796,6 +2799,13 @@ class _SpeechLabels:
         if self.pending is not None:
             self._hear(self.pending, None)
         self.pending = item
+        # Out now when no label call is running (rv_c3 F2): the page ends
+        # the utterance as the agent's voice starts and sends no frame while
+        # it plays, so waiting for the next frame's ask held this final's
+        # line for the whole reply.  .done(), not harvest(): the finished
+        # label's answer is the handler's to read on its next frame.
+        if self.task is None or self.task[0].done():
+            self._send_diarize()
 
     def _send_diarize(self) -> None:
         """Send the waiting final's request, when there is one and no other
@@ -3502,7 +3512,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
 def start_stt_stream_server(port: int = 0) -> Optional[int]:
     """Start the streaming STT WebSocket server in a daemon thread.
 
-    Same pattern as DiarizationService — asyncio event loop in a thread.
+    An asyncio event loop in a thread.
 
     Args:
         port: Port to bind (0 = auto-select from port registry or dynamic)

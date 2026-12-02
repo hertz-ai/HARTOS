@@ -794,8 +794,6 @@ _ENV_SECRET_MODULES = (
     'integrations.agent_engine.erxes_client',
     'integrations.agent_engine.private_repo_access',
     'integrations.ap2.ap2_protocol',
-    'integrations.audio.diarization_server',
-    'integrations.audio.diarization_service',
     'integrations.channels.agent_tools',
     'integrations.channels.memory.simplemem_store',
     'integrations.channels.oauth_api',

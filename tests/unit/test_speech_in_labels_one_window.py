@@ -223,14 +223,6 @@ class TheWorkerLabelsOneWindowOnItsOwn(unittest.TestCase):
         self.assertEqual(readings.get(True), [(0.0, 1.5)])
         self.assertEqual(out, {'speech': [[0.0, 1.5]]})
 
-    def test_the_stream_route_keeps_the_library_default(self):
-        # The 8-speaker route (Stream, turns_in) reads as before.
-        lib = _TwoReadingsLib(default=[(1.0, 2.5, 0)], sensitive=[(3.0, 3.15, 1)])
-        stream = speaker_turns.Stream.__new__(speaker_turns.Stream)
-        stream._lib, stream._handle = lib, ctypes.c_void_p(77)
-        self.assertEqual(stream.segments(), [(1.0, 2.5, 0)])
-        self.assertEqual(set(lib.readings), {None})
-
     def test_the_binding_declares_the_offline_call(self):
         # The argument types the window bench used (window_bench.py 12-01).
         lib = mock.MagicMock()

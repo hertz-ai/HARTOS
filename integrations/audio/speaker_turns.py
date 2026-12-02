@@ -7,9 +7,10 @@ to 8 speakers)"; "make sure it's language agnostic ... attend to persona
 first"; "diarization responsibility is seperate sources but ingest each
 seperated source so that the agent decides".
 
-What this is: the binding to that model.  Audio goes in as it arrives; out
-come segments ``(start_s, end_s, speaker)`` where ``speaker`` is a number that
-holds for the life of one stream.  It knows no language and writes no words.
+What this is: the binding to that model.  A stretch of audio goes in, labelled
+on its own; out come segments ``(start_s, end_s, speaker)`` where ``speaker``
+is a number that holds within that one answer.  It knows no language and
+writes no words.
 It names nobody: integrations/audio/voiceprint.py (the one speaker pipeline)
 decides which of these numbers is the person the agent serves.
 
@@ -184,9 +185,14 @@ DIARIZE_MAX_SECONDS = 30.0
 #: How long the stream waits for that answer before it hears the utterance
 #: whole: one label step, which every mode's 30 s request ran under (gate 2).
 DIARIZE_TIMEOUT_S = LABEL_STEP_SECONDS
-#: The label worker's numeric pool: one OpenMP thread that sleeps when idle.
-#: One thread labelled a window as fast as two (166 vs 175 ms, window_bench.py
-#: 12-01).  An operator's own value wins (as hevolveai_supervisor.py does).
+#: Asked of the label worker's numeric pool: one OpenMP thread that sleeps
+#: when idle (one thread labelled a window as fast as two, 166 vs 175 ms,
+#: window_bench.py 12-01).  An operator's own value wins (as
+#: hevolveai_supervisor.py does).  The CPU build does NOT keep to it: gate 2
+#: (12-02) measured about 3.3 to 3.5 cores busy in each request's burst, so
+#: a 30 s diarize request on the CPU costs about 2.0 CPU-seconds in 0.6 s.
+#: Why the variable is not read, and whether the runtime takes a thread count
+#: when the model is made (_open_native), is not known yet.
 _LABEL_WORKER_ENV = {'OMP_NUM_THREADS': '1', 'OMP_WAIT_POLICY': 'PASSIVE'}
 
 _lock = threading.Lock()
@@ -404,7 +410,7 @@ def _check(lib, status: int, what: str) -> None:
 
 def _segments_of(lib, handle, setting: Optional[dict] = None) -> List[Tuple[float, float, int]]:
     """Every stretch of speech a handle holds, as (start_s, end_s, speaker),
-    in order: a stream's so far, or one labelled window's.  ``setting``: how
+    in order: one labelled window's or stretch's.  ``setting``: how
     the frame probabilities already computed are read into spans
     (_SegmentConfig's fields); none is the library's default."""
     config = (ctypes.byref(_SegmentConfig(size=ctypes.sizeof(_SegmentConfig), **setting))
@@ -418,56 +424,6 @@ def _segments_of(lib, handle, setting: Optional[dict] = None) -> List[Tuple[floa
     _check(lib, lib.nemo_speech_diar_segments(handle, config, out, n.value, ctypes.byref(n)),
            'segments')
     return [(s.start_time, s.end_time, int(s.speaker)) for s in out[:n.value]]
-
-
-class Stream:
-    """One microphone stream's speaker turns.  One thread at a time (the
-    library's contract); the stream handler owns it."""
-
-    def __init__(self, lib, model):
-        self._lib = lib
-        self._handle = ctypes.c_void_p()
-        _check(lib, lib.nemo_speech_diar_stream_open(model, ctypes.byref(self._handle)), 'open')
-        self._seconds_per_frame = lib.nemo_speech_diar_seconds_per_frame(model)
-        self._pushed = 0
-
-    def push(self, pcm: bytes) -> None:
-        """Feed PCM16 mono 16 kHz, in whatever pieces the microphone sends."""
-        if not self._handle or len(pcm) < 2:
-            return
-        import numpy as np
-        samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype='<i2').astype('float32') / 32768.0
-        _check(self._lib, self._lib.nemo_speech_diar_stream_push_f32(
-            self._handle, samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            len(samples), SAMPLE_RATE), 'push')
-        self._pushed += len(samples)
-
-    def heard_s(self) -> float:
-        """Seconds of audio fed so far."""
-        return self._pushed / float(SAMPLE_RATE)
-
-    def labelled_s(self) -> float:
-        """Seconds of audio the model has labelled so far (it trails heard_s)."""
-        if not self._handle:
-            return 0.0
-        return self._lib.nemo_speech_diar_frame_count(self._handle) * self._seconds_per_frame
-
-    def segments(self) -> List[Tuple[float, float, int]]:
-        """Every stretch of speech so far as (start_s, end_s, speaker), in
-        order; times count from the first sample fed.  Empty = nobody spoke."""
-        if not self._handle:
-            return []
-        return _segments_of(self._lib, self._handle)
-
-    def finish(self) -> None:
-        """No more audio is coming: label the tail the model was still holding."""
-        if self._handle:
-            _check(self._lib, self._lib.nemo_speech_diar_stream_finish(self._handle), 'finish')
-
-    def close(self) -> None:
-        if self._handle:
-            self._lib.nemo_speech_diar_stream_close(self._handle)
-            self._handle = ctypes.c_void_p()
 
 
 try:
@@ -524,8 +480,8 @@ class SpeakerTurnsLoader(_LoaderBase):
     def load(self, entry, run_mode: str = 'cpu') -> bool:
         """Have the verified files on this machine.  That is all "loaded"
         means in the app: the native library is never opened in this
-        process.  The process that decodes speech opens it (turns_in), so a
-        fault in third-party native code ends that worker and not the app
+        process.  The speaker-turns worker opens it (_start), so a fault in
+        third-party native code ends that worker and not the app
         (hartos-91's review, 30 Nov 2026)."""
         global _fetched
         if not self.is_downloaded(entry) and not self.download(entry):
@@ -923,21 +879,8 @@ def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
     process of its own (_worker); nothing native is opened here.  A worker
     that is not running starts where the placement ladder answers now
     (_labelled); where no mode runs, nothing starts and the answer is None."""
-    if _test_process():
-        return None
-    import base64
-    try:
-        answer = _labelled({'op': 'label',
-                            'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
-    except Exception:
-        logger.warning('speaker turns: a window was not labelled', exc_info=True)
-        return None
-    if answer is None:
-        return None
-    speech = answer.get('speech') if isinstance(answer, dict) else None
-    if not isinstance(speech, list) or answer.get('error'):
-        logger.debug('speaker turns: no labels for a window: %s',
-                     answer.get('error') if isinstance(answer, dict) else answer)
+    speech, answer = _asked('label', 'speech', pcm)
+    if speech is None:
         return None
     try:
         spans = [(float(s), float(e)) for s, e in speech]
@@ -956,24 +899,12 @@ def diarize(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
     when the model heard nobody; None when there is no answer (a test
     process, no mode runs here, the worker could not start, an error).
 
-    The labeller's own worker and its offline call (gate 2), placed by the
-    ladder before any start exactly as a label is (_labelled).  Not counted
-    as a label's speed (_record_run): a 30 s stretch is not a label window.
-    The open mic bounds its own wait for this (DIARIZE_TIMEOUT_S); here the
-    wait is the worker's request time."""
-    if _test_process():
-        return None
-    import base64
-    try:
-        answer = _labelled({'op': 'diarize',
-                            'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
-    except Exception:
-        logger.warning('speaker turns: a stretch was not diarized', exc_info=True)
-        return None
-    turns = answer.get('turns') if isinstance(answer, dict) else None
-    if not isinstance(turns, list) or answer.get('error'):
-        logger.debug('speaker turns: no turns for a stretch: %s',
-                     answer.get('error') if isinstance(answer, dict) else answer)
+    The labeller's own worker and its offline call (gate 2), asked as a label
+    is (_asked).  Not counted as a label's speed (_record_run): a 30 s
+    stretch is not a label window.  The open mic bounds its own wait for
+    this (DIARIZE_TIMEOUT_S); here the wait is the worker's request time."""
+    turns, _answer = _asked('diarize', 'turns', pcm)
+    if turns is None:
         return None
     try:
         return [(float(s), float(e), int(k)) for s, e, k in turns]
@@ -981,6 +912,28 @@ def diarize(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
         logger.warning('speaker turns: the worker answered turns that are not numbers: %r',
                        turns[:3])
         return None
+
+
+def _asked(op: str, key: str, pcm: bytes):
+    """One ``op`` request over ``pcm`` to the worker, placed by the ladder
+    before any start (_labelled): (the answer's ``key`` list, the whole
+    answer), or (None, None) in a test process, with no mode here, on an
+    error or a worker error.  What speech_in and diarize share (rv_c3 F7);
+    each reads its own key and converts it."""
+    if _test_process():
+        return None, None
+    import base64
+    try:
+        answer = _labelled({'op': op, 'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
+    except Exception:
+        logger.warning('speaker turns: a %s request got no answer', op, exc_info=True)
+        return None, None
+    got = answer.get(key) if isinstance(answer, dict) else None
+    if not isinstance(got, list) or answer.get('error'):
+        logger.debug('speaker turns: no %s for a %s request: %s', key, op,
+                     answer.get('error') if isinstance(answer, dict) else answer)
+        return None, None
+    return got, answer
 
 
 def speaker_count(pcm: bytes) -> Optional[int]:
@@ -1010,55 +963,20 @@ def readiness() -> str:
     return 'ready (%s)' % (tool.run_mode or 'cpu')
 
 
-def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
-    """Who spoke when in one whole utterance (PCM16 mono 16 kHz), labelled to
-    its last sample: ``[]`` when nobody spoke, None when the model is not on
-    this machine yet or failed (the caller then goes on as if it were absent).
-
-    For the process that decodes speech (the STT worker): it loads the model
-    from disk on first use and never asks for a download; model setup, in the
-    app, does that.  It opens the native library in the process that calls
-    it, so it is called from the speech worker only, never from the app."""
-    if not _open_native():
-        return None
-    with _lock:
-        lib, model = _lib, _model
-    try:
-        stream = Stream(lib, model)
-    except Exception:
-        logger.warning('speaker turns: a stream could not be opened', exc_info=True)
-        return None
-    try:
-        stream.push(pcm)
-        stream.finish()
-        return stream.segments()
-    except Exception:
-        logger.warning('speaker turns: the utterance was not labelled', exc_info=True)
-        return None
-    finally:
-        stream.close()
-
-
 # ── The worker that owns the native library ─────────────────────────────────
 #
 # One process of its own (hartos-91's review of design D6, 30 Nov 2026): the
-# STT worker decodes one request at a time, so frames pushed every quarter
-# second would wait behind a decode, and it stops after five idle minutes,
-# which would end every stream.  This worker keeps one Stream per microphone,
-# built to be fed each frame once so the model always has what came before
-# (NOT fed by anything today: the microphone stopped feeding it in 27d5af136
-# for its CPU cost; see feed()).  The reason for one stream (a
-# word at the first sample of a window fed alone was missed in 10 of 36
-# cases; with 0.1 s in front, 0 of 36).  If it dies the streams are lost and
-# its speaker numbers start again; nothing else is.
+# STT worker decodes one request at a time, so a label would wait behind a
+# decode, and it stops after five idle minutes.  A fault in third-party
+# native code ends this worker, not the app.
 #
-# The open mic's speech labels (design D10, owner 12-01) come through this
-# worker too, as 'label' requests: one window at a time, labelled on its own
-# with no stream state, so nothing grows with time.  So does who spoke when at
-# each open-mic final (C3), as one 'diarize' request over at most
-# DIARIZE_MAX_SECONDS, sent only while no label is in flight (whisper_tool).
-
-_streams = {}
+# Every request is stateless and nothing grows with time.  The open mic's
+# speech labels (design D10, owner 12-01) are 'label' requests: one window at
+# a time, labelled on its own.  Who spoke when at each open-mic final (C3) is
+# one 'diarize' request over at most DIARIZE_MAX_SECONDS, sent only while no
+# label is in flight (whisper_tool).  The per-microphone stream that was fed
+# every frame (Stream, feed, the push/turns/close ops, turns_in) had no
+# caller since 27d5af136 and is deleted (rv_c3 F3).
 
 
 def label_window_lengths() -> List[float]:
@@ -1156,11 +1074,10 @@ def _label(pcm: bytes, speakers: bool = False) -> List[List[float]]:
 
 
 def _synthesize(_model, req: dict) -> dict:
-    """Worker side: label one window, say who spoke when in one stretch
-    ('diarize'), push audio to a microphone's stream, read its turns, or
-    close it."""
+    """Worker side: label one window ('label'), or say who spoke when in one
+    stretch ('diarize')."""
     import base64
-    op, key = req.get('op'), str(req.get('stream') or '')
+    op = req.get('op')
     if op == 'diarize':
         return {'turns': _label(base64.b64decode(req.get('pcm') or ''), speakers=True)}
     if op == 'label':
@@ -1172,28 +1089,7 @@ def _synthesize(_model, req: dict) -> dict:
             if _footprint is not None:
                 out['peak_gb'] = round(_footprint, 3)
         return out
-    if not key:
-        return {'error': 'no stream named'}
-    if op == 'close':
-        stream = _streams.pop(key, None)
-        if stream is not None:
-            stream.close()
-        return {'closed': stream is not None}
-    stream = _streams.get(key)
-    if op == 'push':
-        if stream is None:
-            stream = _streams[key] = Stream(_lib, _model_handle())
-        stream.push(base64.b64decode(req.get('pcm') or ''))
-    elif op != 'turns':
-        return {'error': 'unknown op: %s' % op}
-    if stream is None:
-        return {'turns': None}
-    out = {'heard_s': round(stream.heard_s(), 3), 'labelled_s': round(stream.labelled_s(), 3)}
-    if op == 'turns':
-        a, b = float(req.get('from_s') or 0.0), float(req.get('to_s') or stream.heard_s())
-        out['turns'] = [[round(s, 2), round(e, 2), k] for s, e, k in stream.segments()
-                        if e > a and s < b]
-    return out
+    return {'error': 'unknown op: %s' % op}
 
 
 def _model_handle():
@@ -1202,8 +1098,6 @@ def _model_handle():
 
 
 _tool = None
-_requests = None
-_feeder = None
 
 
 def _worker():
@@ -1232,96 +1126,3 @@ def _worker():
         # (labels_ready, _labelled); each new process measures its first runs.
         _tool.add_observer(_on_worker_event)
     return _tool
-
-
-def _feed_loop():
-    """One thread sends every request, so a microphone's frames reach the
-    worker in the order they came and a slow chunk never blocks the stream
-    that is receiving audio."""
-    while True:
-        req, answer = _requests.get()
-        try:
-            result = _worker().call(req)
-        except Exception as e:
-            result = {'error': str(e)}
-        if answer is not None:
-            answer(result)
-
-
-def _send(req: dict, answer=None) -> None:
-    global _requests, _feeder
-    with _lock:
-        if _requests is None:
-            import queue
-            _requests = queue.Queue()
-            _feeder = threading.Thread(target=_feed_loop, name='speaker-turns-feed',
-                                       daemon=True)
-            _feeder.start()
-    _requests.put((req, answer))
-
-
-class Feed:
-    """One microphone's line to the worker.  ``push`` never waits, because
-    the queue behind it has no bound; read feed()'s docstring before using
-    this: nothing may feed the worker until its four known defects are
-    fixed."""
-
-    def __init__(self, key: str):
-        self.key = str(key)
-
-    def push(self, pcm: bytes) -> None:
-        import base64
-        if pcm:
-            _send({'op': 'push', 'stream': self.key,
-                   'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
-
-    def turns(self, from_s: float, to_s: float) -> Optional[dict]:
-        """What is labelled of a span right now: {'turns': [[start_s, end_s,
-        speaker], ...], 'heard_s', 'labelled_s'}, or None.  Waits for the
-        worker's answer, no longer than the worker's own request time: call
-        it off the event loop."""
-        done, box = threading.Event(), {}
-
-        def _answer(result):
-            box['result'] = result
-            done.set()
-
-        _send({'op': 'turns', 'stream': self.key, 'from_s': from_s, 'to_s': to_s}, _answer)
-        if not done.wait(_worker().request_timeout):
-            return None
-        result = box.get('result') or {}
-        return None if result.get('error') or result.get('turns') is None else result
-
-    def close(self) -> None:
-        _send({'op': 'close', 'stream': self.key})
-
-
-def feed(key) -> Optional[Feed]:
-    """A line to the worker for one microphone, or None: the files are not on
-    this machine yet (model setup is asked for them) or this is a test
-    process, which never starts the real worker.
-
-    NOTHING CALLS THIS, AND IT IS NOT READY TO BE CALLED (review rv_36c0 of
-    15aa7ffa1; the microphone stopped feeding it in 27d5af136).  Four known
-    defects must be fixed before anything feeds it again:
-
-    1. Cost: on a CPU the model uses about 2 CPU-seconds per second of audio
-       (2.0, 2.1, 2.1, 1.9 at the library's own threads and at 1, 2, 4), and
-       the microphone is always open (no push-to-talk).  So about two cores
-       per open microphone.  Running it live needs the owner's yes.
-    2. When the worker refuses to load (runtime or weights not the pinned
-       ones, or a module it cannot import), gpu_worker's start back-off does
-       not hold: about one new worker process every 0.8 s while frames come.
-    3. The queue to the worker (_send) has no bound: about 160 MB an hour
-       whenever the worker is slower than the microphone, and turns() waits
-       behind it.
-    4. ready() asks model setup for the 107 MB weights at every call while
-       they are missing (no longer where no runtime is pinned: D10).
-    """
-    try:
-        from core.platform_paths import under_test
-        if under_test():
-            return None
-    except Exception:
-        logger.debug('speaker turns: could not tell a test process', exc_info=True)
-    return Feed(key) if ready() else None

@@ -10,8 +10,8 @@ length too, so the 30 s NVIDIA peak (187 MiB, gate 2) is in what it reports.
 
 App side: speaker_turns.diarize asks the placement ladder before any start,
 as speech_in does; speaker_count counts the voices of a clip of any length;
-readiness() is the /ready line.  AudioProcessor's speakers come from it, and
-the sidecar's MP3 trail (no reader) is gone.  Nothing native is loaded.
+readiness() is the /ready line.  AudioProcessor's speakers come from it; the
+pyannote sidecar is gone (rv_c3 F1).  Nothing native is loaded.
 """
 import asyncio
 import base64
@@ -85,11 +85,6 @@ class TheWorkerSaysWhoSpokeWhen(unittest.TestCase):
         out, runtime = self._ask([(0.0, 0.8, 0)], pcm=b'')
         self.assertEqual(out['turns'], [])
         self.assertEqual(runtime.offline, [])
-
-    def test_the_cap_is_thirty_seconds_and_the_wait_one_label_step(self):
-        """Gate 2: every mode's 30 s request ran under one label step."""
-        self.assertEqual(st.DIARIZE_MAX_SECONDS, 30.0)
-        self.assertEqual(st.DIARIZE_TIMEOUT_S, st.LABEL_STEP_SECONDS)
 
 
 class TheStartWarmsTheCapsLength(unittest.TestCase):
@@ -185,20 +180,10 @@ class AudioProcessorsSpeakersComeFromTheWorker(unittest.TestCase):
         with mock.patch.object(st, 'speaker_count',
                                lambda pcm: counted.append(len(pcm)) or 2, create=True), \
                 mock.patch('integrations.service_tools.whisper_tool.whisper_transcribe',
-                           lambda path, language=None: '{"text": "hi", "language": "en"}'), \
-                mock.patch.dict(os.environ, {'HEVOLVE_DIARIZATION_URL': ''}):
+                           lambda path, language=None: '{"text": "hi", "language": "en"}'):
             result = asyncio.run(processor.transcribe(str(path), speaker_diarization=True))
         self.assertEqual(result.speakers, ['Speaker_0', 'Speaker_1'])
         self.assertEqual(counted, [2 * 2 * st.SAMPLE_RATE])
-
-
-class TheSidecarKeepsNoMp3Trail(unittest.TestCase):
-
-    def test_no_audio_is_written_by_the_sidecar(self):
-        """Gate 1: ~/.hevolve/audio/<user>.mp3 had no reader.  RED at
-        2e4a4de80."""
-        from integrations.audio import diarization_server
-        self.assertFalse(hasattr(diarization_server, '_export_audio'))
 
 
 if __name__ == '__main__':
