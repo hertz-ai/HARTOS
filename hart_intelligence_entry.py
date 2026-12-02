@@ -11600,12 +11600,10 @@ def _chat_view():
     # so the turn starts clean.
     thread_local_data.clear_creation_flags()
     thread_local_data.clear_agentic_flags()
-    # The turn's request id, bound before anything below asks a model: the
-    # open-mic judge's call is admitted by the llama scheduler under the
-    # thread's id (core.http_pool._classify_llama_call), and bound ~300
-    # lines lower it went with none, as daemon work: up to 120 s for a slot,
-    # pre-empted by any user turn, then no verdict and the words answered
-    # (review of 4e58dddcb).  One bind per /chat call (#590, below).
+    # The turn's request id, bound before anything below asks a model, so
+    # the llama scheduler admits its calls under the thread's id
+    # (core.http_pool._classify_llama_call), never as daemon work.  One
+    # bind per /chat call (#590, below).
     thread_local_data.set_request_id(request_id=request_id)
     # Audit trail (owner 2026-11-20, security.audit_trail): records that carry
     # only this request id (captions, model calls, spoken replies) are this
@@ -11617,13 +11615,6 @@ def _chat_view():
     except Exception:
         app.logger.warning('chat: request not bound on the audit trail', exc_info=True)
 
-    # A final the chat page's always-on mic heard (body open_mic, Nunba
-    # Demopage) is a turn of the person's session, handled as a typed message
-    # is: no "is this for me?" judge decides it and nothing is recorded heard
-    # (agreed with the owner 2026-11-30 19:34 IST; owner 2026-12-01: "i still
-    # see Heard - not for me, i thought we already removed as per yesterday's
-    # discussion").  The page still marks it open_mic: such a final is never
-    # answered "send the same message again".
     # One turn at a time per agent conversation, its person first: a message
     # that finds it busy is kept and read with the others in one turn once it
     # is free, never answered "send it again" (_admit_chat_turn, #288, #303).
