@@ -56,12 +56,16 @@ def get_data_dir() -> str:
     return guarded
 
 
-def _platform_default_data_dir() -> str:
-    """The data root a person's own install uses, ignoring overrides and cache."""
+def _platform_default_data_dir(home=None) -> str:
+    """The data root a person's own install uses, ignoring overrides and cache.
+
+    ``home``: the home folder it sits in, by default this process's.  A test
+    run's home is a private folder, and its identity tripwire
+    (tests/real_state_guard.py) names the person's own here."""
     # Embedded HARTOS OS (systemd service, no home dir)
     if _IS_LINUX and os.path.isfile('/etc/hartos-release'):
         return '/var/lib/hartos'
-    home = os.path.expanduser('~')
+    home = home or os.path.expanduser('~')
     if _IS_WINDOWS:
         return os.path.join(home, 'Documents', 'Nunba')
     if _IS_MACOS:
