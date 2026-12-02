@@ -768,6 +768,13 @@ class VRAMManager:
 
         if self._vendor_tools_absent:
             # Latch the negative so even a TTL refresh cannot restart the storm.
+            # A Mac never has nvidia-smi or rocm-smi, so this is every Mac: its
+            # reading is the Metal one below (psutil, no subprocess), not the
+            # all-zero one.  Latching zero here skipped it, so free_gb was 0.0
+            # on every Mac and Nunba sized the LLM context at its smallest tier
+            # (2026-11-17, M4 16 GB: ctx 4096 < the ~8k-token tool schema).
+            if sys.platform == "darwin":
+                self._metal_reading(info)
             self._gpu_info = info
             return info
 
@@ -1009,26 +1016,33 @@ class VRAMManager:
         # STT/TTS/LLM catalog entries all failing with "insufficient
         # resources" even on machines with plenty of free RAM.
         if sys.platform == "darwin":
-            try:
-                import platform
-
-                import psutil
-                vm = psutil.virtual_memory()
-                info.update({
-                    "name": f"Apple Metal ({'Apple Silicon' if platform.machine() == 'arm64' else 'Intel'})",
-                    "total_gb": round(vm.total / (1024 ** 3), 2),
-                    "free_gb": round(vm.available / (1024 ** 3), 2),
-                    "cuda_available": False,
-                    "metal_available": True,
-                })
-            except Exception:
-                logger.exception("detect_gpu: swallowed Exception")
+            self._metal_reading(info)
 
         if not info["cuda_available"] and not info.get("metal_available"):
             logger.info("No NVIDIA GPU detected (nvidia-smi not found or no CUDA device)")
 
         self._gpu_info = info
         return info
+
+    @staticmethod
+    def _metal_reading(info: Dict) -> None:
+        """Fill ``info`` with a Mac's Metal reading: unified memory, so the
+        system RAM total and what is available now.  Leaves ``info`` as it
+        was if psutil cannot be read."""
+        try:
+            import platform
+
+            import psutil
+            vm = psutil.virtual_memory()
+            info.update({
+                "name": f"Apple Metal ({'Apple Silicon' if platform.machine() == 'arm64' else 'Intel'})",
+                "total_gb": round(vm.total / (1024 ** 3), 2),
+                "free_gb": round(vm.available / (1024 ** 3), 2),
+                "cuda_available": False,
+                "metal_available": True,
+            })
+        except Exception:
+            logger.exception("detect_gpu: swallowed Exception")
 
     def refresh_gpu_info(self, force: bool = False) -> Dict:
         """Re-detect GPU with TTL cache (avoids nvidia-smi spam from multiple threads).
