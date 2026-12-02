@@ -128,8 +128,9 @@ def _record_saves():
 
 def test_every_saver_of_an_agent_record_keeps_its_face():
     saves = _record_saves()
-    # _save_and_enter_review and the two saves of _autonomous_gather_info.
-    assert len(saves) == 3, len(saves)
+    # _save_and_enter_review, the two saves of _autonomous_gather_info and
+    # _restamp_agent_face (a create-page turn's face on a record already here).
+    assert len(saves) == 4, len(saves)
     for stmts, i in saves:
         before = [ast.unparse(s) for s in stmts[:i]]
         assert any(s.startswith('_stamp_agent_face(') for s in before), before[-4:]
@@ -155,6 +156,81 @@ def test_the_interactive_saver_gets_the_face_this_request_names():
     calls = [ast.unparse(n) for n in ast.walk(saver) if isinstance(n, ast.Call)
              and ast.unparse(n.func) == '_stamp_agent_face']
     assert calls == ['_stamp_agent_face(agent_config, prompt_id, _turn_avatar)']
+
+
+def _restamp(prompts_dir):
+    """The REAL _restamp_agent_face (with the real _stamp_agent_face it
+    uses), bound to ``prompts_dir``."""
+    fns = [n for n in _tree().body if isinstance(n, ast.FunctionDef)
+           and n.name in ('_stamp_agent_face', '_restamp_agent_face')]
+    module = ast.Module(body=fns, type_ignores=[])
+    ast.fix_missing_locations(module)
+    ns = {'os': os, 'json': json, 'PROMPTS_DIR': str(prompts_dir)}
+    exec(compile(module, _HIE, 'exec'), ns)
+    return ns['_restamp_agent_face']
+
+
+def _face_on_disk(prompts_dir):
+    with open(os.path.join(prompts_dir, f'{_PID}.json'), encoding='utf-8') as f:
+        return json.load(f).get('teacher_avatar_id')
+
+
+def test_an_agent_made_again_on_the_create_page_takes_the_new_face(tmp_path):
+    """MEASURED live on build #19, 1 Dec 11:37 IST: Rumi (368) made again on
+    the tablet's create page with the owner's photo.  Central's create matched
+    her name and gave back the same prompt_id; this desktop pulled her bundle
+    from the cloud ("recipe_sync: pulled prompt_id=368 (4/4 files written)"),
+    the turn went on as REUSE, no creation saved, and she kept the stock face
+    1802.  The pull stays (owner, 1 Dec: it avoids divergence from the cloud);
+    the record already here takes the face the create page uploaded."""
+    _write_record(tmp_path, {'name': 'Rumi', 'teacher_avatar_id': 1802, 'prompt': 'p'})
+    assert _restamp(tmp_path)(_PID, 1000000029) is True
+    assert _face_on_disk(tmp_path) == 1000000029
+    with open(os.path.join(tmp_path, f'{_PID}.json'), encoding='utf-8') as f:
+        assert json.load(f)['prompt'] == 'p'           # the rest as it was
+
+
+def test_a_turn_naming_no_face_leaves_the_record_as_it_is(tmp_path):
+    _write_record(tmp_path, {'name': 'Rumi', 'teacher_avatar_id': 1802})
+    before = os.path.getmtime(os.path.join(tmp_path, f'{_PID}.json'))
+    assert _restamp(tmp_path)(_PID, None) is False
+    assert _restamp(tmp_path)(_PID, 1802) is False    # same face: no write
+    assert _face_on_disk(tmp_path) == 1802
+    assert os.path.getmtime(os.path.join(tmp_path, f'{_PID}.json')) == before
+
+
+def test_a_record_that_cannot_be_read_is_not_rewritten(tmp_path):
+    with open(os.path.join(tmp_path, f'{_PID}.json'), 'w', encoding='utf-8') as f:
+        f.write('{not json')
+    assert _restamp(tmp_path)(_PID, 1000000029) is False
+    assert _restamp(tmp_path)(4242, 1000000029) is False   # no record at all
+    with open(os.path.join(tmp_path, f'{_PID}.json'), encoding='utf-8') as f:
+        assert f.read() == '{not json'
+
+
+def test_a_create_page_turn_restamps_the_record_after_the_pull():
+    """In _chat_view the face goes on right after the pull-on-demand, inside
+    the same `if prompt_id:`, only when the record is there, with the face
+    this turn names (_turn_avatar: only a creation turn names one)."""
+    chat = next(n for n in _tree().body
+                if isinstance(n, ast.FunctionDef) and n.name == '_chat_view')
+    for block in ast.walk(chat):
+        if not (isinstance(block, ast.If) and ast.unparse(block.test) == 'prompt_id'):
+            continue
+        body = block.body
+        pull = next((i for i, s in enumerate(body) if any(
+            isinstance(c, ast.Call) and ast.unparse(c.func) == 'pull_recipe'
+            for c in ast.walk(s))), None)
+        if pull is None:
+            continue
+        nxt = body[pull + 1]
+        assert isinstance(nxt, ast.If), ast.unparse(nxt)[:120]
+        assert ast.unparse(nxt.test) == (
+            '_turn_avatar is not None and os.path.exists(_prompt_path)')
+        assert [ast.unparse(s) for s in nxt.body] == [
+            '_restamp_agent_face(prompt_id, _turn_avatar)']
+        return
+    raise AssertionError('no pull-on-demand inside `if prompt_id:` in _chat_view')
 
 
 def _pulled(tmp_path, record, prompt_id='345'):

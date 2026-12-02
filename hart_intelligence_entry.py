@@ -8883,6 +8883,35 @@ def _stamp_agent_face(config, prompt_id, turn_avatar=None):
     return config
 
 
+def _restamp_agent_face(prompt_id, turn_avatar):
+    """Put the face a creation turn names on the agent's record that is
+    already on this node, by _stamp_agent_face's rule; True when it wrote.
+
+    Central gives an agent made again under the same name its old prompt_id,
+    so its record is here already, or the pull-on-demand fetched it (kept:
+    it stops this node diverging from the cloud), and the turn goes on as
+    REUSE with no creation save to stamp the face the create page uploaded.
+    MEASURED live 1 Dec 11:37 IST: Rumi (368) made again on the tablet with
+    the owner's photo kept the stock face 1802.  A record that cannot be
+    read, or that has this face already, is left as it is."""
+    try:
+        with open(os.path.join(PROMPTS_DIR, f'{prompt_id}.json'),
+                  'r', encoding='utf-8') as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    before = record.get('teacher_avatar_id')
+    _stamp_agent_face(record, prompt_id, turn_avatar)
+    if record.get('teacher_avatar_id') == before:
+        return False
+    name = os.path.join(PROMPTS_DIR, f'{prompt_id}.json')
+    with open(name, 'w') as json_file:
+        json.dump(record, json_file)
+    return True
+
+
 def _stamp_agent_public(config, prompt_id, turn_public=None):
     """Put the creator's public/private choice on a record a saver is about
     to write: the choice the saving turn names (a bool), else the one the
@@ -12219,6 +12248,12 @@ def _chat_view():
                         f'now reachable')
             except Exception as e:
                 app.logger.debug(f'recipe_sync: pull skipped: {e}')
+        # A creation turn names the face the create page uploaded
+        # (_turn_avatar).  An agent made again under its old name is here
+        # already, or was pulled just above, and goes on as REUSE: its record
+        # takes that face (_restamp_agent_face).
+        if _turn_avatar is not None and os.path.exists(_prompt_path):
+            _restamp_agent_face(prompt_id, _turn_avatar)
 
         # System agents (like Nunba) route directly to langchain casual chat
         # instead of entering gather_info/CREATE mode
@@ -14481,16 +14516,22 @@ def get_prompts():
             _agent['fillers'] = _with_idle_face(
                 _agent.get('fillers') or [], _agent.get('prompt_id'),
                 _agent.get('teacher_avatar_id'), phone_base=_phone_base)
-            # Until its idle clip is made (a quiet machine), the page shows the agent's portrait
-            # (utils/idleFace).  An agent whose face is its avatar names no image of its own, so
-            # it is listed with its avatar's (core.teacher_avatar, cached); none found, as before.
-            if not _agent.get('image_url'):
-                try:
-                    from core.teacher_avatar import lookup_avatar
-                    _agent['image_url'] = lookup_avatar(
-                        _agent.get('teacher_avatar_id')).get('image_url') or ''
-                except Exception:
-                    app.logger.debug(f"/prompts: no portrait for agent {_agent.get('prompt_id')}")
+        # Until its idle clip is made (a quiet machine), the page shows the agent's portrait
+        # (utils/idleFace).  An agent whose face is its avatar names no image of its own, so
+        # it is listed with its avatar's (core.teacher_avatar, cached); none found, as before.
+        # Each avatar is asked once and all at the same time, and the list waits at most
+        # LISTING_BUDGET_S (lookup_avatars; review rv_36c0 F1 on 3628e3fcb).
+        _no_portrait = [_a for _a in _face_agents if not _a.get('image_url')]
+        if _no_portrait:
+            try:
+                from core.teacher_avatar import avatar_id_from, lookup_avatars
+                _portraits = lookup_avatars([_a.get('teacher_avatar_id') for _a in _no_portrait])
+            except Exception:
+                avatar_id_from, _portraits = (lambda _v: None), {}
+                app.logger.debug("/prompts: portraits skipped", exc_info=True)
+            for _agent in _no_portrait:
+                _answer = _portraits.get(avatar_id_from(_agent.get('teacher_avatar_id'))) or {}
+                _agent['image_url'] = _answer.get('image_url') or ''
 
     return jsonify(prompts)
 
