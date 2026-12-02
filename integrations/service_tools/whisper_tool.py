@@ -656,7 +656,8 @@ def _segments_text(texts) -> str:
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
                                model_size: Optional[str] = None,
-                               closed: bool = False) -> Optional[str]:
+                               closed: bool = False,
+                               hint: Optional[str] = None) -> Optional[str]:
     """Transcribe using faster-whisper. Returns JSON string or None on failure.
 
     ``model_size`` is the size the parent decided for this worker's life
@@ -667,6 +668,13 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     interim; the stream and the upload route pass how it ended ('pause',
     'client', 'flush', 'upload').  A stream final (STREAM_FINAL_KINDS) is
     answered with the words the model kept and their times (KEPT_WORDS).
+
+    ``hint``: an open-mic final's conversation (design_1201 S5,
+    addressee.context_hint), given as ``hotwords``, the form the 12-01
+    ablation's hint arm used (codemix_1201/pipeline_ablation.py).
+    faster-whisper keeps at most 223 of its tokens (max_length // 2 - 1) and
+    no max_new_tokens is set, so the prompt and the answer stay within
+    Whisper's 448.
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -706,6 +714,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # language, the English half dropped on 3/4).  Code-switching
         # inside one window is an open defect of the model, not fixed here.
         kwargs["multilingual"] = True
+    if hint:
+        kwargs["hotwords"] = hint
 
     # No rule stands between the audio and the model (owner 2026-11-30:
     # "remove all the frigging hand crafted filters which fails").  Until
@@ -1591,12 +1601,13 @@ _stt_tool = ToolWorker(
 
 def _run_engine_chain(audio_path: str, language: str = None,
                       model_size: Optional[str] = None,
-                      closed: bool = False) -> str:
+                      closed: bool = False, hint: Optional[str] = None) -> str:
     """Try each STT engine in priority order; return the first that answers.
 
     Engine priority: faster-whisper → sherpa-onnx → openai-whisper.
     ``model_size`` is the faster-whisper size the parent decided for this
     worker (see ``_stt_call``); the other engines pick their own.
+    ``hint`` reaches faster-whisper only (_faster_whisper_transcribe).
 
     Returns JSON string with 'text' and 'language' keys.  Callers go
     through _transcribe_impl, which hands this result on as it is.
@@ -1604,8 +1615,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
     # 1. Try faster-whisper (preferred — CTranslate2, 4x faster, multilingual)
     try:
         import faster_whisper  # noqa: F401
-        result = _faster_whisper_transcribe(audio_path, language, model_size,
-                                            closed=closed)
+        result = _faster_whisper_transcribe(audio_path, language, model_size, closed=closed,
+                                            **({'hint': hint} if hint else {}))
         if result:
             return result
     except ImportError:
@@ -1707,7 +1718,7 @@ def _run_engine_chain(audio_path: str, language: str = None,
 
 def _transcribe_impl(audio_path: str, language: str = None,
                      model_size: Optional[str] = None,
-                     closed: bool = False) -> str:
+                     closed: bool = False, hint: Optional[str] = None) -> str:
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
@@ -1723,7 +1734,8 @@ def _transcribe_impl(audio_path: str, language: str = None,
     # what to respond to").  Until then an "energy gate" emptied it when a
     # voice detector had heard no speech, and a text rule emptied lines that
     # were only a sound tag such as "(applause)".
-    return _run_engine_chain(audio_path, language, model_size, closed=closed)
+    return _run_engine_chain(audio_path, language, model_size, closed=closed,
+                             **({'hint': hint} if hint else {}))
 
 
 # The faster-whisper size the live worker was spawned for.  Decided by
@@ -2062,11 +2074,13 @@ STREAM_DRAIN_TIMEOUT_S = 30
 STREAM_LABEL_BIN_SECONDS = 0.05
 
 
-def _transcribe_final(audio_buffer, language=None, kind='final'):
+def _transcribe_final(audio_buffer, language=None, kind='final', hint=None):
     """One final decode on this thread: (words, language, the model's kept
-    words with their times, or None when the decode gave none)."""
+    words with their times, or None when the decode gave none).  ``hint``
+    is passed on only when there is one."""
     _decode_timing.kept_words = None
-    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind)
+    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind,
+                                    **({'hint': hint} if hint else {}))
     return text, lang, getattr(_decode_timing, 'kept_words', None)
 
 
@@ -2127,10 +2141,18 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     labelled speech.  Its start is taken here, after the finals before it
     are done, since a ceiling final may have carried audio in front of it.
 
-    ``lane``: that open mic's _SpeechLabels, given with ``heard``.  A mic
-    final sent with words is then handed to it after the send (diarize), and
-    its voices are heard there, one line per voice, instead of here whole:
-    the send never waits for who spoke when.
+    ``lane``: that open mic's _SpeechLabels, given with ``heard``.  For a
+    mic final (design_1201 speaker_turns_live.md):
+      * S5: when its labels heard a person speak in it, the decode gets the
+        conversation as a hint (addressee.context_hint).  No speech, no hint,
+        so noise is never written as the conversation.  The phones are
+        never hinted: they hear the audio alone (voiceprint.hear).
+      * S4: after the ONE decode, the final waits for who spoke when in it
+        (_SpeechLabels.diarize, at most DIARIZE_TIMEOUT_S), and with two or
+        more voices ONE final carries the words grouped by voice, the
+        persona's first (_grouped_final).  Each voice's own audio is heard
+        for the voice window, and the phones a speech agent wants are worked
+        out per voice there.  No answer, or one voice: today's final.
     """
     import asyncio
     import functools
@@ -2138,12 +2160,18 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     pcm = audio_buffer.getvalue()
     bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
+    hint = None
+    if (lane is not None and heard is not None and user_id and not call_id
+            and start_s is not None
+            and any(e > start_s and s < start_s + len(pcm) / bytes_per_s
+                    for s, e in heard.spans)):
+        hint = await loop.run_in_executor(None, _context_hint, user_id) or None
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
     text, lang, kept = await loop.run_in_executor(None, functools.partial(
-        _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
+        _transcribe_final, audio_buffer, language=stt_lang, kind=kind, hint=hint))
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
     # heard, never where the bytes ran out: the words and audio before the
@@ -2183,8 +2211,25 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             text = ''.join(w[2] for w in said).strip()
             words = said
     if text:
+        # S4: who spoke when, before the send.  Each voice's audio is heard
+        # (its voiceprint letter names it, its phones are worked out for a
+        # speech agent), and the one final carries every word by voice.
+        shown, each_heard = text, False
+        if lane is not None and user_id and not call_id and words:
+            answer, offset_s = lane.diarize(pcm)
+            turns = await answer
+            sources = _sources_of(turns, offset_s, pcm, words) if turns else None
+            if sources:
+                named = []
+                for audio, said in sources:
+                    told = await loop.run_in_executor(
+                        None, _hear_voice, user_id, audio,
+                        ''.join(str(w[2]) for w in said).strip())
+                    named.append((told, said))
+                each_heard = True
+                shown = _grouped_final(named) or text
         await websocket.send(json.dumps({
-            'text': text, 'language': lang, 'is_final': True,
+            'text': shown, 'language': lang, 'is_final': True,
         }))
         _maybe_enqueue_call_segment(call_id, user_id, text, lang, True)
         # Feed this finalized mic segment to HevolveAI's world model for
@@ -2210,14 +2255,13 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # core.resonance_identifier; a hint for the agent's turn, never a
         # gate).  The phone's transcribe route already does this; the desktop
         # mic's stream never did, so nothing it heard reached the window.  A
-        # call stream is not heard here.  An open mic with speech labels
-        # hears each voice of the final on its own line, after this send
-        # (C3, _SpeechLabels.diarize): that line, one voice or several, the
-        # sounds a speech agent reads included, waits for the who-spoke-when
-        # answer or DIARIZE_TIMEOUT_S, where it was heard at once before C3.
-        if user_id and not call_id:
+        # call stream is not heard here.  An open mic's final with two or
+        # more voices was heard voice by voice above (S4); with one voice or
+        # no answer it is heard whole, as before, and the stream waits for
+        # that line so its end does not cut it off.
+        if user_id and not call_id and not each_heard:
             if lane is not None:
-                lane.diarize(pcm, words, text, user_id)
+                await loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
             else:
                 loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
     elif pcm and user_id and not call_id and _phones_wanted(user_id):
@@ -2237,6 +2281,18 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     return bool(text)
 
 
+def _context_hint(user_id) -> str:
+    """addressee.context_hint, imported and read on a thread: the import
+    reaches the chat store's models, which the event loop must not wait for.
+    '' on any failure (a hint, never a gate)."""
+    try:
+        from integrations.audio.addressee import context_hint
+        return context_hint(user_id)
+    except Exception:
+        logger.warning('STT stream: the conversation hint was not read', exc_info=True)
+        return ''
+
+
 def _phones_wanted(user_id) -> bool:
     """phonetic_tool.phones_wanted for this stream's person: a failure means
     no phones, never a failed final."""
@@ -2249,14 +2305,16 @@ def _phones_wanted(user_id) -> bool:
         return False
 
 
-def _hear_voice(user_id, pcm: bytes, words: str) -> None:
+def _hear_voice(user_id, pcm: bytes, words: str):
     """Tell apart the voice of one finalized mic utterance (PCM16 16 kHz
-    mono, in memory: nothing is written) for ``user_id``'s voice window."""
+    mono, in memory: nothing is written) for ``user_id``'s voice window.
+    Returns voiceprint's answer ({'voice': 'A', ...}), or None."""
     try:
         from core.resonance_identifier import ResonanceIdentifier
-        ResonanceIdentifier().hear_voice(str(user_id), pcm, words)
+        return ResonanceIdentifier().hear_voice(str(user_id), pcm, words)
     except Exception:
         logger.warning('STT stream: the voice was not told apart', exc_info=True)
+        return None
 
 
 def _sources_of(turns, offset_s: float, pcm: bytes, words):
@@ -2269,11 +2327,10 @@ def _sources_of(turns, offset_s: float, pcm: bytes, words):
     the words sent, [start_s, end_s, text] from the final's first sample.
 
     A voice's audio is its turns inside the final.  A word goes to the voice
-    whose turn overlaps it most; a word no turn overlaps goes to the nearest
-    turn within STREAM_PAUSE_SECONDS (the bound the open mic keeps words by,
-    _HeardSpeech), and one further away to the voice of the word before it
-    (the word after it, at the start).  No word is ever dropped.  Returned
-    in the order the voices first speak: [(audio, words), ...]."""
+    whose turn overlaps it most; a word no turn overlaps (before the first,
+    between two, after the last) goes to the turn nearest it in time
+    (design_1201 S4).  No word is ever dropped.  Returned in the order the
+    voices first speak: [(audio, [word, ...]), ...]."""
     bps = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE
     duration = len(pcm) / float(bps)
     spans = []
@@ -2291,24 +2348,48 @@ def _sources_of(turns, offset_s: float, pcm: bytes, words):
     placed = []
     for w in words:
         ws, we = float(w[0]), float(w[1])
-        # How much a turn overlaps the word; less than 0 is the gap to it.
-        reach, k = max((min(we, e) - max(ws, s), k) for s, e, k in spans)
-        placed.append(k if reach >= -STREAM_PAUSE_SECONDS else None)
-    known = [k for k in placed if k is not None]
-    if not known:
-        return None
-    voice = known[0]
-    for i, k in enumerate(placed):
-        voice = k if k is not None else voice
-        placed[i] = voice
+        # How much a turn overlaps the word; less than 0 is the gap to it, so
+        # the largest is the turn it overlaps most, else the nearest.
+        _reach, k = max((min(we, e) - max(ws, s), k) for s, e, k in spans)
+        placed.append(k)
     sources = []
     for k in voices:
         audio = b''.join(pcm[int(round(s * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE:
                              int(round(e * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE]
                          for s, e, v in spans if v == k)
-        said = ''.join(str(w[2]) for w, v in zip(words, placed) if v == k).strip()
-        sources.append((audio, said))
+        sources.append((audio, [w for w, v in zip(words, placed) if v == k]))
     return sources
+
+
+def _grouped_final(named) -> Optional[str]:
+    """ONE final's text with its words grouped by voice (design_1201 S4),
+    or None when the voices it names are fewer than two (the final is then
+    today's).
+
+    ``named``: [(voiceprint's answer for a voice's audio, its words), ...]
+    from _sources_of, each word [start_s, end_s, text].  A voice is named by
+    voiceprint's letter; one it could not place is '?', and its words stay
+    (no decoded word is dropped).  Two labels voiceprint calls the same voice
+    are one group.  Each group's words are in time order.  The persona comes
+    first: the voice this device has heard most (voiceprint's 'heard'), then
+    the rest in the order they first spoke."""
+    groups = {}
+    for told, words in named:
+        if not words:
+            continue        # a voice with no words was heard, but has nothing to show
+        letter = (told or {}).get('voice') or '?'
+        group = groups.setdefault(letter, {'heard': 0, 'words': []})
+        group['heard'] = max(group['heard'], (told or {}).get('heard') or 0)
+        group['words'] += words
+    if len(groups) < 2:
+        return None
+    for group in groups.values():
+        group['words'].sort(key=lambda w: float(w[0]))
+    order = sorted(groups, key=lambda k: float(groups[k]['words'][0][0]))
+    persona = max(order, key=lambda k: groups[k]['heard'])
+    order.remove(persona)
+    return '\n'.join('voice %s: %s' % (k, ''.join(str(w[2]) for w in groups[k]['words']).strip())
+                     for k in [persona] + order)
 
 
 def _ws_path(websocket) -> str:
@@ -2598,12 +2679,12 @@ class _SpeechLabels:
       computed from its length (received minus buffered).
     * Every answer that arrives counts, late or not; the utterance it was
       asked for decides only whether it may act (the handler checks that).
-    * Who spoke when (C3): each final it kept words for is handed here after
-      its send (diarize) and its voices are heard here, off the reply path.
-      One request at a time, over the stream's history and the utterance, at
-      most DIARIZE_MAX_SECONDS, sent only when no label call is running
-      (at the hand-over) or in flight or due (ask), so labels go first on
-      the worker they share.
+    * Who spoke when (C3, S4): each final with word times asks here
+      (diarize) and waits for the answer, at most DIARIZE_TIMEOUT_S, before
+      it is sent.  One request at a time, over the stream's history and the
+      utterance, at most DIARIZE_MAX_SECONDS, sent only when no label call
+      is running (at the hand-over) or in flight or due (ask), so labels go
+      first on the worker they share.
     """
 
     def __init__(self, received: int):
@@ -2632,13 +2713,12 @@ class _SpeechLabels:
         self.task = None           # (future, utterance, start, end, asked at)
         self.lapsed = False        # the newest window got no answer
         self._said = False
-        # Who spoke when (C3): the audio of the finals heard so far, newest
-        # last, at most DIARIZE_MAX_SECONDS; the final waiting to be asked
-        # about; the request in flight; and the hearings not yet done.
+        # Who spoke when (C3, S4): the audio of the finals asked about so far,
+        # newest last, at most DIARIZE_MAX_SECONDS; the final waiting to be
+        # asked about; and the request in flight.
         self.history = b''
-        self.pending = None        # (request, pcm, words, text, user_id)
+        self.pending = None        # (request, the final's answer future)
         self.asked = None
-        self.hearing = []
         # The once-per-stream check, off the loop (it reads the files).
         self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
 
@@ -2779,99 +2859,74 @@ class _SpeechLabels:
         future = self._loop.run_in_executor(None, self._turns.speech_in, pcm)
         self.task = (future, utterance, start, end, received)
 
-    def diarize(self, pcm: bytes, words, text: str, user_id) -> None:
-        """A final was sent with ``text``: its voices are heard for
-        ``user_id``'s voice window.  ``pcm`` is its own audio (after a
-        ceiling's cut) and ``words`` the words sent, with Whisper's times from
-        its first sample.  The request is the stream's history and this audio
-        together, at most DIARIZE_MAX_SECONDS, ending with this audio; it goes
-        out now when no label call is running, else at the next ask with no
-        label in flight or due.
-
-        Heard whole at once, as before C3, when there are no word times or
-        the utterance alone is longer than the request may be.  A final still
-        waiting when the next one comes is heard whole: one waits at most."""
+    def diarize(self, pcm: bytes):
+        """Who spoke when in a final with word times (_emit_final, S4):
+        (a future of the answer's turns, or of None when there is none within
+        DIARIZE_TIMEOUT_S from now; where this final starts in the request, in
+        seconds).  ``pcm`` is the final's own audio (after a ceiling's cut).
+        The request is the stream's history and this audio together, at most
+        DIARIZE_MAX_SECONDS, ending with this audio; it goes out now when no
+        label call is running, else at the next ask with no label in flight
+        or due.  None at once when the utterance alone is longer than the
+        request may be.  A final still waiting when the next one comes gets
+        None: one waits at most."""
         cap = int(self._turns.DIARIZE_MAX_SECONDS * STREAM_SAMPLE_RATE) * STREAM_BYTES_PER_SAMPLE
         self.history = (self.history + pcm)[-cap:]
-        item = (self.history, pcm, words, text, user_id)
-        if not words or len(pcm) > cap:
-            self._hear(item, None)
-            return
-        if self.pending is not None:
-            self._hear(self.pending, None)
-        self.pending = item
+        answer = self._loop.create_future()
+        if len(pcm) > cap:
+            answer.set_result(None)
+            return answer, 0.0
+        if self.pending is not None and not self.pending[1].done():
+            self.pending[1].set_result(None)
+        self.pending = (self.history, answer)
+        # The final waits at most DIARIZE_TIMEOUT_S, whether its request is
+        # out or still waiting for a label to finish.
+        self._loop.call_later(self._turns.DIARIZE_TIMEOUT_S,
+                              lambda: answer.done() or answer.set_result(None))
         # Out now when no label call is running (rv_c3 F2): the page ends
         # the utterance as the agent's voice starts and sends no frame while
-        # it plays, so waiting for the next frame's ask held this final's
-        # line for the whole reply.  .done(), not harvest(): the finished
-        # label's answer is the handler's to read on its next frame.
+        # it plays, so waiting for the next frame's ask held this final for
+        # the whole reply.  .done(), not harvest(): the finished label's
+        # answer is the handler's to read on its next frame.  With a label
+        # running, it goes out when that label is answered, so it never
+        # waits for a frame that may not come.
         if self.task is None or self.task[0].done():
             self._send_diarize()
+        else:
+            self.task[0].add_done_callback(lambda _label: self._send_diarize())
+        return answer, (len(self.history) - len(pcm)) / float(self.bps)
 
     def _send_diarize(self) -> None:
         """Send the waiting final's request, when there is one and no other
-        request is in flight (the worker answers one at a time)."""
+        request is in flight (the worker answers one at a time).  Its answer,
+        or None on a failure, settles the final's future unless its time ran
+        out first; a late request is never cancelled."""
         if self.pending is None or (self.asked is not None and not self.asked.done()):
             return
-        item, self.pending = self.pending, None
-        self.asked = self._loop.run_in_executor(None, self._turns.diarize, item[0])
-        # Its failure is read by _hear_after while it waits, and by nobody
-        # after a time-out, so it is read here too.
-        self.asked.add_done_callback(lambda f: f.cancelled() or f.exception())
-        self._hear(item, self.asked)
+        (request, answer), self.pending = self.pending, None
+        if answer.done():
+            return              # its time ran out before it could go
+        self.asked = self._loop.run_in_executor(None, self._turns.diarize, request)
 
-    def _hear(self, item, asked) -> None:
-        import asyncio
-        self.hearing = [t for t in self.hearing if not t.done()]
-        self.hearing.append(asyncio.ensure_future(self._hear_after(item, asked)))
-
-    async def _hear_after(self, item, asked) -> None:
-        """Hear one final's voices: one line per voice the answer to
-        ``asked`` placed in it (_sources_of), or the utterance whole when
-        there is no answer within DIARIZE_TIMEOUT_S, no answer at all, or one
-        voice.  The words sent never change; only the voice window hears."""
-        import asyncio
-        request, pcm, words, text, user_id = item
-        turns, sent_at = None, time.monotonic()
-        if asked is not None:
-            # asyncio.wait, not wait_for: it leaves a late request running
-            # (it is never cancelled), and its time-out takes no task
-            # cancelling, which this HARTOS venv's mixed 3.12 build breaks
-            # ("'coroutine' object has no attribute 'timeout'").
-            done, _late = await asyncio.wait({asked}, timeout=self._turns.DIARIZE_TIMEOUT_S)
-            if asked not in done:
-                logger.info('STT stream: who spoke when was not answered within %.1f s; '
-                            'the final is heard whole', self._turns.DIARIZE_TIMEOUT_S)
-            else:
-                try:
-                    turns = asked.result()
-                except Exception:
-                    logger.warning('STT stream: who spoke when was not answered; the final '
-                                   'is heard whole', exc_info=True)
-        sources = None
-        if turns:
-            sources = _sources_of(turns, (len(request) - len(pcm)) / float(self.bps), pcm, words)
-            logger.debug('STT stream: %d voice(s) in a final of %.1f s, answered in %.2f s',
-                         len(sources or [None]), len(pcm) / float(self.bps),
-                         time.monotonic() - sent_at)
-        for audio, said in sources or [(pcm, text)]:
-            await self._loop.run_in_executor(None, _hear_voice, user_id, audio, said)
+        def _answered(asked):
+            failed = asked.cancelled() or asked.exception() is not None
+            if failed and not asked.cancelled():
+                logger.warning('STT stream: who spoke when was not answered; the final '
+                               'is sent as today', exc_info=asked.exception())
+            if not answer.done():
+                answer.set_result(None if failed else asked.result())
+        self.asked.add_done_callback(_answered)
 
     async def close(self) -> None:
         """The stream ended: the waiting final's request goes out now (no
-        label will be due again), or, with one still in flight, it is heard
-        whole; then the request and the hearings are waited for, at most
-        STREAM_DRAIN_TIMEOUT_S, as the last decode is.  Never raises."""
+        label will be due again), then the request in flight is waited for,
+        at most STREAM_DRAIN_TIMEOUT_S, as the last decode is.  Never
+        raises."""
         import asyncio
         try:
             if self.pending is not None:
-                if self.asked is None or self.asked.done():
-                    self._send_diarize()
-                else:
-                    item, self.pending = self.pending, None
-                    self._hear(item, None)
-            waiting = [t for t in self.hearing + [self.asked]
-                       if t is not None and not t.done()]
+                self._send_diarize()
+            waiting = [t for t in [self.asked] if t is not None and not t.done()]
             if waiting:
                 _done, left = await asyncio.wait(waiting, timeout=STREAM_DRAIN_TIMEOUT_S)
                 if left:
@@ -3270,8 +3325,8 @@ async def _stt_stream_handler(websocket):
                 logger.warning("STT stream: the last decode did not finish within %s s",
                                STREAM_DRAIN_TIMEOUT_S)
         if labels is not None:
-            # The last final's voices (C3): its request, if it still waits,
-            # goes out now, and the hearings finish before the stream ends.
+            # Who spoke when (C3, S4): a request still in flight finishes
+            # before the stream ends.
             await labels.close()
         # Seen at INFO: on 2026-11-24 the owner's mic socket ended at ~14:39
         # with only a DEBUG line, and the page kept showing Stop.
@@ -3425,13 +3480,14 @@ def _transcribe_with_quiet(audio_buffer, language=None):
 
 def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                        language: Optional[str] = None,
-                       kind: str = 'final') -> tuple:
+                       kind: str = 'final', hint: Optional[str] = None) -> tuple:
     """Transcribe accumulated audio buffer on the STT worker (in this
     process only where no worker could be started: _stt_call).
 
     Returns (text, language) tuple.  ``language`` is an optional forced
     language code (from the stream's {type:config} message); None lets
-    faster-whisper auto-detect per utterance.
+    faster-whisper auto-detect per utterance.  ``hint``: an open-mic
+    final's conversation (_emit_final), for faster-whisper's decode.
 
     With ``keep_buffer`` False (the final path) the caller's buffer is
     EMPTIED before the decode, so a caller that also needs the utterance's
@@ -3477,7 +3533,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             wf.writeframes(buf_bytes)
         tmp.close()
 
-        result = _stt_call({
+        req = {
             'op': 'transcribe',
             'audio_path': tmp.name,
             'language': language,
@@ -3485,7 +3541,10 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             # how it ended (``kind``); an interim is ghost text a final will
             # replace.
             'closed': False if keep_buffer else kind,
-        })
+        }
+        if hint:
+            req['hint'] = hint
+        result = _stt_call(req)
         _stt_last_notice = None
         if 'error' in result and not result.get('raw_json'):
             logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
@@ -3877,7 +3936,8 @@ def _synthesize(_model, req: dict) -> dict:
     model_size = req.get('model_size')     # stamped by the parent's _stt_call
     if op == 'transcribe':
         raw = _transcribe_impl(req.get('audio_path'), req.get('language'),
-                               model_size, closed=req.get('closed') or False)
+                               model_size, closed=req.get('closed') or False,
+                               **({'hint': req['hint']} if req.get('hint') else {}))
     elif op == 'detect_language':
         raw = _detect_language_impl(req.get('audio_path'), model_size)
     else:

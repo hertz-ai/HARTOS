@@ -10780,7 +10780,8 @@ def _reuse_agent_hears_phones(user_prompt):
         from integrations.service_tools import phonetic_tool
         need = isinstance(agent, dict) and phonetic_tool.needs_phones(
             agent.get('goal_tags'), agent.get('goal'))
-        phonetic_tool.want_phones(str(user_prompt).rsplit('_', 1)[0], need)
+        phonetic_tool.want_phones(str(user_prompt).rsplit('_', 1)[0], need,
+                                  user_prompt=str(user_prompt))
         return need and phonetic_tool.ready()
     except Exception:
         current_app.logger.warning(

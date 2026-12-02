@@ -151,11 +151,16 @@ def _embed(_extractor, samples):
     return [float((k == 0).sum()) / n, float((k == 1).sum()) / n]
 
 
-def _open_mic(test, messages, diarizer, label_s=0.0, mic=None):
+def _open_mic(test, messages, diarizer, label_s=0.0, mic=None, ready=True, before=None,
+              phones=False):
     """The real handler on an open mic for PERSON.  Returns (socket, the
     decodes' audio, the ingested finals' audio, the _hear_voice calls, the
     label calls' (start, end)).  ``mic``: the page's socket class
-    (_TimedMic by default)."""
+    (_TimedMic by default).  ``ready`` False: no speech labels on this
+    machine (no placement, files missing), so the stream runs as without
+    them.  ``before`` runs with every stand-in in place, before the stream
+    (voices this device heard earlier).  ``phones``: the person's agent
+    works on speech, so each heard voice goes to the phonetic model."""
     finals, ingested, heard, labels = [], [], [], []
     real_hear = wt._hear_voice
     labeller = _labeller()
@@ -175,7 +180,7 @@ def _open_mic(test, messages, diarizer, label_s=0.0, mic=None):
     voiceprint.forget(PERSON)
     test.addCleanup(voiceprint.forget, PERSON)
     socket = (mic or _TimedMic)(messages, path='/?user_id=%s' % PERSON)
-    with mock.patch.object(speaker_turns, 'labels_ready', lambda: True), \
+    with mock.patch.object(speaker_turns, 'labels_ready', lambda: ready), \
             mock.patch.object(speaker_turns, 'speech_in', _speech_in), \
             mock.patch.object(speaker_turns, 'diarize', diarizer, create=True), \
             mock.patch.object(wt, '_transcribe_buffer', _whisper(finals)), \
@@ -184,7 +189,9 @@ def _open_mic(test, messages, diarizer, label_s=0.0, mic=None):
             mock.patch.object(wt, '_hear_voice', _hear), \
             mock.patch.object(voiceprint, 'ready', lambda: True), \
             mock.patch.object(voiceprint, '_embed_samples', _embed), \
-            mock.patch.object(voiceprint, '_phones_wanted', lambda person: False):
+            mock.patch.object(voiceprint, '_phones_wanted', lambda person: phones):
+        if before is not None:
+            before()
         _serve(socket)
     return socket, finals, ingested, heard, labels
 
@@ -199,13 +206,22 @@ def _window_lines():
             if line.startswith('voice ')]
 
 
+#: Today's final for _two_voices(): the decode's words as Whisper wrote them.
+TODAY = 'hello there good morning'
+#: S4: the same words in ONE final, grouped by voice, the persona's first.
+GROUPED = 'voice A: hello there\nvoice B: good morning'
+
+
 class TwoVoicesInOneFinal(unittest.TestCase):
 
     def test_one_final_is_sent_and_the_window_has_a_line_per_voice(self):
         """RED at 2e4a4de80: the utterance was heard once, whole, so the
-        window held one voice and showed nothing."""
-        socket, _f, _i, heard, _l = _open_mic(self, _two_voices(), Diarizer())
-        self.assertEqual(socket.finals(), ['hello there good morning'])
+        window held one voice and showed nothing.  S4 (design_1201 test 3):
+        the one final carries the words grouped by voice.  RED at 18358f01d:
+        the final was the decode's words, ungrouped."""
+        socket, finals, _i, heard, _l = _open_mic(self, _two_voices(), Diarizer())
+        self.assertEqual(socket.finals(), [GROUPED])
+        self.assertEqual(len([d for d in finals if _runs(d)]), 1, 'not ONE decode')
         self.assertEqual(_window_lines(), ['voice A: "hello there"', 'voice B: "good morning"'])
         self.assertEqual([words for _u, _p, words in heard], ['hello there', 'good morning'])
 
@@ -218,18 +234,26 @@ class TwoVoicesInOneFinal(unittest.TestCase):
 
 class TheFinalIsNeverTouched(unittest.TestCase):
 
-    def _finals(self, diarizer):
-        socket, *_rest = _open_mic(self, _two_voices(), diarizer)
-        return [m for m in socket.sent if m.get('is_final')], _rest[2]
+    def _finals(self, diarizer, ready=True):
+        socket, *_rest = _open_mic(self, _two_voices(), diarizer, ready=ready)
+        return [m for m in socket.sent if m.get('is_final') and m.get('text')], _rest[2]
 
     def test_a_failed_diarizer_gives_a_byte_identical_final_and_one_whole_line(self):
-        """GUARD for the page (a final has never waited on diarization); RED
-        for the window at 2e4a4de80 only by the request never being made."""
-        working, _heard = self._finals(Diarizer())
+        """GUARD for the page: with no answer the final is today's, byte for
+        byte, as on a machine with no speech labels (design_1201 test 5)."""
+        today, _heard = self._finals(Diarizer(), ready=False)
         failed, heard = self._finals(Diarizer(fails=True))
-        self.assertEqual(failed, working)
+        self.assertEqual(failed, today)
         self.assertEqual(len(heard), 1, 'heard as before: once, whole')
         self.assertEqual(heard[0][2], 'hello there good morning')
+
+    def test_no_speech_labels_here_is_todays_final_and_no_request(self):
+        """design_1201 test 5: no placement or no files, so no labels: the
+        final is today's path exactly, and nothing is asked."""
+        diarizer = Diarizer()
+        socket, *_rest = _open_mic(self, _two_voices(), diarizer, ready=False)
+        self.assertEqual(socket.finals(), [TODAY])
+        self.assertEqual(diarizer.requests, [])
 
     def test_a_raising_diarizer_is_a_failed_one(self):
         def _raises(pcm):
@@ -264,12 +288,94 @@ class AFinalJustBeforeTheAgentSpeaks(unittest.TestCase):
                     FINAL, *_frames(1.0, ROOM)]
         diarizer = Diarizer()
         socket, _f, _i, heard, _l = _open_mic(self, messages, diarizer, mic=_TheAgentSpeaks)
-        self.assertEqual(socket.finals(), ['hello there good morning'])
+        self.assertEqual(socket.finals(), [GROUPED])
         self.assertEqual(len(diarizer.spans), 1, 'no diarize request was made')
         _quiet_from, quiet_to = socket.quiet
         self.assertLess(diarizer.spans[0][0], quiet_to,
                         'the request waited for a frame after the agent spoke')
         self.assertEqual([w for _u, _p, w in heard], ['hello there', 'good morning'])
+
+
+class _Shaped(Diarizer):
+    """The diarizer answering turns reshaped from the runs it hears:
+    ``shape([(s0, e0, 0), (s1, e1, 1)])`` gives the turns."""
+
+    def __init__(self, shape, **kw):
+        super().__init__(**kw)
+        self.shape = shape
+
+    def __call__(self, pcm):
+        runs = super().__call__(pcm)
+        return None if runs is None else self.shape(runs)
+
+
+class TheFinalCarriesEachVoice(unittest.TestCase):
+    """design_1201 S4: ONE decode and ONE final, its words grouped by voice
+    in time order, the persona's voice first; no decoded word dropped."""
+
+    def test_the_persona_is_first_even_when_it_speaks_second(self):
+        """design test 3.  The persona is the voice this device has heard
+        most (voiceprint): here the second speaker, heard twice before.  RED
+        at 18358f01d: the final was the words ungrouped, in time order."""
+        def _heard_before():
+            for _ in range(2):
+                voiceprint.hear(PERSON, _audio(1.0, OTHER), 'hi')
+        socket, _f, _i, _h, _l = _open_mic(self, _two_voices(), Diarizer(), before=_heard_before)
+        self.assertEqual(socket.finals(), ['voice A: good morning\nvoice B: hello there'])
+
+    def test_a_word_before_the_first_or_after_the_last_label_is_kept(self):
+        """design test 3b: no decoded word is lost; one under no label takes
+        the label nearest in time."""
+        def _shape(runs):
+            (s0, e0, a), (s1, e1, b) = runs
+            return [(s0 + 0.8, e0, a), (s1, e1 - 0.8, b)]
+        socket, *_rest = _open_mic(self, _two_voices(), _Shaped(_shape))
+        self.assertEqual(socket.finals(), [GROUPED])
+
+    def test_a_word_between_two_labels_is_kept(self):
+        """design test 3b, between two labels."""
+        def _shape(runs):
+            (s0, e0, a), (s1, e1, b) = runs
+            return [(s0, s0 + 0.6, a), (e1 - 0.6, e1, b)]
+        socket, *_rest = _open_mic(self, _two_voices(), _Shaped(_shape))
+        self.assertEqual(socket.finals(), [GROUPED])
+
+    def test_a_word_in_overlapping_speech_takes_the_label_it_overlaps_most(self):
+        """design test 4: one decode; the same seconds carry two labels."""
+        def _shape(runs):
+            (s0, e0, a), (s1, e1, b) = runs
+            return [(s0, e0 + 0.4, a), (s1 - 0.4, e1, b)]
+        socket, finals, _i, _h, _l = _open_mic(self, _two_voices(), _Shaped(_shape))
+        self.assertEqual(socket.finals(), [GROUPED])
+        self.assertEqual(len([d for d in finals if _runs(d)]), 1, 'not ONE decode')
+
+    def test_an_agent_that_wants_phones_gets_each_voices_own_sounds(self):
+        """Owner 12-02 (coordinator): the labelled final keeps the phones for
+        an agent that wants them; the label, the words and the phones come
+        from the same utterance.  Each voice's audio goes to the phonetic
+        model once, so the window's line for each voice carries its own
+        sounds."""
+        from integrations.service_tools import phonetic_tool
+        asked = []
+
+        def _phones(person, samples):
+            asked.append(_kind((np.asarray(samples) * 32768).astype(np.int32)))
+            return 'b a l' if len(asked) == 1 else 'k a t'
+        with mock.patch.object(phonetic_tool, 'phones', _phones):
+            socket, *_rest = _open_mic(self, _two_voices(), Diarizer(), phones=True)
+            lines = [line for line in voiceprint.voice_window(PERSON, phones=True).splitlines()
+                     if line.startswith('voice ')]
+        self.assertEqual(socket.finals(), [GROUPED])
+        self.assertEqual([sorted(set(k.tolist()) - {-1}) for k in asked], [[0], [1]])
+        self.assertEqual(lines, ['voice A: "hello there" [b a l]', 'voice B: "good morning" [k a t]'])
+
+    def test_the_page_gets_one_final_so_one_chat_turn(self):
+        """design test 4b: the page turns each final with words into a /chat
+        turn (Demopage, useSpeechRecognition): two voices, one final."""
+        socket, _f, ingested, _h, _l = _open_mic(self, _two_voices(), Diarizer())
+        said = [m for m in socket.sent if m.get('is_final') and m.get('text')]
+        self.assertEqual(said, [{'text': GROUPED, 'language': 'en', 'is_final': True}])
+        self.assertEqual(len([p for p in ingested if _runs(p)]), 1)
 
 
 class GateLabelsGoFirst(unittest.TestCase):

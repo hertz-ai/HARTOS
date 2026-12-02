@@ -60,10 +60,13 @@ FETCH_FREE_SHARE = 0.5
 #: Only the voice window reads them; tool loading never does.
 PHONES_WORDS = ('speech therapy', 'speech delay', 'articulation', 'phonetic')
 
-#: The persons whose own latest turn was with an agent that works on speech,
-#: with when it was.  Phones are worked out only for them, for the speaker's
-#: session window: the phone's transcribe route hears inside its request, so
-#: phones for everyone made every transcription wait (review of 5ecf725e8).
+#: Each person's own latest turn: (its user_prompt, when, whether its agent
+#: works on speech).  Phones are worked out only for persons whose turn says
+#: so, for the speaker's session window: the phone's transcribe route hears
+#: inside its request, so phones for everyone made every transcription wait
+#: (review of 5ecf725e8).  The open mic's hint reads from the same record
+#: which agent the person talks to (current_turn; design_1201 S5: one record
+#: of "the person's current agent turn", read by the phones and the hint).
 _wanted = {}
 _wanted_lock = threading.Lock()
 
@@ -224,24 +227,36 @@ def ready() -> bool:
     return False
 
 
-def want_phones(person: str, wanted: bool) -> None:
+def want_phones(person: str, wanted: bool, user_prompt=None) -> None:
     """The person's own turn says whether their current agent works on speech
     (reuse_recipe._reuse_agent_hears_phones); their latest turn decides.
-    Marks older than the session window are forgotten here."""
+    ``user_prompt``: that turn's, kept for current_turn.  Marks older than
+    the session window are forgotten here."""
     now = time.time()
     with _wanted_lock:
-        for gone in [p for p, at in _wanted.items() if now - at > IDLE_S]:
+        for gone in [p for p, mark in _wanted.items() if now - mark[1] > IDLE_S]:
             del _wanted[gone]
-        if wanted:
-            _wanted[str(person)] = now
-        else:
-            _wanted.pop(str(person), None)
+        _wanted[str(person)] = (user_prompt, now, bool(wanted))
+
+
+def _mark(person):
+    """The person's record within the session window, or None."""
+    with _wanted_lock:
+        mark = _wanted.get(str(person))
+    return mark if mark is not None and time.time() - mark[1] <= IDLE_S else None
 
 
 def _is_wanted(person) -> bool:
-    with _wanted_lock:
-        at = _wanted.get(str(person))
-    return at is not None and time.time() - at <= IDLE_S
+    mark = _mark(person)
+    return bool(mark and mark[2])
+
+
+def current_turn(person):
+    """The user_prompt of ``person``'s own latest turn within the session
+    window, or None: which agent the person talks to, for the open mic's
+    hint (integrations.audio.addressee.context_hint)."""
+    mark = _mark(person)
+    return mark[0] if mark else None
 
 
 def phones_wanted(person) -> bool:
