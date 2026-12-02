@@ -11601,9 +11601,9 @@ def _chat_view():
     thread_local_data.clear_creation_flags()
     thread_local_data.clear_agentic_flags()
     # The turn's request id, bound before anything below asks a model, so
-    # the llama scheduler admits its calls under the thread's id
-    # (core.http_pool._classify_llama_call), never as daemon work.  One
-    # bind per /chat call (#590, below).
+    # the llama scheduler classifies its calls by it (core.http_pool.
+    # _classify_llama_call): a person's turn as user work, where an empty
+    # id reads as daemon work.  One bind per /chat call (#590, below).
     thread_local_data.set_request_id(request_id=request_id)
     # Audit trail (owner 2026-11-20, security.audit_trail): records that carry
     # only this request id (captions, model calls, spoken replies) are this
@@ -11909,7 +11909,7 @@ def _chat_view():
 
     # #590 — the rid is bound BEFORE the speculative block, which RETURNS on
     # the should_speculate path; since the review of 4e58dddcb it is bound at
-    # the top of the turn, before the open-mic judge (above).  With the bind
+    # the top of the turn (above).  With the bind
     # below that block, a turn taking the speculative early return left the
     # rid unbound for the whole rest of the request.  Moved, not duplicated:
     # the single bind still runs exactly once per /chat call, and now on
