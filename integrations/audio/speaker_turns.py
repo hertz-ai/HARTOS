@@ -541,9 +541,10 @@ class SpeakerTurnsLoader(_LoaderBase):
 
 class NoDeviceOfThatKind(RuntimeError):
     """A start in a GPU mode found no Vulkan device of the mode's kind on
-    this machine (no integrated GPU for 'igpu').  Its name reaches the app in
-    the refused start's cause (gpu_worker's _start_cause), and the app marks
-    the mode absent for this Vulkan driver (H1, _mark_absent)."""
+    this machine (no integrated GPU for 'igpu').  The worker dies of it, and
+    its type reaches the app as the refused start's 'died_of' field
+    (gpu_worker's ToolWorker.call, read by _exception_type); the app then
+    marks the mode absent for this Vulkan driver (H1, _mark_absent)."""
 
 
 #: ggml's device calls _vulkan_device_index makes: (restype, argtypes).
@@ -825,11 +826,12 @@ def _place(tool, mode: str) -> None:
 
 def _no_device_of_its_kind(answer, mode) -> bool:
     """The worker's start in 'igpu' was refused because the Vulkan list holds
-    no integrated GPU: its cause names NoDeviceOfThatKind."""
+    no integrated GPU: the type it died of (the refused start's 'died_of',
+    from gpu_worker's own reading of it) is NoDeviceOfThatKind.  Never read
+    from 'cause', which is worded for people and cut at 400 characters."""
     if mode != 'igpu' or not isinstance(answer, dict) or not answer.get('start_failed'):
         return False
-    said = str(answer.get('cause') or '').split(':', 1)[0]
-    return said.rsplit('.', 1)[-1].strip() == NoDeviceOfThatKind.__name__
+    return answer.get('died_of') == NoDeviceOfThatKind.__name__.lower()
 
 
 def _mark_absent(mode: str) -> None:

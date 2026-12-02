@@ -480,6 +480,25 @@ class TheWorkerAsksTheLadderBeforeAnyStart(unittest.TestCase):
         self.assertEqual(m.manager._modes['%s@igpu' % TURNS].get('absent'), list(STAMP))
         self.assertEqual(m.ask(), 'cpu')
 
+    def test_the_miss_is_read_from_the_type_not_the_words_of_the_cause(self):
+        """rv_b1c6 F1: the refused start's 'cause' is written for people and
+        cut at 400 characters (gpu_worker._start_cause).  Reworded or cut,
+        the mark is still written: the app reads the type the worker died of
+        (the answer's died_of), so an NVIDIA-only desktop with a short card
+        does not start a dying 'igpu' worker at every label step."""
+        real = gw._start_cause
+        for label, worded in (('reworded', lambda e: 'the speech worker could not start'),
+                              ('trimmed', lambda e: real(e)[:10])):
+            with self.subTest(label):
+                m = self._machine(cuda_free=None)
+                app(self, m, devices=[RTX])
+                with mock.patch.object(gw, '_start_cause', worded):
+                    self.assertEqual(st.speech_in(VOICE_1S), [(0.0, 1.0)])
+                self.assertEqual(_started(), ['igpu', None])
+                self.assertEqual(m.manager._modes['%s@igpu' % TURNS].get('absent'),
+                                 list(STAMP))
+                st._tool.stop()
+
     def test_a_few_runs_per_start_are_kept_under_the_mode_the_worker_reports(self):
         m = self._machine(cuda_free=None)
         app(self, m)

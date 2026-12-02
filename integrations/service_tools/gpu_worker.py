@@ -1658,6 +1658,7 @@ class ToolWorker:
                 answer = gated_weights_failure(gated, voice=self.tool_name)
                 answer['cause'] = _start_cause(e)
                 answer['start_failed'] = True
+                answer['died_of'] = _exception_type(_died_of(e) or str(e))
                 self._end_start_wait()
                 return answer
             # 'cause': what the child died of, for whoever asked (see
@@ -1665,8 +1666,14 @@ class ToolWorker:
             # 'start_failed': no worker is running, said as a field so a
             # caller need not read the words.  A crash or an error of a
             # worker that DID start never carries it.
+            # 'died_of': the type of the exception it died of, in lower case
+            # ('' when the line names none), as _passing_start_failure reads
+            # it: for a caller that acts on the kind of failure.  'cause' is
+            # written for people (masked, cut at 400 characters) and is never
+            # to be cut apart for its type (rv_b1c6 F1).
             answer = {'error': f'{self.tool_name} worker startup failed: {e}',
-                      'cause': _start_cause(e), 'start_failed': True}
+                      'cause': _start_cause(e), 'start_failed': True,
+                      'died_of': _exception_type(_died_of(e) or str(e))}
             if _passing_start_failure(e):
                 # The same flag a crash mid-request carries: try again
                 # later, the voice is not broken.  Later, not on the next
