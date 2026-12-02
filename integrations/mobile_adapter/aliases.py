@@ -99,9 +99,10 @@ ALIASES: tuple = (
     Alias('GET', CLOUD, '/api/social/consent', '/api/social/consent'),
     # The person's agent list (Android GridViewFragment.getCustomChats, GetPromptListApi:
     # GET https://mailer.hertzai.com/getprompt_userid/?user_id=).  Owner 12-02: "when linked
-    # hybrid just like desktop, when not linked only central".  Linked, the phone gets the list
-    # this desktop's page shows (/prompts: her agents here merged with her cloud-side ones), each
-    # face agent with its own portrait; central records no avatar made here (above), so a list
+    # hybrid just like desktop, when not linked only central".  Linked, the phone gets HARTOS's
+    # get_prompts array (her agents here merged with her cloud-side ones, ids its Integer reads;
+    # not the page's own LOCAL/CLOUD entries), each face agent with its own portrait;
+    # central records no avatar made here (above), so a list
     # read from central showed the stock face on every agent.  Not linked, the call goes to
     # central unchanged.  HARTOS's own app answers it: on a Nunba desktop the host's /prompts
     # is Nunba's page view (an object), and HARTOS's get_prompts is the array the phone parses,

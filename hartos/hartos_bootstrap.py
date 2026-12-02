@@ -265,10 +265,11 @@ def _device_services_window(installing: bool) -> None:
 def _install_mobile_adapter(app) -> None:
     """Step 5c: a person's own phone's cloud API calls, answered by this
     desktop over the device link (integrations.mobile_adapter), one alias
-    row per call, through the API gate _install_api_gate put on ``app``.
-    After the route steps, so the rows it claims are the routes ``app``
-    serves.  Central answers the cloud calls itself and is not a device's
-    desktop."""
+    row per call, through the API gate on the app the row names (``app``,
+    whose gate _install_api_gate put on it, or HARTOS's own app for a HARTOS
+    row; integrations.mobile_adapter.aliases.on_host).  After the route steps,
+    so the rows it claims are routes those apps serve.  Central answers the
+    cloud calls itself and is not a device's desktop."""
     try:
         from security.key_delegation import get_node_tier
         if get_node_tier() == 'central':

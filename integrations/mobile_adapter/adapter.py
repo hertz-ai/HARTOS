@@ -8,8 +8,9 @@ second time.  The phone sends the call as an ``api_request`` on 'dispatch';
 a call this desktop does not answer gets ``not_here`` at once, and the phone
 sends it to the cloud unchanged.
 
-The route runs in-process on the host app, through the same API gate a
-phone's HTTP call passes (security.middleware: the device bearer, the
+The route runs in-process on the app its row names (aliases.Alias.app: the
+host app, or HARTOS's own app for a route whose contract is HARTOS's), through
+the same API gate a phone's HTTP call passes (security.middleware: the device bearer, the
 owner's device_access grant, a JSON body's user_id equal to the token's), as
 a remote caller -- never as this machine -- so the gate applies exactly the
 rules it applies to that phone over HTTP.
@@ -47,7 +48,8 @@ REMOTE_ADDR = 'peerlink-device'
 _NOT_HERE = {'type': API_REPLY, 'not_here': True}
 
 _HOST_APP = None
-#: The rows this desktop claims: aliases.ALIASES on the host app's routes.
+#: The rows this desktop claims: aliases.ALIASES whose route the app each row names serves
+#: (aliases.on_host).
 _ROWS: tuple = ()
 
 
@@ -168,8 +170,9 @@ def handle_api_request(channel: str, data: Any, peer_id: str) -> Optional[dict]:
 def install(app) -> bool:
     """Answer a person's own devices' API calls on the device link: the host
     app, the one 'dispatch' handler (bound once however often this runs), and
-    the paths the handshake names -- the rows whose route ``app`` serves, so
-    call it after the routes are registered.  False when PeerLink is not
+    the paths the handshake names -- the rows whose route the app each row
+    names serves (``app``, or HARTOS's own app for a HARTOS row; aliases.on_host),
+    so call it after the routes are registered.  False when PeerLink is not
     available."""
     try:
         from core.peer_link.channels import API_REQUEST
