@@ -987,9 +987,17 @@ class VRAMManager:
         (record_mode_measurement; for 'igpu' the working set plus the shared GPU memory, both
         system RAM: mode_footprint_gb), else the model's declared RAM (its catalog row's ram_gb:
         nothing guessed), plus MODE_HEADROOM_GB.  Owner 12-02 09:14: "understanding what's the
-        usage for the running system and ... the new model's memory footprint"."""
+        usage for the running system and ... the new model's memory footprint".
+
+        A mode that moves a share of the model off the GPU (record_mode_measurement share_gb: the
+        chat model's 'cpu_projector') takes that share in RAM, so the share is its footprint
+        (projector_offload.md D5: the first CPU encode failed, "failed to allocate CPU buffer of
+        size 672405504", while RAM was short)."""
         if free_ram_gb is None:
             return False
+        share = (self._mode_row(tool_name, mode) or {}).get('share_gb')
+        if share:
+            return free_ram_gb >= share + MODE_HEADROOM_GB
         peak, _rtf = self.mode_measurement(tool_name, mode)
         if peak is None:
             peak = _declared_ram_gb(tool_name)
@@ -1717,6 +1725,11 @@ class VRAMManager:
                 free -= leave_gb
             needed = self.mode_need_gb(tool_name, mode)
             if needed is None or free < needed:
+                continue
+            # A mode that moves a share of the model to RAM needs that RAM free too: the same
+            # RAM check the 'igpu' and 'cpu' modes ask (_ram_covers reads the share).
+            if ((self._mode_row(tool_name, mode) or {}).get('share_gb')
+                    and not self._ram_covers(tool_name, mode, _ram())):
                 continue
             if need == 'live':
                 if mode == 'gpu':

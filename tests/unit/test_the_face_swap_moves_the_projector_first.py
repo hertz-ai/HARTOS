@@ -56,6 +56,11 @@ PROJ_MIB = MMPROJ_BYTES / 1024 ** 2 + PROJ_COMPUTE_MIB
 SHARE_GB = PROJ_MIB / 1024
 # The face's measured CUDA peak (vram_manager's MODE_HEADROOM_GB note: 0.535 GB).
 FACE_PEAK_GB = 0.535
+# System RAM free on the 12-01 CPU-encode rerun that worked (projector_offload.md: 14.9 GB), and
+# the allocation the first try could not make when RAM was short: "failed to allocate CPU buffer
+# of size 672405504".
+FREE_RAM_GB = 14.9
+FAILED_ALLOCATION_BYTES = 672_405_504
 
 
 def _gb(mib):
@@ -106,7 +111,9 @@ def world(tmp_path, monkeypatch):
     # what the mode keeps on the GPU and books 'llm' once it serves.
     w = types.SimpleNamespace(card=card, vm=vm, starts=[], configs=[], notices=[],
                               during_start=lambda: None, started=threading.Event(),
-                              stop_acts=True, serving=True)
+                              stop_acts=True, serving=True, free_ram_gb=FREE_RAM_GB)
+    # The system RAM free, through the manager's one reader of it (_free_ram_gb).
+    monkeypatch.setattr(vmod, '_free_ram_gb', lambda: w.free_ram_gb)
 
     class _LlamaConfig:
         def __init__(self):
@@ -157,6 +164,9 @@ def world(tmp_path, monkeypatch):
     llama_pkg = types.ModuleType('llama')
     llama_cfg = types.ModuleType('llama.llama_config')
     llama_cfg.LlamaConfig = _LlamaConfig
+    # Nunba's one writer of the 'llm' row (llama_config.book_llm_vram).
+    llama_cfg.book_llm_vram = lambda vm_, gb, measured_file=None: vm_._allocations.__setitem__(
+        'llm', gb)
     llama_pkg.llama_config = llama_cfg
     monkeypatch.setitem(sys.modules, 'llama', llama_pkg)
     monkeypatch.setitem(sys.modules, 'llama.llama_config', llama_cfg)
@@ -183,15 +193,6 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(ml, 'get_model_lifecycle_manager', lambda: mlm)
     w.cat, w.orch, w.mlm, w.face = cat, orch, mlm, cat.get(FACE)
     return w
-
-
-def _wait_for(pred, timeout=10.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        if pred():
-            return True
-        time.sleep(0.02)
-    return pred()
 
 
 def _face_need(w):
@@ -225,7 +226,10 @@ def test_the_face_s_swap_moves_the_projector_and_evicts_nothing(world):
     voice-only turn; now the 4B restarts with its projector on the CPU and the face fits."""
     assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is True
     assert world.starts == ['cpu_projector']
-    assert list(world.mlm._swap_queue) == []              # nothing was evicted
+    # Nothing was evicted; the step is given back by the one give-back path, the swap queue
+    # (rv_proj Q5/Q12, owner "zero parallel mechanisms"), keyed as the load's undo asks for it.
+    assert [(e['name'], e['device'], e['evicted_for']) for e in world.mlm._swap_queue] == [
+        ('llm', 'gpu', FACE)]
     assert _gb(world.card.free_mib) >= _face_need(world)  # the face fits beside it now
     assert world.vm.llm_mode() == 'cpu_projector'
     # Said in words, through the existing rerouting notice (owner 11-29), never "getting ready".
@@ -255,6 +259,38 @@ def test_a_stop_that_could_not_act_is_no_move_and_is_not_announced(world):
     assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is False
     assert world.notices == []
     assert world.card.llm_mib == LLM_MIB                  # the 4B never moved
+
+
+def test_a_refused_restart_keeps_the_4b_s_booking_so_the_next_step_down_is_asked(world):
+    """rv_proj MUST FIX 2: the refusal left 'llm' released while the old server still held its
+    memory, so every later step down stopped at "holds no GPU room" (the 10:47 failure again)."""
+    world.stop_acts = False
+    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is False
+    assert world.vm.get_allocations().get('llm') == pytest.approx(_gb(LLM_MIB))
+    world.stop_acts = True                                # the next time the stop can act
+    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is True
+    assert world.starts == ['cpu_projector']
+
+
+# ── RAM: the projector on the CPU needs its RAM free (projector_offload.md D5) ────────────────────
+
+def test_with_ram_too_short_for_the_projector_the_4b_does_not_step(world):
+    """12-01: the first CPU encode failed, "failed to allocate CPU buffer of size 672405504", while
+    RAM was short.  With that much free, the projector's share (its file plus its recorded compute
+    buffer, 0.84 GB) and the headroom do not fit: cpu_projector is refused although the VRAM
+    fits, and the swap goes on to its next lever."""
+    world.free_ram_gb = FAILED_ALLOCATION_BYTES / 1024 ** 3
+    assert world.vm.suggest_offload_mode('llm_main', need='async', running=True, below='gpu',
+                                         leave_gb=_face_need(world)) == 'cpu_only'
+    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is False
+    assert world.starts == [] and world.notices == []
+
+
+def test_with_the_rerun_s_free_ram_the_4b_steps(world):
+    """The rerun that worked had 14.9 GB free; the RAM need is the share plus headroom."""
+    world.free_ram_gb = SHARE_GB + vmod.MODE_HEADROOM_GB
+    assert world.vm.suggest_offload_mode('llm_main', need='async', running=True, below='gpu',
+                                         leave_gb=_face_need(world)) == 'cpu_projector'
 
 
 def test_a_step_that_would_not_free_enough_moves_nothing_and_never_the_whole_4b(world):
@@ -301,9 +337,20 @@ def test_the_restart_carries_its_mode_to_the_spawn(world):
 
 # ── Moving back up ────────────────────────────────────────────────────────────────────────────────
 
+def _step_down(w):
+    assert w.orch._attempt_swap(w.face, w.orch._get_compute_state()) is True
+    assert w.starts == ['cpu_projector']
+
+
 def _face_loads(w):
+    """The face's load books its room and its start writes its lifecycle record, as
+    _register_vram and _register_lifecycle do (after the step, so its record is the new one)."""
+    time.sleep(0.01)
     w.card.free_mib -= 1024
     w.vm._allocations['avatarforcing'] = 1.0
+    w.mlm._models['avatarforcing'] = ml.ModelState(
+        name='avatarforcing', model_type='video_gen', device=ml.ModelDevice.GPU,
+        priority=ml.ModelPriority.WARM, last_access_time=time.time())
 
 
 def _face_unloads(w):
@@ -312,38 +359,84 @@ def _face_unloads(w):
     w.mlm._on_tool_stopped('avatarforcing')
 
 
-def test_the_4b_moves_back_up_when_the_face_unloads(world):
-    assert world.mlm._restart_llm('cpu_projector') is True
+def test_the_4b_moves_back_up_on_the_tick_after_the_face_unloads(world):
+    _step_down(world)
+    assert [e['name'] for e in world.mlm._swap_queue] == ['llm']
     _face_loads(world)
-    world.started.clear()
     _face_unloads(world)
-    assert _wait_for(lambda: world.starts == ['cpu_projector', 'gpu']), (
-        f"the 4B never moved back up: {world.starts}")
+    world.mlm._process_swap_queue()               # phase 12 of the lifecycle tick
+    assert world.starts == ['cpu_projector', 'gpu'], "the 4B never moved back up"
     assert world.vm.llm_mode() == 'gpu'
-    assert world.notices and world.notices[-1][0] == 'Rerouting compute'
+    assert list(world.mlm._swap_queue) == []      # given back: the entry leaves the queue
+    assert world.notices[-1][0] == 'Rerouting compute'
 
 
 def test_the_move_up_waits_for_the_4b_s_gap(world):
-    assert world.mlm._restart_llm('cpu_projector') is True
+    _step_down(world)
     _face_loads(world)
     world.sched.in_flight = 1
     _face_unloads(world)
-    time.sleep(0.4)
-    assert world.starts == ['cpu_projector']          # a request is in flight: not yet
+    world.mlm._process_swap_queue()               # a request is in flight: not this tick
+    assert world.starts == ['cpu_projector']
+    assert [e['name'] for e in world.mlm._swap_queue] == ['llm']
     world.sched.in_flight = 0
-    assert _wait_for(lambda: world.starts == ['cpu_projector', 'gpu']), world.starts
+    world.mlm._process_swap_queue()               # the next tick, in its gap
+    assert world.starts == ['cpu_projector', 'gpu']
 
 
-def test_after_the_swap_the_4b_stays_down_while_the_face_holds_its_room(world):
-    """No ping-pong: the room the step made is the face's while it loads and runs."""
-    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is True
-    world.mlm.chat_model_room_check()           # the tick's check, before the face books its room
+def test_the_4b_stays_down_while_the_face_holds_its_room_even_idle(world):
+    """No ping-pong: the room the step made is the face's while it is on the GPU, starting,
+    running or idle (an idle face still holds its memory)."""
+    _step_down(world)
+    assert [e['name'] for e in world.mlm._swap_queue] == ['llm']
+    world.mlm._process_swap_queue()               # before the face's record is written
     _face_loads(world)
-    world.mlm.chat_model_room_check()           # and after
-    time.sleep(0.4)
+    world.mlm._process_swap_queue()               # while it runs
+    world.mlm._models['avatarforcing'].priority = ml.ModelPriority.IDLE
+    world.mlm._process_swap_queue()               # idle, still loaded
     assert world.starts == ['cpu_projector']
     _face_unloads(world)
-    assert _wait_for(lambda: world.starts == ['cpu_projector', 'gpu']), world.starts
+    world.mlm._process_swap_queue()
+    assert world.starts == ['cpu_projector', 'gpu']
+
+
+def test_a_face_load_that_fails_gives_the_4b_its_room_back_at_once(world):
+    """The load's own undo (ModelOrchestrator._undo_swap -> undo_swap) gives the step back."""
+    _step_down(world)
+    assert [e['name'] for e in world.mlm._swap_queue] == ['llm']
+    world.mlm.undo_swap(FACE)
+    assert world.starts == ['cpu_projector', 'gpu']
+    assert list(world.mlm._swap_queue) == []
+
+
+# ── A crash while stepped down (rv_proj MUST FIX 3) ───────────────────────────────────────────────
+
+def _crash(w):
+    """llama-server dies: its memory is free, its booking released, the watchdog queues it."""
+    w.card.free_mib += w.card.llm_mib
+    w.card.llm_mib = 0
+    w.serving = False
+    w.mlm._models['llm'] = ml.ModelState(name='llm', model_type='llm', device=ml.ModelDevice.GPU,
+                                         priority=ml.ModelPriority.ACTIVE)
+    w.mlm._handle_dead_process('llm', 1, 'llm_server')
+    w.mlm._restart_pending['llm']['retry_after'] = 0      # due now
+    w.mlm._process_restart_queue()
+
+
+def test_a_crash_restart_while_the_face_holds_the_room_is_not_on_the_gpu(world):
+    _step_down(world)
+    _face_loads(world)
+    _crash(world)
+    assert world.starts[-1] != 'gpu', world.starts
+    assert world.starts == ['cpu_projector', 'cpu_projector']
+
+
+def test_a_crash_restart_after_the_face_left_is_on_the_gpu(world):
+    _step_down(world)
+    _face_loads(world)
+    _face_unloads(world)
+    _crash(world)
+    assert world.starts[-1] == 'gpu'
 
 
 # ── The face's own ladder is unchanged ────────────────────────────────────────────────────────────
