@@ -92,8 +92,10 @@ def _session_built(rr, agent_id, display):
         remember(f'{LEARNER}_{agent_id}', _named(agent_id, display))
 
 
-def _chat_agent_says(rr, monkeypatch, agent_id, reply):
-    """chat_agent on a warm session, the group turn answering ``reply``."""
+def _chat_agent_says(rr, monkeypatch, agent_id, reply, during=None,
+                     request_id='msg_test_sim'):
+    """chat_agent on a warm session, the group turn answering ``reply``;
+    ``during`` runs inside the group turn first (a send the turn makes)."""
     session = f'{LEARNER}_{agent_id}'
     for name, value in (('clear_action_states', None),
                         ('_reuse_forget_reasks', None),
@@ -118,9 +120,14 @@ def _chat_agent_says(rr, monkeypatch, agent_id, reply):
     def _turn(*a, **k):
         yield True
     monkeypatch.setattr(rr.helper_fun, 'group_turn', _turn, raising=True)
-    monkeypatch.setattr(rr, 'get_agent_response', lambda *a, **k: reply,
+
+    def _group_turn_answers(*a, **k):
+        if during is not None:
+            during()
+        return reply
+    monkeypatch.setattr(rr, 'get_agent_response', _group_turn_answers,
                         raising=True)
-    return rr.chat_agent(LEARNER, 'hello', agent_id, None, 'msg_test_sim')
+    return rr.chat_agent(LEARNER, 'hello', agent_id, None, request_id)
 
 
 def _send(rr, agent_id, text):
@@ -330,3 +337,126 @@ class TestWhatTheGreetingKeeps:
             '_reuse_remember_greeting(user_prompt, _saved_personality)')
         prompt_at = src.index('_personality_block = build_personality_prompt(')
         assert named_at < record_at < prompt_at
+
+
+# MEASURED LIVE 2026-12-02 on Nunba (desktop, local 4B, user 10202), two
+# turns, one cut.  Each turn's send was the session's first message to the
+# person, so it kept the greeting and was spoken as it was sent.  The turn's
+# reply was that send's own text (the held-turn [SYNTHESIS] branch at 23:01,
+# the every-step-finished one at 23:29), and what left HARTOS was the send
+# WITHOUT its first paragraph, the greeting.  So the reply was not the send
+# any more: it was spoken a second time and shown as a second bubble.
+#   23:01:24 Einstein (agent 1796072370280): the greeting "Hey there! I'm
+#            Einstein, and I'm genuinely excited to work with you on this."
+#            then a fact, a <sing> rhyme and a question.
+#   23:29:00 story agent 359: its plan writer's greeting "Goodnight, little
+#            one. Let's drift into a story together." then the story.
+EINSTEIN_ID, EINSTEIN_NAME = '1796072370280', 'Einstein'
+EINSTEIN_BODY = (
+    "\n\nHere's a fun fact about light: Light travels so fast that it takes "
+    "about 8 minutes for sunlight to reach us from the Sun! That means "
+    "whenever you look at the Sun, you're actually seeing it as it was 8 "
+    "minutes ago.\n\n<sing>\nLight moves fast, oh so bright,\nAcross the sky, "
+    "it's shining bright.\nFrom the Sun to us, it takes a while,\nIn 8 "
+    "minutes, light arrives!\n</sing>\n\nWhat would you like to explore next?")
+STORY_ID = '359'
+STORY_GREETING = "Goodnight, little one. Let's drift into a story together."
+STORY_BODY = (
+    "\n\nOnce, there was a little elephant named Elara who loved the sun but "
+    "feared the dark. As night fell, her big ears twitched with worry.\n\n"
+    "Her wise grandmother appeared gently. \"Elara, the dark is not your "
+    "enemy. It's just a quiet blanket that wraps the world in rest.\"\n\n"
+    "And so, Elara slept soundly, knowing the dark was safe. And you, little "
+    "one, can too.\n\nGoodnight.")
+
+
+def _story_built(rr):
+    """Agent 359's session: its prompt file's personality carries the plan
+    writer's greeting (data/prompts/359.json greeting_style)."""
+    from core import agent_personality as ap
+    saved = ap.AgentPersonality(
+        agent_name='write.local.ember', role='assistant',
+        persona_name='write.local.ember', primary_traits=[],
+        tone='warm-casual', greeting_style=STORY_GREETING)
+    rr._reuse_remember_greeting(
+        f'{LEARNER}_{STORY_ID}',
+        ap.with_spoken_name(saved, 'Ember', agent_id=STORY_ID))
+
+
+def _a_turn_that_sends(rr, monkeypatch, agent_id, send, reply):
+    """One person's turn on the desktop: the group sends ``send`` (spoken
+    as it is sent, crossbar_publish._speak_send) and the turn's reply is
+    ``reply``.  Returns (the reply chat_agent made, the texts spoken as they
+    were sent, what the turn's end then says: turn_speech_text, the reader
+    _chat_reply speaks by)."""
+    from core.peer_link import crossbar_publish as cp
+    from hartos.threadlocal import thread_local_data
+    for name in ('_turn_sends', '_turn_spoken', '_turn_cut'):
+        monkeypatch.setattr(cp, name, {}, raising=True)
+    speak = MagicMock(name='_tts_synthesize_and_publish')
+    monkeypatch.setattr(sys.modules['hart_intelligence'],
+                        '_tts_synthesize_and_publish', speak, raising=False)
+    thread_local_data.set_turn_voice({'turn': 'msg_test_sim', 'avatar_id': None,
+                                      'media_mode': None, 'language': 'en'})
+    try:
+        made = _chat_agent_says(rr, monkeypatch, agent_id, reply,
+                                during=lambda: _send(rr, agent_id, send))
+    finally:
+        thread_local_data.set_turn_voice(None)
+    spoken = [call.args[0] for call in speak.call_args_list]
+    return made, spoken, cp.turn_speech_text('msg_test_sim', made)
+
+
+class TestTheReplyThatIsTheGreetingSendIsThatSend:
+
+    def _says_it_once(self, rr, monkeypatch, publisher, agent_id, send):
+        from integrations.channels.media.tts_text_normalizer import (
+            words_without_media_tags)
+        made, spoken, said_at_the_end = _a_turn_that_sends(
+            rr, monkeypatch, agent_id, send, send)
+        assert spoken == [send], 'the first send keeps its greeting'
+        assert made == send, (
+            "the turn's reply is its send, and lost the send's first "
+            "paragraph, the greeting")
+        assert said_at_the_end == '', 'the send was spoken a second time'
+        # What the person reads: the reply's words are the bubble the send
+        # already showed (Nunba chatBubble.repeatsShownMessage shows a reply
+        # once when its trimmed words are a send's of the same turn).
+        assert (words_without_media_tags(made).strip()
+                == _published_texts(publisher)[0].strip())
+
+    def test_einsteins_held_turn_reply_is_his_whole_send(
+            self, rr, monkeypatch, publisher):
+        """23:01, the held-turn branch, a send with a <sing> rhyme.  RED
+        before the fix: the reply was the send without the greeting."""
+        greeting = _greeting(EINSTEIN_ID, EINSTEIN_NAME)
+        assert greeting == ("Hey there! I'm Einstein, and I'm genuinely "
+                            "excited to work with you on this.")
+        _session_built(rr, EINSTEIN_ID, EINSTEIN_NAME)
+        self._says_it_once(rr, monkeypatch, publisher, EINSTEIN_ID,
+                           greeting + EINSTEIN_BODY)
+
+    def test_the_story_turns_reply_is_the_whole_story(
+            self, rr, monkeypatch, publisher):
+        """23:29, the every-step-finished branch, a plain story.  RED before
+        the fix: the reply began "Once, there was a little elephant"."""
+        _story_built(rr)
+        assert rr._reuse_greeting[f'{LEARNER}_{STORY_ID}']['greeting'] == (
+            STORY_GREETING)
+        self._says_it_once(rr, monkeypatch, publisher, STORY_ID,
+                           STORY_GREETING + STORY_BODY)
+
+    def test_any_other_reply_still_drops_the_greeting(
+            self, rr, monkeypatch, publisher):
+        """Only that send's own text is that message.  A reply of the same
+        turn in other words, and the same words in a later turn, are later
+        messages and lose the greeting as before."""
+        _story_built(rr)
+        send = STORY_GREETING + STORY_BODY
+        made, _, _ = _a_turn_that_sends(
+            rr, monkeypatch, STORY_ID, send,
+            STORY_GREETING + "\n\nDid you like the story?")
+        assert made == 'Did you like the story?'
+        assert _chat_agent_says(rr, monkeypatch, STORY_ID, send,
+                                request_id='msg_test_next') == (
+            STORY_BODY.lstrip())

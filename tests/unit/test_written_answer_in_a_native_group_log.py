@@ -804,7 +804,7 @@ class TestAPersonsTurnGetsTheWholeReSteerBudget(_ReuseOnARealLog, _Harness):
         self.patch(rr, '_start_reuse_action', lambda *a, **k: None)
         self.patch(rr, 'get_role', lambda *a, **k: 'role')
         self.patch(rr.helper_fun, 'bind_agents_to_turn_model', lambda *a, **k: True)
-        self.patch(rr, '_reuse_greet_once', lambda up, response: response)
+        self.patch(rr, '_reuse_greet_once', lambda up, response, turn=None: response)
         self.patch(rr, '_reuse_spoke', lambda *a, **k: None)
         self.patch(rr, '_reuse_request_is_a_person',
                    lambda rid: str(rid or '').startswith('person'))

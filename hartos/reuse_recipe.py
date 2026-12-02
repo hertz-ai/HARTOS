@@ -1272,7 +1272,7 @@ def _reuse_remember_greeting(user_prompt, personality):
                                  f"{err!r}; later messages keep it as written")
 
 
-def _reuse_greet_once(user_prompt, text):
+def _reuse_greet_once(user_prompt, text, turn=None):
     """``text`` without the session's greeting at its start when the agent
     has already said something to the person in this session; else ``text``.
 
@@ -1284,13 +1284,22 @@ def _reuse_greet_once(user_prompt, text):
     with you on this."  So a repeat is dropped here, not left to the model.
     Only the exact greeting, only at the start, only where it ends a word,
     and never down to nothing: a message that is only the greeting stays (an
-    empty reply is a failed turn, #797)."""
+    empty reply is a failed turn, #797).
+
+    A turn's reply (``turn``: its request id) that is word for word the send
+    which first said something in the session, in that send's own turn, is
+    that same message, and stays as it was sent (_reuse_spoke).  Live
+    2026-12-02 23:01 (Einstein) and 23:29 (story agent 359): the send kept
+    its greeting, the turn's reply was the send's own text, and it lost the
+    greeting here, so the person heard and read the rest of it twice."""
     try:
         record = _reuse_greeting.get(user_prompt)
         if not isinstance(text, str) or not isinstance(record, dict):
             return text
         greeting = str(record.get('greeting') or '').strip()
         if not record.get('said') or not greeting:
+            return text
+        if turn is not None and record.get('said_by') == (str(turn), text):
             return text
         body = text.lstrip()
         if not body.startswith(greeting):
@@ -1312,12 +1321,15 @@ def _reuse_greet_once(user_prompt, text):
         return text
 
 
-def _reuse_spoke(user_prompt):
+def _reuse_spoke(user_prompt, said_by=None):
     """The agent has said something to the person in this session: a send
-    that reached them, or a turn's reply."""
+    that reached them, or a turn's reply.  ``said_by``: a send's (turn,
+    text), kept when it is the first thing said (_reuse_greet_once)."""
     try:
         record = _reuse_greeting.get(user_prompt)
         if isinstance(record, dict):
+            if said_by is not None and not record.get('said'):
+                record['said_by'] = said_by
             record['said'] = True
     except Exception:
         pass
@@ -1408,7 +1420,7 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
                 _ctx_safe_log(
                     'info',
                     f'Message published locally with request_id: {intermediate_request_id}')
-                _reuse_spoke(user_prompt)
+                _reuse_spoke(user_prompt, (original_request_id, response))
                 return sent
             _ctx_safe_log(
                 'error',
@@ -1444,7 +1456,7 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
         _ctx_safe_log(
             'info',
             f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
-        _reuse_spoke(user_prompt)
+        _reuse_spoke(user_prompt, (original_request_id, response))
         return sent
     finally:
         _settle_send_mark(user_prompt, unique_message_key, outcome)
@@ -11885,7 +11897,7 @@ def chat_agent(user_id, text, prompt_id, file_id, request_id):
                                           user_message, role, user_id, prompt_id, request_id)
         # The greeting once per session, not again at the start of a later
         # reply (live 18:59:16 and 19:01:04, see _reuse_greet_once).
-        response = _reuse_greet_once(user_prompt, response)
+        response = _reuse_greet_once(user_prompt, response, turn=request_id)
         if isinstance(response, str) and response.strip():
             _reuse_spoke(user_prompt)
         llm_call_track[user_prompt]['count'] = 0
