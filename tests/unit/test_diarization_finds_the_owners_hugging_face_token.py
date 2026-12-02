@@ -456,20 +456,23 @@ def test_the_lookups_own_log_line_carries_no_secret_from_the_vaults_error(caplog
 # included, for as long as the app ran.
 
 def _readiness_word(diar):
-    """The readiness route's own line for the diarization check, taken from
-    hart_intelligence_entry.py and run for ``diar``."""
+    """The readiness route's own line for the sidecar, taken from
+    hart_intelligence_entry.py and run for ``diar``.  Its key is
+    'diarization_sidecar' since C3 (12-02): 'diarization' is the
+    speaker-turns worker's line now (speaker_turns.readiness)."""
     import ast
     from pathlib import Path
     source = (Path(ds.__file__).resolve().parents[2]
               / 'hart_intelligence_entry.py').read_text(encoding='utf-8')
+    key = "checks['diarization_sidecar']"
     lines = [n for n in ast.walk(ast.parse(source))
-             if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "checks['diarization']"
+             if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == key
              and 'is_ready' in ast.unparse(n.value)]
     assert len(lines) == 1, [ast.unparse(n) for n in lines]
     names = {'checks': {}, 'diar': diar}
     exec(compile(ast.fix_missing_locations(ast.Module(body=lines, type_ignores=[])),
                  'hart_intelligence_entry.py', 'exec'), names)
-    return names['checks']['diarization']
+    return names['checks']['diarization_sidecar']
 
 
 def test_readiness_names_a_sidecar_that_is_off_for_want_of_a_token(rig):

@@ -9,6 +9,14 @@ Derived from speaker_diarization/main.py but with:
 
 Usage:
     python -m integrations.audio.diarization_server --port 8004
+
+A temporary second path (C3, 12-02).  Who spoke when is the speaker-turns
+worker's (integrations/audio/speaker_turns.py: the open mic's finals, /ready,
+Nunba's POST /voice/diarize, AudioProcessor).  This sidecar stays only for a
+possible Android client of :8004 (SpeechService.java's message format is
+still parsed below); it is removed once no such client is found.  It wrote
+every chunk to ~/.hevolve/audio/<user>.mp3 until 12-02; nothing read those
+files (gate 1, sidecar_list.md), so it writes nothing now.
 """
 import argparse
 import asyncio
@@ -61,7 +69,7 @@ def _parse_message(raw):
         return ast.literal_eval(raw)
 
 
-async def diarization(websocket, diarize_model, output_dir, device):
+async def diarization(websocket, diarize_model, device):
     """Handle a single WebSocket connection for speaker diarization."""
     import torch
 
@@ -101,10 +109,6 @@ async def diarization(websocket, diarize_model, output_dir, device):
                         logging.info(
                             f'Speakers: {unique_speakers} '
                             f'for user_id {user_id}')
-
-                        # Export/append MP3 for audit trail
-                        _export_audio(
-                            audio_data_bytes, user_id, output_dir)
 
                         # Voice signature enrollment — dispatched to HevolveAI
                         try:
@@ -151,30 +155,7 @@ def _cleanup_stream(user_id):
         del audio_streams[user_id]
 
 
-def _export_audio(audio_data_bytes, user_id, output_dir):
-    """Export audio chunk as MP3, appending to existing file."""
-    try:
-        from pydub import AudioSegment
-    except ImportError:
-        return
-
-    try:
-        audio_segment = AudioSegment(
-            data=audio_data_bytes,
-            sample_width=BYTES_PER_SAMPLE,
-            frame_rate=SAMPLE_RATE,
-            channels=CHANNELS,
-        )
-        mp3_path = os.path.join(output_dir, f'{user_id}.mp3')
-        if os.path.exists(mp3_path):
-            existing = AudioSegment.from_mp3(mp3_path)
-            audio_segment = existing + audio_segment
-        audio_segment.export(mp3_path, format='mp3')
-    except Exception as e:
-        logging.error(f"Failed to export audio: {e}")
-
-
-async def main(port, device, output_dir, hf_token):
+async def main(port, device, hf_token):
     """Start diarization model and WebSocket server."""
     import torch
     import websockets
@@ -191,12 +172,10 @@ async def main(port, device, output_dir, hf_token):
 
     logging.info("Diarization model loaded")
 
-    os.makedirs(output_dir, exist_ok=True)
-
     # Bind with dynamic port support
     server = await websockets.serve(
         lambda ws, path=None: diarization(
-            ws, diarize_model, output_dir, device),
+            ws, diarize_model, device),
         '0.0.0.0', port,
     )
 
@@ -227,10 +206,6 @@ if __name__ == "__main__":
     parser.add_argument(
         '--device',
         default=os.environ.get('HEVOLVE_DIARIZATION_DEVICE', None))
-    parser.add_argument(
-        '--output_dir',
-        default=os.path.join(
-            os.path.expanduser('~'), '.hevolve', 'audio'))
     args = parser.parse_args()
 
     # Auto-detect device
@@ -275,7 +250,7 @@ if __name__ == "__main__":
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     )
 
-    asyncio.run(main(args.port, args.device, args.output_dir, hf_token))
+    asyncio.run(main(args.port, args.device, hf_token))
 
 
 # The credentials this module reads from the environment.  A value the

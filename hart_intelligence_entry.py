@@ -15162,18 +15162,26 @@ def health_readiness():
     except Exception as e:
         checks['vision_frame_store'] = f'fail: {e}'
 
-    # Check 6: Diarization sidecar (optional — reports nothing if disabled)
+    # Check 6: who spoke when.  The speaker-turns worker says it (C3): where
+    # it runs, or that it is not running.  Until 12-02 this line read the
+    # pyannote sidecar, which no desktop install runs (no whisperx); that one
+    # is a temporary second path and keeps a line of its own.
+    try:
+        from integrations.audio import speaker_turns
+        checks['diarization'] = speaker_turns.readiness()
+    except Exception as e:
+        checks['diarization'] = f'fail: {e}'
     try:
         diar = get_diarization_service()
         if diar is None:
-            checks['diarization'] = 'unavailable'
+            checks['diarization_sidecar'] = 'unavailable'
         else:
             # A sidecar start() left off (no token, a vault that cannot be
             # read) is not starting: its own reason is printed.
-            checks['diarization'] = ('ready' if diar.is_ready() else
-                                     (diar.get_status().get('reason') or 'starting'))
+            checks['diarization_sidecar'] = ('ready' if diar.is_ready() else
+                                             (diar.get_status().get('reason') or 'starting'))
     except Exception as e:
-        checks['diarization'] = f'fail: {e}'
+        checks['diarization_sidecar'] = f'fail: {e}'
 
     status_code = 200 if all_ok else 503
     return jsonify({

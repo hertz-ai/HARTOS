@@ -434,13 +434,16 @@ class TheWorkerOpensTheModelOnItsModesDevice(unittest.TestCase):
         self.assertEqual(m.runtime.created, [])
 
     def test_the_start_labels_one_window_of_each_length_before_it_is_ready(self):
+        # And one of the diarization cap's length (C3): its first run and its
+        # memory peak belong to the start, not to a live final.
         m = AMachine().patches(self)
         for mode in ('cpu', 'igpu', 'gpu'):
             m.runtime.windows.clear()
             st._lib = st._model = None
             self.assertIsNotNone(_load(mode), mode)
             _load(mode)()
-            self.assertEqual(sorted(m.runtime.windows), st.label_window_lengths(), mode)
+            self.assertEqual(sorted(m.runtime.windows),
+                             st.label_window_lengths() + [st.DIARIZE_MAX_SECONDS], mode)
 
     def test_a_label_answer_says_where_the_worker_runs_and_what_it_holds(self):
         import base64

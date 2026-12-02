@@ -174,6 +174,16 @@ SAMPLE_RATE = 16000
 LABEL_WINDOW_SECONDS = 4.0
 #: Stepping 2 s found soft speech in 19 of 20 clips instead of 20 (same bench).
 LABEL_STEP_SECONDS = 1.0
+#: Who spoke when at an open-mic final (C3, diarize): one request over the
+#: stream's history and the utterance, at most this long.  Gate 2 (12-02, one
+#: 30 s two-voice request through the label op's offline call, in a process
+#: of its own, the pinned builds): 0.03 to 0.045 s on NVIDIA (187 MiB held
+#: after it), 0.36 to 0.40 s on the iGPU, 0.59 to 0.62 s on the CPU; through
+#: the real CPU worker 0.60 s, 9 ms of it the pipe.
+DIARIZE_MAX_SECONDS = 30.0
+#: How long the stream waits for that answer before it hears the utterance
+#: whole: one label step, which every mode's 30 s request ran under (gate 2).
+DIARIZE_TIMEOUT_S = LABEL_STEP_SECONDS
 #: The label worker's numeric pool: one OpenMP thread that sleeps when idle.
 #: One thread labelled a window as fast as two (166 vs 175 ms, window_bench.py
 #: 12-01).  An operator's own value wins (as hevolveai_supervisor.py does).
@@ -939,6 +949,67 @@ def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
     return spans
 
 
+def diarize(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
+    """Who spoke when in one stretch of the microphone (PCM16 mono 16 kHz, at
+    most DIARIZE_MAX_SECONDS): ``[(start_s, end_s, speaker), ...]`` from its
+    first sample, the speaker numbers holding within this one answer; ``[]``
+    when the model heard nobody; None when there is no answer (a test
+    process, no mode runs here, the worker could not start, an error).
+
+    The labeller's own worker and its offline call (gate 2), placed by the
+    ladder before any start exactly as a label is (_labelled).  Not counted
+    as a label's speed (_record_run): a 30 s stretch is not a label window.
+    The open mic bounds its own wait for this (DIARIZE_TIMEOUT_S); here the
+    wait is the worker's request time."""
+    if _test_process():
+        return None
+    import base64
+    try:
+        answer = _labelled({'op': 'diarize',
+                            'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
+    except Exception:
+        logger.warning('speaker turns: a stretch was not diarized', exc_info=True)
+        return None
+    turns = answer.get('turns') if isinstance(answer, dict) else None
+    if not isinstance(turns, list) or answer.get('error'):
+        logger.debug('speaker turns: no turns for a stretch: %s',
+                     answer.get('error') if isinstance(answer, dict) else answer)
+        return None
+    try:
+        return [(float(s), float(e), int(k)) for s, e, k in turns]
+    except (TypeError, ValueError):
+        logger.warning('speaker turns: the worker answered turns that are not numbers: %r',
+                       turns[:3])
+        return None
+
+
+def speaker_count(pcm: bytes) -> Optional[int]:
+    """How many voices one clip holds (PCM16 mono 16 kHz, any length), or
+    None when any part of it got no answer.  Asked in pieces of
+    DIARIZE_MAX_SECONDS, the longest request the worker warms and the ladder
+    has measured; speaker numbers restart in each piece, so the count is the
+    most any one piece heard.  For the readers the pyannote sidecar served
+    (gate 1, sidecar_list.md): Nunba's POST /voice/diarize and AudioProcessor."""
+    piece = int(DIARIZE_MAX_SECONDS * SAMPLE_RATE) * 2
+    most = 0
+    for at in range(0, len(pcm), piece):
+        turns = diarize(pcm[at:at + piece])
+        if turns is None:
+            return None
+        most = max(most, len({k for _s, _e, k in turns}))
+    return most
+
+
+def readiness() -> str:
+    """The /ready line for who spoke when: where the speaker-turns worker
+    runs ('ready (igpu)'), or 'not running'.  Reads the app's handle only;
+    it starts nothing and asks nothing."""
+    tool = _tool
+    if tool is None or not tool.is_alive():
+        return 'not running'
+    return 'ready (%s)' % (tool.run_mode or 'cpu')
+
+
 def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
     """Who spoke when in one whole utterance (PCM16 mono 16 kHz), labelled to
     its last sample: ``[]`` when nobody spoke, None when the model is not on
@@ -983,7 +1054,9 @@ def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
 #
 # The open mic's speech labels (design D10, owner 12-01) come through this
 # worker too, as 'label' requests: one window at a time, labelled on its own
-# with no stream state, so nothing grows with time.
+# with no stream state, so nothing grows with time.  So does who spoke when at
+# each open-mic final (C3), as one 'diarize' request over at most
+# DIARIZE_MAX_SECONDS, sent only while no label is in flight (whisper_tool).
 
 _streams = {}
 
@@ -1002,12 +1075,18 @@ def _start(mode: str) -> bool:
     process then holds there (vram_manager.mode_footprint_gb), which each
     label answer reports.  The warm-up runs inside the start and off every
     stream: the iGPU's first window of a new length took 6.3 s (7b), and the
-    stream reads "no labels" until the start is done."""
+    stream reads "no labels" until the start is done.
+
+    One window of DIARIZE_MAX_SECONDS is warmed too (C3): the longest
+    request a final sends then never meets a cold length on a live stream,
+    and what this process holds after it (gate 2: 187 MiB on NVIDIA) is what
+    the label answers report, so _record_run keeps that peak for the ladder
+    through record_mode_measurement."""
     global _footprint
     if not _open_native(mode):
         raise RuntimeError('the speaker-turns runtime or weights are missing or not the '
                            'pinned ones')
-    for seconds in label_window_lengths():
+    for seconds in label_window_lengths() + [DIARIZE_MAX_SECONDS]:
         _label(bytes(2 * int(seconds * SAMPLE_RATE)))
     try:
         from integrations.service_tools.vram_manager import mode_footprint_gb
@@ -1034,12 +1113,17 @@ def _load_gpu():
     return _start('gpu')
 
 
-def _label(pcm: bytes) -> List[List[float]]:
+def _label(pcm: bytes, speakers: bool = False) -> List[List[float]]:
     """Worker side: where speech is in one window (PCM16 mono 16 kHz), as
     [[start_s, end_s], ...] from its first sample, labelled on its own by
     the runtime's stateless offline call with the model _open_native made
     (its left context as there).  No speaker numbers: they restart every
     window, and nothing reads them yet.
+
+    ``speakers``: who spoke when instead (a 'diarize' request, C3), from the
+    same one offline call: [[start_s, end_s, speaker], ...] in the library's
+    default reading only, with the model's speaker numbers, which hold within
+    this one call.
 
     The answer is read twice, with the library's default and with
     LABEL_SENSITIVE_SEGMENTS (the same frame probabilities, no second model
@@ -1056,6 +1140,8 @@ def _label(pcm: bytes) -> List[List[float]]:
         _model_handle(), samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         len(samples), SAMPLE_RATE, ctypes.byref(handle)), 'label')
     try:
+        if speakers:
+            return [[round(s, 3), round(e, 3), k] for s, e, k in _segments_of(_lib, handle)]
         heard = [(s, e) for s, e, _k in _segments_of(_lib, handle)]
         heard += [(s, e) for s, e, _k in _segments_of(_lib, handle, LABEL_SENSITIVE_SEGMENTS)]
     finally:
@@ -1070,10 +1156,13 @@ def _label(pcm: bytes) -> List[List[float]]:
 
 
 def _synthesize(_model, req: dict) -> dict:
-    """Worker side: label one window, push audio to a microphone's stream,
-    read its turns, or close it."""
+    """Worker side: label one window, say who spoke when in one stretch
+    ('diarize'), push audio to a microphone's stream, read its turns, or
+    close it."""
     import base64
     op, key = req.get('op'), str(req.get('stream') or '')
+    if op == 'diarize':
+        return {'turns': _label(base64.b64decode(req.get('pcm') or ''), speakers=True)}
     if op == 'label':
         out = {'speech': _label(base64.b64decode(req.get('pcm') or ''))}
         if _placed:

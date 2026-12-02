@@ -217,7 +217,8 @@ class AudioProcessor:
             language: Expected language (ISO code) or None for auto-detect
             prompt: Optional prompt to guide transcription
             word_timestamps: Whether to include word-level timestamps
-            speaker_diarization: Whether to query speaker_diarization service
+            speaker_diarization: Whether to count the clip's voices
+                (speaker_turns.speaker_count) into ``speakers``
 
         Returns:
             TranscriptionResult with transcribed text and metadata
@@ -269,17 +270,26 @@ class AudioProcessor:
                 except Exception as e:
                     logger.warning(f"Whisper transcription failed: {e}")
 
-            # Speaker diarization via WebSocket bridge
+            # How many voices the clip holds, from the speaker-turns worker
+            # (speaker_turns.speaker_count, C3), the one that says who spoke
+            # when at each open-mic final.  Until 12-02 this asked the
+            # pyannote sidecar's socket (HEVOLVE_DIARIZATION_URL), which no
+            # desktop install runs (gate 1, sidecar_list.md).  The clip is
+            # read by voiceprint's reader (16 kHz mono); no answer is no
+            # speakers, as before.
             if speaker_diarization and audio_path:
-                diarization_url = os.environ.get('HEVOLVE_DIARIZATION_URL')
-                if diarization_url:
-                    diarization_result = await self._run_diarization(
-                        audio_path, diarization_url)
-                    if diarization_result:
-                        n_speakers = diarization_result.get(
-                            'no_of_speaker', 0)
-                        speakers = [
-                            f"Speaker_{i}" for i in range(n_speakers)]
+                try:
+                    import numpy as np
+                    from integrations.audio import speaker_turns, voiceprint
+                    samples = voiceprint._read_audio(audio_path)
+                    pcm = np.clip(np.round(samples * 32768.0), -32768,
+                                  32767).astype('<i2').tobytes()
+                    n_speakers = await asyncio.get_running_loop().run_in_executor(
+                        None, speaker_turns.speaker_count, pcm)
+                    speakers = [
+                        f"Speaker_{i}" for i in range(n_speakers or 0)]
+                except Exception as e:
+                    logger.warning(f"Speaker count failed: {e}")
         finally:
             if cleanup_path and audio_path:
                 try:
@@ -300,47 +310,6 @@ class AudioProcessor:
                 "speaker_diarization": speaker_diarization,
             },
         )
-
-    async def _run_diarization(
-        self, audio_path: str, diarization_url: str
-    ) -> Optional[Dict[str, Any]]:
-        """Send audio to speaker_diarization service via WebSocket.
-
-        The service expects PCM 16-bit mono 16kHz audio as hex-encoded
-        chunks and returns ``{"no_of_speaker": N, "stop_mic": bool}``.
-
-        Sends JSON format (compatible with both new sidecar and old server).
-        Parses response as JSON first, falls back to ast.literal_eval
-        for old servers that send Python repr.
-        """
-        import ast
-        import json as _json
-
-        try:
-            import websockets
-        except ImportError:
-            logger.warning("websockets not installed — diarization disabled")
-            return None
-
-        try:
-            with open(audio_path, 'rb') as f:
-                audio_bytes = f.read()
-
-            async with websockets.connect(
-                diarization_url, close_timeout=5
-            ) as ws:
-                msg = _json.dumps(
-                    {'user_id': 0, 'chunk': audio_bytes.hex()})
-                await ws.send(msg)
-                response = await asyncio.wait_for(ws.recv(), timeout=10)
-                # New sidecar sends JSON, old server sends Python repr
-                try:
-                    return _json.loads(response)
-                except (_json.JSONDecodeError, ValueError):
-                    return ast.literal_eval(response)
-        except Exception as e:
-            logger.debug(f"Diarization failed: {e}")
-            return None
 
     async def detect_language(
         self,
