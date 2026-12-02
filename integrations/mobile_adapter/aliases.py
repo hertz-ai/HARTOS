@@ -24,6 +24,9 @@ CHAT_WAIT_S = 150
 #: The cloud host the phone's own calls go to (Android BuildConfig base_url /
 #: chatbot_url, PeerLinkDiscovery.CLOUD_BACKEND_URL).
 CLOUD = 'azurekong.hertzai.com'
+#: The host of the phone's agent-list call (Android GridViewFragment.getCustomChats:
+#: "https://mailer.hertzai.com/", "not in azurekong yet").
+MAILER = 'mailer.hertzai.com'
 
 
 class Alias(NamedTuple):
@@ -84,7 +87,37 @@ ALIASES: tuple = (
     Alias('POST', CLOUD, '/api/social/consent', '/api/social/consent'),
     Alias('POST', CLOUD, '/api/social/consent/decline', '/api/social/consent/decline'),
     Alias('GET', CLOUD, '/api/social/consent', '/api/social/consent'),
+    # The person's agent list (Android GridViewFragment.getCustomChats, GetPromptListApi:
+    # GET https://mailer.hertzai.com/getprompt_userid/?user_id=).  Owner 12-02: "when linked
+    # hybrid just like desktop, when not linked only central".  Linked, the phone gets the list
+    # this desktop's page shows (/prompts: her agents here merged with her cloud-side ones), each
+    # face agent with its own portrait; central records no avatar made here (above), so a list
+    # read from central showed the stock face on every agent.  Not linked, the call goes to
+    # central unchanged.
+    Alias('GET', MAILER, '/getprompt_userid/', '/prompts'),
+    # A file this desktop serves (Nunba routes/upload_routes.py /uploads/<path>): an agent's
+    # portrait in that list, loaded by the phone's image loader through this link, so it reaches
+    # the phone on the LAN, on the relay and with no internet (owner 12-02).  The URL the phone
+    # gets is this row's cloud URL (cloud_url_for); with no desktop linked it goes to central.
+    Alias('GET', CLOUD, '/uploads/', '/uploads/'),
 )
+
+
+def cloud_url_for(desktop_path: str, method: str = 'GET', aliases: Optional[tuple] = None) -> Optional[str]:
+    """The cloud URL whose call a row resolves to ``desktop_path``: what this desktop hands a
+    phone for a path it serves, so the phone's call goes to whichever desktop its link reaches
+    (LAN, relay) and to the cloud when none.  The reverse of resolve(); None when no row covers
+    the path (a caller then hands out nothing it cannot reach)."""
+    if not desktop_path or not desktop_path.startswith('/') or not _safe(desktop_path):
+        return None
+    for row in (ALIASES if aliases is None else aliases):
+        if row.method != (method or '').upper():
+            continue
+        if row.desktop.endswith('/') and desktop_path.startswith(row.desktop):
+            return f'https://{row.host}{row.path}{desktop_path[len(row.desktop):]}'
+        if desktop_path == row.desktop:
+            return f'https://{row.host}{row.path}'
+    return None
 
 
 def _safe(path: str) -> bool:

@@ -197,8 +197,9 @@ def test_three_messages_while_busy_are_read_as_one_turn_in_order(hie, seam):
     assert read['request_id'] == 'msg_1795670600003_dddddd'
     assert read['headers'].get('x-probe') == 'request 1'
     _settle(hie)
-    from hartos.helper import conversation_taken
-    assert not conversation_taken('u-busy_p-busy', hie._CHAT_TURN_GROUP)
+    from hartos import helper
+    key = ('u-busy_p-busy', hie._CHAT_TURN_GROUP)
+    assert not helper.TURNS_IN_FLIGHT.get(key) and key not in helper.TURN_WAITERS
 
 
 def test_a_resend_of_a_kept_message_is_read_once(hie, seam):
@@ -216,8 +217,9 @@ def test_a_turn_that_ended_in_an_error_frees_its_conversation(hie, seam):
     """The door's mark leaves with its request, however the request ends."""
     seam.release.set()
     _ask(hie, _body('first message', 'msg_1795670800001_gggggg'))
-    from hartos.helper import conversation_taken
-    assert not conversation_taken('u-busy_p-busy', hie._CHAT_TURN_GROUP)
+    from hartos import helper
+    key = ('u-busy_p-busy', hie._CHAT_TURN_GROUP)
+    assert not helper.TURNS_IN_FLIGHT.get(key) and key not in helper.TURN_WAITERS
     status, reply = _ask(hie, _body('second message', 'msg_1795670800002_hhhhhh'))
     assert len(seam.turns) == 2, 'the next message was kept for a turn that had ended'
 

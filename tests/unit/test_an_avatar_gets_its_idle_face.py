@@ -464,7 +464,7 @@ def _prompts_client(merge, central=None):
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'get_prompts']
     assert len(nodes) == 1
     app = flask.Flask('idle_face_listing_test')
-    ns = {'app': app, 'request': flask.request, 'jsonify': flask.jsonify, 'os': os,
+    ns = {'app': app, 'request': flask.request, 'jsonify': flask.jsonify, 'g': flask.g, 'os': os,
           'json': _json, 'PROMPTS_DIR': 'unused', 'CENTRAL_DB_URL': central,
           '_merge_prompts_with_cloud': merge}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), _ENTRY, 'exec'), ns)
@@ -526,6 +526,43 @@ def test_a_face_agent_lists_its_avatars_portrait_until_its_idle_clip_is_made(mon
     assert resp.status_code == 200, resp.get_data(as_text=True)
     got = {p['prompt_id']: p['image_url'] for p in resp.get_json()}
     assert got == {'42': '/uploads/avatars/e.jpg', '43': 'https://own.test/o.png', '44': ''}
+
+
+def test_a_linked_phone_gets_each_portrait_as_its_links_cloud_url(monkeypatch):
+    """Owner 12-02: the tablet showed the stock face on every agent; "when linked hybrid just like
+    desktop, when not linked only central".  A linked phone reads this list over the device link
+    (mobile_adapter: GET mailer /getprompt_userid/ -> /prompts; the security middleware marks the
+    call g.auth_source 'device') and loads each portrait with its image loader through the same
+    link, so a path this node serves is the /uploads/ row's cloud URL (aliases.cloud_url_for), the
+    card's image_url and the chat's teacher_image_url both; an http(s) image stays as it is.  The
+    page's own call (the test above) keeps its same-origin path."""
+    import flask
+    from core import port_registry, teacher_avatar
+    agents = [('42', {'name': 'E', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': ''}),
+              ('43', {'name': 'O', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': 'https://own.test/o.png'}),
+              ('44', {'name': 'U', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 9})]
+    _listing(monkeypatch, agents)
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    monkeypatch.setattr(idle, 'with_idle_face', lambda fillers, *a, **k: list(fillers))
+    portraits = {7: '/uploads/avatars/e.jpg'}
+    monkeypatch.setattr(teacher_avatar, 'lookup_avatar',
+                        lambda aid, *a, **k: {'image_url': portraits.get(int(aid))})
+
+    def merge(prompts, url):   # central's copy of 42 and 44 carries the stock chat face
+        for p in prompts:
+            if p['prompt_id'] in ('42', '44'):
+                p['teacher_image_url'] = 'https://central.test/stock.png'
+    client = _prompts_client(merge, central='https://central.test')
+    client.application.before_request(lambda: setattr(flask.g, 'auth_source', 'device'))
+    resp = client.get('/prompts?user_id=u1')
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    got = {p['prompt_id']: (p['image_url'], p.get('teacher_image_url')) for p in resp.get_json()}
+    cloud = 'https://azurekong.hertzai.com/uploads/avatars/e.jpg'
+    assert got == {'42': (cloud, cloud),
+                   '43': ('https://own.test/o.png', 'https://own.test/o.png'),
+                   '44': ('', 'https://central.test/stock.png')}
 
 
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):

@@ -118,10 +118,6 @@ def _pip_import_error(package: str) -> str:
         return f'{type(e).__name__}: {first}' if first else type(e).__name__
 
 
-def _pip_importable(package: str) -> bool:
-    return not _pip_import_error(package)
-
-
 def _pip_target_folder(site):
     """The folder a pip setup writes into: ``site`` (the private D: site)
     when there is one; else, in a frozen host, the host's own user site,

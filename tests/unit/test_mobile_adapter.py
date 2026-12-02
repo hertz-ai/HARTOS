@@ -539,3 +539,63 @@ def test_a_phones_camera_frame_runs_the_desktops_frame_route_and_its_204_reaches
     assert replies[0]['type'] == 'api_reply'
     assert replies[0]['status'] == 204 and replies[0]['body_b64'] == ''
     assert got == [({'user_id': PHONE_USER, 'channel': 'camera'}, jpeg, 'image/jpeg', 'device')]
+
+
+def test_a_phones_agent_list_and_each_portrait_come_from_its_desktop(monkeypatch, phone):
+    """Owner 12-02: the tablet showed the stock face on every agent, because its list (Android
+    GridViewFragment.getCustomChats: GET https://mailer.hertzai.com/getprompt_userid/) came
+    from central, which records no avatar made on a desktop.  Two rows send the list and each
+    portrait to the desktop over the device link, so they reach the phone on the LAN, on the relay
+    and with no internet: the list the desktop's page shows (/prompts: her agents there merged with
+    her cloud-side ones; owner 12-02 "when linked hybrid just like desktop, when not linked only
+    central"), and the portrait file it names (cloud_url_for hands out the /uploads/ row's cloud
+    URL, which resolves back)."""
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    portrait = cloud_url = aliases.cloud_url_for('/uploads/avatars/7ec_Rumi.png')
+    assert portrait == f'https://{CLOUD}/uploads/avatars/7ec_Rumi.png'
+    list_url = f'https://{aliases.MAILER}/getprompt_userid/?user_id={PHONE_USER}'   # the door's own user
+    assert aliases.resolve('GET', list_url) == f'/prompts?user_id={PHONE_USER}'  # the page's own, hybrid list
+    assert aliases.resolve('GET', cloud_url) == '/uploads/avatars/7ec_Rumi.png'
+    app = Flask('nunba')
+    png = b'\x89PNG\r\n\x1a\n' + bytes(range(32))
+
+    def agent_list():
+        return jsonify([{'prompt_id': '368', 'name': 'Rumi', 'teacher_avatar_id': 1000000051,
+                         'image_url': portrait, 'teacher_image_url': portrait,
+                         'user': request.args.get('user_id')}])
+
+    def serve_upload(filepath):
+        return (png, 200, {'Content-Type': 'image/png'}) if filepath == 'avatars/7ec_Rumi.png' \
+            else ('', 404)
+    app.add_url_rule('/prompts', 'get_prompts', agent_list, methods=['GET'])
+    app.add_url_rule('/uploads/<path:filepath>', 'serve_upload', serve_upload, methods=['GET'])
+    _apply_api_auth(app)
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(app)
+        paths = PeerLink._get_local_capabilities()['mobile_paths']
+        assert f'GET {aliases.MAILER} /getprompt_userid/ 15' in paths
+        assert f'GET {CLOUD} /uploads/ 15' in paths
+        link = _device_link(phone)
+        listed = _ask(link, {'type': 'api_request', 'method': 'GET', 'url': list_url,
+                             'device_token': phone.token(), 'headers': {}, 'body_b64': ''}, rid='a-1')
+        face = _ask(link, {'type': 'api_request', 'method': 'GET', 'url': portrait,
+                           'device_token': phone.token(), 'headers': {}, 'body_b64': ''}, rid='a-2')
+    assert listed[0]['status'] == 200, listed
+    rows = json.loads(base64.b64decode(listed[0]['body_b64']))
+    assert rows[0]['user'] == PHONE_USER and rows[0]['teacher_image_url'] == portrait
+    assert face[0]['status'] == 200 and base64.b64decode(face[0]['body_b64']) == png
+
+
+def test_a_path_no_row_serves_gets_no_cloud_url():
+    """A caller hands out nothing the phone cannot reach: no row, no URL; nothing walks out of a
+    prefix (the same _safe rule resolve uses)."""
+    assert aliases.cloud_url_for('/api/admin/secret') is None
+    assert aliases.cloud_url_for('/uploads/../data/secret.json') is None
+    assert aliases.cloud_url_for('uploads/avatars/x.png') is None
+    assert aliases.cloud_url_for('/uploads/avatars/x.png', method='POST') is None
+    for path in ('/uploads/avatars/x.png', '/prompts'):
+        assert aliases.resolve('GET', aliases.cloud_url_for(path)) == path

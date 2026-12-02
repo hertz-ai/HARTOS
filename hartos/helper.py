@@ -5333,14 +5333,6 @@ PERSON_TURNS = {}
 _WAITER_LOG_EVERY_S = 60
 
 
-def conversation_taken(user_prompt, group):
-    """True while a turn of the conversation runs or a person's turn waits
-    for it (admit_turn)."""
-    key = (user_prompt, group)
-    with _TURNS_IN_FLIGHT_LOCK:
-        return bool(TURNS_IN_FLIGHT.get(key)) or key in TURN_WAITERS
-
-
 def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
                still_waiting=None):
     """Admit a turn of ``user_prompt``'s ``group`` conversation, or keep it.
