@@ -2496,7 +2496,8 @@ def _maybe_ingest_audio_sensor(
         if user_id:
             subject, identity_source = str(user_id), 'ws_param'
         else:
-            owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+            from integrations.agent_engine.capability_setup import setup_owner
+            owner = setup_owner()
             if not owner:
                 return
             subject, identity_source = str(owner), 'owner_fallback'
