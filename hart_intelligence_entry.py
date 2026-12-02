@@ -13807,7 +13807,8 @@ def visual_agent():
         from integrations.social.consent_service import central_lacks
         if central_lacks('screen_capture'):
             return jsonify({'response': 'Not run: central has no screen.', 'vlm_status': 'no_screen'}), 200
-        _owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+        from integrations.agent_engine.capability_setup import setup_owner
+        _owner = setup_owner()
         _allowed = False
         if _owner:
             try:
@@ -13966,7 +13967,8 @@ def agent_approval():
         # every other surface to drop its copy of the card.  The owner of
         # this desktop owns the camera and the screen, so the row is theirs
         # — never the caller's user_id (#66).
-        _owner_id = os.environ.get('HEVOLVE_OWNER_USER_ID')
+        from integrations.agent_engine.capability_setup import setup_owner
+        _owner_id = setup_owner()
         _recorded = None
         if _owner_id:
             try:
