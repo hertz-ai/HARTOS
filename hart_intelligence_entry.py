@@ -14286,10 +14286,16 @@ def get_prompts():
     # collapses to http://localhost:5000 (this same Flask process), so
     # merging would just hit our own /getprompt_onlyuserid handler and
     # see the same local prompts again — silent no-op.
+    # A linked phone's list is hybrid (owner 12-02 "when linked hybrid just like desktop, when
+    # not linked only central"): central's leg is the list the phone reads unlinked,
+    # getprompt_userid (the account's agents, every other account's public one, their faces
+    # and idle videos), never the own-rows list, which carries neither (review rv_07a6 F2).
     if CENTRAL_DB_URL:
+        _central_list = ('getprompt_userid' if getattr(g, 'auth_source', None) == 'device'
+                         else 'getprompt_onlyuserid')
         _merge_prompts_with_cloud(
             prompts,
-            f'{CENTRAL_DB_URL}/getprompt_onlyuserid/?user_id={req_user_id}')
+            f'{CENTRAL_DB_URL}/{_central_list}/?user_id={req_user_id}')
 
     # 3. A face agent's idle face, made by the live face's own model (owner 27 Nov;
     # avatarforcing_idle): AFTER the cloud merge, so central's fillers are grafted

@@ -574,6 +574,70 @@ def test_a_linked_phone_gets_each_portrait_as_its_links_cloud_url(monkeypatch):
     assert '1796072370280' in [p['prompt_id'] for p in page.get_json()]   # the page lists it
 
 
+def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch):
+    """Owner 12-02 "when linked hybrid just like desktop, when not linked only central", and again
+    on the review's F2: "why not hybrid as per my instruction".  Not linked, the phone reads
+    central's getprompt_userid: the account's agents and every other account's public one, each
+    with its avatar's face and idle videos.  Linked, it got /prompts, whose central leg was
+    getprompt_onlyuserid (own rows, no face, no videos): measured for one account, 43 rows where
+    central gives 63, all 33 public agents gone (review rv_07a6 F2).  A device caller's central leg
+    is the list the phone reads unlinked, through the one merge (the node's copy first, central's
+    face and videos grafted onto it); the page's call keeps the account's own agents, as before."""
+    import ast
+    import copy
+    import logging
+    import flask
+    from core import port_registry
+    _listing(monkeypatch, [('42', {'name': 'Local', 'goal': 'g', 'status': 'completed'})])
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    media = {'teacher_image_url': 'https://central.test/face.png',
+             'fillers': [{'type': 'idle', 'video_link': 'https://central.test/idle.mp4'}]}
+    lists = {   # as measured on central: the own-rows list carries no face and no videos
+        'getprompt_onlyuserid': [{'prompt_id': 42, 'user_id': 'u1'}, {'prompt_id': 50, 'user_id': 'u1'}],
+        'getprompt_userid': [dict(prompt_id=42, user_id='u1', **media),
+                             dict(prompt_id=50, user_id='u1', **media),
+                             dict(prompt_id=60, user_id='u2', **media)]}   # another's public agent
+    asked = []
+
+    class _Reply:
+        status_code = 200
+
+        def __init__(self, rows):
+            self._rows = rows
+
+        def json(self):
+            return self._rows
+
+    def pooled_get(url, timeout=None):
+        asked.append(url)
+        return _Reply(copy.deepcopy(lists[url.split('/')[-2]]))
+
+    with open(_ENTRY, encoding='utf-8') as f:   # the shipping merge, not a stand-in
+        tree = ast.parse(f.read())
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name == '_merge_prompts_with_cloud')
+            or (isinstance(n, ast.Assign)
+                and any(getattr(t, 'id', '') == '_CLOUD_MEDIA_FIELDS' for t in n.targets))]
+    assert len(body) == 2
+    ns = {'pooled_get': pooled_get, 'logging': logging}
+    exec(compile(ast.Module(body=body, type_ignores=[]), _ENTRY, 'exec'), ns)
+    merge = ns['_merge_prompts_with_cloud']
+
+    phone = _prompts_client(merge, central='https://central.test')
+    phone.application.before_request(lambda: setattr(flask.g, 'auth_source', 'device'))
+    rows = {str(p['prompt_id']): p for p in phone.get('/prompts?user_id=u1').get_json()}
+    assert sorted(rows) == ['42', '50', '60']
+    assert rows['42']['source'] == 'local'   # the node's copy, not central's
+    for pid in ('42', '50', '60'):           # each with central's face and idle videos
+        assert rows[pid]['teacher_image_url'] == media['teacher_image_url'], pid
+        assert rows[pid]['fillers'] == media['fillers'], pid
+
+    page = _prompts_client(merge, central='https://central.test')
+    assert sorted(str(p['prompt_id']) for p in page.get('/prompts?user_id=u1').get_json()) == ['42', '50']
+    assert asked == ['https://central.test/getprompt_userid/?user_id=u1',
+                     'https://central.test/getprompt_onlyuserid/?user_id=u1']
+
+
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):
     """Review rv_36c0 F1 on 3628e3fcb: the portraits were looked up in the request, one after
     another, and an avatar central does not answer cost up to 3 s + 15 s each, again every minute.
