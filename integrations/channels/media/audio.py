@@ -281,7 +281,7 @@ class AudioProcessor:
                 try:
                     import numpy as np
                     from integrations.audio import speaker_turns, voiceprint
-                    samples = voiceprint._read_audio(audio_path)
+                    samples = voiceprint.read_audio(audio_path)
                     pcm = np.clip(np.round(samples * 32768.0), -32768,
                                   32767).astype('<i2').tobytes()
                     n_speakers = await asyncio.get_running_loop().run_in_executor(

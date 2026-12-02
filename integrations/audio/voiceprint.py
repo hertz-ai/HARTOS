@@ -94,10 +94,15 @@ def _embed_samples(extractor, samples) -> Optional[List[float]]:
     return list(extractor.compute(stream))
 
 
-def _read_audio(path):
+def read_audio(path):
     """16 kHz mono float32 samples of the file, or None.  ``path`` may also
     be the raw PCM16 16 kHz mono bytes of a live mic utterance (the desktop
-    stream's final), read in memory so no copy of the voice is written."""
+    stream's final), read in memory so no copy of the voice is written.
+
+    The one reader of a clip for a voice question: any channel count is
+    mixed down and any rate goes to 16 kHz.  Public since 12-02 (rv_c3 F6,
+    N-R1): AudioProcessor and Nunba's /voice/diarize count a clip's voices
+    with it."""
     import numpy as np
     if isinstance(path, (bytes, bytearray)):
         usable = len(path) - len(path) % 2
@@ -249,7 +254,7 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
     if not speaker and not _phones_wanted(person):
         return None
     try:
-        samples = _read_audio(audio_path)
+        samples = read_audio(audio_path)
     except Exception:
         logger.warning('voiceprint: the audio could not be read', exc_info=True)
         return None

@@ -185,6 +185,26 @@ class AudioProcessorsSpeakersComeFromTheWorker(unittest.TestCase):
         self.assertEqual(result.speakers, ['Speaker_0', 'Speaker_1'])
         self.assertEqual(counted, [2 * 2 * st.SAMPLE_RATE])
 
+    def test_the_clip_is_read_by_voiceprints_public_reader(self):
+        """rv_c3 F6 / N-R1: one public reader of a clip, which Nunba's
+        /voice/diarize uses too.  RED at 69cac5a2c: AudioProcessor reached
+        into voiceprint._read_audio and there was no public one."""
+        import numpy as np
+        from integrations.audio import voiceprint
+        from integrations.channels.media import audio as media_audio
+        path = _wav(2.0)
+        self.addCleanup(lambda: (path.unlink(), path.parent.rmdir()))
+        read, counted = [], []
+        with mock.patch.object(voiceprint, 'read_audio', create=True,
+                               new=lambda p: read.append(p) or np.zeros(8000, 'float32')), \
+                mock.patch.object(st, 'speaker_count', lambda pcm: counted.append(len(pcm)) or 1), \
+                mock.patch('integrations.service_tools.whisper_tool.whisper_transcribe',
+                           lambda path, language=None: '{"text": "hi", "language": "en"}'):
+            asyncio.run(media_audio.AudioProcessor().transcribe(str(path),
+                                                                speaker_diarization=True))
+        self.assertEqual(read, [str(path)])
+        self.assertEqual(counted, [8000 * 2])
+
 
 if __name__ == '__main__':
     unittest.main()

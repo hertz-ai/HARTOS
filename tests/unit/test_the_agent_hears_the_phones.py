@@ -66,7 +66,7 @@ def vp(monkeypatch):
     voices = {'child': [1.0, 0.0, 0.0], 'parent': [0.0, 1.0, 0.0]}
     monkeypatch.setattr(voiceprint, '_extractor', object())
     monkeypatch.setattr(voiceprint, '_current', 'child', raising=False)
-    monkeypatch.setattr(voiceprint, '_read_audio',
+    monkeypatch.setattr(voiceprint, 'read_audio',
                         lambda path: np.full(voiceprint.SAMPLE_RATE, 0.1, dtype='float32'))
     monkeypatch.setattr(voiceprint, '_embed_samples',
                         lambda ex, samples: list(voices[voiceprint._current]))

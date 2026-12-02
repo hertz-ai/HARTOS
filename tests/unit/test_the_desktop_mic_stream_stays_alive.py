@@ -457,7 +457,7 @@ class TheDesktopMicReachesTheVoiceWindow(unittest.TestCase):
     def test_the_voice_reader_takes_live_mic_bytes_without_a_file(self):
         from integrations.audio import voiceprint
         pcm = array.array('h', [16384, -16384, 0]).tobytes() + b'\x01'
-        self.assertEqual(list(voiceprint._read_audio(pcm)), [0.5, -0.5, 0.0])
+        self.assertEqual(list(voiceprint.read_audio(pcm)), [0.5, -0.5, 0.0])
 
 
 if __name__ == '__main__':

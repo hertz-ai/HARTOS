@@ -28,10 +28,9 @@ we're here." and two more.  Nobody said them.  The real STT inputs from that
 window measured 0-173 peak RMS against a threshold of 400.  The question that
 separates these cases is "was anyone speaking?", which is energy, not text.
 
-Diarization would answer it too, and integrations/audio/diarization_service.py
-exists — but whisperx and pyannote.audio are not installed, so
-_is_whisperx_available() is False and the service never starts.  A gate built
-on it could not fire.  Energy needs no dependency.
+Diarization would answer it too, but whisperx and pyannote.audio were never
+installed, so the pyannote sidecar never started (it is deleted since 12-02).
+A gate built on it could not fire.  Energy needs no dependency.
 
 Gates 2 and 3 sat at `_transcribe_impl`, the one point every engine returns
 through, because gate 1 is applied INSIDE two of the three engines and

@@ -384,19 +384,11 @@ def _bind(path: Path):
     lib.nemo_speech_asr_last_error.restype = ctypes.c_char_p
     lib.nemo_speech_diar_create.argtypes = [ctypes.POINTER(_ModelConfig), ctypes.POINTER(p)]
     lib.nemo_speech_diar_destroy.argtypes = [p]
-    lib.nemo_speech_diar_stream_open.argtypes = [p, ctypes.POINTER(p)]
-    lib.nemo_speech_diar_stream_push_f32.argtypes = [
-        p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_int32]
-    lib.nemo_speech_diar_stream_finish.argtypes = [p]
+    # The offline handle (one window or stretch labelled on its own) is
+    # closed by the library's stream close.
     lib.nemo_speech_diar_stream_close.argtypes = [p]
-    # One window labelled on its own; its handle is read like a finished
-    # stream's and closed the same way.
     lib.nemo_speech_diar_offline_f32.argtypes = [
         p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(p)]
-    lib.nemo_speech_diar_frame_count.restype = ctypes.c_int64
-    lib.nemo_speech_diar_frame_count.argtypes = [p]
-    lib.nemo_speech_diar_seconds_per_frame.restype = ctypes.c_double
-    lib.nemo_speech_diar_seconds_per_frame.argtypes = [p]
     lib.nemo_speech_diar_segments.argtypes = [
         p, p, ctypes.POINTER(_Segment), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
     return lib
