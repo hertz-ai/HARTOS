@@ -359,16 +359,67 @@ def _face_unloads(w):
     w.mlm._on_tool_stopped('avatarforcing')
 
 
-def test_the_4b_moves_back_up_on_the_tick_after_the_face_unloads(world):
+@pytest.fixture
+def running_loop(world):
+    """The lifecycle's own loop (_loop) on its own thread, with a tick interval no test waits out
+    (the installed app's is 120 s).  Only phase 12, the swap queue, does real work here."""
+    mlm = world.mlm
+    for name in ('_refresh_memory_state', '_update_priorities', '_maybe_prune_spoken_media',
+                 '_evict_idle_models', '_apply_hive_hints', '_report_to_federation',
+                 '_check_process_health', '_wait_for_due_llm_restart', '_process_restart_queue',
+                 '_emit_pressure_alerts', '_persist_state_to_disk'):
+        setattr(mlm, name, lambda *a, **k: None)
+    for name in ('_detect_vram_pressure', '_detect_ram_pressure', '_detect_cpu_pressure',
+                 '_detect_disk_pressure'):
+        setattr(mlm, name, lambda: False)
+    mlm._interval = 3600
+    mlm._tick()           # one tick with nothing queued: its first imports are paid here, not
+    # inside the time the test allows for the wake (a cold first tick took ~5 s)
+    mlm._running = True
+    thread = threading.Thread(target=mlm._loop, name='lifecycle-under-test', daemon=True)
+    thread.start()
+    yield mlm
+    mlm._running = False
+    wake = getattr(mlm, '_wake', None)
+    if wake is not None:
+        wake.set()
+    thread.join(timeout=15)
+
+
+def _until(pred, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and not pred():
+        time.sleep(0.02)
+    return pred()
+
+
+def test_the_4b_moves_back_up_when_the_face_unloads(world, running_loop):
+    """Owner 12-02: "Both revert the moment room returns".  The face's unload wakes the
+    lifecycle's own loop (sleep_with_heartbeat's wait), so its tick gives the 4B's step back at
+    once, not after the tick interval (120 s in the installed app); the unloading caller does not
+    run the 6-25 s restart itself (rv_proj verdict_fwd MUST FIX 1)."""
     _step_down(world)
     assert [e['name'] for e in world.mlm._swap_queue] == ['llm']
     _face_loads(world)
+    started = time.monotonic()
     _face_unloads(world)
-    world.mlm._process_swap_queue()               # phase 12 of the lifecycle tick
-    assert world.starts == ['cpu_projector', 'gpu'], "the 4B never moved back up"
+    assert time.monotonic() - started < 1.0           # the unload only wakes the loop
+    assert _until(lambda: world.starts == ['cpu_projector', 'gpu']), (
+        f"the 4B did not move back up before the tick interval: {world.starts}")
     assert world.vm.llm_mode() == 'gpu'
-    assert list(world.mlm._swap_queue) == []      # given back: the entry leaves the queue
+    assert _until(lambda: list(world.mlm._swap_queue) == [])   # given back: the entry leaves
     assert world.notices[-1][0] == 'Rerouting compute'
+
+
+def test_the_4b_moves_back_up_when_the_face_dies(world, running_loop):
+    """A face that dies left the GPU too: the death wakes the loop the same way."""
+    _step_down(world)
+    _face_loads(world)
+    world.card.free_mib += 1024                        # its process is gone
+    world.vm._allocations.pop('avatarforcing', None)
+    world.mlm._handle_dead_process('avatarforcing', 1, 'sidecar')
+    assert _until(lambda: world.starts == ['cpu_projector', 'gpu']), (
+        f"the 4B did not move back up before the tick interval: {world.starts}")
 
 
 def test_the_move_up_waits_for_the_4b_s_gap(world):

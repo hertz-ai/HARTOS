@@ -348,6 +348,9 @@ class ModelLifecycleManager:
         # One move of the chat model at a time.  A step down is given back through the swap
         # queue above, as an entry named 'llm' (_restore_swapped).
         self._chat_mode_lock = threading.Lock()
+        # Set when a model leaves the GPU (_on_tool_stopped, _handle_dead_process): room may have
+        # returned, so the loop's sleep ends and the next tick runs now (_wd_sleep).
+        self._wake = threading.Event()
 
         # ── Pressure alert state (debounce) ───────────────────────
         self._last_pressure_alert: Dict[str, float] = {}  # type → timestamp
@@ -486,6 +489,13 @@ class ModelLifecycleManager:
         candidate whenever HEVOLVE_MODEL_LIFECYCLE_INTERVAL is set
         above the 300s frozen threshold. Using this helper collapses
         both problem classes to one primitive.
+
+        A wake (self._wake: a model left the GPU, so room may have returned) ends the sleep at
+        once, through the helper's own ``wait`` seam, and the tick runs now: the owner's "Both
+        revert the moment room returns" (12-02) gives a stepped-down chat model its room back
+        without the 120 s tick interval (rv_proj verdict_fwd).  The wake is used up by the sleep
+        it ends, so a sleep inside a tick (_wait_for_due_llm_restart) does not spin on one; phase
+        12 of that same tick answers it.
         """
         try:
             from security.node_watchdog import sleep_with_heartbeat
@@ -495,12 +505,20 @@ class ModelLifecycleManager:
                            "watchdog may restart this thread): %s", e, exc_info=True)
             time.sleep(seconds)
             return
+
+        def _woken(timeout: float) -> bool:
+            if self._wake.wait(timeout):
+                self._wake.clear()
+                return True
+            return False
         sleep_with_heartbeat('model_lifecycle', seconds,
-                             stop_check=lambda: not self._running)
+                             stop_check=lambda: not self._running, wait=_woken)
 
     def _tick(self):
         """Single lifecycle pass with heartbeat checkpoints between phases."""
         self._tick_count += 1
+        # This tick answers every wake set before it; one set from here on runs the next.
+        self._wake.clear()
 
         # Guardrail: circuit breaker
         try:
@@ -713,6 +731,8 @@ class ModelLifecycleManager:
             'model': tool_name,
             'capabilities': self._get_model_capabilities(tool_name),
         })
+        # Room may have returned: the loop ticks now, never this caller (_wd_sleep).
+        self._wake.set()
 
     # ── Cross-restart persistence (J211) ──────────────────────
     #
@@ -1770,6 +1790,8 @@ class ModelLifecycleManager:
                 'model': tool_name,
                 'crash_count': state.crash_count if state else 0,
             })
+        # A model that died left the GPU: the loop ticks now (_wd_sleep).
+        self._wake.set()
 
     def _wait_for_due_llm_restart(self):
         """Phase 11 prelude: run a main-LLM restart in the tick that queued it.
