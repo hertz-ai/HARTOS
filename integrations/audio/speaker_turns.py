@@ -859,7 +859,8 @@ def _on_worker_event(_name: str, event: str) -> None:
 
 def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
     """Where speech is in one window of the microphone (PCM16 mono 16 kHz):
-    ``[(start_s, end_s), ...]`` from the window's first sample, ``[]`` when
+    ``[(start_s, end_s), ...]`` from the window's first sample (a Speech
+    list, which also says how many voices the window heard), ``[]`` when
     the model heard nobody, None when there is no answer.  None in a test
     process, when the worker could not start (its start refuses a runtime
     or weights that are not the pinned ones), on an error, and when no
@@ -875,13 +876,25 @@ def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
     if speech is None:
         return None
     try:
-        spans = [(float(s), float(e)) for s, e in speech]
+        spans = Speech((float(s), float(e)) for s, e in speech)
     except (TypeError, ValueError):
         logger.warning('speaker turns: the worker answered spans that are not numbers: %r',
                        speech[:3])
         return None
+    voices = answer.get('voices')
+    if isinstance(voices, int) and voices >= 2:
+        spans.voices = voices
     _record_run(answer, len(pcm))
     return spans
+
+
+class Speech(list):
+    """speech_in's answer: the window's speech spans [(start_s, end_s), ...],
+    a list as before, and ``voices``, how many speakers the window's own
+    reading heard (1 unless the worker said two or more).  The open mic holds
+    a final for who spoke when only over a window that heard two or more
+    (whisper_tool, rv_1ab3 F2)."""
+    voices = 1
 
 
 def diarize(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
@@ -1023,12 +1036,14 @@ def _load_gpu():
     return _start('gpu')
 
 
-def _label(pcm: bytes, speakers: bool = False) -> List[List[float]]:
+def _label(pcm: bytes, speakers: bool = False):
     """Worker side: where speech is in one window (PCM16 mono 16 kHz), as
-    [[start_s, end_s], ...] from its first sample, labelled on its own by
-    the runtime's stateless offline call with the model _open_native made
-    (its left context as there).  No speaker numbers: they restart every
-    window, and nothing reads them yet.
+    ([[start_s, end_s], ...] from its first sample, how many speakers the
+    window's default reading heard), labelled on its own by the runtime's
+    stateless offline call with the model _open_native made (its left
+    context as there).  The speaker numbers themselves are not kept: they
+    restart every window.  The count is what the open mic holds a final for
+    (two or more voices: whisper_tool, rv_1ab3 F2).
 
     ``speakers``: who spoke when instead (a 'diarize' request, C3), from the
     same one offline call: [[start_s, end_s, speaker], ...] in the library's
@@ -1044,15 +1059,16 @@ def _label(pcm: bytes, speakers: bool = False) -> List[List[float]]:
     import numpy as np
     samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype='<i2').astype('float32') / 32768.0
     if not len(samples):
-        return []
+        return [] if speakers else ([], 0)
     handle = ctypes.c_void_p()
     _check(_lib, _lib.nemo_speech_diar_offline_f32(
         _model_handle(), samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         len(samples), SAMPLE_RATE, ctypes.byref(handle)), 'label')
     try:
+        default = _segments_of(_lib, handle)
         if speakers:
-            return [[round(s, 3), round(e, 3), k] for s, e, k in _segments_of(_lib, handle)]
-        heard = [(s, e) for s, e, _k in _segments_of(_lib, handle)]
+            return [[round(s, 3), round(e, 3), k] for s, e, k in default]
+        heard = [(s, e) for s, e, _k in default]
         heard += [(s, e) for s, e, _k in _segments_of(_lib, handle, LABEL_SENSITIVE_SEGMENTS)]
     finally:
         _lib.nemo_speech_diar_stream_close(handle)
@@ -1062,7 +1078,8 @@ def _label(pcm: bytes, speakers: bool = False) -> List[List[float]]:
             union[-1][1] = max(union[-1][1], e)
         else:
             union.append([s, e])
-    return [[round(s, 3), round(e, 3)] for s, e in union]
+    return ([[round(s, 3), round(e, 3)] for s, e in union],
+            len({k for _s, _e, k in default}))
 
 
 def _synthesize(_model, req: dict) -> dict:
@@ -1073,7 +1090,13 @@ def _synthesize(_model, req: dict) -> dict:
     if op == 'diarize':
         return {'turns': _label(base64.b64decode(req.get('pcm') or ''), speakers=True)}
     if op == 'label':
-        out = {'speech': _label(base64.b64decode(req.get('pcm') or ''))}
+        speech, voices = _label(base64.b64decode(req.get('pcm') or ''))
+        out = {'speech': speech}
+        if voices >= 2:
+            # Two or more speakers in this window: the open mic holds a final
+            # over it for who spoke when (rv_1ab3 F2).  Sent only then, so a
+            # one-voice answer is as before.
+            out['voices'] = voices
         if _placed:
             # Where this worker really runs, and what it holds there: the app
             # keeps them for the ladder (_record_run).

@@ -1,5 +1,4 @@
-"""No hint reaches Whisper from an open-mic final (rv_1ab3 F1 of 1ab3dff12),
-while the hint's way to the decoder stays in place, unused.
+"""No hint reaches Whisper from an open-mic final (rv_1ab3 F1 of 1ab3dff12).
 
 1ab3dff12 gave each open-mic final with speech the conversation (the open
 question, the agent's name, its last chat lines) as faster-whisper's
@@ -14,10 +13,9 @@ follow and change the subject, other-word clips, noise).
 
 So, through the real stream handler and the real _transcribe_buffer, with
 the decode worker (_stt_call) stood in for: whatever the chat holds, the
-decode request carries no hint, and the phones get none either.  The
-decoder side (a given hint goes to faster-whisper as ``hotwords``, never
-initial_prompt or max_new_tokens) is pinned as the path a benched hint
-would use.
+decode request carries no hint, and the phones get none either.  The way a
+hint went to the decoder is gone too (rv_444a N1); a benched hint brings
+its own.
 """
 import os
 import sys
@@ -68,13 +66,6 @@ def _mic(test, messages, rows=(), question=None, labels=None, said=None, phones=
     """The real handler on an open mic for PERSON, whose chat holds ``rows``
     (and an open ``question``).  Returns (socket, the worker's requests)."""
     requests = []
-    # The person's latest turn was with agent 77, as 1ab3dff12's hint read it
-    # (want_phones' user_prompt, deleted by rv_1ab3 F3): set where it exists,
-    # so the hint 1ab3dff12 built would have been built here.
-    try:
-        phonetic_tool.want_phones(PERSON, False, user_prompt=f'{PERSON}_77')
-    except TypeError:
-        pass
     test.addCleanup(phonetic_tool.want_phones, PERSON, False)
     socket = _Mic(messages, path='/?user_id=%s' % PERSON)
     with mock.patch.object(speaker_turns, 'labels_ready', lambda: True), \
@@ -150,46 +141,6 @@ class NoHintReachesTheDecoder(unittest.TestCase):
         self.assertEqual(len(phones), 1, 'the phonetic model was not asked')
         args, kwargs = phones[0]
         self.assertEqual((args[0], kwargs, len(args)), (PERSON, {}, 2))
-
-
-class AGivenHintReachesWhisperAsHotwords(unittest.TestCase):
-    """The way a benched hint would take, unused by the stream until then:
-    faster-whisper's ``hotwords``, never initial_prompt, no max_new_tokens."""
-
-    def _kwargs(self, hint):
-        seen = {}
-
-        class _Model:
-            def transcribe(self, source, **kwargs):
-                seen.update(kwargs)
-                return iter(()), mock.Mock(language='en', duration=1.0)
-        with mock.patch.object(wt, '_decode_on_faster_whisper',
-                               lambda size, decode: decode(_Model())), \
-                mock.patch.object(wt, '_whisper_load_breaker', None):
-            wt._faster_whisper_transcribe('clip.wav', 'en', 'small', closed='pause', hint=hint)
-        return seen
-
-    def test_a_hint_is_hotwords_and_nothing_else(self):
-        kwargs = self._kwargs(DOG)
-        self.assertEqual(kwargs.get('hotwords'), DOG)
-        self.assertNotIn('initial_prompt', kwargs)
-        self.assertNotIn('max_new_tokens', kwargs)
-
-    def test_no_hint_is_todays_decode(self):
-        self.assertNotIn('hotwords', self._kwargs(None))
-
-    def test_the_stream_buffer_carries_a_given_hint_to_the_worker(self):
-        import io
-        sent, chained = [], []
-        with mock.patch.object(wt, '_stt_call',
-                               lambda req: sent.append(req) or {'text': '', 'language': 'en'}):
-            wt._transcribe_buffer(io.BytesIO(b'\x00\x10' * 1600), kind='pause', hint=DOG)
-        self.assertEqual(sent[0].get('hint'), DOG)
-        with mock.patch.object(wt, '_run_engine_chain',
-                               lambda path, language=None, size=None, closed=False, hint=None:
-                               chained.append(hint) or '{"text": ""}'):
-            wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'x', 'hint': DOG})
-        self.assertEqual(chained, [DOG])
 
 
 if __name__ == '__main__':

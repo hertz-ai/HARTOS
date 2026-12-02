@@ -76,6 +76,16 @@ class SpeechInAsksTheWorkerOnce(unittest.TestCase):
     def test_nobody_heard_is_an_empty_list_not_none(self):
         self.assertEqual(self._speech_in({'speech': []})[0], [])
 
+    def test_the_spans_carry_how_many_voices_the_window_heard(self):
+        """rv_1ab3 F2: the open mic holds a final for who spoke when only
+        when a window over it heard two or more voices.  RED at 444aef31b:
+        speech_in kept the spans only."""
+        out, _asked = self._speech_in({'speech': [[0.5, 1.25], [2.0, 3.5]], 'voices': 2})
+        self.assertEqual(out, [(0.5, 1.25), (2.0, 3.5)])
+        self.assertEqual(getattr(out, 'voices', None), 2)
+        one, _asked = self._speech_in({'speech': [[0.5, 1.25]]})
+        self.assertEqual(getattr(one, 'voices', None), 1)
+
     def test_none_on_an_error_on_no_answer_and_with_no_model(self):
         for answer in (
                 {'error': 'speaker-turns-nemotron-3 crashed: no response', 'transient': True},
@@ -161,7 +171,9 @@ class TheWorkerLabelsOneWindowOnItsOwn(unittest.TestCase):
                 mock.patch.object(speaker_turns, '_model', 'model'):
             out = speaker_turns._synthesize(True, {
                 'op': 'label', 'pcm': base64.b64encode(PCM).decode('ascii')})
-        self.assertEqual(out, {'speech': [[0.4, 1.2], [2.0, 3.25]]})
+        # Two speakers in the window's own (default) reading: the answer says
+        # so (rv_1ab3 F2).  RED at 444aef31b: the speech spans only.
+        self.assertEqual(out, {'speech': [[0.4, 1.2], [2.0, 3.25]], 'voices': 2})
         self.assertEqual(len(lib.offline), 1)
         model, samples, n, rate = lib.offline[0]
         self.assertEqual((model, n, rate), ('model', 4, speaker_turns.SAMPLE_RATE))

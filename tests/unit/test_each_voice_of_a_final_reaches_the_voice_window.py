@@ -151,6 +151,11 @@ def _embed(_extractor, samples):
     return [float((k == 0).sum()) / n, float((k == 1).sum()) / n]
 
 
+class _Heard(list):
+    """speech_in's answer: the window's speech spans, and ``voices``."""
+    voices = 1
+
+
 def _open_mic(test, messages, diarizer, label_s=0.0, mic=None, ready=True, before=None,
               phones=False):
     """The real handler on an open mic for PERSON.  Returns (socket, the
@@ -169,7 +174,10 @@ def _open_mic(test, messages, diarizer, label_s=0.0, mic=None, ready=True, befor
         t0 = time.perf_counter()
         if label_s:
             time.sleep(label_s)
-        out = labeller(pcm)
+        out = _Heard(labeller(pcm))
+        # How many voices the window heard, as the worker's answer says it
+        # (speaker_turns.speech_in's ``voices``).
+        out.voices = max(1, len({v for _s, _e, v in _runs(pcm)}))
         labels.append((t0, time.perf_counter()))
         return out
 
@@ -399,22 +407,38 @@ class GateLabelsGoFirst(unittest.TestCase):
         self.assertGreaterEqual(len(during), 2, 'labels stopped while the diarizer ran')
 
 
+class AOneVoiceFinalIsNotHeld(unittest.TestCase):
+    """rv_1ab3 F2: a final waits for who spoke when only when a label window
+    over it heard two or more voices; with one it goes out at once, as
+    before S4 (design_1201 S4's "two or more voices")."""
+
+    def test_it_goes_out_with_no_request(self):
+        """RED at 444aef31b: every final with words asked and waited."""
+        slow = Diarizer(delay=0.5)
+        messages = [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM)]
+        socket, _f, _i, heard, _l = _open_mic(self, messages, slow)
+        self.assertEqual(socket.finals(), ['hello there'])
+        self.assertEqual(slow.requests, [], 'a one-voice final asked who spoke when')
+        self.assertEqual([w for _u, _p, w in heard], ['hello there'])
+
+
 class TheRequestIsHistoryPlusTheUtterance(unittest.TestCase):
 
     def test_the_second_finals_request_carries_the_first(self):
+        """A one-voice final asks nothing (rv_1ab3 F2) but its audio is the
+        history the next request carries."""
         messages = [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM),
-                    *_frames(1.5, OTHER), *_frames(3.0, ROOM)]
+                    *_frames(1.5, OTHER), *_frames(1.5, VOICE), *_frames(3.0, ROOM)]
         diarizer = Diarizer()
         _s, _f, ingested, _h, _l = _open_mic(self, messages, diarizer)
         spoken = [pcm for pcm in ingested if _runs(pcm)]
         self.assertEqual(len(spoken), 2)
-        self.assertEqual(diarizer.requests[-1], spoken[0] + spoken[1])
-        self.assertEqual(diarizer.requests[0], spoken[0])
+        self.assertEqual(diarizer.requests, [spoken[0] + spoken[1]])
 
     def test_a_request_is_at_most_the_cap_and_ends_with_its_utterance(self):
         messages = [CONTINUOUS]
         for _ in range(4):
-            messages += [*_frames(9.0, VOICE), *_frames(2.5, ROOM)]
+            messages += [*_frames(4.5, VOICE), *_frames(4.5, OTHER), *_frames(2.5, ROOM)]
         diarizer = Diarizer()
         _s, _f, ingested, _h, _l = _open_mic(self, messages, diarizer)
         cap = int(speaker_turns.DIARIZE_MAX_SECONDS * RATE) * 2
@@ -430,9 +454,11 @@ class AFlushCarry(unittest.TestCase):
 
     def test_the_ceiling_finals_request_is_its_audio_before_the_cut(self):
         def _words(n):
+            # Two voices taking turns, a word each, so every label window
+            # hears two (a one-voice final asks nothing, rv_1ab3 F2).
             out = []
             for i in range(n):
-                out.append(_audio(0.5, VOICE))
+                out.append(_audio(0.5, VOICE if i % 2 else OTHER))
                 if i < n - 1:
                     out.append(_audio(0.1, ROOM))
             return b''.join(out)
