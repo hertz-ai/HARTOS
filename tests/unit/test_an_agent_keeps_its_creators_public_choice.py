@@ -102,9 +102,14 @@ def _record_saves():
 
 def test_every_saver_of_an_agent_record_keeps_the_choice():
     saves = _record_saves()
-    assert len(saves) == 3, len(saves)
+    assert len(saves) == 4, len(saves)
     for stmts, i in saves:
         before = [ast.unparse(s) for s in stmts[:i]]
+        # A saver that writes back the record it read from the same file
+        # (_restamp_agent_face, 974e1edf4) keeps the stored choice with
+        # every other field; only a saver that builds a record stamps it.
+        if any("f'{prompt_id}.json'), 'r'" in s and 'json.load(' in s for s in before):
+            continue
         assert any(s.startswith('_stamp_agent_public(') for s in before), before[-4:]
 
 
