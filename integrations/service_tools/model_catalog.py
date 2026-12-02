@@ -243,6 +243,24 @@ MODEL_WEIGHT_BYTES = {
         (204_987_232, 'measured 2026-10-15 (~/.nunba/models; the 2026-10-14 '
                       'download of the repo\'s mmproj-F16.gguf was the same '
                       'size, sha256 equal)'),
+    # The main models' projectors, for the same reason: the room check before
+    # a main model's download sums the weights AND the projector, and a file
+    # with no size here is refused without asking the person ("its size is
+    # not in the model catalog").  Each file was stat'd and found whole: its
+    # GGUF tensor table ends at its last byte, the check that also gives the
+    # 0.8B projector's row above exactly.  The other main models' projectors
+    # (9B, 27B, the 35B-A3Bs, Tiel-Coder) were not on this machine.
+    'mmproj-Qwen3.5-4B-F16.gguf':
+        (672_423_616, 'measured 2026-12-02 (~/.trueflow/models; whole by its '
+                      'GGUF tensor table)'),
+    'mmproj-Qwen3.5-2B-F16.gguf':
+        (668_227_264, 'measured 2026-12-02 (~/.trueflow/models; whole by its '
+                      'GGUF tensor table)'),
+    'mmproj-Qwen3-VL-2B-F16.gguf':
+        (819_395_232, 'measured 2026-12-02 (~/.trueflow/models, stored under '
+                      'the repo\'s own name mmproj-F16.gguf; its GGUF header '
+                      'names Qwen3-Vl-2B-Instruct, projector qwen3vl_merger; '
+                      'whole by its GGUF tensor table)'),
 }
 
 
