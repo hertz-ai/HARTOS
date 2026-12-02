@@ -102,11 +102,11 @@ class _Recorder:
         self.done = threading.Event()
         self.then = then
 
-    def __call__(self, requests, overdue=False):
+    def __call__(self, requests):
         try:
             self.got.append([r.get('words') for r in requests])
             if self.then is not None:
-                self.then(requests, overdue)
+                self.then(requests)
         finally:
             self.done.set()
 
@@ -119,8 +119,8 @@ class _Read:
         self.hie = hie
         self.user_id, self.prompt_id = person_ids
         self.replays, self.published = [], []
-        self.recorder = _Recorder(then=lambda requests, overdue: hie._read_kept_messages(
-            self.user_id, self.prompt_id, requests, overdue=overdue))
+        self.recorder = _Recorder(then=lambda requests: hie._read_kept_messages(
+            self.user_id, self.prompt_id, requests))
 
     def _replay(self, body, headers, remote_addr=None):
         self.replays.append(dict(body))

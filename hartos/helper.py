@@ -5319,15 +5319,15 @@ def exclusive_turn(user_prompt, group, wait_s):
 # TURN_WAITERS keeps, per key, the ONE person's turn waiting for the
 # conversation to fall free: the requests whose words it will read, in the
 # order sent.  It is that turn's input only: admit_turn writes it, the
-# waiter takes it once when it enters, and then it is gone.  PERSON_TURNS
-# keeps, per key, the threads whose admitted turn is a person's (with their
-# depth): background work is held while one runs or waits.
+# running turn may take its words at a round (joins_kept_words), the turn
+# that reads the rest takes it once when it enters, and then it is gone.
+# No thread waits on it: the turn that leaves the conversation free starts
+# the one that reads it (leave_admitted_turn; D4, owner 2026-12-01: "do not
+# keep a seperate server keep").  PERSON_TURNS keeps, per key, the threads
+# whose admitted turn is a person's (with their depth): background work is
+# held while one runs or waits.
 TURN_WAITERS = {}
 PERSON_TURNS = {}
-#: A waiting turn says in the log, at most this often, that it still waits
-#: and on whom, so a running turn that never ends (and the foreground mark
-#: the waiter holds meanwhile) shows (review of #288 v2, condition a).
-_WAITER_LOG_EVERY_S = 60
 
 
 def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
@@ -5336,33 +5336,31 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
 
     Returns 'run' when this thread now drives the conversation (marked as
     turn_in_flight marks; it leaves through leave_admitted_turn), 'kept'
-    when a person's turn found it busy, 'read' when it was kept but no
-    thread could start for the waiting turn, so this request's own thread
-    read the kept messages before returning (their answer already went
-    out), or 'held' when background work found a person's turn running or
-    waiting.
+    when a person's turn found it busy, or 'held' when background work
+    found a person's turn running or waiting.
 
     - A thread that already drives the conversation runs again inside its
       own turn (re-entrant, as turn_in_flight is).
     - A person's turn runs when nothing runs and nobody waits.  Otherwise
       ``kept`` (that request: its words and what replays it) joins the ONE
-      waiting turn's input, and the first kept request starts that turn: a
-      plain thread, never a request's, so no request waits and none pins a
-      server thread (Nunba :5000, 2026-11-26 12:14-12:17 IST: 118 held
-      re-sends); only when no thread can start is the request's own thread
-      that turn, so its words are still read (owner 12-02: never ask the
-      person to repeat them).  When the conversation falls free it enters it, atomically,
-      and calls ``run_kept(requests, overdue=...)`` with every request kept
-      meanwhile, in order; the caller reads them as ONE turn and delivers its
-      reply.  ``overdue`` is True when a running turn ended without leaving,
-      so its answer never came; ``still_waiting(requests)`` is called once
-      when a live running turn is still going at the age a person's turn is
-      waited on (_run_the_waiting_turn).
+      waiting turn's input, in the order sent, and the request returns at
+      once: no request waits and none pins a server thread (Nunba :5000,
+      2026-11-26 12:14-12:17 IST: 118 held re-sends).  The running turn
+      may read the words at its next round (joins_kept_words); what is left
+      is read once the conversation falls free, by the waiting turn the
+      turn leaving it starts (leave_admitted_turn), which calls
+      ``run_kept(requests)`` with every request kept meanwhile, in order;
+      the caller reads them as ONE turn and delivers its reply.  No thread
+      waits meanwhile (D4; owner 2026-12-01: "do not keep a seperate server
+      keep").  ``still_waiting(requests)`` is called once, by the busy
+      stretch's timer, if the words still wait at the age a person's turn
+      is waited on (_tell_the_wait_goes_on).
     - Background work (a daemon's, the hive's) never waits: while a person's
       turn runs or waits it is held, and its dispatcher retries it.  One
-      already running ends at its next round boundary: the waiter holds the
-      foreground mark (core.foreground.foreground_request), which
-      background_work_must_yield reads."""
+      already running ends at its next round boundary: the kept words hold
+      a foreground count (core.foreground.enter_foreground) from the first
+      keep until they are read, which background_work_must_yield reads."""
+    from core.foreground import enter_foreground
     key = (user_prompt, group)
     me = threading.get_ident()
     asked = _turn_asks_for()
@@ -5380,8 +5378,13 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
                 waiting = TURN_WAITERS.get(key)
                 if waiting is None:
                     waiting = TURN_WAITERS[key] = {'kept': [], 'run_kept': run_kept,
-                                                   'still_waiting': still_waiting,
-                                                   'since': time.monotonic()}
+                                                   'still_waiting': still_waiting}
+                    # Held until the words are read (_run_the_waiting_turn),
+                    # entered before any thread can see the entry, so that
+                    # exit never comes first.  Only the count's 0->1 edge
+                    # does more (it ends background model calls, marks the
+                    # governor); none of it takes this lock.
+                    enter_foreground()
                     start = waiting
                 waiting['kept'].append(kept)
         elif key in TURN_WAITERS or any(t != me for t in persons):
@@ -5393,19 +5396,19 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
             if person or me in persons:
                 PERSON_TURNS.setdefault(key, {})[me] = persons.get(me, 0) + 1
     if start is not None:
+        # The busy stretch's one timer for its "still working" line (review
+        # rv_303 round 2 S1), kept until the owner rules on dropping it.
+        from core.foreground import FOREGROUND_MARKER_MAX_AGE_S
+        timer = threading.Timer(FOREGROUND_MARKER_MAX_AGE_S, _tell_the_wait_goes_on,
+                                args=(user_prompt, group, start))
+        timer.name, timer.daemon = f'kept-wait-line-{user_prompt}', True
+        start['timer'] = timer
         try:
-            threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, start),
-                             name=f'kept-turn-{user_prompt}', daemon=True).start()
+            timer.start()
         except Exception as e:
-            # No thread for the waiting turn (review rv_303 MUST-1; "can't
-            # start new thread" at under 1 GB free commit): this request's
-            # own thread is the waiting turn, so the kept words are still
-            # read and nobody is asked to send or say them again (owner
-            # 12-02: "just do a simple replay retry").
-            _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn could '
-                               f'not start ({e}); this request waits and reads it')
-            _run_the_waiting_turn(user_prompt, group, start)
-            verdict = 'read'
+            _safe_log('warning', f'[TURN] {user_prompt} {group}: no timer for the '
+                                 f'"still working" line ({e}); the kept words are '
+                                 f'still read when the running turn leaves')
     if verdict in ('kept', 'held'):
         _safe_log('info', f'[TURN] {user_prompt} {group}: a turn is running or '
                           f'waiting; this {"message is kept for the waiting turn" if verdict == "kept" else "background turn is held"}')
@@ -5413,7 +5416,15 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
 
 
 def leave_admitted_turn(user_prompt, group):
-    """Undo one level of this thread's admit_turn mark."""
+    """Undo one level of this thread's admit_turn mark.  When that leaves
+    the conversation free and a person's words were kept meanwhile, start
+    the waiting turn that reads them (_run_the_waiting_turn): the turn that
+    held the conversation hands it over as it leaves, so no thread waits
+    for it (D4).  When no thread can start ("can't start new thread",
+    review rv_303 MUST-1), this thread reads them before it returns, so
+    they are still read and nobody is asked to send them again (owner
+    12-02: "just do a simple replay retry"); what this thread was doing
+    waits for that."""
     key = (user_prompt, group)
     me = threading.get_ident()
     with _TURNS_IN_FLIGHT_LOCK:
@@ -5426,6 +5437,18 @@ def leave_admitted_turn(user_prompt, group):
                 if not persons:
                     del PERSON_TURNS[key]
     _leave_turn(key, me)
+    with _TURNS_IN_FLIGHT_LOCK:
+        waiting = TURN_WAITERS.get(key)
+        if waiting is None or TURNS_IN_FLIGHT.get(key) or waiting.get('started'):
+            return
+        waiting['started'] = True
+    try:
+        threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, waiting),
+                         name=f'kept-turn-{user_prompt}', daemon=True).start()
+    except Exception as e:
+        _safe_log('error', f'[TURN] {user_prompt} {group}: the turn that reads the kept '
+                           f'messages could not start ({e}); this thread reads them')
+        _run_the_waiting_turn(user_prompt, group, waiting)
 
 
 def take_kept_words(user_prompt):
@@ -5544,105 +5567,71 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
     return selection
 
 
-def _run_the_waiting_turn(user_prompt, group, waiting):
-    """The one waiting turn of a conversation (admit_turn): it waits, under
-    the foreground mark, for the conversation to fall free, enters it in the
-    same step under the registry's lock (nothing slips in between), takes
-    every request kept meanwhile and runs them as one turn.  Never raises.
-
-    A turn that still runs is never pushed aside: two turns on one group
-    chat is the defect #303 exists to end.  At every wake (a turn ending, or
-    each _WAITER_LOG_EVERY_S) two things are checked (review rv_303 round 2
+def _tell_the_wait_goes_on(user_prompt, group, waiting):
+    """The busy stretch's one "still working" line (review rv_303 round 2
     S1; owner 2026-11-28: the person must not be left "in search of what is
-    happening"):
-    - a running thread that no longer exists (threading.enumerate) ended
-      without leaving: its marks are dropped, an error names it, and once
-      no live turn is left the kept messages run with ``overdue=True``, so
-      the person hears first that the earlier answer did not finish;
-    - a turn still alive past the age a person's turn is waited on
-      (core.foreground.FOREGROUND_MARKER_MAX_AGE_S, from the first kept
-      message) gets the person told once, in plain words, that the agent is
-      still on the earlier message (``still_waiting(requests)``); its marks
-      stay and the wait goes on.
-    A thread id another live thread took over reads as alive: the safe
-    side, the wait goes on."""
-    from core.foreground import FOREGROUND_MARKER_MAX_AGE_S, foreground_request
+    happening"), called by the stretch's timer (admit_turn) at the age a
+    person's turn is waited on (core.foreground.FOREGROUND_MARKER_MAX_AGE_S,
+    from the first kept message).  It goes, through ``still_waiting``, only
+    while the kept words still wait for a running turn: once the turn that
+    reads them has started there is nothing to say.  Never raises."""
+    key = (user_prompt, group)
+    with _TURNS_IN_FLIGHT_LOCK:
+        if TURN_WAITERS.get(key) is not waiting or waiting.get('started'):
+            return
+        requests = list(waiting['kept'])
+        running = len(TURNS_IN_FLIGHT.get(key) or ())
+    still_waiting = waiting.get('still_waiting')
+    _safe_log('warning', f'[TURN] {user_prompt} {group}: {len(requests)} kept '
+                         f'message(s) still wait for {running} running turn(s)')
+    if still_waiting is None:
+        return
+    try:
+        still_waiting(requests)
+    except Exception as e:
+        _safe_log('warning', f'[TURN] {user_prompt} {group}: the person was not told '
+                             f'the wait goes on: {e}')
+
+
+def _run_the_waiting_turn(user_prompt, group, waiting):
+    """The one waiting turn of a conversation (admit_turn), started by the
+    turn that left the conversation free (leave_admitted_turn), so it enters
+    at once, under the registry's lock: nothing slips in between, since a
+    person's message meanwhile is kept and background work is held while
+    the waiting entry stands.  It takes every request kept meanwhile, runs
+    them as one turn and leaves; then the foreground count the kept words
+    held (admit_turn) is given back.  Never raises."""
+    from core.foreground import exit_foreground
     key = (user_prompt, group)
     me = threading.get_ident()
-    said_at = time.monotonic()
-    tell_at = waiting['since'] + FOREGROUND_MARKER_MAX_AGE_S
-    told = False
-    overdue = False
     try:
-        with foreground_request():
-            with _TURN_ENDED:
-                while TURNS_IN_FLIGHT.get(key):
-                    running = TURNS_IN_FLIGHT[key]
-                    live = {t.ident for t in threading.enumerate()} - {me}
-                    dead = [t for t in running if t not in live]
-                    if dead:
-                        overdue = True
-                        for t in dead:
-                            running.pop(t, None)
-                            TURN_MODELS.get(key, {}).pop(t, None)
-                            PERSON_TURNS.get(key, {}).pop(t, None)
-                        for registry in (TURNS_IN_FLIGHT, TURN_MODELS, PERSON_TURNS):
-                            if not registry.get(key, True):
-                                del registry[key]
-                        _safe_log('error', f'[TURN] {user_prompt} {group}: running '
-                                           f'turn thread(s) {sorted(dead)} ended without '
-                                           f'leaving the conversation; their marks are '
-                                           f'dropped')
-                        continue
-                    if not told and time.monotonic() >= tell_at:
-                        told = True
-                        still_waiting = waiting.get('still_waiting')
-                        if still_waiting is not None:
-                            requests = list(waiting['kept'])
-                            # The registry lock is not held across the
-                            # telling (it publishes): admissions go on.
-                            _TURN_ENDED.release()
-                            try:
-                                still_waiting(requests)
-                            except Exception as e:
-                                _safe_log('warning', f'[TURN] {user_prompt} {group}: '
-                                                     f'the person was not told the '
-                                                     f'wait goes on: {e}')
-                            finally:
-                                _TURN_ENDED.acquire()
-                        continue
-                    _TURN_ENDED.wait(_WAITER_LOG_EVERY_S if told else
-                                     max(0.0, min(_WAITER_LOG_EVERY_S,
-                                                  tell_at - time.monotonic())))
-                    if (TURNS_IN_FLIGHT.get(key)
-                            and time.monotonic() - said_at >= _WAITER_LOG_EVERY_S):
-                        said_at = time.monotonic()
-                        _safe_log('warning', f'[TURN] {user_prompt} {group}: '
-                                             f'{len(waiting["kept"])} kept message(s) '
-                                             f'still wait, '
-                                             f'{int(said_at - waiting["since"])}s, '
-                                             f'for {len(TURNS_IN_FLIGHT[key])} running '
-                                             f'turn(s)')
-                TURN_WAITERS.pop(key, None)
-                _enter_turn(key, me, None)
-                PERSON_TURNS.setdefault(key, {})[me] = 1
+        timer = waiting.get('timer')
+        if timer is not None:
+            timer.cancel()
+        with _TURNS_IN_FLIGHT_LOCK:
+            if TURN_WAITERS.get(key) is waiting:
+                del TURN_WAITERS[key]
+            _enter_turn(key, me, None)
+            PERSON_TURNS.setdefault(key, {})[me] = 1
             kept = list(waiting['kept'])
-            try:
-                _safe_log('info', f'[TURN] {user_prompt} {group}: the conversation '
-                                  f'is free; {len(kept)} kept message(s) read as one '
-                                  f'turn')
-                waiting['run_kept'](kept, overdue=overdue)
-            except Exception as e:
-                _safe_log('error', f'[TURN] {user_prompt} {group}: the kept '
-                                   f'messages\' turn failed: {e}')
-            finally:
-                leave_admitted_turn(user_prompt, group)
+        try:
+            _safe_log('info', f'[TURN] {user_prompt} {group}: the conversation '
+                              f'is free; {len(kept)} kept message(s) read as one '
+                              f'turn')
+            waiting['run_kept'](kept)
+        except Exception as e:
+            _safe_log('error', f'[TURN] {user_prompt} {group}: the kept '
+                               f'messages\' turn failed: {e}')
+        finally:
+            leave_admitted_turn(user_prompt, group)
     except Exception as e:
         with _TURNS_IN_FLIGHT_LOCK:
             if TURN_WAITERS.get(key) is waiting:
                 TURN_WAITERS.pop(key, None)
         _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn '
                            f'could not run: {e}')
+    finally:
+        exit_foreground()
 
 
 def another_turn_in_flight(user_prompt, group):

@@ -17,15 +17,17 @@ Now /chat admits one turn at a time per agent conversation, its person first
 turn_exclusive v2, reviewed by hartos-17).  A person's message that finds the
 conversation busy is answered at once with what happens to it, its files are
 the agent's at once, and every message kept meanwhile is read in ONE turn
-once the conversation is free: /chat again, through the same door and auth,
-its answer published as the agent's message (no request waits for it).  An
+once the conversation is free: the running turn, as it leaves, starts that
+turn (no thread waits meanwhile, D4; owner 2026-12-01: no separate keep on
+the server), which is /chat again, through the same door and auth, its
+answer published as the agent's message (no request waits for it).  An
 open-mic final that finds it busy is kept and read exactly as a typed message
 is: no "is this for me?" judge decides it, nothing is recorded heard, and it
 is never answered "send the same message again" (agreed with the owner
 2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me, i
 thought we already removed as per yesterday's discussion").  Background
 work is held while a person's turn runs or waits, and one already running
-stops at its next round, since the waiting turn holds the foreground.
+stops at its next round, since kept words hold the foreground until read.
 
 Real /chat (hart_intelligence_entry's Flask app, its auth, its door and its
 teardown), real turn registry; a turn is stopped at the first thing it does
@@ -179,8 +181,9 @@ def test_a_message_to_a_busy_conversation_is_kept_not_sent_back(hie, seam):
 
 def test_three_messages_while_busy_are_read_as_one_turn_in_order(hie, seam):
     """Three messages during one running turn: all three answered at once,
-    ONE waiting turn (no request waits), and once the running turn ends one
-    turn reads all three in order, with the first one's credentials and the
+    no request and no thread waits for the running turn (D4: the turn that
+    leaves starts the reading turn), and once the running turn ends one turn
+    reads all three in order, with the first one's credentials and the
     newest one's request id."""
     first = _a_persons_turn_is_running(hie, seam)
     started = time.monotonic()
@@ -191,7 +194,7 @@ def test_three_messages_while_busy_are_read_as_one_turn_in_order(hie, seam):
         assert status == 200 and SEND_AGAIN not in (reply.get('response') or ''), reply
     assert time.monotonic() - started < WAIT
     assert len(seam.turns) == 1, 'a kept message ran beside the running turn'
-    assert len(_waiting_threads()) == 1
+    assert _waiting_threads() == [], 'a thread waits for the running turn'
 
     seam.release.set()
     first.join(WAIT)
@@ -248,27 +251,36 @@ def store(tmp_path, monkeypatch):
 
 def test_a_photo_sent_while_busy_is_the_agents_for_the_kept_turn(hie, seam, store):
     """hartos-17's must (b): message 2 carries a photo while the agent is
-    busy; the turn that reads it lists the photo (get_user_uploaded_file)."""
+    busy; the turn that reads it lists the photo (get_user_uploaded_file).
+    The door binds it once, when it keeps the message; reading the words
+    binds nothing again (rv_465f F2: two bind records for one photo)."""
+    from core import chat_attachments
     data = b'a photo of Appa ' * 64
     xid = hashlib.sha256(data).hexdigest()
     assert store.offer('u-busy', 'IMG_appa.jpg', len(data), xid, 'image/jpeg',
                        'chat_attachment')['type'] == 'file_accept'
     assert store.put_chunk('u-busy', xid, 0, data, xid)['type'] == 'file_ack'
     assert store.commit('u-busy', xid)['type'] == 'file_done'
-    first = _a_persons_turn_is_running(hie, seam)
+    rid = 'msg_1795671000001_jjjjjj'
+    with patch.object(chat_attachments, 'bind_inbound',
+                      wraps=chat_attachments.bind_inbound) as bind:
+        first = _a_persons_turn_is_running(hie, seam)
 
-    status, reply = _ask(hie, _body('this is Appa', 'msg_1795671000001_jjjjjj', attachments=[
-        {'file_id': xid, 'sha256': xid, 'name': 'IMG_appa.jpg', 'mime': 'image/jpeg',
-         'size': len(data)}]))
-    assert status == 200 and len(seam.turns) == 1, reply
+        status, reply = _ask(hie, _body('this is Appa', rid, attachments=[
+            {'file_id': xid, 'sha256': xid, 'name': 'IMG_appa.jpg', 'mime': 'image/jpeg',
+             'size': len(data)}]))
+        assert status == 200 and len(seam.turns) == 1, reply
 
-    from tests.unit.test_core_tools_uuid_user_id import _ctx, _on_the_persons_turn, _tool
-    ctx = dict(_ctx('u-busy'), prompt_id='p-busy')
-    listed = _on_the_persons_turn('msg_1795671000001_jjjjjj',
-                                  _tool(ctx, 'get_user_uploaded_file'))
-    assert xid in listed, listed
-    seam.release.set()
-    first.join(WAIT)
+        from tests.unit.test_core_tools_uuid_user_id import _ctx, _on_the_persons_turn, _tool
+        ctx = dict(_ctx('u-busy'), prompt_id='p-busy')
+        listed = _on_the_persons_turn(rid, _tool(ctx, 'get_user_uploaded_file'))
+        assert xid in listed, listed
+        seam.release.set()
+        first.join(WAIT)
+        assert seam.wait_for(2), 'the kept message was never read'
+        _settle(hie)
+    bound = [c for c in bind.call_args_list if c.args[2] == rid]
+    assert len(bound) == 1, f'the photo was bound {len(bound)} times'
 
 
 # -- the open mic, and background work -------------------------------------------
@@ -359,8 +371,9 @@ def test_a_daemon_turn_is_held_while_a_persons_turn_runs(hie, seam):
 
 def test_a_daemon_turn_stops_at_its_round_and_the_waiting_person_runs():
     """hartos-17's must (c): a daemon turn on the conversation leaves at its
-    next round boundary, because the waiting person's turn holds the
-    foreground mark that background_work_must_yield reads."""
+    next round boundary, because the person's kept words hold the
+    foreground (from the keep until they are read, with no thread waiting),
+    which background_work_must_yield reads."""
     from core.foreground import foreground_active
     from hartos.helper import admit_turn, leave_admitted_turn
     up, group = 'u-daemon_p-daemon', 'chat'
@@ -381,13 +394,19 @@ def test_a_daemon_turn_stops_at_its_round_and_the_waiting_person_runs():
     d.start()
     time.sleep(0.2)
 
-    def read(kept, overdue=False):
-        order.append(f'person read {[k["words"] for k in kept]}, overdue={overdue}')
+    def read(kept):
+        order.append(f'person read {[k["words"] for k in kept]}')
         ran.set()
     assert admit_turn(up, group, person=True, kept={'words': 'hello'}, run_kept=read) == 'kept'
     assert ran.wait(WAIT), 'the waiting person never ran'
     d.join(WAIT)
-    assert order == ['daemon left', "person read ['hello'], overdue=False"]
+    assert order == ['daemon left', "person read ['hello']"]
+    # The count the kept words held is given back once they are read.
+    from core.foreground import in_flight
+    deadline = time.monotonic() + WAIT
+    while in_flight() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert in_flight() == 0 and not foreground_active(), 'the foreground was left held'
 
 
 def test_the_kept_turns_answer_is_published_not_returned(hie):
@@ -577,9 +596,9 @@ def test_the_admission_mark_leaves_with_chat_itself(hie, seam):
 
 
 def _no_waiting_thread_can_start():
-    """Thread.start refused for a waiting turn's thread only ("can't start new
-    thread" at under 1 GB free commit, review rv_303 MUST-1); every other
-    thread, the test's own included, starts."""
+    """Thread.start refused for the thread of the turn that reads kept words
+    only ("can't start new thread" at under 1 GB free commit, review rv_303
+    MUST-1); every other thread, the test's own included, starts."""
     real_start = threading.Thread.start
 
     def start(self):
@@ -601,40 +620,38 @@ def _ask_on_a_thread(hie, body):
     return t, out
 
 
-def test_a_message_whose_waiting_turn_cannot_start_is_still_read(hie, seam):
+def test_a_message_whose_reading_turn_cannot_start_is_still_read(hie, seam):
     """Owner 12-02: "Please say it again as if the server does not have a way
     get what user said the first time and just do a simple replay retry".
-    When no thread can start for the waiting turn (MUST-1), the request's own
-    thread is that waiting turn: once the running turn ends, the kept words
-    are read as /chat again (the same replay), and nobody is asked to send
-    them again.  No waiting entry is left behind for later messages."""
+    The message is kept and answered at once, as every kept message is
+    (no request waits; D4 removed the door's 'read' answer).  When the
+    running turn leaves and no thread can start to read the kept words
+    (MUST-1), the leaving turn's own thread reads them as /chat again (the
+    same replay), and nobody is asked to send them again.  No waiting entry
+    is left behind for later messages."""
     from hartos import helper
     first = _a_persons_turn_is_running(hie, seam)
     with _no_waiting_thread_can_start():
-        asking, out = _ask_on_a_thread(hie, _body('are you there', 'msg_1795671200002_pppppp'))
-        time.sleep(0.5)
-        assert asking.is_alive(), 'the message was answered before it was read'
+        status, reply = _ask(hie, _body('are you there', 'msg_1795671200002_pppppp'))
+        text = reply.get('response') or reply.get('text') or ''
+        assert status == 200 and 'I have this message too' in text, reply
+        assert SEND_AGAIN not in text and 'say it again' not in text.lower(), reply
+        assert len(seam.turns) == 1, 'the kept message ran beside the running turn'
         seam.release.set()
         first.join(WAIT)
-        asking.join(WAIT)
     assert seam.wait_for(2), 'the kept message was never read'
     assert seam.turns[1]['prompt'] == 'are you there'
     assert seam.turns[1]['request_id'] == 'msg_1795671200002_pppppp'
-    text = out['reply'].get('response') or out['reply'].get('text') or ''
-    assert SEND_AGAIN not in text and 'say it again' not in text.lower(), out
-    # Its answer already went out when the request returns, so the request
-    # promises nothing after it: the kept reply with no words (rv_9d6c F1),
-    # never "I have this message too and will answer it".
-    assert out['reply'].get('kept') is True and not text.strip(), out
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
 
 
-def test_a_photo_with_a_message_whose_waiting_turn_cannot_start_is_read_with_it(
+def test_a_photo_with_a_message_whose_reading_turn_cannot_start_is_read_with_it(
         hie, seam, store):
-    """rv_9d6c F2: on that path the request's own thread reads the kept words
-    before admit_turn returns, so the photo sent with them must be the
-    agent's by then (get_user_uploaded_file on the reading turn), as it is
-    when a waiting thread reads them (the photo test above)."""
+    """rv_9d6c F2 / rv_465f F2: the door binds a kept message's files when
+    it keeps it, so when the leaving turn's own thread reads the words (no
+    thread could start for that), the photo sent with them is the agent's
+    by then (get_user_uploaded_file on the reading turn), as it is when a
+    thread of its own reads them (the photo test above)."""
     data = b'a photo of Amma ' * 64
     xid = hashlib.sha256(data).hexdigest()
     assert store.offer('u-busy', 'IMG_amma.jpg', len(data), xid, 'image/jpeg',
@@ -660,7 +677,7 @@ def test_a_photo_with_a_message_whose_waiting_turn_cannot_start_is_read_with_it(
     assert listed_when_read and xid in listed_when_read[0], listed_when_read
 
 
-def test_a_spoken_final_whose_waiting_turn_cannot_start_is_still_read(hie, seam):
+def test_a_spoken_final_whose_reading_turn_cannot_start_is_still_read(hie, seam):
     """The same for a final the open mic heard: read in the replay like a
     typed message, never answered "say it again", nothing recorded heard
     (hartos-91 on 056c57d0e asked for a spoken held line; owner 12-02 asks
@@ -703,8 +720,8 @@ def _kept_turn_recorder(helper, key):
     called with, and the running turns at the time."""
     ran, told, done = [], [], threading.Event()
 
-    def run_kept(requests, overdue=False):
-        ran.append(([r['words'] for r in requests], overdue,
+    def run_kept(requests):
+        ran.append(([r['words'] for r in requests],
                     set(helper.TURNS_IN_FLIGHT.get(key) or {})))
         done.set()
 
@@ -728,7 +745,7 @@ def test_a_live_long_turn_keeps_the_conversation_and_the_person_is_told_once(
     pushed aside (two turns on one group chat is the #303 defect).  Past the
     age a person's turn is waited on, the person is told once that the agent
     is still on the earlier message; the running turn keeps its marks; the
-    kept words run when it leaves, not overdue."""
+    kept words run when it leaves."""
     from core import foreground
     from hartos import helper
     monkeypatch.setattr(foreground, 'FOREGROUND_MARKER_MAX_AGE_S', 0.3)
@@ -758,42 +775,15 @@ def test_a_live_long_turn_keeps_the_conversation_and_the_person_is_told_once(
     assert running.ident in (helper.PERSON_TURNS.get(key) or {})
     leave.set()
     assert done.wait(WAIT), 'the kept words never ran after the turn left'
-    assert ran == [(['are you there'], False, set(ran[0][2]))]
-    assert running.ident not in ran[0][2]
+    assert ran == [(['are you there'], set(ran[0][1]))]
+    assert running.ident not in ran[0][1]
     assert len(told) == 1, 'told more than once'
-    assert _clean(helper, key)
-
-
-def test_a_turn_whose_thread_died_without_leaving_frees_the_conversation():
-    """Review rv_303 round 2 S1: a running turn whose thread no longer exists
-    ended without leaving.  Its marks are dropped at once (no age to wait
-    out), the kept words run marked overdue so the person hears the earlier
-    answer did not finish, and nothing is said about waiting."""
-    from hartos import helper
-    conversation = 'u-dead_p-dead'
-    key = (conversation, 'chat')
-
-    def dies_inside():
-        assert helper.admit_turn(conversation, 'chat', person=True) == 'run'
-    dead = threading.Thread(target=dies_inside, daemon=True)
-    dead.start()
-    dead.join(WAIT)
-    assert dead.ident in (helper.TURNS_IN_FLIGHT.get(key) or {})
-    ran, told, done, run_kept, still_waiting = _kept_turn_recorder(helper, key)
-    assert helper.admit_turn(conversation, 'chat', person=True,
-                             kept={'words': 'hello?'}, run_kept=run_kept,
-                             still_waiting=still_waiting) == 'kept'
-    assert done.wait(WAIT), 'the kept words waited on a dead turn'
-    words, overdue, running = ran[0]
-    assert words == ['hello?'] and overdue is True
-    assert dead.ident not in running
-    assert told == []
     assert _clean(helper, key)
 
 
 def test_a_turn_that_leaves_normally_reads_the_kept_words_untold():
     """The ordinary case: the running turn leaves, the kept words run once,
-    not overdue, and the person is told nothing extra."""
+    and the person is told nothing extra."""
     from hartos import helper
     conversation = 'u-norm_p-norm'
     key = (conversation, 'chat')
@@ -813,33 +803,15 @@ def test_a_turn_that_leaves_normally_reads_the_kept_words_untold():
                              still_waiting=still_waiting) == 'kept'
     leave.set()
     assert done.wait(WAIT)
-    assert [(w, o) for w, o, _r in ran] == [(['and one more'], False)]
+    assert [w for w, _r in ran] == [['and one more']]
     assert told == []
     assert _clean(helper, key)
 
 
-def test_kept_messages_read_after_an_unfinished_turn_tell_the_person_first(hie):
-    """S1: before the kept words are read after an answer that never
-    finished, the person hears, in plain words, what happened and what comes
-    next (owner 2026-11-28: say it before doing the work)."""
-    from core.agent_tools import kept_messages_read_after_an_unfinished_turn_reply
-    published = []
-    kept = [{'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x'},
-             'request_id': 'msg_1795671200008_vvvvvv', 'words': 'hello?',
-             'headers': {}, 'remote_addr': '127.0.0.1'}]
-    with patch.object(hie, '_replay_chat', return_value=(200, {'response': 'Hi, I am here.'})), \
-            patch('core.peer_link.crossbar_publish.publish_agent_message',
-                  side_effect=lambda **k: published.append(k['text']) or True):
-        hie._read_kept_messages('u1', 'p1', kept, overdue=True)
-    assert published == [kept_messages_read_after_an_unfinished_turn_reply(),
-                         'Hi, I am here.']
-    assert '—' not in published[0]
-
-
 def test_the_still_working_line_goes_once_in_each_of_two_busy_stretches(hie):
-    """S1: helper._run_the_waiting_turn calls this once per busy stretch
-    (its ``told`` flag), with every message kept in that stretch; two calls
-    here are two busy stretches.  The line goes for whatever the person
+    """S1: the busy stretch's one timer (hartos.helper.admit_turn) calls
+    this at most once per busy stretch, with every message kept in that
+    stretch; two calls here are two busy stretches.  The line goes for whatever the person
     sent, so a stretch holding only open-mic finals gets its one line too
     (no heard rows to skip now, owner 2026-12-01; hartos-91: one line per
     busy stretch).  It promises no "now", and goes under the newest kept

@@ -296,18 +296,6 @@ def held_for_another_turn_reply(kept=False) -> str:
             f"once that answer arrives.")
 
 
-def kept_messages_read_after_an_unfinished_turn_reply() -> str:
-    """What the person is told, before anything else, when the messages they
-    sent while the agent was answering are read after that answer's turn
-    ended without finishing (hartos.helper._run_the_waiting_turn found its
-    thread gone; review rv_303 round 2 S1).  Owner 2026-11-28: the agent
-    says what it is going to do before doing it, "rather than leaving the
-    user at search of what is happening".  Not a held line: the kept
-    messages are being read."""
-    return ("Sorry, I could not finish my answer to your earlier message. "
-            "Here is my answer to what you said since.")
-
-
 #: Why messages kept while the agent was answering could not be read when
 #: their turn came, by the status their replayed /chat ended with, for a
 #: refusal that carries no words of its own (kept_messages_not_read_reply).
@@ -344,7 +332,7 @@ def kept_messages_not_read_reply(status, reason=None):
 def still_answering_an_earlier_message_reply() -> str:
     """What the person is told, once, when the turn their newer messages
     wait for is still working at the age a person's turn is waited on
-    (hartos.helper._run_the_waiting_turn; review rv_303 round 2 S1).  It
+    (hartos.helper._tell_the_wait_goes_on; review rv_303 round 2 S1).  It
     promises no "now": that turn is still running, and its answer comes
     first."""
     return ("I'm still working on your earlier message. I'll get to what you "

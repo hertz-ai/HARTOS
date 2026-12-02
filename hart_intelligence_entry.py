@@ -11201,13 +11201,12 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     associated and understood in n context".  So a person's message that
     finds the conversation busy is kept: answered at once with what happens
     to it (held_for_another_turn_reply(kept=True)), its files bound to the
-    agent now, and read with every other message kept meanwhile in ONE turn
-    once the conversation is free (_read_kept_messages).  When no thread
-    can start for that waiting turn, this request's own thread is it, and
-    the request is answered with nothing once its words are read (admit_turn
-    'read'; their answer is already out).  Background work
-    finding a person's turn running or waiting is held, and its dispatcher
-    retries it.
+    agent now, and read with every other message kept meanwhile, by the
+    running turn at its next round (hartos.helper.joins_kept_words) or in
+    ONE turn once the conversation is free (_read_kept_messages, started by
+    the turn that leaves it: hartos.helper.leave_admitted_turn).  Background
+    work finding a person's turn running or waiting is held, and its
+    dispatcher retries it.
 
     A final the page's open mic heard while the conversation is busy is kept
     and read exactly as a typed message is: no "is this for me?" judge
@@ -11217,9 +11216,9 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     is answered at once with nothing to say or speak, so the agent does not
     talk over the room for each final (the busy stretch's one still-working
     line is _say_the_kept_messages_wait).  A person's message is never
-    held: when no thread can start for the waiting turn, the request's own
-    thread is that turn (hartos.helper.admit_turn; owner 12-02: never ask
-    the person to say or send it again)."""
+    held, and never asked for again (owner 12-02): when no thread can start
+    to read the kept words, the leaving turn's own thread reads them
+    (hartos.helper.leave_admitted_turn)."""
     if not user_id or prompt_id in (None, '', 0, '0'):
         return None
     from integrations.agent_engine.dispatch import is_genuine_user_request
@@ -11230,22 +11229,20 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     open_mic = bool(data.get('open_mic'))
     kept = _kept_request(data, request_id, prompt_text, open_mic=open_mic)
     verdict = admit_turn(user_prompt, _CHAT_TURN_GROUP, person=person, kept=kept,
-                         run_kept=lambda requests, overdue=False: _read_kept_messages(
-                             user_id, prompt_id, requests, overdue=overdue),
+                         run_kept=lambda requests: _read_kept_messages(
+                             user_id, prompt_id, requests),
                          still_waiting=lambda requests: _say_the_kept_messages_wait(
                              user_id, prompt_id, requests))
     if verdict == 'run':
         request.environ[_ADMITTED_CHAT_TURN] = user_prompt
         return None
-    if verdict == 'read':
-        # No thread could start for the waiting turn, so this request's own
-        # thread read the kept words before admit_turn returned and their
-        # answer is already out (_read_kept_messages publishes it): nothing
-        # is promised after it, typed or spoken (review rv_9d6c F1).
-        logger.info(f"message read on its own request while the conversation was "
-                    f"busy (request_id={request_id})")
-        return jsonify({'text': '', 'response': '', 'kept': True,
-                        'request_id': request_id}), 200
+    if verdict == 'kept' and data.get('attachments'):
+        # Its files are the agent's now, so the turn that reads this message
+        # finds them (get_user_uploaded_file), whichever reads it (the
+        # running turn's join or the waiting turn): bound once, as the turn
+        # would bind them, under this request (rv_465f F2).
+        from core.chat_attachments import bind_inbound, parse_inbound
+        bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
     if open_mic and verdict == 'kept':
         # A final the open mic heard, kept: read in the conversation's next
         # turn as a typed message is, with nothing said now.  Every final is
@@ -11255,12 +11252,6 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
                     f"kept (request_id={request_id})")
         return jsonify({'text': '', 'response': '', 'kept': True,
                         'reason': _KEPT_FINAL_REASON, 'request_id': request_id}), 200
-    if verdict == 'kept' and data.get('attachments'):
-        # Its files are the agent's now, so the turn that reads this message
-        # finds them (get_user_uploaded_file): bound as the turn would bind
-        # them, under this request.
-        from core.chat_attachments import bind_inbound, parse_inbound
-        bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
     # `held` types the reply on the wire: the person's words lose the held
     # marker in _chat_reply, so a client reads this field, not the words, to
     # keep the running turn current (rv_36c0 on 524b01f7 / ac7e4ba91: the
@@ -11274,8 +11265,9 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
 
 def _say_the_kept_messages_wait(user_id, prompt_id, kept):
     """The one line the person gets when the turn their kept messages wait
-    for is still running at the age a person's turn is waited on (hartos
-    .helper._run_the_waiting_turn; review rv_303 round 2 S1): plain, and
+    for is still running at the age a person's turn is waited on (the busy
+    stretch's timer, hartos.helper._tell_the_wait_goes_on; review rv_303
+    round 2 S1): plain, and
     promising no "now", since that turn is still working and its answer
     comes first.  A final the open mic heard is the person's message like
     any other (the "is this for me?" judge is gone, owner 2026-12-01)."""
@@ -11291,14 +11283,12 @@ def _say_the_kept_messages_wait(user_id, prompt_id, kept):
                        f'the earlier answer is still going could not be published')
 
 
-def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
+def _read_kept_messages(user_id, prompt_id, kept):
     """The one turn that reads what a person sent while their conversation
-    was busy (_admit_chat_turn), on the waiting turn's own thread once the
-    conversation is free (hartos.helper.admit_turn), or on the request's own
-    thread when no thread could start for it (admit_turn 'read').  ``overdue``: the
-    running turn ended without finishing (its thread gone, its answer never
-    sent), so the person is told that first, in plain words, before their
-    words are read (review rv_303 round 2 S1).
+    was busy (_admit_chat_turn) and the running turn did not take
+    (hartos.helper.joins_kept_words), once the conversation is free: on the
+    waiting turn's thread the leaving turn starts, or on that leaving
+    thread when no thread can start (hartos.helper.leave_admitted_turn).
 
     It is /chat again, in-process, through the same door and the same auth:
     the first kept request's credentials and body, the newest one's request
@@ -11314,19 +11304,10 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
     reaches the person through the agent-message publish (crossbar_publish
     .publish_agent_message, which the chat page shows as the agent's
     message): the requests that carried the words were answered when they
-    came (on the 'read' path the one request waits and is answered with
-    nothing), so no socket waits for it.
-
-    Each kept message's files are the agent's before its words are read,
-    bound under its own request as _admit_chat_turn binds them when it keeps
-    the message (re-binding the same turn changes nothing); on the 'read'
-    path the door has not bound them yet (review rv_9d6c F2)."""
+    came, so no socket waits for it.  Each kept message's files were bound
+    by the door when it kept the message (_admit_chat_turn), so the replay
+    carries none."""
     from hartos.create_recipe import _same_message
-    from core.chat_attachments import bind_inbound, parse_inbound
-    for one in kept:
-        if one['body'].get('attachments'):
-            bind_inbound(user_id, prompt_id, one['request_id'],
-                         parse_inbound(one['body']['attachments']))
     words, read = [], []
     for one in kept:
         said = str(one.get('words') or '')
@@ -11339,13 +11320,6 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
         return
     first, newest = read[0], read[-1]
     from core.peer_link.crossbar_publish import publish_agent_message
-    if overdue:
-        from core.agent_tools import kept_messages_read_after_an_unfinished_turn_reply
-        if not publish_agent_message(text=kept_messages_read_after_an_unfinished_turn_reply(),
-                                     user_id=str(user_id),
-                                     request_id=newest['request_id'], prompt_id=prompt_id):
-            logger.warning(f'kept messages of {user_id}_{prompt_id}: the line that '
-                           f'the earlier answer is stuck could not be published')
     body = {k: v for k, v in first['body'].items()
             if k not in ('open_mic', 'input_text', 'attachments')}
     body.update(prompt='\n'.join(words), request_id=newest['request_id'])
