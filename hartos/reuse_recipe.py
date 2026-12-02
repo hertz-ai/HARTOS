@@ -1287,8 +1287,9 @@ def _reuse_greet_once(user_prompt, text, turn=None):
     empty reply is a failed turn, #797).
 
     A turn's reply (``turn``: its request id) that is word for word the send
-    which first said something in the session, in that send's own turn, is
-    that same message, and stays as it was sent (_reuse_spoke).  Live
+    which first said something in the session, in that send's own turn and
+    with nothing said after it, is that same message, and stays as it was
+    sent (_reuse_spoke).  Live
     2026-12-02 23:01 (Einstein) and 23:29 (story agent 359): the send kept
     its greeting, the turn's reply was the send's own text, and it lost the
     greeting here, so the person heard and read the rest of it twice."""
@@ -1324,12 +1325,16 @@ def _reuse_greet_once(user_prompt, text, turn=None):
 def _reuse_spoke(user_prompt, said_by=None):
     """The agent has said something to the person in this session: a send
     that reached them, or a turn's reply.  ``said_by``: a send's (turn,
-    text), kept when it is the first thing said (_reuse_greet_once)."""
+    text), kept when it is the first thing said and only until something
+    else is said (_reuse_greet_once): then it is an older message (rv_6c99
+    F1 and F2)."""
     try:
         record = _reuse_greeting.get(user_prompt)
         if isinstance(record, dict):
             if said_by is not None and not record.get('said'):
                 record['said_by'] = said_by
+            else:
+                record.pop('said_by', None)
             record['said'] = True
     except Exception:
         pass

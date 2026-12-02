@@ -384,11 +384,12 @@ def _story_built(rr):
 
 
 def _a_turn_that_sends(rr, monkeypatch, agent_id, send, reply):
-    """One person's turn on the desktop: the group sends ``send`` (spoken
-    as it is sent, crossbar_publish._speak_send) and the turn's reply is
-    ``reply``.  Returns (the reply chat_agent made, the texts spoken as they
-    were sent, what the turn's end then says: turn_speech_text, the reader
-    _chat_reply speaks by)."""
+    """One person's turn on the desktop: the group sends ``send`` (one text,
+    or several in order, each spoken as it is sent, crossbar_publish
+    ._speak_send) and the turn's reply is ``reply``.  Returns (the reply
+    chat_agent made, the texts spoken as they were sent, what the turn's
+    end then says: turn_speech_text, the reader _chat_reply speaks by)."""
+    sends = (send,) if isinstance(send, str) else tuple(send)
     from core.peer_link import crossbar_publish as cp
     from hartos.threadlocal import thread_local_data
     for name in ('_turn_sends', '_turn_spoken', '_turn_cut'):
@@ -399,8 +400,9 @@ def _a_turn_that_sends(rr, monkeypatch, agent_id, send, reply):
     thread_local_data.set_turn_voice({'turn': 'msg_test_sim', 'avatar_id': None,
                                       'media_mode': None, 'language': 'en'})
     try:
-        made = _chat_agent_says(rr, monkeypatch, agent_id, reply,
-                                during=lambda: _send(rr, agent_id, send))
+        made = _chat_agent_says(
+            rr, monkeypatch, agent_id, reply,
+            during=lambda: [_send(rr, agent_id, s) for s in sends])
     finally:
         thread_local_data.set_turn_voice(None)
     spoken = [call.args[0] for call in speak.call_args_list]
@@ -460,3 +462,38 @@ class TestTheReplyThatIsTheGreetingSendIsThatSend:
         assert _chat_agent_says(rr, monkeypatch, STORY_ID, send,
                                 request_id='msg_test_next') == (
             STORY_BODY.lstrip())
+
+    def test_a_later_send_makes_the_first_send_an_older_message(
+            self, rr, monkeypatch, publisher):
+        """rv_6c99 F1: a held turn sends its question, then "Take your
+        time, Arjun!", and its reply is the send that asked.  That send is
+        no longer the newest thing said, so the reply is a later message:
+        it loses the greeting as before 6c99070de, and the greeting is
+        heard once.  RED on 6c99070de: the turn's end said the greeting
+        and the question again."""
+        greeting = _greeting(SING_ID, SING_NAME)
+        _session_built(rr, SING_ID, SING_NAME)
+        ask = "Hi Arjun! Can you say 'ba'?"
+        first = greeting + "\n\n" + ask
+        made, spoken, said_at_the_end = _a_turn_that_sends(
+            rr, monkeypatch, SING_ID, (first, 'Take your time, Arjun!'), first)
+        assert spoken == [first, 'Take your time, Arjun!']
+        assert made == ask
+        assert said_at_the_end == ask
+        assert sum(t.count(greeting) for t in spoken + [said_at_the_end]) == 1
+
+    def test_the_first_send_sent_again_in_its_turn_ends_as_before(
+            self, rr, monkeypatch, publisher):
+        """rv_6c99 F2: the model sends its first message twice, word for
+        word.  The repeat goes out without the greeting, as before
+        6c99070de, and the turn's end says nothing more.  RED on
+        6c99070de: the turn's end said the whole first send again."""
+        greeting = _greeting(SING_ID, SING_NAME)
+        _session_built(rr, SING_ID, SING_NAME)
+        ask = "Hi Arjun! Can you say 'ba'?"
+        first = greeting + "\n\n" + ask
+        made, spoken, said_at_the_end = _a_turn_that_sends(
+            rr, monkeypatch, SING_ID, (first, first), first)
+        assert spoken == [first, ask]
+        assert said_at_the_end == ''
+        assert sum(t.count(greeting) for t in spoken + [said_at_the_end]) == 1
