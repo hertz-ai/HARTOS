@@ -336,7 +336,8 @@ def test_the_chat_camera_tool_reads_no_frame_for_a_turned_off_agent(monkeypatch,
     from hartos.threadlocal import thread_local_data
     tool, store, decoded = _chat_camera_tool(monkeypatch, tmp_path)
     _allow_all('camera_capture')
-    assert cs.turn_off_for_agent('camera_capture', A, turn_user=OWNER) == cs.TURNED_OFF
+    done = cs.turn_off_in_chat('camera', A, turn_user=OWNER)
+    assert done.startswith('Done: camera is now turned off'), done
     monkeypatch.setattr(thread_local_data, 'get_prompt_id', lambda: A)
     reply = tool('what do you see')
     assert decoded == [] and store.looks == 0, (
@@ -737,8 +738,8 @@ def test_a_no_for_a_never_asked_agent_is_heard_by_pages_and_drops_no_card(world)
 def test_a_turn_off_in_chat_is_heard_by_pages_and_drops_no_card(world):
     _allow_all('computer_control')
     del world[:]
-    assert cs.turn_off_for_agent('computer_control', A,
-                                 turn_user=OWNER) == cs.TURNED_OFF
+    done = cs.turn_off_in_chat('computer control', A, turn_user=OWNER)
+    assert done.startswith('Done: computer control is now turned off'), done
     assert [d for t, d in world if t == 'consent.revoked'] == [_TOLD], world
     assert [e for e in world if e[0] == 'drop'] == []
 

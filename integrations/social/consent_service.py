@@ -2239,7 +2239,7 @@ def ask_owner(consent_type: str, reason: str = '', prompt_id=None, *,
 
 # ── Turning a consent off for one agent, from its own chat ────────────────
 
-#: What turn_off_for_agent found (beside NO_OWNER, NOT_THE_OWNER, ASK_FAILED).
+#: What _turn_off found (beside NO_OWNER, NOT_THE_OWNER, ASK_FAILED).
 TURNED_OFF = 'turned_off'      # this agent's no is on file; the others keep theirs
 NOT_ON = 'not_on'              # nothing allowed this agent, so nothing to end
 NO_AGENT = 'no_agent'          # the turn names no agent to turn it off for
@@ -2309,12 +2309,31 @@ def _what_went_wrong(error: BaseException) -> str:
 
 
 def _turn_off(consent_type: str, prompt_id, turn_user):
-    """turn_off_for_agent's outcome and, with it, why: the detail the
-    answer needs to give the real reason.
+    """End ``consent_type`` for the turn's own agent because its person said
+    so in chat (owner 2026-11-21: a kept consent stays "unless explicitly
+    asked to be turned off by user").  The same owner as ask_owner
+    (HEVOLVE_OWNER_USER_ID), the same agent (known_agent_id of the turn's
+    prompt id), and the write is ConsentService.decline, the consent card's
+    "Don't allow <agent>": this agent's no goes on file and every other
+    agent keeps what it had.
+
+    Unlike ask_owner this writes, so it takes the owner's own turn and
+    nothing less (review of f41434b5a):
+    - ``turn_user`` must be the owner.  A turn with no user on it is nobody's
+      (NOT_THE_OWNER), where ask_owner reads it as "no turn check".
+    - a goal or peer turn runs under the owner's id with no person in it
+      (core.agent_tools.recall_runs_on_a_background_turn, the one rule for
+      that): BACKGROUND_TURN, nothing written.
+
+    Returns (outcome, why).  The outcome is TURNED_OFF, NOT_ON (nothing
+    allowed this agent: never granted, or already off), NO_AGENT, NO_OWNER,
+    NOT_THE_OWNER, BACKGROUND_TURN or ASK_FAILED (the store or the turn
+    could not be read, or the store not written; logged).  ``why`` is the
+    detail the answer needs to give the real reason:
     NOT_THE_OWNER: 'no_user' (the turn names nobody) or 'another_person';
     NOT_ON: 'already_off' (this agent's own no stands) or 'never_allowed';
     ASK_FAILED: the error itself, masked (_what_went_wrong);
-    else None."""
+    else None.  Never raises."""
     owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
     if not owner:
         return NO_OWNER, None
@@ -2343,32 +2362,6 @@ def _turn_off(consent_type: str, prompt_id, turn_user):
                           consent_type, agent)
         return ASK_FAILED, _what_went_wrong(e)
     return TURNED_OFF, None
-
-
-def turn_off_for_agent(consent_type: str, prompt_id=None, *,
-                       turn_user=None) -> str:
-    """End ``consent_type`` for the turn's own agent because its person said
-    so in chat (owner 2026-11-21: a kept consent stays "unless explicitly
-    asked to be turned off by user").  The same owner as ask_owner
-    (HEVOLVE_OWNER_USER_ID), the same agent (known_agent_id of the turn's
-    prompt id), and the write is ConsentService.decline, the consent card's
-    "Don't allow <agent>": this agent's no goes on file and every other
-    agent keeps what it had.
-
-    Unlike ask_owner this writes, so it takes the owner's own turn and
-    nothing less (review of f41434b5a):
-    - ``turn_user`` must be the owner.  A turn with no user on it is nobody's
-      (NOT_THE_OWNER), where ask_owner reads it as "no turn check".
-    - a goal or peer turn runs under the owner's id with no person in it
-      (core.agent_tools.recall_runs_on_a_background_turn, the one rule for
-      that): BACKGROUND_TURN, nothing written.
-
-    Returns TURNED_OFF, NOT_ON (nothing allowed this agent: never granted,
-    or already off), NO_AGENT, NO_OWNER, NOT_THE_OWNER, BACKGROUND_TURN or
-    ASK_FAILED (the store or the turn could not be read, or the store not
-    written; logged).  Never raises.
-    """
-    return _turn_off(consent_type, prompt_id, turn_user)[0]
 
 
 def _allow_all_stands(consent_type: str):
@@ -2405,7 +2398,7 @@ def way_back_on(consent_type: str, name: str) -> str:
 def turn_off_in_chat(input_text, prompt_id=None, *, turn_user=None) -> str:
     """What the Turn_Off_Permission tool answers its agent: the person said
     in chat to stop using the permission ``input_text`` names.  The write is
-    turn_off_for_agent's, for the turn's agent only; every answer says what
+    _turn_off's, for the turn's agent only; every answer says what
     happened, what was not changed and what to tell the person, so the model
     never has to guess (owner 2026-11-09: a refusal says what to do next).
 
