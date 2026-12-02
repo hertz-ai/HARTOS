@@ -9236,8 +9236,9 @@ def _plan_wait_reply(text, background):
 def _hold_for_the_creator(plan, prompt_id, user_id, why, background, request_id=None):
     """A plan nobody approved waits on its creator's approval card; it is
     never saved unapproved (owner 11-04: the whole plan reviewed, no forced
-    approval).  Before this the oscillation guard and the three-round
-    escalation saved it as it stood (live 11-07, agent 1794031134533).
+    approval).  Before this the three-round escalation (and the
+    oscillation guard, removed 12-02) saved it as it stood (live 11-07,
+    agent 1794031134533).
 
     The plan is staged as the peer-review plan with the ask kept in it
     (core.prompt_files.staged_plan reads it back).  A person's create also
@@ -9443,7 +9444,7 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
         rounds, the newest plan (the refinement that answered the last
         feedback, never reviewed) is staged as its own round and waits
         on its creator's approval card (_hold_for_the_creator); so does
-        an oscillating plan, a plan the reviewer could not review, and
+        a plan the reviewer could not review, and
         the rejected plan when a refinement call fails.  Nothing is
         saved that neither the reviewer nor the creator approved; when
         the last answer after 3 rounds holds no plan at all, nothing is
@@ -9500,23 +9501,6 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
     # Auto-review + refinement loop (no human in path)
     review_rounds = 0
     MAX_REVIEW_ROUNDS = 3
-    # Oscillation detection (#palindrome-cycle-2026-05-28): the
-    # log evidence from request_id c4b09d1f-… showed the planner
-    # producing action counts of 12 → 2 → 10 → 9 across 4 rounds —
-    # the reviewer's contradictory feedback (round 1 said "12
-    # exceeds 5-step LIMIT", round 2 said "2 violates >= 5
-    # REQUIREMENT") was yo-yoing the planner instead of converging.
-    # When the action count swings by more than _OSC_DELTA between
-    # consecutive proposed_plans, the reviewer is not converging;
-    # burning more rounds wastes ~10s each.  Escalate immediately.
-    # Deterministic oscillation guard — extracted to a tiny pure module so it's
-    # unit-tested in isolation (#57, Gate 5).  Behaviour unchanged.
-    from core.plan_oscillation import (
-        plan_action_count as _plan_action_count,
-        is_plan_oscillating as _is_plan_oscillating,
-        OSC_DELTA as _OSC_DELTA,
-    )
-    _prev_action_count = None
     # Approved on its card: finalized, saved below.  A held plan sent back to
     # the reviewer is reviewed like a new one; its planner conversation may
     # be gone (a restart), so its refinement feedback carries the plan.
@@ -9556,30 +9540,6 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                 response = json.dumps(parsed)
 
             if _status == 'proposed_plan':
-                # Oscillation guard — must run BEFORE the reviewer is
-                # called for this round.  Cheap dict-walk on the
-                # already-parsed plan.
-                _action_count = _plan_action_count(parsed)
-                if _is_plan_oscillating(_prev_action_count, _action_count):
-                    app.logger.warning(
-                        f'Plan oscillation detected (round {review_rounds}): '
-                        f'action_count {_prev_action_count} -> {_action_count} '
-                        f'(delta {abs(_action_count - _prev_action_count)} > '
-                        f'threshold {_OSC_DELTA}). Reviewer is yo-yoing the '
-                        f'planner. Holding the most recent plan for its '
-                        f'creator\'s approval to stop the cycle.'
-                    )
-                    # Never reviewed, so staged as its own round, like the
-                    # escalation's (review of cdeca7500, F4), and held for
-                    # the creator's approval, never saved as it stands.
-                    parsed['prompt_id'] = prompt_id
-                    parsed['creator_user_id'] = user_id
-                    _stage_review_round(parsed, prompt_id, review_rounds)
-                    return _hold_for_the_creator(
-                        parsed, prompt_id, user_id,
-                        'the reviewer and the planner kept changing the step count',
-                        background, request_id)
-                _prev_action_count = _action_count
                 # Stage plan for audit + run auto-review
                 parsed['prompt_id'] = prompt_id
                 parsed['creator_user_id'] = user_id
