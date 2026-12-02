@@ -3909,9 +3909,9 @@ def build_core_tool_closures(ctx):
     # ------------------------------------------------------------------
     # Guard absorbed from reuse_recipe's inline twin (#743 migration):
     # group-chat models sometimes route "@helper ..." steering text into
-    # this tool — that internal chatter must never reach the user.
-    _AGENT_MENTIONS = ("@statusverifier", "@status verifier", "@verification",
-                      "@helper", "@executor")
+    # this tool — that internal chatter must never reach the user.  The
+    # agents it names are core.constants.AGENT_MENTIONS, the list the
+    # completion gate reads (decisions.html B:AT-2: no copy here).
 
     # expects_reply is REQUIRED and has no default: a message that asks the
     # person something and one that only tells them something are different
@@ -3924,7 +3924,7 @@ def build_core_tool_closures(ctx):
     # nothing, so an omission is a visible failed call, never a silent ask
     # or a silent completion.  What it means is EXPECTS_REPLY_RULE's one
     # definition, shared with the tool description and REUSE's rule 11.ii.
-    from core.constants import EXPECTS_REPLY_RULE
+    from core.constants import AGENT_MENTIONS, EXPECTS_REPLY_RULE
 
     @log_tool_execution
     def send_message_to_user(
@@ -3934,7 +3934,7 @@ def build_core_tool_closures(ctx):
         response_type: Annotated[Optional[str], "Response mode: 'Realistic' (slower, better quality) or 'Realtime' (faster, lower quality)"] = 'Realtime',
     ) -> str:
         low = text.lower()
-        mention = next((m for m in _AGENT_MENTIONS if m in low), None)
+        mention = next((m for m in AGENT_MENTIONS if m in low), None)
         if mention is not None:
             tool_logger.info(
                 f'Message directed to agent ({mention}), not sending to user: {text[:50]}...')
