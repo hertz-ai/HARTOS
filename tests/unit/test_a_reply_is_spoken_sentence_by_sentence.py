@@ -111,9 +111,11 @@ def speak(monkeypatch, tmp_path):
                         lambda event, data, user_id=None:
                         seen['sse'].append(dict(data)) or True)
 
-    def run(text, pipeline=True, silent=None):
+    def run(text, pipeline=True, silent=None, same_words_same_file=False):
         def synthesize_text(t, language=None, **kw):
             n = len(seen['said'])
+            if same_words_same_file and t in seen['said']:
+                n = seen['said'].index(t)   # Piper hands back the file it made
             seen['said'].append(t)
             seen['timeline'].append(('synth', n, time.perf_counter()))
             time.sleep(SYNTH_S)
@@ -147,7 +149,7 @@ def test_a_three_sentence_reply_is_three_clips_in_index_order(speak):
     assert [b.get('sentence_index') for b in bundles] == [0, 1, 2], bundles
     assert {b['request_id'] for b in bundles} == {TURN}
     urls = [b['generated_audio_url'] for b in bundles]
-    assert urls == [f'/tts/audio/clip{n}.wav' for n in range(3)], urls
+    assert urls == [f'/tts/audio/clip{n}.wav?s={n}' for n in range(3)], urls
     # One id per clip (the page dedups on msg_id before request_id), the
     # same id on both transports so a clip heard over WAMP and SSE is one.
     ids = [b.get('msg_id') for b in bundles]
@@ -204,15 +206,33 @@ def test_a_one_word_reply_is_spoken_whole_as_before(speak):
     assert 'sentence_index' not in seen['wamp'][0]
 
 
-def test_a_reply_whose_last_sentence_gives_no_audio_still_ends(speak):
+def test_a_clip_is_never_published_twice_when_the_last_sentence_gives_no_audio(speak):
+    """The page plays every bundle whose msg_id it has not seen, and does not
+    dedupe by sentence_index: a clip sent again, under any id, is heard twice
+    and opens a second face.  With no audio for the last sentence, the clips
+    before it go out once each and nothing more is published."""
     seen = speak(THREE, silent=lambda t: 'sun' in t)
     bundles = seen['wamp']
-    assert [b.get('sentence_index') for b in bundles[:2]] == [0, 1], bundles
-    last = bundles[-1]
-    assert last.get('sentence_final') is True
-    assert last['sentence_index'] == 1, 'the last clip again, nothing new to play'
-    assert last['generated_audio_url'] == bundles[1]['generated_audio_url']
-    assert last['msg_id'] != bundles[1]['msg_id'], 'a dedup on msg_id keeps it'
+    assert [b.get('sentence_index') for b in bundles] == [0, 1], bundles
+    urls = [b['generated_audio_url'] for b in bundles]
+    assert len(urls) == len(set(urls)), urls
+    assert [b.get('msg_id') for b in seen['sse']] == [b['msg_id'] for b in bundles]
+
+
+def test_a_repeated_sentence_is_a_clip_of_its_own_each_time(speak):
+    """rv_a36d F1: Piper hands back the same file for the same words
+    (tts/piper_tts.py), and the page plays a turn's clip once per url
+    (ttsClipPlayer.playTtsClip keys on request id + url), so 'Say ball.
+    Say ball.' was heard once.  Each sentence's clip has a url of its own,
+    for the page and for the phone; the file is the one the engine made."""
+    seen = speak('Say ball. Say ball. Say ball.', same_words_same_file=True)
+    bundles = seen['wamp']
+    assert [b.get('sentence_index') for b in bundles] == [0, 1, 2], bundles
+    page = [b['generated_audio_url'] for b in bundles]
+    phone = [b['video_link']['aud_url'] for b in bundles]
+    assert len(set(page)) == 3, page
+    assert len(set(phone)) == 3, phone
+    assert {u.split('?')[0] for u in page} == {'/tts/audio/clip0.wav'}, page
 
 
 def test_without_a_pipeline_the_reply_is_spoken_whole_as_before(speak):

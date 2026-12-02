@@ -10326,9 +10326,10 @@ def _speak_by_sentence(clean, language, synthesize_text, publish):
     ``publish(path, words, (index, final))`` sends one clip.  A clip waits
     only until the next sentence starts, then goes out as not the last,
     before that sentence is made; the last goes out when the reply ends,
-    marked final.  When no sentence after a clip gives audio, that clip goes
-    out once more, marked final, with nothing new to play, so the page still
-    learns the reply ended.
+    marked final.  When no sentence after a clip gives audio, nothing more
+    is published and no clip carries the final mark: a clip sent again is
+    heard twice and opens a second face, since the page dedupes by msg_id,
+    not by sentence_index.
 
     False leaves the reply to the whole-reply path, as before: an engine
     module with no pipeline (the tests inject one), or nothing the pipeline
@@ -10397,8 +10398,8 @@ def _speak_by_sentence(clean, language, synthesize_text, publish):
     if held:
         _release(final=True)
     elif sent:
-        path, words = sent[-1]
-        publish(path, words, (len(sent) - 1, True))
+        app.logger.info(f"TTS async: the reply's last sentences gave no audio; "
+                        f"clip {len(sent) - 1} was the last sent, not marked final")
     else:
         app.logger.warning("TTS async: no sentence of the reply gave audio")
     return True
@@ -10631,6 +10632,13 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     _tts_payload.update(
                         _which, msg_id=f'{request_id}:{index}' + (':final' if final else ''))
                     _tts_payload['video_link'].update(_which)
+                    # A url of its own: the engine hands back the same file
+                    # for the same words (Piper), and the page plays a turn's
+                    # clip once per url (ttsClipPlayer), so a sentence said
+                    # twice was heard once (rv_a36d F1).  /tts/audio serves
+                    # the file by its name; the query is not part of it.
+                    _tts_payload['generated_audio_url'] += f'?s={index}'
+                    _tts_payload['video_link']['aud_url'] += f'?s={index}'
                 # A video turn of an avatar with a face: the same bundle also
                 # carries the live talking-avatar stream of this audio
                 # (avatarforcing_tool.add_live_avatar); otherwise it is heard.
