@@ -2151,8 +2151,13 @@ class ModelCatalog:
         words are written.  Model setup fetches the weights and the runtime
         for this platform on need through the orchestrator's 'speaker_turns'
         loader (integrations/audio/speaker_turns.py, SpeakerTurnsLoader);
-        nothing bundled, nothing fetched by hand.  CPU only: 107 MB of
-        weights, about 155 MB of RAM, no GPU memory (measured 30 Nov)."""
+        nothing bundled, nothing fetched by hand.  107 MB of weights; about
+        155 MB of RAM on the CPU (measured 30 Nov).  Where it runs is the
+        placement ladder's answer (vram_manager.MODE_LADDER: NVIDIA, then the
+        integrated GPU, then the CPU), not this row's: its loader only
+        fetches and verifies files, so its fields decide no device.  Its
+        ram_gb is the declared RAM the ladder reads for a mode not measured
+        yet (VRAMManager._ram_covers)."""
         from integrations.audio.speaker_turns import (
             RUNTIME_LICENSE, RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID,
             TURNS_REPO)

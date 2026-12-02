@@ -18,12 +18,21 @@ clips at three loudness levels and in 0 of 24 windows of noise; labels trail
 the audio by 0.60 s (median) and 1.12 s (worst); 7 x real time; about 155 MB
 of RAM; no GPU memory.
 
+Where the open mic's labeller runs is the one placement ladder's answer
+(vram_manager.suggest_offload_mode, MODE_LADDER: owner 12-02 09:14 IST), asked
+before every start of its worker and at each new open-mic connection:
+'gpu' (NVIDIA through the Vulkan build, 0.014 s a window, 160 MiB), 'igpu'
+(an integrated GPU through the Vulkan build, 0.13 s, from system RAM), 'cpu'
+(the CPU build, only while it keeps real time), or 'cpu_only' (no labels: the
+stream runs as before them).  The worker carries the answer out and decides
+nothing (d10_placement_v3.md).
+
 Two things are fetched by model setup, on need, never by hand and never
 bundled: the weights (one GGUF file from the model's own repository, trusted
-by content) and NVIDIA's NeMo-Speech.cpp runtime for this platform (one
-archive from that project's release, run only when its sha256 is pinned
-here).  The runtime is a shared library called in this process, so there
-is no extra server and no port.
+by content) and NVIDIA's NeMo-Speech.cpp runtime builds for this platform (one
+archive per build from that project's release, run only when its sha256 is
+pinned here).  The runtime is a shared library called in the worker's own
+process, so there is no extra server and no port.
 """
 import ctypes
 import hashlib
@@ -60,6 +69,13 @@ RUNTIME_LICENSE = 'apache-2.0'
 RUNTIME_SHA256 = {
     'nemo-speech-0.3.0-windows-x86_64-cpu.zip':
         '4ed9740e361e4653f56c3dce7d1e81883a1c8b831c1bd7d01567fff1130b5b05',
+    # The Vulkan build of the same release (v0.3.0), for the integrated GPU
+    # and NVIDIA: hashed 12-02 from the archive the 11-30 GPU bench fetched
+    # (22,417,032 bytes; its 22 files below were hashed from inside it, and
+    # match what that bench unpacked and ran).  The release's published
+    # .sha256 beside it says the same digest.
+    'nemo-speech-0.3.0-windows-x86_64-vulkan.zip':
+        '72b3b8b41bfe2be0320eff4e9d310594e4f99deefcde4a157799a039656963ce',
 }
 #: Every file beside the library, by content, per archive.  They are hashed
 #: again before the library is opened (review rv_36c0, F7: files already on
@@ -94,7 +110,44 @@ RUNTIME_FILES_SHA256 = {
         'vcruntime140.dll': 'd5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066',
         'vcruntime140_1.dll': '1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f',
     },
+    # 12 of these share a name with the CPU build's files and differ in
+    # content, so each build has a folder of its own (runtime_dir).
+    'nemo-speech-0.3.0-windows-x86_64-vulkan.zip': {
+        'concrt140.dll': '2405355f0a58067b258f8df33c327e3a3d716eaac5a3a5aebb757842d85bd376',
+        'ggml-base.dll': 'f758ab83389abadf33c1251d2bf2e9afc65cfeba2abd1366b8639d299ecffd92',
+        'ggml-cpu.dll': '233097249cd70a2a918afd180d91b99d70f36a64cbcfe5398c872a93d217b872',
+        'ggml-vulkan.dll': '159b0323b8542365069a35de2ac37fe5f30f4318d288a45f177b865bd047875f',
+        'ggml.dll': '67ae1ffe9998dca5d33bbc6ee2f1b03745c2f3baad516f2b884a1517cdbd4f78',
+        'llama-common.dll': 'ce3981e425f06ea5b98f94662e2870aa7ad77a49559a2001f10f9d6793e6b1a3',
+        'llama.dll': 'f0c4fd5e8971121d5b13765083cdfd2da87589c6935d5040b0f48449814e8444',
+        'msvcp140.dll': '0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9',
+        'msvcp140_1.dll': 'bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d',
+        'msvcp140_2.dll': '3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9',
+        'msvcp140_atomic_wait.dll':
+            '640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479',
+        'msvcp140_codecvt_ids.dll':
+            'f2069a52880ec885ee7f0511186100eb7fada0411a2b4948fafea7735b878a18',
+        'nemo-speech.exe': 'bc0f3938f48bae0d744400e342fd90167cd2f770fef87c117e24a32201e1f775',
+        'nemo_speech_asr.dll': '2ef4dda866b2d3b09a784b4fb5f687a0ea32a4d7cb6c41173baaa03e8221b590',
+        'nemo_speech_asr_c.dll':
+            '6cd9e60baa18668426a7f56a143c187278011609fe615914a1b6cd74483b3eb2',
+        'nemo_speech_nmt.dll': 'fbde5f36512c5e9889ad72b8ac1fcd9b0055fbda877893c9f3a25a1b639caf21',
+        'nemo_speech_nmt_c.dll':
+            '84e90e179777a5765d8e20ba41e84602394628a79e04047a7395b9e051459452',
+        'nemo_speech_speechlm.dll':
+            'b5bcd31c9a36281b7e38f6f4d36161bce4bd8bb53ce1c88b81c6b5a560507674',
+        'nemo_speech_tts.dll': '27966431f644da67ea2e490b1b467b61a40d327ac63a0c585d57563c15db5f59',
+        'vcomp140.dll': '55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164',
+        'vcruntime140.dll': 'd5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066',
+        'vcruntime140_1.dll': '1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f',
+    },
 }
+#: The runtime build each placement mode runs (vram_manager.MODE_LADDER for
+#: TURNS_MODEL_ID): the CPU build on the CPU, the Vulkan build on a GPU.
+RUNTIME_BUILDS = {'cpu': 'cpu', 'igpu': 'vulkan', 'gpu': 'vulkan'}
+#: ggml's device kinds (ggml_backend_dev_type) each GPU mode runs on, as this
+#: build reports them (b12_devices.json: the Intel iGPU 2, the RTX 1, CPU 0).
+GGML_DEVICE_KINDS = {'gpu': 1, 'igpu': 2}
 #: The second reading of each label window, for this model build (rv_36c0 F2):
 #: the library's default segmentation dropped a lone 0.12 to 0.18 s "s" or "m"
 #: in every window.  Measured with phon_bench2.py (12-02) on rv_36c0's
@@ -129,6 +182,10 @@ _LABEL_WORKER_ENV = {'OMP_NUM_THREADS': '1', 'OMP_WAIT_POLICY': 'PASSIVE'}
 _lock = threading.Lock()
 _lib = None
 _model = None
+#: Worker side: the mode the model was opened in (_open_native), and what
+#: this process holds there once its start finished (_start), in GB.
+_placed = None
+_footprint = None
 #: The app's own record that model setup has the verified files on disk.
 _fetched = False
 
@@ -141,27 +198,54 @@ def model_path() -> Path:
     return model_dir() / TURNS_FILE
 
 
-def runtime_asset() -> Optional[str]:
-    """The release archive for this machine, or None when none is pinned
-    for it (no speaker turns on that platform yet)."""
+def runtime_asset(mode: str = 'cpu') -> Optional[str]:
+    """The release archive of ``mode``'s build (RUNTIME_BUILDS) for this
+    machine, or None when none is pinned for it (no speaker turns in that
+    mode on this platform yet)."""
+    build = RUNTIME_BUILDS.get(mode)
     system = {'win32': 'windows', 'linux': 'linux', 'darwin': 'macos'}.get(sys.platform)
     machine = {'amd64': 'x86_64', 'x86_64': 'x86_64',
                'arm64': 'aarch64', 'aarch64': 'aarch64'}.get(platform.machine().lower())
-    if not system or not machine:
+    if not build or not system or not machine:
         return None
     suffix = 'zip' if system == 'windows' else 'tar.gz'
-    asset = 'nemo-speech-%s-%s-%s-cpu.%s' % (RUNTIME_VERSION, system, machine, suffix)
+    asset = 'nemo-speech-%s-%s-%s-%s.%s' % (RUNTIME_VERSION, system, machine, build, suffix)
     return asset if asset in RUNTIME_SHA256 else None
 
 
-def runtime_dir() -> Path:
-    return model_dir() / ('runtime-%s' % RUNTIME_VERSION)
+def runtime_assets() -> List[str]:
+    """Every build pinned for this machine, the CPU build first: what model
+    setup fetches, so the files of whichever mode the ladder answers are
+    here."""
+    found = []
+    for mode in RUNTIME_BUILDS:
+        asset = runtime_asset(mode)
+        if asset and asset not in found:
+            found.append(asset)
+    return found
 
 
-def _library_path() -> Optional[Path]:
+def runtime_dir(asset: Optional[str] = None) -> Path:
+    """Where ``asset`` (default: this machine's CPU build) is unpacked.  The
+    CPU build keeps the folder installs already have (runtime-<version>), so
+    none fetches it again; any other build has a folder named after its
+    archive, since builds share file names and each is checked against its
+    own pins only."""
+    stem = asset or runtime_asset() or ''
+    for suffix in ('.tar.gz', '.zip'):
+        if stem.endswith(suffix):
+            stem = stem[:-len(suffix)]
+    if not stem or stem.endswith('-' + RUNTIME_BUILDS['cpu']):
+        return model_dir() / ('runtime-%s' % RUNTIME_VERSION)
+    return model_dir() / ('runtime-' + stem)
+
+
+def _library_path(asset: Optional[str] = None) -> Optional[Path]:
+    """The runtime library in ``asset``'s folder (default: the CPU build's)."""
     name = {'win32': 'nemo_speech_asr_c.dll', 'darwin': 'libnemo_speech_asr_c.dylib'}.get(
         sys.platform, 'libnemo_speech_asr_c.so')
-    found = sorted(runtime_dir().rglob(name)) if runtime_dir().is_dir() else []
+    folder = runtime_dir(asset)
+    found = sorted(folder.rglob(name)) if folder.is_dir() else []
     return found[0] if found else None
 
 
@@ -173,10 +257,12 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def runtime_is_the_pinned_one() -> bool:
-    """True when every file beside the library on disk is one pinned for this
-    machine's archive, by content, and none is missing or extra."""
-    asset, lib = runtime_asset(), _library_path()
+def runtime_is_the_pinned_one(asset: Optional[str] = None) -> bool:
+    """True when every file beside ``asset``'s library (default: the CPU
+    build's) is one pinned for that archive, by content, and none is missing
+    or extra.  A build's folder is checked against its own list only."""
+    asset = asset or runtime_asset()
+    lib = _library_path(asset)
     pins = RUNTIME_FILES_SHA256.get(asset or '')
     if not pins or lib is None:
         return False
@@ -227,8 +313,10 @@ def _unpack(archive: Path, into: Path) -> None:
             t.extractall(into)
 
 
-def _fetch_runtime() -> bool:
-    asset = runtime_asset()
+def _fetch_runtime(asset: Optional[str] = None) -> bool:
+    """Fetch, check and unpack ``asset`` (default: this machine's CPU build)
+    into its own folder (runtime_dir)."""
+    asset = asset or runtime_asset()
     if not asset:
         logger.warning('speaker turns: no runtime is published for %s %s',
                        sys.platform, platform.machine())
@@ -242,12 +330,12 @@ def _fetch_runtime() -> bool:
                            'removed and not unpacked', asset, got)
             archive.unlink()
             return False
-        _unpack(archive, runtime_dir())
+        _unpack(archive, runtime_dir(asset))
         archive.unlink()
     except Exception:
         logger.warning('speaker turns: fetching the runtime %s failed', asset, exc_info=True)
         return False
-    return _library_path() is not None
+    return _library_path(asset) is not None
 
 
 class _ModelConfig(ctypes.Structure):
@@ -382,8 +470,12 @@ class SpeakerTurnsLoader(_LoaderBase):
     """The model-setup loader for model_type 'speaker_turns'."""
 
     def is_downloaded(self, entry) -> bool:
+        """The weights and every runtime build pinned for this machine are on
+        disk, so the files of whichever mode the ladder answers are here (an
+        install that holds only the CPU build fetches the Vulkan one)."""
+        assets = runtime_assets()
         return (model_path().is_file() and model_path().stat().st_size > 0
-                and _library_path() is not None)
+                and bool(assets) and all(_library_path(a) is not None for a in assets))
 
     def download(self, entry) -> bool:
         if not (model_path().is_file() and model_path().stat().st_size > 0):
@@ -398,7 +490,11 @@ class SpeakerTurnsLoader(_LoaderBase):
                 return False
         if not self._verified():
             return False
-        return _library_path() is not None or _fetch_runtime()
+        assets = runtime_assets()
+        if not assets:
+            return _fetch_runtime()      # says no runtime is published here
+        fetched = [_library_path(a) is not None or _fetch_runtime(a) for a in assets]
+        return all(fetched)
 
     def _verified(self) -> bool:
         """True when the weights on disk are the pinned file; else removed."""
@@ -443,27 +539,124 @@ class SpeakerTurnsLoader(_LoaderBase):
         return (ok, 'weights and runtime on disk' if ok else 'weights or runtime missing')
 
 
-def _open_native() -> bool:
-    """Open the library and the model in THIS process (the speech worker)."""
-    global _lib, _model
+class NoDeviceOfThatKind(RuntimeError):
+    """A start in a GPU mode found no Vulkan device of the mode's kind on
+    this machine (no integrated GPU for 'igpu').  Its name reaches the app in
+    the refused start's cause (gpu_worker's _start_cause), and the app marks
+    the mode absent for this Vulkan driver (H1, _mark_absent)."""
+
+
+#: ggml's device calls _vulkan_device_index makes: (restype, argtypes).
+_GGML_DEVICE_CALLS = {
+    'ggml_backend_reg_by_name': (ctypes.c_void_p, [ctypes.c_char_p]),
+    'ggml_backend_reg_dev_count': (ctypes.c_size_t, [ctypes.c_void_p]),
+    'ggml_backend_reg_dev_get': (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t]),
+    'ggml_backend_dev_type': (ctypes.c_int, [ctypes.c_void_p]),
+    'ggml_backend_dev_description': (ctypes.c_char_p, [ctypes.c_void_p]),
+}
+
+
+def _bind_ggml(folder: Path):
+    """ggml and ggml-base from the runtime just bound (the same libraries its
+    library loaded beside it), with their device calls typed: (ggml, base)."""
+    names = {'win32': ('ggml.dll', 'ggml-base.dll'),
+             'darwin': ('libggml.dylib', 'libggml-base.dylib')}.get(
+        sys.platform, ('libggml.so', 'libggml-base.so'))
+    libs = [ctypes.CDLL(str(folder / name)) for name in names]
+    for call, (restype, argtypes) in _GGML_DEVICE_CALLS.items():
+        for lib in libs:
+            fn = getattr(lib, call, None)
+            if fn is not None:
+                fn.restype, fn.argtypes = restype, argtypes
+    return libs[0], libs[1]
+
+
+def _vulkan_device_index(ggml, base, placement: str, card: Optional[str] = None) -> int:
+    """The index, in the Vulkan backend's own device list, of the device
+    ``placement`` runs on: the device of ggml kind IGPU for 'igpu'; for 'gpu'
+    the one device of kind GPU named ``card`` (the NVIDIA card detect_gpu
+    reports, so the card the fit test measured is the card used).  The
+    runtime's ``gpu`` index counts GPU devices in registration order, and
+    Vulkan is this build's only GPU backend, so the two lists agree
+    (b12_bench 12-02: gpu=0 ran on the Intel iGPU, gpu=1 on the RTX, by the
+    NVIDIA memory used).  Read right after the runtime is bound, before the
+    model is created (ggml_list_probe.py, 12-02).
+
+    RuntimeError when the runtime has no Vulkan backend, for 'gpu' with no
+    name or two cards of that name, and for any other placement.
+    NoDeviceOfThatKind when the list holds no device of the kind (or none
+    of that name): a machine without that device."""
+    kind = GGML_DEVICE_KINDS.get(placement)
+    if kind is None:
+        raise RuntimeError('speaker turns: no Vulkan device runs the %r placement' % placement)
+    if placement == 'gpu' and not card:
+        raise RuntimeError('speaker turns: no NVIDIA card name to find the card by')
+
+    def _call(name, *args):
+        fn = getattr(ggml, name, None) or getattr(base, name)
+        return fn(*args)
+    reg = _call('ggml_backend_reg_by_name', b'Vulkan')
+    if not reg:
+        raise RuntimeError('speaker turns: the runtime has no Vulkan backend')
+    found = []
+    for i in range(int(_call('ggml_backend_reg_dev_count', reg))):
+        dev = _call('ggml_backend_reg_dev_get', reg, i)
+        if int(_call('ggml_backend_dev_type', dev)) != kind:
+            continue
+        name = (_call('ggml_backend_dev_description', dev) or b'').decode('utf-8', 'replace')
+        if placement == 'gpu' and name.strip().lower() != card.strip().lower():
+            continue
+        found.append(i)
+    if not found:
+        raise NoDeviceOfThatKind('speaker turns: Vulkan lists no %s device here%s' % (
+            placement, ' named %r' % card if placement == 'gpu' else ''))
+    if placement == 'gpu' and len(found) > 1:
+        raise RuntimeError('speaker turns: %d Vulkan cards are named %r; which one the fit '
+                           'test measured is not known' % (len(found), card))
+    return found[0]
+
+
+def _nvidia_name() -> Optional[str]:
+    """The NVIDIA card's name as detect_gpu reports it: the card the fit
+    test measured."""
+    from integrations.service_tools.vram_manager import vram_manager
+    return (vram_manager.detect_gpu() or {}).get('name')
+
+
+def _open_native(mode: str = 'cpu') -> bool:
+    """Open the library and the model in THIS process (the speech worker), on
+    ``mode``'s device: 'cpu' the CPU build on no GPU (gpu=-1), as always;
+    'igpu' and 'gpu' the Vulkan build on the device of that kind
+    (_vulkan_device_index).  A start where the Vulkan list holds no device of
+    the kind raises NoDeviceOfThatKind, so the start is refused and says why;
+    any other failure answers False."""
+    global _lib, _model, _placed
     with _lock:
         if _model is not None:
             return True
-        path = _library_path()
+        asset = runtime_asset(mode)
+        path = _library_path(asset) if asset else None
         if path is None or not model_path().is_file():
             return False
-        if not runtime_is_the_pinned_one() or not SpeakerTurnsLoader()._verified():
+        if not runtime_is_the_pinned_one(asset) or not SpeakerTurnsLoader()._verified():
             return False
         try:
             lib = _bind(path)
+            gpu = -1
+            if mode != 'cpu':
+                ggml, base = _bind_ggml(path.parent)
+                gpu = _vulkan_device_index(ggml, base, mode,
+                                           _nvidia_name() if mode == 'gpu' else None)
             cfg = _ModelConfig(size=ctypes.sizeof(_ModelConfig),
-                               model_path=str(model_path()).encode('utf-8'), gpu=-1, preset=None)
+                               model_path=str(model_path()).encode('utf-8'), gpu=gpu, preset=None)
             model = ctypes.c_void_p()
             _check(lib, lib.nemo_speech_diar_create(ctypes.byref(cfg), ctypes.byref(model)), 'load')
+        except NoDeviceOfThatKind:
+            raise
         except Exception:
             logger.warning('speaker turns: the model did not load', exc_info=True)
             return False
-        _lib, _model = lib, model
+        _lib, _model, _placed = lib, model, mode
         return True
 
 
@@ -507,18 +700,18 @@ def _test_process() -> bool:
         return False
 
 
-#: The pin checks' last answer in this process, with the size and mtime of
-#: every file they read.  They hash about 140 MB of runtime and weights (0.33
-#: to 0.44 CPU-seconds warm, 3.7 s cold, review rv_f99d F3), so they run again
-#: only when one of those files changed.
+#: The pin checks' last answer in this process per build, with the size and
+#: mtime of every file they read.  They hash about 140 MB of runtime and
+#: weights (0.33 to 0.44 CPU-seconds warm, 3.7 s cold, review rv_f99d F3), so
+#: they run again only when one of those files changed.
 _pins_seen = {}
 _pins_lock = threading.Lock()
 
 
-def _pinned_files_stamp() -> tuple:
+def _pinned_files_stamp(asset: Optional[str] = None) -> tuple:
     """(path, size, mtime) of every file the pin checks read: each file in
-    the runtime's folder, and the weights."""
-    lib = _library_path()
+    ``asset``'s folder (default: the CPU build's), and the weights."""
+    lib = _library_path(asset)
     files = sorted(f for f in lib.parent.iterdir() if f.is_file()) if lib is not None else []
     stamp = []
     for f in files + [model_path()]:
@@ -539,25 +732,28 @@ def _on_an_event_loop() -> bool:
         return False
 
 
-def _pins_hold() -> bool:
-    """runtime_is_the_pinned_one() and the weights' _verified(), answered
-    from what was kept while no file changed.  Never hashed on a thread that
-    runs an event loop (a stream's reader would stop reading): there only a
-    kept answer is given, and otherwise no."""
-    stamp = _pinned_files_stamp()
+def _pins_hold(asset: Optional[str] = None) -> bool:
+    """runtime_is_the_pinned_one(asset) and the weights' _verified(),
+    answered from what was kept for ``asset`` (default: the CPU build) while
+    no file changed.  Never hashed on a thread that runs an event loop (a
+    stream's reader would stop reading): there only a kept answer is given,
+    and otherwise no."""
+    asset = asset or runtime_asset()
+    stamp = _pinned_files_stamp(asset)
     with _pins_lock:
-        if _pins_seen.get('files') == stamp:
-            return _pins_seen['ok']
+        kept = _pins_seen.get(asset)
+        if kept is not None and kept[0] == stamp:
+            return kept[1]
     if _on_an_event_loop():
         logger.warning('speaker turns: the pin checks were asked on an event loop and '
                        'nothing is kept; not hashed there, so no labels for this stream')
         return False
-    ok = bool(runtime_is_the_pinned_one() and SpeakerTurnsLoader()._verified())
+    ok = bool(runtime_is_the_pinned_one(asset) and SpeakerTurnsLoader()._verified())
     # Kept only when no file changed while it was hashed (_verified removes
     # weights that are not the pinned file; the next check sees that).
-    if _pinned_files_stamp() == stamp:
+    if _pinned_files_stamp(asset) == stamp:
         with _pins_lock:
-            _pins_seen['files'], _pins_seen['ok'] = stamp, ok
+            _pins_seen[asset] = (stamp, ok)
     return ok
 
 
@@ -573,10 +769,132 @@ def labels_ready() -> bool:
     are the checks the worker's own start makes (_open_native), so a stream
     whose worker could not start never asks, and no worker is started again
     and again for it (design D10 v3, MUST 5).  They are hashed once per
-    process and again only when a file changed (_pins_hold)."""
+    process and again only when a file changed (_pins_hold).
+
+    Where the worker runs is asked of the placement ladder here, once per
+    connection (d10_placement_v3.md, "Moving back"): no when no mode of the
+    labeller runs here now ('cpu_only'), and the stream is the one before
+    labels; the pins checked are the answered mode's build; and an idle
+    worker running in another mode is stopped, so it starts again in the
+    answered one before this stream labels.  Nothing moves mid-stream."""
     if _test_process() or runtime_asset() is None:
         return False
-    return bool(ready() and _pins_hold())
+    tool = _worker()
+    mode = _ask_the_ladder(tool)
+    if mode == 'cpu_only':
+        if tool.is_alive():
+            tool.stop()
+        return False
+    asset = runtime_asset(mode)
+    if asset is None or not (ready() and _pins_hold(asset)):
+        return False
+    if tool.is_alive() and tool.run_mode != mode:
+        logger.info('speaker turns: the labeller moves from %s to %s at this connection',
+                    tool.run_mode, mode)
+        tool.stop()
+    _place(tool, mode)
+    return True
+
+
+#: Runs measured since the worker last started (_record_run): at most
+#: vram_manager.RTF_SAMPLES per start, so a worker labelling every second
+#: writes the measured store a few times, not once a second.
+_runs_since_start = 0
+_runs_lock = threading.Lock()
+
+
+def _ask_the_ladder(tool) -> str:
+    """Where the labeller runs now: the one placement ladder's answer for a
+    live stream (vram_manager.suggest_offload_mode).  Its own booking counts
+    back only while its process runs (d10 placement Rev 3)."""
+    from integrations.service_tools.vram_manager import vram_manager
+    return vram_manager.suggest_offload_mode(TURNS_MODEL_ID, need='live',
+                                             running=tool.is_alive())
+
+
+def _place(tool, mode: str) -> None:
+    """Have ``tool``'s next start run in ``mode``: its run_mode (what the
+    start books, and whether its process sees CUDA) and its variant (the
+    worker's _load_<variant>; the CPU's is the plain _load).  A worker off
+    NVIDIA ('igpu', 'cpu') books no VRAM and is never stopped to free it
+    (gpu_worker's try_free_vram counts run_mode None as a GPU worker: build
+    #20 stopped the labeller for whisper twice while it held none)."""
+    tool.run_mode = mode
+    tool.variant = None if mode == 'cpu' else mode
+
+
+def _no_device_of_its_kind(answer, mode) -> bool:
+    """The worker's start in 'igpu' was refused because the Vulkan list holds
+    no integrated GPU: its cause names NoDeviceOfThatKind."""
+    if mode != 'igpu' or not isinstance(answer, dict) or not answer.get('start_failed'):
+        return False
+    said = str(answer.get('cause') or '').split(':', 1)[0]
+    return said.rsplit('.', 1)[-1].strip() == NoDeviceOfThatKind.__name__
+
+
+def _mark_absent(mode: str) -> None:
+    """H1: this machine's Vulkan driver lists no device for ``mode``; the
+    ladder passes it over until the driver changes (vram_manager's mode row,
+    kept across restarts)."""
+    from integrations.service_tools.vram_manager import vram_manager
+    logger.info('speaker turns: Vulkan lists no device for %s here; that mode is passed over '
+                'until the Vulkan driver changes', mode)
+    vram_manager.record_mode_measurement(TURNS_MODEL_ID, mode, absent=True)
+
+
+def _labelled(req: dict) -> Optional[dict]:
+    """The worker's answer to one label request.  A worker that is not
+    running is first placed where the ladder answers now, so every start asks
+    (the first, after a crash, after an eviction) and a restart never keeps a
+    mode the machine has no room for any more (hartos-91, d10 placement Rev 3
+    point 2).  None when no mode runs here ('cpu_only': nothing is started).
+    A start in 'igpu' refused for want of an integrated GPU marks the mode
+    absent, and the ladder is asked again at once (H1)."""
+    tool = _worker()
+    answer = None
+    for _attempt in range(2):
+        if not tool.is_alive():
+            mode = _ask_the_ladder(tool)
+            if mode == 'cpu_only':
+                return None
+            _place(tool, mode)
+        answer = tool.call(req)
+        if not _no_device_of_its_kind(answer, tool.run_mode):
+            return answer
+        _mark_absent(tool.run_mode)
+    return answer
+
+
+def _record_run(answer: dict, pcm_bytes: int) -> None:
+    """How fast one window was labelled, and where: its seconds over the
+    model's own time (the worker loop's latency_ms, without the pipe) are
+    kept as the speed of the mode the worker says it runs in, with what it
+    holds there (vram_manager.record_mode_measurement).  The ladder reads
+    them (_live_enough, cpu_keeps_up, _ram_covers, the 'gpu' booking).  At
+    most RTF_SAMPLES runs per worker start.  Never raises."""
+    global _runs_since_start
+    mode, spent_ms = answer.get('mode'), answer.get('latency_ms')
+    seconds = pcm_bytes / 2.0 / SAMPLE_RATE
+    if not mode or not isinstance(spent_ms, (int, float)) or spent_ms <= 0 or not seconds:
+        return
+    try:
+        from integrations.service_tools.vram_manager import RTF_SAMPLES, vram_manager
+        with _runs_lock:
+            if _runs_since_start >= RTF_SAMPLES:
+                return
+            _runs_since_start += 1
+        vram_manager.record_mode_measurement(TURNS_MODEL_ID, mode, peak_gb=answer.get('peak_gb'),
+                                             rtf=seconds / (spent_ms / 1000.0))
+    except Exception:
+        logger.debug('speaker turns: a label run was not measured', exc_info=True)
+
+
+def _on_worker_event(_name: str, event: str) -> None:
+    """A new worker process measures its own first runs (_record_run)."""
+    global _runs_since_start
+    if event == 'spawned':
+        with _runs_lock:
+            _runs_since_start = 0
 
 
 def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
@@ -590,15 +908,19 @@ def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
     caller's to count late; the worker is never restarted for being slow.
 
     For the app's process: the window goes to the speaker-turns worker, a
-    process of its own (_worker); nothing native is opened here."""
+    process of its own (_worker); nothing native is opened here.  A worker
+    that is not running starts where the placement ladder answers now
+    (_labelled); where no mode runs, nothing starts and the answer is None."""
     if _test_process():
         return None
     import base64
     try:
-        answer = _worker().call({'op': 'label',
-                                 'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
+        answer = _labelled({'op': 'label',
+                            'pcm': base64.b64encode(bytes(pcm)).decode('ascii')})
     except Exception:
         logger.warning('speaker turns: a window was not labelled', exc_info=True)
+        return None
+    if answer is None:
         return None
     speech = answer.get('speech') if isinstance(answer, dict) else None
     if not isinstance(speech, list) or answer.get('error'):
@@ -606,11 +928,13 @@ def speech_in(pcm: bytes) -> Optional[List[Tuple[float, float]]]:
                      answer.get('error') if isinstance(answer, dict) else answer)
         return None
     try:
-        return [(float(s), float(e)) for s, e in speech]
+        spans = [(float(s), float(e)) for s, e in speech]
     except (TypeError, ValueError):
         logger.warning('speaker turns: the worker answered spans that are not numbers: %r',
                        speech[:3])
         return None
+    _record_run(answer, len(pcm))
+    return spans
 
 
 def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
@@ -662,12 +986,50 @@ def turns_in(pcm: bytes) -> Optional[List[Tuple[float, float, int]]]:
 _streams = {}
 
 
-def _load():
-    """Worker side: open the library and the model, once."""
-    if not _open_native():
+def label_window_lengths() -> List[float]:
+    """Every window length the open mic sends, in seconds: one label step,
+    two, ... up to the window (a connection's first seconds, then whole
+    windows; whisper_tool._SpeechLabels)."""
+    steps = int(round(LABEL_WINDOW_SECONDS / LABEL_STEP_SECONDS))
+    return [LABEL_STEP_SECONDS * k for k in range(1, steps + 1)]
+
+
+def _start(mode: str) -> bool:
+    """Worker side: open the model on ``mode``'s device (_open_native), label
+    one silent window of each length the stream sends, and keep what this
+    process then holds there (vram_manager.mode_footprint_gb), which each
+    label answer reports.  The warm-up runs inside the start and off every
+    stream: the iGPU's first window of a new length took 6.3 s (7b), and the
+    stream reads "no labels" until the start is done."""
+    global _footprint
+    if not _open_native(mode):
         raise RuntimeError('the speaker-turns runtime or weights are missing or not the '
                            'pinned ones')
+    for seconds in label_window_lengths():
+        _label(bytes(2 * int(seconds * SAMPLE_RATE)))
+    try:
+        from integrations.service_tools.vram_manager import mode_footprint_gb
+        _footprint = mode_footprint_gb(mode)
+    except Exception:
+        logger.debug('speaker turns: what the worker holds was not read', exc_info=True)
+        _footprint = None
     return True
+
+
+def _load():
+    """Worker side, placed on the CPU (the dispatcher's plain _load): the CPU
+    build on no GPU."""
+    return _start('cpu')
+
+
+def _load_igpu():
+    """Worker side, placed on the integrated GPU (variant 'igpu')."""
+    return _start('igpu')
+
+
+def _load_gpu():
+    """Worker side, placed on NVIDIA (variant 'gpu')."""
+    return _start('gpu')
 
 
 def _label(pcm: bytes) -> List[List[float]]:
@@ -711,7 +1073,14 @@ def _synthesize(_model, req: dict) -> dict:
     import base64
     op, key = req.get('op'), str(req.get('stream') or '')
     if op == 'label':
-        return {'speech': _label(base64.b64decode(req.get('pcm') or ''))}
+        out = {'speech': _label(base64.b64decode(req.get('pcm') or ''))}
+        if _placed:
+            # Where this worker really runs, and what it holds there: the app
+            # keeps them for the ladder (_record_run).
+            out['mode'] = _placed
+            if _footprint is not None:
+                out['peak_gb'] = round(_footprint, 3)
+        return out
     if not key:
         return {'error': 'no stream named'}
     if op == 'close':
@@ -768,6 +1137,9 @@ def _worker():
             # is sized from it; an operator's own value wins.
             env={var: os.environ.get(var, value) for var, value in _LABEL_WORKER_ENV.items()},
         )
+        # Its device is the ladder's answer, set before each start
+        # (labels_ready, _labelled); each new process measures its first runs.
+        _tool.add_observer(_on_worker_event)
     return _tool
 
 

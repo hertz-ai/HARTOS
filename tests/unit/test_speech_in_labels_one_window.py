@@ -34,14 +34,22 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from integrations.audio import speaker_turns  # noqa: E402
 from integrations.service_tools import gpu_worker as gw  # noqa: E402
+from integrations.service_tools.vram_manager import vram_manager  # noqa: E402  (the singleton)
 
 PCM = struct.pack('<4h', 16384, -16384, 0, 8192)
 
 
 class _Worker:
+    """A worker already running on the CPU (so no start, and no placement,
+    is asked)."""
+
     def __init__(self, answer):
         self.answer = answer
         self.asked = []
+        self.run_mode = 'cpu'
+
+    def is_alive(self):
+        return True
 
     def call(self, request):
         self.asked.append(request)
@@ -346,14 +354,19 @@ class TheOncePerStreamCheck(unittest.TestCase):
     def _check(self, *, test_process=False, asset=ASSET, ready=True, pinned=True,
                verified=True):
         called = []
+        # The placement ladder answers the CPU (its asks are pinned in
+        # test_speaker_turns_take_the_device_the_ladder_answers.py).
         with mock.patch('core.platform_paths.under_test', lambda: test_process), \
+                mock.patch.object(speaker_turns, '_tool', None), \
+                mock.patch.object(vram_manager, 'suggest_offload_mode', lambda *a, **k: 'cpu'), \
                 mock.patch.object(speaker_turns, '_pins_seen', {}, create=True), \
-                mock.patch.object(speaker_turns, '_pinned_files_stamp', lambda: (), create=True), \
-                mock.patch.object(speaker_turns, 'runtime_asset', lambda: asset), \
+                mock.patch.object(speaker_turns, '_pinned_files_stamp', lambda *a: (),
+                                  create=True), \
+                mock.patch.object(speaker_turns, 'runtime_asset', lambda *a: asset), \
                 mock.patch.object(speaker_turns, 'ready',
                                   lambda: called.append('ready') or ready), \
                 mock.patch.object(speaker_turns, 'runtime_is_the_pinned_one',
-                                  lambda: called.append('pinned') or pinned), \
+                                  lambda *a: called.append('pinned') or pinned), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, '_verified',
                                   lambda self: called.append('verified') or verified):
             return speaker_turns.labels_ready(), called
@@ -402,12 +415,14 @@ class ThePinChecksRunOncePerFileState(unittest.TestCase):
         self.pinned = True
         for p in (
                 mock.patch('core.platform_paths.under_test', lambda: False),
-                mock.patch.object(speaker_turns, 'runtime_asset', lambda: self.ASSET),
+                mock.patch.object(speaker_turns, '_tool', None),
+                mock.patch.object(vram_manager, 'suggest_offload_mode', lambda *a, **k: 'cpu'),
+                mock.patch.object(speaker_turns, 'runtime_asset', lambda *a: self.ASSET),
                 mock.patch.object(speaker_turns, 'ready', lambda: True),
-                mock.patch.object(speaker_turns, '_library_path', lambda: self.lib),
+                mock.patch.object(speaker_turns, '_library_path', lambda *a: self.lib),
                 mock.patch.object(speaker_turns, 'model_path', lambda: self.weights),
                 mock.patch.object(speaker_turns, 'runtime_is_the_pinned_one',
-                                  lambda: self.hashed.append('runtime') or self.pinned),
+                                  lambda *a: self.hashed.append('runtime') or self.pinned),
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, '_verified',
                                   lambda loader: self.hashed.append('weights') or True),
                 # Nothing remembered from another test.

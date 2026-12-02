@@ -130,7 +130,7 @@ class TheAppFetchesAndTheWorkerOpens(unittest.TestCase):
     def test_a_worker_without_the_files_fetches_nothing(self):
         fetched = []
         with mock.patch.object(speaker_turns, '_model', None), \
-                mock.patch.object(speaker_turns, '_library_path', lambda: None), \
+                mock.patch.object(speaker_turns, '_library_path', lambda *a: None), \
                 mock.patch.object(speaker_turns, '_fetch', lambda *a: fetched.append(a)), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, 'download',
                                   lambda self, entry: fetched.append(1) or False):

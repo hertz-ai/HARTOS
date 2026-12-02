@@ -523,7 +523,7 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
         from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
         for _ in range(5):
             speeds.record_mode_measurement(PHONETIC_MODEL_ID, 'cpu', rtf=0.5)
-        speeds._speed_probes = {PHONETIC_MODEL_ID: time.time() - 700}   # the last retry is over
+        speeds._speed_probes = {(PHONETIC_MODEL_ID, 'cpu'): time.time() - 700}   # retry over
         assert _phonetic_row().matches_compute(*self.FREE) == 'gpu'
 
     def test_a_slow_reading_is_measured_again_each_hour(self, speeds):
@@ -533,7 +533,7 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
         from integrations.service_tools.phonetic_tool import PHONETIC_MODEL_ID
         for _ in range(5):
             speeds.record_mode_measurement(PHONETIC_MODEL_ID, 'cpu', rtf=0.5)
-        speeds._speed_probes = {PHONETIC_MODEL_ID: time.time() - 4000}   # over an hour ago
+        speeds._speed_probes = {(PHONETIC_MODEL_ID, 'cpu'): time.time() - 4000}   # an hour ago
         assert _phonetic_row().matches_compute(*self.FREE) == 'cpu'
         assert _phonetic_row().matches_compute(*self.FREE) == 'cpu'   # inside the new window
 

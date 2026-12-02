@@ -143,8 +143,8 @@ class TheLibraryOpensOnlyWhenEveryFileIsThePinnedOne(unittest.TestCase):
 
     def _check(self, files, pins):
         folder = self._runtime(files)
-        with mock.patch.object(speaker_turns, 'runtime_asset', lambda: self.ASSET), \
-                mock.patch.object(speaker_turns, '_library_path', lambda: folder / 'lib.dll'), \
+        with mock.patch.object(speaker_turns, 'runtime_asset', lambda *a: self.ASSET), \
+                mock.patch.object(speaker_turns, '_library_path', lambda *a: folder / 'lib.dll'), \
                 mock.patch.dict(speaker_turns.RUNTIME_FILES_SHA256, {self.ASSET: pins}):
             return speaker_turns.runtime_is_the_pinned_one()
 
@@ -174,9 +174,9 @@ class TheLibraryOpensOnlyWhenEveryFileIsThePinnedOne(unittest.TestCase):
         weights = folder / 'weights.gguf'
         weights.write_bytes(b'w')
         with mock.patch.object(speaker_turns, '_model', None), \
-                mock.patch.object(speaker_turns, '_library_path', lambda: folder / 'lib.dll'), \
+                mock.patch.object(speaker_turns, '_library_path', lambda *a: folder / 'lib.dll'), \
                 mock.patch.object(speaker_turns, 'model_path', lambda: weights), \
-                mock.patch.object(speaker_turns, 'runtime_is_the_pinned_one', lambda: False), \
+                mock.patch.object(speaker_turns, 'runtime_is_the_pinned_one', lambda *a: False), \
                 mock.patch.object(speaker_turns, '_bind', lambda path: opened.append(path)):
             self.assertFalse(speaker_turns._open_native())
         self.assertEqual(opened, [])
