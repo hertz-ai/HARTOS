@@ -5336,8 +5336,11 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
 
     Returns 'run' when this thread now drives the conversation (marked as
     turn_in_flight marks; it leaves through leave_admitted_turn), 'kept'
-    when a person's turn found it busy, or 'held' when background work found
-    a person's turn running or waiting.
+    when a person's turn found it busy, 'read' when it was kept but no
+    thread could start for the waiting turn, so this request's own thread
+    read the kept messages before returning (their answer already went
+    out), or 'held' when background work found a person's turn running or
+    waiting.
 
     - A thread that already drives the conversation runs again inside its
       own turn (re-entrant, as turn_in_flight is).
@@ -5402,7 +5405,8 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
             _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn could '
                                f'not start ({e}); this request waits and reads it')
             _run_the_waiting_turn(user_prompt, group, start)
-    if verdict != 'run':
+            verdict = 'read'
+    if verdict in ('kept', 'held'):
         _safe_log('info', f'[TURN] {user_prompt} {group}: a turn is running or '
                           f'waiting; this {"message is kept for the waiting turn" if verdict == "kept" else "background turn is held"}')
     return verdict

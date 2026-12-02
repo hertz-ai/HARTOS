@@ -66,6 +66,7 @@ class _Seam:
         self.entered = threading.Event()
         self.release = threading.Event()
         self._lock = threading.Lock()
+        self.on_enter = None    # called with the turn's number as it gets here
 
     def __call__(self, *_a, **_k):
         from flask import request
@@ -74,7 +75,10 @@ class _Seam:
             self.turns.append({'prompt': body.get('prompt'),
                                'request_id': body.get('request_id'),
                                'headers': {k.lower(): v for k, v in request.headers.items()}})
-            first = len(self.turns) == 1
+            n = len(self.turns)
+            first = n == 1
+        if self.on_enter is not None:
+            self.on_enter(n)
         self.entered.set()
         if first:
             self.release.wait(WAIT)
@@ -618,7 +622,42 @@ def test_a_message_whose_waiting_turn_cannot_start_is_still_read(hie, seam):
     assert seam.turns[1]['request_id'] == 'msg_1795671200002_pppppp'
     text = out['reply'].get('response') or out['reply'].get('text') or ''
     assert SEND_AGAIN not in text and 'say it again' not in text.lower(), out
+    # Its answer already went out when the request returns, so the request
+    # promises nothing after it: the kept reply with no words (rv_9d6c F1),
+    # never "I have this message too and will answer it".
+    assert out['reply'].get('kept') is True and not text.strip(), out
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
+
+
+def test_a_photo_with_a_message_whose_waiting_turn_cannot_start_is_read_with_it(
+        hie, seam, store):
+    """rv_9d6c F2: on that path the request's own thread reads the kept words
+    before admit_turn returns, so the photo sent with them must be the
+    agent's by then (get_user_uploaded_file on the reading turn), as it is
+    when a waiting thread reads them (the photo test above)."""
+    data = b'a photo of Amma ' * 64
+    xid = hashlib.sha256(data).hexdigest()
+    assert store.offer('u-busy', 'IMG_amma.jpg', len(data), xid, 'image/jpeg',
+                       'chat_attachment')['type'] == 'file_accept'
+    assert store.put_chunk('u-busy', xid, 0, data, xid)['type'] == 'file_ack'
+    assert store.commit('u-busy', xid)['type'] == 'file_done'
+    from tests.unit.test_core_tools_uuid_user_id import _ctx, _on_the_persons_turn, _tool
+    ctx = dict(_ctx('u-busy'), prompt_id='p-busy')
+    rid = 'msg_1795671200008_vvvvvv'
+    listed_when_read = []
+    seam.on_enter = lambda n: n == 2 and listed_when_read.append(
+        _on_the_persons_turn(rid, _tool(ctx, 'get_user_uploaded_file')))
+    first = _a_persons_turn_is_running(hie, seam)
+    with _no_waiting_thread_can_start():
+        asking, out = _ask_on_a_thread(hie, _body('this is Amma', rid, attachments=[
+            {'file_id': xid, 'sha256': xid, 'name': 'IMG_amma.jpg', 'mime': 'image/jpeg',
+             'size': len(data)}]))
+        time.sleep(0.5)
+        seam.release.set()
+        first.join(WAIT)
+        asking.join(WAIT)
+    assert seam.wait_for(2), 'the kept message was never read'
+    assert listed_when_read and xid in listed_when_read[0], listed_when_read
 
 
 def test_a_spoken_final_whose_waiting_turn_cannot_start_is_still_read(hie, seam):

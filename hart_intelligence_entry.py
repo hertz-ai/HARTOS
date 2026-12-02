@@ -11194,7 +11194,10 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     finds the conversation busy is kept: answered at once with what happens
     to it (held_for_another_turn_reply(kept=True)), its files bound to the
     agent now, and read with every other message kept meanwhile in ONE turn
-    once the conversation is free (_read_kept_messages).  Background work
+    once the conversation is free (_read_kept_messages).  When no thread
+    can start for that waiting turn, this request's own thread is it, and
+    the request is answered with nothing once its words are read (admit_turn
+    'read'; their answer is already out).  Background work
     finding a person's turn running or waiting is held, and its dispatcher
     retries it.
 
@@ -11226,6 +11229,15 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     if verdict == 'run':
         request.environ[_ADMITTED_CHAT_TURN] = user_prompt
         return None
+    if verdict == 'read':
+        # No thread could start for the waiting turn, so this request's own
+        # thread read the kept words before admit_turn returned and their
+        # answer is already out (_read_kept_messages publishes it): nothing
+        # is promised after it, typed or spoken (review rv_9d6c F1).
+        logger.info(f"message read on its own request while the conversation was "
+                    f"busy (request_id={request_id})")
+        return jsonify({'text': '', 'response': '', 'kept': True,
+                        'request_id': request_id}), 200
     if open_mic and verdict == 'kept':
         # A final the open mic heard, kept: read in the conversation's next
         # turn as a typed message is, with nothing said now.  Every final is
@@ -11274,7 +11286,8 @@ def _say_the_kept_messages_wait(user_id, prompt_id, kept):
 def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
     """The one turn that reads what a person sent while their conversation
     was busy (_admit_chat_turn), on the waiting turn's own thread once the
-    conversation is free (hartos.helper.admit_turn).  ``overdue``: the
+    conversation is free (hartos.helper.admit_turn), or on the request's own
+    thread when no thread could start for it (admit_turn 'read').  ``overdue``: the
     running turn ended without finishing (its thread gone, its answer never
     sent), so the person is told that first, in plain words, before their
     words are read (review rv_303 round 2 S1).
@@ -11293,8 +11306,19 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
     reaches the person through the agent-message publish (crossbar_publish
     .publish_agent_message, which the chat page shows as the agent's
     message): the requests that carried the words were answered when they
-    came, so no socket waits for it."""
+    came (on the 'read' path the one request waits and is answered with
+    nothing), so no socket waits for it.
+
+    Each kept message's files are the agent's before its words are read,
+    bound under its own request as _admit_chat_turn binds them when it keeps
+    the message (re-binding the same turn changes nothing); on the 'read'
+    path the door has not bound them yet (review rv_9d6c F2)."""
     from hartos.create_recipe import _same_message
+    from core.chat_attachments import bind_inbound, parse_inbound
+    for one in kept:
+        if one['body'].get('attachments'):
+            bind_inbound(user_id, prompt_id, one['request_id'],
+                         parse_inbound(one['body']['attachments']))
     words, read = [], []
     for one in kept:
         said = str(one.get('words') or '')
