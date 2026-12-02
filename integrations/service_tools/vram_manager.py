@@ -47,6 +47,16 @@ MODE_LADDER: Dict[str, Tuple[str, ...]] = {
     # 4B projector to the CPU at 1024 px first; the 0.8B pauses (captions on the 4B) only if it
     # still doesn't fit. Both revert the moment room returns."  projector_offload.md D1.
     'llm_main': ('gpu', 'cpu_projector', 'cpu_only'),
+    # Whisper (speech to text), one row per faster-whisper budget key the catalog can pick
+    # (whisper_tool._vram_key_for_size): NVIDIA when its free VRAM covers that size's need, else
+    # the CPU at the same size.  CTranslate2 has no Vulkan, so there is no 'igpu' rung.  Build #20
+    # (12-02) started Whisper on a full card twice; each start hung 180 s and every open mic
+    # behind it got nothing (design_1202/whisper_on_the_ladder.md, rv_ladder_verdict.md).
+    'whisper_tiny': ('gpu', 'cpu'),
+    'whisper_base': ('gpu', 'cpu'),
+    'whisper_small': ('gpu', 'cpu'),
+    'whisper_medium': ('gpu', 'cpu'),
+    'whisper_large': ('gpu', 'cpu'),
 }
 #: A live session (a person watching) needs this real-time factor or better: frames made per
 #: frame shown.  Below it the face lags its voice, which is worse than the voice alone.
@@ -232,10 +242,20 @@ def _free_ram_gb() -> Optional[float]:
 
 def _declared_ram_gb(tool_name: str) -> Optional[float]:
     """The RAM ``tool_name`` declares: its catalog row's ram_gb, the one declared RAM figure (read
-    lazily, as the catalog's fit reads this module).  None when there is no row: nothing guessed."""
+    lazily, as the catalog's fit reads this module).  None when there is no row: nothing guessed.
+
+    A ladder key that is a budget key ('whisper_small') finds its row through the orchestrator's
+    one catalog-id to budget-key map, the first id it lists for that key ('stt-faster-whisper-
+    small'): without it the 'cpu' rung found no row for Whisper and never passed (rv_ladder F1)."""
     try:
         from integrations.service_tools.model_catalog import get_catalog
-        row = get_catalog().get(tool_name)
+        catalog = get_catalog()
+        row = catalog.get(tool_name)
+        if row is None:
+            from integrations.service_tools.model_orchestrator import ModelOrchestrator
+            row = next((catalog.get(cid) for cid, key
+                        in ModelOrchestrator._CATALOG_TO_VRAM_KEY.items()
+                        if key == tool_name and catalog.get(cid) is not None), None)
     except Exception as e:
         logger.debug(f"{tool_name}: its catalog row could not be read: {e}")
         return None

@@ -1735,6 +1735,31 @@ def _transcribe_impl(audio_path: str, language: str = None,
 _stt_worker_size: Optional[str] = None
 
 
+def _stt_placement(vram_key: str) -> Optional[str]:
+    """Where the next STT worker starts: the one placement ladder's answer for a live stream
+    (vram_manager.suggest_offload_mode, asked as the speech labeller asks it,
+    speaker_turns._ask_the_ladder).  'gpu' when the card's free VRAM covers this size's need,
+    else 'cpu' at the same size, which is where every box without NVIDIA already decodes.  A
+    'cpu_only' answer (the CPU is measured below real time for it) starts on the CPU too, so
+    speech input is never switched off (rv_ladder F1; whether it should be is the owner's call).
+
+    The worker's run_mode is its own contract (gpu_worker): off the GPU it books no VRAM, stops
+    no other worker, and its child sees no CUDA, so the model loads on the CPU.  Build #20
+    (12-02): with run_mode left unset, a refused booking still started Whisper on a full card;
+    it hung 180 s twice and every open mic behind it got nothing.  None (the start as before)
+    only when the ladder cannot be asked."""
+    try:
+        from .vram_manager import vram_manager
+        mode = vram_manager.suggest_offload_mode(vram_key, need='live')
+    except Exception:
+        logger.warning("STT: the placement ladder could not be asked for %s; the worker "
+                       "starts as before", vram_key, exc_info=True)
+        return None
+    logger.info("STT: the worker starts on %s (%s; the ladder said %s)",
+                'the GPU' if mode == 'gpu' else 'the CPU', vram_key, mode)
+    return 'gpu' if mode == 'gpu' else 'cpu'
+
+
 def _stt_call(req: dict) -> dict:
     """The ONE parent-side entry to the STT worker.
 
@@ -1756,9 +1781,14 @@ def _stt_call(req: dict) -> dict:
     """
     global _stt_worker_size, _stt_worker_cannot_start
     if _stt_worker_cannot_start is None:
-        if not _stt_tool.is_alive() or _stt_worker_size is None:
+        # One reading of the worker's life decides both the size and the place, so a worker
+        # that dies between two readings is never sized for one life and placed for another.
+        alive = _stt_tool.is_alive()
+        if not alive or _stt_worker_size is None:
             _stt_worker_size = faster_whisper_model_size()
             _stt_tool.vram_budget = _vram_key_for_size(_stt_worker_size)
+        if not alive:
+            _stt_tool.run_mode = _stt_placement(_stt_tool.vram_budget)
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
