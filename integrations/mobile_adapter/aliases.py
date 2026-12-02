@@ -9,7 +9,7 @@ every call the phone makes (integrations/mobile_adapter/contract.json); a row
 is added only where the desktop has the canonical equivalent, with a test
 that pins the reply the phone already reads.
 """
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 
@@ -29,12 +29,22 @@ CLOUD = 'azurekong.hertzai.com'
 MAILER = 'mailer.hertzai.com'
 
 
+#: Which app answers a row's desktop route.  HOST: the app the adapter is installed on (Nunba's
+#: on a desktop, HARTOS's own when HARTOS runs alone).  HARTOS: HARTOS's own app, for a route
+#: whose contract is HARTOS's where the host app serves the same path with another one (Nunba's
+#: /prompts is its page view answering an object; HARTOS's is the array a phone parses; rv_5552
+#: F1, 12-02).  The two are one app when HARTOS runs alone.
+HOST = 'host'
+HARTOS = 'hartos'
+
+
 class Alias(NamedTuple):
     method: str      # GET, POST, ...
     host: str        # the cloud host the phone calls, e.g. azurekong.hertzai.com
     path: str        # the cloud path; a prefix when it ends with '/'
     desktop: str     # the desktop route; for a prefix, the rest of the path follows it
     wait_s: int = SHORT_WAIT_S   # how long the phone waits for this desktop
+    app: str = HOST  # which app answers the route (HOST or HARTOS)
 
 
 #: The rows (plan #185 phase 6 adds them one call at a time).
@@ -93,8 +103,10 @@ ALIASES: tuple = (
     # this desktop's page shows (/prompts: her agents here merged with her cloud-side ones), each
     # face agent with its own portrait; central records no avatar made here (above), so a list
     # read from central showed the stock face on every agent.  Not linked, the call goes to
-    # central unchanged.
-    Alias('GET', MAILER, '/getprompt_userid/', '/prompts'),
+    # central unchanged.  HARTOS's own app answers it: on a Nunba desktop the host's /prompts
+    # is Nunba's page view (an object), and HARTOS's get_prompts is the array the phone parses,
+    # with its device branch (central-range ids, portraits, the hybrid merge).
+    Alias('GET', MAILER, '/getprompt_userid/', '/prompts', SHORT_WAIT_S, HARTOS),
     # A file this desktop serves (Nunba routes/upload_routes.py /uploads/<path>): an agent's
     # portrait in that list, loaded by the phone's image loader through this link, so it reaches
     # the phone on the LAN, on the relay and with no internet (owner 12-02).  The URL the phone
@@ -128,9 +140,9 @@ def _safe(path: str) -> bool:
     return all(seg not in ('..', '.') for seg in path.split('/')[1:]) and '//' not in path
 
 
-def resolve(method: str, url: str, aliases: Optional[tuple] = None) -> Optional[str]:
-    """The desktop route (with the call's query) that answers this cloud
-    call, or None when no row covers it."""
+def match(method: str, url: str, aliases: Optional[tuple] = None) -> Optional[Tuple[Alias, str]]:
+    """The row that answers this cloud call and its desktop route (with the
+    call's query), or None when no row covers it."""
     parts = urlsplit(url or '')
     if not parts.hostname or not _safe(parts.path or '/'):
         return None
@@ -144,28 +156,43 @@ def resolve(method: str, url: str, aliases: Optional[tuple] = None) -> Optional[
             target = row.desktop
         else:
             continue
-        return target + ('?' + parts.query if parts.query else '')
+        return row, target + ('?' + parts.query if parts.query else '')
     return None
 
 
-def on_host(app, aliases: Optional[tuple] = None) -> tuple:
-    """The rows whose desktop route ``app`` serves for the row's method: a
-    route this desktop lacks is never claimed (a phone would only meet a 404
-    there before going to the cloud).  A prefix row needs a route under its
-    prefix."""
+def resolve(method: str, url: str, aliases: Optional[tuple] = None) -> Optional[str]:
+    """The desktop route (with the call's query) that answers this cloud
+    call, or None when no row covers it (match's route)."""
+    found = match(method, url, aliases)
+    return found[1] if found else None
+
+
+def _serves(app, row) -> bool:
+    """Whether ``app`` serves ``row``'s desktop route for its method (a prefix
+    row: a route under its prefix)."""
+    if row.desktop.endswith('/'):
+        return any(rule.rule.startswith(row.desktop) and row.method in (rule.methods or ())
+                   for rule in app.url_map.iter_rules())
+    try:
+        app.url_map.bind('localhost').match(row.desktop, method=row.method)
+        return True
+    except Exception:
+        return False
+
+
+def on_host(app, aliases: Optional[tuple] = None, hartos_app=None) -> tuple:
+    """The rows whose desktop route the app answering them serves for the
+    row's method: a route this desktop lacks is never claimed (a phone would
+    only meet a 404 there before going to the cloud).  A HOST row is judged on
+    ``app``; a HARTOS row on ``hartos_app``, and kept while HARTOS's app is not
+    loaded yet (the adapter answers it not_here until it is)."""
     rows = ALIASES if aliases is None else aliases
-    urls = app.url_map.bind('localhost')
     kept = []
     for row in rows:
-        if row.desktop.endswith('/'):
-            ok = any(rule.rule.startswith(row.desktop) and row.method in (rule.methods or ())
-                     for rule in app.url_map.iter_rules())
+        if row.app == HARTOS:
+            ok = hartos_app is None or _serves(hartos_app, row)
         else:
-            try:
-                urls.match(row.desktop, method=row.method)
-                ok = True
-            except Exception:
-                ok = False
+            ok = _serves(app, row)
         if ok:
             kept.append(row)
     return tuple(kept)

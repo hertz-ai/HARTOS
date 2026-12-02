@@ -51,13 +51,22 @@ _HOST_APP = None
 _ROWS: tuple = ()
 
 
+def _hartos_app():
+    """HARTOS's own app (hart_intelligence_entry's), read without importing it
+    (core.safe_hartos_attr), or None while it is not loaded yet.  It is the
+    host app when HARTOS runs alone."""
+    from core.safe_hartos_attr import safe_hartos_attr
+    return safe_hartos_attr('app')
+
+
 def set_host_app(app) -> None:
     """The Flask app whose routes answer adapted calls: the app bootstrap
     serves (Nunba's on a desktop, hart_intelligence_entry's standalone), and
-    the rows of it this desktop claims."""
+    the rows of it this desktop claims (a HARTOS row judged on HARTOS's own
+    app, aliases.on_host)."""
     global _HOST_APP, _ROWS
     _HOST_APP = app
-    _ROWS = aliases.on_host(app) if app is not None else ()
+    _ROWS = aliases.on_host(app, hartos_app=_hartos_app()) if app is not None else ()
 
 
 def _token_user(token: str) -> str:
@@ -94,8 +103,16 @@ def answer(link, frame: dict) -> dict:
     """Run one adapted call for a device link and return its reply frame."""
     method = str(frame.get('method') or 'GET').upper()
     url = str(frame.get('url') or '')
-    route = aliases.resolve(method, url, _ROWS)
-    if route is None or _HOST_APP is None:
+    found = aliases.match(method, url, _ROWS)
+    if found is None or _HOST_APP is None:
+        return _NOT_HERE
+    row, route = found
+    # The app the row names answers it, through that app's own gate: a HARTOS row on
+    # HARTOS's own app, never the host's same path with another contract (rv_5552 F1).
+    target_app = _hartos_app() if row.app == aliases.HARTOS else _HOST_APP
+    if target_app is None:
+        logger.info("Device %s %s %s: HARTOS is not loaded yet; the phone asks the cloud",
+                    link.peer_id, method, url.split('?', 1)[0])
         return _NOT_HERE
     token = frame.get('device_token')
     token = token if isinstance(token, str) else ''
@@ -114,7 +131,7 @@ def answer(link, frame: dict) -> dict:
     if token:
         headers['Authorization'] = f'Bearer {token}'
     headers['X-HARTOS-Request-ID'] = _request_id(body)
-    with _HOST_APP.test_client() as client:
+    with target_app.test_client() as client:
         resp = client.open(route, method=method, data=body or None, headers=headers,
                            environ_base={'REMOTE_ADDR': f'{REMOTE_ADDR}/{link.peer_id}'})
     data = resp.get_data()
