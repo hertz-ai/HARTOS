@@ -136,7 +136,9 @@ def test_the_public_list_leaves_out_a_private_agent():
     fn.body.insert(1, loop)
     module = ast.Module(body=[fn], type_ignores=[])
     ast.fix_missing_locations(module)
-    ns = {'os': os, 'PROMPTS_DIR': '/nowhere', 'app': MagicMock()}
+    from core.prompt_files import record_made_private
+    ns = {'os': os, 'PROMPTS_DIR': '/nowhere', 'app': MagicMock(),
+          'record_made_private': record_made_private}
     exec(compile(module, _HIE, 'exec'), ns)
     listed = ns['_run']([(1, {'name': 'Private', 'is_public': False}),
                          (2, {'name': 'Public', 'is_public': True}),

@@ -14296,7 +14296,8 @@ def get_prompts():
 
     # 1. Local agent records (core.prompt_files: agents only, never the plans
     # the CREATE path stages beside them for review)
-    from core.prompt_files import agent_account, local_agent_prompts
+    from core.prompt_files import (agent_account, local_agent_prompts,
+                                   record_made_private)
     from integrations.service_tools.avatarforcing_idle import with_idle_face as _with_idle_face
     for pid, data in local_agent_prompts(PROMPTS_DIR):
         try:
@@ -14329,7 +14330,7 @@ def get_prompts():
                     'teacher_avatar_id': data.get('teacher_avatar_id'),
                     # The creator's choice (_stamp_agent_public); a record
                     # that names none is public, as /prompts/public lists it.
-                    'is_public': data.get('is_public') is not False,
+                    'is_public': not record_made_private(data),
                 })
         except Exception as e:
             app.logger.debug(f'/prompts: skipped local agent {pid}: {e}')
@@ -14410,12 +14411,12 @@ def get_public_prompts():
 
     # 1. ALL local agent records, no user filter (core.prompt_files: agents
     # only, never the plans the CREATE path stages beside them for review)
-    from core.prompt_files import local_agent_prompts
+    from core.prompt_files import local_agent_prompts, record_made_private
     for pid, data in local_agent_prompts(PROMPTS_DIR):
         try:
             # One its creator made private is not listed (_stamp_agent_public);
             # a record that names no choice is public, as before.
-            if data.get('is_public') is False:
+            if record_made_private(data):
                 continue
             prompts.append({
                 'prompt_id': pid,
