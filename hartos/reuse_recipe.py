@@ -3948,6 +3948,10 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # another.  Stored by reference and never mutated — L2682 indexes the
         # same list for can_perform_without_user_input.
         assistant._hart_individual_recipe = individual_recipe
+        # ...and the whole Actions list the prompt was built with, so the
+        # same hook shows the Assistant actions 1..current only
+        # (_actions_section_up_to_action, #322).
+        assistant._hart_actions_shown = role_actions_shown
 
         # _hart_core_tools (set above) is the FULL closure list, the same
         # source attach_for_names reads; register_request_tools reads it at
@@ -11341,6 +11345,45 @@ def _recipe_section_for_action(system_message, individual_recipe, action_id):
         return system_message
 
 
+def _actions_section_up_to_action(system_message, actions_shown, action_id):
+    """``system_message`` with the Actions list cut to actions 1..action_id.
+
+    #322, desktop 2026-12-02, speech agent 95568353503 flow 0.  Action 4 asks
+    the parent for child_name, home_language or known_words only if one is
+    missing; all three were in memory.  The 4B called send_message_to_user
+    anyway, greeting "Hello Zoey!" or asking "shall I proceed": action 5's
+    work done at action 4.  Five runs an arm: 0-1 of 5 right with the whole
+    list in the system prompt, 3 of 5 without it; wording and status changes
+    did nothing.
+
+    ``actions_shown`` is the whole list the prompt was built with
+    (role_actions_shown), so the list grows back as the ledger advances.  An
+    entry without an integer action_id is kept.  Separate from
+    _recipe_section_for_action, which leaves the Actions list alone.  Returns
+    ``system_message`` unchanged for no list, a non-integer or non-positive
+    action_id, a missing block, or any exception: it runs on every turn.
+    """
+    OPEN, CLOSE = '<actionsStart>', '<actionEnd>'
+    try:
+        if not system_message or not actions_shown:
+            return system_message
+        if not isinstance(action_id, int) or isinstance(action_id, bool):
+            return system_message
+        if action_id < 1:
+            return system_message
+        i0 = system_message.find(OPEN)
+        i1 = system_message.find(CLOSE, i0 + 1) if i0 >= 0 else -1
+        if i0 < 0 or i1 <= i0:
+            return system_message
+        kept = [a for a in actions_shown
+                if not (isinstance(a, dict) and isinstance(a.get('action_id'), int))
+                or a['action_id'] <= action_id]
+        return (system_message[:i0 + len(OPEN)] + str(kept)
+                + system_message[i1:])
+    except Exception:
+        return system_message
+
+
 def _narrow_assistant_to_current_action(user_prompt):
     """Re-pin the assistant's system prompt to the action the LEDGER commands.
 
@@ -11375,6 +11418,10 @@ def _narrow_assistant_to_current_action(user_prompt):
         narrowed = _recipe_section_for_action(
             assistant.system_message,
             getattr(assistant, '_hart_individual_recipe', None),
+            user_tasks[user_prompt].current_action)
+        # The Actions list follows the same ledger field (#322).
+        narrowed = _actions_section_up_to_action(
+            narrowed, getattr(assistant, '_hart_actions_shown', None),
             user_tasks[user_prompt].current_action)
         if not narrowed or narrowed == assistant.system_message:
             return False
