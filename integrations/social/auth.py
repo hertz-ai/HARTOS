@@ -725,6 +725,34 @@ def _owner_from_device(db, token: str):
     return user, None
 
 
+def _from_a_phone() -> bool:
+    """True for a request admitted as the owner's approved phone
+    (_owner_from_device), which acts as the owner without the owner's
+    platform powers."""
+    return has_request_context() and getattr(g, 'token_scope', None) == 'device'
+
+
+def holds_admin(user) -> bool:
+    """``user.is_admin``, except from a phone: an owner's admin powers stay
+    at the desktop itself (the owner's call on the review of #147, the
+    same rule as require_admin's _phone_refusal)."""
+    return bool(getattr(user, 'is_admin', False)) and not _from_a_phone()
+
+
+def holds_moderator(user) -> bool:
+    """``user.is_moderator``, except from a phone (see holds_admin)."""
+    return bool(getattr(user, 'is_moderator', False)) and not _from_a_phone()
+
+
+def platform_role(user) -> str:
+    """The user's platform tier (central / regional / flat), 'flat' from a
+    phone (see holds_admin).  A community's own admin/moderator roles are
+    membership, not platform powers, and are not affected."""
+    if _from_a_phone():
+        return 'flat'
+    return getattr(user, 'role', None) or 'flat'
+
+
 def _phone_refusal(what: str):
     """The owner's approved phone acts as the owner on Social routes
     (_owner_from_device), never with the owner's admin, moderator, central

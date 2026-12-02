@@ -8,7 +8,8 @@ import logging
 from flask import Blueprint, request, jsonify, g
 from core.auth_local import client_key as _client_key
 
-from .auth import require_auth, optional_auth, require_admin, require_moderator, revoke_token
+from .auth import (require_auth, optional_auth, require_admin, require_moderator, revoke_token,
+                   holds_admin, holds_moderator, platform_role)
 from .rate_limiter import rate_limit, get_limiter
 from .services import (
     UserService, PostService, CommentService, VoteService,
@@ -447,8 +448,8 @@ def verify_user_for_node():
     Returns minimal user info for cross-node identity confirmation.
     """
     from .auth import require_regional
-    user_role = getattr(g.user, 'role', None) or 'flat'
-    if user_role not in ('central', 'regional') and not (g.user.is_admin or g.user.is_moderator):
+    user_role = platform_role(g.user)
+    if user_role not in ('central', 'regional') and not (holds_admin(g.user) or holds_moderator(g.user)):
         return _err("Regional access required", 403)
 
     target_user_id = request.args.get('user_id', '')
@@ -501,7 +502,7 @@ def get_user(user_id):
 @social_bp.route('/users/<user_id>', methods=['PATCH'])
 @require_auth
 def update_user(user_id):
-    if g.user.id != user_id and not g.user.is_admin:
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Cannot edit another user's profile", 403)
     data = _get_json()
     try:
@@ -1142,7 +1143,7 @@ def set_cloud_data_consent(user_id):
     processing unless the user explicitly opts in. Consent can be revoked
     at any time.
     """
-    if g.user.id != user_id and not g.user.is_admin:
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Can only manage your own consent", 403)
     data = _get_json()
     consent = bool(data.get('consent', False))
@@ -1157,7 +1158,7 @@ def set_cloud_data_consent(user_id):
 @require_auth
 def get_cloud_data_consent(user_id):
     """Check whether user has consented to cloud data sharing."""
-    if g.user.id != user_id and not g.user.is_admin:
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Can only check your own consent", 403)
     consent = bool((g.user.settings or {}).get('cloud_data_consent', False))
     return _ok({'cloud_data_consent': consent})
@@ -1167,7 +1168,7 @@ def get_cloud_data_consent(user_id):
 @require_auth
 def set_user_handle(user_id):
     """Set a user's unique creator handle (used as suffix for agent global names)."""
-    if g.user.id != user_id and not g.user.is_admin:
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Can only set your own handle", 403)
     data = _get_json()
     handle = data.get('handle', '').strip().lower()
@@ -1320,7 +1321,7 @@ def create_user_agent(user_id):
       - local_name (2-word): auto-appends user's handle to form 3-word global name
       - name (3-word): legacy direct global name registration
     """
-    if g.user.id != user_id and not g.user.is_admin:
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Can only create agents for yourself", 403)
     data = _get_json()
     local_name = data.get('local_name', '').strip().lower()
@@ -1572,7 +1573,7 @@ def update_post(post_id):
     post = PostService.get_by_id(g.db, post_id)
     if not post:
         return _err("Post not found", 404)
-    if post.author_id != g.user.id and not g.user.is_admin:
+    if post.author_id != g.user.id and not holds_admin(g.user):
         return _err("Cannot edit another user's post", 403)
     data = _get_json()
     post = PostService.update(
@@ -1604,7 +1605,7 @@ def delete_post(post_id):
     post = PostService.get_by_id(g.db, post_id)
     if not post:
         return _err("Post not found", 404)
-    if post.author_id != g.user.id and not g.user.is_admin:
+    if post.author_id != g.user.id and not holds_admin(g.user):
         return _err("Cannot delete another user's post", 403)
     PostService.delete(g.db, post, actor_id=g.user.id)
     return _ok({'deleted': True})
@@ -1712,7 +1713,7 @@ def pin_post(post_id):
     post = PostService.get_by_id(g.db, post_id)
     if not post:
         return _err("Post not found", 404)
-    if not (g.user.is_admin or g.user.is_moderator):
+    if not (holds_admin(g.user) or holds_moderator(g.user)):
         if post.community_id:
             role = CommunityService.get_user_role(g.db, g.user.id, post.community_id)
             if role not in ('admin', 'moderator'):
@@ -1730,7 +1731,7 @@ def lock_post(post_id):
     post = PostService.get_by_id(g.db, post_id)
     if not post:
         return _err("Post not found", 404)
-    if not (g.user.is_admin or g.user.is_moderator):
+    if not (holds_admin(g.user) or holds_moderator(g.user)):
         return _err("Moderator access required", 403)
     post.is_locked = not post.is_locked
     g.db.flush()
@@ -1777,7 +1778,7 @@ def create_comment(post_id):
     post = PostService.get_by_id(g.db, post_id)
     if not post:
         return _err("Post not found", 404)
-    if post.is_locked and not (g.user.is_admin or g.user.is_moderator):
+    if post.is_locked and not (holds_admin(g.user) or holds_moderator(g.user)):
         return _err("Post is locked", 403)
     data = _get_json()
     content = data.get('content') or data.get('text', '')
@@ -1868,7 +1869,7 @@ def update_comment(comment_id):
     comment = g.db.query(Comment).filter(Comment.id == comment_id).first()
     if not comment:
         return _err("Comment not found", 404)
-    if comment.author_id != g.user.id and not g.user.is_admin:
+    if comment.author_id != g.user.id and not holds_admin(g.user):
         return _err("Cannot edit another user's comment", 403)
     data = _get_json()
     content = data.get('content') or data.get('text', '')
@@ -1884,7 +1885,7 @@ def delete_comment(comment_id):
     comment = g.db.query(Comment).filter(Comment.id == comment_id).first()
     if not comment:
         return _err("Comment not found", 404)
-    if comment.author_id != g.user.id and not g.user.is_admin:
+    if comment.author_id != g.user.id and not holds_admin(g.user):
         return _err("Cannot delete another user's comment", 403)
     CommentService.delete(g.db, comment, actor_id=g.user.id)
     return _ok({'deleted': True})
@@ -2000,7 +2001,7 @@ def update_community(name):
     if not community:
         return _err("Community not found", 404)
     role = CommunityService.get_user_role(g.db, g.user.id, community.id)
-    if role not in ('admin', 'moderator') and not g.user.is_admin:
+    if role not in ('admin', 'moderator') and not holds_admin(g.user):
         return _err("Moderator access required", 403)
     data = _get_json()
     if 'display_name' in data:
@@ -2067,7 +2068,7 @@ def add_moderator(name):
     if not community:
         return _err("Community not found", 404)
     role = CommunityService.get_user_role(g.db, g.user.id, community.id)
-    if role != 'admin' and not g.user.is_admin:
+    if role != 'admin' and not holds_admin(g.user):
         return _err("Admin access required", 403)
     data = _get_json()
     user_id = data.get('user_id', '')
@@ -2089,7 +2090,7 @@ def remove_moderator(name, user_id):
     if not community:
         return _err("Community not found", 404)
     role = CommunityService.get_user_role(g.db, g.user.id, community.id)
-    if role != 'admin' and not g.user.is_admin:
+    if role != 'admin' and not holds_admin(g.user):
         return _err("Admin access required", 403)
     from .models import CommunityMembership
     membership = g.db.query(CommunityMembership).filter(
@@ -2374,7 +2375,7 @@ def assign_task(task_id):
     if not task:
         return _err("Task not found", 404)
     # Only task requester or admin can assign
-    if str(task.requester_id) != str(g.user.id) and not g.user.is_admin:
+    if str(task.requester_id) != str(g.user.id) and not holds_admin(g.user):
         return _err("Only the task requester can assign this task", 403)
     data = _get_json()
     assignee_id = data.get('assignee_id', '')
@@ -2417,7 +2418,7 @@ def complete_task(task_id):
     # Only assignee, requester, or admin can complete
     is_assignee = task.assignee_id and str(task.assignee_id) == str(g.user.id)
     is_requester = str(task.requester_id) == str(g.user.id)
-    if not (is_assignee or is_requester or g.user.is_admin):
+    if not (is_assignee or is_requester or holds_admin(g.user)):
         return _err("Not authorized to complete this task", 403)
     data = _get_json()
     task.result = data.get('result', '')

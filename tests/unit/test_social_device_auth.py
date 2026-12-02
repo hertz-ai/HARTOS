@@ -304,3 +304,51 @@ def test_consent_refusals_on_social_say_success_false():
                                 environ_base=LAN)
     assert response.status_code == 403
     assert response.json['success'] is False
+
+
+# ── the owner's platform powers stay at the desktop (owner's call, 2 Dec) ──
+# Routes that check is_admin / is_moderator / the platform role inline use
+# auth.holds_admin / holds_moderator / platform_role, which answer "no" for
+# a request admitted as the owner's phone.
+
+def _post_by_someone_else():
+    from integrations.social.models import Post
+    with db_session() as db:
+        db.add(Post(id='post-u2', author_id='u-2', title='theirs', content='their post'))
+    return 'post-u2'
+
+
+def test_an_admin_owners_phone_cannot_edit_someone_elses_post():
+    phone = admin_owner_phone()
+    post_id = _post_by_someone_else()
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}):
+        response = social_client().patch(f'/api/social/posts/{post_id}', json={'content': 'edited'},
+                                          headers=_bearer(phone.token()), environ_base=LAN)
+    assert response.status_code == 403
+    from integrations.social.models import Post
+    with db_session() as db:
+        assert db.query(Post).filter_by(id=post_id).one().content == 'their post'
+
+
+def test_the_admin_owner_on_the_desktop_still_can():
+    from integrations.social.auth import generate_jwt
+    admin_owner_phone()
+    post_id = _post_by_someone_else()
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}):
+        response = social_client().patch(f'/api/social/posts/{post_id}', json={'content': 'edited'},
+                                          headers=_bearer(generate_jwt(OWNER, 'owner')), environ_base=LAN)
+    assert response.status_code == 200
+
+
+def test_the_helpers_answer_no_from_a_phone_only():
+    from types import SimpleNamespace
+    from integrations.social.auth import holds_admin, holds_moderator, platform_role
+    boss = SimpleNamespace(is_admin=True, is_moderator=True, role='central')
+    app = Flask(__name__)
+    with app.test_request_context('/api/social/x'):
+        assert holds_admin(boss) and holds_moderator(boss) and platform_role(boss) == 'central'
+        g.token_scope = 'device'
+        assert not holds_admin(boss) and not holds_moderator(boss)
+        assert platform_role(boss) == 'flat'
+    # Outside a request (a service called from a job): the user's own powers.
+    assert holds_admin(boss) and platform_role(boss) == 'central'
