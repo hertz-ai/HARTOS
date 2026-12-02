@@ -403,6 +403,19 @@ def read_gguf_facts(path: str) -> dict:
         facts['mtp_layers'] = nextn
     elif arch:
         facts['mtp'] = False
+
+    # A vision projector's image grid: the pixels along one side of the square one image token
+    # covers, its patch size times its spatial merge (mmproj-Qwen3.5-4B-F16.gguf: 16 x 2).  Read so
+    # an image-token cap can be stated in pixels (Nunba llama_config._mode_flags: the owner's
+    # 1024 px for a projector on the CPU).
+    patch = kv.get('clip.vision.patch_size')
+    if patch:
+        try:
+            facts['image_token_px'] = int(patch) * int(
+                kv.get('clip.vision.spatial_merge_size') or 1)
+        except (TypeError, ValueError):
+            logger.warning("read_gguf_facts(%s): image patch %r is not an integer; leaving "
+                           "the image grid unknown", path, patch)
     return facts
 
 

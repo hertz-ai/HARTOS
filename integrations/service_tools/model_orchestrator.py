@@ -466,10 +466,13 @@ class ModelOrchestrator:
             logger.exception(f"undo of the swap for {entry.id} failed")
 
     @staticmethod
-    def _tell_rerouted(entry: ModelEntry, moved: List[ModelEntry]) -> None:
+    def _tell_rerouted(entry: Optional[ModelEntry], moved: List[ModelEntry],
+                       message: Optional[str] = None) -> None:
         """Tell the person the GPU was rerouted, once it was (owner 11-29: "informing the user
         saying rerouting compute from this to whatever"), through the in-process agent-UI push
-        (liquid_ui_service.push_agent_ui; review rv_face5 M3).  Never raises."""
+        (liquid_ui_service.push_agent_ui; review rv_face5 M3).  ``message``: the words, when the
+        rerouting was not a pause (the chat model's step down or up, model_lifecycle
+        step_chat_model_down).  Never raises."""
         for other in moved:
             logger.info(f"Swapped {other.id} out for {entry.id} ({entry.model_type}): it fits the "
                         f"GPU only without it, and it gives the GPU up to that type; it comes "
@@ -488,16 +491,19 @@ class ModelOrchestrator:
                        if thread_local_data.get_request_id() else None)
             except Exception:
                 uid = None
-            names = ', '.join(o.name or o.id for o in moved)
+            if message is None:
+                names = ', '.join(o.name or o.id for o in moved)
+                message = (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
+                           f'It comes back once that has been idle for a while.')
             push_agent_ui('system', {
                 'type': 'notification',
                 'title': 'Rerouting compute',
-                'message': (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
-                            f'It comes back once that has been idle for a while.'),
+                'message': message,
                 'severity': 'info',
             }, user_id=str(uid) if uid else None)
         except Exception:
-            logger.exception(f"the rerouting notice for {entry.id} was not shown")
+            logger.exception(f"the rerouting notice for "
+                             f"{entry.id if entry is not None else 'the chat model'} was not shown")
 
     #: Where a loaded row holds GPU memory (ModelEntry.device).
     _ON_GPU = ('gpu', 'cpu_offload')
@@ -1113,7 +1119,17 @@ class ModelOrchestrator:
                       evict_target: Optional[ModelEntry] = None) -> bool:
         """Try to free GPU VRAM by evicting a lower-priority model, or ``evict_target`` (a row
         that gives the GPU up to ``needed``'s type).  Either way the evicted model is queued
-        for restoration when ``needed`` idles (ModelLifecycleManager.request_swap)."""
+        for restoration when ``needed`` idles (ModelLifecycleManager.request_swap).
+
+        Step 1, before anything is evicted (projector_offload.md D4 rev 3; owner 12-02 ~11:00
+        IST: "The face's swap moves the 4B projector to the CPU at 1024 px first"): the chat
+        model, the one ACTIVE MODE_LADDER model, steps down one mode when that frees enough
+        (_step_chat_model_down); then the load goes on.  Live 12-02 10:47 the face's swap found
+        "no evictable GPU model" beside a 4B holding 4,785 MiB and the turn was heard, not seen.
+        A named ``evict_target`` is the owner's own give-way rule (gpu_yields_to) and goes as
+        named."""
+        if evict_target is None and self._step_chat_model_down(needed):
+            return True
         try:
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
@@ -1137,6 +1153,27 @@ class ModelOrchestrator:
         except ImportError:
             logger.debug("_attempt_swap: swallowed ImportError")
         return False
+
+    def _step_chat_model_down(self, needed: ModelEntry) -> bool:
+        """Step 1 of the swap for ``needed``: ask the lifecycle to step the chat model down one
+        mode, leaving what ``needed`` needs on the GPU: its measured mode row for a MODE_LADDER
+        model (mode_need_gb 'gpu', the face's), else its booking floor (can_fit's min_vram), and
+        never less than its row's vram_gb (the fit load() checks again)."""
+        try:
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            from integrations.service_tools.vram_manager import MODE_LADDER, vram_manager
+            key = self._vram_key(needed)
+            if key in MODE_LADDER:
+                need = vram_manager.mode_need_gb(key, 'gpu')
+            else:
+                need = (vram_manager.get_effective_budget(key) or (0.0, 0.0))[0]
+            need = max(float(need or 0.0), float(needed.vram_gb or 0.0))
+            return get_model_lifecycle_manager().step_chat_model_down(
+                for_id=needed.id, for_names=(self._lifecycle_name(needed), key),
+                for_label=needed.name or needed.id, need_gb=need)
+        except Exception:
+            logger.exception(f"the chat model's step down for {needed.id} was not asked")
+            return False
 
     # ── External sync — for bypass paths that load outside orchestrator ──
 
