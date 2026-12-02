@@ -530,6 +530,44 @@ def test_a_face_agent_lists_its_avatars_portrait_until_its_idle_clip_is_made(mon
     assert got == {'42': '/uploads/avatars/e.jpg', '43': 'https://own.test/o.png', '44': ''}
 
 
+def test_the_list_never_waits_long_for_a_portrait(monkeypatch):
+    """Review rv_36c0 F1 on 3628e3fcb: the portraits were looked up in the request, one after
+    another, and an avatar central does not answer cost up to 3 s + 15 s each, again every minute.
+    The list waits at most teacher_avatar.LISTING_BUDGET_S for all of them together; a portrait
+    not back by then is left out of this listing (the lookup finishes and is cached)."""
+    import threading
+    import time as _time
+    from core import port_registry, teacher_avatar
+    agents = [('42', {'name': 'E', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': ''}),
+              ('45', {'name': 'F', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 8,
+                      'image_url': ''})]
+    _listing(monkeypatch, agents)
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    monkeypatch.setattr(idle, 'with_idle_face', lambda fillers, *a, **k: list(fillers))
+    monkeypatch.setattr(teacher_avatar, 'LISTING_BUDGET_S', 0.3)
+    central_answers = threading.Event()
+
+    def lookup(aid, *a, **k):
+        if int(aid) == 8:
+            central_answers.wait(20)          # unreachable central: the read timeout
+        return {'image_url': f'/uploads/avatars/{int(aid)}.jpg'}
+
+    monkeypatch.setattr(teacher_avatar, 'lookup_avatar', lookup)
+    try:
+        started = _time.monotonic()
+        resp = _prompts_client(lambda prompts, url: None).get('/prompts?user_id=u1')
+        took = _time.monotonic() - started
+    finally:
+        central_answers.set()
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    got = {p['prompt_id']: p['image_url'] for p in resp.get_json()}
+    assert got == {'42': '/uploads/avatars/7.jpg', '45': ''}
+    # The request's own cost (a cold test client: ~3 s here) plus the budget, never the 20 s
+    # the hung lookup would take.
+    assert took < 10.0, took
+
+
 def test_a_list_with_no_face_agent_never_asks_for_the_lan_address(monkeypatch):
     """rv_face2 A: the LAN address is a socket call; a listing with no face agent makes none."""
     from core import port_registry
