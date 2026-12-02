@@ -1,10 +1,10 @@
-"""An avatar's idle face: 60 s of silence spoken by its portrait, by the live face's own model (owner
-27 Nov: "60 seconds of idle video using the same no volume audio that is used in central")."""
+"""An avatar's idle face: 60 s of quiet breathing spoken by its portrait, by the live face's own model
+(owner 27 Nov: "60 seconds of idle video using the same no volume audio that is used in central";
+12-02: "replace the silent audio that gets sent" with "some sighs and feeble audio")."""
 import importlib
 import itertools
 import json
 import os
-import wave
 from pathlib import Path
 
 import pytest
@@ -71,14 +71,8 @@ def _sidecar(monkeypatch, out, complete=True, sid='abcdef012345'):
     return posted
 
 
-def test_the_silence_is_sixty_seconds_of_zeros_at_the_engines_rate_written_once(out):
-    path = idle._silence()
-    with wave.open(str(path), 'rb') as w:
-        assert (w.getnchannels(), w.getframerate(), w.getnframes()) == (1, 16000, 60 * 16000)
-        assert set(w.readframes(16000)) == {0}
-    before = os.stat(path).st_mtime_ns
-    assert idle._silence() == path and os.stat(path).st_mtime_ns == before
-    assert path.parent == out.parent  # an input beside the output folder, never served
+# The idle sound itself (owner 12-02: breathing and sighs, no longer 60 s of zeros) is pinned in
+# tests/unit/test_an_idle_face_breathes.py.
 
 
 def test_a_clip_is_made_kept_under_its_portrait_version_and_replaces_the_old_one(out, portrait,
@@ -87,9 +81,9 @@ def test_a_clip_is_made_kept_under_its_portrait_version_and_replaces_the_old_one
     old.write_bytes(b'old')
     posted = _sidecar(monkeypatch, out)
     got = idle.make_clip(7, 4321)
-    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}.mp4' and got.read_bytes() == b'idle-face'
+    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}_breath.mp4' and got.read_bytes() == b'idle-face'
     assert not old.exists() and not (out / 'abcdef012345.mp4').exists()
-    assert posted[0]['audio_url'].endswith('idle_silence_60s.wav')
+    assert posted[0]['audio_url'].endswith('idle_breath_60s.wav')
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
     assert idle.stored_clip(7) == got
 
@@ -216,7 +210,7 @@ def test_a_warm_session_runs_for_a_kept_clips_avatar_and_keeps_nothing(out, port
     _warm_ready(monkeypatch)
     backoff = dict(af._backoff)
     assert idle.warm_session(7, 4321) is True
-    assert posted[0]['audio_url'].endswith(f'idle_silence_{idle.WARM_SECONDS}s.wav')
+    assert posted[0]['audio_url'].endswith(f'idle_breath_{idle.WARM_SECONDS}s.wav')
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
     assert not (out / 'abcdef012345.mp4').exists() and clip.read_bytes() == b'kept'
     assert list(out.glob('*.owner')) == [] and af._backoff == backoff
