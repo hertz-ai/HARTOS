@@ -4520,9 +4520,9 @@ def _camera_frame_after_now(user_id):
 
     No frame is read, and the camera is not woken, for an agent the owner
     turned the camera off for: RuntimeError with the refusal
-    (camera_off_for_this_agent).  Both tools ask that first and answer it
-    in their own way; this is what makes it hold for any reader of the
-    wait.
+    (camera_off_for_this_agent), which get_user_camera_inp gives as its
+    answer.  The chat's camera tool asks first and answers in its own way;
+    this is what makes it hold for any reader of the wait.
 
     The call is the agent's need for the camera (owner 2026-11-21: the agent
     decides at reuse time): while it waits the camera is held for this person
@@ -4579,12 +4579,9 @@ def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual c
     sent agents off to start it (tests/unit/test_get_frame_redis_down.py).
     """
     current_app.logger.info('Using Vision to answer question')
-    # The camera is shared and stays on for the agents still allowed, so an
-    # agent the owner turned it off for is refused here, before any frame is
-    # read (owner 2026-11-21; review of HARTOS 59ff12f67).
-    refused = camera_off_for_this_agent(_CAMERA_TOOL)
-    if refused:
-        raise RuntimeError(refused)
+    # An agent the owner turned the camera off for is refused by the wait
+    # itself, before any frame is read, with this tool's refusal (owner
+    # 2026-11-21; decisions.html B:HP-2: no second check here).
     frame = _camera_frame_after_now(user_id)
     if frame is not None:
         image_path = f"output_images/{user_id}_{request_id}_call.jpg"
