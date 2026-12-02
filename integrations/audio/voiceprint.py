@@ -235,8 +235,7 @@ def _cosine(a, b) -> float:
 
 def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
-    {'voice': 'A', 'score': 0.83, 'new': False, 'heard': 3} ('heard': the
-    utterances placed under that voice so far), or None (no voice placed: no
+    {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
     model yet, audio too short or unreadable, no person).  For a person whose
     current agent works on speech, while the phonetic model is loaded, the
     line also keeps the sounds heard (phonetic_tool.phones).  Memory only.
@@ -322,8 +321,7 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
             # nothing: no averaging, no clock (B4).
             heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
             heard.append((now, best['letter'], round(best_score, 2), '', said))
-            return {'voice': best['letter'], 'score': round(best_score, 2), 'new': False,
-                    'heard': best['n']}
+            return {'voice': best['letter'], 'score': round(best_score, 2), 'new': False}
         if new:
             # A ninth voice drops the one heard longest ago and frees its
             # letter, so the 2-minute window can rarely show two voices under
@@ -343,10 +341,8 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
         heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
         heard.append((now, best['letter'], round(best_score if not new else 1.0, 2),
                       str(words or '')[:200], said))
-    # 'heard': how many utterances this device has placed under this voice;
-    # the open mic puts the voice it heard most first (design_1201 S4).
     return {'voice': best['letter'], 'score': round(best_score, 2) if not new else None,
-            'new': new, 'heard': best['n']}
+            'new': new}
 
 
 #: Says what the lines are and no more.  Live 2026-11-28 12:37 the header

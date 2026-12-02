@@ -140,8 +140,7 @@ def test_a_line_with_no_words_names_a_known_voice_and_moves_nothing(vp, phon):
     assert _hear(vp, 'child', 'ball')['voice'] == 'A'
     before = [dict(v) for v in vp._voices[PERSON]]
     got = _hear(vp, 'child', '')
-    # 'heard': the one utterance with words placed under A; this one moves nothing.
-    assert got == {'voice': 'A', 'score': 1.0, 'new': False, 'heard': 1}
+    assert got == {'voice': 'A', 'score': 1.0, 'new': False}
     assert vp._voices[PERSON] == before              # no averaging, no clock
     assert 'voice A: "" [m a m a]' in vp.voice_window(PERSON, phones=True)
 

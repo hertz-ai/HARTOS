@@ -146,36 +146,6 @@ def _recent_turns(user_id, prompt_id) -> List[Tuple[str, str, Optional[float]]]:
             pass
 
 
-def context_hint(user_id) -> str:
-    """The conversation an open-mic final belongs to, as Whisper's hint for
-    its decode (design_1201 speaker_turns_live.md S5: "the hint comes from
-    the conversation's context, never a word list"): the question the
-    person's agent still waits on, the agent's name, then the last lines of
-    its chat with the person, newest first.  faster-whisper keeps the first
-    223 tokens of a hint (max_length // 2 - 1), so what it drops of a long
-    one is the oldest.  The agent is the one the person's own latest turn
-    was with (phonetic_tool.current_turn); with no such turn on record in
-    the session window there is no conversation to give, and nothing is
-    read.  Overheard lines are not the conversation.  '' when there is none
-    to give.  Never raises: a hint, never a gate."""
-    try:
-        from integrations.service_tools.phonetic_tool import current_turn
-        turn = str(current_turn(user_id) or '')
-        if '_' not in turn:
-            return ''
-        prompt_id = turn.rsplit('_', 1)[1]
-        lines = [text.strip() for role, text, _at in reversed(_recent_turns(user_id, prompt_id))
-                 if role != HEARD_ROLE and text.strip()]
-        question = (open_question(user_id, prompt_id) or '').strip()
-        if not lines and not question:
-            return ''
-        return ' '.join(([question] if question else [])
-                        + [_agent_name(prompt_id) or ASSISTANT_NAME] + lines)
-    except Exception:  # noqa: BLE001
-        logger.warning('context hint: the conversation was not read', exc_info=True)
-        return ''
-
-
 def _voice_hint(user_id) -> str:
     """Which voice said what on this person's device lately (integrations
     .audio.voiceprint.voice_window, the window the REUSE turn already reads),

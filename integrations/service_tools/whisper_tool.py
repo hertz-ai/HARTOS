@@ -669,12 +669,12 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     'client', 'flush', 'upload').  A stream final (STREAM_FINAL_KINDS) is
     answered with the words the model kept and their times (KEPT_WORDS).
 
-    ``hint``: an open-mic final's conversation (design_1201 S5,
-    addressee.context_hint), given as ``hotwords``, the form the 12-01
-    ablation's hint arm used (codemix_1201/pipeline_ablation.py).
-    faster-whisper keeps at most 223 of its tokens (max_length // 2 - 1) and
-    no max_new_tokens is set, so the prompt and the answer stay within
-    Whisper's 448.
+    ``hint``: given as ``hotwords``, the form the 12-01 ablation's hint arm
+    used (codemix_1201/pipeline_ablation.py).  faster-whisper keeps at most
+    223 of its tokens (max_length // 2 - 1) and no max_new_tokens is set, so
+    the prompt and the answer stay within Whisper's 448.  Nothing passes one
+    yet: a chat hint rewrote words (rv_1ab3 F1), so a hint waits for its own
+    bench (design_1201 S5).
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -2143,16 +2143,18 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
 
     ``lane``: that open mic's _SpeechLabels, given with ``heard``.  For a
     mic final (design_1201 speaker_turns_live.md):
-      * S5: when its labels heard a person speak in it, the decode gets the
-        conversation as a hint (addressee.context_hint).  No speech, no hint,
-        so noise is never written as the conversation.  The phones are
-        never hinted: they hear the audio alone (voiceprint.hear).
+      * No hint goes to the decode (rv_1ab3 F1: a chat hint rewrote one-word
+        answers, "ball" as "No. All.", and wrote the agent's own line in as
+        the person's words).  A hint waits for its own bench (design S5);
+        the way to the decoder is kept for it (_transcribe_final's
+        ``hint``).  The phones are never hinted: they hear the audio alone.
       * S4: after the ONE decode, the final waits for who spoke when in it
         (_SpeechLabels.diarize, at most DIARIZE_TIMEOUT_S), and with two or
         more voices ONE final carries the words grouped by voice, the
-        persona's first (_grouped_final).  Each voice's own audio is heard
-        for the voice window, and the phones a speech agent wants are worked
-        out per voice there.  No answer, or one voice: today's final.
+        voices in the order they first spoke (_grouped_final).  Each
+        voice's own audio is heard for the voice window, and the phones a
+        speech agent wants are worked out per voice there.  No answer, or
+        one voice: today's final.
     """
     import asyncio
     import functools
@@ -2160,18 +2162,12 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     pcm = audio_buffer.getvalue()
     bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
-    hint = None
-    if (lane is not None and heard is not None and user_id and not call_id
-            and start_s is not None
-            and any(e > start_s and s < start_s + len(pcm) / bytes_per_s
-                    for s, e in heard.spans)):
-        hint = await loop.run_in_executor(None, _context_hint, user_id) or None
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
     text, lang, kept = await loop.run_in_executor(None, functools.partial(
-        _transcribe_final, audio_buffer, language=stt_lang, kind=kind, hint=hint))
+        _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
     # heard, never where the bytes ran out: the words and audio before the
@@ -2281,18 +2277,6 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     return bool(text)
 
 
-def _context_hint(user_id) -> str:
-    """addressee.context_hint, imported and read on a thread: the import
-    reaches the chat store's models, which the event loop must not wait for.
-    '' on any failure (a hint, never a gate)."""
-    try:
-        from integrations.audio.addressee import context_hint
-        return context_hint(user_id)
-    except Exception:
-        logger.warning('STT stream: the conversation hint was not read', exc_info=True)
-        return ''
-
-
 def _phones_wanted(user_id) -> bool:
     """phonetic_tool.phones_wanted for this stream's person: a failure means
     no phones, never a failed final."""
@@ -2370,26 +2354,23 @@ def _grouped_final(named) -> Optional[str]:
     from _sources_of, each word [start_s, end_s, text].  A voice is named by
     voiceprint's letter; one it could not place is '?', and its words stay
     (no decoded word is dropped).  Two labels voiceprint calls the same voice
-    are one group.  Each group's words are in time order.  The persona comes
-    first: the voice this device has heard most (voiceprint's 'heard'), then
-    the rest in the order they first spoke."""
+    are one group.  Each group's words are in time order, and the groups are
+    in the order the voices first spoke in the utterance, as a transcript
+    reads.  No voice is picked as the persona: CAM++ gives each separated
+    voice its persona tag (owner 11-30; task #210, not built yet), and no
+    "signed-in", "first" or "most-heard" voice rule stands in for it."""
     groups = {}
     for told, words in named:
         if not words:
             continue        # a voice with no words was heard, but has nothing to show
-        letter = (told or {}).get('voice') or '?'
-        group = groups.setdefault(letter, {'heard': 0, 'words': []})
-        group['heard'] = max(group['heard'], (told or {}).get('heard') or 0)
-        group['words'] += words
+        groups.setdefault((told or {}).get('voice') or '?', []).extend(words)
     if len(groups) < 2:
         return None
-    for group in groups.values():
-        group['words'].sort(key=lambda w: float(w[0]))
-    order = sorted(groups, key=lambda k: float(groups[k]['words'][0][0]))
-    persona = max(order, key=lambda k: groups[k]['heard'])
-    order.remove(persona)
-    return '\n'.join('voice %s: %s' % (k, ''.join(str(w[2]) for w in groups[k]['words']).strip())
-                     for k in [persona] + order)
+    for words in groups.values():
+        words.sort(key=lambda w: float(w[0]))
+    order = sorted(groups, key=lambda k: float(groups[k][0][0]))
+    return '\n'.join('voice %s: %s' % (k, ''.join(str(w[2]) for w in groups[k]).strip())
+                     for k in order)
 
 
 def _ws_path(websocket) -> str:
@@ -3486,8 +3467,9 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
 
     Returns (text, language) tuple.  ``language`` is an optional forced
     language code (from the stream's {type:config} message); None lets
-    faster-whisper auto-detect per utterance.  ``hint``: an open-mic
-    final's conversation (_emit_final), for faster-whisper's decode.
+    faster-whisper auto-detect per utterance.  ``hint``: words for
+    faster-whisper's decode (_faster_whisper_transcribe); nothing passes one
+    yet.
 
     With ``keep_buffer`` False (the final path) the caller's buffer is
     EMPTIED before the decode, so a caller that also needs the utterance's

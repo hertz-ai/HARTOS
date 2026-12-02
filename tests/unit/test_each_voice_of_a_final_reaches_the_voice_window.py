@@ -208,7 +208,8 @@ def _window_lines():
 
 #: Today's final for _two_voices(): the decode's words as Whisper wrote them.
 TODAY = 'hello there good morning'
-#: S4: the same words in ONE final, grouped by voice, the persona's first.
+#: S4: the same words in ONE final, grouped by voice, in the order the voices
+#: first spoke.
 GROUPED = 'voice A: hello there\nvoice B: good morning'
 
 
@@ -311,17 +312,22 @@ class _Shaped(Diarizer):
 
 class TheFinalCarriesEachVoice(unittest.TestCase):
     """design_1201 S4: ONE decode and ONE final, its words grouped by voice
-    in time order, the persona's voice first; no decoded word dropped."""
+    in time order, the voices in the order they first spoke; no decoded
+    word dropped."""
 
-    def test_the_persona_is_first_even_when_it_speaks_second(self):
-        """design test 3.  The persona is the voice this device has heard
-        most (voiceprint): here the second speaker, heard twice before.  RED
-        at 18358f01d: the final was the words ungrouped, in time order."""
+    def test_the_voices_are_in_the_order_they_first_spoke(self):
+        """design test 3, ordered as a transcript is: by when each voice
+        first spoke in the utterance, whatever voiceprint heard before.  The
+        second speaker here was heard twice earlier, so it is voice A; it
+        still comes second.  No rule picks a persona (owner 11-30: CAM++
+        gives each voice its persona tag, task #210, not built; no
+        "signed-in", "first" or "most-heard" voice).  RED at 1ab3dff12:
+        the voice heard most came first."""
         def _heard_before():
             for _ in range(2):
                 voiceprint.hear(PERSON, _audio(1.0, OTHER), 'hi')
         socket, _f, _i, _h, _l = _open_mic(self, _two_voices(), Diarizer(), before=_heard_before)
-        self.assertEqual(socket.finals(), ['voice A: good morning\nvoice B: hello there'])
+        self.assertEqual(socket.finals(), ['voice B: hello there\nvoice A: good morning'])
 
     def test_a_word_before_the_first_or_after_the_last_label_is_kept(self):
         """design test 3b: no decoded word is lost; one under no label takes

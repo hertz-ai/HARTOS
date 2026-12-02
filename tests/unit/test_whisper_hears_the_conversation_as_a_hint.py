@@ -1,33 +1,28 @@
-"""Whisper gets the conversation as a hint, only when the speech labels heard
-a person speak (design_1201 speaker_turns_live.md, S5).
+"""No hint reaches Whisper from an open-mic final (rv_1ab3 F1 of 1ab3dff12),
+while the hint's way to the decoder stays in place, unused.
 
-Owner 12-01: the hinted words say what the speaker meant, the phones say
-what they actually said, and their delta is what a speech-therapy or
-language-learning agent works on; for other agents the hint is a value add
-"as long as the hint does not correct the response aggressively".
+1ab3dff12 gave each open-mic final with speech the conversation (the open
+question, the agent's name, its last chat lines) as faster-whisper's
+``hotwords``.  The review ran the real _faster_whisper_transcribe on the
+room clips: no hint 10/10 right; with a 200-token chat hint "ball" became
+"No. All.", "apple" "Yes, I do. Apple.", "Zoey" "Zoe", and the agent's own
+chat line was written in as the child's words.  Owner 12-01: a hint only "as
+long as the hint does not correct the response aggressively".  The 12-01
+ablation's winning hint was a word list, not chat lines; a hint from the
+conversation waits for its own bench (design_1201 S5: both forms, turns that
+follow and change the subject, other-word clips, noise).
 
-- The hint is the conversation's context, through the readers
-  integrations/audio/addressee.py already has: the open question, the
-  agent's name, the last turns of the agent's chat with the person.
-- Its form is the one the 12-01 ablation's hint arm used
-  (D:\\claude_scratch\\66e67cad\\codemix_1201\\pipeline_ablation.py): faster-
-  whisper's ``hotwords``.  faster-whisper keeps at most 223 of its tokens
-  (max_length // 2 - 1) and no max_new_tokens is set, so the prompt and the
-  answer stay within Whisper's 448.
-- No hint when the labels found no speech in the utterance, so noise is
-  never written as the hint.  The phones are never hinted.
-- Which agent the person talks to: the person's own latest turn, the one
-  record the phones already keep (phonetic_tool.want_phones), now with its
-  user_prompt (current_turn).
-
-Through the real stream handler, the real labels lane and the real
-addressee.context_hint; stood in for at the seams the stream tests use: the
-label op (speech_in), Whisper (_transcribe_buffer), the chat rows and open
-question readers, and the phonetic model.
+So, through the real stream handler and the real _transcribe_buffer, with
+the decode worker (_stt_call) stood in for: whatever the chat holds, the
+decode request carries no hint, and the phones get none either.  The
+decoder side (a given hint goes to faster-whisper as ``hotwords``, never
+initial_prompt or max_new_tokens) is pinned as the path a benched hint
+would use.
 """
 import os
 import sys
 import unittest
+import wave
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -41,56 +36,53 @@ from tests.unit.test_the_open_mic_keeps_what_the_labels_call_speech import (  # 
     _labeller, _loud, _Mic)
 
 PERSON = 'u-s5'
-AGENT = '77'
 DOG = 'Tell me about your dog'
 
 
-def _whisper(decodes, said=None):
-    """A stand-in decode that records each decode's kind and hint: words
-    where a voice is, two of them over its loud samples (or ``said``)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final', hint=None):
-        data = buf.getvalue()
+def _worker(requests, said=None):
+    """The STT worker as _stt_call reaches it: records each request and
+    answers like the model, words where a voice is (two of them over its
+    loud samples, or ``said``) with their times for a final, and the quiet
+    after them for an interim."""
+    def _call(req):
+        requests.append(dict(req))
+        with wave.open(req['audio_path'], 'rb') as w:
+            data = w.readframes(w.getnframes())
         loud = _loud(data)
-        decodes.append(('interim' if keep_buffer else kind, hint))
         if not loud.size:
-            wt._decode_timing.quiet_s = None
-            wt._decode_timing.kept_words = None
-            return ('', 'en')
+            return {'text': '', 'language': 'en'}
         s, e = loud[0] / RATE, (loud[-1] + 1) / RATE
-        if keep_buffer:
-            wt._decode_timing.quiet_s = len(data) / 2.0 / RATE - e
-            return ('hel', 'en')
+        if req.get('closed') is False:
+            return {'text': 'hel', 'language': 'en',
+                    wt.QUIET_AFTER_WORDS: len(data) / 2.0 / RATE - e}
         text = said or 'hello there'
         first, rest = text.split(' ', 1)
         mid = (s + e) / 2
-        wt._decode_timing.kept_words = [[round(s, 2), round(mid, 2), ' ' + first],
-                                        [round(mid, 2), round(e, 2), ' ' + rest]]
-        return (text, 'en')
-    return _transcribe
+        return {'text': text, 'language': 'en',
+                wt.KEPT_WORDS: [[round(s, 2), round(mid, 2), ' ' + first],
+                                [round(mid, 2), round(e, 2), ' ' + rest]]}
+    return _call
 
 
 def _mic(test, messages, rows=(), question=None, labels=None, said=None, phones=None):
-    """The real handler on an open mic for PERSON, whose latest turn was with
-    agent AGENT.  ``rows``: that chat's last turns; ``question``: its open
-    question.  Returns (socket, decodes)."""
-    decodes = []
+    """The real handler on an open mic for PERSON, whose chat holds ``rows``
+    (and an open ``question``).  Returns (socket, the worker's requests)."""
+    requests = []
+    # The person's latest turn was with agent 77, as 1ab3dff12's hint read it
+    # (want_phones' user_prompt, deleted by rv_1ab3 F3): set where it exists,
+    # so the hint 1ab3dff12 built would have been built here.
     try:
-        phonetic_tool.want_phones(PERSON, False, user_prompt=f'{PERSON}_{AGENT}')
-    except TypeError:       # before S5 the record kept no user_prompt
-        phonetic_tool.want_phones(PERSON, False)
+        phonetic_tool.want_phones(PERSON, False, user_prompt=f'{PERSON}_77')
+    except TypeError:
+        pass
     test.addCleanup(phonetic_tool.want_phones, PERSON, False)
     socket = _Mic(messages, path='/?user_id=%s' % PERSON)
-    asked = []
-
-    def _rows(user_id, prompt_id):
-        asked.append((user_id, prompt_id))
-        return list(rows)
     with mock.patch.object(speaker_turns, 'labels_ready', lambda: True), \
             mock.patch.object(speaker_turns, 'speech_in', labels or _labeller()), \
             mock.patch.object(speaker_turns, 'diarize', lambda pcm: None, create=True), \
-            mock.patch.object(wt, '_transcribe_buffer', _whisper(decodes, said)), \
+            mock.patch.object(wt, '_stt_call', _worker(requests, said)), \
             mock.patch.object(wt, '_maybe_ingest_audio_sensor', lambda *a: None), \
-            mock.patch.object(addressee, '_recent_turns', _rows), \
+            mock.patch.object(addressee, '_recent_turns', lambda user_id, prompt_id: list(rows)), \
             mock.patch.object(addressee, 'open_question', lambda user_id, prompt_id: question), \
             mock.patch.object(addressee, '_agent_name', lambda prompt_id: 'Buddy'), \
             mock.patch.object(voiceprint, 'ready', lambda: False), \
@@ -99,84 +91,70 @@ def _mic(test, messages, rows=(), question=None, labels=None, said=None, phones=
                               lambda *a, **k: phones.append((a, k)) or '' if phones is not None
                               else ''):
         _serve(socket)
-    test.asked = asked
-    return socket, decodes
+    return socket, requests
 
 
 def _one_voice():
     return [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM)]
 
 
-def _final_hints(decodes):
-    return [hint for kind, hint in decodes if kind != 'interim']
+def _finals(requests):
+    return [r for r in requests if r.get('closed') not in (False, None)]
 
 
-class NoSpeechNoHint(unittest.TestCase):
+class NoHintReachesTheDecoder(unittest.TestCase):
 
-    def test_a_final_the_labels_heard_nobody_in_is_decoded_once_unhinted(self):
-        """design test 1: no segments, so no hint, the same text as today."""
+    def test_after_the_agents_line_the_final_is_decoded_unhinted(self):
+        """rv_1ab3 F1.  RED at 1ab3dff12: the final's request carried the
+        chat ("Buddy Tell me about your dog I have a dog")."""
+        socket, requests = _mic(self, _one_voice(), rows=[
+            ('user', 'I have a dog', None), ('assistant', DOG, None)])
+        self.assertEqual(len(_finals(requests)), 1, requests)
+        self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
+        self.assertEqual(socket.finals(), ['hello there'])
+
+    def test_an_open_question_is_not_a_hint_either(self):
+        """RED at 1ab3dff12: "Say ball" was the hint's first words."""
+        _s, requests = _mic(self, _one_voice(), rows=[('assistant', 'Say ball', None)],
+                            question='Say ball')
+        self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
+
+    def test_a_change_of_subject_reaches_the_decoder_unhinted(self):
+        """design test 2b at the decoder's boundary: what the person said is
+        decoded with nothing from the chat in front of it.  RED at
+        1ab3dff12: the dog chat went with "can we play a game"."""
+        socket, requests = _mic(self, _one_voice(), rows=[('assistant', DOG, None)],
+                                said='can we play a game')
+        self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
+        self.assertEqual(socket.finals(), ['can we play a game'])
+
+    def test_a_final_the_labels_heard_nobody_in_is_unhinted(self):
+        """design test 1: no speech, no hint (as before 1ab3dff12)."""
         nobody = _labeller(answer=lambda x, spans: [])
-        socket, decodes = _mic(self, [CONTINUOUS, *_frames(1.5, VOICE), FINAL], rows=[
-            ('assistant', DOG, None)], labels=nobody)
-        self.assertEqual(_final_hints(decodes), [None])
+        socket, requests = _mic(self, [CONTINUOUS, *_frames(1.5, VOICE), FINAL],
+                                rows=[('assistant', DOG, None)], labels=nobody)
+        self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
         self.assertEqual(socket.finals(), ['hello there'])
 
     def test_an_interim_is_never_hinted(self):
-        _s, decodes = _mic(self, _one_voice(), rows=[('assistant', DOG, None)])
-        self.assertTrue([h for k, h in decodes if k == 'interim'])
-        self.assertEqual({h for k, h in decodes if k == 'interim'}, {None})
-
-
-class TheConversationIsTheHint(unittest.TestCase):
-
-    def test_after_the_agents_line_the_decode_gets_that_conversation(self):
-        """design test 2, no question open.  RED at 18358f01d: no decode got
-        a hint (and the record kept no user_prompt)."""
-        socket, decodes = _mic(self, _one_voice(), rows=[
-            ('user', 'I have a dog', None), ('assistant', DOG, None)])
-        hints = [h for h in _final_hints(decodes) if h]
-        self.assertEqual(len(hints), 1, decodes)
-        self.assertIn(DOG, hints[0])
-        self.assertIn('I have a dog', hints[0])
-        self.assertIn('Buddy', hints[0])
-        self.assertIn((PERSON, AGENT), self.asked, 'not the chat of the agent the person talks to')
-        self.assertEqual(socket.finals(), ['hello there'])
-
-    def test_an_open_question_is_in_the_hint(self):
-        """design test 2, with an open question."""
-        _s, decodes = _mic(self, _one_voice(), rows=[('assistant', 'Say ball', None)],
-                           question='Say ball')
-        hints = [h for h in _final_hints(decodes) if h]
-        self.assertEqual(len(hints), 1)
-        self.assertTrue(hints[0].startswith('Say ball'), hints[0])
+        _s, requests = _mic(self, _one_voice(), rows=[('assistant', DOG, None)])
+        interims = [r for r in requests if r.get('closed') is False]
+        self.assertTrue(interims)
+        self.assertEqual({r.get('hint') for r in interims}, {None})
 
     def test_the_phones_get_no_hint(self):
-        """design test 2: the phones stay the record of what was said."""
+        """Owner 12-01: the phones stay the record of what was said; the
+        phonetic model gets the person and the audio, nothing more."""
         phones = []
-        _s, decodes = _mic(self, _one_voice(), rows=[('assistant', DOG, None)], phones=phones)
-        self.assertTrue([h for h in _final_hints(decodes) if h], 'no hint was set for this final')
+        _mic(self, _one_voice(), rows=[('assistant', DOG, None)], phones=phones)
         self.assertEqual(len(phones), 1, 'the phonetic model was not asked')
         args, kwargs = phones[0]
-        self.assertEqual((args[0], kwargs), (PERSON, {}), 'the phonetic decode got a hint')
-        self.assertEqual(len(args), 2, 'the phonetic model got more than the person and the audio')
-
-    def test_a_turn_that_changes_the_subject_is_decoded_as_said(self):
-        """design test 2b: nothing pulls the words toward the context; the
-        final is what the decode wrote.  (Whether Whisper itself is pulled is
-        the 12-01 bench's question, not re-run here.)"""
-        socket, decodes = _mic(self, _one_voice(), rows=[('assistant', DOG, None)],
-                               said='can we play a game')
-        self.assertTrue([h for h in _final_hints(decodes) if h])
-        self.assertEqual(socket.finals(), ['can we play a game'])
-
-    def test_no_conversation_is_no_hint(self):
-        _s, decodes = _mic(self, _one_voice(), rows=[])
-        self.assertEqual(set(_final_hints(decodes)), {None})
+        self.assertEqual((args[0], kwargs, len(args)), (PERSON, {}, 2))
 
 
-class TheHintReachesWhisperAsHotwords(unittest.TestCase):
-    """The decode path carries the hint to faster-whisper as ``hotwords``,
-    the ablation's hint form, and sets no max_new_tokens."""
+class AGivenHintReachesWhisperAsHotwords(unittest.TestCase):
+    """The way a benched hint would take, unused by the stream until then:
+    faster-whisper's ``hotwords``, never initial_prompt, no max_new_tokens."""
 
     def _kwargs(self, hint):
         seen = {}
@@ -192,7 +170,6 @@ class TheHintReachesWhisperAsHotwords(unittest.TestCase):
         return seen
 
     def test_a_hint_is_hotwords_and_nothing_else(self):
-        """RED at 18358f01d: no hint parameter."""
         kwargs = self._kwargs(DOG)
         self.assertEqual(kwargs.get('hotwords'), DOG)
         self.assertNotIn('initial_prompt', kwargs)
@@ -201,9 +178,7 @@ class TheHintReachesWhisperAsHotwords(unittest.TestCase):
     def test_no_hint_is_todays_decode(self):
         self.assertNotIn('hotwords', self._kwargs(None))
 
-    def test_the_stream_buffer_carries_it_to_the_worker(self):
-        """_transcribe_buffer -> _stt_call -> the worker's _synthesize ->
-        _transcribe_impl -> _run_engine_chain."""
+    def test_the_stream_buffer_carries_a_given_hint_to_the_worker(self):
         import io
         sent, chained = [], []
         with mock.patch.object(wt, '_stt_call',
@@ -215,21 +190,6 @@ class TheHintReachesWhisperAsHotwords(unittest.TestCase):
                                chained.append(hint) or '{"text": ""}'):
             wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'x', 'hint': DOG})
         self.assertEqual(chained, [DOG])
-
-
-class OneRecordOfThePersonsAgent(unittest.TestCase):
-
-    def test_the_phones_record_keeps_the_turn_and_its_agent(self):
-        """design S5: "the person's current agent turn", read by the phones
-        and the hint from one record."""
-        with mock.patch.object(phonetic_tool, '_wanted', {}):
-            phonetic_tool.want_phones('p1', False, user_prompt='p1_9')
-            self.assertEqual(phonetic_tool.current_turn('p1'), 'p1_9')
-            self.assertFalse(phonetic_tool._is_wanted('p1'))
-            phonetic_tool.want_phones('p1', True, user_prompt='p1_10')
-            self.assertEqual(phonetic_tool.current_turn('p1'), 'p1_10')
-            self.assertTrue(phonetic_tool._is_wanted('p1'))
-            self.assertIsNone(phonetic_tool.current_turn('nobody'))
 
 
 if __name__ == '__main__':
