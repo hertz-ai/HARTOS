@@ -1102,6 +1102,32 @@ class ModelCatalog:
         """Get a model by ID."""
         return self._entries.get(model_id)
 
+    def update_seeded(self, model_id: str, **definition) -> bool:
+        """Bring a saved row a populator owns up to the definition its code
+        gives today, and claim it for this populate run (already_registered).
+        False when no row is saved: the caller registers one.
+
+        UPDATE, do not skip: "add if absent" pins the first definition ever
+        written, so a corrected file name, a bumped min_build or a new ranking
+        never reached a box that had saved the old row (the STT rows stayed at
+        priority 50 and build #20 decoded with medium).  What the owner set
+        (enabled / pinned / auto_load, an admin-UI idle_timeout_s) and runtime
+        state (downloaded / loaded) are not in a definition, so they stay.
+
+        What this machine measured is carried: the residency record lives in
+        capabilities, which a definition replaces whole, so every boot erased
+        it (#110, measured).  residency() refuses a record taken against a
+        different weight file, so a re-pointed row cannot use a stale number.
+        The LLM seed and the STT populator both update through here (rv_stt2
+        F2: the STT populator had copied this branch)."""
+        if not self.already_registered(model_id):
+            return False
+        kept = (self._entries[model_id].capabilities or {}).get('residency')
+        if kept:
+            definition['capabilities'] = {
+                **(definition.get('capabilities') or {}), 'residency': kept}
+        return self.override(model_id, persist=False, **definition)
+
     def already_registered(self, model_id: str, placement_tags=()) -> bool:
         """Whether ``model_id`` is in the catalogue -- the question a
         populator asks about an entry it has emitted before.
@@ -1947,26 +1973,10 @@ class ModelCatalog:
                 purposes=list(purposes),
                 tags=['local', 'chat', 'qwen'] + (['vision'] if mmproj else []),
             )
-            if mid in self._entries:
-                # UPDATE, do not skip. A seeded row is owned by this method, so a
-                # corrected definition (a wrong file name, a missing mmproj, a
-                # bumped min_build) has to reach boxes that already persisted the
-                # old one -- "add if absent" silently pins the first version ever
-                # written and makes the catalog uncorrectable. User-owned flags
-                # (enabled / pinned / auto_load) and runtime state (downloaded /
-                # loaded) are NOT in _definition, so they survive untouched.
-                #
-                # Nor does what this machine MEASURED: the residency record
-                # lives in capabilities, which the seed replaces whole, so
-                # every boot erased it (#110, measured). It is carried
-                # forward; residency() already refuses a record taken
-                # against a different weight file, so a re-pointed seed
-                # cannot put a stale number into use.
-                kept = (self._entries[mid].capabilities or {}).get('residency')
-                if kept:
-                    _definition['capabilities'] = {
-                        **_definition['capabilities'], 'residency': kept}
-                self.override(mid, persist=False, **_definition)
+            # A seeded row is owned by this method: a saved one is brought up
+            # to this definition, keeping what the owner set and what the
+            # machine measured (update_seeded).
+            if self.update_seeded(mid, **_definition):
                 continue
             self.register(ModelEntry(id=mid, **_definition), persist=False)
             added += 1

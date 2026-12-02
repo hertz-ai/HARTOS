@@ -136,5 +136,41 @@ class ASavedCatalogGetsTheNewRanking(_Box):
                          (False, True, True, 900))
 
 
+class OneWayUpdatesASavedSeededRow(_Box):
+    """rv_stt2 F2 on 1eebeb009: the STT populator copied the LLM seed's
+    saved-row update (override the row, carry what the machine measured).
+    Both seeds now go through one ModelCatalog method, so a fix to it reaches
+    both (owner 12-02: "zero parallel mechanisms")."""
+
+    LLM = 'llm-qwen3.5-4b'
+
+    def test_both_seeds_update_a_saved_row_through_one_catalog_method(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(_remove, tmp)
+        path = tmp / 'model_catalog.json'
+        old = mc.ModelCatalog(catalog_path=str(path))
+        old._populate_llm_models()
+        wt.populate_stt_catalog(old)
+        self.assertTrue(old.record_residency(SMALL, vram_gb=0.9))
+        self.assertTrue(old.record_residency(self.LLM, vram_gb=3.1))
+
+        catalog = mc.ModelCatalog(catalog_path=str(path))
+        updated = []
+        real = mc.ModelCatalog.update_seeded
+
+        def _seen(cat, model_id, **definition):
+            updated.append(model_id)
+            return real(cat, model_id, **definition)
+
+        with mock.patch.object(mc.ModelCatalog, 'update_seeded', _seen):
+            catalog._populate_llm_models()
+            wt.populate_stt_catalog(catalog)
+        self.assertIn(self.LLM, updated)
+        self.assertIn(SMALL, updated)
+        # What the machine measured survives both seeds.
+        self.assertEqual(catalog.residency(SMALL)['vram_gb'], 0.9)
+        self.assertEqual(catalog.residency(self.LLM)['vram_gb'], 3.1)
+
+
 if __name__ == '__main__':
     unittest.main()

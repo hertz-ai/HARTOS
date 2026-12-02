@@ -1268,18 +1268,10 @@ def populate_stt_catalog(catalog) -> int:
             languages=['multilingual'] if 'multilingual' in tags else ['en'],
             tags=tags,
         )
-        # Asking claims the row for this populate run (an entry no populator
-        # claims is swept as stale; see populate_tts_catalog).
-        if catalog.already_registered(mid):
-            # UPDATE the saved row, as the LLM seed does: "add if absent"
-            # pinned the first ranking ever written (this install's rows were
-            # all priority 50, so build #20 decoded with medium).  The owner's
-            # flags, its idle_timeout_s (an admin-UI edit) and runtime state
-            # are not in the definition; the measured residency is carried.
-            kept = (catalog.get(mid).capabilities or {}).get('residency')
-            if kept:
-                definition['capabilities'] = {**definition['capabilities'], 'residency': kept}
-            catalog.override(mid, persist=False, **definition)
+        # A saved row is brought up to this definition and claimed for this
+        # populate run, the way the LLM seed's rows are (update_seeded): this
+        # install's rows were all priority 50, so build #20 decoded with medium.
+        if catalog.update_seeded(mid, **definition):
             continue
         catalog.register(ModelEntry(id=mid, idle_timeout_s=300, **definition), persist=False)
         added += 1
