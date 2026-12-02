@@ -2792,11 +2792,13 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.debug(f"STT stream: an utterance's end was not sent: {e}")
 
-    def _finalize(buf, kind, carry_into=None, end=None):
+    def _finalize(buf, kind, carry_into=None, end=None, by_labels=True):
         # ``kind``: how the utterance ended ('client': the page ended it;
         # 'pause': the model's words stopped; 'flush': the buffer reached its
         # most), carried to the decode's log line.  ``end``: where ``buf``
         # ends in the connection, in bytes (all received so far by default).
+        # ``by_labels``: False sends the words as Whisper wrote them, for
+        # audio the labels may have missed (the stream's first second).
         nonlocal final_task
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
@@ -2806,7 +2808,7 @@ async def _stt_stream_handler(websocket):
         # The speech labels as they stand when this utterance closes: its
         # words are kept by them (_HeardSpeech).  Its start is taken by
         # _emit_final, after ``before``.
-        heard = labels.snapshot() if labels is not None else None
+        heard = labels.snapshot() if labels is not None and by_labels else None
         end = received if end is None else end
 
         async def _run():
@@ -2988,10 +2990,14 @@ async def _stt_stream_handler(websocket):
                                     # with it.  Kept for this buffer's own
                                     # final, it waited for one a quiet open
                                     # mic never gives (rv_f99d F1: a 0.6 s word
-                                    # at sample 0 was never decoded).
+                                    # at sample 0 was never decoded).  Its words
+                                    # are not kept by the labels: they called
+                                    # this second silent, and it goes to
+                                    # Whisper because they may have missed it
+                                    # (rv_stt2 F1: the keep rule dropped it).
                                     _finalize(io.BytesIO(
                                         audio_buffer.getvalue()[:labels.step - head]), 'pause',
-                                        end=labels.step)
+                                        end=labels.step, by_labels=False)
                                 elif shown['words_for'] == shown['utterance']:
                                     # Words were shown for it: they come off the page.
                                     _drop_utterance()

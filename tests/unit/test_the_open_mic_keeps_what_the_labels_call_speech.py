@@ -86,7 +86,9 @@ def _labeller(windows=None, answer=None):
 def _transcriber(decodes, interim_text=None):
     """A stand-in decode that hears like a model and records every decode as
     (the final's kind or 'interim', its audio): words where a voice is, and
-    how long ago its last word ended."""
+    how long ago its last word ended.  A final's words carry their times, as
+    the worker's do (_transcribe_final), so the speech labels' keep rule
+    hears every final here (rv_stt2 F1: without them it never ran)."""
     def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
         data = buf.getvalue()
         loud = _loud(data)
@@ -97,7 +99,11 @@ def _transcriber(decodes, interim_text=None):
             if interim_text is not None:
                 return (interim_text, 'en')
             return ('hel' if len(loud) else '', 'en')
-        return (SAID if len(loud) else '', 'en')
+        if not len(loud):
+            return ('', 'en')
+        wt._decode_timing.kept_words = [
+            [loud[0] / float(RATE), (loud[-1] + 1) / float(RATE), ' ' + SAID]]
+        return (SAID, 'en')
     return _transcribe
 
 
@@ -267,7 +273,13 @@ class TheFirstSecond(unittest.TestCase):
 class SpeechAtTheStreamsFirstSample(unittest.TestCase):
     """rv_f99d F1, probed on f99df51ef: 0.6 s of voice at sample 0 that the
     labels missed was never decoded (9,600 samples), because the first
-    second waited for a final that a quiet open mic never gives."""
+    second waited for a final that a quiet open mic never gives.
+
+    rv_stt2 F1 on 2e4a4de80: that first second's final then lost its words to
+    the labels' keep rule, which sends only words near labelled speech; the
+    labels called this second silent, so the word Whisper heard in it was
+    dropped.  The first second goes to Whisper because the labels may have
+    missed it, so its final is sent as Whisper wrote it."""
 
     def test_a_word_the_labels_miss_at_sample_zero_is_decoded_as_a_final(self):
         def _misses_the_streams_start(x, spans):
