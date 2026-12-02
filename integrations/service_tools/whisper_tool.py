@@ -637,43 +637,21 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-# ── Anti-hallucination gate: "did a human actually speak, or is this noise?" ──
-# faster-whisper's vad_filter strips silent AUDIO regions before decoding, but a
-# short noise/music burst that VAD mis-reads as speech still decodes to a
-# hallucinated phrase (the classic "さて、さて、もみ" / "Thank you for watching" on
-# near-silence — submitted as a chat message, it makes the model reply in the
-# hallucinated language).  The reliable post-decode signals are the per-segment
-# no_speech_prob (P[this window is non-speech]) and avg_logprob (token
-# confidence).  These are Whisper's OWN thresholds, so the gate matches the
-# model's internal silence definition rather than inventing new numbers.
-NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
-AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
+def _segments_text(texts) -> str:
+    """The text of the segments the model returned, joined: the one join the
+    faster-whisper and openai-whisper paths share.
 
-
-def _filter_speech_text(segments) -> str:
-    """Join only the segments that are real speech; drop silence/noise.
-
-    ``segments`` is an iterable of ``(text, no_speech_prob, avg_logprob)``.
-    Single source for the anti-hallucination gate shared by the faster-whisper
-    and openai-whisper (legacy) transcribe paths — no parallel filter.  A
-    segment is kept only when BOTH signals look like speech; a missing signal
-    (None) is treated as speech so we never over-drop when a backend doesn't
-    report it.
-    """
-    kept = []
-    for text, no_speech_prob, avg_logprob in segments:
-        if _segment_is_speech(no_speech_prob, avg_logprob):
-            kept.append((text or '').strip())
-    return " ".join(t for t in kept if t).strip()
-
-
-def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
-    """The model's own line for one segment: the one test _filter_speech_text
-    keeps text by and the pause is timed by, so a segment the filter drops
-    can never count as the last word said."""
-    nsp = no_speech_prob if no_speech_prob is not None else 0.0
-    alp = avg_logprob if avg_logprob is not None else 0.0
-    return nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
+    Whisper's own decision is the one kept.  It already drops a segment whose
+    no_speech probability is over 0.6 while its average log probability is
+    not over -1.0 (faster-whisper 1.2.1, transcribe.py:1215-1226; openai-whisper
+    the same, both at those defaults).  A line of ours dropped a segment when
+    EITHER held, so all it added was the loss of words Whisper kept with
+    confidence: live on build #20 an interim showed "Mama" and its final
+    (no_speech 0.75, log probability -0.3) went out empty.  Owner 11-29: "our
+    filtering must never lose a word the ASR model would get"; 11-30: "remove
+    all the frigging hand crafted filters".  On an open mic, what decides a
+    word is speech is the speaker-turns labels (_HeardSpeech)."""
+    return " ".join(t.strip() for t in texts if t and t.strip()).strip()
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
@@ -687,9 +665,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     ``closed`` is truthy for a finished utterance and False for a live
     interim; the stream and the upload route pass how it ended ('pause',
-    'client', 'flush', 'upload').  Only the stream's 60 s ceiling final
-    ('flush') is answered differently: its answer carries the kept words
-    (KEPT_WORDS).
+    'client', 'flush', 'upload').  A stream final (STREAM_FINAL_KINDS) is
+    answered with the words the model kept and their times (KEPT_WORDS).
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -738,12 +715,11 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # day it heard no speech in 2 of 20 real room clips at full loudness
     # and 6 of 20 at a tenth ("Hello! Can you hear me?" among them); live,
     # 31 of 34 such utterances kept nothing.  The model hears every window
-    # whole and its own filter (_filter_speech_text, the library's
-    # defaults) says what is speech.
+    # whole and its own decision says what is speech (_segments_text).
     source = audio_path
 
-    # The words of the segments the model kept, with their times: the stream
-    # cuts a 60 s buffer in the longest quiet between them (KEPT_WORDS).
+    # The words of the segments the model returned, with their times: a
+    # stream final's (KEPT_WORDS).
     kept_words = []
 
     def _decode(model):
@@ -755,12 +731,9 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             for seg in segments:
                 words = getattr(seg, 'words', None) or ()
                 end = words[-1].end if words else getattr(seg, 'end', None)
-                nsp = getattr(seg, 'no_speech_prob', None)
-                alp = getattr(seg, 'avg_logprob', None)
-                # Only a segment the model's filter keeps is a word said: a
-                # dropped "Thank you." after a kept "hello" read 0.5 s of
-                # quiet where there were 5.0 (review rv_36c0, F5).
-                kept = bool((seg.text or '').strip()) and _segment_is_speech(nsp, alp)
+                # Every segment with text is a word said: the pause is timed
+                # from the last one, as the text keeps it.
+                kept = bool((seg.text or '').strip())
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -770,13 +743,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                             kept_words.append([round(float(w_start), 2),
                                                round(float(w_end), 2),
                                                getattr(w, 'word', '') or ''])
-                yield (seg.text, nsp, alp)
+                yield seg.text
 
-        # Speech-only join: drop silence/noise hallucinations via the shared
-        # no_speech_prob/avg_logprob gate (vad_filter alone still lets a short
-        # noise burst decode to a hallucinated phrase).  Consumed HERE: the
-        # encode runs while the segments iterate.
-        text = _filter_speech_text(_counted())
+        # Consumed HERE: the encode runs while the segments iterate.
+        text = _segments_text(_counted())
         return text, info, (last_word_end[0] if text else None)
 
     try:
@@ -790,17 +760,18 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     _record_whisper_success()
     out = {
         "text": text,
-        # Nothing survived the speech gate → the window was noise/silence.
-        # Report 'unknown', not the language Whisper hallucinated from the
-        # noise (fixes wrong-language replies to non-speech audio).
+        # The model kept no words: report 'unknown', not the language it
+        # detected in a window with nothing said.
         "language": (info.language if (text and info.language) else "unknown"),
     }
     quiet = _quiet_after_last_word(word_end, getattr(info, 'duration', None))
     if quiet is not None:
         out[QUIET_AFTER_WORDS] = quiet
-    # The stream's ceiling final only (rv_85b8 N2): every other caller, the
-    # agents' whisper tool among them, hands the whole answer on.
-    if text and kept_words and closed == 'flush':
+    # A stream final only: the ceiling cuts in the longest quiet between them,
+    # and every final keeps the words its speech labels call speech
+    # (_emit_final).  Every other caller, the agents' whisper tool among them,
+    # hands the whole answer on, so it gets none (rv_85b8 N2).
+    if text and kept_words and closed in STREAM_FINAL_KINDS:
         out[KEPT_WORDS] = list(kept_words)
     return json.dumps(out)
 
@@ -818,8 +789,13 @@ QUIET_AFTER_WORDS = 'quiet_after_words_s'
 #: reached its 60 s ceiling in the longest quiet between them
 #: (_cut_at_longest_quiet), so the ceiling never splits a word or a sentence
 #: the pause would have ended (owner 2026-11-30: "we have auto pause based on
-#: pause duration").
+#: pause duration"); and a final keeps the ones its speech labels call speech
+#: (_HeardSpeech).
 KEPT_WORDS = 'kept_words'
+#: How a stream's utterance ended, as the stream names its finals: the page
+#: ended it, its pause ended it, or its 60 s ceiling did.  Only these finals
+#: are answered with KEPT_WORDS.
+STREAM_FINAL_KINDS = ('client', 'pause', 'flush')
 
 
 def _cut_at_longest_quiet(words, duration_s, not_before_s=0.0):
@@ -1170,15 +1146,12 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if language:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        # Same speech-only gate as the faster-whisper path (shared helper).
-        # openai-whisper exposes per-segment no_speech_prob/avg_logprob in
-        # result['segments']; if segments are absent, fall back to raw text.
+        # The segments the model returned, joined as the faster-whisper path
+        # joins them (its own no-speech decision already applied); with no
+        # segments, its raw text.
         segs = result.get("segments") or []
         if segs:
-            text = _filter_speech_text(
-                (s.get("text", ""), s.get("no_speech_prob"), s.get("avg_logprob"))
-                for s in segs
-            )
+            text = _segments_text(s.get("text", "") for s in segs)
         else:
             text = (result.get("text") or "").strip()
         return json.dumps({
@@ -2104,7 +2077,8 @@ def _cut_head(buf, nbytes: int) -> None:
 
 
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
-                      kind: str = 'final', carry_into=None) -> bool:
+                      kind: str = 'final', carry_into=None, heard=None,
+                      end: Optional[int] = None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 30s
@@ -2125,11 +2099,19 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     called the ingest directly with audio and stayed green.  Guarded by
     test_whisper_stream_call_id.FinalizeFeedsTheLearnerTheUtteranceTest,
     which pins the learner's bytes equal to the WAV the STT worker read.
+
+    ``heard``: an open mic's speech labels for this final, snapshotted when
+    it closed (_HeardSpeech), and ``end``: where its audio ends in the
+    connection, in bytes.  The final keeps the words they place in or near
+    labelled speech.  Its start is taken here, after the finals before it
+    are done, since a ceiling final may have carried audio in front of it.
     """
     import asyncio
     import functools
     loop = asyncio.get_running_loop()
     pcm = audio_buffer.getvalue()
+    bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
+    start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
@@ -2144,8 +2126,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # and everything below hears only this final's own audio, so each byte
     # is heard once (hartos-91; rv_36c0 F1).  A final with no words before
     # the cut goes on the way any final with no words does.
+    words = kept
     if kind == 'flush' and carry_into is not None and text:
-        bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
         seconds = len(pcm) / bytes_per_s
         carried_before = getattr(audio_buffer, 'carried_bytes', 0) / bytes_per_s
         cut = (_cut_at_longest_quiet(kept, seconds, not_before_s=carried_before)
@@ -2158,10 +2140,21 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             if 0 < carry_from < len(pcm):
                 _carry_in_front(carry_into, pcm[carry_from:])
                 pcm = pcm[:carry_from]
-                text = ''.join(w[2] for w in kept[:cut[1]]).strip()
+                words = kept[:cut[1]]
+                text = ''.join(w[2] for w in words).strip()
                 logger.info("STT final (flush): cut in the longest quiet at "
                             "%.2f s; %d word(s) sent, %.1f s carried to the "
                             "next utterance", cut[0], cut[1], seconds - cut[0])
+    # An open mic's final keeps the words its speech labels place in or near
+    # labelled speech (_HeardSpeech; owner 11-30, "keep only the spkdn").  A
+    # final with no labels, or no word times, is sent as the model wrote it.
+    if heard is not None and words and text and start_s is not None:
+        said = [w for w in words if heard.keeps(start_s + w[0], start_s + w[1])]
+        if len(said) < len(words):
+            logger.info("STT final (%s): %d of %d word(s) lay in audio the speech "
+                        "labels settled as silent, away from labelled speech; not sent",
+                        kind, len(words) - len(said), len(words))
+            text = ''.join(w[2] for w in said).strip()
     if text:
         await websocket.send(json.dumps({
             'text': text, 'language': lang, 'is_final': True,
@@ -2462,6 +2455,40 @@ def _speech_labels_ready() -> bool:
         return False
 
 
+class _HeardSpeech:
+    """What an open mic's speech labels said about a final's audio, taken
+    when the final closed (_SpeechLabels.snapshot): the labelled speech, and
+    the bins enough windows answered (rule 1's count), in connection time.
+
+    A final keeps the words Whisper gave it that lie in labelled speech
+    (owner 2026-11-30: "keep only the spkdn"), with two allowances so no word
+    the model would get is lost (owner 11-29):
+      * an unlabelled word near labelled speech takes the nearest span: within
+        STREAM_PAUSE_SECONDS of one, the reach an utterance has by its own
+        pause rule (it ends only after that much labelled silence), which is
+        also more than Whisper's word times are off;
+      * a word in audio the labels never settled (fewer than ``needed``
+        windows answered over it: the newest seconds, or a labeller that was
+        starting) is kept, as without labels.
+    So a word is dropped only where the labels settled the audio as silent
+    and no labelled speech is near: room Whisper wrote words for."""
+
+    def __init__(self, spans, settled, bin_bytes: int, bps: int):
+        self.spans, self.settled = spans, settled
+        self.bin_bytes, self.bps = bin_bytes, bps
+
+    def keeps(self, start_s: float, end_s: float) -> bool:
+        """The word Whisper timed at [start_s, end_s] (connection seconds)
+        stays in its final."""
+        for s, e in self.spans:
+            if end_s >= s - STREAM_PAUSE_SECONDS and start_s <= e + STREAM_PAUSE_SECONDS:
+                return True
+        first = int(start_s * self.bps) // self.bin_bytes
+        end_byte = -(-(end_s * self.bps) // 1)        # where the word ends, rounded up
+        last = max(first, int(end_byte - 1) // self.bin_bytes)
+        return any(i not in self.settled for i in range(first, last + 1))
+
+
 class _SpeechLabels:
     """Where one open mic's audio holds speech, as the speaker-turns model
     labels it, for the stream handler's label rules (design D10).
@@ -2642,6 +2669,16 @@ class _SpeechLabels:
         future = self._loop.run_in_executor(None, self._turns.speech_in, pcm)
         self.task = (future, utterance, start, end, received)
 
+    def snapshot(self) -> Optional[_HeardSpeech]:
+        """What the labels say about the audio so far, for a final closed now
+        (copies: the stream goes on pruning its own).  None while the
+        once-per-stream check has not said yes, so a stream without labels
+        keeps every word, exactly as before them."""
+        if not self.on():
+            return None
+        settled = frozenset(i for i, n in self.answers.items() if n >= self.needed)
+        return _HeardSpeech(list(self.spans), settled, self.bin, self.bps)
+
     def prune(self, head: int) -> None:
         """Forget what lies before the buffer's start."""
         head_s = head / self.bps
@@ -2755,16 +2792,22 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.debug(f"STT stream: an utterance's end was not sent: {e}")
 
-    def _finalize(buf, kind, carry_into=None):
+    def _finalize(buf, kind, carry_into=None, end=None):
         # ``kind``: how the utterance ended ('client': the page ended it;
         # 'pause': the model's words stopped; 'flush': the buffer reached its
-        # most), carried to the decode's log line.
+        # most), carried to the decode's log line.  ``end``: where ``buf``
+        # ends in the connection, in bytes (all received so far by default).
         nonlocal final_task
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
         utterance = _close_utterance()
+        # The speech labels as they stand when this utterance closes: its
+        # words are kept by them (_HeardSpeech).  Its start is taken by
+        # _emit_final, after ``before``.
+        heard = labels.snapshot() if labels is not None else None
+        end = received if end is None else end
 
         async def _run():
             if before:
@@ -2772,7 +2815,8 @@ async def _stt_stream_handler(websocket):
             sent = False
             try:
                 sent = await _emit_final(websocket, buf, lang_now, call_id,
-                                         user_id, kind=kind, carry_into=carry_into)
+                                         user_id, kind=kind, carry_into=carry_into,
+                                         heard=heard, end=end)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -2946,7 +2990,8 @@ async def _stt_stream_handler(websocket):
                                     # mic never gives (rv_f99d F1: a 0.6 s word
                                     # at sample 0 was never decoded).
                                     _finalize(io.BytesIO(
-                                        audio_buffer.getvalue()[:labels.step - head]), 'pause')
+                                        audio_buffer.getvalue()[:labels.step - head]), 'pause',
+                                        end=labels.step)
                                 elif shown['words_for'] == shown['utterance']:
                                     # Words were shown for it: they come off the page.
                                     _drop_utterance()

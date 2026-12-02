@@ -40,9 +40,16 @@ impossible.
 
 Gates 2 and 3 are gone: their decisions on 2026-11-30 (owner: "remove all the
 frigging hand crafted filters which fails"; they dropped real speech), their
-code on 2026-12-01.  Gate 1, the model's own line, is what stays.
+code on 2026-12-01.  Gate 1 went on 2026-12-02: it dropped a segment when
+EITHER signal failed, while Whisper itself drops one only when BOTH do
+(faster-whisper 1.2.1 transcribe.py:1215-1226, openai-whisper the same, at
+the same defaults) and already has, so it only lost words Whisper kept with
+confidence (build #20: an interim "Mama", then an empty final at no_speech
+0.75, logprob -0.3).  Whisper's own decision is what stays; on an open mic
+the speaker-turns labels decide which words are speech (whisper_tool
+_HeardSpeech, test_a_final_keeps_whispers_words_inside_labelled_speech.py).
 
-Behavioural: real _filter_speech_text / _faster_whisper_transcribe /
+Behavioural: real _segments_text / _faster_whisper_transcribe /
 _legacy_transcribe / _transcribe_impl; mock ONLY the model boundary; assert
 observable text + language.
 
@@ -68,46 +75,50 @@ def _seg(text, no_speech_prob, avg_logprob):
                            avg_logprob=avg_logprob)
 
 
-# ── the pure gate ─────────────────────────────────────────────────────────
-def test_filter_drops_high_no_speech_prob():
-    # A confident-looking hallucination (good logprob) but high no_speech_prob
-    # is still dropped — the "さて、さて、もみ on near-silence" case.
-    assert wt._filter_speech_text([("さて、さて、もみ", 0.92, -0.3)]) == ""
+# ── the join: every segment the model returned ──────────────────────────────
+def test_every_segment_the_model_returned_is_kept_whatever_its_scores():
+    # Whisper returned them, so its own no-speech decision kept them: no
+    # second line of ours drops one ("Mama" at no_speech 0.75 was).
+    assert wt._segments_text(["hello there", " Mama ", "garbled"]) == \
+        "hello there Mama garbled"
 
 
-def test_filter_drops_low_logprob():
-    assert wt._filter_speech_text([("garbled", 0.1, -2.5)]) == ""
+def test_empty_segments_add_nothing():
+    assert wt._segments_text(["", "  ", "hi"]) == "hi"
+    assert wt._segments_text([]) == ""
 
 
-def test_filter_keeps_real_speech():
-    assert wt._filter_speech_text([("hello there", 0.05, -0.4)]) == "hello there"
+def test_no_hand_written_segment_line_is_left():
+    for name in ('_filter_speech_text', '_segment_is_speech', 'NO_SPEECH_PROB_MAX',
+                 'AVG_LOGPROB_MIN'):
+        assert not hasattr(wt, name), name
 
 
-def test_filter_missing_signals_treated_as_speech():
-    # A backend that doesn't report the signals must not be over-dropped.
-    assert wt._filter_speech_text([("hi", None, None)]) == "hi"
-
-
-def test_filter_mixed_keeps_only_speech():
-    text = wt._filter_speech_text([
-        ("real words", 0.10, -0.5),
-        ("ご視聴ありがとう", 0.95, -0.2),   # hallucination on noise
-    ])
-    assert text == "real words"
-
-
-# ── faster-whisper path: noise → empty text + 'unknown' language ───────────
-def test_faster_whisper_noise_returns_empty_unknown():
+# ── faster-whisper path: what the model returned, as it returned it ────────
+def test_faster_whisper_keeps_a_segment_whisper_kept():
     fake_model = SimpleNamespace(transcribe=lambda path, **kw: (
-        [_seg("さて、さて、もみ", 0.93, -0.25)],
-        SimpleNamespace(language="ja", language_probability=0.4),
+        [_seg("Mama", 0.75, -0.3)],
+        SimpleNamespace(language="en", language_probability=0.4),
     ))
     with patch.object(wt, '_whisper_load_breaker', None), \
          patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
          patch.object(wt, '_record_whisper_success'):
         out = json.loads(wt._faster_whisper_transcribe("/tmp/x.wav"))
+    assert out["text"] == "Mama"
+    assert out["language"] == "en"
+
+
+def test_faster_whisper_no_segments_returns_empty_unknown():
+    # Whisper dropped everything (its own both-signals rule): no words, and
+    # NOT the language it detected in a window with nothing said.
+    fake_model = SimpleNamespace(transcribe=lambda path, **kw: (
+        [], SimpleNamespace(language="ja", language_probability=0.4)))
+    with patch.object(wt, '_whisper_load_breaker', None), \
+         patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
+         patch.object(wt, '_record_whisper_success'):
+        out = json.loads(wt._faster_whisper_transcribe("/tmp/x.wav"))
     assert out["text"] == ""
-    assert out["language"] == "unknown"   # NOT 'ja' hallucinated from noise
+    assert out["language"] == "unknown"
 
 
 def test_faster_whisper_speech_returns_text_and_language():
@@ -123,14 +134,24 @@ def test_faster_whisper_speech_returns_text_and_language():
     assert out["language"] == "en"
 
 
-# ── legacy openai-whisper path uses the SAME gate (no parallel filter) ─────
-def test_legacy_noise_returns_empty_unknown():
+# ── legacy openai-whisper path: the SAME join (no parallel rule) ───────────
+def test_legacy_keeps_a_segment_whisper_kept():
     fake_model = SimpleNamespace(transcribe=lambda path, **kw: {
-        "text": "Thank you for watching",
+        "text": "Thank you",
         "language": "en",
-        "segments": [{"text": "Thank you for watching",
+        "segments": [{"text": "Thank you",
                       "no_speech_prob": 0.90, "avg_logprob": -0.3}],
     })
+    with patch.object(wt, '_select_legacy_model', return_value='base'), \
+         patch.object(wt, '_get_whisper_model', return_value=fake_model):
+        out = json.loads(wt._legacy_transcribe("/tmp/x.wav"))
+    assert out["text"] == "Thank you"
+    assert out["language"] == "en"
+
+
+def test_legacy_no_words_returns_empty_unknown():
+    fake_model = SimpleNamespace(transcribe=lambda path, **kw: {
+        "text": "", "language": "ja", "segments": []})
     with patch.object(wt, '_select_legacy_model', return_value='base'), \
          patch.object(wt, '_get_whisper_model', return_value=fake_model):
         out = json.loads(wt._legacy_transcribe("/tmp/x.wav"))
