@@ -285,22 +285,31 @@ class SpeechAtTheStreamsFirstSample(unittest.TestCase):
         self.assertEqual(sum(len(_loud(d)) for d in finals), len(_loud(voice)))
 
     def test_speech_from_sample_zero_past_the_first_second_loses_nothing(self):
-        # Missed where a window starts on the stream's first sample,
-        # labelled from 1.0 s on, by those windows and the ones after.
-        head, tail = _audio(1.0, 2500), _audio(0.5, VOICE)
-
-        def _from_one_second(x, spans):
-            if abs(int(x[0])) == 2500:
-                return [(max(s, 1.0), e) for s, e in spans if e > 1.0]
-            return spans
-
-        decodes = []
-        socket = _serve_labelled(
-            _Mic([CONTINUOUS, *_frames_of(head + tail), *_frames(12.0, ROOM)]),
-            _labeller(answer=_from_one_second), _transcriber(decodes))
+        # rv_e036 N1: speech from the stream's first sample to 1.5 s, which
+        # every window over it starts on.  The library's default reading
+        # misses a run at a window's first sample (on the real model, 5 of
+        # 55 such clips had nothing labelled after 1 s, n1_bench.py 12-02),
+        # so on e036d33b2 the first second went to Whisper on its own and
+        # rule 1 cut the rest.  The second, sensitive reading of the same
+        # answer labels it (0 of 55), so none of it is cut.  (Until 12-02
+        # this test's labels were stubbed on from 1.0 s, and it passed on the
+        # code it was meant to catch: rv_e036 N2.)
+        n = int(1.5 * RATE)
+        idx = np.arange(n)
+        word = ((1000 + idx) * np.where(idx % 2, 1, -1)).astype('<i2').tobytes()
+        socket, decodes = _serve_through_the_label_op(
+            _HearingRuntime(misses_window_start=True),
+            [CONTINUOUS, *_frames_of(word), *_frames(12.0, ROOM)])
+        # Each word sample says where it is (|value| - 1000).
+        heard = set()
+        for kind, data in decodes:
+            if kind != 'interim':
+                x = np.abs(np.frombuffer(data, dtype='<i2').astype(np.int32))
+                heard.update((x[x >= 1000] - 1000).tolist())
+        missing = sorted(set(range(n)) - heard)
+        self.assertEqual(len(missing), 0, 'cut: %d samples, from %.3f s' % (
+            len(missing), missing[0] / RATE if missing else 0))
         self.assertEqual(socket.finals(), [SAID])
-        finals = [d for k, d in decodes if k != 'interim']
-        self.assertEqual(sum(len(_loud(d)) for d in finals), len(_loud(head + tail)))
 
 
 class TheCheckRunsOffTheReadingThread(unittest.TestCase):
@@ -444,11 +453,14 @@ class _HearingRuntime:
     ``pad_s``.  Read with a segmentation config it keeps every run, unpadded
     (``sensitive=False``: it answers the default reading either way).
     ``once``: a short run is labelled by the first window that holds it and by
-    no other."""
+    no other.  ``misses_window_start``: the default reading also drops a run
+    that starts on the window's first sample (the old 10-of-36 miss)."""
 
-    def __init__(self, shortest_s=0.3, pad_s=0.0, sensitive=True, once=False):
+    def __init__(self, shortest_s=0.3, pad_s=0.0, sensitive=True, once=False,
+                 misses_window_start=False):
         self.shortest_s, self.pad_s = shortest_s, pad_s
         self.sensitive, self.once = sensitive, once
+        self.misses_window_start = misses_window_start
         self.windows, self.answers, self.next = {}, {}, 1
         self.short_labelled = False
 
@@ -465,7 +477,7 @@ class _HearingRuntime:
         for s, e in zip(edges[::2] / RATE, edges[1::2] / RATE):
             short = e - s < self.shortest_s
             if not (with_config and self.sensitive):
-                if not short:
+                if not short and not (self.misses_window_start and s == 0):
                     spans.append((max(0.0, s - self.pad_s), min(length, e + self.pad_s)))
             elif not (short and self.once and self.short_labelled):
                 spans.append((s, e))
@@ -490,6 +502,20 @@ class _HearingRuntime:
         return b''
 
 
+def _serve_through_the_label_op(runtime, messages):
+    """The real handler, its labels from the real label op (_label) on a
+    runtime stand-in; only the transport to the worker is left out."""
+    decodes = []
+
+    def _speech_in(pcm):
+        return [tuple(span) for span in speaker_turns._label(pcm)]
+
+    with mock.patch.object(speaker_turns, '_lib', runtime), \
+            mock.patch.object(speaker_turns, '_model', 'model'):
+        socket = _serve_labelled(_Mic(messages), _speech_in, _transcriber(decodes))
+    return socket, decodes
+
+
 class AShortSoundTheDefaultReadingDrops(unittest.TestCase):
     """rv_36c0 F2, probed on f99df51ef with the real model: a lone 0.14 to
     0.16 s "s" or "m" was in no window's default reading, so rule 1 cut it
@@ -497,15 +523,7 @@ class AShortSoundTheDefaultReadingDrops(unittest.TestCase):
     runtime stand-in; only the transport to the worker is left out."""
 
     def _serve(self, runtime, messages):
-        decodes = []
-
-        def _speech_in(pcm):
-            return [tuple(span) for span in speaker_turns._label(pcm)]
-
-        with mock.patch.object(speaker_turns, '_lib', runtime), \
-                mock.patch.object(speaker_turns, '_model', 'model'):
-            socket = _serve_labelled(_Mic(messages), _speech_in, _transcriber(decodes))
-        return socket, decodes
+        return _serve_through_the_label_op(runtime, messages)
 
     def test_a_short_sound_one_window_labels_is_kept_and_decoded_after_a_pause(self):
         sound = _audio(0.15, VOICE)

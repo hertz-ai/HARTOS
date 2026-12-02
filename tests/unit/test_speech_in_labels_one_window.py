@@ -194,6 +194,27 @@ class TheWorkerLabelsOneWindowOnItsOwn(unittest.TestCase):
         self.assertGreater(sensitive[0][5], 0.0)
         self.assertEqual(lib.closed, [77])
 
+    def test_speech_at_the_windows_start_the_default_misses_is_labelled(self):
+        # rv_e036 N1 at the label op: speech from a window's first sample
+        # (the stream's start, or any window that starts on a word) that the
+        # library's default reading misses, as it did for 5 of 55 real clips
+        # (n1_bench.py 12-02).  The sensitive reading of the same answer has
+        # it, and the window's spans do.
+        from tests.unit.test_the_open_mic_keeps_what_the_labels_call_speech import (
+            _HearingRuntime)
+        voice = struct.pack('<2h', 3000, -3000) * int(0.75 * speaker_turns.SAMPLE_RATE)
+        room = struct.pack('<2h', 30, -30) * int(1.25 * speaker_turns.SAMPLE_RATE)
+        runtime = _HearingRuntime(misses_window_start=True)
+        with mock.patch.object(speaker_turns, '_lib', runtime), \
+                mock.patch.object(speaker_turns, '_model', 'model'):
+            out = speaker_turns._synthesize(True, {
+                'op': 'label', 'pcm': base64.b64encode(voice + room).decode('ascii')})
+        readings = dict(((with_config, spans) for (_h, with_config), spans
+                         in runtime.answers.items()))
+        self.assertEqual(readings.get(False), [], 'the default reading should miss it')
+        self.assertEqual(readings.get(True), [(0.0, 1.5)])
+        self.assertEqual(out, {'speech': [[0.0, 1.5]]})
+
     def test_the_stream_route_keeps_the_library_default(self):
         # The 8-speaker route (Stream, turns_in) reads as before.
         lib = _TwoReadingsLib(default=[(1.0, 2.5, 0)], sensitive=[(3.0, 3.15, 1)])
