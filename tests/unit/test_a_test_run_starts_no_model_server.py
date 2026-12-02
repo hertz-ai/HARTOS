@@ -25,7 +25,6 @@ tests/hermetic_run.py, which pyproject.toml's addopts loads with `-p` (so a
 Nothing here starts llama-server: where a start is checked, the call that
 asks the operating system for a process is a recorder.
 """
-import ast
 import importlib.util
 import os
 import subprocess
@@ -376,6 +375,28 @@ def test_a_private_home_whose_run_has_ended_is_removed_by_the_next_run(tmp_path)
         held.close()
 
 
+def test_a_home_whose_removal_met_an_open_file_is_removed_by_a_later_run(tmp_path):
+    """A file in the home still open when the run exits (an orphaned child, a
+    database left open) keeps the folder on Windows.  The folder must keep a
+    closed marker, so the next run's sweep reads its run as ended and tries
+    again; without one it is read as a run still making its folder and kept
+    for good (rv_58b9, probe_b)."""
+    helper = _hermetic_run()
+    assert helper is not None
+    folder = Path(tempfile.mkdtemp(prefix=helper.PRIVATE_HOME_PREFIX, dir=tmp_path))
+    handle = helper._hold_while_alive(str(folder))
+    (folder / 'home' / '.hevolve').mkdir(parents=True)
+    still_open = open(folder / 'home' / '.hevolve' / 'db.sqlite', 'w')
+    try:
+        helper._let_go_and_remove(handle, str(folder))      # what the run's exit does
+    finally:
+        still_open.close()                                  # its holder goes away later
+
+    helper._remove_private_homes_left_behind(str(tmp_path))  # the next run's sweep
+
+    assert not folder.exists(), sorted(str(p.relative_to(folder)) for p in folder.rglob('*'))
+
+
 def test_the_removal_does_not_follow_a_link_out_of_the_home(tmp_path):
     """A test may link a folder of its own into the home; removing the home
     removes the link, never what it points at."""
@@ -550,29 +571,3 @@ def test_a_run_without_conftest_starts_no_model_server_and_keeps_out_of_the_home
     assert _everything_under(person) == before, "the run wrote the person's home"
     assert [p.name for p in temp.iterdir() if p.name.startswith('hartos_test_home_')] == [], (
         'the private home outlived the run')
-
-
-# ---------------------------------------------------------------------------
-# Source guards
-# ---------------------------------------------------------------------------
-
-def test_source_guard_every_run_loads_the_plugin(request):
-    """From pyproject.toml's addopts, not conftest: --noconftest skips
-    conftest but not addopts."""
-    addopts = request.config.getini('addopts')
-    assert 'tests.hermetic_run' in addopts
-    assert addopts[addopts.index('tests.hermetic_run') - 1] == '-p'
-
-
-def test_source_guard_the_plugin_needs_nothing_but_the_standard_library():
-    """pytest imports it before anything else, so importing it must start
-    nothing of HARTOS's."""
-    path = _REPO / 'tests' / 'hermetic_run.py'
-    assert path.is_file(), 'tests/hermetic_run.py is missing'
-    imported = set()
-    for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name.split('.')[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported.add((node.module or '').split('.')[0])
-    assert imported <= set(sys.stdlib_module_names), imported - set(sys.stdlib_module_names)

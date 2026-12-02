@@ -230,6 +230,9 @@ def _run_has_ended(folder) -> bool:
     try:
         if os.name == 'nt':
             os.remove(marker)           # refused while its run holds it open
+            # Back, closed: if the removal that follows meets a file still
+            # open, the folder keeps a marker and the next sweep tries again.
+            open(marker, 'a').close()
         else:
             import fcntl
             with open(marker, 'a') as handle:
@@ -271,7 +274,10 @@ def _remove(folder):
     points at.  Not shutil.rmtree: in this tree's Windows venv it raises
     AttributeError (its shutil.py is newer than the os module frozen into the
     interpreter), so a cleanup through it would leave the home on every run.
-    What cannot go now (a file still open) is left for the next run's sweep."""
+    What cannot go now (a file still open) is left for the next run's sweep,
+    and so is the run's marker with it: without one, that sweep would read
+    the folder as a run still making it and keep it for good."""
+    marker = os.path.join(folder, _ALIVE)
     files, links, folders = [], [], []
     for root, names, filenames in os.walk(folder):
         for name in list(names):
@@ -283,11 +289,19 @@ def _remove(folder):
                 folders.append(path)
         files += [os.path.join(root, name) for name in filenames]
     for path in files:
-        _remove_one(os.remove, path)
+        if path != marker:
+            _remove_one(os.remove, path)
     for path in links:
         _remove_one(os.rmdir if os.name == 'nt' else os.unlink, path)
-    for path in sorted(folders, key=len, reverse=True) + [folder]:
+    for path in sorted(folders, key=len, reverse=True):
         _remove_one(os.rmdir, path)
+    try:
+        left = os.listdir(folder)
+    except OSError:
+        return
+    if left == [_ALIVE]:            # the marker goes last, once nothing else is left
+        _remove_one(os.remove, marker)
+    _remove_one(os.rmdir, folder)
 
 
 def _remove_private_homes_left_behind(temp_dir):
