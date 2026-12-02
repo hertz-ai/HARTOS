@@ -781,7 +781,11 @@ class ModelOrchestrator:
         try:
             from integrations.service_tools.runtime_manager import runtime_tool_manager
             tool_name = entry.id.replace(f'{entry.model_type}-', '')
-            result = runtime_tool_manager.setup_tool(tool_name)
+            # Through the per-tool Future (setup_tool_async), so a setup already running for
+            # this tool (POST /api/tools/<name>/setup, another load) is joined, not raced: a
+            # plain setup_tool beside one spawned a second sidecar that RTM never tracked
+            # (rv_36c0 on 383d1afd1: a face reply + the setup route = 2 face servers).
+            result = runtime_tool_manager.setup_tool_async(tool_name).result()
             return result.get('running', False)
         except Exception as e:
             logger.warning(f"Generic load failed for {entry.id}: {e}")
