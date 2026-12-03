@@ -1189,11 +1189,14 @@ class VisionService:
             bridge = get_world_model_bridge()
             model_id = self._vision_backend.name if self._vision_backend else 'minicpm-v2'
 
-            # 1. Text description (existing path)
+            # 1. Text description (existing path).  The prompt is the app's
+            # own words, so it is never taken in as the person's utterance
+            # (F-cam 12-03; the caption is still recorded).
             bridge.record_interaction(
                 user_id=user_id, prompt_id=f'vision_{channel}',
                 prompt=f'[{channel}] describe what you see',
-                response=description, model_id=model_id)
+                response=description, model_id=model_id,
+                ingest_user_utterance=False)
 
             # 2. Raw frame for visual encoding + autoregressive learning
             # Only when frame bytes available and scene changed (caller already filtered)
