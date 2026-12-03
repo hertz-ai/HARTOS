@@ -50,7 +50,9 @@ def profiles(monkeypatch):
     """No profile and no voice yet; no turn taken; the speaker model loaded
     (its stand-in) and no phones wanted."""
     store = {}
-    monkeypatch.setattr(voiceprint, '_profiles', store)
+    # raising=False: before C9 there is no store, and the tests then show
+    # the voice getting its letter (the red), not a setup error.
+    monkeypatch.setattr(voiceprint, '_profiles', store, raising=False)
     monkeypatch.setattr(voiceprint, '_extractor', object())
     monkeypatch.setattr(voiceprint, '_embed_samples', _embed)
     monkeypatch.setattr(phonetic_tool, '_wanted', {})

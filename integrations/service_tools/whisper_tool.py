@@ -2407,25 +2407,30 @@ def _grouped_final(named) -> Optional[str]:
     today's).
 
     ``named``: [(voiceprint's answer for a voice's audio, its words), ...]
-    from _sources_of, each word [start_s, end_s, text].  A voice is named by
-    voiceprint's letter; one it could not place is '?', and its words stay
-    (no decoded word is dropped).  Two labels voiceprint calls the same voice
-    are one group.  Each group's words are in time order, and the groups are
-    in the order the voices first spoke in the utterance, as a transcript
-    reads.  No voice is picked as the persona: CAM++ gives each separated
-    voice its persona tag (owner 11-30; task #210, not built yet), and no
-    "signed-in", "first" or "most-heard" voice rule stands in for it."""
+    from _sources_of, each word [start_s, end_s, text].  A voice that matched
+    one of the agent's persona profiles is named by the persona ("Child:
+    ball"; C9, identity design 12-03); any other by voiceprint's letter
+    ("voice B: ball"); one it could not place is 'voice ?', and its words
+    stay (no decoded word is dropped).  Two labels voiceprint calls the same
+    voice are one group.  Each group's words are in time order, and the
+    groups are in the order the voices first spoke in the utterance, as a
+    transcript reads.  Only CAM++'s match to a persona profile names a
+    persona (owner 11-30); no "signed-in", "first" or "most-heard" voice
+    rule stands in for it, and the name is a hint, never a gate."""
     groups = {}
     for told, words in named:
         if not words:
             continue        # a voice with no words was heard, but has nothing to show
-        groups.setdefault((told or {}).get('voice') or '?', []).extend(words)
+        told = told or {}
+        tag = (told['voice'] if told.get('persona')
+               else 'voice %s' % (told.get('voice') or '?'))
+        groups.setdefault(tag, []).extend(words)
     if len(groups) < 2:
         return None
     for words in groups.values():
         words.sort(key=lambda w: float(w[0]))
     order = sorted(groups, key=lambda k: float(groups[k][0][0]))
-    return '\n'.join('voice %s: %s' % (k, ''.join(str(w[2]) for w in groups[k]).strip())
+    return '\n'.join('%s: %s' % (k, ''.join(str(w[2]) for w in groups[k]).strip())
                      for k in order)
 
 

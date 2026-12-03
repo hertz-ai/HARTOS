@@ -13,11 +13,13 @@ model used as a tool:
   * ONE place for speaker identity: core.resonance_identifier calls this, and
     the transcribe route calls ResonanceIdentifier (hartos-52's review: no
     second speaker pipeline);
-  * voices are told apart, not named.  Each utterance's voiceprint is matched
-    against the voices this person's device heard in the session ("voice A",
+  * voices are told apart.  Each utterance's voiceprint is matched against
+    the voices this person's device heard in the session ("voice A",
     "voice B"); the window that rides into the agent's turn says which voice
     said what, and the agent works out who voice A is from the conversation
-    (the user's ruling of 19 Nov: the agent understands the context);
+    (the user's ruling of 19 Nov: the agent understands the context).  A
+    voice that matches one of the person's current agent's persona profiles
+    is named by that persona instead ("Child"; C9, identity design 12-03);
   * memory only.  Voiceprints and the window live in this process; nothing but
     the weights is written to disk (owner: session consent covers it, child
     audio retention N days still pending);
@@ -66,6 +68,11 @@ _extractor = None
 _voices: Dict[str, List[dict]] = {}
 _heard: Dict[str, deque] = {}
 _last_seen: Dict[str, float] = {}
+#: One voice profile per (account, agent, persona) (C9, identity design
+#: 12-03): {(person, agent): {persona: {'emb', 'n', 'at'}}}.  Apart from the
+#: letters, so neither the IDLE_S wipe nor the MAX_PERSONS eviction touches
+#: it.  A profile is bound by sight (C11) and kept on the device (C10).
+_profiles: Dict[tuple, Dict[str, dict]] = {}
 
 
 def model_dir() -> Path:
@@ -249,7 +256,10 @@ def hear(person: str, audio_path, words: str = '', voiced=None,
     are heard.
 
     ``agent``: the prompt_id of the agent the person's own latest turn was
-    with (ResonanceIdentifier.hear_voice reads it; S0), or None.  A line with
+    with (ResonanceIdentifier.hear_voice reads it; S0), or None.  With it,
+    the agent's persona profiles (_profiles) are matched first: a voice at
+    or above SAME_VOICE to one is named by the persona, {'voice': 'Child',
+    'persona': True, ...}, and that profile's mean grows (C9).  A line with
     no words that holds labelled speech is heard for a stream with an agent
     even with no sounds: its voice's profile grows from vocal sound with or
     without words (owner 11-30).
@@ -318,6 +328,27 @@ def hear(person: str, audio_path, words: str = '', voiced=None,
             oldest = min(_last_seen, key=_last_seen.get)
             for store in (_voices, _heard, _last_seen):
                 store.pop(oldest, None)
+        if emb and agent:
+            # C9: the agent's persona profiles first.  The best at or above
+            # SAME_VOICE names the voice by its persona and its mean grows as
+            # a letter's does, words or not; no letter is added or moved.
+            profiles = _profiles.get((person, str(agent))) or {}
+            named, named_score = None, -1.0
+            for persona, profile in profiles.items():
+                s = _cosine(emb, profile['emb'])
+                if s > named_score:
+                    named, named_score = persona, s
+            if named is not None and named_score >= SAME_VOICE:
+                profile = profiles[named]
+                n = profile['n']
+                profile['emb'] = [(x * n + y) / (n + 1) for x, y in zip(profile['emb'], emb)]
+                profile['n'] = n + 1
+                profile['at'] = now
+                if spoken or said:
+                    heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+                    heard.append((now, named, round(named_score, 2), words[:200], said, True))
+                return {'voice': named, 'persona': True, 'score': round(named_score, 2),
+                        'new': False}
         voices = _voices.setdefault(person, [])
         best, best_score = None, -1.0
         for v in (voices if emb else ()):
@@ -409,8 +440,11 @@ def voice_window(person: str, phones: bool = False) -> str:
     if (len({row[1] for row in rows}) < 2
             and not (phones and any(row[4] for row in rows))):
         return ''
-    lines = [f"voice {letter}: \"{words}\"" + (f" [{said}]" if phones and said else '')
-             for _at, letter, _score, words, said in rows]
+    # A voice that matched one of the agent's personas is named by it (C9);
+    # its row carries a sixth field.
+    lines = [(who if persona else f"voice {who}") + f": \"{words}\""
+             + (f" [{said}]" if phones and said else '')
+             for _at, who, _score, words, said, *persona in rows]
     header = VOICE_WINDOW_HEADER
     if phones and any(row[4] for row in rows):
         header += '\n' + VOICE_WINDOW_PHONES
