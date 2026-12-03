@@ -1143,6 +1143,16 @@ _PAUSED_FOR_THE_PERSON = (f'{_DEFERRED_PREFIX} paused between steps; a person '
 _HELD_FOR_ANOTHER_TURN = f'{_DEFERRED_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}'
 _WAITING_FOR_THE_PERSON = (f'{_DEFERRED_PREFIX} the current step waits for the '
                            f"person's reply to its question")
+# Why a goal turn that never ran returned nothing, for the goal's person
+# (B2, owner 2026-12-01 D2: a background agent's failure reaches its person
+# in plain words).  The daemon's dispatch-failure pause tells it as "(last:
+# ...)".  Neither is 'deferred:': is_transient_deferral still decides from
+# its own checks whether the turn counts toward the auto-pause.
+_NO_GUARDRAILS = ('the guardrails are not installed on this node, so no goal '
+                  'turn may run')
+_LOCAL_TURN_NOT_STARTED = ("the turn did not start: this computer's model was "
+                           "busy, still loading, in use by a person, or its "
+                           "provider was refusing calls")
 
 
 def _failure_key(goal_id) -> tuple:
@@ -2069,6 +2079,7 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
                                                          holder=holder)
         if not bg_allowed:
             logger.warning(f"Dispatch blocked by budget gate for {goal_type} goal {goal_id}: {bg_reason}")
+            _record_turn_failure(goal_id, f'the budget gate held it: {bg_reason}')
             return None
     except ImportError:
         logger.warning('budget_gate not importable; goal %s dispatched without '
@@ -2137,9 +2148,11 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
             prompt, goal_dict=_guard_goal_dict, user_id=_consent_requester)
         if not allowed:
             logger.warning(f"Dispatch blocked for {goal_type} goal {goal_id}: {reason}")
+            _record_turn_failure(goal_id, f'the guardrails refused it: {reason}')
             return None
     except ImportError:
         logger.error("CRITICAL: hive_guardrails not available — blocking dispatch")
+        _record_turn_failure(goal_id, _NO_GUARDRAILS)
         return None
 
     # AUDIT LOG: record goal dispatch
@@ -2265,6 +2278,7 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
     _status, response = local_chat_dispatch(
         prompt, user_id, prompt_id, daemon_id=goal_id, model_config=model_config)
     if _status == 'deferred':
+        _record_turn_failure(goal_id, _LOCAL_TURN_NOT_STARTED)
         return None
     if _status == 'ok' and response:
         # A turn that ran and failed is not retried on Tier 2 in the same call.
@@ -2274,6 +2288,9 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
     # Circuit breaker: skip HTTP if server recently unresponsive
     if _cb_is_open():
         logger.info(f"Circuit breaker open — skipping Tier-2 HTTP for goal {goal_id}")
+        _record_turn_failure(goal_id, "the turn did not start: this node's own "
+                                      "chat service stopped answering, so it is "
+                                      "rested for a while")
         return None
 
     base_url = _local_dispatch_base_url()  # #71: probe live port, not dead 6777
@@ -2303,9 +2320,12 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
                 passed, reason = GuardrailEnforcer.after_response(response)
                 if not passed:
                     logger.warning(f"Response filtered for goal {goal_id}: {reason}")
+                    _record_turn_failure(
+                        goal_id, f'the guardrails withheld the answer: {reason}')
                     return None
             except ImportError:
                 logger.error("CRITICAL: hive_guardrails not available — blocking response")
+                _record_turn_failure(goal_id, _NO_GUARDRAILS)
                 return None
 
             # GUARDRAIL: coding goals — no merge without constitutional review
@@ -2322,9 +2342,13 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
                         logger.warning(
                             f"Coding goal {goal_id} output blocked by "
                             f"constitutional review: {reason}")
+                        _record_turn_failure(
+                            goal_id, f'the constitutional review withheld the '
+                                     f'code change: {reason}')
                         return None
                 except ImportError:
                     logger.error("CRITICAL: ConstitutionalFilter not available — blocking coding goal")
+                    _record_turn_failure(goal_id, _NO_GUARDRAILS)
                     return None
 
             # Record to world model (training data for hive intelligence)
@@ -2348,6 +2372,8 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
             logger.warning(
                 f"Goal dispatch got HTTP {resp.status_code} for {goal_type} "
                 f"goal {goal_id}: {resp.text[:200]}")
+            _record_turn_failure(
+                goal_id, f'the chat service answered HTTP {resp.status_code}')
             if resp.status_code in (429, 500, 502, 503):
                 _cb_record_failure()  # Server errors count toward circuit breaker
                 try:
@@ -2365,6 +2391,7 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
     except requests.RequestException as e:
         _cb_record_failure()
         logger.warning(f"Goal dispatch failed for {goal_type} goal {goal_id}: {e}")
+        _record_turn_failure(goal_id, f'the chat service could not be reached: {e}')
 
         # Queue the instruction for later execution when compute becomes available
         try:

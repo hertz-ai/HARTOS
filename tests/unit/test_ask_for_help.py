@@ -140,11 +140,34 @@ def _names(state=IN_PROGRESS, task=None, tasks=None):
     }
 
 
+_REUSE_PATH = os.path.join(ROOT, 'hartos/reuse_recipe.py')
+
+
+def _verdict_readers():
+    """reuse_recipe's verdict readers as they ship (_reuse_latest_verdict,
+    _reuse_parsed_verdict and its tail bound), lifted like the hand-off:
+    importing reuse_recipe pulls in the whole pipeline.  retrieve_json stands
+    in as json.loads: the verdicts here are plain JSON, and retrieve_json's
+    repairs are its own concern."""
+    import json
+    tree = ast.parse(open(_REUSE_PATH, encoding='utf-8').read())
+    nodes = [n for n in tree.body
+             if (isinstance(n, ast.FunctionDef)
+                 and n.name in ('_reuse_latest_verdict', '_reuse_parsed_verdict'))
+             or (isinstance(n, ast.Assign)
+                 and any(getattr(t, 'id', None) == '_REUSE_VERDICT_TAIL_SCAN'
+                         for t in n.targets))]
+    ns = {'retrieve_json': json.loads}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), _REUSE_PATH, 'exec'), ns)
+    return types.SimpleNamespace(_reuse_latest_verdict=ns['_reuse_latest_verdict'])
+
+
 def _modules(autonomous, request_id='daemon_goal-7', escalate=None):
     @contextlib.contextmanager
     def _session(commit=False):
         yield 'db'
     return {
+        'hartos.reuse_recipe': _verdict_readers(),
         'integrations.agent_engine.dispatch': types.SimpleNamespace(
             is_current_request_autonomous=lambda: autonomous),
         'hartos.threadlocal': types.SimpleNamespace(
@@ -333,6 +356,58 @@ def test_a_step_whose_window_asked_hands_the_question_to_the_goals_person():
     assert [e.get('ask') for e in asks] == ['Which topic next?']
     assert {k for k in asks[0]} == {'action_id', 'action', 'reason', 'tried',
                                     'user_prompt', 'prompt_id', 'flow', 'ask'}
+
+
+def _hand_off_reason(window, reason):
+    """The reason an autonomous run's hand-off writes into the goal's record,
+    which escalate_goal puts in the "Needs help: ..." notice to its person."""
+    task = types.SimpleNamespace(blocked_reason=None)
+    task.set_blocked_reason = lambda r: setattr(task, 'blocked_reason', r)
+    states, names = _names(task=task)
+    names['get_registered_groupchat'] = lambda up: types.SimpleNamespace(messages=window)
+    ns = _functions(names)
+    asks = []
+    with mock.patch.dict(sys.modules, _modules(
+            autonomous=True,
+            escalate=lambda db, g, e: asks.append(e) or {'success': True})):
+        ns['_ask_for_help']('7_1', 1, 2, 'Collect the sources', reason)
+    assert len(asks) == 1, asks
+    return asks[0]['reason']
+
+
+def test_a_hand_off_carries_what_the_verifier_says_is_missing():
+    """B2 (owner 2026-12-01, D2: "owner receives the questions always in
+    plain words but agents shd propose a way to fix it").  The goal's person
+    read only the internal cause: on this desktop, "Needs help: action 1
+    (...) could not be done autonomously: it did not complete after 3
+    attempts" (6 rows since 7 Nov).  The StatusVerifier's pending verdict
+    states "the missing evidence or user input", and the step's window still
+    holds it, after the nudge that followed it."""
+    import json
+    verdict = {'status': 'pending', 'action_id': 2,
+               'message': 'The search refused the key: a working search API key is needed.'}
+    window = [{'content': 'Searching now.'},
+              {'content': json.dumps(verdict)},
+              {'content': 'You should continue with the action.'}]
+    assert _hand_off_reason(window, 'it did not complete after 3 attempts') == (
+        'it did not complete after 3 attempts. The agent says: The search '
+        'refused the key: a working search API key is needed.')
+
+
+def test_a_hand_off_after_a_completed_verdict_carries_its_fallback():
+    """A completed verdict the gate did not accept carries the verifier's
+    proposed recovery in fallback_action ("NEVER leave empty"), not in its
+    message, which says the step is done."""
+    import json
+    verdict = {'status': 'completed', 'action_id': 2, 'message': 'Sources collected.',
+               'fallback_action': 'Search again with the official site as the source.'}
+    assert _hand_off_reason([{'content': json.dumps(verdict)}], 'the step made no progress') == (
+        'the step made no progress. The agent says: Search again with the '
+        'official site as the source.')
+
+
+def test_a_hand_off_with_no_verdict_in_the_window_says_the_cause_as_before():
+    assert _hand_off_reason([{'content': 'Searching now.'}], 'it looped') == 'it looped'
 
 
 def test_a_node_with_an_expert_hands_the_step_to_it():

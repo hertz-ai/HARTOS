@@ -4991,6 +4991,7 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
     # reply; on a daemon turn it goes to the goal's person, not the expert
     # model (Part B; the owner's 2026-10-31 ruling).
     _question = None
+    _gc = None
     try:
         _gc = get_registered_groupchat(user_prompt)
         _asked = window_question(list(getattr(_gc, 'messages', None) or []),
@@ -5032,6 +5033,24 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
             return held_step_reply(user_prompt, action_id, _flow)
         return _needs_input_reply(action_id,
                                   helper_fun.strip_authored_tool_prefix(action_text))
+    # B2 (owner 2026-12-01, D2): "owner receives the questions always in
+    # plain words but agents shd propose a way to fix it".  The goal's person
+    # is told what the agent itself says is needed: the StatusVerifier's
+    # latest verdict in this window, its message (pending or error: "the
+    # missing evidence or user input") or, on a completed verdict the loop
+    # did not accept, its fallback_action.  With no verdict in the window the
+    # cause is said as before.  Only the person's notice carries it: the
+    # reply below goes to the hive worker, never to a person.
+    from hartos.reuse_recipe import _reuse_latest_verdict
+    _told = reason
+    _verdict = _reuse_latest_verdict(_gc) if _gc is not None else None
+    if _verdict:
+        _field = ('fallback_action'
+                  if str(_verdict.get('status') or '').strip().lower()
+                  in ('completed', 'success') else 'message')
+        _said = str(_verdict.get(_field) or '').strip()
+        if _said:
+            _told = f'{reason}. The agent says: {_said}'
     _ledger = user_ledgers.get(user_prompt)
     _task = _ledger.tasks.get(f"action_{action_id}") if _ledger else None
     if _task is not None:
@@ -5047,7 +5066,7 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
     # The step's open question (read above) goes to the goal's person; the
     # one hand-off REUSE uses too, so both write one record shape.
     stage = hand_goal_to_its_person(goal_id, user_prompt, prompt_id, action_id,
-                                    action_text, reason,
+                                    action_text, _told,
                                     get_current_flow(user_prompt), ask=_question)
     current_app.logger.warning(
         f'[ASK-FOR-HELP] action {action_id} of {user_prompt}: {reason}; '
