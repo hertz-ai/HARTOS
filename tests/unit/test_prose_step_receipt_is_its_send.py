@@ -25,8 +25,8 @@ unseen, non-failed, non-placeholder send_message_to_user result in the step's
 own dispatch window, and the one completion gate judges it afterwards.  No
 other tool's result completes a prose step: a search result does not complete
 "write X" (owner ruling 2026-09-14: never record a completion that did not
-happen).  A REUSE step flagged 'no' is not done by its send either; that send
-is its ask.
+happen).  A send that asks is never a step's output; a send declared as a
+delivery is, whatever the recipe saved for the step (D3, owner 2026-12-02).
 
     python -m pytest tests/unit/test_prose_step_receipt_is_its_send.py -q
 """

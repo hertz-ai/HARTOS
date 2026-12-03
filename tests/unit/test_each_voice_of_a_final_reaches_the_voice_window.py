@@ -151,11 +151,6 @@ def _embed(_extractor, samples):
     return [float((k == 0).sum()) / n, float((k == 1).sum()) / n]
 
 
-class _Heard(list):
-    """speech_in's answer: the window's speech spans, and ``voices``."""
-    voices = 1
-
-
 def _open_mic(test, messages, diarizer, label_s=0.0, mic=None, ready=True, before=None,
               phones=False):
     """The real handler on an open mic for PERSON.  Returns (socket, the
@@ -174,7 +169,8 @@ def _open_mic(test, messages, diarizer, label_s=0.0, mic=None, ready=True, befor
         t0 = time.perf_counter()
         if label_s:
             time.sleep(label_s)
-        out = _Heard(labeller(pcm))
+        # speech_in's own answer type (rv_7d05 minor: not a copy of it).
+        out = speaker_turns.Speech(labeller(pcm))
         # How many voices the window heard, as the worker's answer says it
         # (speaker_turns.speech_in's ``voices``).
         out.voices = max(1, len({v for _s, _e, v in _runs(pcm)}))

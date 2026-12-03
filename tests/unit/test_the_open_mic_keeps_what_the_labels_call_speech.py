@@ -22,6 +22,7 @@ model (a span wherever a window holds a voice):
   * a stream with no labels behaves as it did before them.
 """
 import asyncio
+import base64
 import os
 import sys
 import threading
@@ -520,7 +521,12 @@ def _serve_through_the_label_op(runtime, messages):
     decodes = []
 
     def _speech_in(pcm):
-        return [tuple(span) for span in speaker_turns._label(pcm)]
+        # The worker's own 'label' op, the answer speech_in reads: _label now
+        # returns (spans, voices), so calling it bare raised on every window
+        # and these guards passed whatever the labels said (rv_7d05 F1).
+        answer = speaker_turns._synthesize(
+            None, {'op': 'label', 'pcm': base64.b64encode(pcm).decode('ascii')})
+        return [tuple(span) for span in answer['speech']]
 
     with mock.patch.object(speaker_turns, '_lib', runtime), \
             mock.patch.object(speaker_turns, '_model', 'model'):

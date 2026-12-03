@@ -6496,9 +6496,12 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
         # question found in the window is recorded as the ask and the caller
         # holds the step; else nothing reached the person as an ask (an
         # output step whose written answer is its output, Critical 1) and the
-        # parent's paths below decide.  A step not flagged 'no' is one when
-        # this run asked the person (_reuse_ask_only_step): a send that asks
-        # is never its receipt, the answer is.  Whose turn it is, and the id
+        # parent's paths below decide.  A step is one when this run asked the
+        # person (_reuse_ask_only_step, D3): a send that asks is never its
+        # receipt, the answer is.  Its written answer counts as the ask when
+        # its words name the send tool or this run's verdict is 'pending'
+        # (rv_d3wa, option A-prime: else the under-report escape advanced a
+        # no-tool step and the parent path completed it on its own question).  Whose turn it is, and the id
         # the ask is recorded under, come from the turn's OWN id
         # (_reuse_turn_request_id), as in the gate: a daemon tick landing on
         # the session rewrites its latest id while a person's turn runs, and
@@ -6523,7 +6526,8 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
                 return reply
             if _reuse_record_ask_in_window(
                     user_prompt, action_id, group_chat, messages, dispatch_index,
-                    written_counts=SEND_TOOL in referenced,
+                    written_counts=(SEND_TOOL in referenced
+                                    or _reuse_verdict_is_pending(group_chat)),
                     request_id=_turn_request_id):
                 return None
 
@@ -8500,8 +8504,8 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                     # its first sub-step made the model ask again before
                     # anyone could answer (rv_hartos_2575_8ddf's probe; live
                     # 2026-11-16, the name asked 8 times in one turn).  Only a
-                    # step that waits holds (_reuse_note_ask_and_wait: flag
-                    # 'no', a question recorded); one that does not wait keeps
+                    # step that waits holds (_reuse_note_ask_and_wait: a
+                    # question this run recorded); one that does not wait keeps
                     # steering and re-prompting as its action says.  Only a
                     # question that was SENT holds, the same rule as
                     # SUBTASK-HOLD (_reuse_hold_substeps_for_the_reply).
@@ -8859,9 +8863,10 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
 
                 # NOTHING CAN DRIVE THIS ACTION — end the turn, don't re-loop.
                 # Falling through here re-enters the loop with the conversation
-                # unchanged.  For an AUTONOMOUS action that is fine: the next
-                # pass calls initiate_chat above and the group really moves.
-                # For a NON-autonomous one that call is gated off, and so is
+                # unchanged.  For a step that has not asked the person
+                # (_reuse_runs_alone) that is fine: the next pass calls
+                # initiate_chat above and the group really moves.  For one
+                # that asked, that call is gated off, and so is
                 # every advance path (completion / breakdown / under-report all
                 # test the same predicate), so the next pass is byte-identical
                 # to this one and the loop spins at CPU speed until the round
@@ -10091,19 +10096,27 @@ def _reuse_names_only_the_ask_tool(referenced):
     return not (set(referenced or ()) - _REUSE_ASK_TOOLS)
 
 
-def _reuse_ask_only_step(user_prompt, action_id, group_chat):
+def _reuse_ask_only_step(user_prompt, action_id, group_chat, returned_text=None):
     """A step that waits for the person and whose words name no tool other
     than send_message_to_user: the one shape whose ask is its own delivery
-    and whose completion a reply may supply (#161).  A 'no' step naming any
+    and whose completion a reply may supply (#161).  A step naming any
     other tool keeps needing that tool's receipt.
 
     It waits when THIS run asked the person: an ask recorded for it is
     still open, or its window holds a send that asks
-    (lifecycle_hooks.send_is_ask, which also reads this run's verdict).  The
-    owner on 476bbd5d8: a question is never the step done.  A 'pending'
-    verdict with no send is not an ask: that is the under-report the escape
-    in get_agent_response exists for.  A saved "can run without the user"
-    flag no longer decides it (owner 2026-12-02, D3: the two are one coin).
+    (lifecycle_hooks.send_is_ask, which also reads this run's verdict), or
+    its written answer reached the person as the ask.  A written answer is
+    the ask on this run's 'pending' verdict (the verifier says the step
+    waits; owner 2026-12-01, "it's the verifiers job"), or when the turn
+    returns it (``returned_text``) for a step whose words name the send tool:
+    a delivery that declares nothing is an ask, as send_is_ask reads an
+    undeclared send (#161 High 3).  The owner on 476bbd5d8: a question is
+    never the step done.  A saved "can run without the user" flag no longer
+    decides it (owner 2026-12-02, D3: the two are one coin); this run's
+    verdict and returned text took the place the flag held before
+    _reuse_ask_index's written_counts rule (rv_d3wa, option A-prime).  The
+    drive (_reuse_runs_alone) still reads sends only: for a prose step
+    'pending' also means "not done yet" (review of 31ec05d14).
 
     A tool the step's words name only through its service name ("crawl4ai:
     fetch ...", lifecycle_hooks.service_named_functions) leaves it an ask
@@ -10123,7 +10136,14 @@ def _reuse_ask_only_step(user_prompt, action_id, group_chat):
             pass
     if not _reuse_names_only_the_ask_tool(referenced):
         return False
-    return _reuse_asked_this_run(user_prompt, action_id, group_chat)
+    if _reuse_asked_this_run(user_prompt, action_id, group_chat):
+        return True
+    messages = list(getattr(group_chat, 'messages', None) or [])
+    dispatch_index = _reuse_latest_dispatch_index(messages, action_id)
+    written_counts = (_reuse_verdict_is_pending(group_chat)
+                      or (returned_text is not None and SEND_TOOL in referenced))
+    return bool(written_counts and dispatch_index is not None and _reuse_ask_index(
+        group_chat, messages, dispatch_index, True, returned_text=returned_text))
 
 
 def _reuse_asked_this_run(user_prompt, action_id, group_chat):
@@ -10177,7 +10197,7 @@ def _reuse_window_holds_an_ask(user_prompt, action_id, group_chat):
 
 def _reuse_step_names_the_ask_tool(user_prompt, action_id, group_chat):
     """The step's own words name send_message_to_user: it declared an ask, so
-    a question the model WROTE instead of sending is still its ask.  A 'no'
+    a question the model WROTE instead of sending is still its ask.  A
     step naming no tool ("Respond to user") is an output step: its written
     answer is its output, not a question, outside a pending verdict
     (hartos-f9's review of b9edfd90a, Critical 1 and High 3)."""
@@ -10506,7 +10526,8 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
             return False
         if is_terminal_state(get_action_state(user_prompt, action_id)):
             return False
-        if not _reuse_ask_only_step(user_prompt, action_id, group_chat):
+        if not _reuse_ask_only_step(user_prompt, action_id, group_chat,
+                                    returned_text=returned_text):
             return False
         if answered is not None:
             record_user_answer(user_prompt, action_id, answered.get('reply'),
@@ -10811,7 +10832,7 @@ def _reuse_seed_message(user_prompt, message):
         # to), and capture the words with their request id for the receipt
         # finder; the verifier's verdict decides whether they closed the step.  Any other turn seeds
         # byte-for-byte as before.  The open ask is the record, whether the
-        # step is flagged 'no' or its run asked (_reuse_ask_only_step).
+        # step's run asked (_reuse_ask_only_step; D3: nothing saved decides it).
         _rid = str(request_id_list.get(user_prompt) or '')
         _flow = _reuse_action_flow(user_prompt, current_action_id)
         _ask = ledger_open_ask(user_prompt, current_action_id, _flow)

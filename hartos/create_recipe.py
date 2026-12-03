@@ -5495,7 +5495,7 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
         # ledger's reuse branch; add_actions_to_ledger skips a task id it
         # already holds), so flow 1's action_1 is flow 0's task.
         # _completed_verdict_still_waits reads it through lifecycle_hooks.
-        # ledger_user_answered (the one reader while the #160 stamp is held).
+        # ledger_user_answered (the one reader).
         # The same record closes the ask (same save).  An answer that could
         # not be recorded durably clears nothing: the gate stays and the
         # answer is KEPT on the task and retried at the person's next turn
