@@ -1008,22 +1008,24 @@ class TestGetLatestSnapshot(unittest.TestCase):
     @patch('core.compute_optimizer._try_detect_gpu')
     @patch('core.compute_optimizer._try_import_psutil')
     def test_skip_per_process_default_under_breach(self, mock_import, mock_gpu):
-        """CRITICAL regression guard.  When ram > RAM_HIGH_THRESHOLD,
-        ``snapshot()`` triggers the per-process walk — but
-        ``get_latest_snapshot(include_per_process=False)`` (the
-        default for cross-module readers) MUST skip it, otherwise
-        ResourceGovernor's 5s polling would trigger the GIL-heavy
-        walk under sustained pressure (the exact bug this
+        """CRITICAL regression guard.  When cpu > CPU_HIGH_THRESHOLD,
+        the one breach that opens the per-process walk, ``snapshot()``
+        walks every process.  ``get_latest_snapshot(include_per_process=False)``
+        (the default for cross-module readers) MUST still skip it.
+        Otherwise ResourceGovernor's 5s polling would run the GIL-heavy
+        walk under sustained CPU pressure (the exact bug this
         consolidation is meant to prevent).
         """
-        ps = self._mock_psutil(ram_percent=90.0)  # well over RAM_HIGH=85
+        ps = self._mock_psutil()
+        ps.cpu_percent.return_value = 90.0  # well over CPU_HIGH=80
         mock_import.return_value = ps
         mock_gpu.return_value = {'cuda_available': False}
         opt = ComputeOptimizer()
         snap = opt.get_latest_snapshot(max_age_s=0.0,
                                        include_per_process=False)
-        self.assertGreater(snap.ram_percent, 85,
-                           "test fixture must reproduce a breach")
+        self.assertGreater(snap.cpu_percent, 80,
+                           "test fixture must reproduce a CPU breach, "
+                           "the one breach that opens the walk")
         self.assertEqual(snap.top_processes, [],
                          "include_per_process=False MUST skip the walk "
                          "even when threshold breached")
