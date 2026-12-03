@@ -14288,9 +14288,10 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     Local-first: when the same prompt_id exists in both, the local copy
     is kept (it carries the newer recipe payload + filesystem-side
     metadata) — but it ADOPTS the cloud twin's media fields
-    (``_CLOUD_MEDIA_FIELDS``) when it lacks them and shows the twin's face
-    (names no avatar of its own, and its image is the twin's), so
-    cloud-hosted idle filler videos survive localization.  Cloud failures are swallowed so
+    (``_CLOUD_MEDIA_FIELDS``) when it lacks them and the twin's face is its
+    own (the twin holds a picture of its own, and the local record names no
+    avatar of its own and shows no other picture), so cloud-hosted idle
+    filler videos survive localization.  Cloud failures are swallowed so
     a flaky DB never breaks the local-only listing — same best-effort
     contract both /prompts and /prompts/public have always offered.
 
@@ -14306,15 +14307,19 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
                 _pid = str(item.get('prompt_id', ''))
                 local_twin = by_id.get(_pid)
                 if local_twin is not None:
-                    # Central's face is this agent's only when the node's copy shows it: never
-                    # for a copy naming its own avatar (its face is that avatar's: get_prompts
-                    # step 3), else only when its image is central's.  Central's copy of an agent
-                    # made on this node carries central's default face; grafted, every such
-                    # agent showed the same stock face and idle clip (owner 12-02/12-03 "it
-                    # shows same image for all agents"; measured on 26 rows, 3 Dec).
+                    # Central's face is this agent's only when central's record holds a picture
+                    # of its own and the node's copy does not show another face: never for a
+                    # copy naming its own avatar (its face is that avatar's: get_prompts step 3).
+                    # Central's copy of an agent made on this node holds no picture, only
+                    # central's default face and its idle clip; grafted, every such agent
+                    # showed the same stock face (owner 12-02/12-03 "it shows same image for
+                    # all agents"; 26 rows, 3 Dec).  The node's copy of a central-made agent
+                    # holds no image_url (the sync writer stores none: 0 of 1316 records), so
+                    # the picture is read from central's record (review rv_52f3, F1).
+                    _central_image = item.get('image_url')
                     if (local_twin.get('teacher_avatar_id')
-                            or not local_twin.get('image_url')
-                            or local_twin.get('image_url') != item.get('image_url')):
+                            or not _central_image
+                            or (local_twin.get('image_url') or _central_image) != _central_image):
                         continue
                     # Graft cloud media onto the winning local record.
                     for _f in _CLOUD_MEDIA_FIELDS:

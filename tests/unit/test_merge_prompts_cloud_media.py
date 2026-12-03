@@ -56,11 +56,11 @@ def _load_merge(cloud_items, status=200, raise_exc=None):
 
 class TestCloudMediaGraft:
     def test_colliding_id_adopts_cloud_media_keeps_local_state(self):
-        # Agent sync wrote central's image into the node's copy, so central's
-        # face and idle videos are this agent's own.
+        # The node's copy of a central-made agent holds no image of its own
+        # (the sync writer stores none: 0 of 1316 records, 3 Dec), and central's
+        # record holds its picture, so central's face and videos are its own.
         local = [{'prompt_id': '10009855073', 'name': 'LocalName',
-                  'has_recipe': True, 'source': 'local',
-                  'image_url': 'https://cdn/x.png'}]
+                  'has_recipe': True, 'source': 'local', 'image_url': ''}]
         cloud = [{'prompt_id': '10009855073', 'name': 'CloudName',
                   'fillers': [{'type': 'idle', 'video_link': 'https://cdn/x.mp4'}],
                   'image_url': 'https://cdn/x.png'}]

@@ -582,10 +582,10 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
     import copy
     import flask
     from core import port_registry
-    # The node's copy of a central-made agent names central's image (agent sync), so central's
-    # face and idle videos are its own (test_central_face_goes_only_onto_a_copy_showing_it).
-    _listing(monkeypatch, [('42', {'name': 'Local', 'goal': 'g', 'status': 'completed',
-                                   'image_url': 'https://central.test/agent.png'})])
+    # The node's copy of a central-made agent holds no image (the sync writer stores none) and
+    # central's record holds its picture, so central's face and idle videos are its own
+    # (test_central_face_goes_only_onto_a_copy_showing_it).
+    _listing(monkeypatch, [('42', {'name': 'Local', 'goal': 'g', 'status': 'completed'})])
     monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
     media = {'image_url': 'https://central.test/agent.png',
              'teacher_image_url': 'https://central.test/face.png',
@@ -660,11 +660,12 @@ def test_central_face_goes_only_onto_a_copy_showing_it():
     own avatar (Rumi 368: avatar 1000000051, her portrait under /uploads/avatars) carried central's
     stock teacher_image_url and its stock idle clip, and 14 made here with no face at all carried
     the same; the merge grafted every field the node's copy lacked, and central's copy of an agent
-    made here is central's default face (avatar 1802).  Central's face goes onto the node's copy
-    only when the copy shows that face: never onto one naming its own avatar (its face is that
-    avatar's, get_prompts step 3), else only when its image is central's (13, 54, 82: made on
-    central, image byte for byte central's, central's real face and clips).  avatar-lowvram 12-03:
-    an agent made here shows its own avatar's media or none."""
+    made here is central's default face (avatar 1802) with no picture of its own.  Central's face
+    goes onto the node's copy only when central's record holds a picture of its own and the copy
+    shows no other: never onto one naming its own avatar (its face is that avatar's, get_prompts
+    step 3).  13, 54, 82 (made on central) hold no image in the node's records, 0 of 1316 do
+    (review rv_52f3, F1), and central's records hold their real face and clips.  avatar-lowvram
+    12-03: an agent made here shows its own avatar's media or none."""
     import copy
     stock = {'teacher_avatar_id': 1802, 'image_url': '',
              'teacher_image_url': 'https://central.test/stock.png',
@@ -685,15 +686,21 @@ def test_central_face_goes_only_onto_a_copy_showing_it():
     merge = _shipping_merge(lambda url, timeout=None: _Reply())['_merge_prompts_with_cloud']
     node = [{'prompt_id': '368', 'teacher_avatar_id': 1000000051, 'image_url': '', 'fillers': []},
             {'prompt_id': '350', 'image_url': '', 'fillers': []},
-            {'prompt_id': '13', 'image_url': own['image_url'], 'fillers': []}]
+            {'prompt_id': '13', 'image_url': '', 'fillers': []},   # as the sync writer stores it
+            {'prompt_id': '99', 'image_url': '/uploads/other.png', 'fillers': []}]
+    central.append(dict(prompt_id=77, **own))   # only central lists it
     rows = {str(p['prompt_id']): p for p in merge(node, 'https://central.test/x/')}
     for pid in ('368', '350'):   # its own avatar's face, or none: nothing of central's
         assert not rows[pid].get('teacher_image_url'), pid
         assert rows[pid]['fillers'] == [] and not rows[pid]['image_url'], pid
         assert not rows[pid].get('video_text'), pid
-    assert rows['13']['teacher_image_url'] == own['teacher_image_url']   # central's own face
+    assert rows['13']['image_url'] == own['image_url']   # central's own picture, face and clips
+    assert rows['13']['teacher_image_url'] == own['teacher_image_url']
     assert rows['13']['fillers'] == own['fillers'] and rows['13']['video_text'] == 'hello'
-    assert rows['99']['source'] == 'cloud'   # a row only central lists is listed as before
+    # A copy showing another picture keeps its own and takes nothing of central's.
+    assert rows['99']['image_url'] == '/uploads/other.png' and rows['99']['fillers'] == []
+    assert not rows['99'].get('teacher_image_url')
+    assert rows['77']['source'] == 'cloud'   # a row only central lists is listed as before
 
 
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):
