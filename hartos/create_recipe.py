@@ -316,6 +316,7 @@ from agent_ledger.factory import create_production_ledger, get_or_create_ledger
 # Add to your create_recipe.py after imports
 from hartos.lifecycle_hooks import (
     get_registered_groupchat, hand_goal_to_its_person, window_question,
+    latest_dispatch_index,
     recorded_answers, SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX,
     stale_for_unstarted_action, settled_action_id,
     initialize_deterministic_actions,
@@ -5038,12 +5039,19 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
     # is told what the agent itself says is needed: the StatusVerifier's
     # latest verdict in this window, its message (pending or error: "the
     # missing evidence or user input") or, on a completed verdict the loop
-    # did not accept, its fallback_action.  With no verdict in the window the
-    # cause is said as before.  Only the person's notice carries it: the
-    # reply below goes to the hive worker, never to a person.
-    from hartos.reuse_recipe import _reuse_latest_verdict
+    # did not accept, its fallback_action.  Only a verdict from this step's
+    # own window, from its latest dispatch on (the seam window_question reads):
+    # after [ADVANCE] the step before's verdict stays last, and a step that
+    # wrote none would hand its person that step's words (review rv_8e57, F1).
+    # With no verdict there the cause is said as before.  Only the person's
+    # notice carries it: the reply below goes to the hive worker, never to a
+    # person.
+    from hartos.reuse_recipe import _reuse_parsed_verdict
     _told = reason
-    _verdict = _reuse_latest_verdict(_gc) if _gc is not None else None
+    _msgs = list(getattr(_gc, 'messages', None) or []) if _gc is not None else []
+    _at = latest_dispatch_index(_msgs, action_id)
+    _verdict = next((v for v in map(_reuse_parsed_verdict, reversed(_msgs[_at:]))
+                     if v is not None), None) if _at is not None else None
     if _verdict:
         _field = ('fallback_action'
                   if str(_verdict.get('status') or '').strip().lower()

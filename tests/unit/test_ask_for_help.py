@@ -77,6 +77,18 @@ def _functions(names):
     ns.setdefault('logger', logging.getLogger('test_ask_for_help'))
     if hand_off:
         exec(compile(ast.Module(body=hand_off, type_ignores=[]), _HOOKS_PATH, 'exec'), ns)
+    # The step's window as the shipping code finds it: its latest dispatch
+    # marker (lifecycle_hooks.latest_dispatch_index, the one parser).
+    import re
+    import typing
+    window = [n for n in hooks.body
+              if (isinstance(n, ast.FunctionDef)
+                  and n.name in ('dispatch_action_id', 'latest_dispatch_index'))
+              or (isinstance(n, ast.Assign)
+                  and any(getattr(t, 'id', None) == '_DISPATCH_MARKER' for t in n.targets))]
+    ns.setdefault('re', re)
+    ns.setdefault('Optional', typing.Optional)
+    exec(compile(ast.Module(body=window, type_ignores=[]), _HOOKS_PATH, 'exec'), ns)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), _SRC_PATH, 'exec'), ns)
     return ns
 
@@ -159,7 +171,8 @@ def _verdict_readers():
                          for t in n.targets))]
     ns = {'retrieve_json': json.loads}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), _REUSE_PATH, 'exec'), ns)
-    return types.SimpleNamespace(_reuse_latest_verdict=ns['_reuse_latest_verdict'])
+    return types.SimpleNamespace(_reuse_latest_verdict=ns['_reuse_latest_verdict'],
+                                 _reuse_parsed_verdict=ns['_reuse_parsed_verdict'])
 
 
 def _modules(autonomous, request_id='daemon_goal-7', escalate=None):
@@ -358,6 +371,9 @@ def test_a_step_whose_window_asked_hands_the_question_to_the_goals_person():
                                     'user_prompt', 'prompt_id', 'flow', 'ask'}
 
 
+_DISPATCH_2 = 'Execute Action 2: Collect the sources'   # this step's order, as dispatched
+
+
 def _hand_off_reason(window, reason):
     """The reason an autonomous run's hand-off writes into the goal's record,
     which escalate_goal puts in the "Needs help: ..." notice to its person."""
@@ -386,7 +402,8 @@ def test_a_hand_off_carries_what_the_verifier_says_is_missing():
     import json
     verdict = {'status': 'pending', 'action_id': 2,
                'message': 'The search refused the key: a working search API key is needed.'}
-    window = [{'content': 'Searching now.'},
+    window = [{'content': _DISPATCH_2},
+              {'content': 'Searching now.'},
               {'content': json.dumps(verdict)},
               {'content': 'You should continue with the action.'}]
     assert _hand_off_reason(window, 'it did not complete after 3 attempts') == (
@@ -401,13 +418,33 @@ def test_a_hand_off_after_a_completed_verdict_carries_its_fallback():
     import json
     verdict = {'status': 'completed', 'action_id': 2, 'message': 'Sources collected.',
                'fallback_action': 'Search again with the official site as the source.'}
-    assert _hand_off_reason([{'content': json.dumps(verdict)}], 'the step made no progress') == (
+    window = [{'content': _DISPATCH_2}, {'content': json.dumps(verdict)}]
+    assert _hand_off_reason(window, 'the step made no progress') == (
         'the step made no progress. The agent says: Search again with the '
         'official site as the source.')
 
 
 def test_a_hand_off_with_no_verdict_in_the_window_says_the_cause_as_before():
-    assert _hand_off_reason([{'content': 'Searching now.'}], 'it looped') == 'it looped'
+    window = [{'content': _DISPATCH_2}, {'content': 'Searching now.'}]
+    assert _hand_off_reason(window, 'it looped') == 'it looped'
+
+
+def test_the_step_befores_verdict_is_never_this_steps_words():
+    """Review rv_8e57 F1: after [ADVANCE] the step before's verdict stays
+    last in the log (measured on central 2026-09-13, #101).  A step that
+    wrote no verdict of its own must not hand its person the step before's
+    proposal as if it were its own; only this step's window counts, from its
+    latest dispatch on.  With no dispatch of this step at all, nothing is
+    added either."""
+    import json
+    before = {'status': 'completed', 'action_id': 1, 'message': 'Step 1 done.',
+              'fallback_action': 'Retry the web search for step 1.'}
+    window = [{'content': 'Execute Action 1: Search the web'},
+              {'content': json.dumps(before)},
+              {'content': _DISPATCH_2},
+              {'content': 'Searching now.'}]
+    assert _hand_off_reason(window, 'it looped') == 'it looped'
+    assert _hand_off_reason(window[:2], 'it looped') == 'it looped'
 
 
 def test_a_node_with_an_expert_hands_the_step_to_it():

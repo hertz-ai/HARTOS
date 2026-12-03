@@ -10309,7 +10309,7 @@ def _synth_path(raw):
     return raw
 
 
-def _speak_by_sentence(clean, language, synthesize_text, publish):
+def _speak_by_sentence(clean, language, synthesize_text, publish, failed=None):
     """Speak ``clean`` one sentence at a time, each clip published as soon as
     it can be; True when the reply was spoken so (hevolve-66e6 #121).
 
@@ -10331,6 +10331,16 @@ def _speak_by_sentence(clean, language, synthesize_text, publish):
     heard twice and opens a second face, since the page dedupes by msg_id,
     not by sentence_index.
 
+    ``failed(words, (index, final))``, given for a voiced send (its text went
+    out marked 'voiced' and the page waits for its clips): a sentence whose
+    synthesis raised or gave no audio takes its place in the order as that
+    call instead of a clip, with the index and final mark its clip would have
+    carried, so the page says its words there and the sentences after it
+    still play their own clips (hevolve-66e6 12-03, hartos-84's review).  A
+    hung worker engine ends as no audio at its worker's own request bound
+    (gpu_worker.GPUWorker.call, request_timeout).  Without ``failed`` such a
+    sentence is left out and the next clip takes its index, as before.
+
     False leaves the reply to the whole-reply path, as before: an engine
     module with no pipeline (the tests inject one), or nothing the pipeline
     would say (a one-word reply such as 'No')."""
@@ -10350,7 +10360,10 @@ def _speak_by_sentence(clean, language, synthesize_text, publish):
             return
         path, words = held.pop()
         try:
-            publish(path, words, (len(sent), final))
+            if path is None:
+                failed(words, (len(sent), final))  # held only when ``failed`` is given
+            else:
+                publish(path, words, (len(sent), final))
         except Exception as e:
             app.logger.error(f"TTS async: sentence {len(sent)} not published: {e}",
                              exc_info=True)
@@ -10377,13 +10390,18 @@ def _speak_by_sentence(clean, language, synthesize_text, publish):
             path = _synth_path(synthesize_text(sentence, language=language))
         except Exception as e:
             app.logger.warning(f"TTS sentence {n}: no audio ({e})")
-            return None
-        made_ok = bool(path) and os.path.isfile(path)
-        app.logger.info(
-            f"TTS sentence {n}: synth_ms={(time.monotonic() - t0) * 1000:.0f} "
-            f"audio_s={_seconds(path) if made_ok else None} chars={len(sentence)} "
-            f"since_reply_start_ms={(time.monotonic() - started) * 1000:.0f}")
-        return path if made_ok else None
+            path = None
+        else:
+            made_ok = bool(path) and os.path.isfile(path)
+            app.logger.info(
+                f"TTS sentence {n}: synth_ms={(time.monotonic() - t0) * 1000:.0f} "
+                f"audio_s={_seconds(path) if made_ok else None} chars={len(sentence)} "
+                f"since_reply_start_ms={(time.monotonic() - started) * 1000:.0f}")
+            if made_ok:
+                return path
+        if failed is not None:
+            held.append((None, sentence))  # told in its place (``failed``)
+        return None
 
     pipe = SentencePipeline(_synth, lambda path, words: held.append((path, words)))
     try:
@@ -10407,7 +10425,7 @@ def _speak_by_sentence(clean, language, synthesize_text, publish):
 
 def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                                 avatar_id=None, media_mode=None, realtime=True,
-                                llm_rewrite=True):
+                                llm_rewrite=True, voiced=False):
     """Fire-and-forget: synthesize TTS, push audio via WAMP.
 
     Same pattern as chatbot_pipeline/chatbot.py:
@@ -10442,9 +10460,60 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
     send (crossbar_publish._speak_send), which is spoken while the turn is
     still running on the one local model; the rule-based normalisation
     still runs.
+    ``voiced``: the text went out marked 'voiced' (crossbar_publish
+    .publish_agent_message, an agent's mid-turn send), so the page that shows
+    it waits for its clips and does not say it itself.  Each part of it then
+    has one outcome: its clip, or the page is told that part is not said
+    (_not_said): a sentence whose synthesis raised or gave no audio, in that
+    clip's place; the whole send when it was spoken whole, or nothing of it
+    went out (no engine, nothing left to say, a fault).  A hung worker engine
+    ends as no audio at its worker's own request bound (gpu_worker.GPUWorker
+    .call, request_timeout); no clock is added here.  Live 12-03: the page
+    waited 5 s and said the send itself, so sentences that took 5.5 s and
+    12.4 s on a loaded CPU had their faces dropped.  Speech not announced
+    voiced (the turn's reply) tells nothing, as before.
     """
+    # Every clip or tell that went out for this utterance (_publish, _not_said).
+    out = []
+
+    def _not_said(words=None, part=None):
+        """Tell the page that this voiced send, or the sentence ``part``
+        ((index, final), with its ``words``), is not said, so it says it.
+
+        Where the page hears this send's clips: the SSE broadcast, which on
+        the desktop also feeds the local WAMP clip topic (Nunba
+        broadcast_sse_event, by action 'TTS'), the same call _publish makes
+        for a clip.  Not to the phone or central (publish_async): the phone
+        never waits on 'voiced', it plays only the clips the server makes,
+        and its pupit handler fell over on a payload with no video in it
+        (_probe_fcm_full.py, onEventPupitVideo).  No 'text' and no audio url,
+        so no reader draws it as a bubble or plays it."""
+        if not voiced:
+            return
+        tell = {'request_id': str(request_id), 'action': 'TTS',
+                'voice_failed': True}
+        if part is None:
+            tell['msg_id'] = f'{request_id}:voice_failed'
+        else:
+            index, final = part
+            from integrations.channels.media.tts_text_normalizer import (
+                words_without_media_tags)
+            tell.update(sentence_index=index, sentence_final=final,
+                        words=words_without_media_tags(words or '') or '',
+                        msg_id=(f'{request_id}:{index}'
+                                + (':final' if final else '') + ':voice_failed'))
+        out.append(tell)
+        app.logger.info(
+            f"TTS: {request_id} "
+            + ('is not said' if part is None else f"sentence {part[0]} is not said")
+            + "; the page is told, it says it")
+        from core.platform.events import broadcast_sse_safe
+        if not broadcast_sse_safe('message', tell, user_id=user_id):
+            app.logger.debug("TTS: voice_failed not broadcast (Nunba main not loaded)")
+
     if not text or not text.strip():
         app.logger.debug("TTS: skipped (empty text)")
+        _not_said()
         return
     if not language:
         try:
@@ -10457,10 +10526,12 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
         engine = get_tts_engine()
         if not engine:
             app.logger.warning("TTS: skipped (engine is None)")
+            _not_said()
             return
         app.logger.info(f"TTS: engine OK ({engine.backend_name}), submitting for '{text[:50]}...'")
     except ImportError as ie:
         app.logger.warning(f"TTS: skipped (ImportError: {ie})")
+        _not_said()
         return
 
     def _bg():
@@ -10651,6 +10722,7 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 except Exception as _ave:
                     app.logger.warning(f"TTS async: live avatar skipped: {_ave}")
                 publish_async(f'com.hertzai.pupit.{user_id}', json.dumps(_tts_payload))
+                out.append(_tts_payload)  # this part of the utterance went out
                 # Also push via SSE directly — publish_async → MessageBus/WAMP doesn't
                 # reach SSE clients, so the unified helper fans out to the Nunba
                 # main.py SSE broker. See core/platform/events.broadcast_sse_safe.
@@ -10675,7 +10747,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                                   warn_over_ms=3000, chars=len(_clean),
                                   lang=language):
                     if _speak_by_sentence(_clean, language, synthesize_text,
-                                          _publish):
+                                          _publish,
+                                          failed=_not_said if voiced else None):
                         return
                     _raw = synthesize_text(_clean, language=language)
                 app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
@@ -10688,6 +10761,11 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             logging.getLogger(__name__).debug("_bg: swallowed ImportError")  # TTS not available (cloud mode)
         except Exception as e:
             app.logger.error(f"TTS async failed: {e}", exc_info=True)
+        finally:
+            # Nothing of a voiced send went out (nothing left to say, no
+            # audio, a fault): the page is told the whole of it.
+            if not out:
+                _not_said()
 
     global _tts_executor
     try:

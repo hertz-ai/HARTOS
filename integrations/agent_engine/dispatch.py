@@ -1114,8 +1114,8 @@ def _expert_cap_why(model_config=None, host=None) -> str:
         return ''
 
 
-# Why dispatch_goal last returned None for a goal whose turn ran and failed
-# or stopped, for the callers that report it (the daemon's pause reason, the
+# Why dispatch_goal last returned None for a goal (its turn failed, stopped
+# or never started), for the callers that report it (the daemon's pause reason, the
 # MCP tool, a parallel subtask's ledger error), keyed by the goal AND the
 # calling thread.  A goal's parallel subtasks are concurrent dispatch_goal
 # calls under one goal id: keyed by the goal alone, one subtask's call
@@ -1231,8 +1231,8 @@ def _failed_turn(goal_id, reply) -> bool:
 
 
 def dispatch_failure_reason(goal_id) -> Optional[str]:
-    """Why the latest dispatch_goal for ``goal_id`` returned None after its
-    turn ran and failed or stopped, or None.  Read once, from the thread
+    """Why the latest dispatch_goal for ``goal_id`` returned None (its turn
+    failed, stopped or never started), or None.  Read once, from the thread
     that dispatched: the entry is removed.  A held turn's reason keeps its
     'deferred:' marker; plain_reason gives the words to show a person."""
     with _turn_failures_lock:

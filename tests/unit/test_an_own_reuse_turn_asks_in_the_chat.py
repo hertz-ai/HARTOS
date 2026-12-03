@@ -324,3 +324,54 @@ def test_a_create_turn_on_autogen_s_real_chain_asks_in_the_chat(chain):
     assert replies and all(r.get('refused') == 'ask_in_the_chat' for r in replies), replies
     assert chain['seen'] == [], 'ask() ran: a card was made'
     assert _open_asks() == []
+
+
+#: The live 07:23:44 card (12-03, speech agent 95568353503, turn
+#: msg_1796262763851_0c92sg), as the 4B wrote it: its type under "component".
+LIVE_FILE_ASK = {'component': 'file_request',
+                 'description': "I need to access your child's information to play with them",
+                 'purpose': 'chat_attachment'}
+
+
+def _waits(monkeypatch):
+    """The timeout of each wait_for_answer call the tool makes, recorded;
+    nothing blocks and no answer comes."""
+    from integrations.agent_engine import person_ask
+    got = []
+    monkeypatch.setattr(person_ask, 'wait_for_answer',
+                        lambda ask_id, timeout_s: got.append(timeout_s))
+    return got
+
+
+def test_a_card_on_the_persons_own_turn_does_not_hold_the_turn(cards, monkeypatch):
+    """Live 12-03 07:23:44-07:24:26: on the person's own turn a file_request
+    passed the own-turn rule (a file keeps its picker), then the tool waited
+    DEFAULT_WAIT_S (20 s) for an answer inside that turn; the model sent the
+    same card again, ask() reused the open ask, and the tool waited 20 s
+    more: 40.4 s of the person's turn spent waiting.  Owner 12-01: once the
+    agent has sent to the person, its turn ends and waits for their answer.
+    On the person's own turn the in-turn wait is 0: the card stays in the
+    chat with its picker, the tool says 'waiting_for_person' at once, and the
+    person's next words answer the held step (close_asked_in)."""
+    waits = _waits(monkeypatch)
+    ask = _tool()
+    first = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    second = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    assert waits == [0, 0], f'the person waited {waits} s inside their own turn'
+    assert first['status'] == second['status'] == 'waiting_for_person', (first, second)
+    assert first['ask_id'] == second['ask_id'], 'the same card, reused'
+    assert len(cards) == 1 and cards[0][1]['type'] == 'file_request', cards
+    assert [a.ask_id for a in _open_asks()] == [first['ask_id']], 'the card stays open'
+
+
+def test_a_card_on_a_background_turn_still_waits_its_default(cards, monkeypatch):
+    """The control: a daemon turn's ask of the same card waits
+    DEFAULT_WAIT_S, as before."""
+    from integrations.agent_engine import person_ask
+    waits = _waits(monkeypatch)
+    ask = _tool('daemon_goal-1')
+    first = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    second = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    assert waits == [person_ask.DEFAULT_WAIT_S] * 2 == [20, 20], waits
+    assert first['status'] == second['status'] == 'waiting_for_person', (first, second)
+    assert len(cards) == 1 and cards[0][1]['type'] == 'file_request', cards
