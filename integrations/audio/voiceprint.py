@@ -20,9 +20,12 @@ model used as a tool:
     (the user's ruling of 19 Nov: the agent understands the context).  A
     voice that matches one of the person's current agent's persona profiles
     is named by that persona instead ("Child"; C9, identity design 12-03);
-  * memory only.  Voiceprints and the window live in this process; nothing but
-    the weights is written to disk (owner: session consent covers it, child
-    audio retention N days still pending);
+  * memory only, but for a persona's profile.  Voiceprints and the window
+    live in this process; nothing but the weights is written to disk (owner:
+    session consent covers it, child audio retention N days still pending),
+    except a persona's voice profile, which is kept in the person's
+    flow_progress record for the agent with their mic consent, so it is named
+    again after a restart (C10, identity design 12-03).  Never audio;
   * a hint to the model, never a gate: no consent, permission, payment or flow
     move may read a voice letter (hartos-52's review, point 6).
 """
@@ -73,6 +76,10 @@ _last_seen: Dict[str, float] = {}
 #: letters, so neither the IDLE_S wipe nor the MAX_PERSONS eviction touches
 #: it.  A profile is bound by sight (C11) and kept on the device (C10).
 _profiles: Dict[tuple, Dict[str, dict]] = {}
+#: The (person, agent) pairs whose kept profiles have been read from the
+#: device into _profiles (C10): once, at the first hear with that agent while
+#: the person's mic consent holds.
+_loaded: set = set()
 
 
 def model_dir() -> Path:
@@ -240,8 +247,102 @@ def _cosine(a, b) -> float:
     return float(a @ b / d) if d else 0.0
 
 
+def _consented(person) -> bool:
+    """The person's mic consent, the one check the mic path uses
+    (whisper_tool._mic_learning_consented, without filing an ask).  Any
+    failure is a no, as that check fails closed."""
+    try:
+        from integrations.service_tools.whisper_tool import _mic_learning_consented
+        return bool(_mic_learning_consented(person, ask=False))
+    except Exception:
+        logger.warning('voiceprint: the mic consent could not be read', exc_info=True)
+        return False
+
+
+def agent_personas(agent) -> list:
+    """``agent``'s personas as its prompt file lists them, [{'name',
+    'description'}, ...], read by core.cache_loaders.load_agent_config (the
+    reader flow_progress.persona_of uses); [] when it lists none or the file
+    cannot be read."""
+    try:
+        from core.cache_loaders import load_agent_config
+        listed = (load_agent_config(agent) or {}).get('personas')
+    except Exception:
+        logger.warning('voiceprint: the personas of agent %s could not be read', agent,
+                       exc_info=True)
+        return []
+    return [p for p in (listed if isinstance(listed, list) else [])
+            if isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'].strip()]
+
+
+def _load(person, agent) -> None:
+    """Read the persona profiles ``person``'s flow_progress record keeps for
+    ``agent`` into _profiles, once (C10).  A profile already in memory stays
+    as it is: it is the newer.  A failed read is logged and tried again at
+    the next hear."""
+    try:
+        from core.flow_progress import voices
+        kept = voices(person, agent, [p['name'] for p in agent_personas(agent)])
+    except Exception:
+        logger.warning('voiceprint: the kept voice profiles could not be read', exc_info=True)
+        return
+    with _lock:
+        profiles = _profiles.setdefault((person, str(agent)), {})
+        for persona, profile in kept.items():
+            profiles.setdefault(persona, profile)
+        _loaded.add((person, str(agent)))
+
+
+def _keep(person, agent, persona) -> None:
+    """Save ``persona``'s profile for ``agent``, as it stands now, in
+    ``person``'s flow_progress record (C10): its mean voiceprint, count and
+    time, never audio.  flow_progress.set_voice refuses a name that is not
+    one of the agent's personas.  A failed save is logged; the profile stays
+    in memory."""
+    with _lock:
+        profile = (_profiles.get((person, str(agent))) or {}).get(persona)
+        kept = (None if profile is None else
+                {'emb': list(profile['emb']), 'n': profile['n'], 'at': profile['at']})
+    if kept is None:
+        return
+    try:
+        from core.flow_progress import set_voice
+        set_voice(person, agent, persona, kept, [p['name'] for p in agent_personas(agent)])
+    except Exception:
+        logger.warning('voiceprint: the voice profile of %s was not kept', persona, exc_info=True)
+
+
 def hear(person: str, audio_path, words: str = '', voiced=None,
          agent=None) -> Optional[dict]:
+    """Which voice said ``words`` in ``audio_path`` on ``person``'s device
+    (_hear), with ``agent``'s persona profiles kept on the device (C10,
+    identity design 12-03; owner 12-03: "save and reuse aacross app
+    rstarts").
+
+    The first hear with an agent reads the profiles the person's
+    flow_progress record keeps for it (_load); after a hear names a voice by
+    a persona, that profile, grown, is saved back (_keep).  Both run on this
+    thread, outside the lock.  One rule for every persona: the consent the
+    mic path uses (_consented).  Without it nothing is read or written, and
+    the profiles live in memory only, as before C10."""
+    if not person or not agent:
+        return _hear(person, audio_path, words, voiced, agent)
+    consented = None
+    if (person, str(agent)) not in _loaded:
+        consented = _consented(person)
+        if consented:
+            _load(person, agent)
+    told = _hear(person, audio_path, words, voiced, agent)
+    if told and told.get('persona'):
+        if consented is None:
+            consented = _consented(person)
+        if consented:
+            _keep(person, agent, told['voice'])
+    return told
+
+
+def _hear(person: str, audio_path, words: str = '', voiced=None,
+          agent=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
     {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
     model yet, audio too short or unreadable, no person).  For a person whose

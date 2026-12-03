@@ -37,6 +37,13 @@ core.agent_tools.person_store_id(f"{user_id}_{prompt_id}"). The fields:
   against the next turn's persona was dropped unjudged for every
   one-persona agent after a restart).
 - checkable, verdicts: written only by settle.
+- voices {persona: {emb, n, at}}: each persona's voice profile with this
+  agent (C10, identity design 12-03; owner 12-03: "save and reuse aacross
+  app rstarts"): the mean of its speaker-model voiceprints, how many went
+  in, and when it last grew.  Written only by set_voice, and only with one
+  of the agent's personas; read only by voices.  integrations.audio
+  .voiceprint is their one caller, with the person's mic consent.  Never
+  audio, never a face.
 
 Each write is a read-modify-write under one lock per file: one HARTOS process
 writes this store per node, and the child's turn and the therapist's turn
@@ -206,6 +213,43 @@ def set_persona(user_id, prompt_id, persona, personas) -> Optional[str]:
                        "not kept", user_id, prompt_id, persona)
         return None
     _update(user_id, prompt_id, lambda d: d.update(persona=name))
+    return name
+
+
+def voices(user_id, prompt_id, personas) -> dict:
+    """The voice profiles this account keeps with this agent, {persona:
+    {'emb', 'n', 'at'}}, for the agent's ``personas`` only, spelled as the
+    agent spells them: a profile under a name the agent no longer has reads
+    as none, as stored_persona reads such a pick.  A malformed entry is
+    skipped.  {} when there are none.  voiceprint's read (C10)."""
+    kept = read(user_id, prompt_id).get('voices')
+    found = {}
+    for persona, profile in (kept.items() if isinstance(kept, dict) else ()):
+        name = persona_named(persona, personas)
+        if name is None or not isinstance(profile, dict):
+            continue
+        try:
+            found[name] = {'emb': [float(x) for x in profile['emb']],
+                           'n': int(profile['n']), 'at': float(profile['at'])}
+        except (KeyError, TypeError, ValueError):
+            logger.warning("flow progress %s_%s: the voice kept for %r is unreadable; "
+                           "not read", user_id, prompt_id, persona)
+    return found
+
+
+def set_voice(user_id, prompt_id, persona, profile, personas) -> Optional[str]:
+    """Keep ``persona``'s voice profile, {'emb', 'n', 'at'} (voiceprint's
+    write; C10).  Only one of the agent's ``personas`` is kept, under the
+    agent's spelling; anything else is refused and logged, as set_persona
+    refuses a pick.  Returns the name kept."""
+    name = persona_named(persona, personas)
+    if name is None:
+        logger.warning("flow progress %s_%s: %r is not one of this agent's personas; "
+                       "its voice is not kept", user_id, prompt_id, persona)
+        return None
+    kept = {'emb': [float(x) for x in profile['emb']], 'n': int(profile['n']),
+            'at': float(profile['at'])}
+    _update(user_id, prompt_id, lambda d: d.setdefault('voices', {}).__setitem__(name, kept))
     return name
 
 
