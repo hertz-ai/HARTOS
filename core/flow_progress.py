@@ -157,6 +157,19 @@ def persona_named(persona, personas: Iterable) -> Optional[str]:
     return None
 
 
+def agent_personas(prompt_id) -> list:
+    """The agent's personas as its prompt file lists them, [{'name',
+    'description'}, ...], each with a non-empty name: its prompts/<id>.json
+    'personas', read by core.cache_loaders.load_agent_config.  [] when it
+    lists none.  The one reader of them for persona_of and the voice
+    identity code (integrations.audio.voiceprint,
+    core.resonance_identifier; rv_c8910 M1)."""
+    from core.cache_loaders import load_agent_config
+    listed = (load_agent_config(prompt_id) or {}).get('personas')
+    return [p for p in (listed if isinstance(listed, list) else [])
+            if isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'].strip()]
+
+
 def place_persona(role, personas) -> Optional[str]:
     """The persona whose place a run uses: the person's role when it is one
     of the agent's ``personas``, else the agent's only persona when it has
@@ -191,15 +204,11 @@ def persona_of(user_id, prompt_id) -> Optional[str]:
     among several personas is shown none, never a guess and never 'user'
     (the in-memory member lists hold CREATE's whole persona list under the
     creator; reuse_recipe.get_role reads them, this does not).  The agent's
-    personas are its prompts/<id>.json 'personas', read by
-    core.cache_loaders.load_agent_config (the file
-    reuse_recipe._reuse_agent_personas reads).  Reads only."""
+    personas are its prompts/<id>.json 'personas', read by agent_personas
+    (the file reuse_recipe._reuse_agent_personas reads).  Reads only."""
     if user_id in (None, '') or prompt_id in (None, ''):
         return None
-    from core.cache_loaders import load_agent_config
-    listed = (load_agent_config(prompt_id) or {}).get('personas')
-    personas = [p.get('name') for p in (listed if isinstance(listed, list) else [])
-                if isinstance(p, dict)]
+    personas = [p['name'] for p in agent_personas(prompt_id)]
     return place_persona(stored_persona(user_id, prompt_id, personas), personas)
 
 

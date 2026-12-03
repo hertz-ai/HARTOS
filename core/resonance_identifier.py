@@ -133,8 +133,9 @@ class ResonanceIdentifier:
             return None
         if not agent:
             return None
+        from core.flow_progress import agent_personas
         from integrations.audio import voiceprint
-        personas = voiceprint.agent_personas(agent)
+        personas = agent_personas(agent)
         held = voiceprint.bound(person, agent)
         unbound = [p['name'] for p in personas if p['name'] not in held]
         if (not unbound or len(voiced or b'') // 2

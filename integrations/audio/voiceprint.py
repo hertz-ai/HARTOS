@@ -259,29 +259,13 @@ def _consented(person) -> bool:
         return False
 
 
-def agent_personas(agent) -> list:
-    """``agent``'s personas as its prompt file lists them, [{'name',
-    'description'}, ...], read by core.cache_loaders.load_agent_config (the
-    reader flow_progress.persona_of uses); [] when it lists none or the file
-    cannot be read."""
-    try:
-        from core.cache_loaders import load_agent_config
-        listed = (load_agent_config(agent) or {}).get('personas')
-    except Exception:
-        logger.warning('voiceprint: the personas of agent %s could not be read', agent,
-                       exc_info=True)
-        return []
-    return [p for p in (listed if isinstance(listed, list) else [])
-            if isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'].strip()]
-
-
 def _load(person, agent) -> None:
     """Read the persona profiles ``person``'s flow_progress record keeps for
     ``agent`` into _profiles, once (C10).  A profile already in memory stays
     as it is: it is the newer.  A failed read is logged and tried again at
     the next hear."""
     try:
-        from core.flow_progress import voices
+        from core.flow_progress import agent_personas, voices
         kept = voices(person, agent, [p['name'] for p in agent_personas(agent)])
     except Exception:
         logger.warning('voiceprint: the kept voice profiles could not be read', exc_info=True)
@@ -306,7 +290,7 @@ def _keep(person, agent, persona) -> None:
     if kept is None:
         return
     try:
-        from core.flow_progress import set_voice
+        from core.flow_progress import agent_personas, set_voice
         set_voice(person, agent, persona, kept, [p['name'] for p in agent_personas(agent)])
     except Exception:
         logger.warning('voiceprint: the voice profile of %s was not kept', persona, exc_info=True)
