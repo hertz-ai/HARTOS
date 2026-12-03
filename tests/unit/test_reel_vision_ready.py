@@ -779,6 +779,22 @@ def test_a_model_not_on_this_computer_is_said_and_no_frame_is_sent(turn, no_weig
     assert 'no answer' not in message and 'still starting' not in message, message
 
 
+def test_a_node_with_nobody_to_approve_hears_it_is_not_downloaded_yet(turn, no_weights,
+                                                                      owner_answer):
+    """A node with no owner (HEVOLVE_OWNER_USER_ID unset) was told nobody is
+    set up to approve the download (vlm_absent:no_owner).  Its download is
+    required setup and needs nobody's yes (owner 12-03), so that node hears
+    what every node hears: the model is not downloaded yet, never that
+    nobody can approve it."""
+    moments, post, message = _absent_reel(turn, owner_answer, owner=None)
+    post.assert_not_called()
+    assert moments['notes'] == [M.NOTE_VLM_FALLBACK,
+                                M.NOTE_VLM_ABSENT % M.ABSENT_NOT_DOWNLOADED], moments['notes']
+    assert 'not on this computer' in message and 'disk' in message, message
+    assert 'nobody' not in message and 'approve' not in message, message
+    assert 'no answer' not in message, message
+
+
 def test_a_start_that_raises_without_the_weights_still_asks_each_frame(turn, no_weights,
                                                                        owner_answer):
     """Only a start that SAYS False is read for an absent model; a start

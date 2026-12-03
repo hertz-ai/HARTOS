@@ -1,6 +1,16 @@
 """A tool the step names only for a condition that does not hold is not
 demanded once the verifier says so and a read this turn shows it (#322 A1).
 
+STATUS 2026-12-03: option A below was DROPPED after its held-out A/B failed on
+the local 4B (hevolve-66e6, 66e67cad/a1_ab): the prompt half did not fire on
+held-out cases and excused a made-up name once.  #322 A1 stays an open defect.
+The tests marked _A1_DROPPED pin option A's shape and fail at HEAD (strict
+xfail: one that starts passing fails the run, so its marker goes with the fix);
+the unmarked ones guard today's refusal and pass.  Any later A1 must need a
+read for EVERY key its condition names: in the A/B the 4B wrote a correctly
+keyed not_run after reading only child_name, which "a non-empty read this
+turn" would have accepted.
+
 WHAT WENT WRONG (live 2026-12-03, speech agent 95568353503, turn
 msg_1796262763851_0c92sg, live_1203/logs/server_071029_to_end.log).  Action 4
 reads "send_message_to_user: If child_name, home_language, or known_words are
@@ -58,6 +68,10 @@ import pytest
 import hartos.lifecycle_hooks as lh
 import integrations.service_tools.registry as reg_mod
 from integrations.service_tools.registry import ServiceToolRegistry
+
+_A1_DROPPED = pytest.mark.xfail(strict=True, reason=(
+    "#322 A1 dropped 12-03 after failed held-out A/B (66e67cad/a1_ab); pins option "
+    "A's shape; a later A1 fix of another shape rewrites these"))
 
 SESSION = '10202_95568353503'
 TOOLS = ['get_data_by_key', 'save_data_in_memory', 'send_message_to_user']
@@ -274,11 +288,13 @@ def _action4(*after, reads=None):
     return (reads if reads is not None else _reads()) + [_dispatch(4, STEP4), *after]
 
 
+@_A1_DROPPED
 def test_the_gate_does_not_demand_a_send_the_verdict_says_not_to_run(session):
     s = session(_action4(_verdict(4, not_run={SEND: WHY})), 4)
     assert _gate(s) == [], 'the verdict said the send should not run this time'
 
 
+@_A1_DROPPED
 def test_the_gate_logs_the_tool_as_not_run_and_never_as_run(session, caplog):
     s = session(_action4(_verdict(4, not_run={SEND: WHY})), 4)
     with caplog.at_level(logging.INFO):
@@ -290,6 +306,7 @@ def test_the_gate_logs_the_tool_as_not_run_and_never_as_run(session, caplog):
                            for x in summary), summary
 
 
+@_A1_DROPPED
 def test_action_4_advances_with_no_send_and_records_not_run(session, monkeypatch):
     """The live shape, end to end: on HEAD the gate refused it (pending held
     the send) and the re-steer ordered the greeting.  Now it advances to
@@ -353,6 +370,7 @@ def test_the_newest_verdict_after_the_dispatch_is_the_current_one(session):
     assert _gate(s) == [SEND]
 
 
+@_A1_DROPPED
 def test_the_verdicts_own_action_id_is_not_read(session):
     """25 of 65 live verdicts for action 4 carried action_id 24
     (_reuse_latest_verdict): the position decides, not the number."""
@@ -390,6 +408,7 @@ def test_a_missing_key_is_no_proof_that_nothing_is_missing(session):
     assert _gate(s) == [SEND]
 
 
+@_A1_DROPPED
 def test_the_resteer_names_only_the_tools_still_owed(session, monkeypatch):
     """A step naming a save and the send: the send is excused, the save never
     ran.  The save is refused and the re-steer names it alone, in today's
@@ -407,6 +426,7 @@ def test_the_resteer_names_only_the_tools_still_owed(session, monkeypatch):
         'reports a failure, say so plainly and do not claim the action succeeded.'), run.steers
 
 
+@_A1_DROPPED
 def test_a_step_whose_other_tool_ran_completes_on_that_tools_receipt(session, monkeypatch):
     """The save ran and the send is excused: the receipt is the save, a
     tool_receipt, as before; the commit gate is unchanged for it."""
@@ -435,6 +455,7 @@ def _turn_start(s):
     return lambda msgs: s.rr._reuse_turn_seed_index(SESSION, msgs)
 
 
+@_A1_DROPPED
 def test_a_bookkeeping_read_is_still_no_tool_receipt(session, monkeypatch):
     """Rule 2: only the not_run kind admits a read.  The same read cited as a
     tool_receipt for the send step is refused, as before."""
@@ -452,6 +473,7 @@ def test_the_commit_gate_refuses_a_not_run_without_its_turn(session, monkeypatch
     assert ok is False
 
 
+@_A1_DROPPED
 def test_the_commit_gate_refuses_a_read_from_before_the_turn(session, monkeypatch):
     msgs = _reads() + [_seed(4, STEP4, words='Hi'), _verdict(4, not_run={SEND: WHY})]
     s = session(msgs, 4, seed=len(msgs) - 2)
@@ -460,6 +482,7 @@ def test_the_commit_gate_refuses_a_read_from_before_the_turn(session, monkeypatc
     assert ok is False
 
 
+@_A1_DROPPED
 def test_the_commit_gate_refuses_a_not_run_citing_what_is_not_a_read(session, monkeypatch):
     """(c): a not_run citing the greeting the agent sent is no proof."""
     s = session(_action4(_call('g1', SEND, {'text': 'Hello Zoey!', 'expects_reply': False}),
@@ -471,6 +494,7 @@ def test_the_commit_gate_refuses_a_not_run_citing_what_is_not_a_read(session, mo
     assert ok is False
 
 
+@_A1_DROPPED
 def test_the_commit_gate_refuses_a_missing_key_read(session, monkeypatch):
     s = session(_action4(_verdict(4, not_run={SEND: WHY}),
                          reads=_reads(values=('Zoey', 'Tamil', NOT_FOUND))), 4)
@@ -479,6 +503,7 @@ def test_the_commit_gate_refuses_a_missing_key_read(session, monkeypatch):
     assert ok is False
 
 
+@_A1_DROPPED
 def test_the_commit_gate_refuses_a_not_run_that_leaves_a_named_tool_owed(session, monkeypatch):
     s = session(_action4(_verdict(4, not_run={SEND: WHY})), 4)
     for not_run in ({}, {'save_data_in_memory': WHY}, {SEND: ''}):
@@ -487,6 +512,7 @@ def test_the_commit_gate_refuses_a_not_run_that_leaves_a_named_tool_owed(session
         assert ok is False, not_run
 
 
+@_A1_DROPPED
 def test_the_verdict_alone_is_never_the_receipt(session, monkeypatch):
     s = session(_action4(_verdict(4, not_run={SEND: WHY})), 4)
     ev = {'message_index': len(s.chat.messages) - 1, 'kind': 'not_run',
@@ -497,6 +523,7 @@ def test_the_verdict_alone_is_never_the_receipt(session, monkeypatch):
 
 # -- one key, read by the prompt and the readers -----------------------------
 
+@_A1_DROPPED
 def test_one_key_for_the_prompt_and_the_readers():
     import inspect
     import core.constants as cc

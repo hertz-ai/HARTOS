@@ -1,9 +1,12 @@
 """An avatar photo loses its background: the person cut out onto a plain white backdrop.
 
 Owner 2026-12-02: "the avatr upload is not doing BG removal?" - "the same model that is used in
-makeittalk".  12-03: MakeItTalk's remove_bg service is PycharmProjects/backgroundremover (U^2-Net
-with its u2net_human_seg weights), and it "shd be packaged within our code and model management
-of hartos".  So, as every model HARTOS uses as a tool:
+makeittalk".  12-03: MakeItTalk's remove_bg code is PycharmProjects/backgroundremover (U^2-Net),
+and it "shd be packaged within our code and model management of hartos".  Which of its models
+central's live service runs could not be read (the service was down on 12-03); of its three,
+u2net_human_seg cut people cleanest in a side-by-side the owner was shown
+(nunba_builds/bg_models_1203.html), so it is the one used here.  As every model HARTOS uses as
+a tool:
 
   * the network is HARTOS code (integrations/vision/u2net.py, vendored with its MIT notice);
   * the weights are a model-catalog row (BG_MODEL_ID, model_type 'bg_remove') that model setup
@@ -11,7 +14,7 @@ of hartos".  So, as every model HARTOS uses as a tool:
     model_storage (the one place models live) and through its one Hugging Face fetch; loaded on
     the CPU and evicted by the lifecycle when idle; nothing is bundled or fetched by hand;
   * the file is trusted by its content (BG_SHA256, BG_BYTES): the mirror is one person's account,
-    and it holds byte for byte the u2net_human_seg.pth MakeItTalk's checkout carries;
+    and it holds byte for byte the u2net_human_seg.pth the backgroundremover checkout carries;
   * the photo as sent is kept whenever the cut cannot be made (no model here yet, offline, a
     photo over the one decode limit, an error), so an upload is never held up or failed by it.
 
@@ -133,10 +136,6 @@ def remove_background(src) -> Optional[Path]:
     file at ``src`` is never changed."""
     src = Path(src)
     try:
-        if not _model_ready():
-            logger.info('bg_remove: the background model is not ready; %s kept as sent',
-                        src.name)
-            return None
         import numpy as np
         from PIL import Image, ImageOps
 
@@ -146,6 +145,10 @@ def remove_background(src) -> Optional[Path]:
             if w * h > frame_store.MAX_FRAME_PIXELS:
                 logger.info('bg_remove: %s claims %dx%d, over the decode limit; kept as sent',
                             src.name, w, h)
+                return None
+            if not _model_ready():             # after the size: an oversize photo never waits
+                logger.info('bg_remove: the background model is not ready; %s kept as sent',
+                            src.name)
                 return None
             photo = ImageOps.exif_transpose(img).convert('RGB')
         alpha = person_alpha(np.asarray(photo))

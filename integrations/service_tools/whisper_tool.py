@@ -2099,7 +2099,7 @@ def _cut_head(buf, nbytes: int) -> None:
 
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
-                      end: Optional[int] = None, lane=None) -> bool:
+                      end: Optional[int] = None, lane=None, tail=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 30s
@@ -2142,6 +2142,22 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         voice's own audio is heard for the voice window, and the phones a
         speech agent wants are worked out per voice there.  No answer, or
         one voice: today's final.
+
+    ``tail``: the label window over this final's end (_SpeechLabels.tail,
+    C1 plan 12-03), asked as it closed so it labels while the decode runs;
+    None when the labels were not acting then (off, lapsed, or a label
+    running past its step).  Its answer is in ``heard`` before the keep rule
+    and two_voices read it, so the final is judged up to its last sample.
+    The keep rule still drops a word only where ``needed`` windows answered:
+    the tail is one more answer, never a verdict on its own (hevolve-66e6
+    12-03).  A final whose window did not answer goes as today.
+
+    Every final logs one line of counts and tags, never its words (ablation
+    plan 12-03, 2.1): its start and end in connection seconds, its kind,
+    words decoded and sent, whether its labels judged it ("sent unjudged"
+    when not), its voices and their tags, the hint (none is applied), the
+    decode's ms, and the ms from the decode to the send (the tail, who
+    spoke when and each voice's hearing).
     """
     import asyncio
     import functools
@@ -2153,8 +2169,10 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
+    decode_from = time.perf_counter()
     text, lang, kept = await loop.run_in_executor(None, functools.partial(
         _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
+    decoded_at = time.perf_counter()
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
     # heard, never where the bytes ran out: the words and audio before the
@@ -2182,17 +2200,28 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                 logger.info("STT final (flush): cut in the longest quiet at "
                             "%.2f s; %d word(s) sent, %.1f s carried to the "
                             "next utterance", cut[0], cut[1], seconds - cut[0])
+    # C1: the label window over this final's end has been labelling while it
+    # decoded; the final waits for its answer (owner 12-03: NeMo is faster
+    # than real time), at most DIARIZE_TIMEOUT_S from the close.  Two never
+    # wait past their decode: a final with no words, and a 'client' final,
+    # since a mic stop's page closes the socket 500 ms after its end marker
+    # (Demopage finish(500)) and a send after that is lost.
+    judged = False
+    if tail is not None:
+        if not tail.done() and (kind == 'client' or not text):
+            tail.set_result(None)
+        judged = bool(await tail)
+    decoded = len(words) if words else len(text.split())
     # An open mic's final keeps the words its speech labels place in or near
     # labelled speech (_HeardSpeech; owner 11-30, "keep only the spkdn").  A
     # final with no labels, or no word times, is sent as the model wrote it.
     if heard is not None and words and text and start_s is not None:
         said = [w for w in words if heard.keeps(start_s + w[0], start_s + w[1])]
         if len(said) < len(words):
-            logger.info("STT final (%s): %d of %d word(s) lay in audio the speech "
-                        "labels settled as silent, away from labelled speech; not sent",
-                        kind, len(words) - len(said), len(words))
             text = ''.join(w[2] for w in said).strip()
             words = said
+    sent = len(words) if words and text else len(text.split())
+    tags, out_at = [], None
     if text:
         # S4: who spoke when, before the send, only when a label window over
         # this utterance heard two or more voices (rv_1ab3 F2); a one-voice
@@ -2216,8 +2245,12 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                         None, _hear_voice, user_id, audio,
                         ''.join(str(w[2]) for w in said).strip())
                     named.append((told, said))
+                    tag = (told or {}).get('voice') or '?'
+                    if said and tag not in tags:
+                        tags.append(tag)
                 each_heard = True
                 shown = _grouped_final(named) or text
+        out_at = time.perf_counter()
         await websocket.send(json.dumps({
             'text': shown, 'language': lang, 'is_final': True,
         }))
@@ -2251,7 +2284,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # that line so its end does not cut it off.
         if user_id and not call_id and not each_heard:
             if lane is not None:
-                await loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                told = await loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                tags = [(told or {}).get('voice') or '?']
             else:
                 loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
     elif pcm and user_id and not call_id and _phones_wanted(user_id):
@@ -2268,6 +2302,15 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # voice model is still downloading).  Its own message, never a
         # transcript, so no page takes it for speech.
         await websocket.send(json.dumps({'notice': notice}))
+    # One line per final, counts and tags only, never its words (C1).
+    logger.info(
+        "STT final (%s): start=%s end=%s decoded=%d sent=%d judged=%s voices=%d tags=%s "
+        "hint=no decode_ms=%d diarize_wait_ms=%d%s", kind,
+        '-' if start_s is None else '%.2f' % start_s,
+        '-' if start_s is None else '%.2f' % (start_s + len(pcm) / bytes_per_s),
+        decoded, sent, 'yes' if judged else 'no', len(tags), ','.join(tags) or '-',
+        (decoded_at - decode_from) * 1000, ((out_at or time.perf_counter()) - decoded_at) * 1000,
+        '' if judged or not sent else ' (sent unjudged)')
     return bool(text)
 
 
@@ -2611,10 +2654,31 @@ def _speech_labeller_loaded() -> bool:
         return False
 
 
+def _place_label(answer, start: int, end: int, bps: int, bin_bytes: int,
+                 spans, voiced, answers) -> None:
+    """One label window's answer over connection bytes [start, end), placed
+    by the window's own start, so an answer that comes late lands where its
+    audio was: its speech goes on ``spans`` (connection seconds), the window
+    on ``voiced`` when it heard two or more voices (speech_in's ``voices``),
+    and each bin it labelled counts one more answer in ``answers``.  The
+    lane (_SpeechLabels.harvest) and a closing final's own copy of the
+    labels (_HeardSpeech.add) place an answer the same way."""
+    a, b = start / bps, end / bps
+    for s, e in answer:
+        s, e = max(a, a + s), min(b, a + e)
+        if e > s:
+            spans.append((s, e))
+    if getattr(answer, 'voices', 1) >= 2:
+        voiced.append((a, b))
+    for i in range(-(-start // bin_bytes), end // bin_bytes):
+        answers[i] = answers.get(i, 0) + 1
+
+
 class _HeardSpeech:
     """What an open mic's speech labels said about a final's audio, taken
-    when the final closed (_SpeechLabels.snapshot): the labelled speech, and
-    the bins enough windows answered (rule 1's count), in connection time.
+    when the final closed (_SpeechLabels.snapshot) and joined by the answer
+    of the window over its end (add; C1 plan 12-03): the labelled speech,
+    and how many windows answered over each bin, in connection time.
 
     A final keeps the words Whisper gave it that lie in labelled speech
     (owner 2026-11-30: "keep only the spkdn"), with two allowances so no word
@@ -2623,19 +2687,26 @@ class _HeardSpeech:
         STREAM_PAUSE_SECONDS of one, the reach an utterance has by its own
         pause rule (it ends only after that much labelled silence), which is
         also more than Whisper's word times are off;
-      * a word in audio the labels never settled (fewer than ``needed``
-        windows answered over it: the newest seconds, or a labeller that was
-        starting) is kept, as without labels.
+      * a word in audio fewer than ``needed`` windows answered over (rule 1's
+        count: the newest seconds, or a labeller that was starting) is kept,
+        as without labels.  The window over the final's end counts as one
+        more answer there, never as a verdict on its own (hevolve-66e6
+        12-03: no drop on fewer answers than ``needed``).
     So a word is dropped only where the labels settled the audio as silent
     and no labelled speech is near: room Whisper wrote words for.
 
     ``voiced``: the label windows, (start_s, end_s), that heard two or more
     voices (speaker_turns.speech_in's ``voices``)."""
 
-    def __init__(self, spans, settled, bin_bytes: int, bps: int, voiced=()):
-        self.spans, self.settled = spans, settled
+    def __init__(self, spans, answers, needed: int, bin_bytes: int, bps: int, voiced=()):
+        self.spans, self.answers, self.needed = spans, answers, needed
         self.bin_bytes, self.bps = bin_bytes, bps
-        self.voiced = voiced
+        self.voiced = list(voiced)
+
+    def add(self, start: int, end: int, answer) -> None:
+        """One more window's answer, over connection bytes [start, end)."""
+        _place_label(answer, start, end, self.bps, self.bin_bytes,
+                     self.spans, self.voiced, self.answers)
 
     def two_voices(self, start_s: float, end_s: float) -> bool:
         """A label window over [start_s, end_s] heard two or more voices: the
@@ -2651,7 +2722,7 @@ class _HeardSpeech:
         first = int(start_s * self.bps) // self.bin_bytes
         end_byte = -(-(end_s * self.bps) // 1)        # where the word ends, rounded up
         last = max(first, int(end_byte - 1) // self.bin_bytes)
-        return any(i not in self.settled for i in range(first, last + 1))
+        return any(self.answers.get(i, 0) < self.needed for i in range(first, last + 1))
 
 
 class _SpeechLabels:
@@ -2682,6 +2753,11 @@ class _SpeechLabels:
       utterance, at most DIARIZE_MAX_SECONDS, sent only when no label call
       is running (at the hand-over) or in flight or due (ask), so labels go
       first on the worker they share.
+    * Every final is judged up to its last sample (C1, plan 12-03): as it
+      closes, the window ending where it ends is asked (tail) unless the
+      windows answered reach there.  It takes the one slot like any label,
+      before any window due after it, and the final waits for its answer at
+      most DIARIZE_TIMEOUT_S.
     """
 
     def __init__(self, received: int):
@@ -2709,6 +2785,7 @@ class _SpeechLabels:
         self.answered_ends = set()  # where the windows that answered ended
         self.grid = received - received % self.step   # the last step asked
         self.task = None           # (future, utterance, start, end, asked at)
+        self.tail_due = None       # a closing final's tail, waiting for the slot (C1)
         self.lapsed = False        # the newest window got no answer
         self._said = False
         # Who spoke when (C3, S4): the audio of the finals asked about so far,
@@ -2778,15 +2855,8 @@ class _SpeechLabels:
             self.lapsed = True
             return None
         self.lapsed = False
-        a, b = start / self.bps, end / self.bps
-        for s, e in answer:
-            s, e = max(a, a + s), min(b, a + e)
-            if e > s:
-                self.spans.append((s, e))
-        if getattr(answer, 'voices', 1) >= 2:
-            self.voiced.append((a, b))
-        for i in range(-(-start // self.bin), end // self.bin):
-            self.answers[i] = self.answers.get(i, 0) + 1
+        _place_label(answer, start, end, self.bps, self.bin,
+                     self.spans, self.voiced, self.answers)
         self.answered_ends.add(end)
         return utterance, end
 
@@ -2839,8 +2909,11 @@ class _SpeechLabels:
         """Send the next label call when none is in flight: the newest window
         ending on the step grid, if one is due; else, given the open buffer
         (``buf``, while rule 1 may cut it), a catch-up window for the first
-        settled bin with too few answers."""
+        settled bin with too few answers.  A closing final's tail goes
+        first (C1)."""
         if self.task is not None or not self.on():
+            return
+        if self.tail_due is not None and self._send_tail(received):
             return
         ring_start = received - len(self.ring)
         grid = received - received % self.step
@@ -2880,6 +2953,79 @@ class _SpeechLabels:
     def _send(self, utterance, start, end, pcm, received) -> None:
         future = self._loop.run_in_executor(None, self._turns.speech_in, pcm)
         self.task = (future, utterance, start, end, received)
+
+    def tail(self, heard: '_HeardSpeech', end: int, utterance: int, received: int):
+        """C1 (plan 12-03): the label window ending where a closing final
+        ends (connection byte ``end``), so the final is judged up to its
+        last sample.  Returns a future of True once that window's answer is
+        in the final's ``heard``, or at once when the windows answered
+        already reach ``end``; of None when it has no answer within
+        DIARIZE_TIMEOUT_S (diarize's limit), and the final goes as today.
+
+        Through the one slot (_send), as every label goes: out now when no
+        label is in flight, else as soon as the one in flight is answered
+        (_chain_tail), before any window due after it (_ask_label), so never
+        two label calls at once.  It is asked for the utterance that closed,
+        so harvest() counts its answer like any window's and it acts on
+        nothing in the next one.  A final still waiting for its window when
+        the next one closes gets None: one waits at most."""
+        answer = self._loop.create_future()
+        if end <= max(self.answered_ends, default=-1):
+            answer.set_result(True)
+            return answer
+        if self.tail_due is not None and not self.tail_due[-1].done():
+            self.tail_due[-1].set_result(None)
+        ring_start = received - len(self.ring)
+        start = max(end - self.window, ring_start, 0)
+        self.tail_due = (heard, utterance, start, end,
+                         bytes(self.ring[start - ring_start:end - ring_start]), answer)
+        self._loop.call_later(self._turns.DIARIZE_TIMEOUT_S,
+                              lambda: answer.done() or answer.set_result(None))
+        if self.task is None:
+            self._send_tail(received)
+        else:
+            self.task[0].add_done_callback(lambda _label: self._chain_tail(received))
+        return answer
+
+    def _chain_tail(self, received: int) -> None:
+        """The label that was in flight when a final closed is answered: the
+        final's tail goes next.  That label was asked before the close, so it
+        acts on nothing now; it is counted here (harvest) because no frame
+        may come to count it (a mic stop).  When it got no answer the labels
+        have lapsed, and the final goes as today."""
+        if self.tail_due is None:
+            return
+        if self.task is not None:
+            if not self.task[0].done():
+                self.task[0].add_done_callback(lambda _label: self._chain_tail(received))
+                return
+            self.harvest()
+        if self.lapsed:
+            answer, self.tail_due = self.tail_due[-1], None
+            if not answer.done():
+                answer.set_result(None)
+            return
+        self._send_tail(received)
+
+    def _send_tail(self, received: int) -> bool:
+        """Send the waiting tail window, unless its final stopped waiting for
+        it.  Its answer goes into that final's ``heard`` as it arrives."""
+        heard, utterance, start, end, pcm, answer = self.tail_due
+        self.tail_due = None
+        if answer.done():
+            return False        # its final stopped waiting before it could go
+        self._send(utterance, start, end, pcm, received)
+
+        def _answered(label):
+            if answer.done():
+                return
+            failed = label.cancelled() or label.exception() is not None
+            said = None if failed else label.result()
+            if said is not None:
+                heard.add(start, end, said)
+            answer.set_result(None if said is None else True)
+        self.task[0].add_done_callback(_answered)
+        return True
 
     def diarize(self, pcm: bytes, ask: bool = True):
         """Who spoke when in a final with word times (_emit_final, S4):
@@ -2969,8 +3115,8 @@ class _SpeechLabels:
         every word, exactly as before them."""
         if not self.on():
             return None
-        settled = frozenset(i for i, n in self.answers.items() if n >= self.needed)
-        return _HeardSpeech(list(self.spans), settled, self.bin, self.bps, list(self.voiced))
+        return _HeardSpeech(list(self.spans), dict(self.answers), self.needed,
+                            self.bin, self.bps, self.voiced)
 
     def prune(self, head: int) -> None:
         """Forget what lies before the buffer's start."""
@@ -3104,6 +3250,11 @@ async def _stt_stream_handler(websocket):
         # _emit_final, after ``before``.
         heard = labels.snapshot() if labels is not None and by_labels else None
         end = received if end is None else end
+        # C1: the window over its end is asked now, so it labels while the
+        # final decodes.  Labels that are not acting (off, lapsed, a label
+        # running past its step) ask nothing: the final goes as today.
+        tail = (labels.tail(heard, end, utterance, received)
+                if heard is not None and labels.acting(received) else None)
 
         async def _run():
             if before:
@@ -3113,7 +3264,8 @@ async def _stt_stream_handler(websocket):
                 sent = await _emit_final(websocket, buf, lang_now, call_id,
                                          user_id, kind=kind, carry_into=carry_into,
                                          heard=heard, end=end,
-                                         lane=labels if heard is not None else None)
+                                         lane=labels if heard is not None else None,
+                                         tail=tail)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)

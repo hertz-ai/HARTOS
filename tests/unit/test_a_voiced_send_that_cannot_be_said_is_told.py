@@ -13,9 +13,10 @@ not played", gui_app.log 08:10:54 and 08:11:07); a Tamil sentence took
 Now each part of a voiced send has one outcome: its clip, or one small
 message saying that part will not be said, under the send's request id and
 in the clip's place (its sentence index; the last carries the final mark).
-A send spoken whole that gives no audio, or a node with no engine, tells the
-whole send.  A send that was said tells nothing, and speech that was not
-announced as voiced (the turn's reply) tells nothing, as before.
+A send spoken whole that gives no audio, a node with no engine, or an engine
+that cannot be had for any error (rv_1c2f F1), tells the whole send.  A send
+that was said tells nothing, and speech that was not announced as voiced (the
+turn's reply) tells nothing, as before.
 
 The message goes where the page hears clips (the SSE broadcast, which on the
 desktop also feeds the local WAMP clip topic) and not to the phone or central:
@@ -135,7 +136,7 @@ def node(monkeypatch, tmp_path):
     monkeypatch.setattr(cp, '_turn_spoken', {})
     monkeypatch.setattr(cp, '_turn_cut', {})
 
-    def engine(fails=None, silent=None, pipeline=True, none=False):
+    def engine(fails=None, silent=None, pipeline=True, none=False, raises=None):
         def synthesize_text(t, language=None, **kw):
             n = len(seen['said'])
             seen['said'].append(t)
@@ -144,9 +145,13 @@ def node(monkeypatch, tmp_path):
             if silent and silent(t):
                 return ''
             return _wav(tmp_path / f'clip{n}.wav', 0.25)
+
+        def get_tts_engine():
+            if raises is not None:
+                raise raises  # the engine cannot be had (rv_1c2f F1)
+            return None if none else types.SimpleNamespace(backend_name='stub')
         fake = types.ModuleType('tts.tts_engine')
-        fake.get_tts_engine = ((lambda: None) if none else
-                               (lambda: types.SimpleNamespace(backend_name='stub')))
+        fake.get_tts_engine = get_tts_engine
         fake.synthesize_text = synthesize_text
         if pipeline:
             fake.SentencePipeline = _Pipeline
@@ -226,6 +231,29 @@ def test_a_node_with_no_engine_tells_the_whole_send(node):
     assert len(told) == 1, node.seen['page']
     assert told[0]['request_id'] == SEND
     assert 'sentence_index' not in told[0]
+
+
+@pytest.mark.parametrize('error', [
+    RuntimeError('CUDA error: out of memory'),
+    OSError('[WinError 126] The specified module could not be found'),
+    ValueError('unknown TTS backend'),
+    ImportError('import of tts.tts_engine halted'),
+], ids=lambda e: type(e).__name__)
+def test_an_engine_that_cannot_be_had_tells_the_whole_send_once(node, error):
+    """rv_1c2f F1: only an ImportError from get_tts_engine told the page.  Any
+    other error left the speech call before the tell, _speak_send only logged
+    it, and the page waited for a voice that never came, on no clock.  Now
+    every error there tells the whole send, once."""
+    assert node.send(ONE, raises=error)
+    seen = node.seen
+    texts = [b for _t, b in seen['bus'] if b.get('text') == [ONE]]
+    assert texts and texts[0].get('voiced'), 'the text went out marked voiced'
+    assert seen['said'] == [], 'nothing was synthesized'
+    assert _clips(seen) == []
+    told = _told(seen)
+    assert len(told) == 1, seen['page']
+    assert told[0]['request_id'] == SEND
+    assert 'sentence_index' not in told[0], 'the whole send, not one sentence'
 
 
 def test_a_voiced_send_that_is_said_tells_nothing(node):

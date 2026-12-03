@@ -156,8 +156,9 @@ class TestTheCutout:
     def test_a_photo_too_large_to_decode_is_kept_as_sent_unread(self, tmp_path, monkeypatch,
                                                                  net):
         """The one decode limit (frame_store.MAX_FRAME_PIXELS, which the size bound after
-        the cut applies too) is checked from the header, before a pixel is decoded
-        (review of #122 F3: an 80 MP photo cost GB of memory in the app's process)."""
+        the cut applies too) is checked from the header, before a pixel is decoded (review
+        of #122 F3, by reading: past it the cut would decode and composite the whole photo
+        in the app's process)."""
         from integrations.vision import frame_store
         monkeypatch.setattr(frame_store, 'MAX_FRAME_PIXELS', 100 * 100)
         src = _photo(tmp_path / 'face.jpg')
