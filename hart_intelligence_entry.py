@@ -10529,8 +10529,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             _not_said()
             return
         app.logger.info(f"TTS: engine OK ({engine.backend_name}), submitting for '{text[:50]}...'")
-    except ImportError as ie:
-        app.logger.warning(f"TTS: skipped (ImportError: {ie})")
+    except Exception as ie:  # any error, not only ImportError: told, never silent (rv_1c2f F1)
+        app.logger.warning(f"TTS: skipped ({type(ie).__name__}: {ie})")
         _not_said()
         return
 
