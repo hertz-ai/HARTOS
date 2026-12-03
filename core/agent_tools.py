@@ -3638,7 +3638,9 @@ def build_core_tool_closures(ctx):
         data['solid_color'] = "false"
         data['inpainting'] = "false"
         data['prompt'] = ""
-        data['gender'] = 'male'
+        # The avatar's face as the image model read it after the upload (#128);
+        # 'male' when the avatar has none, as every video was before.
+        data['gender'] = avatar.get('gender') or 'male'
 
         timeout = 60
         if not realtime:

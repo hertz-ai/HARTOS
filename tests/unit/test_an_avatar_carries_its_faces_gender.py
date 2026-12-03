@@ -9,7 +9,8 @@ answer on the avatar row (teacher_avatar.gender: 'female', 'male' or NULL).  Her
   not tell);
 - Generate_video posts the avatar's gender where it posted the literal 'male', and 'male' when
   there is none (exactly as before);
-- the video service's request reads a missing or empty gender as 'male', as before;
+- the video service takes the gender it is sent, and its own default ('male' when absent) is
+  untouched;
 - forget(avatar_id) drops that avatar's remembered lookups, so a gender that lands after the
   upload is heard on the next reply, not ten minutes later (LOOKUP_TTL_S).
 Reviewed: a9bb389f (APPROVE-WITH-CHANGES); boundary agreed with hevolve-66e6 (the voice chosen by
@@ -71,10 +72,10 @@ class TestTheVideoRequestCarriesIt:
     @pytest.mark.parametrize('data, expected', [
         ({'gender': 'female'}, 'female'),
         ({}, 'male'),
-        ({'gender': None}, 'male'),
-        ({'gender': ''}, 'male'),
     ])
-    def test_the_video_service_reads_none_as_before(self, data, expected):
+    def test_the_video_service_takes_the_gender_it_is_sent(self, data, expected):
+        """Generate_video never sends None (it sends the avatar's gender or 'male'), so the video
+        service's own default is untouched (review a3a3e08b B1: a second copy of the default)."""
         from integrations.agent_engine.video_orchestrator import VideoGenRequest
         assert VideoGenRequest(dict(data, text='hi', user_id='u1')).gender == expected
 
