@@ -2013,7 +2013,9 @@ def unload_whisper():
 # Protocol:
 #   Client → Server: binary PCM16 audio chunks (16kHz mono) OR
 #                     binary WebM/Opus blobs (auto-detected, converted via ffmpeg)
-#   Server → Client: JSON {"text": "...", "language": "en", "is_final": true/false}
+#   Server → Client: JSON {"text": "...", "language": "en", "is_final": true/false},
+#                     and {"flushed": true} after the final(s) of each
+#                     {"control": "final"} the client sends
 #
 # The server accumulates audio in a per-connection buffer. When the model's
 # words stop (or the buffer reaches its ceiling), it transcribes the buffer with
@@ -2223,13 +2225,13 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                             "next utterance", cut[0], cut[1], seconds - cut[0])
     # C1: the label window over this final's end has been labelling while it
     # decoded; the final waits for its answer (owner 12-03: NeMo is faster
-    # than real time), at most DIARIZE_TIMEOUT_S from the close.  Two never
-    # wait past their decode: a final with no words, and a 'client' final,
-    # since a mic stop's page closes the socket 500 ms after its end marker
-    # (Demopage finish(500)) and a send after that is lost.
+    # than real time), at most DIARIZE_TIMEOUT_S from the close.  A final
+    # with no words never waits past its decode.  A mic stop's final waits
+    # like any other (C2b, rv_a255 F1): the page closes the socket on the
+    # {"flushed": true} sent after it (Nunba e6c363a6), not on a timer.
     judged = False
     if tail is not None:
-        if not tail.done() and (kind == 'client' or not text):
+        if not tail.done() and not text:
             tail.set_result(None)
         judged = bool(await tail)
     decoded = len(words) if words else len(text.split())
@@ -3270,6 +3272,9 @@ async def _stt_stream_handler(websocket):
     Sends back:
       - {"text": "...", "language": "en", "is_final": false} for interim
       - {"text": "...", "language": "en", "is_final": true} for final (pause detected)
+      - {"flushed": true} after the final(s) of each {"control": "final"}, so
+        a page that asked for the flush closes the socket when it is done
+        (S-flush a255b25eb; the desktop page since Nunba e6c363a6)
 
     Optional UNIF-G7 hook (Producer C):
       The connection URL MAY include ``?call_id=<id>&user_id=<u>``.

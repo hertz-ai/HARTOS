@@ -16,9 +16,10 @@ the labels before the keep rule and the two-voice check read them.  The keep
 rule still drops a word only where at least ``needed`` windows answered
 (rule 1's count): the tail is one more answer, never a verdict on its own.
 Labels that are off or have lapsed ask nothing: the final goes as today and
-its line says "no tail label".  A mic stop's final ('client') never waits
-for its tail past its own decode, since the page closes the socket 500 ms
-after its end marker (Demopage finish(500)) and a send after that is lost.
+its line says "no tail label".  A mic stop's final ('client') waits for its
+tail like any final (C2b, rv_a255 F1): the page closes the socket on the
+server's {"flushed": true} after that final (S-flush a255b25eb, Nunba
+e6c363a6), not on a 500 ms timer, so a later send is no longer lost.
 
 Each final logs one line of counts and tags, never its words: where it
 starts and ends in the connection, its kind, words decoded and sent, whether
@@ -113,13 +114,13 @@ class _Labels:
 class _Page(_Mic):
     """The page's socket: frames spaced as a microphone's (_Mic), when each
     message was sent to it, when the end marker was read and, with
-    ``closes_after``, the page's mic stop: it closes the socket that long
-    after the end marker (Demopage.js finish(500)), and a send after that
-    fails as a closed socket's does."""
+    ``closes_on_flushed``, the page's mic stop: it closes the socket when the
+    server sends {"flushed": true} (Demopage finish, Nunba e6c363a6), and a
+    send after that fails as a closed socket's does."""
 
-    def __init__(self, messages, closes_after=None, path='/'):
+    def __init__(self, messages, closes_on_flushed=False, path='/'):
         super().__init__(messages, path=path)
-        self.closes_after = closes_after
+        self.closes_on_flushed = closes_on_flushed
         self.sent_at, self.final_at, self.closed = [], None, False
 
     def __aiter__(self):
@@ -130,11 +131,20 @@ class _Page(_Mic):
                 if m == FINAL:
                     self.final_at = time.perf_counter()
                 yield m
-                if m == FINAL and self.closes_after is not None:
-                    await asyncio.sleep(self.closes_after)
+                if m == FINAL and self.closes_on_flushed:
+                    # Bounded only so a missing marker fails the test, not
+                    # the run: the page itself has no timer.
+                    deadline = time.perf_counter() + wt.STREAM_DRAIN_TIMEOUT_S
+                    while (not any(s.get('flushed') for s in self.sent)
+                           and time.perf_counter() < deadline):
+                        await asyncio.sleep(0.01)
                     self.closed = True
                     return
         return _gen()
+
+    def flushed_at(self):
+        """When the {"flushed": true} marker was sent, or None."""
+        return next((t for m, t in zip(self.sent, self.sent_at) if m.get('flushed')), None)
 
     async def send(self, payload):
         if self.closed:
@@ -273,32 +283,35 @@ class LabelsThatDoNotAct(unittest.TestCase):
 
 
 class AMicStopFinalReachesThePage(unittest.TestCase):
-    """The page closes the socket 500 ms after a mic stop's end marker; a
-    final sent after that is lost."""
+    """The page closes the socket when the server sends {"flushed": true}
+    after a mic stop's final (S-flush a255b25eb, Nunba e6c363a6), so that
+    final waits for its tail like any other (C2b, rv_a255 F1)."""
 
-    def test_with_a_slow_labeller_the_final_still_arrives_inside_the_pages_wait(self):
-        """GUARD at ce1058574 (no tail, nothing waited).  RED for a final
-        that waits on its tail: the window in flight and then the tail take
-        0.34 s each (the worst figure on record, speaker_turns.py), so the
-        tail answers after the page has closed."""
+    def test_with_a_slow_labeller_the_final_waits_for_its_tail_and_arrives(self):
+        """RED before C2b: a 'client' final skipped its tail and went out
+        unjudged.  The window in flight and then the tail take 0.34 s each
+        (the worst figure on record, speaker_turns.py): the final waits for
+        the tail, at most DIARIZE_TIMEOUT_S from the close, and reaches the
+        page before the marker that closes it."""
         stream = _marked([(3.0, ROOM), (1.2, VOICE), (0.3, ROOM)])
         labels = _Labels(slow=lambda i, _pcm: 0.34 if i >= 3 else 0.0)
         decodes, ended = [], []
-        page = _Page([CONTINUOUS, *_frames_of(stream), FINAL], closes_after=0.5)
-        _run(self, page, labels, _decoder(decodes, ended))
+        page = _Page([CONTINUOUS, *_frames_of(stream), FINAL], closes_on_flushed=True)
+        lines, _out = _run(self, page, labels, _decoder(decodes, ended))
         said = page.said()
         self.assertEqual([w for w, _t in said], [SAID], 'the final was lost to the close')
-        self.assertLess(said[0][1] - page.final_at, 0.5)
+        self.assertIsNotNone(page.flushed_at(), 'no {"flushed": true} closed the page')
+        self.assertLess(said[0][1], page.flushed_at())
+        self.assertEqual([(m['kind'], m['judged']) for m in lines], [('client', 'yes')])
 
-    def test_a_judged_mic_stop_final_arrives_inside_the_pages_wait(self):
-        """RED at ce1058574: no line said it was judged."""
+    def test_a_judged_mic_stop_final_arrives_before_the_marker(self):
         stream = _marked([(3.0, ROOM), (1.2, VOICE), (0.3, ROOM)])
         labels, decodes, ended = _Labels(), [], []
-        page = _Page([CONTINUOUS, *_frames_of(stream), FINAL], closes_after=0.5)
+        page = _Page([CONTINUOUS, *_frames_of(stream), FINAL], closes_on_flushed=True)
         lines, _out = _run(self, page, labels, _decoder(decodes, ended, final_s=0.15))
         said = page.said()
         self.assertEqual([w for w, _t in said], [SAID])
-        self.assertLess(said[0][1] - page.final_at, 0.5)
+        self.assertLess(said[0][1], page.flushed_at())
         self.assertEqual([(m['kind'], m['judged']) for m in lines], [('client', 'yes')])
 
 
