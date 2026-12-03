@@ -2037,7 +2037,7 @@ STREAM_CHUNK_SECONDS = 1
 # pause shd decide them".
 STREAM_PAUSE_SECONDS = 1.0
 STREAM_CHUNK_BYTES = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE * STREAM_CHANNELS * STREAM_CHUNK_SECONDS
-# Max buffer before forced transcription (30s)
+# Max buffer before forced transcription (60 s)
 # Owner 2026-11-30: "or 60 seconds fixed interval" when no pause ends it (30 until then).
 STREAM_MAX_BUFFER_BYTES = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE * STREAM_CHANNELS * 60
 # Realtime guard: interim results re-decode only the most-recent N seconds of
@@ -2103,7 +2103,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       closed=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
-    Single source for finalization, shared by the {control:final}, 30s
+    Single source for finalization, shared by the {control:final}, 60 s
     max-buffer flush, and pause-finalize paths so all three behave
     identically (no parallel finalization logic — #131 Gate-2/4).  Returns
     whether a non-empty transcription was sent.  Caller resets the buffer
@@ -2171,10 +2171,14 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
 
     Every final logs one line of counts and tags, never its words (ablation
     plan 12-03, 2.1): its start and end in connection seconds, its kind,
-    words decoded and sent, whether its labels judged it ("sent unjudged"
-    when not), its voices and their tags, the hint (none is applied), the
+    words decoded and sent, whether the label window over its end answered
+    before the send (tail=yes|no; a sent final with no answer ends "no tail
+    label"), its voices and their tags, the hint (none is applied), the
     decode's ms, and the ms from the decode to the send (the tail, who
-    spoke when and each voice's hearing).
+    spoke when and each voice's hearing).  tail=yes is not a verdict on
+    every word: the keep rule drops a word only where ``needed`` windows
+    answered, so the newest 1 to 1.5 s still goes out unjudged
+    (hevolve-66e6 12-03; rv_9403 F1).
     """
     import asyncio
     import functools
@@ -2352,13 +2356,13 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         await websocket.send(json.dumps({'notice': notice}))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
-        "STT final (%s): start=%s end=%s decoded=%d sent=%d judged=%s voices=%d tags=%s "
+        "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
         "hint=no decode_ms=%d diarize_wait_ms=%d%s", kind,
         '-' if start_s is None else '%.2f' % start_s,
         '-' if start_s is None else '%.2f' % (start_s + len(pcm) / bytes_per_s),
         decoded, sent, 'yes' if judged else 'no', len(tags), ','.join(tags) or '-',
         (decoded_at - decode_from) * 1000, ((out_at or time.perf_counter()) - decoded_at) * 1000,
-        '' if judged or not sent else ' (sent unjudged)')
+        '' if judged or not sent else ' (no tail label)')
     return bool(text)
 
 
@@ -3178,10 +3182,10 @@ class _SpeechLabels:
         # out or still waiting for a label to finish.
         self._loop.call_later(self._turns.DIARIZE_TIMEOUT_S,
                               lambda: answer.done() or answer.set_result(None))
-        # Out now when no label call is running (rv_c3 F2): the page ends
-        # the utterance as the agent's voice starts and sends no frame while
-        # it plays, so waiting for the next frame's ask held this final for
-        # the whole reply.  .done(), not harvest(): the finished label's
+        # Out now when no label call is running (rv_c3 F2): a mic stop sends
+        # {control: final} and then no frame, so waiting for the next frame's
+        # ask would hold this final until the page closed the socket.
+        # .done(), not harvest(): the finished label's
         # answer is the handler's to read on its next frame.  With a label
         # running, it goes out when that label is answered, so it never
         # waits for a frame that may not come.

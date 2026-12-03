@@ -62,7 +62,7 @@ def _world(test, **machine):
 
 def _stream(messages, labels=True, after=None):
     """``messages`` through the real handler.  ``labels=False``: the stream as
-    it is without speech labels (the once-per-stream check says no).
+    it is without speech labels (the stream's check says no).
     Returns (socket, decodes)."""
     decodes = []
     socket = _Mic(messages, after=after)

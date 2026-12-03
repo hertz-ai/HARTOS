@@ -1,17 +1,18 @@
 """
 ResonanceIdentifier — Thin proxy for biometric operations.
 
-All biometric ML (face embedding extraction, voice embedding extraction,
-cosine similarity matching) lives in the HevolveAI sibling repo, or runs as
-a model tool (hear_voice, integrations/audio/voiceprint.py).
+All biometric ML (voice embedding extraction, cosine similarity matching)
+lives in the HevolveAI sibling repo, or runs as a model tool (hear_voice,
+integrations/audio/voiceprint.py).
 
 HARTOS dispatches voice enrollment samples (audio bytes) to HevolveAI via
 WorldModelBridge.  When HevolveAI is unavailable, enrollment returns False.
 Faces are never enrolled: detection only, no recognition, no stored
-biometrics (owner 2026-11-29).  Who the person is comes from the channel identity (user_id from
-API/WebSocket); which voice spoke is a hint from hear_voice, never a gate.  A persona's
-first voice profile is bound by sight once (bind_by_sight): the camera is asked who is
-talking, never who someone is, and no face is kept.
+biometrics (owner 2026-11-29).  Who the person is comes from the channel
+identity (user_id from API/WebSocket); which voice spoke is a hint from
+hear_voice, never a gate.  A persona's first voice profile is bound by sight
+once (bind_by_sight): the camera is asked who is talking, never who someone
+is, and no face is kept.
 """
 
 import base64

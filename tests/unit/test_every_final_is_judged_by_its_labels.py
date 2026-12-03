@@ -16,14 +16,15 @@ the labels before the keep rule and the two-voice check read them.  The keep
 rule still drops a word only where at least ``needed`` windows answered
 (rule 1's count): the tail is one more answer, never a verdict on its own.
 Labels that are off or have lapsed ask nothing: the final goes as today and
-its line says "sent unjudged".  A mic stop's final ('client') never waits
+its line says "no tail label".  A mic stop's final ('client') never waits
 for its tail past its own decode, since the page closes the socket 500 ms
 after its end marker (Demopage finish(500)) and a send after that is lost.
 
 Each final logs one line of counts and tags, never its words: where it
-starts and ends in the connection, its kind, words decoded and sent, judged
-or not, its voices and their tags, whether a hint was applied, decode ms and
-the wait after the decode (ablation plan 12-03, 2.1).
+starts and ends in the connection, its kind, words decoded and sent, whether
+its tail label answered (tail=), its voices and their tags, whether a hint
+was applied, decode ms and the wait after the decode (ablation plan 12-03,
+2.1).
 
 Through the real stream handler, the real _SpeechLabels and _emit_final; the
 label op (speech_in), Whisper (_transcribe_buffer) and, for two voices, the
@@ -56,10 +57,10 @@ STEP_BYTES = RATE * 2          # the label grid: a window ends on every second
 #: One line per final (ablation plan 12-03, 2.1).
 PER_FINAL = re.compile(
     r"STT final \((?P<kind>\w+)\): start=(?P<start>\S+) end=(?P<end>\S+) "
-    r"decoded=(?P<decoded>\d+) sent=(?P<sent>\d+) judged=(?P<judged>yes|no) "
+    r"decoded=(?P<decoded>\d+) sent=(?P<sent>\d+) tail=(?P<judged>yes|no) "
     r"voices=(?P<voices>\d+) tags=(?P<tags>\S+) hint=(?P<hint>no) "
     r"decode_ms=(?P<decode_ms>\d+) diarize_wait_ms=(?P<wait_ms>\d+)"
-    r"(?P<unjudged> \(sent unjudged\))?$")
+    r"(?P<unjudged> \(no tail label\))?$")
 
 
 def _marked(layout, seed=1203):

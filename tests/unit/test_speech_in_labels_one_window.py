@@ -1,5 +1,5 @@
 """speech_in: where speech is in one window of the open mic, from the
-speaker-turns worker, and the once-per-stream check that says whether a
+speaker-turns worker, and the stream's check that says whether a
 stream may ask it.
 
 Design D10 v4, part A (owner 2026-12-01: "we added NeMo for exactly this and
@@ -17,7 +17,7 @@ Pinned here, with no native library loaded:
     the handle;
   * the worker's environment carries one OpenMP thread that waits passively,
     an operator's own value wins, and its request time is one label step;
-  * the once-per-stream check tests for a test process before anything
+  * the stream's check tests for a test process before anything
     else (so it never calls ready() under test), then the pin checks the
     worker's own start makes; ready() asks model setup only where a runtime
     is pinned for this platform.
