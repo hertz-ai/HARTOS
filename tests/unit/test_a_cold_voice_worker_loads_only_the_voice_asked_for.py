@@ -50,8 +50,11 @@ def vits(monkeypatch):
     """transformers' VITS classes, recording which voices load, whether each
     load could ask the Hub, and where each model and its inputs go;
     soundfile, recording what is written.  A voice is on disk unless named
-    in 'not_on_disk' ('tokenizer' / 'model' per repo): asked with
-    local_files_only, a missing part raises OSError, as transformers does."""
+    in 'not_on_disk' ('tokenizer' / 'model' per repo).  Asked with
+    local_files_only, a missing part raises what transformers 5.1.0 (the
+    installed app's) raises: the tokenizer a TypeError (VitsTokenizer's
+    open(None) on a vocab file it did not find), the model an OSError
+    (review rv_tts16 of cbc6a4f72 probed both)."""
     seen = {'loaded': [], 'moved': [], 'inputs_on': [], 'written': [],
             'gpu_refuses': False, 'asks': [], 'not_on_disk': {}}
 
@@ -59,6 +62,9 @@ def vits(monkeypatch):
         offline = bool(kw.get('local_files_only'))
         seen['asks'].append((part, repo, 'disk' if offline else 'hub'))
         if offline and part in seen['not_on_disk'].get(repo, ()):
+            if part == 'tokenizer':
+                raise TypeError(
+                    'expected str, bytes or os.PathLike object, not NoneType')
             raise OSError(f"{repo} {part}: not in the local cache")
 
     class _Model:
