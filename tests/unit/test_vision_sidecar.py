@@ -39,6 +39,10 @@ class TestFrameStore:
         assert self.store.get_frame('unknown') is None
 
     def test_frame_fifo_bounded(self):
+        # Camera frames are kept by age (frame_ttl; C11, identity design
+        # 12-03); a store with no age limit keeps them by count, as before.
+        from integrations.vision.frame_store import FrameStore
+        self.store = FrameStore(max_frames=3, description_ttl=5.0, frame_ttl=0)
         for i in range(5):
             self.store.put_frame('u1', f'frame_{i}'.encode())
         assert self.store.get_frame_count('u1') == 3
@@ -86,7 +90,7 @@ class TestFrameStore:
 
     def test_a_source_changes_nothing_a_reader_gets(self):
         from integrations.vision.frame_store import FrameStore
-        store = FrameStore(max_frames=3)
+        store = FrameStore(max_frames=3, frame_ttl=0)     # by count (see above)
         for i in range(5):
             store.put_frame('u1', f'frame_{i}'.encode(), source='ws:x')
         assert store.get_frame('u1') == b'frame_4'

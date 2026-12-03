@@ -2099,7 +2099,8 @@ def _cut_head(buf, nbytes: int) -> None:
 
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
-                      end: Optional[int] = None, lane=None, tail=None) -> bool:
+                      end: Optional[int] = None, lane=None, tail=None,
+                      closed=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 30s
@@ -2156,6 +2157,17 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     The keep rule still drops a word only where ``needed`` windows answered:
     the tail is one more answer, never a verdict on its own (hevolve-66e6
     12-03).  A final whose window did not answer goes as today.
+
+    ``closed``: (time.monotonic(), the connection bytes received) when the
+    final closed, so its connection seconds map to the camera's frame times
+    (C11, identity design 12-03).  After an open mic's final is sent, when
+    its labels heard one voice and no persona profile named that voice, the
+    voice goes once, off the final's path, to ResonanceIdentifier
+    .bind_by_sight with the time of its longest labelled span: a camera frame
+    from that span may bind the first voice of one of the agent's personas
+    (owner 12-03: "leverage vision service for first voice signature
+    acquisition").  One at a time per stream, never a loop; the stream's end
+    waits for it as it waits for who spoke when (_SpeechLabels.close).
 
     Every final logs one line of counts and tags, never its words (ablation
     plan 12-03, 2.1): its start and end in connection seconds, its kind,
@@ -2297,6 +2309,18 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                 told = await loop.run_in_executor(None, functools.partial(
                     _hear_voice, user_id, pcm, text, voiced=voiced))
                 tags = [(told or {}).get('voice') or '?']
+                # C11: a voice no persona profile named, alone in its labels,
+                # may be bound by sight; bind_by_sight decides the rest (the
+                # agent, its personas, the camera, a frame in the span).
+                end_s = start_s + len(pcm) / bytes_per_s if start_s is not None else None
+                if (told and not told.get('persona') and voiced and closed is not None
+                        and not heard.two_voices(start_s, end_s)
+                        and (lane.sight is None or lane.sight.done())):
+                    s, e = max(heard.spans_in(start_s, end_s), key=lambda span: span[1] - span[0])
+                    back = closed[1] / bytes_per_s
+                    lane.sight = loop.run_in_executor(
+                        None, _bind_by_sight, user_id, voiced,
+                        closed[0] - (back - s), closed[0] - (back - e))
             else:
                 loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
     elif pcm and user_id and not call_id and (voiced or _phones_wanted(user_id)):
@@ -2354,6 +2378,19 @@ def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None)
         return ResonanceIdentifier().hear_voice(str(user_id), pcm, words, voiced=voiced)
     except Exception:
         logger.warning('STT stream: the voice was not told apart', exc_info=True)
+        return None
+
+
+def _bind_by_sight(user_id, voiced: bytes, seen_from: float, seen_to: float):
+    """ResonanceIdentifier.bind_by_sight for one final's voice, on a thread
+    (C11): ``voiced`` its labelled speech, ``seen_from``..``seen_to`` its
+    longest labelled span on the camera's clock.  The persona bound, or
+    None; any error is logged, never raised."""
+    try:
+        from core.resonance_identifier import ResonanceIdentifier
+        return ResonanceIdentifier().bind_by_sight(str(user_id), voiced, seen_from, seen_to)
+    except Exception:
+        logger.warning('STT stream: the voice was not bound by sight', exc_info=True)
         return None
 
 
@@ -2756,6 +2793,16 @@ class _HeardSpeech:
         place no speech in it.  What the final's voice is heard by (C8,
         identity design 12-03): never the room around the speech."""
         end_s = start_s + len(pcm) / float(self.bps)
+        return b''.join(
+            pcm[int(round((s - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE:
+                int(round((e - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE]
+            for s, e in self.spans_in(start_s, end_s))
+
+    def spans_in(self, start_s: float, end_s: float) -> list:
+        """The labelled speech between ``start_s`` and ``end_s`` (connection
+        seconds), each stretch once however many windows labelled it, in time
+        order: [[start_s, end_s], ...].  What speech_of takes, and where the
+        first voice bound by sight looks for a frame (C11)."""
         merged = []
         for s, e in sorted((max(s, start_s), min(e, end_s)) for s, e in self.spans):
             if e <= s:
@@ -2764,10 +2811,7 @@ class _HeardSpeech:
                 merged[-1][1] = max(merged[-1][1], e)
             else:
                 merged.append([s, e])
-        return b''.join(
-            pcm[int(round((s - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE:
-                int(round((e - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE]
-            for s, e in merged)
+        return merged
 
     def keeps(self, start_s: float, end_s: float) -> bool:
         """The word Whisper timed at [start_s, end_s] (connection seconds)
@@ -2854,6 +2898,8 @@ class _SpeechLabels:
         self.history = b''
         self.pending = None        # (request, the final's answer future)
         self.asked = None
+        # A final's voice being bound by sight (C11): one at a time.
+        self.sight = None
         # The stream's check, off the loop (it reads the files).  Whether the
         # labeller's loader was loaded is taken as the check is sent, for
         # on()'s one re-check.
@@ -3161,19 +3207,20 @@ class _SpeechLabels:
 
     async def close(self) -> None:
         """The stream ended: the waiting final's request goes out now (no
-        label will be due again), then the request in flight is waited for,
-        at most STREAM_DRAIN_TIMEOUT_S, as the last decode is.  Never
-        raises."""
+        label will be due again), then the request in flight and a voice
+        being bound by sight (C11) are waited for, at most
+        STREAM_DRAIN_TIMEOUT_S, as the last decode is.  Never raises."""
         import asyncio
         try:
             if self.pending is not None:
                 self._send_diarize()
-            waiting = [t for t in [self.asked] if t is not None and not t.done()]
+            waiting = [t for t in [self.asked, self.sight] if t is not None and not t.done()]
             if waiting:
                 _done, left = await asyncio.wait(waiting, timeout=STREAM_DRAIN_TIMEOUT_S)
                 if left:
-                    logger.warning('STT stream: who spoke when was still running %s s after '
-                                   'the stream ended', STREAM_DRAIN_TIMEOUT_S)
+                    logger.warning('STT stream: who spoke when or a voice bound by sight was '
+                                   'still running %s s after the stream ended',
+                                   STREAM_DRAIN_TIMEOUT_S)
         except Exception:
             logger.warning('STT stream: who spoke when did not close cleanly', exc_info=True)
 
@@ -3319,6 +3366,9 @@ async def _stt_stream_handler(websocket):
         # _emit_final, after ``before``.
         heard = labels.snapshot() if labels is not None and by_labels else None
         end = received if end is None else end
+        # C11: when it closed on the camera's clock, and how much the stream
+        # had received by then, so its seconds map to camera frame times.
+        closed = (time.monotonic(), received)
         # C1: the window over its end is asked now, so it labels while the
         # final decodes.  Labels that are not acting (off, lapsed, a label
         # running past its step) ask nothing: the final goes as today.
@@ -3334,7 +3384,7 @@ async def _stt_stream_handler(websocket):
                                          user_id, kind=kind, carry_into=carry_into,
                                          heard=heard, end=end,
                                          lane=labels if heard is not None else None,
-                                         tail=tail)
+                                         tail=tail, closed=closed)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)

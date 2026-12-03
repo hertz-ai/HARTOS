@@ -9,13 +9,55 @@ HARTOS dispatches voice enrollment samples (audio bytes) to HevolveAI via
 WorldModelBridge.  When HevolveAI is unavailable, enrollment returns False.
 Faces are never enrolled: detection only, no recognition, no stored
 biometrics (owner 2026-11-29).  Who the person is comes from the channel identity (user_id from
-API/WebSocket); which voice spoke is a hint from hear_voice, never a gate.
+API/WebSocket); which voice spoke is a hint from hear_voice, never a gate.  A persona's
+first voice profile is bound by sight once (bind_by_sight): the camera is asked who is
+talking, never who someone is, and no face is kept.
 """
 
 import base64
 import logging
+from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+#: The one question bind_by_sight asks about a frame (C11, identity design
+#: 12-03).  It lists the agent's personas and names no person: asked what
+#: "the user" is doing, the caption model put a person into 12 of 26 pictures
+#: that show nobody (measured 11-29, vision_service._describe_frame).
+WHO_IS_TALKING_PROMPT = (
+    'This is one frame from a camera. Names, each with a description, of who may '
+    'be seen in it:\n{personas}\n'
+    'Answer with ONLY this JSON object and nothing else:\n'
+    '{{"someone_in_view": <true or false>, "talking": "<yes, no or unsure>", '
+    '"who": "<one of the names above, none or unsure>"}}\n'
+    'someone_in_view is true when anyone can be seen. talking is yes when someone '
+    'seen is speaking in this frame (lips apart mid-word), no when nobody seen is, '
+    'and unsure when the frame cannot show it. who is the name whose description '
+    'fits whoever is speaking; none when no name fits; unsure when more than one '
+    'name could fit or it cannot be told.')
+
+
+def who_is_talking(vision, frame_bytes: bytes, personas) -> Optional[dict]:
+    """Who in one camera frame is talking, among the agent's ``personas``
+    ([{'name', 'description'}, ...]), asked once of the running vision
+    service ``vision`` (VisionService.ask_frame: temperature 0, no server
+    started, nothing captioned or kept).  {'someone_in_view': bool,
+    'talking': 'yes' | 'no' | 'unsure', 'who': a persona's name as the agent
+    spells it, or what the model wrote ('none', 'unsure', another name)}, or
+    None with no usable answer (C11, identity design 12-03)."""
+    from core.flow_progress import persona_named
+    from integrations.vlm.parser import extract_json
+    listed = '\n'.join('- %s: %s' % (p['name'].strip(), str(p.get('description') or '').strip())
+                       for p in personas)
+    answer = vision.ask_frame(frame_bytes, WHO_IS_TALKING_PROMPT.format(personas=listed))
+    got = extract_json(answer) if answer else None
+    if not isinstance(got, dict):
+        return None
+    talking = str(got.get('talking') or '').strip().lower()
+    said = str(got.get('who') or '').strip()
+    return {'someone_in_view': got.get('someone_in_view') is True,
+            'talking': talking if talking in ('yes', 'no') else 'unsure',
+            'who': persona_named(said, [p['name'] for p in personas]) or said.lower() or 'unsure'}
 
 
 class ResonanceIdentifier:
@@ -56,6 +98,74 @@ class ResonanceIdentifier:
         except Exception as e:
             logger.warning(f"Voice could not be told apart: {e}")
             return None
+
+    def bind_by_sight(self, user_id: str, voiced: bytes, seen_from: float,
+                      seen_to: float) -> Optional[str]:
+        """The first voice signature of one of the person's current agent's
+        personas, acquired by sight, once (C11, identity design 12-03; owner
+        12-03: "if you see and localise the audio then we are good , one off ,
+        leverage vision service for first voice signature acquisition").
+
+        ``voiced``: the labelled speech of one open-mic final whose one voice
+        no persona profile named (C8's audio); ``seen_from``..``seen_to``: the
+        final's longest labelled span on the camera's clock (time.monotonic).
+        When the agent has a persona with no voice profile yet, the speech is
+        at least voiceprint.MIN_SECONDS, the camera is not turned off for the
+        agent (consent_service.turned_off_for), and a running VisionService
+        holds a camera frame of this person from that span (its
+        FrameStore.frames_between, through the sense gate), the frame nearest
+        the span's middle is asked who_is_talking, once.  talking 'yes' and a
+        persona with no profile yet binds that persona's profile from
+        ``voiced`` (voiceprint.bind), kept on the device with the person's mic
+        consent (C10).  'unsure' (the camera cannot tell two personas apart),
+        'no', another name or no answer binds nothing.
+
+        Only frames an agent's camera already sent are read: it never wakes or
+        holds the camera.  Nothing is captioned, stored or posted, and the
+        frame is not kept; one line is logged, never the image.  Returns the
+        persona bound, or None."""
+        person = str(user_id or '')
+        try:
+            from integrations.service_tools.phonetic_tool import current_agent
+            agent = current_agent(person) if person else None
+        except Exception as e:
+            logger.warning(f"The person's current agent could not be read: {e}")
+            return None
+        if not agent:
+            return None
+        from integrations.audio import voiceprint
+        personas = voiceprint.agent_personas(agent)
+        held = voiceprint.bound(person, agent)
+        unbound = [p['name'] for p in personas if p['name'] not in held]
+        if (not unbound or len(voiced or b'') // 2
+                < voiceprint.MIN_SECONDS * voiceprint.SAMPLE_RATE):
+            return None
+        try:
+            from integrations.social.consent_service import turned_off_for
+            if turned_off_for('camera_capture', agent):
+                return None
+            from integrations.vision.vision_service import running_vision_services
+            running = running_vision_services()
+        except Exception as e:
+            logger.warning(f"The camera could not be asked about a voice: {e}")
+            return None
+        frames, vision = [], None
+        for vision in running:
+            frames = vision.store.frames_between(person, seen_from, seen_to)
+            if frames:
+                break
+        if not frames:
+            return None
+        middle = (seen_from + seen_to) / 2.0
+        frame = min(frames, key=lambda taken: abs(taken[0] - middle))[1]
+        seen = who_is_talking(vision, frame, personas)
+        from core.flow_progress import persona_named
+        persona = (persona_named(seen['who'], unbound)
+                   if seen and seen['talking'] == 'yes' else None)
+        bound = bool(persona) and voiceprint.bind(person, agent, persona, voiced)
+        logger.info("Voice identity by sight: agent %s, %d frame(s) in the span, answer %s, "
+                    "bound %s", agent, len(frames), seen, persona if bound else 'none')
+        return persona if bound else None
 
     def enroll_voice(self, user_id: str, audio_bytes: bytes,
                      base_dir: str = None) -> bool:

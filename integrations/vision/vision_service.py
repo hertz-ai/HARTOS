@@ -508,6 +508,30 @@ class VisionService:
             self._frames_described += 1
         return desc
 
+    def ask_frame(self, frame_bytes: bytes, prompt: str) -> Optional[str]:
+        """One question about one frame, put to the vision model this service
+        runs: its backend's rate_frame (temperature 0, thinking off, a short
+        answer; it never starts a model server, so a model that is not up
+        answers None).  The answer as the model wrote it, or None when no
+        backend runs here or it gave none.
+
+        For a caller's own question about a frame it already holds (owner
+        11-24: ask the vision service "a different question"; C11, identity
+        design 12-03: the first voice bound by sight).  Nothing is captioned,
+        stored, posted, sent to the visual triggers or kept as anyone's turn,
+        and the frame is not kept.  Never raises."""
+        backend = self._vision_backend
+        if backend is None:
+            return None
+        try:
+            answer = backend.rate_frame(frame_bytes, prompt)
+        except Exception:
+            logger.warning('A question about one frame was not answered', exc_info=True)
+            return None
+        logger.info('Vision: one frame asked of %s: %s', getattr(backend, 'name', backend),
+                    'answered' if answer else 'no answer')
+        return answer
+
     def register_visual_trigger(
         self,
         channel: str,

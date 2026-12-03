@@ -312,6 +312,47 @@ def _keep(person, agent, persona) -> None:
         logger.warning('voiceprint: the voice profile of %s was not kept', persona, exc_info=True)
 
 
+def bound(person, agent) -> set:
+    """The personas of ``agent`` that ``person``'s device holds a voice
+    profile for (C9, read from the device by C10)."""
+    with _lock:
+        return set(_profiles.get((person, str(agent))) or {})
+
+
+def bind(person: str, agent, persona: str, voiced) -> bool:
+    """The first voice profile of ``agent``'s ``persona`` on ``person``'s
+    device, from ``voiced``: the PCM16 of the speech NeMo labelled in one
+    final (C8), when the camera saw that persona talking in it (C11, identity
+    design 12-03; ResonanceIdentifier.bind_by_sight is the one caller).  One
+    off (owner 12-03): a persona that has a profile is never bound again; it
+    only grows as hear matches it.  Kept on the device as hear keeps a grown
+    one (C10), with the person's mic consent.  True when bound."""
+    if not person or not agent or not persona or not ready():
+        return False
+    try:
+        samples = read_audio(voiced)
+    except Exception:
+        logger.warning('voiceprint: the audio to bind could not be read', exc_info=True)
+        return False
+    if samples is None or len(samples) < MIN_SECONDS * SAMPLE_RATE:
+        return False
+    try:
+        emb = _embed_samples(_extractor, samples)
+    except Exception:
+        logger.warning('voiceprint: no voiceprint to bind', exc_info=True)
+        return False
+    if not emb:
+        return False
+    with _lock:
+        profiles = _profiles.setdefault((person, str(agent)), {})
+        if persona in profiles:
+            return False
+        profiles[persona] = {'emb': list(emb), 'n': 1, 'at': time.time()}
+    if _consented(person):
+        _keep(person, agent, persona)
+    return True
+
+
 def hear(person: str, audio_path, words: str = '', voiced=None,
          agent=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device
