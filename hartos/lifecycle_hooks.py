@@ -566,6 +566,28 @@ def mark_action_waiting_for_user(user_prompt: str, action_id: int, reason: str,
     the existing ``input_required`` reason instead of creating a second queue
     or allowing the generic pending projection to relabel it as a dependency.
 
+    A ledger task that is already terminal is not blocked, and the wait is
+    still taken: the ask is recorded, ActionState alone becomes ``PENDING``,
+    and one line says the ledger's copy is stale.  It is stale by
+    construction: every caller checks first that ActionState is not terminal
+    (REUSE's _reuse_note_ask_and_wait, CREATE's _hold_for_the_person, the
+    verifier hook's 'pending' path), ActionState is the authority for a
+    step's run, and the state sync leaves a terminal task as it is
+    (_auto_sync_to_ledger, #56).  Live 2026-12-03 07:25:44 IST, speech agent
+    95568353503 (#322 A2): REUSE resumed a session whose action_4 the ledger
+    had held COMPLETED since 2026-11-27, the block was refused on every reply
+    turn, the reply became the step's receipt while its new question was
+    out, and the completion boundary refused it ("Cannot advance action 4",
+    four times).  Every other refusal still refuses the wait and records
+    nothing: no ledger or task, a task that is not terminal and that the
+    ledger will not block (paused, pending, blocked for another reason), a
+    failed block, a failed save.  Either way the answer is safe_set_state's,
+    so a refused PENDING edge reports not held.  Known limit:
+    person_waits_on reads the ledger's BLOCKED status, so a wait taken on a
+    stale copy is not seen by _reuse_held_action or
+    build_holds_a_step_for_the_person; the person's next turn still takes
+    their reply as the step's answer (the REUSE seed reads ledger_open_ask).
+
     When a PERSON was asked (``asked_in`` is a genuine user request; None
     reads this thread's request), the ask is recorded too
     (record_ask_delivered), the one record of "this action waits for the
@@ -582,7 +604,22 @@ def mark_action_waiting_for_user(user_prompt: str, action_id: int, reason: str,
     record already open is not changed.
     """
     if not block_for_user_input(user_prompt, action_id, reason):
-        return False
+        # Why it was refused is read from the task itself, after the
+        # refusal: a failed block or save leaves it as it was (running),
+        # so only a task the ledger already finished reads as terminal.
+        # The status test is Task.is_terminal()'s own, read off the status
+        # as _blocked_on_own_substeps does.
+        ledger = _ledger_registry.get(user_prompt)
+        task = ledger.tasks.get(f"action_{action_id}") if ledger else None
+        if task is None or not _get_ledger_task_status().is_terminal_state(
+                getattr(task, 'status', None)):
+            return False
+        logger.info(
+            "Ledger copy of action_%s in %s (ledger session %s) is stale: it "
+            "reads %s while the step runs, so the wait for the person is "
+            "taken on ActionState and the ledger task is left as it is",
+            action_id, user_prompt, getattr(ledger, 'session_id', None),
+            getattr(task.status, 'value', task.status))
     _record_the_persons_ask(user_prompt, action_id, flow, asked_in, question)
     return safe_set_state(user_prompt, action_id, ActionState.PENDING, reason)
 
