@@ -2242,6 +2242,13 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # is heard whole as before.
     voiced = (heard.speech_of(start_s, pcm)
               if heard is not None and start_s is not None else None)
+    # C8b: labelled speech under voiceprint's MIN_SECONDS (a one-word answer,
+    # "Ball!") gives CAM++ too little to take a voiceprint from, so the final
+    # is heard whole, as before C8 and as a final with no labels.  A final
+    # with no labelled speech at all (b'') still gets none.
+    from integrations.audio.voiceprint import MIN_SECONDS
+    if voiced and len(voiced) < MIN_SECONDS * STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE:
+        voiced = None
     sent = len(words) if words and text else len(text.split())
     tags, out_at = [], None
     if text:
