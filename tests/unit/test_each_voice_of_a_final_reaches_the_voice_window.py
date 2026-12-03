@@ -120,10 +120,18 @@ class _TimedMic(_Mic):
         self.sent_at.append(time.perf_counter())
 
 
+#: Where the agent's voice starts on the page.  Not a message: the page's mic
+#: sends nothing while the voice plays, nor for the tail after it.
+AGENT_SPEAKS = object()
+
+
 class _TheAgentSpeaks(_TimedMic):
-    """The page while the agent's voice plays (Demopage.js:4002-4020): the
-    open utterance is ended ({control: final}) and no frame comes for
-    ``quiet_s``.  ``quiet`` is that stretch, (start, end)."""
+    """The page while the agent's voice plays (Demopage _useStreamingWhisper,
+    its hearsAgentVoice gate): at AGENT_SPEAKS no frame comes for
+    ``quiet_s``, and nothing ends the utterance the server holds (C3, 12-03:
+    the end the page sent there split a word said just before the voice from
+    the answer given right after it).  ``quiet`` is that stretch, (start,
+    end)."""
 
     def __init__(self, *a, quiet_s=0.5, **k):
         super().__init__(*a, **k)
@@ -134,13 +142,14 @@ class _TheAgentSpeaks(_TimedMic):
 
         async def _gen():
             for m in self._messages:
-                await asyncio.sleep(0.01)
-                self.consumed += 1
-                yield m
-                if m == FINAL:
+                if m is AGENT_SPEAKS:
                     t0 = time.perf_counter()
                     await asyncio.sleep(self.quiet_s)
                     self.quiet = (t0, time.perf_counter())
+                    continue
+                await asyncio.sleep(0.01)
+                self.consumed += 1
+                yield m
         return _gen()
 
 
@@ -283,14 +292,18 @@ class ASlowDiarizer(unittest.TestCase):
 
 
 class AFinalJustBeforeTheAgentSpeaks(unittest.TestCase):
-    """rv_c3 F2: the page ends the utterance when the agent's voice starts
-    and sends no frame while it plays.  The request waited for the next
-    frame, so the final's voice lines waited for the whole reply."""
+    """rv_c3 F2: a final with no frame after it, here an end marker
+    ({control: final}) just before the agent speaks and the page sends
+    nothing.  The page sent that marker at the voice's start until C3
+    (12-03); it now ends nothing there and sends the marker only at a stop,
+    but the stream takes one from any client at any time.  The request
+    waited for the next frame, so the final's voice lines waited for the
+    whole reply."""
 
     def test_its_request_goes_out_without_another_frame(self):
         """RED at a90f17371: sent at the first frame after the reply."""
         messages = [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(1.5, OTHER),
-                    FINAL, *_frames(1.0, ROOM)]
+                    FINAL, AGENT_SPEAKS, *_frames(1.0, ROOM)]
         diarizer = Diarizer()
         socket, _f, _i, heard, _l = _open_mic(self, messages, diarizer, mic=_TheAgentSpeaks)
         self.assertEqual(socket.finals(), [GROUPED])
