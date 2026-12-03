@@ -38,7 +38,7 @@ ASK_AGAIN = 'Lovely try! Can you say ball once more for me?'
 PRAISE = 'Well done Arjun, ball is just right.'
 FINAL = 'Well done Arjun, see you tomorrow.'
 DEFAULT = [{'model': 'free-model', 'api_key': 'k', 'base_url': 'http://127.0.0.1:9/v1'}]
-USER_ID, PROMPT_ID = 'stale_ledger_turn', 63
+USER_ID, PROMPT_ID = 'old_ledger_copy_turn', 63
 KEY = f'{USER_ID}_{PROMPT_ID}'
 SESSION = f'{KEY}_1795758222313'
 
@@ -80,7 +80,9 @@ def _finish_in_an_earlier_run(ledger, aid=1):
 # mark_action_waiting_for_user itself
 # ---------------------------------------------------------------------------
 
-UNIT_KEY = 'stale_ledger_unit_77'
+# No 'stale' in the session's own name: the stale-copy line is told from the
+# others by that word.
+UNIT_KEY = 'old_ledger_copy_unit_77'
 
 
 @pytest.fixture
@@ -172,7 +174,7 @@ def test_a_refused_pending_edge_still_reports_not_held(unit):
 
 def test_no_ledger_still_refuses(unit):
     from hartos.lifecycle_hooks import ActionState
-    other = 'stale_ledger_unit_none'
+    other = 'old_ledger_copy_unit_none'
     unit.L.clear_action_states(other)
     try:
         assert unit.L.safe_set_state(other, 1, ActionState.IN_PROGRESS, 'started')

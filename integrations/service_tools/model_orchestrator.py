@@ -1390,6 +1390,7 @@ HARTOS_LOADERS = {
     'speaker': ('integrations.audio.voiceprint', 'SpeakerLoader'),
     'phonetic': ('integrations.service_tools.phonetic_tool', 'PhoneticLoader'),
     'speaker_turns': ('integrations.audio.speaker_turns', 'SpeakerTurnsLoader'),
+    'bg_remove': ('integrations.vision.bg_remove', 'BgRemoveLoader'),
 }
 
 

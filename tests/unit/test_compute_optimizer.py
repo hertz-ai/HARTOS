@@ -1036,9 +1036,11 @@ class TestGetLatestSnapshot(unittest.TestCase):
     def test_include_per_process_runs_walk_when_breached(
             self, mock_import, mock_gpu):
         """Inverse of the above — when caller explicitly requests
-        per-process AND threshold is breached, the walk runs.  Locks
-        in that the gate logic is preserved end-to-end."""
-        ps = self._mock_psutil(ram_percent=90.0)
+        per-process AND the CPU threshold is breached (the walk's one
+        gate), the walk runs.  Locks in that the gate logic is preserved
+        end-to-end."""
+        ps = self._mock_psutil()
+        ps.cpu_percent.return_value = 90.0  # well over CPU_HIGH=80
         mock_import.return_value = ps
         mock_gpu.return_value = {'cuda_available': False}
         opt = ComputeOptimizer()

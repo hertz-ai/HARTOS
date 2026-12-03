@@ -65,6 +65,14 @@ class TestTheModelIsHartosManaged:
         assert bg.BG_SHA256 == '13f0396e3f6fbc1d7ab55a8558640bef306a59b9110a5c595eb949ff69cf2414'
         assert bg.BG_BYTES == 176315793
 
+    def test_the_weights_live_where_model_storage_puts_every_model(self):
+        """model_storage is the one resolver for where models live (HEVOLVE_MODEL_DIR moves
+        them all off a full drive); review of #122 F1: a folder of its own under ~/.hevolve
+        would stay behind."""
+        from integrations.service_tools.model_storage import model_storage
+        assert bg.model_dir() == model_storage.get_tool_dir(bg.BG_MODEL_ID)
+        assert bg.model_path() == bg.model_dir() / bg.BG_FILE
+
 
 class TestTheWeightsAreTrustedByContent:
     def test_a_file_with_another_hash_is_refused(self, tmp_path, monkeypatch):
@@ -78,6 +86,29 @@ class TestTheWeightsAreTrustedByContent:
         monkeypatch.setattr(bg, 'BG_SHA256', hashlib.sha256(b'the model').hexdigest())
         monkeypatch.setattr(bg, 'BG_BYTES', len(b'the model'))
         assert bg.weights_trusted(f) is True
+
+
+class TestAnUploadNeverWaitsForADownload:
+    @pytest.fixture
+    def asked(self, tmp_path, monkeypatch):
+        """No weights on disk (a fresh install, or offline); model setup records what it is
+        asked for and never loads anything."""
+        monkeypatch.setattr(bg, 'model_path', lambda: tmp_path / 'bg_remove' / bg.BG_FILE)
+        monkeypatch.setattr(bg, '_net', None)
+        calls = []
+
+        class Orch:
+            def ensure_loaded_async(self, model_type, caller='unknown', **kw):
+                calls.append(model_type)
+        monkeypatch.setattr(orch_mod, 'get_orchestrator', lambda: Orch())
+        return calls
+
+    def test_setup_is_asked_for_the_model_and_the_photo_goes_on_at_once(self, asked):
+        import time
+        t0 = time.monotonic()
+        assert bg._model_ready() is False
+        assert time.monotonic() - t0 < 1.0, 'an upload waited for a 176 MB fetch'
+        assert asked == ['bg_remove']
 
 
 class TestTheCutout:
@@ -95,13 +126,14 @@ class TestTheCutout:
 
     def test_the_background_becomes_plain_white_and_the_person_stays(self, tmp_path, net):
         src = _photo(tmp_path / 'face.jpg')
+        sent = np.asarray(Image.open(src).convert('RGB')).astype(int)  # as decoded (JPEG)
         out = bg.remove_background(src)
         assert out is not None and out != src
         img = np.asarray(Image.open(out).convert('RGB')).astype(int)
         h, w = img.shape[:2]
         assert (h, w) == (320, 240)  # same size as sent
         assert np.all(img[2, 2] >= 245) and np.all(img[h - 3, w - 3] >= 245)  # corners white
-        assert tuple(img[h // 2, w // 2]) == (200, 150, 120)  # the person untouched
+        assert tuple(img[h // 2, w // 2]) == tuple(sent[h // 2, w // 2])  # the person untouched
         assert net, 'the photo went through the network'
 
     def test_the_photo_as_sent_is_kept(self, tmp_path, net):
@@ -110,13 +142,27 @@ class TestTheCutout:
         bg.remove_background(src)
         assert open(src, 'rb').read() == before
 
-    def test_the_edge_is_soft_not_a_hard_cut(self, tmp_path, net):
+    def test_the_networks_mask_is_the_alpha_at_the_photos_size(self, monkeypatch):
+        """MakeItTalk's cut (backgroundremover bg.naive_cutout): the network's mask, resized
+        to the photo, is the alpha, so its soft edge stays soft."""
+        ramp = np.tile(np.linspace(0.0, 1.0, 80, dtype=np.float32), (60, 1))  # 60 x 80
+        monkeypatch.setattr(bg, '_predict_mask', lambda rgb: ramp)
+        alpha = bg.person_alpha(np.zeros((320, 240, 3), dtype=np.uint8))
+        assert alpha.dtype == np.uint8 and alpha.shape == (320, 240)
+        row = alpha[160, :]
+        assert row[0] < 10 and row[-1] > 245
+        assert np.count_nonzero((row > 10) & (row < 245)) > 100, 'the soft edge is kept'
+
+    def test_a_photo_too_large_to_decode_is_kept_as_sent_unread(self, tmp_path, monkeypatch,
+                                                                 net):
+        """The one decode limit (frame_store.MAX_FRAME_PIXELS, which the size bound after
+        the cut applies too) is checked from the header, before a pixel is decoded
+        (review of #122 F3: an 80 MP photo cost GB of memory in the app's process)."""
+        from integrations.vision import frame_store
+        monkeypatch.setattr(frame_store, 'MAX_FRAME_PIXELS', 100 * 100)
         src = _photo(tmp_path / 'face.jpg')
-        alpha = bg.person_alpha(np.asarray(Image.open(src).convert('RGB')))
-        assert alpha.dtype == np.uint8 and alpha.min() == 0 and alpha.max() == 255
-        h, w = alpha.shape
-        row = alpha[h // 2, :]
-        assert 0 < np.count_nonzero((row > 0) & (row < 255)), 'a refined edge has partial alpha'
+        assert bg.remove_background(src) is None
+        assert net == [], 'the photo was decoded and sent to the network'
 
     def test_no_model_here_keeps_the_photo_as_sent(self, tmp_path, monkeypatch):
         """Offline, or the weights not set up yet: the upload is never held or failed by it."""

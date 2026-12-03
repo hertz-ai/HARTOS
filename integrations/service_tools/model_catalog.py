@@ -79,6 +79,7 @@ class ModelType(str, Enum):
     SPEAKER   = 'speaker'    # speaker voiceprints (integrations/audio/voiceprint.py)
     PHONETIC  = 'phonetic'   # sounds as IPA (integrations/service_tools/phonetic_tool.py)
     SPEAKER_TURNS = 'speaker_turns'  # who spoke when (integrations/audio/speaker_turns.py)
+    BG_REMOVE = 'bg_remove'  # a photo's background cut away (integrations/vision/bg_remove.py)
 
     @property
     def label(self) -> str:
@@ -101,6 +102,7 @@ _MODEL_TYPE_LABELS = {
     ModelType.SPEAKER:   'Speaker Voiceprint',
     ModelType.PHONETIC:  'Phonetic Transcription (IPA)',
     ModelType.SPEAKER_TURNS: 'Speaker Turns (who spoke when)',
+    ModelType.BG_REMOVE: 'Photo Background Removal',
 }
 
 # Backwards-compatible dict for code that iterates MODEL_TYPES
@@ -1705,6 +1707,7 @@ class ModelCatalog:
             added += self._populate_speaker_models()
             added += self._populate_phonetic_models()
             added += self._populate_speaker_turns_models()
+            added += self._populate_bg_remove_models()
             claimed = self._claimed_this_run
         finally:
             # Claims never outlive the run that made them, or an entry
@@ -2187,6 +2190,30 @@ class ModelCatalog:
             quality_score=0.7, speed_score=0.9,
             languages=['multilingual'],
             tags=['local', 'speaker', 'cpu-friendly', f'license:{SPEAKER_LICENSE}'],
+        ), persist=False)
+        return 1
+
+    def _populate_bg_remove_models(self) -> int:
+        """The photo background-removal row (owner 2026-12-03: an avatar upload loses its
+        background with "the same model that is used in makeittalk", "packaged within our code
+        and model management of hartos").  Model setup fetches it on need through the
+        orchestrator's 'bg_remove' loader (integrations/vision/bg_remove.py, BgRemoveLoader);
+        nothing bundled.  U^2-Net human seg (Apache-2.0), 176 MB, CPU only: it runs once per
+        upload, so it never takes GPU memory from the main model, and is evicted when idle."""
+        from integrations.vision.bg_remove import (
+            BG_FILE, BG_LICENSE, BG_MODEL_ID, BG_REPO)
+        if self.already_registered(BG_MODEL_ID):
+            return 0
+        self.register(ModelEntry(
+            id=BG_MODEL_ID, name='Photo background remover (U^2-Net human seg)',
+            model_type=ModelType.BG_REMOVE, source='huggingface',
+            repo_id=BG_REPO, files={'model': BG_FILE},
+            vram_gb=0.0, ram_gb=0.8, disk_gb=0.18,
+            backend='torch', supports_gpu=False, supports_cpu=True,
+            idle_timeout_s=300,
+            capabilities={'background_removal': True},
+            quality_score=0.7, speed_score=0.7,
+            tags=['local', 'vision', 'cpu-friendly', f'license:{BG_LICENSE}'],
         ), persist=False)
         return 1
 
