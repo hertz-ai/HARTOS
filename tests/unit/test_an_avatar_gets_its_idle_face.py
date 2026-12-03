@@ -579,14 +579,16 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
     face and videos grafted onto it).  Owner 12-02 again: "always local + central if internet
     available and only local agents if without internet": the page's call reads the same list,
     and with no internet every caller gets the node's agents only."""
-    import ast
     import copy
-    import logging
     import flask
     from core import port_registry
-    _listing(monkeypatch, [('42', {'name': 'Local', 'goal': 'g', 'status': 'completed'})])
+    # The node's copy of a central-made agent names central's image (agent sync), so central's
+    # face and idle videos are its own (test_central_face_goes_only_onto_a_copy_showing_it).
+    _listing(monkeypatch, [('42', {'name': 'Local', 'goal': 'g', 'status': 'completed',
+                                   'image_url': 'https://central.test/agent.png'})])
     monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
-    media = {'teacher_image_url': 'https://central.test/face.png',
+    media = {'image_url': 'https://central.test/agent.png',
+             'teacher_image_url': 'https://central.test/face.png',
              'fillers': [{'type': 'idle', 'video_link': 'https://central.test/idle.mp4'}]}
     lists = {   # as measured on central: the own-rows list carries no face and no videos
         'getprompt_onlyuserid': [{'prompt_id': 42, 'user_id': 'u1'}, {'prompt_id': 50, 'user_id': 'u1'}],
@@ -608,15 +610,7 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
         asked.append(url)
         return _Reply(copy.deepcopy(lists[url.split('/')[-2]]))
 
-    with open(_ENTRY, encoding='utf-8') as f:   # the shipping merge, not a stand-in
-        tree = ast.parse(f.read())
-    body = [n for n in tree.body
-            if (isinstance(n, ast.FunctionDef) and n.name == '_merge_prompts_with_cloud')
-            or (isinstance(n, ast.Assign)
-                and any(getattr(t, 'id', '') == '_CLOUD_MEDIA_FIELDS' for t in n.targets))]
-    assert len(body) == 2
-    ns = {'pooled_get': pooled_get, 'logging': logging}
-    exec(compile(ast.Module(body=body, type_ignores=[]), _ENTRY, 'exec'), ns)
+    ns = _shipping_merge(pooled_get)
     merge = ns['_merge_prompts_with_cloud']
 
     phone = _prompts_client(merge, central='https://central.test')
@@ -641,6 +635,65 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
     ns['pooled_get'] = no_internet
     offline = _prompts_client(merge, central='https://central.test')
     assert [str(p['prompt_id']) for p in offline.get('/prompts?user_id=u1').get_json()] == ['42']
+
+
+def _shipping_merge(pooled_get):
+    """_merge_prompts_with_cloud and _CLOUD_MEDIA_FIELDS as they ship, lifted by AST (the entry
+    module cannot be imported here), with ``pooled_get`` standing in for the network."""
+    import ast
+    import logging
+    with open(_ENTRY, encoding='utf-8') as f:
+        tree = ast.parse(f.read())
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name == '_merge_prompts_with_cloud')
+            or (isinstance(n, ast.Assign)
+                and any(getattr(t, 'id', '') == '_CLOUD_MEDIA_FIELDS' for t in n.targets))]
+    assert len(body) == 2
+    ns = {'pooled_get': pooled_get, 'logging': logging}
+    exec(compile(ast.Module(body=body, type_ignores=[]), _ENTRY, 'exec'), ns)
+    return ns
+
+
+def test_central_face_goes_only_onto_a_copy_showing_it():
+    """Owner 12-02 and again 12-03: "it shows same image for all agents".  Measured 3 Dec on
+    build 421aff1a9, /prompts for one account: all 12 agents made on this desktop that name their
+    own avatar (Rumi 368: avatar 1000000051, her portrait under /uploads/avatars) carried central's
+    stock teacher_image_url and its stock idle clip, and 14 made here with no face at all carried
+    the same; the merge grafted every field the node's copy lacked, and central's copy of an agent
+    made here is central's default face (avatar 1802).  Central's face goes onto the node's copy
+    only when the copy shows that face: never onto one naming its own avatar (its face is that
+    avatar's, get_prompts step 3), else only when its image is central's (13, 54, 82: made on
+    central, image byte for byte central's, central's real face and clips).  avatar-lowvram 12-03:
+    an agent made here shows its own avatar's media or none."""
+    import copy
+    stock = {'teacher_avatar_id': 1802, 'image_url': '',
+             'teacher_image_url': 'https://central.test/stock.png',
+             'fillers': [{'type': 'idle', 'video_link': 'https://central.test/stock_idle.mp4'}],
+             'video_text': 'stock'}
+    own = {'teacher_avatar_id': 2141, 'image_url': 'https://central.test/agent13.png',
+           'teacher_image_url': 'https://central.test/face13.png',
+           'fillers': [{'type': 'idle', 'video_link': 'https://central.test/idle13.mp4'}],
+           'video_text': 'hello'}
+    central = [dict(prompt_id=368, **stock), dict(prompt_id=350, **stock),
+               dict(prompt_id=13, **own), dict(prompt_id=99, **own)]
+
+    class _Reply:
+        status_code = 200
+
+        def json(self):
+            return copy.deepcopy(central)
+    merge = _shipping_merge(lambda url, timeout=None: _Reply())['_merge_prompts_with_cloud']
+    node = [{'prompt_id': '368', 'teacher_avatar_id': 1000000051, 'image_url': '', 'fillers': []},
+            {'prompt_id': '350', 'image_url': '', 'fillers': []},
+            {'prompt_id': '13', 'image_url': own['image_url'], 'fillers': []}]
+    rows = {str(p['prompt_id']): p for p in merge(node, 'https://central.test/x/')}
+    for pid in ('368', '350'):   # its own avatar's face, or none: nothing of central's
+        assert not rows[pid].get('teacher_image_url'), pid
+        assert rows[pid]['fillers'] == [] and not rows[pid]['image_url'], pid
+        assert not rows[pid].get('video_text'), pid
+    assert rows['13']['teacher_image_url'] == own['teacher_image_url']   # central's own face
+    assert rows['13']['fillers'] == own['fillers'] and rows['13']['video_text'] == 'hello'
+    assert rows['99']['source'] == 'cloud'   # a row only central lists is listed as before
 
 
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):

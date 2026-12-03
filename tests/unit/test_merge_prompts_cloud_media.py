@@ -56,8 +56,11 @@ def _load_merge(cloud_items, status=200, raise_exc=None):
 
 class TestCloudMediaGraft:
     def test_colliding_id_adopts_cloud_media_keeps_local_state(self):
+        # Agent sync wrote central's image into the node's copy, so central's
+        # face and idle videos are this agent's own.
         local = [{'prompt_id': '10009855073', 'name': 'LocalName',
-                  'has_recipe': True, 'source': 'local'}]
+                  'has_recipe': True, 'source': 'local',
+                  'image_url': 'https://cdn/x.png'}]
         cloud = [{'prompt_id': '10009855073', 'name': 'CloudName',
                   'fillers': [{'type': 'idle', 'video_link': 'https://cdn/x.mp4'}],
                   'image_url': 'https://cdn/x.png'}]
@@ -71,13 +74,19 @@ class TestCloudMediaGraft:
             "cloud idle filler must survive localization"
         assert rec['image_url'] == 'https://cdn/x.png'
 
-    def test_existing_local_media_not_overwritten(self):
-        local = [{'prompt_id': '1', 'image_url': 'local.png'}]
+    def test_a_copy_showing_another_face_takes_no_cloud_media(self):
+        """Owner 12-02/12-03 "it shows same image for all agents": central's
+        idle video is of central's face, so a copy whose own image differs (or
+        that names its own avatar) keeps its face and takes none of it."""
+        local = [{'prompt_id': '1', 'image_url': 'local.png'},
+                 {'prompt_id': '2', 'image_url': '', 'teacher_avatar_id': 7}]
         cloud = [{'prompt_id': '1', 'image_url': 'cloud.png',
-                  'fillers': [{'type': 'idle', 'video_link': 'v.mp4'}]}]
-        out = _load_merge(cloud)(local, 'u')
-        assert out[0]['image_url'] == 'local.png'
-        assert out[0]['fillers'][0]['video_link'] == 'v.mp4'
+                  'fillers': [{'type': 'idle', 'video_link': 'v.mp4'}]},
+                 {'prompt_id': '2', 'image_url': '', 'teacher_image_url': 'stock.png',
+                  'fillers': [{'type': 'idle', 'video_link': 'stock.mp4'}]}]
+        out = {p['prompt_id']: p for p in _load_merge(cloud)(local, 'u')}
+        assert out['1'] == {'prompt_id': '1', 'image_url': 'local.png'}
+        assert out['2'] == {'prompt_id': '2', 'image_url': '', 'teacher_avatar_id': 7}
 
     def test_cloud_only_agent_still_appended(self):
         local = [{'prompt_id': '1'}]

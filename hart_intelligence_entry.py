@@ -14288,8 +14288,9 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     Local-first: when the same prompt_id exists in both, the local copy
     is kept (it carries the newer recipe payload + filesystem-side
     metadata) — but it ADOPTS the cloud twin's media fields
-    (``_CLOUD_MEDIA_FIELDS``) when it lacks them, so cloud-hosted idle
-    filler videos survive localization.  Cloud failures are swallowed so
+    (``_CLOUD_MEDIA_FIELDS``) when it lacks them and shows the twin's face
+    (names no avatar of its own, and its image is the twin's), so
+    cloud-hosted idle filler videos survive localization.  Cloud failures are swallowed so
     a flaky DB never breaks the local-only listing — same best-effort
     contract both /prompts and /prompts/public have always offered.
 
@@ -14305,6 +14306,16 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
                 _pid = str(item.get('prompt_id', ''))
                 local_twin = by_id.get(_pid)
                 if local_twin is not None:
+                    # Central's face is this agent's only when the node's copy shows it: never
+                    # for a copy naming its own avatar (its face is that avatar's: get_prompts
+                    # step 3), else only when its image is central's.  Central's copy of an agent
+                    # made on this node carries central's default face; grafted, every such
+                    # agent showed the same stock face and idle clip (owner 12-02/12-03 "it
+                    # shows same image for all agents"; measured on 26 rows, 3 Dec).
+                    if (local_twin.get('teacher_avatar_id')
+                            or not local_twin.get('image_url')
+                            or local_twin.get('image_url') != item.get('image_url')):
+                        continue
                     # Graft cloud media onto the winning local record.
                     for _f in _CLOUD_MEDIA_FIELDS:
                         if not local_twin.get(_f) and item.get(_f):
