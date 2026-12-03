@@ -21,9 +21,14 @@ logger = logging.getLogger(__name__)
 class ResonanceIdentifier:
     """Dispatch biometric operations to HevolveAI. No local ML."""
 
-    def hear_voice(self, user_id: str, audio_path, words: str = ''):
+    def hear_voice(self, user_id: str, audio_path, words: str = '', voiced=None):
         """Which voice on ``user_id``'s device said ``words`` (the audio file
         the device sent): {'voice': 'A', 'score': .., 'new': ..} or None.
+
+        ``voiced``: the speech labelled in that audio, which the voiceprint
+        is taken from (an open mic's final; C8, identity design 12-03, review
+        F2: it comes through here, never to voiceprint directly).  None hears
+        the whole audio, as the phone's clip is heard.
 
         The one place speaker identity is asked for (hartos-52's review of V1:
         the diarization sidecar and the transcribe route both come here, no
@@ -47,7 +52,7 @@ class ResonanceIdentifier:
             logger.warning(f"The person's current agent could not be read: {e}")
         try:
             from integrations.audio import voiceprint
-            return voiceprint.hear(person, audio_path, words, agent=agent)
+            return voiceprint.hear(person, audio_path, words, voiced=voiced, agent=agent)
         except Exception as e:
             logger.warning(f"Voice could not be told apart: {e}")
             return None

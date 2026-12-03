@@ -2126,6 +2126,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     connection, in bytes.  The final keeps the words they place in or near
     labelled speech.  Its start is taken here, after the finals before it
     are done, since a ceiling final may have carried audio in front of it.
+    Its voice is heard by the labelled speech in it (_HeardSpeech.speech_of,
+    C8): the voiceprint never takes the room around the speech, and the
+    phones still hear all of it.  A final with labelled speech that Whisper
+    wrote no words for is heard too (voiceprint keeps it for a stream with
+    an agent).
 
     ``lane``: that open mic's _SpeechLabels, given with ``heard``.  For a
     mic final (design_1201 speaker_turns_live.md):
@@ -2220,6 +2225,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         if len(said) < len(words):
             text = ''.join(w[2] for w in said).strip()
             words = said
+    # C8: the labelled speech in this final, which its voice is heard by (the
+    # phones still hear all of it).  None for a final with no labels, which
+    # is heard whole as before.
+    voiced = (heard.speech_of(start_s, pcm)
+              if heard is not None and start_s is not None else None)
     sent = len(words) if words and text else len(text.split())
     tags, out_at = [], None
     if text:
@@ -2284,17 +2294,24 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # that line so its end does not cut it off.
         if user_id and not call_id and not each_heard:
             if lane is not None:
-                told = await loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                told = await loop.run_in_executor(None, functools.partial(
+                    _hear_voice, user_id, pcm, text, voiced=voiced))
                 tags = [(told or {}).get('voice') or '?']
             else:
                 loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
-    elif pcm and user_id and not call_id and _phones_wanted(user_id):
+    elif pcm and user_id and not call_id and (voiced or _phones_wanted(user_id)):
         # A finished utterance Whisper wrote no words for still goes to the
         # phonetic model while the person's agent works on speech: a soft or
         # short child sound reaches the agent as sounds, on a line with no
-        # words (design asr_nothing_missed v3, B1).  Nothing is sent to the
-        # page; voiceprint.hear keeps the line only when there are sounds.
-        loop.run_in_executor(None, _hear_voice, user_id, pcm, '')
+        # words (design asr_nothing_missed v3, B1).  It is also heard when its
+        # labels place speech in it, from that speech (C8): voiceprint grows
+        # the voice's profile from it for a stream with an agent, words or
+        # not (owner 11-30).  Nothing is sent to the page; voiceprint.hear
+        # keeps the line only when there are sounds.  A final with no labels
+        # is heard as before.
+        hear = (_hear_voice if voiced is None
+                else functools.partial(_hear_voice, voiced=voiced))
+        loop.run_in_executor(None, hear, user_id, pcm, '')
         if notice:
             await websocket.send(json.dumps({'notice': notice}))
     elif notice:
@@ -2326,13 +2343,15 @@ def _phones_wanted(user_id) -> bool:
         return False
 
 
-def _hear_voice(user_id, pcm: bytes, words: str):
+def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None):
     """Tell apart the voice of one finalized mic utterance (PCM16 16 kHz
     mono, in memory: nothing is written) for ``user_id``'s voice window.
+    ``voiced``: its labelled speech, which the voiceprint is taken from (C8);
+    None for a final with no labels, heard whole.
     Returns voiceprint's answer ({'voice': 'A', ...}), or None."""
     try:
         from core.resonance_identifier import ResonanceIdentifier
-        return ResonanceIdentifier().hear_voice(str(user_id), pcm, words)
+        return ResonanceIdentifier().hear_voice(str(user_id), pcm, words, voiced=voiced)
     except Exception:
         logger.warning('STT stream: the voice was not told apart', exc_info=True)
         return None
@@ -2724,6 +2743,26 @@ class _HeardSpeech:
         """A label window over [start_s, end_s] heard two or more voices: the
         final waits for who spoke when (rv_1ab3 F2; design_1201 S4)."""
         return any(e > start_s and s < end_s for s, e in self.voiced)
+
+    def speech_of(self, start_s: float, pcm: bytes) -> bytes:
+        """The audio of the labelled speech inside a final that starts at
+        ``start_s`` (connection seconds) and holds ``pcm``: each stretch once,
+        however many windows labelled it, in time order.  b'' when the labels
+        place no speech in it.  What the final's voice is heard by (C8,
+        identity design 12-03): never the room around the speech."""
+        end_s = start_s + len(pcm) / float(self.bps)
+        merged = []
+        for s, e in sorted((max(s, start_s), min(e, end_s)) for s, e in self.spans):
+            if e <= s:
+                continue
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return b''.join(
+            pcm[int(round((s - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE:
+                int(round((e - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE]
+            for s, e in merged)
 
     def keeps(self, start_s: float, end_s: float) -> bool:
         """The word Whisper timed at [start_s, end_s] (connection seconds)

@@ -438,7 +438,7 @@ class TheCeilingCarryAndTheCut(unittest.TestCase):
             return model(buf, keep_buffer=keep_buffer, language=language, kind=kind)
 
         with mock.patch.object(wt, '_hear_voice',
-                               lambda user_id, data, words: heard.append((data, words))), \
+                               lambda user_id, data, words, voiced=None: heard.append((data, words))), \
                 mock.patch.object(wt, '_phones_wanted', lambda user_id: False):
             socket = _serve_labelled(_Mic([CONTINUOUS, *_frames_of(pcm), FINAL],
                                           path='/?user_id=42'),

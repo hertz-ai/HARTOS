@@ -186,9 +186,9 @@ def _open_mic(test, messages, diarizer, label_s=0.0, mic=None, ready=True, befor
         labels.append((t0, time.perf_counter()))
         return out
 
-    def _hear(user_id, pcm, words):
+    def _hear(user_id, pcm, words, voiced=None):
         heard.append((user_id, bytes(pcm), words))
-        return real_hear(user_id, pcm, words)
+        return real_hear(user_id, pcm, words, voiced=voiced)
 
     voiceprint.forget(PERSON)
     test.addCleanup(voiceprint.forget, PERSON)

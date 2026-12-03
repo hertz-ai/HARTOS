@@ -233,16 +233,26 @@ def _cosine(a, b) -> float:
     return float(a @ b / d) if d else 0.0
 
 
-def hear(person: str, audio_path, words: str = '', agent=None) -> Optional[dict]:
+def hear(person: str, audio_path, words: str = '', voiced=None,
+         agent=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
     {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
     model yet, audio too short or unreadable, no person).  For a person whose
     current agent works on speech, while the phonetic model is loaded, the
     line also keeps the sounds heard (phonetic_tool.phones).  Memory only.
 
+    ``voiced``: the PCM16 of the speech NeMo labelled in the audio (an open
+    mic's final; C8, identity design 12-03).  Given, the voiceprint is taken
+    from it alone, never from the room around it, while the phones still
+    hear the whole audio; b'' (no labelled speech) gives no voiceprint.
+    None: the whole audio, as the phone's clip and a final with no labels
+    are heard.
+
     ``agent``: the prompt_id of the agent the person's own latest turn was
-    with (ResonanceIdentifier.hear_voice reads it; S0, identity design
-    12-03), or None.  Carried for the agent's persona voice profiles (C9).
+    with (ResonanceIdentifier.hear_voice reads it; S0), or None.  A line with
+    no words that holds labelled speech is heard for a stream with an agent
+    even with no sounds: its voice's profile grows from vocal sound with or
+    without words (owner 11-30).
 
     The sounds are heard first.  When the speaker part cannot place the voice
     (its model not loaded, a clip under MIN_SECONDS, no voiceprint), they
@@ -275,12 +285,14 @@ def hear(person: str, audio_path, words: str = '', agent=None) -> Optional[dict]
         said = ''
     words = str(words or '')
     spoken = bool(words.strip())
-    if not spoken and not said:
+    if not spoken and not said and not (voiced and agent):
         return None
+    # The voiceprint's audio: the labelled speech when the caller has it.
+    voice = samples if voiced is None else read_audio(voiced)
     emb = None
-    if speaker and len(samples) >= MIN_SECONDS * SAMPLE_RATE:
+    if speaker and len(voice) >= MIN_SECONDS * SAMPLE_RATE:
         try:
-            emb = _embed_samples(_extractor, samples)
+            emb = _embed_samples(_extractor, voice)
         except Exception:
             logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
             emb = None
@@ -317,14 +329,16 @@ def hear(person: str, audio_path, words: str = '', agent=None) -> Optional[dict]
             # The voice is not placed: sounds with no voiceprint, or a line
             # with no words that matches no known voice.  Its sounds are kept
             # under '?', no voice is added (B2, B4).
-            heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
-            heard.append((now, '?', 0.0, words[:200], said))
+            if said:
+                heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+                heard.append((now, '?', 0.0, words[:200], said))
             return None
         if not spoken:
             # A line with no words names the known voice it matches and moves
-            # nothing: no averaging, no clock (B4).
-            heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
-            heard.append((now, best['letter'], round(best_score, 2), '', said))
+            # nothing: no averaging, no clock (B4).  Kept only with sounds.
+            if said:
+                heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+                heard.append((now, best['letter'], round(best_score, 2), '', said))
             return {'voice': best['letter'], 'score': round(best_score, 2), 'new': False}
         if new:
             # A ninth voice drops the one heard longest ago and frees its

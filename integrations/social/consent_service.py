@@ -469,6 +469,11 @@ def _emit(topic: str, data: dict, msg_id: str = None):
                 # The ask's own id (its row's), as its push carries it: a
                 # client answers by it without taking msg_id apart.
                 note['request_id'] = push['data']['request_id']
+                # The push's own words (the one builder, scrubbed once): the
+                # phone's in-app card for this note says what its lock-screen
+                # push says (AGT-73: owner OW1113 2026-12-01 "Yes, copy
+                # title+body", re-confirmed 2026-12-03).
+                note['title'], note['body'] = push['title'], push['body']
                 # A channel's one card for several values: the desktop card
                 # is drawn from this note, so it names the same fields, the
                 # same JSON string, as the phone's push.
