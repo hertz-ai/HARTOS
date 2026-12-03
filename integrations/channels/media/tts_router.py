@@ -690,6 +690,41 @@ ENGINE_REGISTRY: Dict[str, TTSEngineSpec] = {
             # specifically can `pip install uroman` separately.
         ),
     ),
+    # DviTTS-Nano (owner 2026-12-03: IndiCodec-Lite "for realtime speech" in
+    # ten Indian languages; owner's choice "DviTTS-Nano on CPU for speed").
+    # The ONNX build of DviTTS on the IndiCodec-Lite decoder: CPU only, no
+    # torch, 18 preset voices, no cloning.  It speaks hi/mr/bn/pa/gu/or (and
+    # English, not routed to it); NOT ta/te/kn/ml.  Its own venv with exact
+    # pins (the app env holds numpy 1.26 and an onnxruntime that chromadb,
+    # faster_whisper and piper share); weights through
+    # model_storage at a pinned revision (dvitts_tool.NANO_REVISION).
+    # Full DviTTS (GPU, cloning) waits for CUDA torch inside a venv and the
+    # agent-has-a-sample rule (design_127_dvitts.md, hevolve-66e6).
+    'dvitts_nano': TTSEngineSpec(
+        engine_id='dvitts_nano',
+        device=TTSDevice.CPU_ONLY,
+        vram_key='',
+        languages=('hi', 'mr', 'bn', 'pa', 'gu', 'or'),
+        quality=0.85,
+        voice_clone=False,
+        latency_gpu_ms=0,
+        latency_cpu_ms=600,      # card figure (~1x real time, x86 ONNX), not yet measured here
+        latency_cloud_ms=0,
+        tool_module='integrations.service_tools.dvitts_tool',
+        tool_function='dvitts_nano_synthesize',
+        tool_worker_attr='_tool',
+        required_package='onnxruntime',
+        # requests: the worker runs gpu_worker from the app root, and
+        # core/__init__ imports core.http_pool -> requests; every other venv
+        # has it through torch/transformers, this one has neither (review
+        # a3a3e08b A1).  Same pin as integrations/trends/daily_job.py.
+        pip_install_plan=(
+            'onnxruntime==1.32.0', 'tokenizers==0.23.3', 'numpy==2.5.5',
+            'soundfile==0.14.0', 'num2words==0.5.14', 'indic-numtowords==1.1.0',
+            'requests==2.34.2',
+        ),
+        install_target='venv',
+    ),
 }
 
 # Pristine snapshot of the code-shipped seed, captured BEFORE any runtime
@@ -767,16 +802,19 @@ LANG_ENGINE_PREFERENCE: Dict[str, List[str]] = {
     # 100-400 training hours per major Indic language vs parler's ~10,
     # and adds voice cloning which parler lacks entirely.  XTTS-v2
     # adds Hindi (only); MMS-TTS adds the rest as 1 GB-tier coverage.
-    'hi': ['omnivoice', 'indic_parler', 'xtts_v2', 'chatterbox_ml', 'cosyvoice3', 'mms_tts', 'espeak'],
+    # dvitts_nano heads hi/mr/bn/pa/gu/or (owner 2026-12-03, "DviTTS-Nano on
+    # CPU for speed"): realtime on the CPU, so a reply in those languages
+    # never waits for GPU memory; it does not speak ta/te/kn/ml.
+    'hi': ['dvitts_nano', 'omnivoice', 'indic_parler', 'xtts_v2', 'chatterbox_ml', 'cosyvoice3', 'mms_tts', 'espeak'],
     'ta': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'te': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'bn': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'gu': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'bn': ['dvitts_nano', 'omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'gu': ['dvitts_nano', 'omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'kn': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'ml': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'mr': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'or': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
-    'pa': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'mr': ['dvitts_nano', 'omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'or': ['dvitts_nano', 'omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
+    'pa': ['dvitts_nano', 'omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'ur': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     'as': ['omnivoice', 'indic_parler', 'chatterbox_ml', 'mms_tts', 'espeak'],
     # mms_tts is named only for a language in mms_tts_tool.ISO1_TO_ISO3
@@ -2000,6 +2038,12 @@ class TTSRouter:
                 'mms_tts_synthesize',
                 text, language, voice, output_path,
             )
+        elif engine_id == 'dvitts_nano':   # CPU worker; the generic tool call (#127)
+            return self._call_gpu_engine(
+                'integrations.service_tools.dvitts_tool',
+                'dvitts_nano_synthesize',
+                text, language, voice, output_path,
+            )
         return {'error': f'Unknown engine: {engine_id}'}
 
     def _call_luxtts(self, text, voice, output_path, device):
@@ -2273,6 +2317,7 @@ _ENGINE_DISPLAY_NAMES: Dict[str, str] = {
     'melotts':          'MeloTTS (CPU/GPU, 6 langs, neural)',
     'xtts_v2':          'XTTS-v2 (GPU, 17 langs, voice-clone)',
     'mms_tts':          'MMS-TTS (CPU/GPU, 50+ langs via VITS)',
+    'dvitts_nano':      'DviTTS-Nano (CPU, 6 Indian languages, realtime)',
 }
 
 # Extra capabilities per engine that don't map 1-to-1 onto TTSEngineSpec fields
@@ -2418,6 +2463,7 @@ _ENGINE_DISK_GB: Dict[str, float] = {
     'melotts':          1.5,    # 6 per-lang checkpoints, ~250 MB each
     'xtts_v2':          2.0,    # weights + speakers + config
     'mms_tts':          0.2,    # ~150 MB per lang lazy-downloaded
+    'dvitts_nano':      0.33,   # dvitts_tool.NANO_FILES at 64d8dc3: 331 MB
 }
 
 # Approximate RAM needed for CPU-capable engines (GB)
@@ -2434,6 +2480,7 @@ _ENGINE_RAM_GB: Dict[str, float] = {
     'melotts':          2.0,
     'xtts_v2':          3.0,
     'mms_tts':          1.5,
+    'dvitts_nano':      1.0,    # four ONNX sessions (~290 MB) + runtime; estimate, not measured
 }
 
 

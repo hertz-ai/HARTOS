@@ -43,6 +43,32 @@ class TestTheEngine:
                 'num2words', 'indic-numtowords'} <= names
         assert not names & {'torch', 'torchaudio', 'llama-cpp-python'}
 
+    def test_its_venv_can_import_the_worker_dispatcher(self):
+        """The worker runs gpu_worker from the app root, and core/__init__ imports core.http_pool
+        -> requests (review a3a3e08b A1: every other venv has it through torch/transformers,
+        this one has neither, so the first Hindi start died)."""
+        plan = tr.ENGINE_REGISTRY['dvitts_nano'].pip_install_plan
+        assert any(p.lower().startswith('requests==') for p in plan), plan
+
+    def test_its_worker_runs_on_the_cpu(self):
+        """run_mode 'cpu': never an eviction candidate for GPU room, no VRAM row, no GPU seen
+        (review A3; phonetic_tool and speaker_turns set the same field)."""
+        from integrations.service_tools import dvitts_tool as dt
+        assert dt._tool.run_mode == 'cpu'
+
+    def test_the_router_runs_it(self):
+        """TTSRouter._execute dispatches it like every tool engine (review A4: it answered
+        'Unknown engine: dvitts_nano' on /api/voice/speak and phone-call paths)."""
+        from unittest.mock import MagicMock
+        router = tr.TTSRouter()
+        router._call_gpu_engine = MagicMock(return_value={'path': 'x.wav'})
+        spec = tr.ENGINE_REGISTRY['dvitts_nano']
+        cand = tr.TTSCandidate(engine=spec, location=tr.TTSLocation.LOCAL, device='cpu',
+                               estimated_latency_ms=600, quality_score=spec.quality)
+        router._execute(cand, 'नमस्ते', 'hi', None, None)
+        assert router._call_gpu_engine.call_args.args[:2] == (
+            'integrations.service_tools.dvitts_tool', 'dvitts_nano_synthesize')
+
 
 class TestTheOneLadder:
     @pytest.mark.parametrize('lang', NANO_LANGS)
@@ -95,13 +121,14 @@ class TestTheWeightsArePinned:
 
     def test_weights_come_through_model_storage_at_that_revision(self, monkeypatch):
         from integrations.service_tools import dvitts_tool as dt
-        from integrations.service_tools import model_storage as ms
+        # The module, by its full path: the package exports the INSTANCE under the same name.
+        from integrations.service_tools.model_storage import model_storage as store
         calls = []
 
         def fake(tool_name, repo_id, **kw):
             calls.append((tool_name, repo_id, kw.get('revision'), kw.get('allow_patterns')))
-            return ms.model_storage.get_tool_dir(tool_name)
-        monkeypatch.setattr(ms.model_storage, 'download_hf_model', fake)
+            return store.get_tool_dir(tool_name)
+        monkeypatch.setattr(store, 'download_hf_model', fake)
         dt.ensure_weights()
         assert len(calls) == 1
         tool, repo, rev, patterns = calls[0]
