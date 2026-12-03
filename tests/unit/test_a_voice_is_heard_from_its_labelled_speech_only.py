@@ -18,8 +18,8 @@ person's voices are matched by.  Now:
     when the person's stream has an agent (S0): the voice's profile grows from
     its sounds, words or not (owner 11-30); with no agent it is heard as
     before (only for a speech agent's phones);
-  * a final with no labels (no labeller here, or the stream's first second
-    until C2) and the phone's transcribe route are heard as before, whole.
+  * a final with no labels (no labeller here) and the phone's transcribe
+    route are heard as before, whole.
 
 Through the real stream handler (a socket handing over microphone frames, a
 scripted speech_in, a stand-in decode), the real ResonanceIdentifier and the

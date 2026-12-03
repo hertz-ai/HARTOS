@@ -110,9 +110,9 @@ class TheLabellerArrivesMidStream(unittest.TestCase):
         self.assertTrue(all(w.windows), 'a label window was asked before the labeller arrived')
         kinds = [k for k, _ in w.decodes]
         self.assertNotIn('flush', kinds, 'the room was decoded at the 60 s ceiling')
-        # The one final is the stream's first second, at the first cut, as on
-        # a stream labelled from its start.
-        self.assertEqual([k for k, _ in _final_audio(w.decodes)], ['pause'])
+        # No final: the labels judge the stream's first second like the rest
+        # of the room (C2), as on a stream labelled from its start.
+        self.assertEqual([k for k, _ in _final_audio(w.decodes)], [])
         self.assertEqual(socket.sent, [])
         said = [r for r in logs.output if 'STT stream: speech labels' in r]
         self.assertEqual(len(said), 2, said)

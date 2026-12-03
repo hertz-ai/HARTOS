@@ -13,8 +13,9 @@ model (a span wherever a window holds a voice):
   * a 0.05 s piece of the buffer is cut only when it is older than 5 s and 3
     or more answered windows called it silent; a piece left with fewer
     answers (skipped ticks) gets a catch-up window, so the cut never stalls;
-  * the stream's first second is never cut (every window over it starts at
-    the stream's first sample);
+  * the stream's first second is judged by the labels like every other
+    second (C2, pipeline plan 12-03): room in it is cut and never decoded,
+    and a first word the labels hear is kept;
   * no interim decode while the buffer holds no labelled speech;
   * a labelled pause of STREAM_PAUSE_SECONDS ends the utterance;
   * an answer is placed by its own window's time, and acts on nothing once
@@ -145,23 +146,22 @@ def _seconds(name):
 
 
 def _kept_bound_bytes():
-    """What the open buffer may hold in a room: the stream's first second,
-    the 5 s (one window and one step) no piece is cut before, and up to two
-    steps more between answers."""
+    """What the open buffer may hold in a room: the 5 s (one window and one
+    step) no piece is cut before, up to two steps more between answers, and
+    one step of slack."""
     step, window = _seconds('LABEL_STEP_SECONDS'), _seconds('LABEL_WINDOW_SECONDS')
     return int((step + window + step + 2 * step) * RATE) * 2
 
 
 class TheRoomIsNeverDecoded(unittest.TestCase):
 
-    def test_ninety_seconds_of_room_give_no_flush_and_one_decode_of_the_first_second(self):
-        # The one decode is the stream's first second, never cut (every
-        # window over it starts at the stream's first sample): at most 1 s
-        # of room per connection, which Whisper finds no words in.
+    def test_ninety_seconds_of_room_give_no_flush_and_no_decode(self):
+        # C2: the stream's first second is room the labels call silent like
+        # the rest, so nothing of it goes to Whisper.
         decodes, asked = [], []
         socket = _serve_labelled(_Mic([CONTINUOUS, *_frames(90.0, ROOM)]), _labeller(),
                                  _transcriber(decodes), asked=asked)
-        self.assertEqual([(k, len(d)) for k, d in decodes], [('pause', 2 * RATE)])
+        self.assertEqual([(k, len(d)) for k, d in decodes], [])
         self.assertEqual(socket.sent, [])
         self.assertEqual(len(asked), 1, 'the check runs once per stream')
 
@@ -169,7 +169,7 @@ class TheRoomIsNeverDecoded(unittest.TestCase):
         decodes = []
         _serve_labelled(_Mic([CONTINUOUS, *_frames(90.0, ROOM), FINAL]), _labeller(),
                         _transcriber(decodes))
-        self.assertEqual([k for k, _ in decodes], ['pause', 'client'])
+        self.assertEqual([k for k, _ in decodes], ['client'])
         self.assertLessEqual(len(decodes[-1][1]), _kept_bound_bytes())
 
     def test_a_push_to_talk_stream_asks_for_no_labels(self):
@@ -190,9 +190,9 @@ class SpeechThenALabelledPause(unittest.TestCase):
         self.assertEqual(socket.finals(), [SAID])
         self.assertEqual(socket.ends(), [])
         finals = [d for k, d in decodes if k != 'interim']
-        # The stream's first second on its own (at the first cut), then the speech.
-        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause', 'pause'])
-        self.assertEqual(finals[0], _audio(1.0, ROOM))
+        # The speech's final only: the room in front of the first window and
+        # a step, the stream's first second with it, is cut undecoded (C2).
+        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause'])
         loud = _loud(finals[-1])
         self.assertEqual(len(loud), int(2.0 * RATE), 'the speech was cut')
         self.assertLess(loud[0], int(20.0 * RATE), 'the 20 s of room in front was never cut')
@@ -251,23 +251,64 @@ class WindowsEndOnTheSecond(unittest.TestCase):
                          [min(k * RATE, window) for k in range(1, 13)])
 
 
-class TheFirstSecond(unittest.TestCase):
+def _writes_words_for_any_sound(decodes):
+    """A stand-in decode that writes words for any sound, as Whisper wrote
+    "Thank you." for a first second of room on build #24, and records every
+    decode as (the final's kind or 'interim', its audio)."""
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        data = buf.getvalue()
+        decodes.append(('interim' if keep_buffer else kind, data))
+        if keep_buffer:
+            wt._decode_timing.quiet_s = None
+            return ('Thank you.', 'en')
+        wt._decode_timing.kept_words = [[0.0, len(data) / 2.0 / RATE, ' Thank you.']]
+        return ('Thank you.', 'en')
+    return _transcribe
 
-    def test_the_streams_first_second_is_never_cut_and_is_decoded_on_its_own(self):
-        # At the first cut it goes to Whisper as an utterance of its own
-        # (rv_f99d F1): waiting for its buffer's final could be forever.
+
+class TheFirstSecondIsJudgedByTheLabels(unittest.TestCase):
+    """C2 (pipeline plan 12-03): NeMo judges the stream's first second like
+    every other.  Until C2 the first second went to Whisper on its own, at
+    the first cut, and its words were sent as Whisper wrote them (rv_f99d F1,
+    rv_stt2 F1): live on build #24 at 20:19:09 IST, server.log read "STT final
+    (pause): start=0.00 end=1.00 decoded=2 sent=2 judged=no ... (sent
+    unjudged)" (build #24's wording; C6 made it tail=no and "(no tail
+    label)") and "Thank you." was dispatched as the person's turn.  The
+    labels' union reading hears a voice at a window's first sample (0 of 55
+    missed, n1_bench 12-02), which the old 10-of-36 miss was."""
+
+    def test_room_in_the_first_second_sends_nothing(self):
         first = _audio(1.0, 150)            # under the voice line, but not the room
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames_of(first), *_frames(15.0, ROOM)]),
+            _labeller(), _writes_words_for_any_sound(decodes))
+        self.assertEqual(socket.sent, [], 'words Whisper wrote for the room were sent')
+        self.assertEqual(decodes, [], 'the first second of room went to Whisper')
+
+    def test_a_first_word_the_labels_hear_is_kept(self):
+        voice = _audio(0.6, VOICE)
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames_of(voice), *_frames(15.0, ROOM)]),
+            _labeller(), _transcriber(decodes))
+        self.assertEqual(socket.finals(), [SAID])
+        finals = [d for k, d in decodes if k != 'interim']
+        self.assertEqual(len(finals), 1, [k for k, _ in decodes])
+        self.assertEqual(finals[0][:len(voice)], voice, 'the first word was cut')
+
+    def test_the_pages_end_decodes_the_newest_audio_whole(self):
+        first = _audio(1.0, 150)
         rest = _audio(30.0, ROOM)
         decodes = []
         socket = _serve_labelled(
             _Mic([CONTINUOUS, *_frames_of(first), *_frames_of(rest), FINAL]),
             _labeller(), _transcriber(decodes))
-        self.assertEqual([k for k, _ in decodes], ['pause', 'client'])
-        self.assertEqual(decodes[0][1], first, 'the first second was cut or not decoded')
+        self.assertEqual([k for k, _ in decodes], ['client'])
         # Silently: only the end of the page's flush (S-flush).
         self.assertEqual(socket.sent, [{'flushed': True}],
                          'a decode with no words did not end silently')
-        data = decodes[1][1]
+        data = decodes[0][1]
         self.assertLess(len(data), len(rest), 'nothing was cut')
         # What the page's end decodes is the newest audio, whole: no gap.
         self.assertEqual(data, (first + rest)[-len(data):])
@@ -275,19 +316,16 @@ class TheFirstSecond(unittest.TestCase):
 
 class SpeechAtTheStreamsFirstSample(unittest.TestCase):
     """rv_f99d F1, probed on f99df51ef: 0.6 s of voice at sample 0 that the
-    labels missed was never decoded (9,600 samples), because the first
-    second waited for a final that a quiet open mic never gives.
+    labels missed was never decoded, because the first second waited for a
+    final that a quiet open mic never gives.  rv_stt2 F1 then sent that
+    second's words unjudged.  Since C2 the labels judge it: what no window
+    labels is not sent, and the union reading is what hears a voice at a
+    window's first sample (below)."""
 
-    rv_stt2 F1 on 2e4a4de80: that first second's final then lost its words to
-    the labels' keep rule, which sends only words near labelled speech; the
-    labels called this second silent, so the word Whisper heard in it was
-    dropped.  The first second goes to Whisper because the labels may have
-    missed it, so its final is sent as Whisper wrote it."""
-
-    def test_a_word_the_labels_miss_at_sample_zero_is_decoded_as_a_final(self):
+    def test_a_word_no_window_labels_at_sample_zero_is_not_sent(self):
         def _misses_the_streams_start(x, spans):
-            # Every window over the stream's first sample starts on it (the
-            # old 10-of-36 miss), and here every one of them misses it.
+            # Every window over the stream's first sample starts on it, and
+            # here every one of them misses it.
             return [] if abs(int(x[0])) >= LINE else spans
 
         voice = _audio(0.6, VOICE)
@@ -295,9 +333,8 @@ class SpeechAtTheStreamsFirstSample(unittest.TestCase):
         socket = _serve_labelled(
             _Mic([CONTINUOUS, *_frames_of(voice), *_frames(15.0, ROOM)]),
             _labeller(answer=_misses_the_streams_start), _transcriber(decodes))
-        self.assertEqual(socket.finals(), [SAID])
-        finals = [d for k, d in decodes if k != 'interim']
-        self.assertEqual(sum(len(_loud(d)) for d in finals), len(_loud(voice)))
+        self.assertEqual(socket.finals(), [])
+        self.assertEqual([k for k, _ in decodes if k != 'interim'], [])
 
     def test_speech_from_sample_zero_past_the_first_second_loses_nothing(self):
         # rv_e036 N1: speech from the stream's first sample to 1.5 s, which

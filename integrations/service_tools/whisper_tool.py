@@ -1701,8 +1701,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
 # real-room timeline (window_bench.py): child 20/20, soft 20/20,
 # slow+fan+quiet 48/48 found; 2.9 s of 396 s of room called speech; 0.34
 # CPU-seconds per audio second on one thread.  The stream's first second has
-# no window with audio in front of it, so it is never cut: it is decoded as an
-# utterance of its own.
+# no window with audio in front of it; the union reading labels a word there
+# (0 of 55 missed, n1_bench 12-02), so it is judged like any other (C2).
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
@@ -3009,10 +3009,12 @@ class _SpeechLabels:
         """Rule 1, for a buffer that holds no labelled speech (so every window
         that answered over it called it silent): how far its head may be cut,
         and the first settled bin that stopped the cut for want of answers
-        (None when none did).  The stream's first step (its first second) is
-        never cut: every window over it starts at the stream's first sample,
-        where a word was missed in 10 of 36 cases (rv_36c0)."""
-        start = max(head, self.step)
+        (None when none did).  The stream's first second is cut like any
+        other (C2, pipeline plan 12-03): the floor that kept it was there
+        because windows starting on the stream's first sample missed a word
+        there in 10 of 36 cases (rv_36c0), and the labels' union reading
+        labels such a word in 0 of 55 (n1_bench 12-02)."""
+        start = head
         limit = received - self.settled
         i = start // self.bin
         while (i + 1) * self.bin <= limit and self.answers.get(i, 0) >= self.needed:
@@ -3359,13 +3361,13 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.debug(f"STT stream: an utterance's end was not sent: {e}")
 
-    def _finalize(buf, kind, carry_into=None, end=None, by_labels=True):
+    def _finalize(buf, kind, carry_into=None, end=None):
         # ``kind``: how the utterance ended ('client': the page ended it;
         # 'pause': the model's words stopped; 'flush': the buffer reached its
         # most), carried to the decode's log line.  ``end``: where ``buf``
         # ends in the connection, in bytes (all received so far by default).
-        # ``by_labels``: False sends the words as Whisper wrote them, for
-        # audio the labels may have missed (the stream's first second).
+        # Every open-mic final is judged by its labels, the stream's first
+        # second too (C2).
         nonlocal final_task
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
@@ -3375,7 +3377,7 @@ async def _stt_stream_handler(websocket):
         # The speech labels as they stand when this utterance closes: its
         # words are kept by them (_HeardSpeech).  Its start is taken by
         # _emit_final, after ``before``.
-        heard = labels.snapshot() if labels is not None and by_labels else None
+        heard = labels.snapshot() if labels is not None else None
         end = received if end is None else end
         # C11: when it closed on the camera's clock, and how much the stream
         # had received by then, so its seconds map to camera frame times.
@@ -3563,29 +3565,14 @@ async def _stt_stream_handler(websocket):
                             # holds the buffer keeps it).  Only while the
                             # buffer holds no labelled speech, so the room
                             # before speech stays in front of it (nothing
-                            # younger than a window and a step is cut).
+                            # younger than a window and a step is cut).  The
+                            # stream's first second too (C2): until 12-03 it
+                            # went to Whisper on its own at the first cut and
+                            # its words were sent unjudged, and room in it
+                            # became a turn ("Thank you.", build #24 20:19:09).
                             cut_to, _short = labels.silent_until(head, received)
                             if cut_to > head:
-                                if head < labels.step:
-                                    # The stream's first second is never cut:
-                                    # it goes to Whisper now as an utterance of
-                                    # its own, through the same final path and
-                                    # after what is still decoding.  Whisper
-                                    # decides what it holds; a decode with no
-                                    # words ends silently, as any final does,
-                                    # and words shown for this utterance end
-                                    # with it.  Kept for this buffer's own
-                                    # final, it waited for one a quiet open
-                                    # mic never gives (rv_f99d F1: a 0.6 s word
-                                    # at sample 0 was never decoded).  Its words
-                                    # are not kept by the labels: they called
-                                    # this second silent, and it goes to
-                                    # Whisper because they may have missed it
-                                    # (rv_stt2 F1: the keep rule dropped it).
-                                    _finalize(io.BytesIO(
-                                        audio_buffer.getvalue()[:labels.step - head]), 'pause',
-                                        end=labels.step, by_labels=False)
-                                elif shown['words_for'] == shown['utterance']:
+                                if shown['words_for'] == shown['utterance']:
                                     # Words were shown for it: they come off the page.
                                     _drop_utterance()
                                 _cut_head(audio_buffer, cut_to - head)
