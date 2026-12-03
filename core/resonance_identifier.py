@@ -31,10 +31,23 @@ class ResonanceIdentifier:
         don't bundle is the only rule", so this runs the speaker model as a
         tool (integrations/audio/voiceprint.py) whose weights model setup
         fetches on need; voiceprints stay in memory (session consent covers
-        it).  A hint for the agent's turn only: nothing may gate on it."""
+        it).  A hint for the agent's turn only: nothing may gate on it.
+
+        The person's current agent goes with it: the prompt_id their own
+        latest turn was with (phonetic_tool.current_agent, which both hearing
+        routes read here; S0, identity design 12-03, review F1), or None
+        before any turn.  It says whose persona voice profiles the voice may
+        match, and authorises nothing."""
+        person = str(user_id or '')
+        agent = None
+        try:
+            from integrations.service_tools.phonetic_tool import current_agent
+            agent = current_agent(person) if person else None
+        except Exception as e:
+            logger.warning(f"The person's current agent could not be read: {e}")
         try:
             from integrations.audio import voiceprint
-            return voiceprint.hear(str(user_id or ''), audio_path, words)
+            return voiceprint.hear(person, audio_path, words, agent=agent)
         except Exception as e:
             logger.warning(f"Voice could not be told apart: {e}")
             return None

@@ -10723,9 +10723,11 @@ def _reuse_agent_hears_phones(user_prompt):
     stored goal tags and its own goal text; tool loading never reads that
     word list, design 1125 v3 N1) and the phonetic model is loaded.  It also
     tells the phonetic tool whether to work out phones for this person at all
-    (want_phones): their own latest turn decides.  When the model is not
-    loaded, model setup is asked for it and the turn goes on without them.
-    Never raises: phones are a hint."""
+    (want_phones): their own latest turn decides.  The same mark keeps which
+    agent the turn was with, the person's current agent both hearing routes
+    read (phonetic_tool.current_agent; S0, identity design 12-03).  When the
+    model is not loaded, model setup is asked for it and the turn goes on
+    without them.  Never raises: phones are a hint."""
     try:
         with open(helper_fun.safe_prompt_path(str(user_prompt).rsplit('_', 1)[-1]),
                   'r', encoding='utf-8') as f:
@@ -10736,7 +10738,8 @@ def _reuse_agent_hears_phones(user_prompt):
         from integrations.service_tools import phonetic_tool
         need = isinstance(agent, dict) and phonetic_tool.needs_phones(
             agent.get('goal_tags'), agent.get('goal'))
-        phonetic_tool.want_phones(str(user_prompt).rsplit('_', 1)[0], need)
+        phonetic_tool.want_phones(str(user_prompt).rsplit('_', 1)[0], need,
+                                  str(user_prompt).rsplit('_', 1)[-1])
         return need and phonetic_tool.ready()
     except Exception:
         current_app.logger.warning(

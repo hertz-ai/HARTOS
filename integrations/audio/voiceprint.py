@@ -233,12 +233,16 @@ def _cosine(a, b) -> float:
     return float(a @ b / d) if d else 0.0
 
 
-def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
+def hear(person: str, audio_path, words: str = '', agent=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
     {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
     model yet, audio too short or unreadable, no person).  For a person whose
     current agent works on speech, while the phonetic model is loaded, the
     line also keeps the sounds heard (phonetic_tool.phones).  Memory only.
+
+    ``agent``: the prompt_id of the agent the person's own latest turn was
+    with (ResonanceIdentifier.hear_voice reads it; S0, identity design
+    12-03), or None.  Carried for the agent's persona voice profiles (C9).
 
     The sounds are heard first.  When the speaker part cannot place the voice
     (its model not loaded, a clip under MIN_SECONDS, no voiceprint), they
