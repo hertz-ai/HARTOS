@@ -264,7 +264,9 @@ class TheFirstSecond(unittest.TestCase):
             _labeller(), _transcriber(decodes))
         self.assertEqual([k for k, _ in decodes], ['pause', 'client'])
         self.assertEqual(decodes[0][1], first, 'the first second was cut or not decoded')
-        self.assertEqual(socket.sent, [], 'a decode with no words did not end silently')
+        # Silently: only the end of the page's flush (S-flush).
+        self.assertEqual(socket.sent, [{'flushed': True}],
+                         'a decode with no words did not end silently')
         data = decodes[1][1]
         self.assertLess(len(data), len(rest), 'nothing was cut')
         # What the page's end decodes is the newest audio, whole: no gap.

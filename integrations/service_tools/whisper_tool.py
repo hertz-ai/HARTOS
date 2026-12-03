@@ -3395,6 +3395,16 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
+            if kind == 'client':
+                # S-flush (rv_9403 F2): the flush the page asked for is over.
+                # One {"flushed": true} after its final and its end, every
+                # time, so a mic stop's page can close the socket when the
+                # server is done, not on a timer.  No text and no is_final,
+                # so no reader takes it for words.
+                try:
+                    await websocket.send(json.dumps({'flushed': True}))
+                except Exception as e:
+                    logger.debug(f"STT stream: a flush's end was not sent: {e}")
 
         final_task = asyncio.ensure_future(_run())
 

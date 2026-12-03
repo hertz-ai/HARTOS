@@ -223,7 +223,7 @@ class AMicThatStaysOpen(unittest.TestCase):
         socket = self._speak(CONTINUOUS, *_frames(20.0, ROOM), FINAL,
                              transcribe=_stand_in(final_text='', interim_text='Thank you.',
                                                   final_sizes=sizes))
-        self.assertIn('Thank you.', [m['text'] for m in socket.sent if not m.get('is_final')])
+        self.assertIn('Thank you.', [m.get('text') for m in socket.sent if not m.get('is_final')])
         self.assertGreaterEqual(sizes[0], len(_audio(20.0, ROOM)), 'room audio was trimmed')
         self.assertEqual(socket.finals(), [])
         self.assertEqual(len(socket.ends()), 1)
@@ -231,14 +231,15 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_a_push_to_talk_release_with_no_words_ends_what_it_showed(self):
         socket = self._speak(*_frames(3.0, VOICE), FINAL,
                              transcribe=_stand_in(final_text='', interim_text='hel'))
-        self.assertIn('hel', [m['text'] for m in socket.sent if not m.get('is_final')])
+        self.assertIn('hel', [m.get('text') for m in socket.sent if not m.get('is_final')])
         self.assertEqual(socket.finals(), [])
         self.assertEqual(len(socket.ends()), 1)
 
     def test_an_utterance_that_showed_nothing_sends_no_end(self):
         socket = self._speak(*_frames(3.0, VOICE), FINAL,
                              transcribe=_stand_in(final_text='', interim_text=''))
-        self.assertEqual(socket.sent, [])
+        # Only the end of the page's flush (S-flush): no words, no empty end.
+        self.assertEqual(socket.sent, [{'flushed': True}])
 
     def test_a_push_to_talk_mic_still_never_finalizes_on_a_pause(self):
         socket = self._speak(*_frames(1.0, ROOM), *_frames(1.5, VOICE), *_frames(1.2, ROOM))
@@ -409,7 +410,8 @@ class AMicThatStaysOpen(unittest.TestCase):
             return (SAID, 'en')
 
         socket = self._speak(*_frames(2.0, VOICE), FINAL, transcribe=_transcribe)
-        kinds = [m.get('is_final') for m in socket.sent]
+        # The page's flush ends with {flushed: true} after its final (S-flush).
+        kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
         self.assertIn(False, kinds, 'no interim ran')
         self.assertEqual(kinds[-1], True, socket.sent)
 
