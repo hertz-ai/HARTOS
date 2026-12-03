@@ -463,10 +463,7 @@ def test_scenario_9_biometric_graceful_degradation():
     identifier = ResonanceIdentifier()
 
     # Enrollment dispatches (returns bool)
-    face_enroll = identifier.enroll_face("test_user", b'\x00' * 100)
     voice_enroll = identifier.enroll_voice("test_user", b'\x00' * 32000)
-    print_result("enroll_face returns bool", isinstance(face_enroll, bool),
-                 ok=isinstance(face_enroll, bool))
     print_result("enroll_voice returns bool", isinstance(voice_enroll, bool),
                  ok=isinstance(voice_enroll, bool))
 

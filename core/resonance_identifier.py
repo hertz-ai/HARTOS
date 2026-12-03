@@ -5,9 +5,10 @@ All biometric ML (face embedding extraction, voice embedding extraction,
 cosine similarity matching) lives in the HevolveAI sibling repo, or runs as
 a model tool (hear_voice, integrations/audio/voiceprint.py).
 
-HARTOS dispatches enrollment samples (frame bytes, audio bytes) to HevolveAI
-via WorldModelBridge.  When HevolveAI is unavailable, enrollment returns
-False.  Who the person is comes from the channel identity (user_id from
+HARTOS dispatches voice enrollment samples (audio bytes) to HevolveAI via
+WorldModelBridge.  When HevolveAI is unavailable, enrollment returns False.
+Faces are never enrolled: detection only, no recognition, no stored
+biometrics (owner 2026-11-29).  Who the person is comes from the channel identity (user_id from
 API/WebSocket); which voice spoke is a hint from hear_voice, never a gate.
 """
 
@@ -37,11 +38,6 @@ class ResonanceIdentifier:
         except Exception as e:
             logger.warning(f"Voice could not be told apart: {e}")
             return None
-
-    def enroll_face(self, user_id: str, frame_bytes: bytes,
-                    base_dir: str = None) -> bool:
-        """Dispatch face enrollment to HevolveAI."""
-        return self._dispatch_enrollment('face', user_id, frame_bytes)
 
     def enroll_voice(self, user_id: str, audio_bytes: bytes,
                      base_dir: str = None) -> bool:

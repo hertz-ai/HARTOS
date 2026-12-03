@@ -1095,7 +1095,6 @@ def _one_tick(svc, describe):
     svc._running = True
     with patch.object(svc, '_describe_frame', side_effect=describe), \
             patch.object(svc, '_post_description_to_db', side_effect=_post), \
-            patch.object(svc, '_enroll_face_signature'), \
             patch.object(svc, '_record_to_world_model'), \
             patch.object(svc, '_save_to_memory_graph'), \
             patch.object(svc, '_emit_perception_event'), \

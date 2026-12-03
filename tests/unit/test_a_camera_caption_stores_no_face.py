@@ -87,6 +87,14 @@ def tick(monkeypatch, tmp_path):
     # A resonance profile, if anything reads one, comes from an empty folder.
     monkeypatch.setattr(resonance_profile, 'RESONANCE_STORAGE_DIR', str(tmp_path))
 
+    # The service reads the feed answers when it is made, so it is made, and
+    # the frame put in, before the session below stands in for the database.
+    svc = vs.VisionService(description_interval=0.0)
+    frame = _jpeg()
+    svc.store.put_frame(USER, frame, source='ws:phone')
+    assert svc.store.latest(USER, 'camera'), \
+        'the camera feed refused the frame, so this tick would reach nothing'
+
     bridge = _bridge()
     monkeypatch.setattr(world_model_bridge, 'get_world_model_bridge',
                         lambda: bridge)
@@ -112,9 +120,6 @@ def tick(monkeypatch, tmp_path):
         return real_dispatch(self, modality, user_id, raw_bytes)
     monkeypatch.setattr(ResonanceIdentifier, '_dispatch_enrollment', _dispatch)
 
-    svc = vs.VisionService(description_interval=0.0)
-    frame = _jpeg()
-    svc.store.put_frame(USER, frame, source='ws:phone')
     posted = []
 
     def _post(user_id, desc, label='Visual Context',

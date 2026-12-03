@@ -13,12 +13,6 @@ from core.resonance_identifier import ResonanceIdentifier
 class TestResonanceIdentifier:
     """Test biometric dispatch proxy (graceful degradation)."""
 
-    def test_enroll_face_returns_bool(self):
-        """enroll_face returns bool (True=dispatched, False=unavailable)."""
-        identifier = ResonanceIdentifier()
-        result = identifier.enroll_face("user1", b'\x00' * 100)
-        assert isinstance(result, bool)
-
     def test_enroll_voice_returns_bool(self):
         """enroll_voice returns bool (True=dispatched, False=unavailable)."""
         identifier = ResonanceIdentifier()
