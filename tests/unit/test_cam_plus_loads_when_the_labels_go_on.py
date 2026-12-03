@@ -7,10 +7,12 @@ Live 12-03: CAM++ loaded at 07:22:44.494, after the first turn had left at
 final, so the stream's first voice was never told apart.  CAM++ runs on the
 CPU and books no GPU memory (its catalog row, model_type 'speaker').
 
-The ask goes where the labels check runs (_speech_labels_ready, on the
-executor): the check as the stream opens, and C0's one re-check when the
-labeller arrives mid-stream.  Model setup loads it in the background
-(voiceprint.ready); nothing waits for it.
+The ask goes out where the labels check's answer is read (_SpeechLabels.on):
+the check as the stream opens, and C0's one re-check when the labeller
+arrives mid-stream.  It is its own executor call, sent once the answer is
+read, so the labels never wait for it; model setup loads the model in the
+background (voiceprint.ready).  Only a stream that hears voices asks (a
+signed-in person, never a call: the finals _emit_final hears).
 
 Through the real stream handler, as the open-mic tests run it: a socket that
 hands over microphone frames, a scripted speech_in, a stand-in decode, the
@@ -70,7 +72,7 @@ class _Stream:
     def _load(self):
         self.loaded = True
 
-    def run(self, messages, loads_after=None):
+    def run(self, messages, loads_after=None, path='/?user_id=42'):
         model = _transcriber([])
 
         def _decode(buf, keep_buffer=False, language=None, kind='final'):
@@ -83,7 +85,7 @@ class _Stream:
                 mock.patch.object(voiceprint, '_extractor', None), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, 'is_loaded',
                                   lambda _loader, _entry: self.loaded):
-            return _serve_labelled(_Mic(messages, path='/?user_id=42', after=after),
+            return _serve_labelled(_Mic(messages, path=path, after=after),
                                    _labeller(), _decode, check=self.check)
 
     def before_first(self, kind=None):
@@ -108,11 +110,19 @@ class LabelsOn(unittest.TestCase):
         before = s.before_first()
         asked = [e for e in before if e[0] == 'speaker']
         self.assertEqual(len(asked), 1, s.events)
-        # The labels check asked, on its own thread, once it said yes.
+        # Asked once the check said yes.
         check = next(e for e in before if e[0] == 'check')
         self.assertLess(before.index(check), before.index(asked[0]))
-        self.assertEqual(asked[0][1], check[2])
         self.assertTrue(socket.finals(), 'the voice gave no final')
+
+    def test_a_stream_that_hears_no_voices_asks_for_nothing(self):
+        # No signed-in person, or a call: no final of it is heard for a
+        # voice window (_emit_final), so the speaker model is not wanted.
+        for path in ('/', '/?call_id=7&user_id=42'):
+            s = _Stream()
+            s.run(SPEECH, path=path)
+            self.assertEqual(s.checks(), [True], path)
+            self.assertEqual([e for e in s.events if e[0] == 'speaker'], [], path)
 
 
 class LabelsOff(unittest.TestCase):
@@ -139,10 +149,10 @@ class TheReCheck(unittest.TestCase):
         upto_yes = s.events[:s.events.index(yes)]
         self.assertEqual([e for e in upto_yes if e[0] == 'speaker'], [],
                          'the speaker model was asked for while the labels were off')
-        # Asked once, by the re-check, on its thread, before any final decode.
+        # Asked once, after the re-check said yes, before any final decode.
         asked = [e for e in s.before_first('pause') if e[0] == 'speaker']
         self.assertEqual(len(asked), 1, s.events)
-        self.assertEqual(asked[0][1], yes[2])
+        self.assertLess(s.events.index(yes), s.events.index(asked[0]))
 
 
 if __name__ == '__main__':

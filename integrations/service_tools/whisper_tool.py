@@ -2641,6 +2641,18 @@ def _speech_labels_ready() -> bool:
         return False
 
 
+def _ask_for_the_speaker_model() -> None:
+    """voiceprint.ready, for a thread: model setup is asked for the speaker
+    model (CAM++, on the CPU, no GPU memory) in the background when it is not
+    loaded.  Any error is logged, never raised."""
+    try:
+        from integrations.audio import voiceprint
+        voiceprint.ready()
+    except Exception:
+        logger.warning('STT stream: the speaker model could not be asked for',
+                       exc_info=True)
+
+
 def _speech_labeller_loaded() -> bool:
     """The speech labeller's loader has its files (SpeakerTurnsLoader.is_loaded,
     true once model setup's load() finished): any error is a no.  Read on the
@@ -2760,10 +2772,14 @@ class _SpeechLabels:
       most DIARIZE_TIMEOUT_S.
     """
 
-    def __init__(self, received: int):
+    def __init__(self, received: int, hears_voices: bool = False):
         import asyncio
         from integrations.audio import speaker_turns
         self._turns = speaker_turns
+        # The stream's finals are heard for the person's voice window
+        # (_emit_final: a signed-in person, never a call), so it wants the
+        # speaker model once its labels go on (on(), C7).
+        self.hears_voices = hears_voices
         self._loop = asyncio.get_running_loop()
         self.bps = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE
         self.window = int(speaker_turns.LABEL_WINDOW_SECONDS * self.bps)
@@ -2815,7 +2831,14 @@ class _SpeechLabels:
         runs on the reader's loop, where _pins_hold never hashes), and its
         answer is logged as the first one's is.  At most once per stream, and
         never for a stream whose loader was already loaded when its check
-        said no ('cpu_only', pins that do not hold): nothing changed for it."""
+        said no ('cpu_only', pins that do not hold): nothing changed for it.
+
+        When a check says yes on a stream that hears voices, the speaker
+        model is asked for (C7, identity design 12-03), so it is loaded
+        before the stream's first labelled final; until then it was asked
+        for only inside that final's hear (live 12-03: loaded 07:22:44.494,
+        after the first turn left at 07:22:43.877).  Its own executor call,
+        sent once the answer is read: the labels never wait for it."""
         if not self.gate.done():
             return False
         ok = bool(self.gate.result())
@@ -2823,6 +2846,8 @@ class _SpeechLabels:
             self._said = True
             logger.info('STT stream: speech labels %s', 'on' if ok else
                         'off (a test process, no pinned runtime, or the files are not here)')
+            if ok and self.hears_voices:
+                self._loop.run_in_executor(None, _ask_for_the_speaker_model)
         if (not ok and not self.rechecked and not self.loaded_at_check
                 and _speech_labeller_loaded()):
             self.rechecked = True
@@ -3353,7 +3378,7 @@ async def _stt_stream_handler(websocket):
                 chunk_pcm = bytes(message)
             if chunk_pcm:
                 if (call_id or continuous) and labels is None:
-                    labels = _SpeechLabels(received)
+                    labels = _SpeechLabels(received, hears_voices=bool(user_id) and not call_id)
                 audio_buffer.write(chunk_pcm)
                 received += len(chunk_pcm)
                 if labels is not None:
