@@ -102,7 +102,7 @@ def _names(state=IN_PROGRESS, task=None, tasks=None):
         HELP_EXPERT_REPLY_PREFIX, HELP_PAUSED_REPLY_PREFIX,
         USER_INPUT_GATE_AWAITING_REPLY, USER_INPUT_GATE_HUMAN_REQUIRED,
         USER_INPUT_GATE_RECOVERABLE_STALL)
-    states, holds, hold_replies = [], [], []
+    states, holds, hold_replies, asks_recorded = [], [], [], []
     ledgers = {'7_1': types.SimpleNamespace(tasks={'action_2': task})} if task else {}
     return states, {
         # The reply to a step that asked and waits (lifecycle_hooks
@@ -149,6 +149,12 @@ def _names(state=IN_PROGRESS, task=None, tasks=None):
         'get_registered_groupchat': lambda up: None,
         'window_question': lambda messages, action_id, answers=(): None,
         'recorded_answers': lambda up, aid, flow=None: [],
+        # A background step's question is recorded as asked through its
+        # goal's card (B2b, lifecycle_hooks.record_ask_delivered), recorded.
+        'asks_recorded': asks_recorded,
+        'record_ask_delivered': (
+            lambda up, aid, rid, index, flow, via=None, question=None:
+            asks_recorded.append((up, aid, rid, index, flow, via, question)) or True),
     }
 
 
@@ -367,6 +373,9 @@ def test_a_step_whose_window_asked_hands_the_question_to_the_goals_person():
             escalate=lambda db, g, e: asks.append(e) or {'success': True})):
         ns['_ask_for_help']('7_1', 1, 2, 'Ask the learner the topic', 'it asked')
     assert [e.get('ask') for e in asks] == ['Which topic next?']
+    # Recorded as asked through the goal's card, in the goal's turn (B2b).
+    assert names['asks_recorded'] == [
+        ('7_1', 2, 'daemon_goal-7', 0, 0, 'escalation', 'Which topic next?')]
     assert {k for k in asks[0]} == {'action_id', 'action', 'reason', 'tried',
                                     'user_prompt', 'prompt_id', 'flow', 'ask'}
 

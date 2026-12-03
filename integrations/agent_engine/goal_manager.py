@@ -777,10 +777,10 @@ class GoalManager:
         owner's).  Only when the node itself has no owner with an account
         here does the goal park with the consent gate's own cause,
         PAUSE_CAUSE_NO_OWNER: nothing is sent, and a warning names the goal
-        and the cause.  The question rides
-        the in-app notification only; a push leg must never carry it raw
-        (its title and body are built from the scrubbed goal title; any new
-        leg, #197, goes through security.edge_privacy.scrub_text, #208).
+        and the cause.  With a person (B2b) the result says 'ask_pending':
+        the hand-off puts the question on one card once this pause commits
+        (put_question_to_its_person); asked again only when that card is no
+        longer open.  No push carries the question (it is the card's field).
         """
         from datetime import datetime
         from integrations.social.models import AgentGoal
@@ -816,18 +816,18 @@ class GoalManager:
         # that paused before anyone was told (every pause until 2026-10-26)
         # is told on its next ask; a paused state alone proves nothing.
         already_told = same_action and bool(prior.get('told_at'))
+        if ask and already_told and prior.get('ask_id'):
+            # Asked on a card (B2b): told only while it is open; a bell rung
+            # because no card could be shown names no card and stands.
+            from integrations.agent_engine.person_ask import ask_state
+            already_told = ask_state(prior['ask_id'], prior.get('asked'))['status'] == 'open'
         record['next'] = 'human'
         if already_told:
-            record['told_at'] = prior['told_at']
+            record.update({k: prior[k] for k in ('told_at', 'ask_id', 'asked') if k in prior})
         cfg['escalation'] = record
         if ask:
-            # Says what works today and nothing more (hartos-c9's condition
-            # 2): the goal's own session is an agent's, so no reply reaches
-            # it, and the owner's answer route is Part B3, not built yet.
             reason = (f"Paused: action {record.get('action_id')} "
-                      f"({str(record.get('action') or '')[:120]}) asks: {ask} "
-                      f"There is no way to answer it from the app yet; "
-                      f"resuming the goal only pauses it again.")
+                      f"({str(record.get('action') or '')[:120]}) asks: {ask}")
         else:
             reason = (f"Needs help: action {record.get('action_id')} "
                       f"({str(record.get('action') or '')[:120]}) could not be done "
@@ -859,12 +859,102 @@ class GoalManager:
         if not result.get('success'):
             return result
         cfg = result.get('config', cfg)
+        if ask and not nobody_to_ask:
+            # The card waits for this pause's commit (SQLite: one writer).
+            return dict(result, stage='human', ask_pending=not already_told)
         if (not already_told and not nobody_to_ask
                 and GoalManager._tell_its_person(db, goal, reason)):
             # New dicts, so the JSON column sees a change.
             cfg = dict(cfg, escalation=dict(record, told_at=now))
             GoalManager.update_goal(db, goal_id, config_json=cfg)
         return dict(result, stage='human')
+
+    @staticmethod
+    def put_question_to_its_person(goal_id) -> bool:
+        """Put a paused goal's question (its escalation's 'ask') to its
+        person as ONE answerable card (person_ask.ask, B2b: 74 unanswerable
+        'goal_needs_help' notices and 44 goals paused on them, desktop
+        2026-12-03): a one-field form labelled with the question, from the
+        goal's agent, held by its session and turn.  ask_id, asked and
+        told_at go on the escalation; take_its_persons_answer gets the end.
+        WHY its own call, after the hand-off commits: ask() writes its row
+        in its own session and SQLite has one writer (3 s, then withdrawn).
+        A card that cannot be put rings the old bell.  Never raises."""
+        from datetime import datetime
+        try:
+            from core.chat_client import daemon_request_id
+            from integrations.agent_engine import person_ask
+            from integrations.social.models import AgentGoal, db_session
+            with db_session(commit=False) as db:
+                goal = db.query(AgentGoal).filter_by(id=goal_id).first()
+                escalation = dict((goal.config_json or {}).get('escalation') or {}) if goal else {}
+                person = GoalManager._person_to_tell(db, goal) if goal else None
+                title = str(getattr(goal, 'title', '') or 'A goal')[:100]
+            question = str(escalation.get('ask') or '').strip()[:1000]
+            if not question or person is None or escalation.get('told_at'):
+                return False
+            out = person_ask.ask(
+                person, escalation.get('prompt_id'),
+                {'type': 'form', 'fields': [{'name': 'answer', 'label': question,
+                                             'type': 'text'}]},
+                prompt_id=escalation.get('prompt_id'),
+                body=f"{title} is paused at step {escalation.get('action_id')} "
+                     f"until you answer.",
+                background=True, asked_in=daemon_request_id(goal_id),
+                asked_for=str(escalation.get('user_prompt') or '').rsplit('_', 1)[0] or None)
+            with db_session() as db:
+                goal = db.query(AgentGoal).filter_by(id=goal_id).first()
+                cfg = dict(goal.config_json or {})
+                told = dict(cfg.get('escalation') or {}, told_at=datetime.utcnow().isoformat())
+                if out.get('ok'):
+                    told.update(ask_id=out['ask_id'], asked=person)
+                elif not GoalManager._tell_its_person(db, goal,
+                                                      cfg.get('pause_reason') or question):
+                    return False
+                GoalManager.update_goal(db, goal_id, config_json=dict(cfg, escalation=told))
+            return bool(out.get('ok'))
+        except Exception:
+            logger.warning("goal %s: its question could not be put to its person",
+                           goal_id, exc_info=True)
+            return False
+
+    @staticmethod
+    def take_its_persons_answer(a) -> bool:
+        """How the card put_question_to_its_person put ended (person_ask
+        calls this for every closed ask; only the card the escalation of
+        the goal in its asked_in names counts).  Answered: the answer is kept
+        on the escalation and the goal resumes (resume_goal moves it to
+        last_escalation, read by lifecycle_hooks.escalation_answer_for).
+        Dismissed: stays paused.  Closed unanswered: the old bell, so nothing
+        is lost.  True when the goal resumed.  Never raises."""
+        from core.chat_client import daemon_goal_id
+        goal_id = daemon_goal_id(getattr(a, 'asked_in', None))
+        if not goal_id or not getattr(a, 'ask_id', None):
+            return False
+        try:
+            from integrations.social.models import AgentGoal, db_session
+            with db_session() as db:
+                goal = db.query(AgentGoal).filter_by(id=goal_id).first()
+                cfg = dict((goal.config_json or {}) if goal else {})
+                escalation = dict(cfg.get('escalation') or {})
+                if escalation.get('ask_id') != a.ask_id:
+                    return False
+                if a.dismissed:
+                    logger.info("goal %s: its person dismissed its question; it "
+                                "stays paused", goal_id)
+                    return False
+                if a.answer is None:
+                    GoalManager._tell_its_person(
+                        db, goal, cfg.get('pause_reason') or escalation.get('ask'))
+                    return False
+                GoalManager.update_goal(db, goal_id, config_json=dict(
+                    cfg, escalation=dict(escalation, answer=dict(a.answer))))
+                return bool(GoalManager.resume_goal(
+                    db, goal_id, resumed_by=f'answer:{a.user_id}').get('success'))
+        except Exception:
+            logger.warning("goal %s: its person's answer on card %s was not taken",
+                           goal_id, getattr(a, 'ask_id', '?'), exc_info=True)
+            return False
 
     @staticmethod
     def _person_to_tell(db: Session, goal) -> Optional[str]:

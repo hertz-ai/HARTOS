@@ -26,13 +26,16 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.unit import test_user_input_gate_terminal as _gate
 from tests.unit.test_person_ask import _no_open_asks, _settle, legs  # noqa: F401
-from tests.unit.test_user_input_gate_terminal import (
-    APersonsReplyToAnUnheldQuestionIsItsAnswer as _Unheld, _UP)
+
+# The gate tests' own session and send builder, read off their module: a
+# TestCase class held under any name here would be collected as this file's.
+_UP = _gate._UP
 
 GID = 'b2b-create-goal'
 DAEMON = f'daemon_{GID}'
-QUESTION = _Unheld._QUESTION
+QUESTION = _gate.APersonsReplyToAnUnheldQuestionIsItsAnswer._QUESTION
 STEP = 'ask the child which sound to practise'
 GOAL_PROMPT = 'Build the agent now'
 
@@ -71,8 +74,8 @@ def create_goal(legs, monkeypatch):  # noqa: F811
     create_recipe.request_id_list[_UP] = DAEMON
     dispatch = {'role': 'assistant', 'name': 'ChatInstructor',
                 'content': f'Execute Action 3: {STEP}'}
-    gc = SimpleNamespace(messages=[dispatch, *_Unheld._send('s3', QUESTION, DAEMON)],
-                         agents=[])
+    send = _gate.APersonsReplyToAnUnheldQuestionIsItsAnswer._send
+    gc = SimpleNamespace(messages=[dispatch, *send('s3', QUESTION, DAEMON)], agents=[])
     L.register_groupchat_for_session(_UP, gc)
     ledger.tasks['action_3'].status = TaskStatus.IN_PROGRESS
     L.safe_set_state(_UP, 3, L.ActionState.IN_PROGRESS, 'working')

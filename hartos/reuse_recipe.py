@@ -408,7 +408,7 @@ from hartos.lifecycle_hooks import (
     record_ask_delivered, ledger_open_ask, asked_part, person_waits_on,
     is_terminal_state,
     record_user_answer, credited_early_send, get_registered_groupchat,
-    held_step_reply,
+    held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
 )
 from hartos.cultural_wisdom import get_cultural_prompt
 
@@ -6485,11 +6485,12 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
         _all_names, referenced = _reuse_registered_and_referenced_tools(
             agents, action_text)
 
-        # An ask-only step (#161) on a PERSON's turn.  A daemon turn records
-        # no ask here: the owner ruled 2026-10-31 that a background step's
-        # question goes to the goal's owner through the goal (parts B1-B3,
-        # not built yet), and until then window_asked below still keeps its
-        # question from completing the step.  Decided before the
+        # An ask-only step (#161) on a turn that may carry the person's reply
+        # (their own, or a goal's carrying their card's answer, B2b).  Any
+        # other daemon turn records no ask here: the owner ruled 2026-10-31
+        # that a background step's question goes to the goal's owner through
+        # the goal (parts B1-B3), and window_asked below keeps its question
+        # from completing the step.  Decided before the
         # named-tool branch, because an ask step that names
         # send_message_to_user in its words would otherwise complete on its
         # own ask.  The reply this turn carries is the evidence; else a
@@ -6507,7 +6508,7 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
         # the session rewrites its latest id while a person's turn runs, and
         # this turn then ended GAVE_UP (rv_reuse2's review of 063325b58).
         _turn_request_id = _reuse_turn_request_id(user_prompt)
-        if (_reuse_request_is_a_person(_turn_request_id)
+        if (_reuse_turn_carries_a_reply(user_prompt, action_id)
                 and _reuse_ask_only_step(user_prompt, action_id, group_chat)):
             reply, owed = _reuse_reply_receipt(user_prompt, action_id, group_chat,
                                                action_text, referenced, messages)
@@ -6636,7 +6637,7 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
             # reply is its receipt, as for an ask step above (the same two
             # reads, and the commit gate's _user_reply_is_the_evidence).  A
             # tool that ran after the reply is found first, as before.
-            if _reuse_request_is_a_person(_turn_request_id):
+            if _reuse_turn_carries_a_reply(user_prompt, action_id):
                 reply, owed = _reuse_reply_receipt(user_prompt, action_id, group_chat,
                                                    action_text, referenced, messages)
                 if reply and not owed:
@@ -9462,9 +9463,11 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # Whose turn this is comes from the turn's OWN id, as for every
             # read below: a person's request landing on the session rewrites
             # request_id_list, which hid the daemon turn here and let it fall
-            # through to GAVE_UP (rv_a146's review of 63d681956).
+            # through to GAVE_UP (rv_a146's review of 63d681956).  A goal's
+            # turn carrying its card's answer for this step is a reply turn
+            # (B2b): its answered question is not handed on again.
             _turn_request_id = _reuse_turn_request_id(user_prompt)
-            _turn_is_a_persons = _reuse_request_is_a_person(_turn_request_id)
+            _turn_is_a_persons = _reuse_turn_carries_a_reply(user_prompt, current_action_id)
             if (not _turn_is_a_persons
                     and str(_turn_request_id or '').startswith('daemon_')):
                 _asked = window_question(
@@ -9511,11 +9514,11 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # line is written the receipt finder still takes the save made
             # before an answer.  The parent did the same; rv_a146 finding 1,
             # pinned in the words test, open for the owner.
-            # One read of "this turn is a person's" (made above, before the
-            # daemon hand-off) for the hand-off, the ask-step hold, this hold,
-            # the text-rule exemption and the id the ask is recorded under
-            # (rv_a146 finding 3: the hold read the turn's id and the other
-            # three the session's latest).
+            # One read of "this turn may carry the person's reply" (made
+            # above, before the daemon hand-off) for the hand-off, the
+            # ask-step hold, this hold, the text-rule exemption and the id
+            # the ask is recorded under (rv_a146 finding 3: the hold read the
+            # turn's id and the other three the session's latest).
             _banked_tool = _reuse_action_declares_tool(user_prompt, current_action_id)
             _names_tool = _banked_tool or _reuse_action_declares_tool(
                 user_prompt, current_action_id, _gc)
@@ -9567,7 +9570,12 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                           user_prompt, current_action_id,
                           list(getattr(_gc, 'messages', None) or []))
                       if ((_ask_step or _owes_after_reply) and _open_ask is not None
-                          and _open_ask.get('via') in _REUSE_ASK_REACHED_THE_PERSON)
+                          and (_open_ask.get('via') in _REUSE_ASK_REACHED_THE_PERSON
+                               # A goal's question reached its person on the
+                               # goal's card, and this is that card's answer.
+                               or (_open_ask.get('via') == 'escalation'
+                                   and _reuse_turn_carries_a_reply(
+                                       user_prompt, current_action_id, card_only=True))))
                       else None)
             if _reply:
                 # A tool the step names through its service name ("crawl4ai:
@@ -9753,6 +9761,8 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
         # instead of giving up (#161): the live walk of 2026-10-30 recorded
         # GAVE_UP here and asked the person again.  On a person's turn only
         # (Critical 2), by the turn's own id as the receipt finder reads it.
+        # Not a goal's card-answer turn (B2b): held here, its ask stays open
+        # and every tick would offer the answer again, unbounded; it gives up.
         if (_reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
                 and _reuse_ask_only_step(user_prompt, current_action_id, _gc)
                 and ledger_open_ask(user_prompt, current_action_id,
@@ -9856,6 +9866,22 @@ def _reuse_request_is_a_person(request_id):
     .is_a_persons_request, which the camera and screen tools read too."""
     from core.agent_tools import is_a_persons_request
     return is_a_persons_request(request_id)
+
+
+def _reuse_turn_carries_a_reply(user_prompt, action_id, card_only=False):
+    """Whether this turn may carry the person's reply to ``action_id``: a
+    person's own turn (by the turn's OWN id), or a goal's turn carrying their
+    card's answer for THIS step (_reuse_seed_message captured it under
+    CARD_ANSWER_KEY).  ``card_only``: the second alone.  The one read where
+    a reply may be a step's receipt (hartos-84 ruling 08:20Z, B2b: four
+    inline copies judged a goal's turn by its daemon id).  Any other goal
+    turn, or a later step of the same turn, reads as before."""
+    pending = _reuse_pending_reply.get(user_prompt) or {}
+    from_a_card = (pending.get('action_id') == action_id
+                   and str(pending.get('request_id') or '').startswith(CARD_ANSWER_KEY))
+    if card_only or from_a_card:
+        return from_a_card
+    return _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
 
 
 def _reuse_session_ledger(user_prompt):
@@ -10641,6 +10667,17 @@ def _reuse_held_step_gate(user_prompt, request_id, resume=True):
         return None
     if not _reuse_request_is_a_person(request_id):
         if str(request_id or '').startswith('daemon_'):
+            # Its person answered on the goal's card (B2b): the seed takes
+            # the answer as their reply, so the step resumes as on theirs.
+            if escalation_answer_for(user_prompt, action_id,
+                                     _reuse_action_flow(user_prompt, action_id),
+                                     request_id):
+                if resume and not resume_from_user_input(
+                        user_prompt, action_id, 'the person answered on the card'):
+                    current_app.logger.error(
+                        f"[REUSE-WAIT] action {action_id} is held for its person's "
+                        f"card answer but the ledger refused to resume it")
+                return None
             current_app.logger.info(
                 f"[REUSE-WAIT] action {action_id} still waits for the person; "
                 f"background request {request_id!r} neither runs nor re-asks it")
@@ -10839,15 +10876,20 @@ def _reuse_seed_message(user_prompt, message):
         _rid = str(request_id_list.get(user_prompt) or '')
         _flow = _reuse_action_flow(user_prompt, current_action_id)
         _ask = ledger_open_ask(user_prompt, current_action_id, _flow)
-        if (_ask and str(_ask.get('request_id') or '') != _rid
-                and _reuse_request_is_a_person(_rid)):
+        # A goal's turn after its person answered on the goal's card (B2b):
+        # the card's answer is their words, under the card's request.
+        _card = (escalation_answer_for(user_prompt, current_action_id, _flow, _rid)
+                 if _ask and _ask.get('via') == 'escalation' else None)
+        _said = _card['answer'] if _card else message
+        if _card or (_ask and str(_ask.get('request_id') or '') != _rid
+                     and _reuse_request_is_a_person(_rid)):
             # The question itself, from the END of the send (asked_part):
             # an older record has no 'asked' and its question is the head.
             _question = str(_ask.get('asked')
                             or asked_part(_ask.get('question')) or '').strip()
             words = (f"{_REUSE_REPLY_PREFACE}"
                      f"{_REUSE_REPLY_QUESTION.format(question=_question[:500]) if _question else ''}"
-                     f"{message}")
+                     f"{_said}")
         # What this person's camera showed in the last five minutes rides
         # with their words, so a turn sees the child turn away or leave
         # without the model having to think of calling the camera tool
@@ -10890,13 +10932,14 @@ def _reuse_seed_message(user_prompt, message):
                     f"made before this reply could not be read; every tool the "
                     f"step names is owed a result after it", exc_info=True)
                 _calls_before = None
+            _reply_rid = _card['request_id'] if _card else _rid
             _reuse_pending_reply[user_prompt] = {
-                'action_id': current_action_id, 'request_id': _rid,
-                'reply': message, 'seed_text': seeded, 'flow': _flow,
+                'action_id': current_action_id, 'request_id': _reply_rid,
+                'reply': _said, 'seed_text': seeded, 'flow': _flow,
                 'calls_before': _calls_before}
             current_app.logger.info(
                 f"[REUSE-SEED] action {current_action_id} has an open ask; this "
-                f"turn's words are the person's reply (request {_rid})")
+                f"turn's words are the person's reply (request {_reply_rid})")
         current_app.logger.info(
             f"[REUSE-SEED] seeded action {current_action_id} "
             f"(+{len(seeded) - len(message)} chars)")

@@ -822,10 +822,12 @@ def record_user_answer(user_prompt: str, action_id: int, answer: str,
                      "persistence failed; the gate stays", task_id)
         return False
     logger.info(f"Recorded the person's answer for {task_id} (flow {flow})")
-    if closed is not None:
+    if closed is not None and closed.get('via') != 'escalation':
         # The step took the typed reply as its answer, so the cards this
         # session asked in the turn the step asked in close on every surface
-        # as answered in the chat (design_1125 A, v4 N2).
+        # as answered in the chat (design_1125 A, v4 N2).  Not an
+        # escalation's (B2b): answered on its card, and all of a goal's turns
+        # share daemon_<goal id>, which would close its other cards.
         from integrations.agent_engine.person_ask import close_asked_in
         close_asked_in(user_prompt, closed.get('request_id'), answer)
     return True
@@ -3088,7 +3090,8 @@ ASK_PERSON_TOOL = 'ask_person'
 #: request id, so no reader of a recorded answer's request (window_question,
 #: _requests_that_answered for reply_closes_open_question) takes a typed
 #: reply for it, or it for a retried request; recorded_answers' readers
-#: (build_answer_blanks, REUSE's observed answers) read only its words.
+#: (build_answer_blanks, REUSE's observed answers) read only its words.  A
+#: goal's card answer is its step's reply under it (escalation_answer_for).
 CARD_ANSWER_KEY = 'ask:'
 
 
@@ -3389,8 +3392,10 @@ def hand_goal_to_its_person(goal_id, user_prompt, prompt_id, action_id,
     Part B), so both write one record shape.  ``ask`` is the question the
     step put out; it selects the person directly (the owner's 2026-10-31
     ruling: a background step's question goes to the goal's owner) instead
-    of the expert model first.  Returns the stage ('expert' or 'human'), or
-    None when there is no goal to park or the hand-off failed (logged)."""
+    of the expert model first, on a card once the pause commits
+    (GoalManager.put_question_to_its_person, B2b).  Returns the stage
+    ('expert' or 'human'), or None when there is no goal to park or the
+    hand-off failed (logged)."""
     if not goal_id:
         return None
     record = {
@@ -3411,14 +3416,58 @@ def hand_goal_to_its_person(goal_id, user_prompt, prompt_id, action_id,
         from integrations.social.models import db_session
         with db_session(commit=True) as _db:
             handed = GoalManager.escalate_goal(_db, goal_id, record)
-            if handed.get('success'):
-                return handed.get('stage') or 'human'
-            logger.warning("goal %s: the hand-off for action %s was refused: %s",
-                           goal_id, action_id, handed.get('error'))
+        if handed.get('success'):
+            if handed.get('ask_pending'):
+                GoalManager.put_question_to_its_person(goal_id)
+            return handed.get('stage') or 'human'
+        logger.warning("goal %s: the hand-off for action %s was refused: %s",
+                       goal_id, action_id, handed.get('error'))
     except Exception:
         logger.warning("goal %s: could not hand action %s on", goal_id,
                        action_id, exc_info=True)
     return None
+
+
+def escalation_answer_for(user_prompt: str, action_id: int, flow,
+                          request_id) -> Optional[dict]:
+    """The answer a goal's person gave on its step's card (B2b), for the
+    step's next turn: ``{'answer', 'request_id': 'ask:<ask id>'}``
+    (CARD_ANSWER_KEY), else None.  Only on the goal's own turn
+    (daemon_<goal id>), while the step's open ask is its hand-off's (via
+    'escalation', same turn id), and when the goal's last escalation is this
+    step's (session, action, flow), holds the card and an answer, and was
+    made at or after that ask (a later question takes no earlier answer).
+    Read-only: record_user_answer, the one writer, closes the ask, so it is
+    taken once.  WHY 'ask:<id>': the judge takes a reply only from a genuine
+    request other than the asking one (_user_reply_is_the_evidence), and the
+    card is the person's own act.  Never raises."""
+    try:
+        from core.chat_client import daemon_goal_id
+        goal_id = daemon_goal_id(request_id)
+        ask = ledger_open_ask(user_prompt, action_id, flow) if goal_id else None
+        if (not ask or ask.get('via') != 'escalation'
+                or str(ask.get('request_id') or '') != str(request_id)):
+            return None
+        from integrations.social.models import AgentGoal, db_session
+        with db_session(commit=False) as db:
+            goal = db.query(AgentGoal).filter_by(id=goal_id).first()
+            last = dict((getattr(goal, 'config_json', None) or {}).get('last_escalation') or {})
+        if (last.get('user_prompt') != user_prompt
+                or str(last.get('action_id')) != str(action_id)
+                or _flow_index(last.get('flow')) != _flow_index(flow)
+                or not last.get('ask_id') or not _answer_says_something(last.get('answer'))):
+            return None
+        made_at = datetime.fromisoformat(str(last.get('at')))
+        if made_at.tzinfo is None:
+            made_at = made_at.replace(tzinfo=timezone.utc)
+        if datetime.fromisoformat(str(ask.get('timestamp'))) > made_at:
+            return None
+        return {'answer': _card_answer_text(last['answer']),
+                'request_id': f"{CARD_ANSWER_KEY}{last['ask_id']}"}
+    except Exception:
+        logger.warning("[CARD-ANSWER] action %s in %s: the goal's card answer could "
+                       "not be read", action_id, user_prompt, exc_info=True)
+        return None
 
 
 def verdict_waits_on_person(verdict) -> bool:

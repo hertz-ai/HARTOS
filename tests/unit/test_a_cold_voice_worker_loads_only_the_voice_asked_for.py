@@ -13,6 +13,11 @@ THE RULE
   room on the GPU that voice goes onto cuda; a voice that cannot move there
   runs the worker on the CPU, as the English voice did in _load.
 
+AND (live 3 Dec 2026 20:20, build #24): the cached Tamil voice still sent
+  9 Hub requests (about 2 to 4 s) before its weights loaded.  A voice on disk
+  loads from disk with no Hub request; one not on disk, or only partly there,
+  is fetched as before.
+
     python -m pytest tests/unit/test_a_cold_voice_worker_loads_only_the_voice_asked_for.py -q --noconftest
 """
 import sys
@@ -42,10 +47,19 @@ class _Waveform:
 
 @pytest.fixture
 def vits(monkeypatch):
-    """transformers' VITS classes, recording which voices load and where
-    each model and its inputs go; soundfile, recording what is written."""
+    """transformers' VITS classes, recording which voices load, whether each
+    load could ask the Hub, and where each model and its inputs go;
+    soundfile, recording what is written.  A voice is on disk unless named
+    in 'not_on_disk' ('tokenizer' / 'model' per repo): asked with
+    local_files_only, a missing part raises OSError, as transformers does."""
     seen = {'loaded': [], 'moved': [], 'inputs_on': [], 'written': [],
-            'gpu_refuses': False}
+            'gpu_refuses': False, 'asks': [], 'not_on_disk': {}}
+
+    def _from_disk_or_hub(part, repo, kw):
+        offline = bool(kw.get('local_files_only'))
+        seen['asks'].append((part, repo, 'disk' if offline else 'hub'))
+        if offline and part in seen['not_on_disk'].get(repo, ()):
+            raise OSError(f"{repo} {part}: not in the local cache")
 
     class _Model:
         config = types.SimpleNamespace(sampling_rate=16000)
@@ -64,7 +78,8 @@ def vits(monkeypatch):
 
     class VitsModel:
         @staticmethod
-        def from_pretrained(repo):
+        def from_pretrained(repo, **kw):
+            _from_disk_or_hub('model', repo, kw)
             seen['loaded'].append(repo)
             return _Model(repo)
 
@@ -81,7 +96,8 @@ def vits(monkeypatch):
 
     class VitsTokenizer:
         @staticmethod
-        def from_pretrained(repo):
+        def from_pretrained(repo, **kw):
+            _from_disk_or_hub('tokenizer', repo, kw)
             return _Tokenizer()
 
     # Stand-ins: the worker imports only these names, and the real
@@ -172,3 +188,31 @@ def test_a_voice_that_cannot_move_to_the_gpu_runs_the_worker_on_the_cpu(
     assert state.device == 'cpu' and out['device'] == 'cpu'
     # The model stayed on the CPU, so its inputs must too.
     assert vits['inputs_on'] == []
+
+
+def test_a_voice_on_disk_loads_without_asking_the_hub(monkeypatch, vits, tmp_path):
+    _device(monkeypatch, 'cpu')
+    from integrations.service_tools import mms_tts_tool
+    state = mms_tts_tool._load()
+    out = _speak(state, TAMIL, 'ta', tmp_path)
+    assert 'error' not in out, out
+    repo = 'facebook/mms-tts-tam'
+    assert vits['asks'] == [('tokenizer', repo, 'disk'), ('model', repo, 'disk')], (
+        f"a cached voice asked {vits['asks']}")
+
+
+@pytest.mark.parametrize('missing', [('tokenizer', 'model'), ('model',)])
+def test_a_voice_not_on_disk_is_fetched_as_before(monkeypatch, vits, tmp_path, missing):
+    """Never downloaded, or a download cut short (the tokenizer there, the
+    weights not): the disk-only load fails and the voice is fetched."""
+    _device(monkeypatch, 'cpu')
+    repo = 'facebook/mms-tts-tam'
+    vits['not_on_disk'][repo] = missing
+    from integrations.service_tools import mms_tts_tool
+    state = mms_tts_tool._load()
+    out = _speak(state, TAMIL, 'ta', tmp_path)
+    assert 'error' not in out, out
+    assert vits['loaded'] == [repo] and set(state.cache) == {'tam'}
+    assert vits['asks'][-2:] == [('tokenizer', repo, 'hub'), ('model', repo, 'hub')], (
+        vits['asks'])
+    assert vits['asks'][0] == ('tokenizer', repo, 'disk'), vits['asks']

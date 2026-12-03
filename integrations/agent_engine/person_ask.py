@@ -297,7 +297,7 @@ def _scrub(text: str) -> str:
 
 
 def ask_push(ask_id: str, user_id: str, ctype: str, title: str, body: str,
-             prompt_id=None) -> dict:
+             prompt_id=None, asked_in=None) -> dict:
     """The Firebase message of an ask.  ``ask_id`` names the ask the phone
     answers through /api/agent/approval; it travels under its own key because
     central's relay replaces a push's request_id (fcm_sync
@@ -308,7 +308,8 @@ def ask_push(ask_id: str, user_id: str, ctype: str, title: str, body: str,
     keys of the contract with the phone (23 Nov 2026): a tap on the banner
     of a closed app opens it with these as extras, and the phone reads the
     ask from that node (read_from_request) and shows it in that agent's
-    chat when it is open.
+    chat when it is open.  An ask made in a goal's turn (``asked_in``
+    daemon_<goal id>) names the goal too, as its bell's push did (B2b).
 
     TODO(S4, by 2026-11-30): consent_service.consent_prompt_push and the push
     agent_tools.offer_sound_for_review builds fold onto this one builder.
@@ -320,6 +321,10 @@ def ask_push(ask_id: str, user_id: str, ctype: str, title: str, body: str,
             'title': title, 'body': body, **self_node_keys()}
     if prompt_id is not None:
         data['prompt_id'] = str(prompt_id)
+    from core.chat_client import daemon_goal_id
+    goal_id = daemon_goal_id(asked_in)
+    if goal_id:
+        data['goal_id'] = goal_id
     return {'title': title, 'body': body, 'data': data}
 
 
@@ -721,7 +726,8 @@ def ask(user_id, agent_id, component, *, prompt_id=None, title: str = '',
             NotificationService.create(
                 db, user_id, ASK_TYPE, target_type=ASK_STORE,
                 target_id=(agent_id or None) and agent_id[:64], message=title,
-                push=ask_push(ask_id, user_id, ctype, title, body, prompt_id=prompt_id),
+                push=ask_push(ask_id, user_id, ctype, title, body, prompt_id=prompt_id,
+                              asked_in=asked_in),
                 notification_id=ask_id)
     except Exception:
         # No row, no ask: the card comes back down from every surface it
@@ -1010,8 +1016,9 @@ def answer_ask(ask_id, answer, answerer_id) -> Tuple[dict, int]:
 def _hand_back_held_work(a: '_Ask') -> None:
     """The hive work held on this ask goes back to the queue now that it is
     answered or dismissed (dispatch.release_holds_answered, by the ask's
-    prompt id), not on its goal's next dispatch.  Never raises: the answer
-    stands either way."""
+    prompt id), not on its goal's next dispatch; a goal paused on it takes
+    how it ended (GoalManager.take_its_persons_answer, B2b).  Never raises:
+    the answer stands either way."""
     if not a.prompt_id:
         return
     try:
@@ -1020,6 +1027,12 @@ def _hand_back_held_work(a: '_Ask') -> None:
     except Exception:
         logger.warning("person ask %s: the work held on it was not handed back; "
                        "its goal's next dispatch will", a.ask_id, exc_info=True)
+    try:
+        from integrations.agent_engine.goal_manager import GoalManager
+        GoalManager.take_its_persons_answer(a)
+    except Exception:
+        logger.warning("person ask %s: the goal paused on it did not take how it "
+                       "ended", a.ask_id, exc_info=True)
 
 
 def _already_closed(a: '_Ask') -> Tuple[dict, int]:

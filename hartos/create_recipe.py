@@ -337,6 +337,8 @@ from hartos.lifecycle_hooks import (
     ledger_holds_no_block, ledger_user_answered, record_user_answer,
     reply_closes_open_question, step_open_question,
     person_waits_on, ledger_open_ask,
+    record_ask_delivered,         # B2b: a goal step's question, asked via its card
+    escalation_answer_for,        # B2b: the answer on that card, for the step
     record_card_answers,          # A card the person answered is the step's answer
     held_step_question,           # The question a held step put to its person
     held_step_reply,              # A held step answers with its own question
@@ -5071,6 +5073,12 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
     from core.chat_client import daemon_goal_id
     from hartos.threadlocal import thread_local_data
     goal_id = daemon_goal_id(thread_local_data.get_request_id())
+    if _question and goal_id:
+        # Asked via the goal's card (B2b), recorded as REUSE records it, so
+        # the goal's next turn takes the card's answer (escalation_answer_for).
+        record_ask_delivered(user_prompt, action_id, thread_local_data.get_request_id(),
+                             _asked[0], get_current_flow(user_prompt),
+                             via='escalation', question=_question)
     # The step's open question (read above) goes to the goal's person; the
     # one hand-off REUSE uses too, so both write one record shape.
     stage = hand_goal_to_its_person(goal_id, user_prompt, prompt_id, action_id,
@@ -5286,7 +5294,7 @@ def _answer_for_this_turn(user_prompt, text):
     return '\n'.join(parts)
 
 
-def _resume_prior_user_input_block(user_prompt, text, failure=False):
+def _resume_prior_user_input_block(user_prompt, text, failure=False, card=None):
     """Resume only a block that predates a genuine inbound user turn.
 
     ``get_response_group`` can set ``_needs_user_input_action_id`` while its
@@ -5301,6 +5309,9 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
     the same gate as a wait the ledger never held: the one writer records it,
     and a save the ledger refuses keeps it for their next turn (reviews of
     65db06972 and c906283b6).
+
+    ``card``: a goal's card answer for the current step (B2b,
+    escalation_answer_for), taken as the person's reply.
     """
     if failure:
         return False
@@ -5310,7 +5321,7 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
     # answers a held step and any question the window holds ("any later
     # request answers it"): the agent's goal sentence was recorded as the
     # child's answer (review of cfa9e29ee).
-    if not turn_text_is_the_persons.get():
+    if card is None and not turn_text_is_the_persons.get():
         return False
     task = user_tasks.get(user_prompt)
     if task is None:
@@ -5324,6 +5335,8 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
             '[USER-INPUT-GATE] Could not classify request; keeping any '
             'block: %s', exc)
         return False
+    if card is not None:
+        text, request_id, is_user = card['answer'], card['request_id'], True
     flow = get_current_flow(user_prompt)
     # A kept answer is only for an action that still waits for the person
     # (its gate flag, or person_waits_on in the ledger).  Once the assigned
@@ -5415,6 +5428,8 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
         action_id = current
         task._needs_user_input_action_id = action_id
         task._needs_user_input_kind = _taken_kind
+    if card is not None and action_id != getattr(task, 'current_action', None):
+        return False        # the card answers the current step only
     gate_kind = (getattr(task, '_needs_user_input_kind', None)
                  or USER_INPUT_GATE_HUMAN_REQUIRED)
     if is_user:
@@ -5826,7 +5841,14 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
     # review of ba153f51d).  Still before initiate_chat: a marker created by
     # the upcoming AutoGen round is a new request for input, not an answer
     # to itself.
-    _resume_prior_user_input_block(user_prompt, text, failure=Failure)
+    # A goal's turn after its person answered on the goal's card (B2b):
+    # once the gate takes it, the answer is this turn's words.
+    _card = None if Failure else escalation_answer_for(
+        user_prompt, getattr(user_tasks.get(user_prompt), 'current_action', None),
+        get_current_flow(user_prompt), request_id_list.get(user_prompt))
+    if _resume_prior_user_input_block(user_prompt, text, failure=Failure,
+                                      card=_card) and _card:
+        text = _card['answer']
     if not Failure:
         # The person's answer could not be saved: say so and run no model
         # round, which would only reach the gate and ask them again

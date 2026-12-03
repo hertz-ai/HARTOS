@@ -91,7 +91,7 @@ def test_lookup_image_and_voice():
     with patch.object(ta, 'pooled_get', fake):
         got = ta.lookup_avatar(5, DB)
     assert got == {'image_url': 'http://img/a.png', 'voice_id': 9,
-                   'audio_sample_url': '/uploads/audio/v.wav', 'openvoice': False}
+                   'audio_sample_url': '/uploads/audio/v.wav', 'openvoice': False, 'gender': None}
     assert calls == [f'{DB}/get_image_by_id/5', f'{DB}/get_voice_sample_id/9']
 
 
@@ -105,7 +105,7 @@ def test_lookup_image_failure_is_openvoice_and_skips_voice(image, image_exc):
     with patch.object(ta, 'pooled_get', fake):
         got = ta.lookup_avatar(5, DB)
     assert got == {'image_url': None, 'voice_id': None,
-                   'audio_sample_url': None, 'openvoice': True}
+                   'audio_sample_url': None, 'openvoice': True, 'gender': None}
     assert calls == [f'{DB}/get_image_by_id/5']
 
 
@@ -114,7 +114,7 @@ def test_lookup_avatar_without_voice():
     with patch.object(ta, 'pooled_get', fake):
         got = ta.lookup_avatar(5, DB)
     assert got == {'image_url': 'u', 'voice_id': None,
-                   'audio_sample_url': None, 'openvoice': False}
+                   'audio_sample_url': None, 'openvoice': False, 'gender': None}
     assert len(calls) == 1
 
 
@@ -139,7 +139,7 @@ def test_lookup_voice_failure_drops_both(voice, voice_exc):
     with patch.object(ta, 'pooled_get', fake):
         got = ta.lookup_avatar(5, DB)
     assert got == {'image_url': 'u', 'voice_id': None,
-                   'audio_sample_url': None, 'openvoice': False}
+                   'audio_sample_url': None, 'openvoice': False, 'gender': None}
 
 
 def test_lookup_defaults_to_the_nodes_database():
