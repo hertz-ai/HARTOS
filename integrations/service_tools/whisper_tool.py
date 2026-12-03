@@ -2598,6 +2598,19 @@ def _speech_labels_ready() -> bool:
         return False
 
 
+def _speech_labeller_loaded() -> bool:
+    """The speech labeller's loader has its files (SpeakerTurnsLoader.is_loaded,
+    true once model setup's load() finished): any error is a no.  Read on the
+    loop; it reads one flag."""
+    try:
+        from integrations.audio import speaker_turns
+        return bool(speaker_turns.SpeakerTurnsLoader().is_loaded(None))
+    except Exception:
+        logger.debug('STT stream: could not tell whether the speech labeller is loaded',
+                     exc_info=True)
+        return False
+
+
 class _HeardSpeech:
     """What an open mic's speech labels said about a final's audio, taken
     when the final closed (_SpeechLabels.snapshot): the labelled speech, and
@@ -2704,11 +2717,28 @@ class _SpeechLabels:
         self.history = b''
         self.pending = None        # (request, the final's answer future)
         self.asked = None
-        # The once-per-stream check, off the loop (it reads the files).
+        # The stream's check, off the loop (it reads the files).  Whether the
+        # labeller's loader was loaded is taken as the check is sent, for
+        # on()'s one re-check.
+        self.loaded_at_check = _speech_labeller_loaded()
+        self.rechecked = False
         self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
 
     def on(self) -> bool:
-        """The once-per-stream check said yes."""
+        """The stream's check said yes.
+
+        Asked as the stream opens, and once more if it said no while the
+        labeller's loader was not loaded and the loader has loaded since: a
+        "not yet" is not kept as a "no" for the whole stream.  Live 12-03, the
+        open mic's first stream opened while the labeller's files were being
+        fetched; they were here a minute later, and the stream stayed
+        unlabelled for 629 s and decoded room at the 60 s ceiling three times.
+
+        The re-check goes through the executor as the first one does (this
+        runs on the reader's loop, where _pins_hold never hashes), and its
+        answer is logged as the first one's is.  At most once per stream, and
+        never for a stream whose loader was already loaded when its check
+        said no ('cpu_only', pins that do not hold): nothing changed for it."""
         if not self.gate.done():
             return False
         ok = bool(self.gate.result())
@@ -2716,6 +2746,11 @@ class _SpeechLabels:
             self._said = True
             logger.info('STT stream: speech labels %s', 'on' if ok else
                         'off (a test process, no pinned runtime, or the files are not here)')
+        if (not ok and not self.rechecked and not self.loaded_at_check
+                and _speech_labeller_loaded()):
+            self.rechecked = True
+            self._said = False
+            self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
         return ok
 
     def hear(self, pcm: bytes) -> None:
@@ -2930,8 +2965,8 @@ class _SpeechLabels:
     def snapshot(self) -> Optional[_HeardSpeech]:
         """What the labels say about the audio so far, for a final closed now
         (copies: the stream goes on pruning its own).  None while the
-        once-per-stream check has not said yes, so a stream without labels
-        keeps every word, exactly as before them."""
+        stream's check has not said yes, so a stream without labels keeps
+        every word, exactly as before them."""
         if not self.on():
             return None
         settled = frozenset(i for i, n in self.answers.items() if n >= self.needed)

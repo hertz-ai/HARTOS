@@ -730,7 +730,9 @@ def no_weights(monkeypatch):
 def owner_answer(monkeypatch):
     """The owner's answer on the consent card, as capability_setup reads
     it: ``owner`` (setup_owner; None is a node with nobody to ask) and
-    ``declined`` (setup_declined); ``asked`` records the capabilities read."""
+    ``declined`` (setup_declined); ``asked`` records the capabilities read.
+    The reel reads neither: the model's download is required setup and
+    never asks (owner 12-03), so ``asked`` stays empty."""
     from integrations.agent_engine import capability_setup
     answer = SimpleNamespace(owner='owner-1', declined=False, asked=[])
     monkeypatch.setattr(capability_setup, 'setup_owner', lambda: answer.owner)
@@ -756,47 +758,25 @@ def _absent_reel(turn, owner_answer, **answer):
 
 def test_a_model_not_on_this_computer_is_said_and_no_frame_is_sent(turn, no_weights,
                                                                     owner_answer):
-    """Review of Nunba be748369: Nunba's start refused to download the 0.8B
-    (no yes on the consent card yet, or no room), so nothing came up.  Her
-    agent was told 'the vision model gave no answer' -- false: the model is
-    not on this computer.  Now no frame goes to the port, the list says why
+    """Review of Nunba be748369: Nunba's start did not download the 0.8B
+    (no room, or the download failed), so nothing came up.  Her agent was
+    told 'the vision model gave no answer' -- false: the model is not on
+    this computer.  Now no frame goes to the port, the list says why
     (vlm_absent:not_downloaded) and the reply says the model is not here
-    yet, that its download waits for the owner's yes and room on the disk,
-    and never that it gave no answer or was still starting."""
+    yet and that its download waits for room on the disk, and never that it
+    gave no answer or was still starting.  Its download is required setup
+    and asks nobody (owner 12-03): no answer on the consent card is read,
+    and the reply never tells her to wait for anyone's yes."""
     moments, post, message = _absent_reel(turn, owner_answer)
     post.assert_not_called()
     assert moments['stats']['calls'] == 0
     assert moments['src'] == 'fallback'
     assert moments['notes'] == [M.NOTE_VLM_FALLBACK,
                                 M.NOTE_VLM_ABSENT % M.ABSENT_NOT_DOWNLOADED], moments['notes']
-    assert owner_answer.asked == [lvb.Qwen08BBackend.SETUP_CAPABILITY]
+    assert owner_answer.asked == []
     assert 'not on this computer' in message and 'setup card' in message, message
-    assert 'yes' in message and 'disk' in message, message
+    assert 'says yes' not in message and 'disk' in message, message
     assert 'no answer' not in message and 'still starting' not in message, message
-
-
-def test_a_model_the_owner_said_no_to_is_said(turn, no_weights, owner_answer):
-    moments, post, message = _absent_reel(turn, owner_answer, declined=True)
-    post.assert_not_called()
-    assert M.NOTE_VLM_ABSENT % M.ABSENT_DECLINED in moments['notes'], moments['notes']
-    assert 'said no' in message and 'vision model' in message, message
-    assert 'no answer' not in message and 'setup card' not in message, message
-
-
-def test_a_model_nobody_can_approve_is_said(turn, no_weights, owner_answer):
-    """A node with no owner (HEVOLVE_OWNER_USER_ID unset): nobody is asked,
-    so the 0.8B is never downloaded here, and the reply says that."""
-    moments, post, message = _absent_reel(turn, owner_answer, owner=None)
-    post.assert_not_called()
-    assert M.NOTE_VLM_ABSENT % M.ABSENT_NO_OWNER in moments['notes'], moments['notes']
-    assert owner_answer.asked == [], 'nobody to ask: no answer to read'
-    assert 'nobody' in message and 'approve' in message, message
-    assert 'no answer' not in message, message
-
-
-def test_the_scope_read_is_the_one_nunbas_start_asks_under():
-    """One spelling: 'model:' + the catalog row the 0.8B backend serves."""
-    assert lvb.Qwen08BBackend.SETUP_CAPABILITY == 'model:' + lvb.Qwen08BBackend.CATALOG_ID
 
 
 def test_a_start_that_raises_without_the_weights_still_asks_each_frame(turn, no_weights,

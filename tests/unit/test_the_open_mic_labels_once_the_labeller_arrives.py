@@ -98,7 +98,7 @@ def _final_audio(decodes):
 class TheLabellerArrivesMidStream(unittest.TestCase):
 
     def test_the_check_is_asked_again_and_ninety_seconds_of_room_never_flush(self):
-        """RED on 61108b5de: the check ran once, as the stream opened, and its
+        """RED on 52c9d35d2: the check ran once, as the stream opened, and its
         no held for the whole stream, so the room went to Whisper at the 60 s
         ceiling."""
         w = _World()

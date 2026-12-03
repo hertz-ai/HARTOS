@@ -632,8 +632,10 @@ def ready() -> bool:
     setup is asked for them (on need, in the background) and this answers
     False, so speech goes on being decoded without speaker turns.
 
-    Called once per open-mic stream through labels_ready().  A call asks
-    model setup for the 107 MB weights every time they are missing; where no
+    Called through labels_ready() as an open-mic stream opens, and once more
+    in that stream if it said no before the loader had the files and the
+    loader has them now (whisper_tool._SpeechLabels.on).  A call asks model
+    setup for the 107 MB weights every time they are missing; where no
     runtime is pinned for this platform it asks nothing and answers False,
     since the weights could never run there (review rv_36c0 of 27d5af136)."""
     if runtime_asset() is None:
@@ -717,8 +719,12 @@ def _pins_hold(asset: Optional[str] = None) -> bool:
 
 
 def labels_ready() -> bool:
-    """Once per open-mic stream (the STT stream handler, off its event loop):
-    may this stream ask speech_in for labels?
+    """As an open-mic stream opens, and once more in that stream if this said
+    no before the labeller's loader had the files and the loader has them
+    now (whisper_tool._SpeechLabels.on; live 12-03 a stream that opened while
+    they were being fetched stayed unlabelled for 629 s); both times from the
+    STT stream handler, off its event loop: may this stream ask speech_in for
+    labels?
 
     No in a test process, which never starts the real worker (asked first,
     so a test that wants no ready() call sees none); no where no runtime is
@@ -730,8 +736,8 @@ def labels_ready() -> bool:
     and again for it (design D10 v3, MUST 5).  They are hashed once per
     process and again only when a file changed (_pins_hold).
 
-    Where the worker runs is asked of the placement ladder here, once per
-    connection (d10_placement_v3.md, "Moving back"): no when no mode of the
+    Where the worker runs is asked of the placement ladder here, at each
+    check of a connection (d10_placement_v3.md, "Moving back"): no when no mode of the
     labeller runs here now ('cpu_only'), and the stream is the one before
     labels; the pins checked are the answered mode's build; and an idle
     worker running in another mode is stopped, so it starts again in the
