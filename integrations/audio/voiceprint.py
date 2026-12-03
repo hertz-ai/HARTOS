@@ -115,8 +115,7 @@ def read_audio(path):
 
     The one reader of a clip for a voice question: any channel count is
     mixed down and any rate goes to 16 kHz.  Public since 12-02 (rv_c3 F6,
-    N-R1): AudioProcessor and Nunba's /voice/diarize count a clip's voices
-    with it."""
+    N-R1): Nunba's /voice/diarize counts a clip's voices with it."""
     import numpy as np
     if isinstance(path, (bytes, bytearray)):
         usable = len(path) - len(path) % 2
@@ -337,12 +336,72 @@ def bind(person: str, agent, persona: str, voiced) -> bool:
     return True
 
 
+def _embedded(samples):
+    """CAM++'s voiceprint of ``samples`` (SAMPLE_RATE mono floats), its use
+    stamped on the speaker model's lifecycle record (review of 5ecf725e8:
+    nothing stamped use, so it read as idle); None when it gives none or
+    fails.  The one embed _hear and persona_of share."""
+    try:
+        emb = _embed_samples(_extractor, samples)
+    except Exception:
+        logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
+        return None
+    if emb:
+        try:
+            from integrations.service_tools.model_lifecycle import (
+                get_model_lifecycle_manager)
+            get_model_lifecycle_manager().notify_access(SPEAKER_MODEL_ID)
+        except Exception:
+            logger.debug('voiceprint: the use was not stamped', exc_info=True)
+    return emb or None
+
+
+def _best_persona(person, agent, emb):
+    """The persona of ``agent`` whose profile on ``person``'s device is
+    nearest ``emb``, and its score; (None, -1.0) with none.  Under _lock."""
+    named, named_score = None, -1.0
+    for persona, profile in (_profiles.get((person, str(agent))) or {}).items():
+        s = _cosine(emb, profile['emb'])
+        if s > named_score:
+            named, named_score = persona, s
+    return named, named_score
+
+
+def persona_of(person: str, agent, audio) -> tuple:
+    """Which of ``agent``'s personas the voice in ``audio`` matches, BEFORE
+    its final is decoded (C12, identity design 12-03): (the persona or None,
+    CAM++'s voiceprint or None).  ``audio``: the PCM16 hear takes the
+    voiceprint from (a final's labelled speech, or the whole final under
+    MIN_SECONDS of it: C8, C8b).  The profiles are read from the device as
+    hear reads them (_load, with the person's consent).  Nothing moves: hear
+    grows the matched profile after the send from this same voiceprint (its
+    ``emb``), so a final has one CAM++ call."""
+    if not person or not agent or not ready():
+        return None, None
+    try:
+        samples = read_audio(audio)
+    except Exception:
+        logger.warning('voiceprint: the audio to match could not be read', exc_info=True)
+        return None, None
+    if samples is None or len(samples) < MIN_SECONDS * SAMPLE_RATE:
+        return None, None
+    if (person, str(agent)) not in _loaded and _consented(person):
+        _load(person, agent)
+    emb = _embedded(samples)
+    if not emb:
+        return None, None
+    with _lock:
+        named, named_score = _best_persona(person, agent, emb)
+    return (named if named is not None and named_score >= SAME_VOICE else None), emb
+
+
 def hear(person: str, audio_path, words: str = '', voiced=None,
-         agent=None) -> Optional[dict]:
+         agent=None, emb=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device
     (_hear), with ``agent``'s persona profiles kept on the device (C10,
     identity design 12-03; owner 12-03: "save and reuse aacross app
-    rstarts").
+    rstarts").  ``emb``: the voiceprint persona_of already took of the same
+    audio before the decode (C12), used instead of a second CAM++ call.
 
     The first hear with an agent reads the profiles the person's
     flow_progress record keeps for it (_load); after a hear names a voice by
@@ -351,13 +410,13 @@ def hear(person: str, audio_path, words: str = '', voiced=None,
     mic path uses (_consented).  Without it nothing is read or written, and
     the profiles live in memory only, as before C10."""
     if not person or not agent:
-        return _hear(person, audio_path, words, voiced, agent)
+        return _hear(person, audio_path, words, voiced, agent, emb)
     consented = None
     if (person, str(agent)) not in _loaded:
         consented = _consented(person)
         if consented:
             _load(person, agent)
-    told = _hear(person, audio_path, words, voiced, agent)
+    told = _hear(person, audio_path, words, voiced, agent, emb)
     if told and told.get('persona'):
         if consented is None:
             consented = _consented(person)
@@ -367,7 +426,7 @@ def hear(person: str, audio_path, words: str = '', voiced=None,
 
 
 def _hear(person: str, audio_path, words: str = '', voiced=None,
-          agent=None) -> Optional[dict]:
+          agent=None, emb=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
     {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
     model yet, audio too short or unreadable, no person).  For a person whose
@@ -389,6 +448,9 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
     no words that holds labelled speech is heard for a stream with an agent
     even with no sounds: its voice's profile grows from vocal sound with or
     without words (owner 11-30).
+
+    ``emb``: the voiceprint of that same audio, already taken before the
+    decode (persona_of, C12); given, CAM++ is not run again.
 
     The sounds are heard first.  When the speaker part cannot place the voice
     (its model not loaded, a clip under MIN_SECONDS, no voiceprint), they
@@ -424,24 +486,13 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
     if not spoken and not said and not (voiced and agent):
         return None
     # The voiceprint's audio: the labelled speech when the caller has it.
-    voice = samples if voiced is None else read_audio(voiced)
-    emb = None
-    if speaker and len(voice) >= MIN_SECONDS * SAMPLE_RATE:
-        try:
-            emb = _embed_samples(_extractor, voice)
-        except Exception:
-            logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
-            emb = None
-        if emb:
-            # The speaker model was used: its lifecycle record's idle clock
-            # restarts (review of 5ecf725e8: nothing stamped use, so it read
-            # as idle).
-            try:
-                from integrations.service_tools.model_lifecycle import (
-                    get_model_lifecycle_manager)
-                get_model_lifecycle_manager().notify_access(SPEAKER_MODEL_ID)
-            except Exception:
-                logger.debug('voiceprint: the use was not stamped', exc_info=True)
+    if emb:
+        emb = list(emb)
+    else:
+        emb = None
+        voice = samples if voiced is None else read_audio(voiced)
+        if speaker and len(voice) >= MIN_SECONDS * SAMPLE_RATE:
+            emb = _embedded(voice)
     if not emb and not said:
         return None
     now = time.time()
@@ -459,11 +510,7 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
             # SAME_VOICE names the voice by its persona and its mean grows as
             # a letter's does, words or not; no letter is added or moved.
             profiles = _profiles.get((person, str(agent))) or {}
-            named, named_score = None, -1.0
-            for persona, profile in profiles.items():
-                s = _cosine(emb, profile['emb'])
-                if s > named_score:
-                    named, named_score = persona, s
+            named, named_score = _best_persona(person, agent, emb)
             if named is not None and named_score >= SAME_VOICE:
                 profile = profiles[named]
                 n = profile['n']

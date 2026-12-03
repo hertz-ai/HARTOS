@@ -1028,6 +1028,10 @@ class RuntimeToolManager:
             entry = orch._catalog.get(cid)
             if entry and not entry.loaded:
                 orch._catalog.mark_loaded(cid, device=device)
+                # Running means its download is here (notify_loaded's rule): a setup done
+                # mid-session counts without a restart (#30).
+                if not entry.downloaded:
+                    orch._catalog.mark_downloaded(cid)
                 orch._register_vram(entry, device)
                 orch._register_lifecycle(entry)
                 orch._register_service_tool(entry)

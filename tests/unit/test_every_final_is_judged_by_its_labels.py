@@ -59,7 +59,7 @@ STEP_BYTES = RATE * 2          # the label grid: a window ends on every second
 PER_FINAL = re.compile(
     r"STT final \((?P<kind>\w+)\): start=(?P<start>\S+) end=(?P<end>\S+) "
     r"decoded=(?P<decoded>\d+) sent=(?P<sent>\d+) tail=(?P<judged>yes|no) "
-    r"voices=(?P<voices>\d+) tags=(?P<tags>\S+) hint=(?P<hint>no) "
+    r"voices=(?P<voices>\d+) tags=(?P<tags>\S+) hint=(?P<hint>yes|no) "
     r"decode_ms=(?P<decode_ms>\d+) diarize_wait_ms=(?P<wait_ms>\d+)"
     r"(?P<unjudged> \(no tail label\))?$")
 

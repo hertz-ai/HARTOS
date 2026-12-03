@@ -1274,6 +1274,26 @@ class ModelOrchestrator:
                     import importlib.util
                     entry.downloaded = importlib.util.find_spec(
                         pkg.replace('-', '_')) is not None
+            else:
+                # A row no loader owns but RuntimeToolManager runs (the name rule of
+                # _load_generic / _unload_generic): its tool's download, the check
+                # start_tool and setup_tool gate on.  Nothing set this before, so every
+                # audio_gen row read not downloaded and no agent could sing (#30).
+                self._scan_runtime_tool_download(entry)
+
+    @staticmethod
+    def _scan_runtime_tool_download(entry: ModelEntry) -> None:
+        """Set ``entry.downloaded`` from model_storage when the row names one of
+        RuntimeToolManager's tools (the same name rule as _load_generic); leave any
+        other row as it is."""
+        try:
+            from integrations.service_tools.model_storage import model_storage
+            from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+            tool_name = entry.id.replace(f'{entry.model_type}-', '')
+            if tool_name in TOOL_CONFIGS:
+                entry.downloaded = bool(model_storage.is_downloaded(tool_name))
+        except Exception:
+            logger.exception("_scan_runtime_tool_download: swallowed Exception")
 
     # ── Dashboard ─────────────────────────────────────────────────
 

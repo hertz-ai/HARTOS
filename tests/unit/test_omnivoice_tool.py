@@ -54,7 +54,7 @@ class LanguagePriorityTest(unittest.TestCase):
     """OmniVoice takes precedence over indic_parler / chatterbox_ml /
     cosyvoice3 in every non-English priority list."""
 
-    def test_omnivoice_first_for_all_indic(self):
+    def test_omnivoice_first_for_indic_after_dvitts_nano(self):
         indic_langs = (
             'hi', 'ta', 'te', 'bn', 'gu', 'kn', 'ml', 'mr', 'or', 'pa',
             'ur', 'as', 'ne', 'sa',

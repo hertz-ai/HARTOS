@@ -1,0 +1,177 @@
+"""An agent sings when a singer is on the machine (#30).
+
+Owner 2026-12-03 ~21:20 IST: "Rumi shd sing".  Measured 12-03: no agent sang on ANY node.  A <sing> part
+goes Nunba _synth_sing_segment -> generate_media('audio_music') -> _generate_audio_music, which first asks
+whether a music model is DOWNLOADED (_node_has_any, the catalog's flag).  Nothing ever set that flag on an
+audio_gen row: ModelOrchestrator._scan_downloaded asked only a loader registered for the row's type (or an
+'api'/'pip' source), and no loader is registered for audio_gen.  So every sung part was refused in ~15 ms
+as "not downloaded" and spoken, beside 5+2 GB of singers on this box.
+
+The fix extends the rule rows without a loader already follow (_load_generic / _unload_generic: the tool is
+the row id minus '<model_type>-', when RuntimeToolManager knows it) to the downloaded flag, and nothing else
+(review ad12b914 rejected a new loader as a parallel path):
+- _scan_downloaded: such a row reads model_storage.is_downloaded(tool);
+- RuntimeToolManager._sync_catalog: a row it marks loaded is downloaded too (a setup done mid-session);
+- singing asks for a model that can make music (only AceStep has music_gen), so a machine with only
+  DiffRhythm gets the consent card, never an unasked AceStep fetch;
+- a sung part waits for AceStep's start at most SING_START_WAIT_S; past it the start goes on and the
+  words are spoken now (the reply that used to answer in ~1.5 s is not held for a cold start);
+- the reason a music request was not made is logged where it is decided.
+Nothing here reaches a real composer, port, model or catalog file.
+"""
+import json
+import logging
+import os
+import sys
+import time
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
+
+import integrations.service_tools.media_agent as ma  # noqa: E402
+from integrations.service_tools import runtime_manager as rm  # noqa: E402
+from integrations.service_tools.model_orchestrator import (  # noqa: E402
+    ModelLoader, ModelOrchestrator,
+)
+from integrations.service_tools.model_storage import model_storage as store  # noqa: E402
+
+
+class _Catalog:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def list_all(self):
+        return list(self._rows)
+
+    def list_by_type(self, model_type):
+        return [r for r in self._rows if r.model_type == model_type]
+
+
+def _row(row_id, model_type, downloaded=False, source='huggingface', caps=None):
+    return SimpleNamespace(id=row_id, model_type=model_type, source=source, downloaded=downloaded,
+                           files={}, repo_id='', capabilities=caps or {})
+
+
+@pytest.fixture
+def on_disk(monkeypatch):
+    """model_storage.is_downloaded answers from a set the test fills."""
+    tools = set()
+    monkeypatch.setattr(store, 'is_downloaded', lambda tool: tool in tools)
+    return tools
+
+
+class TestTheCatalogKnowsWhatIsOnDisk:
+    def test_a_sidecar_row_reads_its_tools_download(self, on_disk):
+        on_disk.update({'acestep', 'ltx2'})
+        ace = _row('audio_gen-acestep', 'audio_gen')
+        diff = _row('audio_gen-diffrhythm', 'audio_gen')
+        ltx = _row('video_gen-ltx2', 'video_gen')
+        ModelOrchestrator(catalog=_Catalog([ace, diff, ltx]))
+        assert (ace.downloaded, diff.downloaded, ltx.downloaded) == (True, False, True)
+
+    def test_a_row_no_runtime_tool_names_is_left_as_it_was(self, on_disk):
+        on_disk.add('foo')
+        foo = _row('audio_gen-foo', 'audio_gen')
+        ModelOrchestrator(catalog=_Catalog([foo]))
+        assert foo.downloaded is False
+
+    def test_a_row_with_a_loader_is_still_its_loaders(self, on_disk):
+        on_disk.add('acestep')
+
+        class _No(ModelLoader):
+            def load(self, entry, run_mode):
+                return False
+
+            def unload(self, entry):
+                pass
+
+            def is_downloaded(self, entry):
+                return False
+        ace = _row('audio_gen-acestep', 'audio_gen')
+        orch = ModelOrchestrator(catalog=_Catalog([ace]))
+        orch.register_loader('audio_gen', _No())
+        assert ace.downloaded is False
+
+
+class TestASetupMidSessionCounts:
+    def test_a_row_the_runtime_marks_loaded_is_downloaded_too(self, monkeypatch):
+        entry = SimpleNamespace(id='audio_gen-acestep', loaded=False, downloaded=False)
+        marked = []
+        cat = SimpleNamespace(get=lambda cid: entry,
+                              mark_loaded=lambda cid, device='gpu': marked.append(('loaded', cid)),
+                              mark_downloaded=lambda cid: marked.append(('downloaded', cid)))
+        orch = SimpleNamespace(_catalog=cat, _register_vram=lambda e, d: None,
+                               _register_lifecycle=lambda e: None,
+                               _register_service_tool=lambda e: None)
+        import integrations.service_tools.model_orchestrator as mo
+        monkeypatch.setattr(mo, 'get_orchestrator', lambda: orch)
+        rm.runtime_tool_manager._sync_catalog('acestep')
+        assert ('downloaded', 'audio_gen-acestep') in marked
+
+
+class TestOnlyAMusicMakerCountsForSinging:
+    def test_diffrhythm_alone_starts_nothing(self, monkeypatch):
+        """DiffRhythm on disk, AceStep not: the answer is 'not downloaded' (the consent card), and
+        AceStep is not started (its first start would fetch ~8.5 GB unasked)."""
+        rows = [_row('audio_gen-diffrhythm', 'audio_gen', downloaded=True,
+                     caps={'singing_voice': True}),
+                _row('audio_gen-acestep', 'audio_gen', caps={'music_gen': True})]
+        import integrations.service_tools.model_catalog as mc
+        monkeypatch.setattr(mc, 'get_catalog', lambda: _Catalog(rows))
+        started = []
+        monkeypatch.setattr(ma, '_start_tool', lambda *a, **k: started.append(a) or {'running': True})
+        got = ma._generate_audio_music('', 'Singing: la la la', 20, '')
+        assert started == []
+        assert got['status'] == 'error' and 'not downloaded' in got['error']
+
+
+class TestASungPartDoesNotWaitForAColdStart:
+    def test_a_start_past_the_budget_answers_now_and_keeps_going(self, monkeypatch):
+        never = Future()
+        asked = []
+        monkeypatch.setattr(rm.runtime_tool_manager, 'get_tool_status',
+                            lambda tool: {'running': False})
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool_async',
+                            lambda tool: asked.append(tool) or never)
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool',
+                            lambda tool: pytest.fail('a sung part never blocks on setup_tool'))
+        t0 = time.monotonic()
+        got = ma._start_tool('acestep', wait_s=0.2)
+        assert time.monotonic() - t0 < 2.0
+        assert asked == ['acestep'] and got['running'] is False and got.get('error')
+        assert not never.cancelled(), 'the start goes on in the background'
+
+    def test_the_sung_part_says_installed_but_cannot_run_right_now(self, monkeypatch):
+        monkeypatch.setattr(ma, '_node_has_any', lambda *a, **k: True)
+        seen = []
+
+        def start(tool, wait_s=None):
+            seen.append((tool, wait_s))
+            return {'running': False, 'error': 'still starting'}
+        monkeypatch.setattr(ma, '_start_tool', start)
+        got = ma._generate_audio_music('', 'Singing: la la la', 20, '')
+        assert seen == [('acestep', ma.SING_START_WAIT_S)]
+        assert 0 < ma.SING_START_WAIT_S <= 10
+        assert 'installed but cannot run right now' in got['error']
+
+    def test_other_callers_still_wait_for_the_start(self, monkeypatch):
+        """No budget given (video and every other caller): setup_tool as before."""
+        monkeypatch.setattr(rm.runtime_tool_manager, 'get_tool_status',
+                            lambda tool: {'running': False})
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool', lambda tool: {'running': True})
+        assert ma._start_tool('ltx2') == {'running': True}
+
+
+class TestTheRefusalIsLogged:
+    def test_why_a_music_request_was_not_made_is_in_the_log(self, monkeypatch, caplog):
+        monkeypatch.setattr(ma, '_node_has_any', lambda *a, **k: False)
+        with caplog.at_level(logging.INFO, logger=ma.logger.name):
+            ma._generate_audio_music('', 'Singing: la la la', 20, '')
+        assert any('not downloaded' in r.getMessage() for r in caplog.records
+                   if r.name == ma.logger.name), [r.getMessage() for r in caplog.records]

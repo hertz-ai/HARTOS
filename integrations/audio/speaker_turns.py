@@ -952,8 +952,8 @@ def speaker_count(pcm: bytes) -> Optional[int]:
     None when any part of it got no answer.  Asked in pieces of
     DIARIZE_MAX_SECONDS, the longest request the worker warms and the ladder
     has measured; speaker numbers restart in each piece, so the count is the
-    most any one piece heard.  For the readers the pyannote sidecar served
-    (gate 1, sidecar_list.md): Nunba's POST /voice/diarize and AudioProcessor."""
+    most any one piece heard.  For the reader the pyannote sidecar served
+    (gate 1, sidecar_list.md): Nunba's POST /voice/diarize."""
     piece = int(DIARIZE_MAX_SECONDS * SAMPLE_RATE) * 2
     most = 0
     for at in range(0, len(pcm), piece):

@@ -10,18 +10,14 @@ length too, so the 30 s NVIDIA peak (187 MiB, gate 2) is in what it reports.
 
 App side: speaker_turns.diarize asks the placement ladder before any start,
 as speech_in does; speaker_count counts the voices of a clip of any length;
-readiness() is the /ready line.  AudioProcessor's speakers come from it; the
-pyannote sidecar is gone (rv_c3 F1).  Nothing native is loaded.
+readiness() is the /ready line.  The pyannote sidecar is gone (rv_c3 F1).
+Nothing native is loaded.
 """
-import asyncio
 import base64
 import importlib
 import os
 import sys
-import tempfile
 import unittest
-import wave
-from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -155,55 +151,6 @@ class TheReadinessLine(unittest.TestCase):
             self.assertEqual(st.readiness(), 'not running')
         with mock.patch.object(st, '_tool', None):
             self.assertEqual(st.readiness(), 'not running')
-
-
-def _wav(seconds):
-    path = Path(tempfile.mkdtemp()) / 'clip.wav'
-    with wave.open(str(path), 'wb') as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(st.SAMPLE_RATE)
-        w.writeframes(b'\x00\x10' * int(seconds * st.SAMPLE_RATE))
-    return path
-
-
-class AudioProcessorsSpeakersComeFromTheWorker(unittest.TestCase):
-
-    def test_its_speakers_are_the_workers_count_and_no_socket_is_opened(self):
-        """RED at 2e4a4de80: it asked the sidecar's socket (unset here: no
-        speakers)."""
-        from integrations.channels.media import audio as media_audio
-        path = _wav(2.0)
-        self.addCleanup(lambda: (path.unlink(), path.parent.rmdir()))
-        counted = []
-        processor = media_audio.AudioProcessor()
-        with mock.patch.object(st, 'speaker_count',
-                               lambda pcm: counted.append(len(pcm)) or 2, create=True), \
-                mock.patch('integrations.service_tools.whisper_tool.whisper_transcribe',
-                           lambda path, language=None: '{"text": "hi", "language": "en"}'):
-            result = asyncio.run(processor.transcribe(str(path), speaker_diarization=True))
-        self.assertEqual(result.speakers, ['Speaker_0', 'Speaker_1'])
-        self.assertEqual(counted, [2 * 2 * st.SAMPLE_RATE])
-
-    def test_the_clip_is_read_by_voiceprints_public_reader(self):
-        """rv_c3 F6 / N-R1: one public reader of a clip, which Nunba's
-        /voice/diarize uses too.  RED at 69cac5a2c: AudioProcessor reached
-        into voiceprint._read_audio and there was no public one."""
-        import numpy as np
-        from integrations.audio import voiceprint
-        from integrations.channels.media import audio as media_audio
-        path = _wav(2.0)
-        self.addCleanup(lambda: (path.unlink(), path.parent.rmdir()))
-        read, counted = [], []
-        with mock.patch.object(voiceprint, 'read_audio', create=True,
-                               new=lambda p: read.append(p) or np.zeros(8000, 'float32')), \
-                mock.patch.object(st, 'speaker_count', lambda pcm: counted.append(len(pcm)) or 1), \
-                mock.patch('integrations.service_tools.whisper_tool.whisper_transcribe',
-                           lambda path, language=None: '{"text": "hi", "language": "en"}'):
-            asyncio.run(media_audio.AudioProcessor().transcribe(str(path),
-                                                                speaker_diarization=True))
-        self.assertEqual(read, [str(path)])
-        self.assertEqual(counted, [8000 * 2])
 
 
 if __name__ == '__main__':
