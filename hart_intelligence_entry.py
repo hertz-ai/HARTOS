@@ -10540,6 +10540,10 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
 
     def _bg():
         app.logger.info(f"TTS _bg: thread started for request_id={request_id}")
+        # This reply's ONE face (avatarforcing_tool.add_live_avatar): a reply spoken one sentence
+        # at a time opens a single face session and appends each later sentence to it, and the
+        # reply's end closes it (finally below; #121).  Held here, per reply, never by request_id.
+        _face = {}
         try:
             from tts.tts_engine import synthesize_text
             # What is written for the eye and cannot be said (code, emphasis
@@ -10722,7 +10726,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     add_live_avatar(
                         _tts_payload, audio_path=audio_path, avatar_id=avatar_id,
                         media_mode=media_mode, user_id=user_id,
-                        phone_base=_phone_base, page_base=_ext_url)
+                        phone_base=_phone_base, page_base=_ext_url,
+                        face=_face if part is not None else None, part=part)
                 except Exception as _ave:
                     app.logger.warning(f"TTS async: live avatar skipped: {_ave}")
                 publish_async(f'com.hertzai.pupit.{user_id}', json.dumps(_tts_payload))
@@ -10770,6 +10775,13 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # audio, a fault): the page is told the whole of it.
             if not out:
                 _not_said()
+            # The reply's face ends with its speech, also when its last sentences gave no audio
+            # (no clip marked final) or a fault cut it short (#121, review C1).
+            try:
+                from integrations.service_tools.avatarforcing_tool import close_live_avatar
+                close_live_avatar(_face)
+            except Exception as _fce:
+                app.logger.debug(f"TTS async: reply face not closed: {_fce}")
 
     global _tts_executor
     try:

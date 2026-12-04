@@ -219,6 +219,36 @@ def test_a_clip_is_never_published_twice_when_the_last_sentence_gives_no_audio(s
     assert [b.get('msg_id') for b in seen['sse']] == [b['msg_id'] for b in bundles]
 
 
+def _faces(monkeypatch):
+    """What the reply's clips hand the face (avatarforcing_tool), recorded."""
+    from integrations.service_tools import avatarforcing_tool as af
+    seen = {'calls': [], 'closed': []}
+    monkeypatch.setattr(af, 'add_live_avatar', lambda payload, **kw: seen['calls'].append(
+        (kw.get('face'), kw.get('part'))) and False)
+    monkeypatch.setattr(af, 'close_live_avatar', lambda face: seen['closed'].append(face))
+    return seen
+
+
+def test_every_clip_of_a_reply_hands_the_face_the_replys_one_handle(speak, monkeypatch):
+    """#121 face half: one face per reply.  Every clip goes to add_live_avatar with the reply's
+    ONE face handle and its (index, final), so the sidecar opens one session and appends the
+    rest; the reply's end closes it -- here the last sentence gives no audio, so no clip is
+    marked final and only the close ends the face (review C1)."""
+    faces = _faces(monkeypatch)
+    speak(THREE, silent=lambda t: 'sun' in t)
+    calls = faces['calls']
+    assert [part for _, part in calls] == [(0, False), (1, False)]
+    handle = calls[0][0]
+    assert isinstance(handle, dict) and all(face is handle for face, _ in calls)
+    assert len(faces['closed']) == 1 and faces['closed'][0] is handle
+
+
+def test_a_reply_spoken_whole_keeps_its_one_session_as_before(speak, monkeypatch):
+    faces = _faces(monkeypatch)
+    speak(THREE, pipeline=False)
+    assert faces['calls'] == [(None, None)]
+
+
 def test_a_repeated_sentence_is_a_clip_of_its_own_each_time(speak):
     """rv_a36d F1: Piper hands back the same file for the same words
     (tts/piper_tts.py), and the page plays a turn's clip once per url
