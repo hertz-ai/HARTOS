@@ -644,12 +644,21 @@ def _decode_on_faster_whisper(model_size: str, decode):
 #   - vad_filter=True in the decode: faster-whisper's built-in speech
 #     detector cuts the non-speech audio out of the window before decoding.
 #   - a segment is kept only when its no_speech_prob is at most 0.6 and its
-#     avg_logprob at least -1.0, Whisper's own default thresholds.
+#     avg_logprob at least -1.0, Whisper's own default thresholds.  This line
+#     is STRICTER than the library's own skip, which drops a segment only
+#     when both fail (faster-whisper 1.2.1 transcribe.py:1215-1226).  It
+#     stays by the owner's 12-04 ruling: do not fold it into the library's
+#     rule.
+#   - faster-whisper gives every segment of one 30 s decode window the same
+#     two scores, so the line keeps or drops a whole utterance (an interim,
+#     most finals), not single words.
 # Without them room sound became turns on 12-04 (Japanese "thank you for
 # watching", Korean, Chinese, number strings; room noise decodes at
-# no_speech 0.81-0.88).  Known cost, told to the owner: this line dropped a
-# real "Mama" on build #20 (no_speech 0.75), and the detector heard no speech
-# in 2 of 20 room clips at full loudness and 6 of 20 at a tenth (11-30).
+# no_speech 0.81-0.88).  Real speech from a TV scores as speech and still
+# passes.  Known cost, told to the owner: an utterance Whisper scores over
+# 0.6 no-speech is dropped whole (build #20's real "Mama", 0.75), and the
+# detector heard no speech in 2 of 20 room clips at full loudness and 6 of 20
+# at a tenth (11-30).
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 

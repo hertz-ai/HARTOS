@@ -19,8 +19,9 @@ two checks are back as they were until 2026-11-30: its speech detector
 inside the decode (vad_filter=True) and its segment line (keep a segment only
 when no_speech_prob <= 0.6 and avg_logprob >= -1.0).  Without them room sound
 became turns on 12-04 (Japanese "thank you for watching", Korean, Chinese).
-Known cost, told to the owner: the line drops a word like build #20's "Mama"
-(no_speech 0.75).
+Known cost, told to the owner: every segment of one decode window carries the
+same two scores, so the line keeps or drops the whole utterance; one Whisper
+scores over 0.6 no-speech, like build #20's "Mama" (0.75), is lost whole.
 """
 import json
 import os
@@ -70,7 +71,8 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
         self.assertNotIn('max_new_tokens', model.calls[0][1])
 
     def test_the_model_is_handed_the_clip_itself(self):
-        # Not audio a detector decoded and cut first.
+        # Not audio our old pre-check decoded and cut first (Whisper's own
+        # detector runs inside the decode, on this same clip).
         model, _ = self._decode([_segment(' hello', 0.05)])
         self.assertEqual(model.calls[0][0], 'clip.wav')
 
@@ -89,7 +91,7 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
         self.assertEqual(kw['language'], 'ta')
         self.assertNotIn('multilingual', kw)
 
-    def test_an_interim_window_is_decoded_whatever_a_detector_says(self):
+    def test_an_interim_window_reaches_the_model_with_no_pre_check_of_ours(self):
         model, out = self._decode([_segment(' ball', 0.2)], closed=False)
         self.assertEqual(len(model.calls), 1, 'the window was refused before the model')
         self.assertEqual(out['text'], 'ball')
@@ -167,7 +169,7 @@ class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
 
 class NothingDropsTheTextAfterTheDecode(unittest.TestCase):
 
-    def test_text_is_kept_when_a_detector_heard_no_speech_in_the_audio(self):
+    def test_nothing_of_ours_drops_the_decodes_text_afterwards(self):
         raw = json.dumps({'text': 'hello can you hear me', 'language': 'en'})
         with mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: raw):
             out = json.loads(wt._transcribe_impl('clip.wav'))
