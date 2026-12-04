@@ -178,7 +178,7 @@ def test_on_a_persons_turn_the_same_refusal_says_to_tell_them(social_db,
     reply = _create_ad_reply(advertiser, budget=60, **_AD)
     out = json.loads(reply)
     assert out['retry'] == RETRY_NEVER
-    assert 'has 10 Spark' in out['note'] and 'tell the person' in out['note']
+    assert 'has 10 Spark' in out['note'] and 'Tell the person in plain words' in out['note']
     assert refusal_lets_step_finish(reply, 'create_ad') is False
 
 

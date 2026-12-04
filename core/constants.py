@@ -1498,12 +1498,13 @@ def search_refused_result(said) -> str:
     owner_can = "set GOOGLE_API_KEY and GOOGLE_CSE_ID"
     if not (_os.environ.get('SEARXNG_URL') or '').strip():
         owner_can += ", or set SEARXNG_URL to a SearXNG server"
+    # What the person is told, and that the fix is theirs or the owner's, is
+    # refuse()'s one sentence (core.tool_refusal.TELL_THE_PERSON).
     return refuse(
         'google_search',
         f"{SEARCH_REFUSED_PROBLEM}.  {SEARCH_ENGINES_SAID}{_search_said_line(said)}",
-        "Tell the person plainly that the web search is not available right "
-        "now and why; do not make up a link or cite a source, and do not "
-        "answer from memory as if it had been searched.  It may work again "
+        "Do not make up a link or cite a source, and do not answer from "
+        "memory as if it had been searched.  The web search may work again "
         f"later, and the machine's owner can {owner_can}",
         retry=RETRY_FINISH_WITHOUT)
 

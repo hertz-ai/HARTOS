@@ -62,7 +62,8 @@ import pytest
 import hartos.helper as helper
 from core import constants
 from core.constants import EMPTY_SEARCH_RESULT
-from core.tool_refusal import refusal_has_hint, refusal_lets_step_finish
+from core.tool_refusal import (TELL_THE_PERSON, refusal_has_hint,
+                               refusal_lets_step_finish)
 
 QUESTION = 'How do speech therapy apps help children with speech delay?'
 BEST = 'best speech therapy apps for children with speech delay'
@@ -171,7 +172,7 @@ def _empty(out):
     sentence before."""
     said = _refused(out)
     assert 'Search again with different words' not in out, out
-    line, sep, _rest = said.partition('. Tell the person plainly')
+    line, sep, _rest = said.partition('. Do not make up a link')
     assert sep, out
     return line + '.'
 
@@ -290,10 +291,11 @@ def test_the_refusal_says_what_to_do_and_not_to_search_again(web):
     web.no_ddgs()
     out = helper.top5_results(QUESTION)
     _refused(out)
-    assert 'Tell the person plainly that the web search is not available right now and why' in out
-    assert 'do not make up a link or cite a source' in out
+    # What the person is told is refuse()'s one sentence, said once.
+    assert TELL_THE_PERSON in out and out.lower().count('tell the person') == 1, out
+    assert 'Do not make up a link or cite a source' in out
     assert 'do not answer from memory as if it had been searched' in out
-    assert 'It may work again later' in out
+    assert 'The web search may work again later' in out
     assert 'set GOOGLE_API_KEY and GOOGLE_CSE_ID, or set SEARXNG_URL to a SearXNG server' in out
     assert 'Search again with different words' not in out
 
@@ -414,8 +416,8 @@ def test_every_empty_search_is_the_refusal_and_an_empty_result(monkeypatch):
     monkeypatch.delenv('SEARXNG_URL', raising=False)
     refused = constants.empty_search_result(['mojeek: a bot-check page'])
     nothing = constants.empty_search_result(['mojeek: no results'])
-    assert refused.startswith(REFUSED_HEAD + 'mojeek: a bot-check page. Tell the person')
-    assert nothing.startswith(REFUSED_HEAD + 'mojeek: no results. Tell the person')
+    assert refused.startswith(REFUSED_HEAD + 'mojeek: a bot-check page. Do not make up')
+    assert nothing.startswith(REFUSED_HEAD + 'mojeek: no results. Do not make up')
     old = EMPTY_SEARCH_RESULT + '\n' + constants.SEARCH_ENGINES_SAID + 'mojeek: no results.'
     for body in (refused, nothing, '  ' + refused + '\n', EMPTY_SEARCH_RESULT, old):
         assert constants.is_empty_search_result(body) and constants.tool_result_is_empty(body)

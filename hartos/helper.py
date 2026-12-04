@@ -914,8 +914,7 @@ def google_search_refusal(error, keyless_tried=True) -> str:
             'google_search',
             f"{what}, so no result came back",
             "Google answers every search from this chat the same way until "
-            "the machine's owner fixes it, so tell the person plainly that "
-            "the web search is not working; do not make up a link or cite a "
+            "the machine's owner fixes it; do not make up a link or cite a "
             f"source.  The machine's owner can fix it: {owner_fix} (this "
             "chat's search asks Google only), or set SEARXNG_URL to a "
             "SearXNG server so the agents' search needs no Google key",
@@ -6470,7 +6469,9 @@ def executor_refusal(func_name, function_map, raised=None) -> str:
       made at which one.
     * ``raised`` an exception: a tool not wrapped by core.tool_logging
       raised while it ran.  It was "Error: <exception text>", with no word on
-      whether calling again could help.
+      whether calling again could help.  Whether the agent can fix it is not
+      known, so it carries refuse()'s sentence telling the person
+      (refuse(raised=True), core.tool_refusal.TELL_THE_PERSON).
 
     The unknown-tool reply ends with RETRY_OTHER_TOOL, not "call it again
     with that changed" (review of 2ddf102da, F3: that told the model to call
@@ -6485,8 +6486,7 @@ def executor_refusal(func_name, function_map, raised=None) -> str:
     if raised is not None:
         return refuse(name, f"it raised {type(raised).__name__}: {raised}",
                       "If that names one of your arguments or its value, fix it; "
-                      "otherwise do not repeat the call and tell the person "
-                      "what could not be done")
+                      "otherwise do not repeat the call", raised=True)
     names = sorted(str(n) for n in (function_map or {}))
     problem = f"no tool named {name} is registered with this agent"
     if not names:

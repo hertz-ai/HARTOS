@@ -456,6 +456,61 @@ def test_the_step_befores_verdict_is_never_this_steps_words():
     assert _hand_off_reason(window[:2], 'it looped') == 'it looped'
 
 
+def _persons_reply(window, reason='it did not complete after 3 attempts'):
+    """What _ask_for_help answers on the person's own turn, for a step the
+    gate already holds for her, whose window is ``window``."""
+    from core.constants import USER_INPUT_GATE_HUMAN_REQUIRED
+    from tests.unit.module_swap import swap_modules
+    task = types.SimpleNamespace(_needs_user_input_action_id=2,
+                                 _needs_user_input_kind=USER_INPUT_GATE_HUMAN_REQUIRED)
+    states, names = _names(tasks={'7_1': task})
+    names['get_registered_groupchat'] = lambda up: types.SimpleNamespace(messages=window)
+    ns = _functions(names)
+    with swap_modules(_modules(autonomous=False)):
+        reply = ns['_ask_for_help']('7_1', 1, 2, 'Collect the sources', reason)
+    assert states == [], 'her turn leaves the action as it was'
+    return ns, reply
+
+
+def test_a_live_users_step_that_could_not_finish_says_what_the_agent_says():
+    """D2 (owner 2026-12-01: "owner receives the questions always in plain
+    words but agents shd propose a way to fix it").  B2 gave the verdict's
+    proposal to a background goal's person only; on her own turn she was
+    told the step "isn't coming together from what I have so far".  Now the
+    StatusVerifier's verdict in the step's window reaches her too, and the
+    ask how the step should work stays."""
+    import json
+    verdict = {'status': 'pending', 'action_id': 2,
+               'message': 'The search refused the key: a working search API key is needed'}
+    window = [{'content': _DISPATCH_2},
+              {'content': 'Searching now.'},
+              {'content': json.dumps(verdict)},
+              {'content': 'You should continue with the action.'}]
+    ns, reply = _persons_reply(window)
+    assert reply == (
+        'I need your input to finish building this agent. Step 2 ("Collect the '
+        'sources") could not be finished. The agent says: The search refused '
+        'the key: a working search API key is needed. Tell me more about how '
+        "this step should work, and I'll continue building from there."), reply
+    assert "isn't coming together" not in reply
+
+
+def test_a_live_users_step_with_no_verdict_of_its_own_says_it_as_before():
+    """Only this step's own verdict is quoted (rv_8e57 F1, the same read as
+    the hand-off's): the step before's proposal is not, and with none the
+    line is today's."""
+    import json
+    before = {'status': 'completed', 'action_id': 1, 'message': 'Step 1 done.',
+              'fallback_action': 'Retry the web search for step 1.'}
+    window = [{'content': 'Execute Action 1: Search the web'},
+              {'content': json.dumps(before)},
+              {'content': _DISPATCH_2},
+              {'content': 'Searching now.'}]
+    ns, reply = _persons_reply(window)
+    assert reply == ns['_needs_input_reply'](2, 'Collect the sources'), reply
+    assert "isn't coming together from what I have so far" in reply
+
+
 def test_a_node_with_an_expert_hands_the_step_to_it():
     """#106d: escalate_goal hands the action to this node's expert model
     first; the reply says so and the action waits for that turn."""

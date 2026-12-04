@@ -240,5 +240,5 @@ def test_on_a_persons_turn_the_same_refusal_says_to_tell_them(social_db,
     reply = _post_reply('nobody_here', 'Title', 'body')
     out = json.loads(reply)
     assert out['success'] is False and out['retry'] == RETRY_NEVER
-    assert "'nobody_here'" in out['note'] and 'tell the person' in out['note']
+    assert "'nobody_here'" in out['note'] and 'Tell the person in plain words' in out['note']
     assert refusal_lets_step_finish(reply, 'create_social_post') is False

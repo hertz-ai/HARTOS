@@ -51,7 +51,7 @@ def test_an_empty_search_on_a_machine_with_no_key_says_nothing_was_found(monkeyp
     out = helper.top5_results('speech therapy apps for children')
     assert isinstance(out, str) and out, out
     assert 'no search engine gave a usable answer' in out
-    assert 'do not make up a link' in out
+    assert 'Do not make up a link' in out
     assert 'Search again' not in out
     assert 'Do not call google_search again now' in out
 

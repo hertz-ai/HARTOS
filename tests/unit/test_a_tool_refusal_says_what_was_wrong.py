@@ -98,7 +98,7 @@ def test_a_refusal_names_the_problem_the_fix_and_the_retry():
 @pytest.mark.parametrize('retry,words', [
     (RETRY_AFTER_FIX, 'again only with that changed'),
     (RETRY_LATER, 'do not call ask_person again now'),
-    (RETRY_NEVER, 'tell the person what could not be done'),
+    (RETRY_NEVER, 'Calling ask_person again cannot work'),
     (RETRY_OTHER_TOOL, 'There is no ask_person to call again'),
 ])
 def test_each_retry_mode_says_whether_calling_again_can_help(retry, words):
@@ -509,7 +509,7 @@ def test_a_tool_that_raised_in_the_executor_says_what_to_do(executor, run_async)
                       'list_book_chapters', '{"title": "TAOCP"}', run_async=run_async)
     assert reply.startswith('Error: the list_book_chapters call could not be done: '
                             "it raised KeyError: 'TAOCP'."), reply
-    assert 'tell the person what could not be done' in reply, reply
+    assert tool_refusal.TELL_THE_PERSON in reply, reply
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
 
 

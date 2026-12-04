@@ -23,6 +23,18 @@ A refusal built here carries the three things a retry needs:
     end without the tool's result), so a refusal no retry can fix is not
     retried as it was.
 
+A refusal the agent cannot fix by changing its call -- RETRY_LATER,
+RETRY_NEVER, RETRY_FINISH_WITHOUT, or a tool that raised -- also carries
+TELL_THE_PERSON: the person gets the failure in plain words with what would
+fix it, and is never asked to send their message again or to try again.
+The owner, 2026-12-01 (D2): "owner receives the questions always in plain
+words but agents shd propose a way to fix it"; and 2026-12-02: a person is
+never asked to repeat, the server replays a message itself.  It stands
+between the fix and the retry sentence, because the finish-without readers
+(refusal_lets_step_finish, core.constants.is_empty_search_result) read the
+closing sentence (review rv_d2design C1: after it, no image, memory or
+search step could finish without its result).
+
 A text refusal opens with "Error:" (core.constants.TOOL_ERROR_REPLY_PREFIXES),
 so core.constants.tool_reply_failed reads it as a failed call and the REUSE
 gate re-steers instead of crediting it.  A tool that answers JSON keeps its
@@ -69,8 +81,8 @@ _RETRY_SENTENCES = {
                       "will be refused again."),
     RETRY_LATER: ("This will not change during this turn; do not call {tool} "
                   "again now."),
-    RETRY_NEVER: ("Calling {tool} again cannot work; tell the person what "
-                  "could not be done."),
+    # What the person is told is TELL_THE_PERSON, which comes before this.
+    RETRY_NEVER: "Calling {tool} again cannot work.",
     # A call to a tool that does not exist: "call it again with that
     # changed" told the model to call the missing tool again (review of
     # 2ddf102da, F3), so this one points away from it.
@@ -82,6 +94,15 @@ _RETRY_SENTENCES = {
 # How every text refusal built by ``refuse`` opens, before the tool's name.
 _TEXT_REFUSAL_OPEN = "Error: the "
 
+#: The ONE sentence that tells the model to give the person the failure and
+#: its fix (the module docstring).  No braces: it is LangChain tool text too.
+TELL_THE_PERSON = (
+    "Tell the person in plain words what could not be done and what would "
+    "fix it (what they or this machine's owner can do); never ask them to "
+    "send it again or try again.")
+#: The retry modes whose refusal carries it: the agent cannot fix the call.
+_TELLS_THE_PERSON = frozenset({RETRY_LATER, RETRY_NEVER, RETRY_FINISH_WITHOUT})
+
 
 def _clause(text, what):
     clause = str(text or '').strip()
@@ -91,20 +112,27 @@ def _clause(text, what):
 
 
 def refuse(tool: str, problem: str, fix: str, *,
-           retry: str = RETRY_AFTER_FIX) -> str:
+           retry: str = RETRY_AFTER_FIX, raised: bool = False) -> str:
     """The text a tool returns when the call it was given cannot be done:
-    ``Error: the <tool> call could not be done: <problem>. <fix>. <retry>``.
+    ``Error: the <tool> call could not be done: <problem>. <fix>.
+    [TELL_THE_PERSON] <retry>``.
 
     ``problem`` and ``fix`` are required and must be the call's own terms
     (the argument and the value, the precondition and the tool that meets
-    it), never a code.  ``retry`` says whether calling again can help."""
+    it), never a code.  ``retry`` says whether calling again can help.
+    ``raised``: the tool raised while it ran (hartos.helper
+    executor_refusal), so whether the agent can fix it is not known.
+    TELL_THE_PERSON goes in for ``raised`` and for the retry modes in
+    _TELLS_THE_PERSON, before the retry sentence."""
     if retry not in _RETRY_SENTENCES:
         raise ValueError(f'unknown retry {retry!r}; use one of '
                          f'{sorted(_RETRY_SENTENCES)}')
     name = str(tool or '').strip() or 'tool'
+    person = (f"{TELL_THE_PERSON} "
+              if raised or retry in _TELLS_THE_PERSON else '')
     return (f"{_TEXT_REFUSAL_OPEN}{name}{REFUSAL_MARK}{_clause(problem, 'what was wrong')} "
             f"{_clause(fix, 'how to fix it')} "
-            f"{_RETRY_SENTENCES[retry].format(tool=name)}")
+            f"{person}{_RETRY_SENTENCES[retry].format(tool=name)}")
 
 
 def refusal_fields(tool: str, code: str, problem: str, fix: str, *,
@@ -295,7 +323,7 @@ def _json_object(body: str):
 __all__ = ['FINISH_WITHOUT_JUDGE_RULE', 'NOTE_KEY', 'REFUSAL_MARK',
            'RETRY_AFTER_FIX', 'RETRY_FINISH_WITHOUT',
            'RETRY_LATER', 'RETRY_NEVER', 'RETRY_OTHER_TOOL',
-           'finish_without_marker', 'image_not_made',
+           'TELL_THE_PERSON', 'finish_without_marker', 'image_not_made',
            'is_json_refusal',
            'nothing_recalled', 'recall_failed', 'refusal_fields',
            'refusal_has_hint', 'refusal_lets_step_finish', 'refuse']
