@@ -637,20 +637,36 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-def _segments_text(texts) -> str:
-    """The text of the segments the model returned, joined: the one join the
-    faster-whisper and openai-whisper paths share.
+# Whisper's own "is this speech?" checks, back as they were until 2026-11-30
+# (owner 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc";
+# OUR filters stay out: loudness floor, quiet-audio trim, the Silero
+# pre-check, the token cap):
+#   - vad_filter=True in the decode: faster-whisper's built-in speech
+#     detector cuts the non-speech audio out of the window before decoding.
+#   - a segment is kept only when its no_speech_prob is at most 0.6 and its
+#     avg_logprob at least -1.0, Whisper's own default thresholds.
+# Without them room sound became turns on 12-04 (Japanese "thank you for
+# watching", Korean, Chinese, number strings; room noise decodes at
+# no_speech 0.81-0.88).  Known cost, told to the owner: this line dropped a
+# real "Mama" on build #20 (no_speech 0.75), and the detector heard no speech
+# in 2 of 20 room clips at full loudness and 6 of 20 at a tenth (11-30).
+NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
+AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 
-    Whisper's own decision is the one kept.  It already drops a segment whose
-    no_speech probability is over 0.6 while its average log probability is
-    not over -1.0 (faster-whisper 1.2.1, transcribe.py:1215-1226; openai-whisper
-    the same, both at those defaults).  A line of ours dropped a segment when
-    EITHER held, so all it added was the loss of words Whisper kept with
-    confidence: live on build #20 an interim showed "Mama" and its final
-    (no_speech 0.75, log probability -0.3) went out empty.  Owner 11-29: "our
-    filtering must never lose a word the ASR model would get"; 11-30: "remove
-    all the frigging hand crafted filters".  On an open mic, what decides a
-    word is speech is the speaker-turns labels (_HeardSpeech)."""
+
+def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
+    """Whisper's own line for one segment: the one test both transcribe paths
+    keep text by and the pause is timed by, so a segment it drops can never
+    count as the last word said.  A missing signal counts as speech."""
+    nsp = no_speech_prob if no_speech_prob is not None else 0.0
+    alp = avg_logprob if avg_logprob is not None else 0.0
+    return nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
+
+
+def _segments_text(texts) -> str:
+    """The text of the kept segments, joined: the one join the faster-whisper
+    and openai-whisper paths share (each keeps a segment by
+    _segment_is_speech before it reaches here)."""
     return " ".join(t.strip() for t in texts if t and t.strip()).strip()
 
 
@@ -679,9 +695,9 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         return None
 
     # Decode params:
-    #   - vad_filter=False → nothing strips audio before the model; the
-    #     model decides what is speech (tests/unit/test_the_model_decides_
-    #     what_is_speech.py).
+    #   - vad_filter=True → Whisper's own speech detector (faster-whisper's
+    #     built-in, at its defaults) cuts non-speech audio out before the
+    #     decode (owner 2026-12-04; see NO_SPEECH_PROB_MAX).
     #   - condition_on_previous_text=False → don't feed the model its own
     #     prior output back; that feedback is what makes whisper get stuck
     #     repeating a token in an autoregressive loop.
@@ -689,7 +705,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # is re-decoded every 2s and frequently contains gaps/silence.
     kwargs = {
         "beam_size": 5,
-        "vad_filter": False,
+        "vad_filter": True,
         "condition_on_previous_text": False,
         # Word times, so the stream can read a pause off the model's own
         # last word (measured 2026-11-30: +3% decode time on 20 clips).
@@ -707,15 +723,11 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # inside one window is an open defect of the model, not fixed here.
         kwargs["multilingual"] = True
 
-    # No rule stands between the audio and the model (owner 2026-11-30:
-    # "remove all the frigging hand crafted filters which fails").  Until
-    # then Silero ran before the decode and again inside it (vad_filter),
-    # and a window it heard no speech in was refused, or decoded under an
-    # 8-token cap and kept only under a 0.3 no-speech line.  Measured that
-    # day it heard no speech in 2 of 20 real room clips at full loudness
-    # and 6 of 20 at a tenth ("Hello! Can you hear me?" among them); live,
-    # 31 of 34 such utterances kept nothing.  The model hears every window
-    # whole and its own decision says what is speech (_segments_text).
+    # None of OUR rules stands between the audio and the model (owner
+    # 2026-11-30, as he meant it on 12-04: no Silero pre-check refusing a
+    # window, no 8-token cap, no 0.3 no-speech line, no loudness floor).
+    # Whisper's own two checks do: its detector inside the decode
+    # (vad_filter) and its segment line (_segment_is_speech).
     source = audio_path
 
     # The words of the segments the model returned, with their times: a
@@ -731,9 +743,13 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             for seg in segments:
                 words = getattr(seg, 'words', None) or ()
                 end = words[-1].end if words else getattr(seg, 'end', None)
-                # Every segment with text is a word said: the pause is timed
-                # from the last one, as the text keeps it.
-                kept = bool((seg.text or '').strip())
+                seg_signals = (getattr(seg, 'no_speech_prob', None),
+                               getattr(seg, 'avg_logprob', None))
+                # A segment with text that Whisper's own line keeps is a word
+                # said: the pause is timed from the last one, as the text
+                # keeps it.
+                kept = (bool((seg.text or '').strip())
+                        and _segment_is_speech(*seg_signals))
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -742,8 +758,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                     # its segment's no-speech probability and log probability.
                     # Speech or not is judged by them (speech_confidence);
                     # without all three the row carries the times only.
-                    seg_signals = (getattr(seg, 'no_speech_prob', None),
-                                   getattr(seg, 'avg_logprob', None))
                     for w in words:
                         w_start, w_end = getattr(w, 'start', None), getattr(w, 'end', None)
                         if w_start is not None and w_end is not None:
@@ -754,7 +768,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                                    for v in signals):
                                 row += [round(float(v), 4) for v in signals]
                             kept_words.append(row)
-                yield seg.text
+                yield seg.text if kept else ''
 
         # Consumed HERE: the encode runs while the segments iterate.
         text = _segments_text(_counted())
@@ -1160,12 +1174,14 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if language:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        # The segments the model returned, joined as the faster-whisper path
-        # joins them (its own no-speech decision already applied); with no
-        # segments, its raw text.
+        # The segments Whisper's own line keeps (_segment_is_speech), joined
+        # as the faster-whisper path joins them; with no segments, its raw
+        # text.
         segs = result.get("segments") or []
         if segs:
-            text = _segments_text(s.get("text", "") for s in segs)
+            text = _segments_text(
+                s.get("text", "") for s in segs
+                if _segment_is_speech(s.get("no_speech_prob"), s.get("avg_logprob")))
         else:
             text = (result.get("text") or "").strip()
         return json.dumps({

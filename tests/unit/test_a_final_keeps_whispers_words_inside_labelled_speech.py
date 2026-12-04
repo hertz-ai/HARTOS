@@ -1,13 +1,12 @@
 """No word Whisper keeps is lost, and no room sound becomes a turn (build #20
 RCA, 12-02).
 
-1. The decode kept a segment only when no_speech_prob <= 0.6 AND avg_logprob
-   >= -1.0.  Whisper drops a segment only when both fail (faster-whisper
-   1.2.1, transcribe.py:1215-1226, with the same defaults), and it already
-   applies that.  So our line only added drops of confident words: live, an
-   interim showed "Mama" and its final came back empty.  Owner 11-29: "our
-   filtering must never lose a word the ASR model would get"; 11-30: "remove
-   all the frigging hand crafted filters".  Whisper's own decision stays.
+1. The decode keeps a segment only when no_speech_prob <= 0.6 AND avg_logprob
+   >= -1.0, Whisper's own default thresholds.  Removed 12-02, back 12-04:
+   owner, "on Nov 30th I meant we remove our loudness filter etc", so
+   Whisper's own checks were never meant to go; without them room sound
+   became turns.  Its known cost: build #20's interim "Mama" (0.2) showed,
+   and its final (no_speech 0.75) comes back without the word.
 2. Word times come with every stream final ('pause', 'client', 'flush'), not
    only the 60 s ceiling; an interim and the upload route still get none.
 3. A final keeps the words whose Whisper times lie in the Nemotron speech
@@ -57,15 +56,14 @@ def _decode(segments, closed, duration=2.0):
         return json.loads(wt._faster_whisper_transcribe('clip.wav', closed=closed))
 
 
-# ── 1. Whisper's own decision is the one kept ────────────────────────────────
+# ── 1. Whisper's own checks decide which segments are kept ─────────────────
 
 class AWordWhisperKeepsIsSent(unittest.TestCase):
 
-    def test_an_interims_word_reaches_the_final_whatever_its_no_speech_score(self):
-        """The live case: an interim "Mama", then its final, whose decode
-        returned the same segment with no_speech 0.75 and logprob -0.3.
-        Whisper kept it (logprob over -1.0).  RED at 1eebeb009: our line
-        dropped it and the final went out empty."""
+    def test_a_final_whisper_scores_over_its_no_speech_line_drops_the_word(self):
+        """The known cost, as the owner chose on 12-04: an interim "Mama"
+        (no_speech 0.2) shows, and its final, whose decode returned the same
+        segment at no_speech 0.75, goes out without it."""
         def _stt_call(req):
             closed = req.get('closed')
             nsp = 0.75 if closed else 0.2
@@ -77,20 +75,21 @@ class AWordWhisperKeepsIsSent(unittest.TestCase):
             _serve(socket)
         self.assertIn('Mama', [m.get('text') for m in socket.sent if not m.get('is_final')],
                       'no interim showed the word')
-        self.assertEqual(socket.finals(), ['Mama'])
+        self.assertNotIn('Mama', socket.finals())
 
-    def test_every_segment_whisper_returns_is_in_the_answer(self):
+    def test_only_segments_whispers_own_line_keeps_are_in_the_answer(self):
         out = _decode([_segment(' hello', [(0.1, 0.4, ' hello')], 0.05),
                        _segment(' Mama', [(1.0, 1.4, ' Mama')], 0.75),
                        _segment(' there', [(1.5, 1.8, ' there')], 0.1, avg_logprob=-1.2)],
                       'client')
-        self.assertEqual(out['text'], 'hello Mama there')
+        self.assertEqual(out['text'], 'hello')
         self.assertEqual(out['language'], 'en')
-        self.assertEqual([w[2] for w in out[wt.KEPT_WORDS]], [' hello', ' Mama', ' there'])
+        self.assertEqual([w[2] for w in out[wt.KEPT_WORDS]], [' hello'])
 
-    def test_no_hand_written_segment_line_is_left(self):
+    def test_whispers_own_segment_line_is_back(self):
+        # RED before 2026-12-04: the names were gone.
         for name in ('_segment_is_speech', 'NO_SPEECH_PROB_MAX', 'AVG_LOGPROB_MIN'):
-            self.assertFalse(hasattr(wt, name), name)
+            self.assertTrue(hasattr(wt, name), name)
 
 
 # ── 2. Word times for every stream final ─────────────────────────────────────

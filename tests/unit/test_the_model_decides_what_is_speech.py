@@ -1,5 +1,5 @@
-"""The speech model decides what is speech; no rule written in front of it or
-behind it refuses audio or drops its text.
+"""The speech model decides what is speech: no rule of ours stands in front of
+it or behind it, and Whisper's own two checks do.
 
 Owner, 2026-11-30: "its filtering out geunine speech"; "remove all the
 frigging hand crafted filters which fails".
@@ -12,13 +12,15 @@ window it refused was not decoded (an interim), or was decoded under an
 live, 31 of 34 such utterances kept nothing.  Text that survived was dropped
 once more after the decode when the VAD had heard nothing.
 
-What stays is the model's own filter with the library's defaults
-(no_speech 0.6, avg_logprob -1.0), applied inside the model: it drops a
-segment only when both fail.  The detector's code went on 2026-12-01
-(owner: "remove all junk filters we agreed to remove"), so nothing here
-patches it any more: there is nothing left to ask.  Our copy of that line
-went on 2026-12-02: it dropped a segment when EITHER failed, so it lost
-words the model kept (build #20: "Mama" at no_speech 0.75, logprob -0.3).
+Owner, 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc".
+So OUR rules stay out (the Silero pre-check that refused a window, the
+8-token cap, the 0.3 no-speech line, the loudness floor), and Whisper's own
+two checks are back as they were until 2026-11-30: its speech detector
+inside the decode (vad_filter=True) and its segment line (keep a segment only
+when no_speech_prob <= 0.6 and avg_logprob >= -1.0).  Without them room sound
+became turns on 12-04 (Japanese "thank you for watching", Korean, Chinese).
+Known cost, told to the owner: the line drops a word like build #20's "Mama"
+(no_speech 0.75).
 """
 import json
 import os
@@ -47,7 +49,7 @@ class _Model:
         return iter(self.segments), types.SimpleNamespace(language='en')
 
 
-class TheDecodeRefusesNothing(unittest.TestCase):
+class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
 
     def _decode(self, segments, **call):
         model = _Model(segments)
@@ -57,10 +59,11 @@ class TheDecodeRefusesNothing(unittest.TestCase):
             raw = wt._faster_whisper_transcribe('clip.wav', **call)
         return model, json.loads(raw)
 
-    def test_the_librarys_voice_detector_is_not_run_inside_the_decode(self):
+    def test_whispers_own_speech_detector_runs_inside_the_decode(self):
+        # RED before 2026-12-04: vad_filter was False.
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertEqual(len(model.calls), 1)
-        self.assertIs(model.calls[0][1].get('vad_filter'), False)
+        self.assertIs(model.calls[0][1].get('vad_filter'), True)
 
     def test_no_token_cap_is_put_on_the_decode(self):
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
@@ -91,27 +94,49 @@ class TheDecodeRefusesNothing(unittest.TestCase):
         self.assertEqual(len(model.calls), 1, 'the window was refused before the model')
         self.assertEqual(out['text'], 'ball')
 
-    def test_text_is_kept_by_the_models_own_line_not_a_stricter_one(self):
-        # 0.5 is under the library's 0.6 and over the removed 0.3 "sure" line.
+    def test_text_is_kept_by_whispers_own_line_not_a_stricter_one(self):
+        # 0.5 is under Whisper's 0.6 and over our removed 0.3 "sure" line.
         _, out = self._decode([_segment(' water', 0.5)], closed='pause')
         self.assertEqual(out['text'], 'water')
 
-    def test_the_models_own_line_is_its_defaults_and_what_it_returns_is_kept(self):
-        # The model drops a segment at its own defaults (no thresholds are
-        # handed to it), so a segment it returned is one it kept: nothing of
-        # ours drops it again, whatever its no-speech score.
-        model, out = self._decode([_segment(' Mama', 0.75)])
+    def test_no_threshold_of_ours_is_handed_to_the_model(self):
+        model, _ = self._decode([_segment(' hello', 0.05)])
         kw = model.calls[0][1]
         self.assertNotIn('no_speech_threshold', kw)
         self.assertNotIn('log_prob_threshold', kw)
-        self.assertEqual(out['text'], 'Mama')
+
+    def test_room_noise_whisper_scored_as_no_speech_is_dropped(self):
+        # The 12-04 shape: room sound decoded with confidence (log
+        # probability -0.15) at a no-speech probability of 0.85.  RED before
+        # 2026-12-04: it went out as a turn.
+        _, out = self._decode([_segment(' Thank you for watching.', 0.85, avg_logprob=-0.15)],
+                              closed='pause')
+        self.assertEqual(out['text'], '')
+        self.assertEqual(out['language'], 'unknown')
+
+    def test_a_segment_over_whispers_no_speech_line_is_dropped(self):
+        # The known cost: build #20's real "Mama" scored 0.75 and goes too.
+        _, out = self._decode([_segment(' Mama', 0.75)])
+        self.assertEqual(out['text'], '')
+
+    def test_a_segment_under_whispers_log_probability_line_is_dropped(self):
+        _, out = self._decode([_segment(' garbled', 0.2, avg_logprob=-1.2)])
+        self.assertEqual(out['text'], '')
+
+    def test_a_segment_on_both_lines_is_kept(self):
+        _, out = self._decode([_segment(' ball', 0.6, avg_logprob=-1.0)])
+        self.assertEqual(out['text'], 'ball')
+
+    def test_a_segment_with_no_scores_is_kept(self):
+        seg = types.SimpleNamespace(text=' ball', tokens=list(range(12)), seek=0)
+        _, out = self._decode([seg])
+        self.assertEqual(out['text'], 'ball')
 
 
 class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
     # Review rv_36c0 F5: the quiet after the words was timed from the last
-    # segment with text, including one our filter dropped.  That filter is
-    # gone (12-02): every segment the model returns is kept, so the quiet is
-    # timed from the last one, as the text keeps it.
+    # segment with text, including one the line dropped.  The quiet is timed
+    # from the last segment Whisper's own line keeps, as the text keeps it.
 
     def _quiet(self, segments, duration):
         model = _Model(segments)
@@ -128,10 +153,12 @@ class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
         return seg
 
     def test_the_quiet_is_timed_from_the_last_word_the_text_keeps(self):
+        # ' Thank you.' at no-speech 0.9 is dropped, so the 5 s after
+        # 'hello' are quiet.
         out = self._quiet([self._seg(' hello', 1.0, 0.1),
                            self._seg(' Thank you.', 5.5, 0.9)], 6.0)
-        self.assertEqual(out['text'], 'hello Thank you.')
-        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 0.5)
+        self.assertEqual(out['text'], 'hello')
+        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 5.0)
 
     def test_a_kept_last_word_is_what_the_quiet_is_timed_from(self):
         out = self._quiet([self._seg(' hello', 1.0, 0.1), self._seg(' there', 5.5, 0.1)], 6.0)
