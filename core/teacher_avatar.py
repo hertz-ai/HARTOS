@@ -20,6 +20,7 @@ voice is chosen per utterance, by that utterance's avatar id, never per agent.
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Optional
 
 from core.http_pool import pooled_get
@@ -47,6 +48,11 @@ LOOKUPS_KEPT = 512
 #: answered from the other store's memory.
 _lookups = {}
 _lookups_lock = threading.Lock()
+#: How long a listing (GET /prompts) waits for its portraits, all together
+#: (lookup_avatars).  Review rv_36c0 F1 on 3628e3fcb: one after another, an
+#: avatar central does not answer cost up to http_pool.DEFAULT_TIMEOUT each.
+LISTING_BUDGET_S = 2.0
+_listing_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='avatar-lookup')
 
 
 def avatar_id_from(value) -> Optional[int]:
@@ -71,7 +77,12 @@ def avatar_id_from(value) -> Optional[int]:
 def lookup_avatar(avatar_id, database_url: Optional[str] = None) -> dict:
     """An avatar's image and voice sample. Never raises.
 
-    Returns ``{'image_url', 'voice_id', 'audio_sample_url', 'openvoice'}``:
+    Returns ``{'image_url', 'voice_id', 'audio_sample_url', 'openvoice', 'gender'}``.
+    ``gender`` is the face's gender the image model read after the upload
+    ('female' | 'male', Nunba teacher_avatar.gender, #128), else None: a row
+    with none (central's rows, a face still being described, one the model
+    could not tell) or a failed lookup.  None means no preference, never 'male'.
+    The rest:
       * the image lookup failing for any reason (unreachable, an error, or
         ``null`` for an unknown or inactive id): image_url None, openvoice
         True, and no voice lookup;
@@ -115,6 +126,53 @@ def lookup_avatar(avatar_id, database_url: Optional[str] = None) -> dict:
     return answer
 
 
+def forget(avatar_id) -> None:
+    """Drop this avatar's remembered default-path lookups, so the next one asks
+    the store again.  For a field written after the upload: the face's gender
+    lands seconds after /upload/image answered (#128), and without this the
+    first replies would read the memory of the row without it for up to
+    LOOKUP_TTL_S.  Never raises."""
+    number = avatar_id_from(avatar_id)
+    if number is None:
+        return
+    with _lookups_lock:
+        for key in [k for k in _lookups if k[0] == number]:
+            _lookups.pop(key, None)
+
+
+def lookup_avatars(avatar_ids, budget_s: Optional[float] = None) -> dict:
+    """lookup_avatar for a listing's avatars: ``{avatar id: answer}``.  Never raises.
+
+    Each distinct avatar id is asked once, all at the same time, through
+    lookup_avatar (its cache is the one cache), and the answers back within
+    ``budget_s`` (default LISTING_BUDGET_S) are returned.  A lookup still
+    running then is left out of this answer; it finishes on the pool and its
+    answer is in lookup_avatar's cache for the next caller.  What is no avatar
+    id (avatar_id_from) is not asked."""
+    budget = LISTING_BUDGET_S if budget_s is None else budget_s
+    ids = []
+    for value in avatar_ids or ():
+        number = avatar_id_from(value)
+        if number is not None and number not in ids:
+            ids.append(number)
+    if not ids:
+        return {}
+    asked = {}
+    for number in ids:
+        try:
+            asked[_listing_pool.submit(lookup_avatar, number)] = number
+        except RuntimeError:  # the pool is shut down (interpreter exit)
+            break
+    done, _ = wait(asked, timeout=budget)
+    answers = {}
+    for future in done:
+        try:
+            answers[asked[future]] = future.result()
+        except Exception:
+            logger.debug(f"avatar {asked[future]}: portrait lookup failed", exc_info=True)
+    return answers
+
+
 def _lookup_default(avatar_id) -> dict:
     """This node's store, then central for a central id this node does not hold."""
     from core.config_cache import get_db_url
@@ -137,13 +195,19 @@ def _lookup_default(avatar_id) -> dict:
     return avatar
 
 
+#: The genders an avatar row may carry (Nunba teacher_avatar.gender, #128); anything else is None.
+AVATAR_GENDERS = ('female', 'male')
+
+
 def _lookup_avatar_at(avatar_id, database_url: str) -> dict:
     """lookup_avatar against one store (the rules above)."""
     avatar = {'image_url': None, 'voice_id': None,
-              'audio_sample_url': None, 'openvoice': False}
+              'audio_sample_url': None, 'openvoice': False, 'gender': None}
     try:
         res = pooled_get(f"{database_url}/get_image_by_id/{avatar_id}").json()
         avatar['image_url'] = res["image_url"]
+        gender = str(res.get('gender') or '').strip().lower()
+        avatar['gender'] = gender if gender in AVATAR_GENDERS else None
         voice_id = res.get('voice_id')
     except Exception:
         avatar['openvoice'] = True

@@ -151,6 +151,64 @@ def record_made_private(record):
     return isinstance(record, dict) and record.get('is_public') is False
 
 
+def record_made_public(record):
+    """True when an agent record (already read) says its creator made it public: ``is_public`` True,
+    the create form's tick (hart_intelligence_entry _stamp_agent_public).  A record that names no
+    choice is not: only the tick lets central serve an owned agent's bundle to other accounts
+    (hart_intelligence_entry download_recipe_bundle; owner 12-04 "created locally + public selected
+    then just sync to central")."""
+    return isinstance(record, dict) and record.get('is_public') is True
+
+
+def hidden_from(record, person_id):
+    """True when an agent record (already read) is another account's private agent: made private
+    (record_made_private) and not ``person_id``'s (agent_account).  The one rule for which agents a
+    person on this node never reaches: the agents an agent of theirs may ask
+    (agentic_router._agents_a_person_may_ask), the agents an @mention of theirs is answered by
+    (social.mention_service MentionService.parse_and_record) and the agents their @ list shows
+    (social api autocomplete_users)."""
+    return record_made_private(record) and agent_account(record) != str(person_id)
+
+
+def agent_hidden_from(prompts_dir, prompt_id, person_id):
+    """hidden_from for agent ``prompt_id``'s record in ``prompts_dir``.  A record this node does not
+    hold or cannot read hides nothing, as made_private."""
+    return hidden_from(_agent_record(prompts_dir, prompt_id), person_id)
+
+
+def _agent_record(prompts_dir, prompt_id):
+    """Agent ``prompt_id``'s record in ``prompts_dir``, or None: no id, no such file, or one that
+    cannot be read."""
+    if prompt_id in (None, ''):
+        return None
+    try:
+        with open(os.path.join(prompts_dir, f'{prompt_id}.json'),
+                  'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def agent_face(prompts_dir, prompt_id):
+    """The avatar agent ``prompt_id``'s record on this node names as its face (teacher_avatar_id,
+    stamped from its creation turn by hart_intelligence_entry._stamp_agent_face), or None: no such
+    record, one that names no face, or one that cannot be read.  The one read wherever a turn to an
+    agent should speak as the agent's own face rather than the avatar its client names
+    (core.phone_chat.custom_gpt_turn)."""
+    if prompt_id in (None, ''):
+        return None
+    try:
+        with open(os.path.join(prompts_dir, f'{prompt_id}.json'),
+                  'r', encoding='utf-8') as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    from core.teacher_avatar import avatar_id_from
+    return avatar_id_from(record.get('teacher_avatar_id'))
+
+
 def made_private(prompts_dir, prompt_id):
     """True when agent ``prompt_id``'s record on this node says its creator
     made it private (``is_public`` False, written by hart_intelligence_entry
@@ -159,12 +217,4 @@ def made_private(prompts_dir, prompt_id):
     not private: it is shared as before.  The one rule wherever an agent is
     offered beyond its creator (sync_engine._agent_gate; peer_reuse.export_allowed
     and build_agent_directory; the A2A agent card)."""
-    if prompt_id in (None, ''):
-        return False
-    try:
-        with open(os.path.join(prompts_dir, f'{prompt_id}.json'),
-                  'r', encoding='utf-8') as f:
-            record = json.load(f)
-    except (OSError, ValueError):
-        return False
-    return record_made_private(record)
+    return record_made_private(_agent_record(prompts_dir, prompt_id))

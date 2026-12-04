@@ -360,6 +360,8 @@ def test_a_phones_teach_and_custom_bot_turns_run_the_desktops_own_routes(monkeyp
     app.add_url_rule('/chat/teachme2', 'teachme2', turn('teach'), methods=['POST'])
     app.add_url_rule('/chat/custom_gpt', 'custom_gpt', turn('custom'), methods=['POST'])
     _apply_api_auth(app)
+    # HARTOS's own app is this one (no /prompts): the agent-list row is not claimed here.
+    monkeypatch.setitem(sys.modules, 'hart_intelligence', types.SimpleNamespace(app=app))
     secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
     with swap_modules(secrets):
         assert adapter.install(app)
@@ -448,6 +450,56 @@ def test_each_phone_has_its_own_rate_budget_on_the_desktop(desktop_app, phone, m
     assert call(tablet, second, 't-0') == 200
 
 
+def test_a_phones_agent_photo_runs_the_desktops_avatar_upload_and_its_id_reaches_the_phone(
+        monkeypatch, phone):
+    """Live 2026-12-01 (owner's Rumi, made on the Pad): the photo step's upload (Android
+    Image_Upload_Api: POST https://azurekong.hertzai.com/makeit/upload_image/, multipart image,
+    user_id, vtoonify, request_id, name) answered "being generated", and central recorded no
+    avatar for the account (its newest is from Jan 2025), so the agent spoke with the default
+    face.  The desktop's /upload/image is MakeItTalk's canonical equivalent (Nunba
+    routes/upload_routes.py: "replaces MakeItTalk /upload_image/"): this row runs it as the
+    phone's user with the multipart body as sent, and its reply -- the "response" the phone's
+    ImageResponse reads, with the teacher_avatar_id it names -- is the phone's reply."""
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    url = f'https://{CLOUD}/makeit/upload_image/'
+    assert aliases.resolve('POST', url) == '/upload/image'
+    app = Flask('nunba')
+    got = []
+
+    def upload_image():
+        got.append((request.files['image'].read(), request.form.to_dict(),
+                    getattr(g, 'auth_source', None)))
+        return jsonify({'response': 'Avatar uploaded successfully', 'teacher_avatar_id': 1000000029,
+                        'request_id': request.form.get('request_id')})
+    app.add_url_rule('/upload/image', 'upload_image', upload_image, methods=['POST'])
+    _apply_api_auth(app)
+    boundary = 'b0undary'
+    png = b'\x89PNG\r\n\x1a\n' + bytes(range(64))
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="c.jpg"\r\n'
+            f'Content-Type: */*\r\n\r\n').encode() + png + (
+            f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="request_id"\r\n\r\nr-1'
+            f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\nRumi'
+            f'\r\n--{boundary}--\r\n').encode()
+    frame = {'type': 'api_request', 'method': 'POST', 'url': url,
+             'device_token': phone.token(),
+             'headers': {'Content-Type': f'multipart/form-data; boundary={boundary}'},
+             'body_b64': base64.b64encode(body).decode()}
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(app)
+        assert f'POST {CLOUD} /makeit/upload_image/ 15' in \
+            PeerLink._get_local_capabilities()['mobile_paths']
+        link = _device_link(phone)
+        replies = _ask(link, frame)
+    assert len(replies) == 1 and replies[0]['status'] == 200, replies
+    reply = json.loads(base64.b64decode(replies[0]['body_b64']))
+    assert reply['response'] and reply['teacher_avatar_id'] == 1000000029
+    assert got and got[0][0] == png and got[0][1] == {'request_id': 'r-1', 'name': 'Rumi'}
+
+
 def test_a_phones_camera_frame_runs_the_desktops_frame_route_and_its_204_reaches_the_phone(
         monkeypatch, phone):
     """The shipped row for the phone's camera frames (Android
@@ -478,6 +530,8 @@ def test_a_phones_camera_frame_runs_the_desktops_frame_route_and_its_204_reaches
     frame = {'type': 'api_request', 'method': 'POST', 'url': url,
              'device_token': phone.token(), 'headers': {'Content-Type': 'image/jpeg'},
              'body_b64': base64.b64encode(jpeg).decode()}
+    # HARTOS's own app is this one (no /prompts): the agent-list row is not claimed here.
+    monkeypatch.setitem(sys.modules, 'hart_intelligence', types.SimpleNamespace(app=app))
     secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
     with swap_modules(secrets):
         assert adapter.install(app)
@@ -489,3 +543,173 @@ def test_a_phones_camera_frame_runs_the_desktops_frame_route_and_its_204_reaches
     assert replies[0]['type'] == 'api_reply'
     assert replies[0]['status'] == 204 and replies[0]['body_b64'] == ''
     assert got == [({'user_id': PHONE_USER, 'channel': 'camera'}, jpeg, 'image/jpeg', 'device')]
+
+
+def test_a_phones_agent_list_and_each_portrait_come_from_its_desktop(monkeypatch, phone):
+    """Owner 12-02: the tablet showed the stock face on every agent, because its list (Android
+    GridViewFragment.getCustomChats: GET https://mailer.hertzai.com/getprompt_userid/) came
+    from central, which records no avatar made on a desktop.  Two rows send the list and each
+    portrait to the desktop over the device link, so they reach the phone on the LAN, on the relay
+    and with no internet: the list the desktop's page shows (/prompts: her agents there merged with
+    her cloud-side ones; owner 12-02 "when linked hybrid just like desktop, when not linked only
+    central"), and the portrait file it names (cloud_url_for hands out the /uploads/ row's cloud
+    URL, which resolves back)."""
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    portrait = cloud_url = aliases.cloud_url_for('/uploads/avatars/7ec_Rumi.png')
+    assert portrait == f'https://{CLOUD}/uploads/avatars/7ec_Rumi.png'
+    list_url = f'https://{aliases.MAILER}/getprompt_userid/?user_id={PHONE_USER}'   # the door's own user
+    assert aliases.resolve('GET', list_url) == f'/prompts?user_id={PHONE_USER}'  # the page's own, hybrid list
+    assert aliases.resolve('GET', cloud_url) == '/uploads/avatars/7ec_Rumi.png'
+    app = Flask('nunba')
+    png = b'\x89PNG\r\n\x1a\n' + bytes(range(32))
+
+    def agent_list():
+        return jsonify([{'prompt_id': '368', 'name': 'Rumi', 'teacher_avatar_id': 1000000051,
+                         'image_url': portrait, 'teacher_image_url': portrait,
+                         'user': request.args.get('user_id')}])
+
+    def serve_upload(filepath):
+        return (png, 200, {'Content-Type': 'image/png'}) if filepath == 'avatars/7ec_Rumi.png' \
+            else ('', 404)
+    app.add_url_rule('/prompts', 'get_prompts', agent_list, methods=['GET'])
+    app.add_url_rule('/uploads/<path:filepath>', 'serve_upload', serve_upload, methods=['GET'])
+    _apply_api_auth(app)
+    # The list row runs on HARTOS's own app (aliases.HARTOS): here one app is both, as when
+    # HARTOS runs alone; the two-app case is test_a_phones_agent_list_is_hartos_own_array...
+    monkeypatch.setitem(sys.modules, 'hart_intelligence', types.SimpleNamespace(app=app))
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(app)
+        paths = PeerLink._get_local_capabilities()['mobile_paths']
+        assert f'GET {aliases.MAILER} /getprompt_userid/ 15' in paths
+        assert f'GET {CLOUD} /uploads/ 15' in paths
+        link = _device_link(phone)
+        listed = _ask(link, {'type': 'api_request', 'method': 'GET', 'url': list_url,
+                             'device_token': phone.token(), 'headers': {}, 'body_b64': ''}, rid='a-1')
+        face = _ask(link, {'type': 'api_request', 'method': 'GET', 'url': portrait,
+                           'device_token': phone.token(), 'headers': {}, 'body_b64': ''}, rid='a-2')
+    assert listed[0]['status'] == 200, listed
+    rows = json.loads(base64.b64decode(listed[0]['body_b64']))
+    assert rows[0]['user'] == PHONE_USER and rows[0]['teacher_image_url'] == portrait
+    assert face[0]['status'] == 200 and base64.b64decode(face[0]['body_b64']) == png
+
+
+def test_a_path_no_row_serves_gets_no_cloud_url():
+    """A caller hands out nothing the phone cannot reach: no row, no URL; nothing walks out of a
+    prefix (the same _safe rule resolve uses)."""
+    assert aliases.cloud_url_for('/api/admin/secret') is None
+    assert aliases.cloud_url_for('/uploads/../data/secret.json') is None
+    assert aliases.cloud_url_for('uploads/avatars/x.png') is None
+    assert aliases.cloud_url_for('/uploads/avatars/x.png', method='POST') is None
+    for path in ('/uploads/avatars/x.png', '/prompts'):
+        assert aliases.resolve('GET', aliases.cloud_url_for(path)) == path
+
+
+# ── A row HARTOS's own app answers (rv_5552 F1, 12-02) ──────────────────────
+# On a Nunba desktop the host app is Nunba's, whose /prompts is its own page view
+# (chatbot_routes.get_prompts_route) answering an object; the phone parses an array
+# (GetPromptListApi), so one row of that object failed its whole list, and HARTOS's
+# device branch (get_prompts: the id filter, the portraits, the hybrid merge) never ran.
+# A row naming app='hartos' runs on HARTOS's own app (core.safe_hartos_attr), through
+# that app's own gate as the remote device: one gate, one decision.
+
+HARTOS_ROW = aliases.Alias('GET', aliases.MAILER, '/getprompt_userid/', '/prompts',
+                           aliases.SHORT_WAIT_S, aliases.HARTOS)
+LIST_URL = f'https://{aliases.MAILER}/getprompt_userid/?user_id={PHONE_USER}'
+
+
+def _nunba_host():
+    """Nunba's app: its own /prompts answers an object (its page's contract)."""
+    host = Flask('nunba')
+    host.calls = []
+
+    @host.route('/prompts')
+    def nunba_page():
+        host.calls.append(request.full_path)
+        return jsonify({'prompts': [{'id': 'local_assistant'}], 'success': True})
+    _apply_api_auth(host)
+    return host
+
+
+def _hartos_app():
+    """HARTOS's own app: /prompts answers the array get_prompts does, behind its full
+    security middleware (headers, CORS, CSRF, host validation, the API gate)."""
+    from security.middleware import apply_security_middleware
+    hartos = Flask('hartos')
+    hartos.seen = []
+
+    @hartos.route('/prompts')
+    def get_prompts():
+        hartos.seen.append((getattr(g, 'auth_source', None),
+                            (getattr(g, 'jwt_payload', None) or {}).get('user_id')))
+        return jsonify([{'prompt_id': '368', 'name': 'Rumi'}])
+    apply_security_middleware(hartos)
+    return hartos
+
+
+@pytest.fixture
+def two_apps(monkeypatch):
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(aliases, 'ALIASES', (HARTOS_ROW,))
+    host, hartos = _nunba_host(), _hartos_app()
+    monkeypatch.setitem(sys.modules, 'hart_intelligence', types.SimpleNamespace(app=hartos))
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(host)
+        yield host, hartos
+    adapter.set_host_app(None)
+
+
+def test_a_phones_agent_list_is_hartos_own_array_not_the_hosts_page(two_apps, phone):
+    host, hartos = two_apps
+    assert f'GET {aliases.MAILER} /getprompt_userid/ {aliases.SHORT_WAIT_S}' in \
+        PeerLink._get_local_capabilities()['mobile_paths']
+    reply = _ask(_device_link(phone), _api(phone, LIST_URL, method='GET'))
+    assert reply[0]['status'] == 200, reply
+    assert _body(reply[0]) == [{'prompt_id': '368', 'name': 'Rumi'}]   # an array the phone parses
+    assert hartos.seen == [('device', PHONE_USER)]   # HARTOS's own gate decided: the device
+    assert host.calls == []                          # Nunba's page never answered it
+
+
+def test_another_users_token_is_refused_by_hartos_own_gate(two_apps, phone):
+    host, hartos = two_apps
+    url = f'https://{aliases.MAILER}/getprompt_userid/?user_id=99999'
+    reply = _ask(_device_link(phone), _api(phone, url, method='GET'))
+    assert reply[0]['status'] == 403, reply
+    assert hartos.seen == [] and host.calls == []
+
+
+def test_hartos_not_loaded_yet_is_not_here_never_the_hosts_page(two_apps, phone, monkeypatch):
+    host, _ = two_apps
+    monkeypatch.delitem(sys.modules, 'hart_intelligence', raising=False)
+    monkeypatch.delitem(sys.modules, 'hart_intelligence_entry', raising=False)
+    reply = _ask(_device_link(phone), _api(phone, LIST_URL, method='GET'))
+    assert reply == [{'type': adapter.API_REPLY, 'not_here': True}]
+    assert host.calls == []
+
+
+def test_on_hartos_alone_the_row_runs_on_the_one_app_once(monkeypatch, phone):
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(aliases, 'ALIASES', (HARTOS_ROW,))
+    hartos = _hartos_app()
+    monkeypatch.setitem(sys.modules, 'hart_intelligence', types.SimpleNamespace(app=hartos))
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(hartos)          # standalone HARTOS: the host app IS HARTOS's
+        reply = _ask(_device_link(phone), _api(phone, LIST_URL, method='GET'))
+    assert reply[0]['status'] == 200 and _body(reply[0]) == [{'prompt_id': '368', 'name': 'Rumi'}]
+    assert hartos.seen == [('device', PHONE_USER)]   # one hop, one gate
+
+
+def test_only_the_agent_list_row_runs_on_hartos_own_app():
+    hartos_rows = [(r.method, r.host, r.path) for r in aliases.ALIASES if r.app == aliases.HARTOS]
+    assert hartos_rows == [('GET', aliases.MAILER, '/getprompt_userid/')]

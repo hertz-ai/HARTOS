@@ -11,7 +11,7 @@ the speech agent must start by getting the child's attention (Flow 1).
 
 Real gather_agentdetails.create_agents_for_user and the real
 hart_intelligence_entry._review_proposed_plan (the LLM call recorded at
-pooled_post).  The guard's count is pinned in test_plan_oscillation.py.
+pooled_post).  (The oscillation guard was removed 12-02, C:E101.)
 
     python -m pytest tests/unit/test_a_task_that_names_its_flows_keeps_them.py -q
 """

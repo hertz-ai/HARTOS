@@ -146,8 +146,8 @@ def test_only_the_named_permission_is_turned_off():
 def test_an_agents_own_grant_is_ended_too():
     with db_session(commit=True) as db:
         ConsentService.grant_consent(db, OWNER, 'computer_control', agent_id=AGENT)
-    assert cs.turn_off_for_agent('computer_control', AGENT,
-                                 turn_user=OWNER) == cs.TURNED_OFF
+    reply = cs.turn_off_in_chat('computer control', AGENT, turn_user=OWNER)
+    assert reply.startswith('Done: computer control is now turned off for this agent only'), reply
     assert _allowed(AGENT, 'computer_control') is False
 
 
@@ -174,10 +174,11 @@ def test_a_permission_that_is_not_on_says_so_and_writes_nothing():
 
 def test_turning_it_off_twice_is_told_as_already_off():
     _allow_all()
-    assert cs.turn_off_for_agent('camera_capture', AGENT,
-                                 turn_user=OWNER) == cs.TURNED_OFF
-    assert cs.turn_off_for_agent('camera_capture', AGENT,
-                                 turn_user=OWNER) == cs.NOT_ON
+    first = cs.turn_off_in_chat('camera', AGENT, turn_user=OWNER)
+    assert first.startswith('Done: camera is now turned off'), first
+    again = cs.turn_off_in_chat('camera', AGENT, turn_user=OWNER)
+    assert again.startswith('Nothing was changed: camera is not allowed for this '
+                            'agent: the owner already turned it off'), again
     assert len(_rows(agent_id=AGENT)) == 1
 
 
@@ -195,11 +196,9 @@ def test_a_turn_with_no_user_on_it_is_nobodys_and_writes_nothing(turn_user):
     """ask_owner reads a missing turn user as "no turn check": it only asks.
     This writes, so a turn that names nobody changes nothing."""
     _allow_all()
-    assert cs.turn_off_for_agent('camera_capture', AGENT,
-                                 turn_user=turn_user) == cs.NOT_THE_OWNER
-    assert cs.turn_off_for_agent('camera_capture', AGENT) == cs.NOT_THE_OWNER
-    reply = cs.turn_off_in_chat('camera', AGENT, turn_user=turn_user)
-    assert reply.startswith('Nothing was changed: only the owner of this computer')
+    for reply in (cs.turn_off_in_chat('camera', AGENT, turn_user=turn_user),
+                  cs.turn_off_in_chat('camera', AGENT)):
+        assert reply.startswith('Nothing was changed: only the owner of this computer'), reply
     assert _allowed(AGENT) is True and _rows(agent_id=AGENT) == []
 
 
@@ -216,9 +215,8 @@ def goal_turn():
 
 def test_an_owners_goal_turn_turns_nothing_off(goal_turn):
     _allow_all()
-    assert cs.turn_off_for_agent('camera_capture', AGENT,
-                                 turn_user=OWNER) == 'background_turn'
-    assert cs.BACKGROUND_TURN == 'background_turn'
+    reply = cs.turn_off_in_chat('camera', AGENT, turn_user=OWNER)
+    assert reply.startswith('Nothing was changed: this turn runs in the background'), reply
     assert _allowed(AGENT) is True and _rows(agent_id=AGENT) == [], (
         'a background turn wrote a no in the owner\'s name')
 
@@ -235,8 +233,9 @@ def test_the_owners_own_turn_after_a_goal_turn_still_turns_it_off(goal_turn):
     from hartos.threadlocal import thread_local_data
     _allow_all()
     thread_local_data.set_request_id('req-a-persons-own')
-    assert cs.turn_off_for_agent('camera_capture', AGENT,
-                                 turn_user=OWNER) == cs.TURNED_OFF
+    reply = cs.turn_off_in_chat('camera', AGENT, turn_user=OWNER)
+    assert reply.startswith('Done: camera is now turned off'), reply
+    assert _allowed(AGENT) is False
 
 
 def test_a_turn_that_cannot_be_read_changes_nothing(monkeypatch):
@@ -244,8 +243,9 @@ def test_a_turn_that_cannot_be_read_changes_nothing(monkeypatch):
     _allow_all()
     monkeypatch.setattr(agent_tools, 'recall_runs_on_a_background_turn',
                         lambda: 1 / 0)
-    assert cs.turn_off_for_agent('camera_capture', AGENT,
-                                 turn_user=OWNER) == cs.ASK_FAILED
+    reply = cs.turn_off_in_chat('camera', AGENT, turn_user=OWNER)
+    assert reply.startswith('Nothing was changed: camera could not be turned off '
+                            'because the permission store failed'), reply
     assert _allowed(AGENT) is True and _rows(agent_id=AGENT) == []
 
 

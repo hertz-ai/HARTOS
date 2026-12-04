@@ -412,6 +412,14 @@ def _speak_send(request_id, text: str, user_id, voice=None) -> bool:
     said (rv_voice R3-1).  The page plays one turn's clips and faces in
     order, each after the one before (Nunba ttsClipPlayer.queueForTurn), so
     send N+1's face never cuts send N's (rv_voice F7).
+
+    The send went out marked 'voiced', so the page waits for its clips and
+    does not say it itself.  It is spoken ``voiced``: what of it is not said
+    (a sentence whose synthesis raised or gave no audio, no engine) is told to
+    the page in that clip's place (_tts_synthesize_and_publish), and the page
+    says it there.  The page waited 5 s and then said the send itself, and so
+    dropped clips that were only slow (live 12-03: sentences of 5.5 s and
+    12.4 s on a loaded CPU, both faces dropped).
     True when a clip was asked for."""
     voice = voice or _send_voice(request_id, text)
     if not voice:
@@ -424,7 +432,8 @@ def _speak_send(request_id, text: str, user_id, voice=None) -> bool:
     try:
         speak(text, user_id, request_id, language=voice.get('language'),
               avatar_id=voice.get('avatar_id'),
-              media_mode=voice.get('media_mode'), llm_rewrite=False)
+              media_mode=voice.get('media_mode'), llm_rewrite=False,
+              voiced=True)
     except Exception as e:
         logger.warning("_speak_send: the send of turn %s is not spoken: %s",
                        turn, e)
@@ -579,7 +588,9 @@ def publish_agent_message(
     ``voiced`` (set only when true): this message's own speech clip follows
     under the same request_id (_speak_send), so a client that speaks a
     pushed text itself (Nunba's chat page) leaves it to the clip and the
-    person hears it once.
+    person hears it once.  What of it is not said is told to that client in
+    the clip's place ({'voice_failed': True}, _speak_send), so the client
+    waits on no clock.
 
     Returns True only when the publisher was resolved and returned without
     raising; False for empty text or user, an unresolvable publisher, or a

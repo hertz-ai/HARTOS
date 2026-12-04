@@ -107,10 +107,9 @@ def _normalize_flow_recipe(config):
 
 
 # Fields a VLM re-authoring must NOT overwrite: they are the action's contract
-# (who owns it, whether it may run unattended), not its content.  Both are
-# emitted as constants by the VLM writer — persona is always a user id, and
-# can_perform_without_user_input was 'no' in 47 of 47 files measured on this
-# box — so letting them through replaces an authored decision with noise.
+# (who owns it, what its goal is), not its content.  The VLM writer emits
+# persona as a constant (always a user id), so letting it through replaces an
+# authored decision with noise.
 # How UNLIKE its own action an instruction must be before a re-learning is
 # refused as someone else's work.  NOT the 0.8 `similar_instructions` default:
 # that gate answers "am I confident enough to REPLAY these steps", and reusing
@@ -139,7 +138,6 @@ _RELEARN_IDENTITY_THRESHOLD = 0.45
 
 _VLM_PRESERVED_CONTRACT_FIELDS = (
     'persona',
-    'can_perform_without_user_input',
     # 'action' is the GOAL, i.e. identity, not content -- exactly what
     # _vlm_merged_actions' docstring already promises: "re-authors the STEPS of
     # an action; it does not reassign whose action it is."  It was classified as
@@ -254,16 +252,10 @@ def _vlm_merged_actions(existing_actions, vlm_actions):
         replaced = False
         for i, action in enumerate(out):
             if action.get('action_id') == action_id:
-                # CONTRACT fields survive; only CONTENT is replaced.  Both of
-                # these are constants in the VLM writer's output, so taking
-                # them would overwrite the flow author's decision with noise:
-                #   persona                       -> a user id, never a role
-                #   can_perform_without_user_input-> 'no' in 47 of 47 files on
-                #                                    this box (zero variance)
-                # The autonomy one cost 99 rounds on action 2/24 live at
-                # 21:34: _reuse_action_is_autonomous went False, the "complete
-                # this task independently" steer never fired, and every round
-                # re-read an identical message and made no progress.
+                # CONTRACT fields survive; only CONTENT is replaced.  persona
+                # is a constant in the VLM writer's output (a user id, never
+                # a role), so taking it would overwrite the flow author's
+                # decision with noise.
                 for _keep in _VLM_PRESERVED_CONTRACT_FIELDS:
                     if action.get(_keep) is not None:
                         merged[_keep] = action[_keep]
@@ -403,8 +395,8 @@ from hartos.lifecycle_hooks import (
     ActionState, safe_set_state, force_state_through_valid_path, get_action_state,
     clear_action_states, settled_action_id, commit_verified_action_completion,
     verdict_names_another_action, dispatch_action_id, latest_dispatch_index,
-    ACTION_STATES_AWAITING_USER, autonomy_needs_user,
-    action_is_autonomous, action_named_tools, action_own_text,
+    ACTION_STATES_AWAITING_USER,
+    action_named_tools, action_own_text,
     is_written_answer, ANSWER_KEYS, user_output_receipt,
     SEND_TOOL, send_is_ask, verdict_waits_on_person, send_delivered,
     SEND_REPEAT_DELIVERED_PREFIX, SEND_DELIVERED_PREFIX, SEND_UNCONFIRMED_REPLY,
@@ -416,7 +408,7 @@ from hartos.lifecycle_hooks import (
     record_ask_delivered, ledger_open_ask, asked_part, person_waits_on,
     is_terminal_state,
     record_user_answer, credited_early_send, get_registered_groupchat,
-    held_step_reply,
+    held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
 )
 from hartos.cultural_wisdom import get_cultural_prompt
 
@@ -616,14 +608,10 @@ def save_conversation_db(text, user_id, prompt_id, database_url, request_id):
 
 def _reuse_agent_personas(prompt_id):
     """The persona names this agent declares (its prompt file's 'personas');
-    [] when it declares none or the file cannot be read."""
-    try:
-        with open(helper_fun.safe_prompt_path(prompt_id), 'r', encoding='utf-8') as f:
-            data = json.load(f) or {}
-    except Exception:
-        return []
-    return [p['name'] for p in (data.get('personas') or [])
-            if isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'].strip()]
+    [] when it declares none or the file cannot be read.  The names of
+    core.flow_progress.agent_personas, the one reader of them (rv_c8910 M1)."""
+    from core.flow_progress import agent_personas
+    return [p['name'] for p in agent_personas(prompt_id)]
 
 
 def _reuse_place_persona(user_id, prompt_id, personas):
@@ -1272,7 +1260,7 @@ def _reuse_remember_greeting(user_prompt, personality):
                                  f"{err!r}; later messages keep it as written")
 
 
-def _reuse_greet_once(user_prompt, text):
+def _reuse_greet_once(user_prompt, text, turn=None):
     """``text`` without the session's greeting at its start when the agent
     has already said something to the person in this session; else ``text``.
 
@@ -1284,13 +1272,23 @@ def _reuse_greet_once(user_prompt, text):
     with you on this."  So a repeat is dropped here, not left to the model.
     Only the exact greeting, only at the start, only where it ends a word,
     and never down to nothing: a message that is only the greeting stays (an
-    empty reply is a failed turn, #797)."""
+    empty reply is a failed turn, #797).
+
+    A turn's reply (``turn``: its request id) that is word for word the send
+    which first said something in the session, in that send's own turn and
+    with nothing said after it, is that same message, and stays as it was
+    sent (_reuse_spoke).  Live
+    2026-12-02 23:01 (Einstein) and 23:29 (story agent 359): the send kept
+    its greeting, the turn's reply was the send's own text, and it lost the
+    greeting here, so the person heard and read the rest of it twice."""
     try:
         record = _reuse_greeting.get(user_prompt)
         if not isinstance(text, str) or not isinstance(record, dict):
             return text
         greeting = str(record.get('greeting') or '').strip()
         if not record.get('said') or not greeting:
+            return text
+        if turn is not None and record.get('said_by') == (str(turn), text):
             return text
         body = text.lstrip()
         if not body.startswith(greeting):
@@ -1312,12 +1310,19 @@ def _reuse_greet_once(user_prompt, text):
         return text
 
 
-def _reuse_spoke(user_prompt):
+def _reuse_spoke(user_prompt, said_by=None):
     """The agent has said something to the person in this session: a send
-    that reached them, or a turn's reply."""
+    that reached them, or a turn's reply.  ``said_by``: a send's (turn,
+    text), kept when it is the first thing said and only until something
+    else is said (_reuse_greet_once): then it is an older message (rv_6c99
+    F1 and F2)."""
     try:
         record = _reuse_greeting.get(user_prompt)
         if isinstance(record, dict):
+            if said_by is not None and not record.get('said'):
+                record['said_by'] = said_by
+            else:
+                record.pop('said_by', None)
             record['said'] = True
     except Exception:
         pass
@@ -1408,7 +1413,7 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
                 _ctx_safe_log(
                     'info',
                     f'Message published locally with request_id: {intermediate_request_id}')
-                _reuse_spoke(user_prompt)
+                _reuse_spoke(user_prompt, (original_request_id, response))
                 return sent
             _ctx_safe_log(
                 'error',
@@ -1444,7 +1449,7 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
         _ctx_safe_log(
             'info',
             f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
-        _reuse_spoke(user_prompt)
+        _reuse_spoke(user_prompt, (original_request_id, response))
         return sent
     finally:
         _settle_send_mark(user_prompt, unique_message_key, outcome)
@@ -2493,19 +2498,24 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
         try:
             with open(helper_fun.safe_prompt_path(prompt_id, role_number, i), 'r', encoding='utf-8') as f:
                 config = json.load(f)
+                # A saved "can run without the user" flag is shown to no
+                # model: whether the step waits is this run's ask (owner
+                # 2026-12-02, D3).  config is this load's own dict.
+                config.pop('can_perform_without_user_input', None)
                 individual_recipe.append(_saved_action_without_values(config))
         except Exception as e:
             current_app.logger.error(f'Got error as :{e} while checking for {helper_fun.safe_prompt_path(prompt_id, role_number, i)}')
 
-    # The Actions list every seat is shown: a trace-saved step names its tool
-    # and argument names, never the creation run's values, the same as the
-    # generalized-functions block above and the dispatch message
-    # (_saved_action_without_values).  The cafe coach 1793372451267 sent its
-    # creation run's "Of course, Meera! A cappuccino and croissant ..." to a
-    # new person from this list (build 75, 14 Nov, llm_outbound.jsonl).  The
-    # action titles are unchanged, so words a step quotes still reach the
-    # model; role_actions itself stays as saved for the ledger.
-    role_actions_shown = [_saved_action_without_values(a) for a in role_actions]
+    # The Actions list every seat is shown: each action's plan, not its steps
+    # (_action_plan).  The steps reach the model where they are used: the
+    # current action's in the step message (_build_reuse_action_message) and
+    # every action's in the recipe section below, both without the creation
+    # run's values (_saved_action_without_values; the cafe coach 1793372451267
+    # sent "Of course, Meera! A cappuccino ..." to a new person from this list,
+    # build 75, 14 Nov).  The action titles are unchanged, so words a step
+    # quotes still reach the model; role_actions itself stays as saved for the
+    # ledger.
+    role_actions_shown = [_action_plan(a) for a in role_actions]
 
     # Build experience hints from accumulated recipe experience data
     experience_hints = ''
@@ -2639,11 +2649,10 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             ii. If you are responding to the user's request or need some clarification/information from user, just tag userproxy agent strictly via `@user {response_format}` or If you need to send data proactively (on your own) while continuing your current action use tools `send_message_to_user`  or `send_message_in_seconds` for sending message to user with delay,  Do not use both to convey the same. Recorded steps below may show `send_message_to_user` without expects_reply. {EXPECTS_REPLY_RULE}
         12. All actions, recipes, and functions provided below have been reviewed and tested. Follow them exactly—do not make assumptions or modify them unless they fail or produce an error.
         13. Always request the next action from the @StatusVerifier agent—do not determine the next action on your own.
-        14. If `can_perform_without_user_input` is `yes`, execute the action automatically without requesting user confirmation.
-        15. the response of Generate_video tool will be conv_id you should save that conv_id along with the text you used to generate video so that the next you can use the conv_id to use the generated video.
+        14. the response of Generate_video tool will be conv_id you should save that conv_id along with the text you used to generate video so that the next you can use the conv_id to use the generated video.
 
 
-        16. **Agent Creation**: If the user asks to create, build, or set up a new AI agent, assistant, or bot,
+        15. **Agent Creation**: If the user asks to create, build, or set up a new AI agent, assistant, or bot,
             OR if you determine that the current task requires capabilities beyond your scope and a specialized
             agent would be needed, ask @Helper to use the `create_new_agent` tool with a description of what
             the new agent should do. If the user wants it done autonomously (e.g., "automatically", "do it for me"),
@@ -3278,7 +3287,8 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # it is why this is a refusal and not a fresh action id: appending
             # was the previous shape, removed for cause (agent 33323830039's
             # 1-action recipe grew to 4, each appended one carrying
-            # can_perform_without_user_input 'no', which disarms every driver).
+            # can_perform_without_user_input 'no', which then disarmed every
+            # driver).
             _banked_text = str(_reuse_action_at(
                 user_prompt, current_action_id).get('action') or '')
             _relearning_claims_this_action = (
@@ -3321,8 +3331,8 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                         # counter that walked to the next free slot therefore filed
                         # each re-learned command as a NEW action.  Measured on agent
                         # 33323830039: a 1-action recipe grew to 4 actions over two
-                        # drives, and the 3 appended ones each carry
-                        # can_perform_without_user_input 'no' below, which disarms
+                        # drives, and the 3 appended ones each carried
+                        # can_perform_without_user_input 'no', which then disarmed
                         # every driver.  The one writer (helper.bank_vlm_learning,
                         # CREATE's too) names the file and stamps its provenance from
                         # this action id; the loader refuses a file without it.
@@ -3342,7 +3352,6 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                                 "persona": persona,
                                 "action_id": action_id,
                                 "recipe": recipe_steps,
-                                "can_perform_without_user_input": "no",
                                 "scheduled_tasks": [],
                                 "metadata": {
                                     "user_id": f"redacted <class 'int'>"
@@ -3927,9 +3936,12 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # narrow the system prompt to the action actually being dispatched
         # (see _recipe_section_for_action).  Same scope problem as above: the
         # list is built at L1189 inside THIS function, the hook runs in
-        # another.  Stored by reference and never mutated — L2682 indexes the
-        # same list for can_perform_without_user_input.
+        # another.  Stored by reference and never mutated.
         assistant._hart_individual_recipe = individual_recipe
+        # ...and the whole Actions list the prompt was built with, so the
+        # same hook shows the Assistant actions 1..current only
+        # (_recipe_section_for_action's actions_shown, #322).
+        assistant._hart_actions_shown = role_actions_shown
 
         # _hart_core_tools (set above) is the FULL closure list, the same
         # source attach_for_names reads; register_request_tools reads it at
@@ -4323,9 +4335,9 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
 
                     # Use known pipeline state, not LLM's claimed action_id
                     _known_aid = user_tasks[user_prompt].current_action
-                    # Whether the step runs without the person THIS run: its
-                    # recipe marks it 'yes' AND no question in its window
-                    # reached them (_reuse_runs_alone, the one reader the
+                    # Whether the step runs without the person THIS run: no
+                    # question in its window reached them
+                    # (_reuse_runs_alone, the one reader the
                     # under-report escape, the autonomy nudge and the
                     # no-driver break read).  The raw banked flag read here
                     # sent a 'pending' verdict back to the Helper while the
@@ -4510,13 +4522,12 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                     time_actions[user_prompt].current_action += 1
                     return chat_instructor1
 
-                # Use known pipeline state, not LLM's claimed action_id
-                _timer_aid = time_actions[user_prompt].current_action
-                try:
-                    if action_is_autonomous(final_recipe[prompt_id]['actions'][_timer_aid - 1]['can_perform_without_user_input']):
-                        return time_agent
-                except (IndexError, KeyError):
-                    pass
+                # Not done: back to the agent, as a step saved 'yes' always
+                # went.  A timed step runs on its own and asks through
+                # ask_person when it needs someone (owner 2026-12-01); the
+                # saved "can run without the user" flag no longer decides it
+                # (owner 2026-12-02, D3).
+                return time_agent
         except Exception as e:
             current_app.logger.error(f'Got Error while getting json for current actionid: {e}')
 
@@ -4620,6 +4631,11 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 return
         except Exception:
             pass
+        # The same idea for the answer that ignores the "@user" form: text
+        # written after the synthesis steer is the reply ([SYNTHESIS] takes
+        # it, or the round's own send / honest report wins), never thinking.
+        if _reuse_answers_the_synthesis_steer(messages):
+            return
         from hartos.create_recipe import publish_agent_thought
         publish_agent_thought(last_speaker, messages, user_id)
 
@@ -4647,7 +4663,10 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # so the {agentlist} token survives to autogen's .format(agentlist=...).
         select_speaker_prompt_template="Read the above conversation, select the next person from {agentlist} & only return the role as agent. Return User only if the previous message demands it",
         select_speaker_transform_messages=select_speaker_transforms,
-        speaker_selection_method=state_transition,  # using an LLM to decide
+        # What the person sent while this turn ran joins it at the next round
+        # (helper.joins_kept_words); the manager is built below.
+        speaker_selection_method=helper_fun.joins_kept_words(
+            state_transition, user_prompt, lambda: manager),
         allow_repeat_speaker=False,  # Prevent same agent speaking twice
         send_introductions=False,
         role_for_select_speaker_messages='user',
@@ -4955,7 +4974,9 @@ from core.constants import (
 # the group log begins — which is what `_reuse_written_answer` reads it for.
 # The one message of this seat that opens no span is the verifier re-ask
 # (`_reuse_is_verifier_reask`): it asks for a verdict on the answer before it.
-_REUSE_STEER_INITIATOR_NAMES = ("ChatInstructor",)
+# The seat names live in core.constants (STEERING_SEATS), which the thinking
+# publisher also reads.
+from core.constants import STEERING_SEATS as _REUSE_STEER_INITIATOR_NAMES  # noqa: E402
 
 # Seats whose voice is never the user's answer: the steering seat above, plus
 # StatusVerifier.  The verifier was missing, measured live
@@ -5009,8 +5030,9 @@ _REUSE_STEER_INITIATOR_NAMES = ("ChatInstructor",)
 # returns ''.
 # The verifier seat on its own, so the answer predicate can refuse it above
 # the message2userfinal test while the steering seat keeps key-first order.
-# The literal this set always carried, moved into a name -- not a second copy.
-_REUSE_VERIFIER_SEATS = ("StatusVerifier",)
+# The literal this set always carried, moved into a name -- not a second copy;
+# the name itself lives in core.constants (VERIFIER_SEATS).
+from core.constants import VERIFIER_SEATS as _REUSE_VERIFIER_SEATS  # noqa: E402
 _REUSE_NON_ANSWER_SEATS = _REUSE_STEER_INITIATOR_NAMES + _REUSE_VERIFIER_SEATS
 
 # How every action dispatch this module posts begins.  ONE definition:
@@ -5047,12 +5069,20 @@ _REUSE_NOT_COMPLETE_MARKER = ' is NOT complete: '
 # user received all 101 characters of it as the summary --
 #   [SYNTHESIS] the action already wrote the answer - recovered 101 chars ...
 #   head='You should complete this task independently. Feel free to make ...'
+#   (that was the nudge's wording then; see below)
 # A constant, not a literal at the post site, because the predicate below can
 # only recognise what the producer actually emits -- which is exactly how this
 # family "kept being one producer behind".
+#
+# Owner 2026-12-02 (D3): the old text, "Feel free to make reasonable
+# assumptions where necessary", is what made the model invent the parents'
+# names on 12 Nov 2026 (agent 1793366231447: one child message, 23 model
+# calls, 361 s).  Every step that has not asked gets this nudge now, so it
+# sends the model to what it knows and to the person for the rest.
 _REUSE_AUTONOMY_NUDGE = (
-    'You should complete this task independently. Feel free to make '
-    'reasonable assumptions where necessary'
+    'Do this step on your own with what you already know: what is saved in '
+    'memory and what the earlier steps found. If it needs something only the '
+    'person can tell you, ask them; never make it up.'
 )
 
 # PRODUCER FIVE.  The UNDER-REPORTED steer: posted when an autonomous action
@@ -5235,7 +5265,10 @@ def _reuse_action_declares_tool(user_prompt, action_id, group_chat=None):
     execute", and says in its own docstring that it never touches "prose
     actions that name no tool".  For an action whose deliverable IS the text
     there is nothing for it to check, so `completed` rests on the model's
-    word.  This predicate is what tells the two shapes apart at the gate.
+    word.  This predicate tells the two shapes apart at the gate only among
+    steps whose words name a tool (_reuse_step_referenced_tools): a step whose
+    words name none is a text step whatever it banked (news agent 358 step 3,
+    2026-12-02).
 
     The words count because the recipe field can be empty for a step that
     names its tools outright.  Live 2026-11-21 12:43-12:47 IST, speech agent
@@ -5493,9 +5526,8 @@ def _reuse_current_action_id(user_prompt):
 
     Both loops read ``user_tasks[user_prompt].current_action`` in a dozen
     places behind bare subscripts; this is the guarded read the round-budget
-    counters use, so a missing session cannot raise on the budget path (the
-    same failure mode the canonical `_reuse_action_is_autonomous` reader was
-    added for: a KeyError there skipped the steering for that whole round).
+    counters use, so a missing session cannot raise on the budget path (a
+    KeyError there would skip the steering for that whole round).
     """
     try:
         return user_tasks[user_prompt].current_action
@@ -5665,42 +5697,6 @@ def _reuse_fab_steer_message(user_prompt, current_action_id):
         f"returned result verbatim. If the tool reports a failure, say so "
         f"plainly and do not claim the action succeeded."
     )
-
-
-def _reuse_action_is_autonomous(user_prompt, action_id):
-    """True when the recipe marks this action runnable without the user.
-
-    Reads the same ``can_perform_without_user_input`` field the recipe author
-    writes and the prompt at L1296 instructs the model to honour.  Absent or
-    unparseable -> False, so an unknown action is never auto-advanced.  The
-    rule is lifecycle_hooks.action_is_autonomous, shared with every reader.
-    """
-    return action_is_autonomous(_reuse_action_autonomy(user_prompt, action_id))
-
-
-def _reuse_action_autonomy(user_prompt, action_id):
-    """The action's ``can_perform_without_user_input``, lower-cased; '' when
-    absent or unreadable.  Read from the session's task, for the two
-    questions asked of it: "may the walk advance on its own?" (only on an
-    explicit 'yes') and "did the recipe say this action stops for the user?"
-    (a leading 'no', lifecycle_hooks.autonomy_needs_user; see
-    _reuse_action_declares_user_pause).  The recipe-dict subscripts in the
-    time and timer paths read the same field from the recipe itself."""
-    try:
-        action = user_tasks[user_prompt].actions[action_id - 1]
-        return str(action.get('can_perform_without_user_input', '')).strip().lower()
-    except Exception:
-        return ''
-
-
-def _reuse_action_declares_user_pause(user_prompt, action_id):
-    """True only when the recipe explicitly marks the action as needing the
-    user: a leading 'no', usually followed by the reason the CREATE prompt
-    asks for ('no - requires specific dish constraints').  A missing field is NOT a declared pause: reading it as one
-    silenced the incomplete report for every recipe without the field
-    (review of b6ac59c89: 52 of 1062 banked actions, 25 whole recipes,
-    including agent 88094979291 whose four actions all lack it)."""
-    return autonomy_needs_user(_reuse_action_autonomy(user_prompt, action_id))
 
 
 # How far back to look for the StatusVerifier's verdict.  Bounded because
@@ -6485,26 +6481,30 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
         _all_names, referenced = _reuse_registered_and_referenced_tools(
             agents, action_text)
 
-        # An ask-only step (#161) on a PERSON's turn.  A daemon turn records
-        # no ask here: the owner ruled 2026-10-31 that a background step's
-        # question goes to the goal's owner through the goal (parts B1-B3,
-        # not built yet), and until then window_asked below still keeps its
-        # question from completing the step.  Decided before the
+        # An ask-only step (#161) on a turn that may carry the person's reply
+        # (their own, or a goal's carrying their card's answer, B2b).  Any
+        # other daemon turn records no ask here: the owner ruled 2026-10-31
+        # that a background step's question goes to the goal's owner through
+        # the goal (parts B1-B3), and window_asked below keeps its question
+        # from completing the step.  Decided before the
         # named-tool branch, because an ask step that names
         # send_message_to_user in its words would otherwise complete on its
         # own ask.  The reply this turn carries is the evidence; else a
         # question found in the window is recorded as the ask and the caller
         # holds the step; else nothing reached the person as an ask (an
         # output step whose written answer is its output, Critical 1) and the
-        # parent's paths below decide.  A step not flagged 'no' is one when
-        # this run asked the person (_reuse_ask_only_step): a send that asks
-        # is never its receipt, the answer is.  Whose turn it is, and the id
+        # parent's paths below decide.  A step is one when this run asked the
+        # person (_reuse_ask_only_step, D3): a send that asks is never its
+        # receipt, the answer is.  Its written answer counts as the ask when
+        # its words name the send tool or this run's verdict is 'pending'
+        # (rv_d3wa, option A-prime: else the under-report escape advanced a
+        # no-tool step and the parent path completed it on its own question).  Whose turn it is, and the id
         # the ask is recorded under, come from the turn's OWN id
         # (_reuse_turn_request_id), as in the gate: a daemon tick landing on
         # the session rewrites its latest id while a person's turn runs, and
         # this turn then ended GAVE_UP (rv_reuse2's review of 063325b58).
         _turn_request_id = _reuse_turn_request_id(user_prompt)
-        if (_reuse_request_is_a_person(_turn_request_id)
+        if (_reuse_turn_carries_a_reply(user_prompt, action_id)
                 and _reuse_ask_only_step(user_prompt, action_id, group_chat)):
             reply, owed = _reuse_reply_receipt(user_prompt, action_id, group_chat,
                                                action_text, referenced, messages)
@@ -6518,13 +6518,13 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
                 # reply recorded through the one writer (#295 F7, M2: live
                 # 2026-11-26 20:38:03 IST, step 6 completed on her reply with
                 # two newer questions out, and step 8 asked a third).
-                if _reuse_hold_substeps_for_the_reply(user_prompt, action_id, group_chat,
-                                                      asks_only=True):
+                if _reuse_hold_substeps_for_the_reply(user_prompt, action_id, group_chat):
                     return None
                 return reply
             if _reuse_record_ask_in_window(
                     user_prompt, action_id, group_chat, messages, dispatch_index,
-                    written_counts=SEND_TOOL in referenced,
+                    written_counts=(SEND_TOOL in referenced
+                                    or _reuse_verdict_is_pending(group_chat)),
                     request_id=_turn_request_id):
                 return None
 
@@ -6633,7 +6633,7 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
             # reply is its receipt, as for an ask step above (the same two
             # reads, and the commit gate's _user_reply_is_the_evidence).  A
             # tool that ran after the reply is found first, as before.
-            if _reuse_request_is_a_person(_turn_request_id):
+            if _reuse_turn_carries_a_reply(user_prompt, action_id):
                 reply, owed = _reuse_reply_receipt(user_prompt, action_id, group_chat,
                                                    action_text, referenced, messages)
                 if reply and not owed:
@@ -6687,11 +6687,10 @@ def _reuse_completion_evidence(user_prompt, action_id, group_chat):
 def _reuse_output_send(user_prompt, action_id, group_chat):
     """The send that delivered a no-tool step's output, as evidence, or None:
     lifecycle_hooks.user_output_receipt with this session's watermark, and
-    the step waiting on the person when its banked flag says 'no' OR this
-    run's verdict says so (status pending, or can_perform_without_user_input
-    'no'): the banked flag is CREATE's guess, the verdict is this run's
-    judgment (the owner, on 476bbd5d8: the output is the completed-state
-    JSON, and an ask's verdict is pending).  One call for the receipt finder
+    the step waiting on the person when this run's verdict says so (status
+    pending): the owner, on 476bbd5d8, the output is the completed-state
+    JSON, and an ask's verdict is pending.  A saved "can run without the
+    user" flag no longer decides it (owner 2026-12-02, D3).  One call for the receipt finder
     above and the no-output gate in _advance_reuse_action, so the gate never
     refuses as "no output" a step the finder would commit on its send."""
     task = user_tasks.get(user_prompt)
@@ -6699,9 +6698,7 @@ def _reuse_output_send(user_prompt, action_id, group_chat):
     seen = seen if isinstance(seen, (set, frozenset)) else set()
     return user_output_receipt(
         user_prompt, action_id, group_chat, seen,
-        waits_on_person=(
-            _reuse_action_declares_user_pause(user_prompt, action_id)
-            or verdict_waits_on_person(_reuse_latest_verdict(group_chat))))
+        waits_on_person=verdict_waits_on_person(_reuse_latest_verdict(group_chat)))
 
 
 # Asks for the ONE thing the round never produced.  Deliberately names the
@@ -6749,6 +6746,32 @@ _REUSE_SYNTHESIS_ANSWER_SHAPE = (
     "Address your reply to @user, and send one JSON object whose answer key is "
     "message2userfinal " + _REUSE_SYNTHESIS_ANSWER_VALUE
 )
+
+
+def _reuse_answers_the_synthesis_steer(messages):
+    """Whether the newest message was written in answer to the synthesis steer,
+    i.e. is the turn's reply and not the agent's thinking.
+
+    Walks back to the newest STEERING-seat message (_REUSE_STEER_INITIATOR_NAMES)
+    and asks whether it carries _REUSE_SYNTHESIS_ANSWER_VALUE, the clause both
+    synthesis steers end with (also after .format(unrun=...)): keyed on what the
+    steer says, never on the reply's wording.  The verifier is stepped past: its
+    verdict does not change what the Assistant was asked to write.  A newer
+    steering-seat message without the marker (the next action's dispatch)
+    means the text after it is work again.
+
+    Live 2026-12-01, request bf716210: the Assistant answered the INCOMPLETE
+    steer in plain prose after the StatusVerifier had spoken; that prose went
+    out as a thinking bubble at 12:27:12 and [SYNTHESIS] delivered the same
+    words as the reply at 12:27:53.  Fails open to False (the text is then
+    shown as thinking, as before)."""
+    try:
+        for m in reversed(list(messages or [])[:-1]):
+            if isinstance(m, dict) and str(m.get('name') or '') in _REUSE_STEER_INITIATOR_NAMES:
+                return _REUSE_SYNTHESIS_ANSWER_VALUE in str(m.get('content') or '')
+    except Exception:
+        return False
+    return False
 # "only key" until 19836e605's review: it contradicted the reply schema,
 # which now also offers `media`.  "answer key" leaves room for it.
 #
@@ -7182,13 +7205,12 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                 if _state == ActionState.GAVE_UP:
                     _unfinished.append(
                         f"action {_at} gave up without a verified result")
-                elif (_state in ACTION_STATES_AWAITING_USER
-                        or _reuse_action_declares_user_pause(user_prompt, _at)):
+                elif _state in ACTION_STATES_AWAITING_USER:
                     # A PAUSE FOR THE USER, not a failure.  A REUSE turn may
                     # end mid-recipe on purpose: the REUSE-NODRIVER break stops
-                    # at an action the recipe marks non-autonomous, and the
-                    # pointer carries over to the user's next /chat turn; the
-                    # waiting states say the same thing explicitly.  That
+                    # at an action whose question went out, the exit hold puts
+                    # it in a waiting state, and the pointer carries over to
+                    # the user's next /chat turn.  That
                     # turn's tail is the agent's QUESTION to the user, and it
                     # must reach them.  Measured on 784a8143c (review probe):
                     # action 1 of 4 non-autonomous, the Assistant asking "Please
@@ -8479,8 +8501,8 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                     # its first sub-step made the model ask again before
                     # anyone could answer (rv_hartos_2575_8ddf's probe; live
                     # 2026-11-16, the name asked 8 times in one turn).  Only a
-                    # step that waits holds (_reuse_note_ask_and_wait: flag
-                    # 'no', a question recorded); one that does not wait keeps
+                    # step that waits holds (_reuse_note_ask_and_wait: a
+                    # question this run recorded); one that does not wait keeps
                     # steering and re-prompting as its action says.  Only a
                     # question that was SENT holds, the same rule as
                     # SUBTASK-HOLD (_reuse_hold_substeps_for_the_reply).
@@ -8714,23 +8736,11 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                         f"Cannot access recipe for current action {user_tasks[user_prompt].current_action}")
                     continue
 
-                # Canonical reader (:3214), not a raw subscript.  A recipe
-                # action that omits `can_perform_without_user_input` raised
-                # KeyError here, and the blanket except below swallowed it as
-                # "WE have some indexx error here: 'can_perform_without_user_
-                # input'" — 20 times in ONE live turn (agent 74769894436,
-                # 2026-09-07 00:12).  The cost is not the log line: the raise
-                # happens BEFORE initiate_chat, so the "complete this task
-                # independently" steering never reaches the group for that
-                # round, and the action cannot advance on its own.  Every
-                # sibling read of this field is already guarded (:2650, :2808)
-                # or goes through the helper (:3719); this was the one site
-                # left, and the helper's docstring already fixes the semantics
-                # for an absent field ("-> False, so an unknown action is
-                # never auto-advanced").
+                # The step has not asked the person this run, so it runs on
+                # its own (_reuse_runs_alone: the coin rule, owner 2026-12-02).
                 if _reuse_runs_alone(
                         user_prompt, user_tasks[user_prompt].current_action, group_chat):
-                    current_app.logger.info('GOT can_perform_without_user_input as true')
+                    current_app.logger.info('step has asked nobody this run: nudging it on')
                     message = _REUSE_AUTONOMY_NUDGE
                     # chat_instructor, not helper — same reason as the
                     # StatusVerifier injection above: instructions must enter
@@ -8850,17 +8860,17 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
 
                 # NOTHING CAN DRIVE THIS ACTION — end the turn, don't re-loop.
                 # Falling through here re-enters the loop with the conversation
-                # unchanged.  For an AUTONOMOUS action that is fine: the next
-                # pass calls initiate_chat above and the group really moves.
-                # For a NON-autonomous one that call is gated off, and so is
+                # unchanged.  For a step that has not asked the person
+                # (_reuse_runs_alone) that is fine: the next pass calls
+                # initiate_chat above and the group really moves.  For one
+                # that asked, that call is gated off, and so is
                 # every advance path (completion / breakdown / under-report all
                 # test the same predicate), so the next pass is byte-identical
                 # to this one and the loop spins at CPU speed until the round
                 # cap stops it.
                 #
                 # Measured live 2026-09-09 (agent 33323830039, action 2 of 4,
-                # 'cd C:\\Users\\sathi\\Documents', can_perform_without_user_input
-                # = 'no'): all 13 `inside reuse while1` passes inside ONE 10 ms
+                # 'cd C:\\Users\\sathi\\Documents', then saved 'no'): all 13 `inside reuse while1` passes inside ONE 10 ms
                 # window 07:27:31,833 -> ,843, 2 outbound LLM calls in the whole
                 # phase, allowance gone, `[REUSE-ROUNDS] ... used its 12 rounds`.
                 # Every other branch's log marker is absent from that window,
@@ -8877,8 +8887,8 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                         user_prompt, user_tasks[user_prompt].current_action, group_chat):
                     current_app.logger.warning(
                         f"[REUSE-NODRIVER] action "
-                        f"{user_tasks[user_prompt].current_action} is not "
-                        f"autonomous and the last message is addressed to no "
+                        f"{user_tasks[user_prompt].current_action} asked the "
+                        f"person and the last message is addressed to no "
                         f"one — nothing would change on the next pass, so "
                         f"ending the turn instead of spinning")
                     # The hold for an ask-only step whose question went out
@@ -8890,8 +8900,6 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                 current_app.logger.info(f'@user in last message')
                 break
 
-        # if individual_recipe[currentaction_id-1]['can_perform_without_user_input'] == 'yes':
-        #     return assistant
         # An ask-only step whose question went out this turn holds for the
         # person here, where every break lands (#161; the loop's two returns
         # take the same hook).
@@ -8952,9 +8960,11 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # refused).  When nothing of this turn passes, this turn's own prose
         # the rules refused (_reuse_turn_refused_prose), never raw verdict
         # JSON or the steer.  With no seed recorded for this request the walk
-        # reads the whole log as before.  When this turn wrote no prose, the
-        # text of its newest send that reached the person
-        # (_reuse_turn_delivered_send): the turn did reach them.  When it
+        # reads the whole log as before.  When this turn wrote no prose, its
+        # newest send that reached the person (_reuse_turn_delivered_send),
+        # as _reuse_send_reply_text replies with it: the words of the
+        # message that made it when the send carried only a piece of them,
+        # else the send's text (rv_96a5 F4): the turn did reach them.  When it
         # reached them with nothing at all, the reply is the one honest
         # failed-turn sentence (core.agent_tools.user_facing_error, which
         # is_user_facing_error recognises downstream), never the tail: live on build 69
@@ -8990,11 +9000,13 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                 _why = "this turn's own words the answer rules refused"
                 # Words riding a tool call are the model's note to its tool
                 # (_reuse_message_is_user_answer).  When this turn's send
-                # reached the person, that send is the reply (the branch
-                # below), not the note.  Live 2026-11-18 17:53 IST, speech
-                # agent 1794540972213 on the local 4B: "Arun!" reached the
-                # child, then the child read "I see the child responded with
-                # \"Aaa!\" ... Let me save the child's response:", the words
+                # reached the person, the branch below replies with it, not
+                # with the note: the send's text, or the words of the message
+                # that made it when the send carried only a piece of them
+                # (_reuse_send_reply_text, rv_96a5 F4).  Live 2026-11-18
+                # 17:53 IST, speech agent 1794540972213 on the local 4B:
+                # "Arun!" reached the child, then the child read "I see the
+                # child responded with \"Aaa!\" ... Let me save the child's response:", the words
                 # on the save call.  A lesson written into a save call in a
                 # turn that sent nothing is still delivered (p3c in
                 # tests/unit/test_a_reply_is_never_a_seats_own_note.py).
@@ -9451,9 +9463,11 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # Whose turn this is comes from the turn's OWN id, as for every
             # read below: a person's request landing on the session rewrites
             # request_id_list, which hid the daemon turn here and let it fall
-            # through to GAVE_UP (rv_a146's review of 63d681956).
+            # through to GAVE_UP (rv_a146's review of 63d681956).  A goal's
+            # turn carrying its card's answer for this step is a reply turn
+            # (B2b): its answered question is not handed on again.
             _turn_request_id = _reuse_turn_request_id(user_prompt)
-            _turn_is_a_persons = _reuse_request_is_a_person(_turn_request_id)
+            _turn_is_a_persons = _reuse_turn_carries_a_reply(user_prompt, current_action_id)
             if (not _turn_is_a_persons
                     and str(_turn_request_id or '').startswith('daemon_')):
                 _asked = window_question(
@@ -9500,11 +9514,11 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # line is written the receipt finder still takes the save made
             # before an answer.  The parent did the same; rv_a146 finding 1,
             # pinned in the words test, open for the owner.
-            # One read of "this turn is a person's" (made above, before the
-            # daemon hand-off) for the hand-off, the ask-step hold, this hold,
-            # the text-rule exemption and the id the ask is recorded under
-            # (rv_a146 finding 3: the hold read the turn's id and the other
-            # three the session's latest).
+            # One read of "this turn may carry the person's reply" (made
+            # above, before the daemon hand-off) for the hand-off, the
+            # ask-step hold, this hold, the text-rule exemption and the id
+            # the ask is recorded under (rv_a146 finding 3: the hold read the
+            # turn's id and the other three the session's latest).
             _banked_tool = _reuse_action_declares_tool(user_prompt, current_action_id)
             _names_tool = _banked_tool or _reuse_action_declares_tool(
                 user_prompt, current_action_id, _gc)
@@ -9532,25 +9546,36 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # output, and it gave up after three "no output" steers on a
             # person's turn (rv_8693's probe, hartos-17, 2026-11-24; the
             # 11-21 speech agent banked every step of flow 0 with recipe: []).
-            _named_beside_send = not _reuse_names_only_the_ask_tool(
-                _reuse_step_referenced_tools(user_prompt, current_action_id, _gc))
+            _referenced = _reuse_step_referenced_tools(user_prompt, current_action_id, _gc)
+            _named_beside_send = not _reuse_names_only_the_ask_tool(_referenced)
             _tool_step_asked = ((_names_tool or _named_beside_send) and not _ask_step
                                 and _reuse_asked_this_run(user_prompt, current_action_id, _gc))
-            # The text rule's exemption stays the words-only one: a banked
-            # tool step was never a text step, on any turn (rv_2da7 F1).
+            # A step that asked, with nothing banked (_words_asked), is under
+            # the text rule on a turn nobody can answer (rv_2da7 F1).  A
+            # banked step whose words name its tool stays exempt on any turn.
             _words_asked = _tool_step_asked and not _banked_tool
             _owes_after_reply = _tool_step_asked and _turn_is_a_persons
-            # A step that names no save stays under the text rule (F2: a read
-            # owes the sentence it answers from) unless it holds for a
-            # person's reply; on a turn nobody can answer it is judged as on
-            # the parent.
-            _text_rule = ((not _names_tool and not _owes_after_reply)
+            # A step whose words name no tool is under the text rule whatever
+            # it banked: the tool check and the receipt finder read only its
+            # words (the 10-21 rule, lifecycle_hooks.action_own_text), so its
+            # banked tools give it no receipt.  Live 2026-12-02, news agent
+            # 358 step 3 banked the build run's calls, wrote nothing, and gave
+            # up with no steer.  A step that names no save stays under it too
+            # (F2: a read owes the sentence it answers from) unless it holds
+            # for a person's reply; on a turn nobody can answer it is judged
+            # as on the parent.
+            _text_rule = ((not (_names_tool and _referenced) and not _owes_after_reply)
                           or (_words_asked and not _turn_is_a_persons))
             _reply = (_reuse_reply_evidence(
                           user_prompt, current_action_id,
                           list(getattr(_gc, 'messages', None) or []))
                       if ((_ask_step or _owes_after_reply) and _open_ask is not None
-                          and _open_ask.get('via') in _REUSE_ASK_REACHED_THE_PERSON)
+                          and (_open_ask.get('via') in _REUSE_ASK_REACHED_THE_PERSON
+                               # A goal's question reached its person on the
+                               # goal's card, and this is that card's answer.
+                               or (_open_ask.get('via') == 'escalation'
+                                   and _reuse_turn_carries_a_reply(
+                                       user_prompt, current_action_id, card_only=True))))
                       else None)
             if _reply:
                 # A tool the step names through its service name ("crawl4ai:
@@ -9564,7 +9589,7 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                     _gc,
                     action_own_text(user_tasks[user_prompt].get_action(
                         current_action_id - 1)),
-                    _reuse_step_referenced_tools(user_prompt, current_action_id, _gc),
+                    _referenced,
                     _reply.get('calls_before'),
                     steers_spent=_reuse_steers_spent(user_prompt, current_action_id))
             else:
@@ -9736,6 +9761,8 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
         # instead of giving up (#161): the live walk of 2026-10-30 recorded
         # GAVE_UP here and asked the person again.  On a person's turn only
         # (Critical 2), by the turn's own id as the receipt finder reads it.
+        # Not a goal's card-answer turn (B2b): held here, its ask stays open
+        # and every tick would offer the answer again, unbounded; it gives up.
         if (_reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
                 and _reuse_ask_only_step(user_prompt, current_action_id, _gc)
                 and ledger_open_ask(user_prompt, current_action_id,
@@ -9839,6 +9866,22 @@ def _reuse_request_is_a_person(request_id):
     .is_a_persons_request, which the camera and screen tools read too."""
     from core.agent_tools import is_a_persons_request
     return is_a_persons_request(request_id)
+
+
+def _reuse_turn_carries_a_reply(user_prompt, action_id, card_only=False):
+    """Whether this turn may carry the person's reply to ``action_id``: a
+    person's own turn (by the turn's OWN id), or a goal's turn carrying their
+    card's answer for THIS step (_reuse_seed_message captured it under
+    CARD_ANSWER_KEY).  ``card_only``: the second alone.  The one read where
+    a reply may be a step's receipt (hartos-84 ruling 08:20Z, B2b: four
+    inline copies judged a goal's turn by its daemon id).  Any other goal
+    turn, or a later step of the same turn, reads as before."""
+    pending = _reuse_pending_reply.get(user_prompt) or {}
+    from_a_card = (pending.get('action_id') == action_id
+                   and str(pending.get('request_id') or '').startswith(CARD_ANSWER_KEY))
+    if card_only or from_a_card:
+        return from_a_card
+    return _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
 
 
 def _reuse_session_ledger(user_prompt):
@@ -10079,19 +10122,27 @@ def _reuse_names_only_the_ask_tool(referenced):
     return not (set(referenced or ()) - _REUSE_ASK_TOOLS)
 
 
-def _reuse_ask_only_step(user_prompt, action_id, group_chat):
+def _reuse_ask_only_step(user_prompt, action_id, group_chat, returned_text=None):
     """A step that waits for the person and whose words name no tool other
     than send_message_to_user: the one shape whose ask is its own delivery
-    and whose completion a reply may supply (#161).  A 'no' step naming any
+    and whose completion a reply may supply (#161).  A step naming any
     other tool keeps needing that tool's receipt.
 
-    It waits when its banked flag says 'no', or when THIS run asked the
-    person: an ask recorded for it is still open, or its window holds a send
-    that asks (lifecycle_hooks.send_is_ask, which also reads this run's
-    verdict).  The owner on 476bbd5d8: a question is never the step done.
-    A 'pending' verdict with no send is not an ask: that is the
-    under-report the escape in get_agent_response exists for.  The banked flag
-    stays as it is; the next run decides again.
+    It waits when THIS run asked the person: an ask recorded for it is
+    still open, or its window holds a send that asks
+    (lifecycle_hooks.send_is_ask, which also reads this run's verdict), or
+    its written answer reached the person as the ask.  A written answer is
+    the ask on this run's 'pending' verdict (the verifier says the step
+    waits; owner 2026-12-01, "it's the verifiers job"), or when the turn
+    returns it (``returned_text``) for a step whose words name the send tool:
+    a delivery that declares nothing is an ask, as send_is_ask reads an
+    undeclared send (#161 High 3).  The owner on 476bbd5d8: a question is
+    never the step done.  A saved "can run without the user" flag no longer
+    decides it (owner 2026-12-02, D3: the two are one coin); this run's
+    verdict and returned text took the place the flag held before
+    _reuse_ask_index's written_counts rule (rv_d3wa, option A-prime).  The
+    drive (_reuse_runs_alone) still reads sends only: for a prose step
+    'pending' also means "not done yet" (review of 31ec05d14).
 
     A tool the step's words name only through its service name ("crawl4ai:
     fetch ...", lifecycle_hooks.service_named_functions) leaves it an ask
@@ -10111,8 +10162,14 @@ def _reuse_ask_only_step(user_prompt, action_id, group_chat):
             pass
     if not _reuse_names_only_the_ask_tool(referenced):
         return False
-    return bool(_reuse_action_declares_user_pause(user_prompt, action_id)
-                or _reuse_asked_this_run(user_prompt, action_id, group_chat))
+    if _reuse_asked_this_run(user_prompt, action_id, group_chat):
+        return True
+    messages = list(getattr(group_chat, 'messages', None) or [])
+    dispatch_index = _reuse_latest_dispatch_index(messages, action_id)
+    written_counts = (_reuse_verdict_is_pending(group_chat)
+                      or (returned_text is not None and SEND_TOOL in referenced))
+    return bool(written_counts and dispatch_index is not None and _reuse_ask_index(
+        group_chat, messages, dispatch_index, True, returned_text=returned_text))
 
 
 def _reuse_asked_this_run(user_prompt, action_id, group_chat):
@@ -10127,15 +10184,17 @@ def _reuse_asked_this_run(user_prompt, action_id, group_chat):
 
 
 def _reuse_runs_alone(user_prompt, action_id, group_chat):
-    """The step runs without the person THIS run: banked autonomous ('yes')
-    and its window holds no question that reached them.  hartos-00's review
-    of 7043d635e (critical): a 'yes' step that asked kept its banked
-    autonomy, so every round posted "You should complete this task
-    independently", the under-report escape was only refused, and the hold
-    was never reached (13 steers for a model that asks once; a model that
+    """The step runs without the person THIS run: its window holds no
+    question that reached them.  Owner 2026-12-02 (D3): running alone and
+    asking the person are two sides of one coin, so a saved "can run without
+    the user" flag no longer decides it; it disagreed with what the build
+    run did in 63 of 637 saved steps.  hartos-00's review of 7043d635e
+    (critical): a step that asked kept being driven, so every round posted
+    the nudge, the under-report escape was only refused, and the hold was
+    never reached (13 steers for a model that asks once; a model that
     re-sends when nudged sent the person the same question 25 times).  A
-    step that asked is driven as a 'no' step is: no nudge, no escape, and
-    the no-driver break ends the turn, where the exit hook holds it.
+    step that asked gets no nudge and no escape, and the no-driver break
+    ends the turn, where the exit hook holds it.
 
     "Asked" is the send's own declaration in THIS turn's window
     (lifecycle_hooks.window_asked from the latest dispatch), never this
@@ -10145,8 +10204,6 @@ def _reuse_runs_alone(user_prompt, action_id, group_chat):
     line ("One moment, I am reading item 2") the step's question, so the
     step lost its nudge and its tool never ran.  The under-report escape
     keeps its own verdict-aware ask check (_reuse_window_holds_an_ask)."""
-    if not _reuse_action_is_autonomous(user_prompt, action_id):
-        return False
     messages = list(getattr(group_chat, 'messages', None) or [])
     dispatch_index = _reuse_latest_dispatch_index(messages, action_id)
     return dispatch_index is None or not window_asked(
@@ -10157,18 +10214,16 @@ def _reuse_runs_alone(user_prompt, action_id, group_chat):
 
 def _reuse_window_holds_an_ask(user_prompt, action_id, group_chat):
     """This step's dispatch window holds a send that reached the person as
-    its ask (_reuse_ask_index: any send for a step flagged 'no', a send that
-    asks for any other)."""
+    its ask (_reuse_ask_index: a send that asks)."""
     messages = list(getattr(group_chat, 'messages', None) or [])
     dispatch_index = _reuse_latest_dispatch_index(messages, action_id)
     return dispatch_index is not None and _reuse_ask_index(
-        group_chat, messages, dispatch_index, written_counts=False,
-        step_waits=_reuse_action_declares_user_pause(user_prompt, action_id)) is not None
+        group_chat, messages, dispatch_index, written_counts=False) is not None
 
 
 def _reuse_step_names_the_ask_tool(user_prompt, action_id, group_chat):
     """The step's own words name send_message_to_user: it declared an ask, so
-    a question the model WROTE instead of sending is still its ask.  A 'no'
+    a question the model WROTE instead of sending is still its ask.  A
     step naming no tool ("Respond to user") is an output step: its written
     answer is its output, not a question, outside a pending verdict
     (hartos-f9's review of b9edfd90a, Critical 1 and High 3)."""
@@ -10225,14 +10280,14 @@ def _reuse_send_text(messages, call_id):
 
 
 def _reuse_ask_index(group_chat, messages, dispatch_index, written_counts,
-                     returned_text=None, step_waits=True):
+                     returned_text=None):
     """The question the person got after this step's dispatch, as
     (index, via, question), or None.
 
-    'send': the latest non-failed send_message_to_user receipt (the question
-    is the call's message); for a step not flagged 'no' (``step_waits``
-    False) only a send that asks (lifecycle_hooks.send_is_ask), since its
-    declared deliveries are its output.  Else, only when ``written_counts`` (a pending
+    'send': the latest non-failed send_message_to_user receipt that asks
+    (lifecycle_hooks.send_is_ask, with this run's verdict; the question is
+    the call's message), since a step's declared deliveries are its output
+    whatever was saved for it (owner 2026-12-02, D3).  Else, only when ``written_counts`` (a pending
     verdict, or a step whose words name the send tool): 'reply' when this
     exit returns text to the person (``returned_text``, the last message),
     else 'written', the step's written answer.  None when nothing reached the
@@ -10242,7 +10297,7 @@ def _reuse_ask_index(group_chat, messages, dispatch_index, written_counts,
     (_REUSE_ASK_REACHED_THE_PERSON)."""
     from core.constants import tool_reply_failed
     call_fn = _reuse_call_id_to_tool_name([messages])
-    verdict = None if step_waits else _reuse_latest_verdict(group_chat)
+    verdict = _reuse_latest_verdict(group_chat)
     for idx in range(len(messages) - 1, dispatch_index, -1):
         m = messages[idx] or {}
         if m.get('role') != 'tool':
@@ -10255,7 +10310,7 @@ def _reuse_ask_index(group_chat, messages, dispatch_index, written_counts,
             body = str(result.get('content') or m.get('content') or '')
             if (call_fn.get(call_id) == SEND_TOOL
                     and send_delivered(body)
-                    and (step_waits or send_is_ask(messages, call_id, verdict))):
+                    and send_is_ask(messages, call_id, verdict)):
                 return idx, 'send', _reuse_send_text(messages, call_id)
     if not written_counts:
         return None
@@ -10317,21 +10372,18 @@ def _reuse_reply_receipt(user_prompt, action_id, group_chat, action_text,
 
 def _reuse_record_ask_in_window(user_prompt, action_id, group_chat, messages,
                                 dispatch_index, written_counts, returned_text=None,
-                                request_id=None, asks_only=False):
+                                request_id=None):
     """True when this step's dispatch window holds the question the person
     got (_reuse_ask_index), recording it as the step's ask with how it
     reached them and its text; a no-op while one is already open, so the
     oldest ask stays the one a reply answers.  ``request_id``: the asking
     turn's own id when the caller holds it (the fabrication gate and the
     receipt finder, _reuse_turn_request_id); without it the session's latest
-    id, as before.  ``asks_only``: only a send that asks is the ask, also
-    for a step banked 'no' (the completion receipt's hold, #295 F7)."""
+    id, as before."""
     if dispatch_index is None:
         return False
     found = _reuse_ask_index(group_chat, messages, dispatch_index, written_counts,
-                             returned_text=returned_text,
-                             step_waits=(False if asks_only else
-                                         _reuse_action_declares_user_pause(user_prompt, action_id)))
+                             returned_text=returned_text)
     if found is None:
         return False
     ask_idx, via, question = found
@@ -10393,7 +10445,7 @@ def _reuse_wait_for_the_person(user_prompt, action_id, reason):
         asked_in=request_id_list.get(user_prompt))
     current_app.logger.info(
         f"[REUSE-WAIT] action {action_id} holds for the person's reply "
-        f"({reason}); ledger block {'taken' if held else 'already held or refused'}")
+        f"({reason}); wait {'taken' if held else 'already held or refused'}")
     return held
 
 
@@ -10451,7 +10503,7 @@ def _reuse_park_for_its_person(user_prompt, action_id, question, request_id,
 
 
 def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=None,
-                             answered=None, asks_only=False):
+                             answered=None):
     """At a hold or a turn exit on a PERSON's turn: record the ask this
     step's window delivered, if any, and take the canonical wait when an ask
     is open.  The written answer counts as the ask on a pending verdict, or
@@ -10500,7 +10552,8 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
             return False
         if is_terminal_state(get_action_state(user_prompt, action_id)):
             return False
-        if not _reuse_ask_only_step(user_prompt, action_id, group_chat):
+        if not _reuse_ask_only_step(user_prompt, action_id, group_chat,
+                                    returned_text=returned_text):
             return False
         if answered is not None:
             record_user_answer(user_prompt, action_id, answered.get('reply'),
@@ -10511,8 +10564,7 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
         _reuse_record_ask_in_window(
             user_prompt, action_id, group_chat, messages,
             _reuse_latest_dispatch_index(messages, action_id), written_counts,
-            returned_text=returned_text, request_id=turn_request_id,
-            asks_only=asks_only)
+            returned_text=returned_text, request_id=turn_request_id)
         if ledger_open_ask(user_prompt, action_id,
                            _reuse_action_flow(user_prompt, action_id)):
             return _reuse_wait_for_the_person(user_prompt, action_id,
@@ -10525,8 +10577,7 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
         return False
 
 
-def _reuse_hold_substeps_for_the_reply(user_prompt, action_id, group_chat,
-                                       asks_only=False):
+def _reuse_hold_substeps_for_the_reply(user_prompt, action_id, group_chat):
     """The one rule for both sub-step holds (SUBTASK-HOLD in _advance_or_steer,
     BREAKDOWN in the loop): True when this step's question reached the person
     by a send in its window and is not the one this turn's reply answers,
@@ -10541,27 +10592,22 @@ def _reuse_hold_substeps_for_the_reply(user_prompt, action_id, group_chat,
     reply asks again and holds (S2b: a sub-step's own question, "How old is
     she?", waits for its answer instead of the next sub-step running at once).
 
-    ``asks_only`` (the completion receipt's hold, M2 of #295 F7, alone): only
-    a send that ASKS counts (send_is_ask), also for a step banked 'no', whose
-    sub-step holds count any send as before; and the ask recorded is that
-    same send, never a later statement.  A 'no' step that only praises the
-    reply ("Lovely, Zoey!", expects_reply false) completes on the reply
-    (rv_f6's reading of f914a0f61)."""
+    Only a send that ASKS counts (send_is_ask), whatever was saved for the
+    step, and the ask recorded is that same send, never a later statement:
+    a step that only praises the reply ("Lovely, Zoey!", expects_reply
+    false) completes on the reply (rv_f6's reading of f914a0f61; owner
+    2026-12-02, D3)."""
     messages = list(getattr(group_chat, 'messages', None) or [])
     dispatch_index = _reuse_latest_dispatch_index(messages, action_id)
     if dispatch_index is None:
         return False
-    sent = _reuse_ask_index(
-        group_chat, messages, dispatch_index, False,
-        step_waits=(False if asks_only else
-                    _reuse_action_declares_user_pause(user_prompt, action_id)))
+    sent = _reuse_ask_index(group_chat, messages, dispatch_index, False)
     if sent is None:
         return False
     reply = _reuse_reply_evidence(user_prompt, action_id, messages)
     if reply is not None and sent[0] <= reply['message_index']:
         return False
-    return _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, answered=reply,
-                                    asks_only=asks_only)
+    return _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, answered=reply)
 
 
 def _reuse_hold_ask_at_turn_exit(user_prompt, group_chat, returned_text=None):
@@ -10621,6 +10667,17 @@ def _reuse_held_step_gate(user_prompt, request_id, resume=True):
         return None
     if not _reuse_request_is_a_person(request_id):
         if str(request_id or '').startswith('daemon_'):
+            # Its person answered on the goal's card (B2b): the seed takes
+            # the answer as their reply, so the step resumes as on theirs.
+            if escalation_answer_for(user_prompt, action_id,
+                                     _reuse_action_flow(user_prompt, action_id),
+                                     request_id):
+                if resume and not resume_from_user_input(
+                        user_prompt, action_id, 'the person answered on the card'):
+                    current_app.logger.error(
+                        f"[REUSE-WAIT] action {action_id} is held for its person's "
+                        f"card answer but the ledger refused to resume it")
+                return None
             current_app.logger.info(
                 f"[REUSE-WAIT] action {action_id} still waits for the person; "
                 f"background request {request_id!r} neither runs nor re-asks it")
@@ -10703,9 +10760,11 @@ def _reuse_agent_hears_phones(user_prompt):
     stored goal tags and its own goal text; tool loading never reads that
     word list, design 1125 v3 N1) and the phonetic model is loaded.  It also
     tells the phonetic tool whether to work out phones for this person at all
-    (want_phones): their own latest turn decides.  When the model is not
-    loaded, model setup is asked for it and the turn goes on without them.
-    Never raises: phones are a hint."""
+    (want_phones): their own latest turn decides.  The same mark keeps which
+    agent the turn was with, the person's current agent both hearing routes
+    read (phonetic_tool.current_agent; S0, identity design 12-03).  When the
+    model is not loaded, model setup is asked for it and the turn goes on
+    without them.  Never raises: phones are a hint."""
     try:
         with open(helper_fun.safe_prompt_path(str(user_prompt).rsplit('_', 1)[-1]),
                   'r', encoding='utf-8') as f:
@@ -10716,7 +10775,8 @@ def _reuse_agent_hears_phones(user_prompt):
         from integrations.service_tools import phonetic_tool
         need = isinstance(agent, dict) and phonetic_tool.needs_phones(
             agent.get('goal_tags'), agent.get('goal'))
-        phonetic_tool.want_phones(str(user_prompt).rsplit('_', 1)[0], need)
+        phonetic_tool.want_phones(str(user_prompt).rsplit('_', 1)[0], need,
+                                  str(user_prompt).rsplit('_', 1)[-1])
         return need and phonetic_tool.ready()
     except Exception:
         current_app.logger.warning(
@@ -10812,19 +10872,24 @@ def _reuse_seed_message(user_prompt, message):
         # to), and capture the words with their request id for the receipt
         # finder; the verifier's verdict decides whether they closed the step.  Any other turn seeds
         # byte-for-byte as before.  The open ask is the record, whether the
-        # step is flagged 'no' or its run asked (_reuse_ask_only_step).
+        # step's run asked (_reuse_ask_only_step; D3: nothing saved decides it).
         _rid = str(request_id_list.get(user_prompt) or '')
         _flow = _reuse_action_flow(user_prompt, current_action_id)
         _ask = ledger_open_ask(user_prompt, current_action_id, _flow)
-        if (_ask and str(_ask.get('request_id') or '') != _rid
-                and _reuse_request_is_a_person(_rid)):
+        # A goal's turn after its person answered on the goal's card (B2b):
+        # the card's answer is their words, under the card's request.
+        _card = (escalation_answer_for(user_prompt, current_action_id, _flow, _rid)
+                 if _ask and _ask.get('via') == 'escalation' else None)
+        _said = _card['answer'] if _card else message
+        if _card or (_ask and str(_ask.get('request_id') or '') != _rid
+                     and _reuse_request_is_a_person(_rid)):
             # The question itself, from the END of the send (asked_part):
             # an older record has no 'asked' and its question is the head.
             _question = str(_ask.get('asked')
                             or asked_part(_ask.get('question')) or '').strip()
             words = (f"{_REUSE_REPLY_PREFACE}"
                      f"{_REUSE_REPLY_QUESTION.format(question=_question[:500]) if _question else ''}"
-                     f"{message}")
+                     f"{_said}")
         # What this person's camera showed in the last five minutes rides
         # with their words, so a turn sees the child turn away or leave
         # without the model having to think of calling the camera tool
@@ -10867,13 +10932,14 @@ def _reuse_seed_message(user_prompt, message):
                     f"made before this reply could not be read; every tool the "
                     f"step names is owed a result after it", exc_info=True)
                 _calls_before = None
+            _reply_rid = _card['request_id'] if _card else _rid
             _reuse_pending_reply[user_prompt] = {
-                'action_id': current_action_id, 'request_id': _rid,
-                'reply': message, 'seed_text': seeded, 'flow': _flow,
+                'action_id': current_action_id, 'request_id': _reply_rid,
+                'reply': _said, 'seed_text': seeded, 'flow': _flow,
                 'calls_before': _calls_before}
             current_app.logger.info(
                 f"[REUSE-SEED] action {current_action_id} has an open ask; this "
-                f"turn's words are the person's reply (request {_rid})")
+                f"turn's words are the person's reply (request {_reply_rid})")
         current_app.logger.info(
             f"[REUSE-SEED] seeded action {current_action_id} "
             f"(+{len(seeded) - len(message)} chars)")
@@ -10915,6 +10981,33 @@ def _step_without_values(step):
         if isinstance(args, dict):
             names = ', '.join(str(k) for k in args)
     return dict(step, steps=f'{tool}({names})')
+
+
+#: What a saved action holds besides its plan: its steps and the notes the
+#: build kept about them.  The Actions list every REUSE seat is shown leaves
+#: these out (_action_plan).
+_ACTION_STEP_KEYS = ('recipe', 'metadata')
+
+
+def _action_plan(action):
+    """A copy of a saved action as the Actions list shows it: its plan (id,
+    title, persona, whether it runs without the person, what it depends on,
+    its schedule and fallback), without its steps or their notes.  Any value
+    that is not a dict is returned as it is; the action itself is never
+    changed.
+
+    Owner 2026-12-01 (D6): the system prompt is never trimmed, and the KV
+    cache is respected.  Live the same day (agent 355, request bf716210,
+    llm_outbound.jsonl) the Assistant's system prompt was about 51,500
+    characters, because this list carried every action WITH its steps (flow
+    9: nine actions, 438 to 8,701 characters each); the wire cut 28,415 out
+    of its middle, rules 8-16 with it, and the cut differed call to call.
+    The steps are not lost: the current action's ride in the step message
+    (_build_reuse_action_message) and every action's in the recipe section.
+    The list is now the same bytes whatever the steps hold."""
+    if not isinstance(action, dict):
+        return action
+    return {k: v for k, v in action.items() if k not in _ACTION_STEP_KEYS}
 
 
 def _saved_action_without_values(action):
@@ -10981,7 +11074,15 @@ def _build_reuse_action_message(user_prompt, action_id, user_words=None):
         head = f"{head}\n\n{user_words}"
     # The separator the wire trim reads: everything before it stays whole.
     from core.constants import ACTION_STEPS_SEPARATOR
-    return f"{head}{ACTION_STEPS_SEPARATOR}{steps}"
+    # What the actions this one depends on returned, between the head and
+    # the steps (results-in-order, stage 1): a finished action's result used
+    # to reach the next action only as an old chat turn, which the wire
+    # trim drops first.  Unchanged when it depends on nothing.
+    from hartos.helper_ledger import order_with_results, session_seats
+    return order_with_results(head, f"{ACTION_STEPS_SEPARATOR}{steps}",
+                              _reuse_session_ledger(user_prompt), recipe_actions,
+                              action_id, user_id=str(user_prompt).split('_', 1)[0],
+                              seats=session_seats(user_prompt))
 
 
 # A registry tool name as `attach_for_names` compares it.  MOVED to
@@ -11183,7 +11284,8 @@ def _merge_tool_answers(base, buffers):
         return list(base or [])
 
 
-def _recipe_section_for_action(system_message, individual_recipe, action_id):
+def _recipe_section_for_action(system_message, individual_recipe, action_id,
+                               actions_shown=None):
     """``system_message`` with the recipe block narrowed to ONE action.
 
     The reuse system prompt (built at L1310) interpolates the WHOLE recipe
@@ -11208,36 +11310,59 @@ def _recipe_section_for_action(system_message, individual_recipe, action_id):
     list of specific actions" -- which was TRUE of its context.
 
     Sending the dispatched action instead of all 24 is both smaller and
-    strictly more correct.  The action-title list (``role_actions``, a
-    separate interpolation) still carries the overall plan, so the model does
-    not lose sight of the sequence.
+    strictly more correct.
+
+    THE ACTIONS LIST is cut here too when ``actions_shown`` is passed (owner
+    12-02, D6: the system prompt's trims in one place).  ``actions_shown`` is
+    the whole list the prompt was built with (role_actions_shown, stashed on
+    the Assistant), and the ``<actionsStart>...<actionEnd>`` block shows the
+    plan up to the current action, actions 1..action_id, not the ones after.
+    #322, desktop 2026-12-02, speech agent 95568353503 flow 0: action 4 asks
+    the parent for child_name, home_language or known_words only if one is
+    missing; all three were in memory, and the 4B called
+    send_message_to_user anyway, greeting "Hello Zoey!" or asking "shall I
+    proceed": action 5's work done at action 4.  Five runs an arm: 0-1 of 5
+    right with the whole list, 3 of 5 with no list; the 1..N list itself is
+    proven on the running app.  It is cut from the whole list each time, so
+    it grows back as the ledger advances, and whether or not the recipe
+    block is cut (an empty recipe list, an action beyond it).  An entry
+    without an integer action_id is kept.  Without ``actions_shown`` the
+    Actions list is left alone.
 
     NOT the loader: 24 load attempts, 0 errors, indices 1..24, all files
     present and json.load()-clean.  ``individual_recipe`` is built whole at
-    L1189 and is INDEXED ELSEWHERE (e.g. L2682
-    ``individual_recipe[_known_aid - 1]['can_perform_without_user_input']``),
-    so this returns a NEW STRING and never mutates that list.
+    L1189 and may be indexed elsewhere, so this returns a NEW STRING and
+    never mutates that list.
 
     Returns ``system_message`` unchanged for an out-of-range or non-integer
     action_id, a missing recipe block, an empty recipe list, or any
     exception: this runs on every reuse turn and must not be able to kill
     one.
     """
-    OPEN, CLOSE = '<generalized_functionsStart>', '<generalized_functionsEnd>'
     try:
-        if not system_message or not individual_recipe:
+        if not system_message:
             return system_message
         if not isinstance(action_id, int) or isinstance(action_id, bool):
             return system_message
-        if not 1 <= action_id <= len(individual_recipe):
+        if action_id < 1:
             return system_message
-        i0 = system_message.find(OPEN)
-        i1 = system_message.find(CLOSE, i0 + 1) if i0 >= 0 else -1
-        if i0 < 0 or i1 <= i0:
-            return system_message
-        return (system_message[:i0 + len(OPEN)]
-                + str([individual_recipe[action_id - 1]])
-                + system_message[i1:])
+        cuts = []
+        if individual_recipe and action_id <= len(individual_recipe):
+            cuts.append(('<generalized_functionsStart>',
+                         '<generalized_functionsEnd>',
+                         [individual_recipe[action_id - 1]]))
+        if actions_shown:
+            cuts.append(('<actionsStart>', '<actionEnd>', [
+                a for a in actions_shown
+                if not (isinstance(a, dict) and isinstance(a.get('action_id'), int))
+                or a['action_id'] <= action_id]))
+        out = system_message
+        for OPEN, CLOSE, kept in cuts:
+            i0 = out.find(OPEN)
+            i1 = out.find(CLOSE, i0 + 1) if i0 >= 0 else -1
+            if i0 >= 0 and i1 > i0:
+                out = out[:i0 + len(OPEN)] + str(kept) + out[i1:]
+        return out
     except Exception:
         return system_message
 
@@ -11276,7 +11401,8 @@ def _narrow_assistant_to_current_action(user_prompt):
         narrowed = _recipe_section_for_action(
             assistant.system_message,
             getattr(assistant, '_hart_individual_recipe', None),
-            user_tasks[user_prompt].current_action)
+            user_tasks[user_prompt].current_action,
+            actions_shown=getattr(assistant, '_hart_actions_shown', None))
         if not narrowed or narrowed == assistant.system_message:
             return False
         was = len(assistant.system_message or '')
@@ -11803,7 +11929,7 @@ def chat_agent(user_id, text, prompt_id, file_id, request_id):
                                           user_message, role, user_id, prompt_id, request_id)
         # The greeting once per session, not again at the start of a later
         # reply (live 18:59:16 and 19:01:04, see _reuse_greet_once).
-        response = _reuse_greet_once(user_prompt, response)
+        response = _reuse_greet_once(user_prompt, response, turn=request_id)
         if isinstance(response, str) and response.strip():
             _reuse_spoke(user_prompt)
         llm_call_track[user_prompt]['count'] = 0

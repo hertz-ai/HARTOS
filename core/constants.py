@@ -119,7 +119,7 @@ LLAMA_SLOTS_DEFAULT: int = 1
 # room; the cost is a slightly shorter trimmed history, which autogen tolerates.
 WIRE_TRIM_SAFETY_MARGIN_TOKENS: int = 2816       # 256 base + ~2560 template-render reserve
 # Put where the wire trim elided the MIDDLE of a message (head and tail kept:
-# core.llm_outbound_logger._truncate_msg_content).
+# core.llm_outbound_logger.ContextFit.truncate_msg_content).
 WIRE_TRIM_MARKER: str = '\n...[truncated middle]...\n'
 # Where a REUSE dispatch turn's head (the action marker and the user's words)
 # ends and its recipe steps begin.  Written by
@@ -128,6 +128,12 @@ WIRE_TRIM_MARKER: str = '\n...[truncated middle]...\n'
 # 2026-09-27, liveprobe_reuse_1: a fixed half/half cut lost the middle of
 # the user's words).
 ACTION_STEPS_SEPARATOR: str = '\n follow these steps: '
+# The line that opens an order's results: what the actions it depends on
+# returned (hartos.helper_ledger.order_with_results), after a blank line,
+# behind the order's head and the person's words and before
+# ACTION_STEPS_SEPARATOR.  Read by shared_history._persons_words_in_step_line,
+# which ends the person's words there.
+ORDER_RESULTS_LABEL: str = 'Results of the actions this one uses:'
 # What the trace bank saves for an action that ran no tool
 # (create_recipe's banker).  It is a record for the file, not a step: REUSE
 # shows the model no step for it (reuse_recipe._saved_action_without_values).
@@ -141,7 +147,7 @@ NO_TOOL_STEP_RECORD: str = 'no-op: action completed without tool execution'
 # same literal as _REUSE_ACTION_MESSAGE_PREFIX (its extract-and-exec tests need
 # its constants literal; tests/unit/test_wire_trim_keeps_the_newest_order.py
 # pins the two equal).  Read by the wire trim to find the NEWEST order in a
-# user turn the ROLE-ORDER-GUARD merged from several (keep_head_cut).
+# user turn the ROLE-ORDER-GUARD merged from several (ContextFit.keep_head_cut).
 ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # The seats a person's words arrive from in a group chat: CREATE's user proxy
 # (create_recipe.create_agents, 'UserProxy') and REUSE's ('User').  In a native
@@ -150,6 +156,18 @@ ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # (core.llm_outbound_logger._task_turn) reads it with no hartos import
 # (74668cc85); hartos.lifecycle_hooks reads it from here.
 PERSON_SEATS: frozenset = frozenset({'UserProxy', 'User'})
+# The group chat's control seats, the same names in CREATE and REUSE: the seat
+# that steers the Assistant (its dispatches, re-steers and the "write the
+# answer now" steer) and the seat that judges it.  What either writes is
+# pipeline text, never the agent's words to the person and never its
+# thinking (2026-12-01, request bf716210: the StatusVerifier wrote the reply
+# JSON and it reached the person as a "Thinking" bubble).  REUSE's reply
+# filter reads the two parts (reuse_recipe._REUSE_STEER_INITIATOR_NAMES,
+# _REUSE_VERIFIER_SEATS); the thinking publisher
+# (create_recipe.publish_agent_thought) reads the whole.
+STEERING_SEATS: tuple = ('ChatInstructor',)
+VERIFIER_SEATS: tuple = ('StatusVerifier',)
+CONTROL_SEATS: frozenset = frozenset(STEERING_SEATS + VERIFIER_SEATS)
 # Seed injected at the wire when an outbound body carries no role='user'
 # turn.  llama-server's Qwen3 chat template raises a hard 500 "No user
 # query found in messages." whenever the messages array reaches it without
@@ -1490,27 +1508,36 @@ def search_refused_result(said) -> str:
         retry=RETRY_FINISH_WITHOUT)
 
 
-def empty_search_result(said=(), refused=False) -> str:
-    """What a web search with no result tells the agent: EMPTY_SEARCH_RESULT
-    (an engine searched and found nothing) with one line under it naming
-    what each engine answered (``said``, the engine's own words: "mojeek: a
-    bot-check page ..."), or, when ``refused`` (no engine gave a usable
-    answer), search_refused_result.  With nothing to name it is
-    EMPTY_SEARCH_RESULT itself, as before."""
+# What the search refusal names when no engine left a word (none was asked,
+# or none answered within its time).
+NO_ENGINE_SAID: str = "no engine reported an answer"
+
+
+def empty_search_result(said=()) -> str:
+    """What a web search that gave no usable row tells the agent: the
+    search refusal (search_refused_result) naming what each engine answered
+    (``said``, the engine's own words: "mojeek: a bot-check page ...").
+
+    Owner 2026-12-01 (D1): an empty search counts as a failure.  An engine
+    that searched and found nothing used to get EMPTY_SEARCH_RESULT ("search
+    again with different words"); but ddgs reports a blocked engine (HTTP
+    403/429/202) as "No results found.", so found-nothing cannot be told
+    from refused, and on the desktop (2026-11-29 11:25-11:27) the agent
+    searched three times and then answered without a result, the owner
+    never told the search was blocked.  Now every empty search is the one
+    refusal: do not search again now, tell the person, and the owner's fix."""
     said = [str(s).strip() for s in (said or ()) if str(s).strip()]
-    if not said:
-        return EMPTY_SEARCH_RESULT
-    if refused:
-        return search_refused_result(said)
-    return EMPTY_SEARCH_RESULT + "\n" + SEARCH_ENGINES_SAID + _search_said_line(said) + '.'
+    return search_refused_result(said or [NO_ENGINE_SAID])
 
 
 def is_empty_search_result(body) -> bool:
-    """Is ``body`` a web search's "no result" answer, and nothing more:
-    EMPTY_SEARCH_RESULT alone or with its one line of what the engines
-    answered, or the refused answer (search_refused_result) whole?  The
-    refused answer reads as an empty lookup, as the sentence before it did,
-    so the gates that read one go on as they did."""
+    """Is ``body`` a web search's "no result" answer, and nothing more: the
+    refused answer (search_refused_result) whole, or EMPTY_SEARCH_RESULT
+    alone or with its one line of what the engines answered?  The refused
+    answer reads as an empty lookup, as the sentence before it did, so the
+    gates that read one go on as they did.  EMPTY_SEARCH_RESULT is no longer
+    answered (empty_search_result, D1); it is still read, because old
+    conversations and banked steps carry it."""
     s = str(body if body is not None else '').strip()
     head, _, said = s.partition("\n" + SEARCH_ENGINES_SAID)
     if head.strip() == EMPTY_SEARCH_RESULT.strip() and '\n' not in said:
@@ -1692,13 +1719,14 @@ def tool_reply_is_step_work(content, tool=None) -> bool:
     return refusal_lets_step_finish(content, tool)
 
 
-# ── A recipe action's can_perform_without_user_input: the TWO questions ──
-# One rule each, here in core.constants so every reader can ask without
-# importing the pipeline (hartos.lifecycle_hooks pulls hartos.helper:
-# autogen + langchain, 7.35 s cold on the A2A card's first read, review of
-# cc1393825).  hartos.lifecycle_hooks re-exports both.  A missing value is
-# NEITHER autonomous NOR a request for the user.  Guarded, with a source
-# guard against private copies, by tests/unit/test_is_autonomous_is_one_rule.py.
+# ── The StatusVerifier's can_perform_without_user_input: the TWO questions ──
+# One rule each.  Read only of CREATE's verdict now: a saved recipe's copy of
+# the field decides nothing (owner 2026-12-02, D3: whether a step runs
+# without the person and whether it asks are two sides of one coin, so the
+# run's own ask decides, lifecycle_hooks.send_is_ask and ask_person).
+# hartos.lifecycle_hooks re-exports both.  A missing value is NEITHER
+# autonomous NOR a request for the user.  Guarded, with a source guard
+# against private copies, by tests/unit/test_is_autonomous_is_one_rule.py.
 
 def autonomy_needs_user(value) -> bool:
     """True when a ``can_perform_without_user_input`` value says the action
@@ -1706,8 +1734,7 @@ def autonomy_needs_user(value) -> bool:
     need user's likes and dislike"), so the rule is a leading 'no', not
     equality: 1 of the 15 explicit 'no' values in the banked recipes is
     'no - requires specific dish constraints, ...'.  A missing value is not
-    a 'no'.  One rule for every reader of the question (the verifier hook,
-    REUSE's declared-pause check, CREATE's should_continue_autonomously)."""
+    a 'no'.  One rule for every reader of the verdict's value."""
     return str(value or '').strip().lower().startswith('no')
 
 
@@ -1716,22 +1743,9 @@ def action_is_autonomous(value) -> bool:
     run without the user: an explicit 'yes', ignoring case and surrounding
     space.  Missing, None, 'no' and 'no - <reason>' are all False, so an
     action the recipe does not clearly mark is never auto-driven.  Not the
-    negation of autonomy_needs_user: a missing value is neither.
-
-    One rule for every reader (REUSE's session reader and both of its
-    state_transitions, CREATE's timer paths, the A2A agent card).  Those were
-    ten private ``== 'yes'`` compares, raw or strip().lower(); every value in
-    the banked recipes (census 2026-09-26: 'yes', 'no', missing, None,
-    'no - ...') gets the same answer from each."""
+    negation of autonomy_needs_user: a missing value is neither.  Read of
+    the verdict only (verdict_owes_person_nothing)."""
     return str(value or '').strip().lower() == 'yes'
-
-
-#: The one value the trace bank stamps on a banked action the person answered
-#: at creation (#160).  Reads as a pause to both rules above (a leading 'no').
-#: A constant, never the verifier's or the person's words: a recipe bundle
-#: leaves the node (CREATE's push_recipe, peer_reuse's export) and the owner's
-#: rule of 2026-10-17 is that CREATE shares templates, never a person's data.
-USER_ANSWERS_THIS_STEP = 'no - the person answers this step'
 
 
 # ── Where a chat reply came from: the THREE values a client badge reads ──
@@ -1866,11 +1880,11 @@ def tool_name_in(name, names) -> bool:
 # The agents the Assistant hands work to.  A message that tags one of them is
 # addressed to that agent, never to the person: routing, not an answer.
 # Lowercase, to be compared against lowercased text.  Read by the completion
-# gate's written-answer rule (lifecycle_hooks.is_written_answer).  The REUSE
-# loop (hartos.reuse_recipe._REUSE_AGENT_MENTIONS) and send_message_to_user
-# (core.agent_tools) carry the same five literally -- the REUSE module's
-# extract-and-exec tests need its constants literal -- and
-# tests/unit/test_written_answer_in_a_native_group_log.py pins the REUSE copy
+# gate's written-answer rule (lifecycle_hooks.is_written_answer) and by
+# send_message_to_user (core.agent_tools).  The REUSE loop
+# (hartos.reuse_recipe._REUSE_AGENT_MENTIONS) carries the same five literally
+# -- the REUSE module's extract-and-exec tests need its constants literal --
+# and tests/unit/test_written_answer_in_a_native_group_log.py pins that copy
 # equal to this one.
 AGENT_MENTIONS: tuple = ("@statusverifier", "@status verifier", "@verification",
                          "@helper", "@executor")

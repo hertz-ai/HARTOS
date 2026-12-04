@@ -367,6 +367,7 @@ class TestPhoneticTool:
                 return self
 
             def __call__(self, input_values):
+                seen.append(('input', input_values.dtype))
                 return types.SimpleNamespace(logits=torch.zeros(1, 4, 55))
 
         fake = types.ModuleType('transformers')
@@ -374,10 +375,14 @@ class TestPhoneticTool:
         fake.WavLMForCTC = _Model
         monkeypatch.setitem(sys.modules, 'transformers', fake)
 
-    def test_load_is_fp32_on_the_device_the_parent_left_visible(self, monkeypatch):
+    def test_load_is_fp16_on_the_gpu_and_fp32_on_the_cpu(self, monkeypatch):
         """The parent hides the GPU from a worker the orchestrator put on the
         CPU, so the worker never picks a device of its own; and its _load never
-        builds an orchestrator (lifecycle registration is the parent's)."""
+        builds an orchestrator (lifecycle registration is the parent's).
+        2026-12-01: on the GPU it loads in fp16, which heard the same IPA as fp32
+        on 44/44 bench clips at half the GPU (peak 738 vs 1440 MiB); on the CPU,
+        including a worker the orchestrator moved there because the GPU was full,
+        it stays fp32 (fp16 on the CPU is slow and was not benched)."""
         import torch
         import integrations.service_tools.model_orchestrator as mo
         from integrations.service_tools import phonetic_tool as pt
@@ -385,14 +390,34 @@ class TestPhoneticTool:
         self._fake_transformers(monkeypatch, seen)
         monkeypatch.setattr(mo, 'get_orchestrator', lambda: built.append(True))
         monkeypatch.setattr(pt, 'model_dir', lambda: 'phonetic-models')
-        for visible, device in ((False, 'cpu'), (True, 'cuda')):
+        for visible, device, dtype in ((False, 'cpu', torch.float32), (True, 'cuda', torch.float16)):
             monkeypatch.setattr(torch.cuda, 'is_available', lambda: visible)
             seen.clear()
             state = pt._load()
             assert state.device == device
-            assert ('to', device, torch.float32) in seen, seen
+            assert state.dtype == dtype
+            assert ('to', device, dtype) in seen, seen
             assert ('model', 'phonetic-models') in seen
         assert built == [], "_load built an orchestrator; registration is the parent's"
+
+    def test_a_clip_reaches_the_model_in_the_model_precision(self, monkeypatch):
+        """An fp16 model given fp32 samples refuses them (dtype mismatch): the clip is cast
+        to the precision the model was loaded in, fp16 on the GPU, fp32 on the CPU."""
+        import base64
+        import types
+        import numpy as np
+        import torch
+        from integrations.service_tools import phonetic_tool as pt
+        seen = []
+        self._fake_transformers(monkeypatch, seen)
+        fake = sys.modules['transformers']
+        clip = (np.full(pt.SAMPLE_RATE, 0.25) * 32767).astype('<i2').tobytes()
+        for dtype in (torch.float16, torch.float32):
+            seen.clear()
+            state = types.SimpleNamespace(processor=fake.Wav2Vec2Processor(), model=fake.WavLMForCTC(),
+                                          device='cpu', dtype=dtype)
+            pt._synthesize(state, {'op': 'phones', 'pcm16': base64.b64encode(clip).decode('ascii')})
+            assert ('input', dtype) in seen, seen
 
     def test_the_phones_op_turns_a_clip_into_ipa(self, monkeypatch):
         import base64

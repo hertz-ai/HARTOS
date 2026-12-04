@@ -13,7 +13,7 @@ names "raw requests.post" as the bypass — and llama-server 500'd with
 The turn then returned the generic "I ran into a problem handling that."
 
 Fix: ``_pooled_post_with_refusal_check`` routes the body through the SAME
-``_trim_to_budget`` before posting (idempotent; no second implementation).
+``ContextFit.trim_to_budget`` before posting (idempotent; no second implementation).
 This test drives an over-budget body through the wrapper with pooled_post
 mocked and asserts the body that reaches the wire fits the per-slot budget.
 

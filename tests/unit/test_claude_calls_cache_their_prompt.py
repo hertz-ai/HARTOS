@@ -398,7 +398,7 @@ def test_the_models_own_last_turn_is_followed_by_a_user_turn(metered, caplog):
     models refuse a conversation that ends on the assistant ('This model does
     not support assistant message prefill').  The verdict stays where it was,
     and the request ends on a user turn, warned and counted like every user
-    turn the wire adds (ensure_user_turn; review of 70112e366)."""
+    turn the wire adds (ContextFit.ensure_user_turn; review of 70112e366)."""
     import logging
     from core.constants import WIRE_USER_SEED_TEXT
     seeds = hook.user_seed_count()

@@ -447,7 +447,8 @@ def allowed_device_owner(token: str):
     ec468c821, C2), and one minting the owner's id is refused by the
     verdict itself.
     """
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not token or not owner:
         return None
     from .models import db_session

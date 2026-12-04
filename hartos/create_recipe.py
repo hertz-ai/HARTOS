@@ -165,6 +165,62 @@ def _push_thinking(user_id, text):
     publish_to_crossbar_new_action_start(text, user_id)
 
 
+def _without_answer_objects(text):
+    """``text`` with every JSON object that carries an answer key
+    (lifecycle_hooks.ANSWER_KEYS) or a status verdict taken out.
+
+    The answer reaches the person through the reply channel (REUSE's
+    selector sends it, the turn's reply carries it); a verdict is pipeline
+    control.  Neither is the agent's thinking.  Objects are found with the
+    standard decoder (json.JSONDecoder.raw_decode), which reads strings and
+    nested braces correctly.  A text that still holds a brace the decoder
+    cannot read (the model's single-quoted JSON) is judged whole by
+    retrieve_json, the parse every answer reader uses: if that reads an
+    answer or a verdict, nothing of it is a thought (fails closed: raw JSON
+    is never shown as thinking)."""
+    from hartos.lifecycle_hooks import ANSWER_KEYS
+
+    def _is_answer_or_verdict(obj):
+        return isinstance(obj, dict) and (
+            any(k in obj for k in ANSWER_KEYS) or 'status' in obj)
+
+    decoder = json.JSONDecoder()
+    kept, i, unread = [], 0, False
+    while True:
+        j = text.find('{', i)
+        if j < 0:
+            kept.append(text[i:])
+            break
+        try:
+            obj, end = decoder.raw_decode(text, j)
+        except ValueError:
+            kept.append(text[i:j + 1])
+            i, unread = j + 1, True
+            continue
+        kept.append(text[i:j] if _is_answer_or_verdict(obj) else text[i:end])
+        i = end
+    rest = ''.join(kept)
+    if unread and _is_answer_or_verdict(retrieve_json(rest)):
+        return ''
+    return rest
+
+
+def _thought_text(speaker_name, content):
+    """What of one group message the person may see as the agent's thinking:
+    the working seats' own words, never a control seat's text
+    (core.constants.CONTROL_SEATS: the steers and the verdicts), never the
+    person's own seat, never an answer or verdict object, never TERMINATE.
+    Empty when nothing is left."""
+    from core.constants import CONTROL_SEATS, PERSON_SEATS
+    if speaker_name in PERSON_SEATS or speaker_name in CONTROL_SEATS:
+        return ''
+    text = _without_answer_objects(content)
+    text = re.sub(r'\bTERMINATE\b', '', text)
+    # A code fence left empty once its JSON is gone.
+    text = re.sub(r'```[A-Za-z]*\s*```', '', text)
+    return text.strip()
+
+
 def publish_agent_thought(last_speaker, messages, user_id):
     """Module-level version of the nested ``publish_intermediate_thoughts_to_user``
     closure inside create_agents().
@@ -186,10 +242,23 @@ def publish_agent_thought(last_speaker, messages, user_id):
         if not messages:
             return
         last = messages[-1]
-        content = last.get('content') if isinstance(last, dict) else ''
-        if not content:
+        # A tool's result is the tool's output, not the agent's thought: the
+        # working seat that holds the function writes it, so the seat check
+        # below lets it through.  Live 2026-12-01 16:13 IST (agent 355,
+        # bl1201-902829b0df) "Key not found in stored data ..." reached the
+        # parent as a Thinking bubble.  Same predicate REUSE already uses.
+        from hartos.reuse_recipe import _reuse_is_tool_result
+        if _reuse_is_tool_result(last):
             return
-        if last_speaker.name in ('UserProxy', 'User'):
+        content = last.get('content') if isinstance(last, dict) else ''
+        if not content or not isinstance(content, str):
+            return
+        # Typed, not mirrored: only a working seat's own words are thinking
+        # (_thought_text).  Live 2026-12-01 (request bf716210) the
+        # StatusVerifier's {"message2userfinal": ...} and the ChatInstructor's
+        # steer both reached the person as "Thinking" bubbles.
+        content = _thought_text(last_speaker.name, content)
+        if not content:
             return
         # Skip our own delivery-ack messages to avoid echo loops.  Anywhere
         # in the text, not only at its start: an ack can sit inside a
@@ -247,6 +316,7 @@ from agent_ledger.factory import create_production_ledger, get_or_create_ledger
 # Add to your create_recipe.py after imports
 from hartos.lifecycle_hooks import (
     get_registered_groupchat, hand_goal_to_its_person, window_question,
+    latest_dispatch_index,
     recorded_answers, SEND_DELIVERED_PREFIX, SEND_REPEAT_DELIVERED_PREFIX,
     stale_for_unstarted_action, settled_action_id,
     initialize_deterministic_actions,
@@ -255,7 +325,7 @@ from hartos.lifecycle_hooks import (
     debug_lifecycle_status,
     ActionState,
     get_action_state, safe_set_state, force_state_through_valid_path, is_terminal_state,
-    autonomy_needs_user, action_is_autonomous,
+    autonomy_needs_user,
     lifecycle_hook_track_status_verification_request,
     lifecycle_hook_track_fallback_request,
     lifecycle_hook_track_recipe_request,
@@ -267,6 +337,8 @@ from hartos.lifecycle_hooks import (
     ledger_holds_no_block, ledger_user_answered, record_user_answer,
     reply_closes_open_question, step_open_question,
     person_waits_on, ledger_open_ask,
+    record_ask_delivered,         # B2b: a goal step's question, asked via its card
+    escalation_answer_for,        # B2b: the answer on that card, for the step
     record_card_answers,          # A card the person answered is the step's answer
     held_step_question,           # The question a held step put to its person
     held_step_reply,              # A held step answers with its own question
@@ -745,12 +817,17 @@ def _run_time_group(task_description, user_id, prompt_id, action_entry_point, us
             continue
         if restart == True:
             break
-        _check_action = time_actions[user_prompt].get_action_byaction_id(action_entry_point)
-        current_app.logger.info(f'checking can_perform_without_user_input from {_check_action} ')
-        if _check_action and action_is_autonomous(_check_action.get('can_perform_without_user_input')):
+        # One more round on the job's own, for every job: a saved action's
+        # "can run without the user" flag no longer decides it (owner
+        # 2026-12-02, D3: running alone and asking the person are two sides
+        # of one coin, so a job that needs someone asks through ask_person).
+        # The nudge is REUSE's own, which sends the model to what it knows
+        # and never invites it to make a fact up; "You can assume things on
+        # your own" was this path's copy of the 12 Nov invention.
+        if time_actions[user_prompt].get_action_byaction_id(action_entry_point):
+            from hartos.reuse_recipe import _REUSE_AUTONOMY_NUDGE
             restart = True
-            text = 'You can assume things on your own to complete this task'
-            result = chat_instructor.initiate_chat(time_manager, message=text,speaker_selection={"speaker": "assistant"}, clear_history=False)
+            result = chat_instructor.initiate_chat(time_manager, message=_REUSE_AUTONOMY_NUDGE,speaker_selection={"speaker": "assistant"}, clear_history=False)
 
             continue
         break
@@ -1122,7 +1199,7 @@ def _drop_unregistered_tool_names(recipe_steps, agents):
 # words: a blank there would break the agent, not keep a person out of it.
 _RECIPE_REPLY_ROUTING_KEYS = frozenset({
     'status', 'action_id', 'persona', 'tool_name',
-    'agent_to_perform_this_action', 'can_perform_without_user_input',
+    'agent_to_perform_this_action',
     'cron_expression', 'action_entry_point', 'action_exit_point',
     'dependency', 'actions_this_action_depends_on', 'metadata'})
 
@@ -1824,7 +1901,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                             "persona": persona,
                             "action_id": action_id,
                             "recipe": recipe_steps,
-                            "can_perform_without_user_input": "no",
                             "scheduled_tasks": [],
                             "metadata": {
                                 "user_id": f"redacted <class 'int'>",
@@ -2426,6 +2502,20 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     helper.description = 'this is a helper agent that calls tools, facilitates task completion & assists other agents'
     verify.description = 'this is a verify status agent. which will verify the status of current action that will be called after ChatInstructor gives instruction to complete an action & assistant completes it, this agent will provide updates in a structured JSON format & then call user agent'
 
+    def record_round_line(message):
+        """One round's line into the person's conversation history
+        (helper.history): the person seat's ('UserProxy') as theirs, any
+        other seat's as the agent's.  state_transition records each round's
+        newest line; a join of words the person sent while busy
+        (helper.joins_kept_words) records the line the words come after,
+        which no selection sees (review rv_4c0b F1).  A history that cannot
+        be written is logged and never stops the round or the join."""
+        role = 'user' if message['name'] == 'UserProxy' else 'AI'
+        try:
+            helper_fun.history(user_id, prompt_id, role, message['content'])
+        except Exception as e:
+            current_app.logger.error(f"Error in history function: {e}")
+
     def state_transition(last_speaker, groupchat):
         """
         Determines the next speaker in the group chat based on various conditions.
@@ -2681,15 +2771,12 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
         if not messages:
             current_app.logger.warning("state_transition called with empty messages list")
             return assistant
-        new_role = 'user'
-        if messages[-1]['name'] != 'UserProxy':
-            new_role = 'AI'
+        record_round_line(messages[-1])
         try:
-            helper_fun.history(user_id, prompt_id, new_role, messages[-1]['content'])
             if last_speaker.name == 'UserProxy' and user_tasks[user_prompt].fallback:
                 current_action_id = set_fallback_received(user_prompt)
         except Exception as e:
-            current_app.logger.error(f"Error in history function: {e}")
+            current_app.logger.error(f"Error marking the fallback received: {e}")
 
         # Log the message content for debugging
         content_preview = messages[-1]["content"][:50] if len(messages[-1]["content"]) > 50 else messages[-1]["content"]
@@ -3345,7 +3432,12 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
         'messages': _seed_msgs,
         'max_round': 30,
         'select_speaker_prompt_template': f"Read the above conversation, select the next person from [Assistant, Helper, Executor, ChatInstructor, StatusVerifier & User] & only return the role as agent. Return User only if the previous message demands it",
-        'speaker_selection_method': state_transition,  # using an LLM to decide
+        # What the person sent while this turn ran joins it at the next round
+        # (helper.joins_kept_words); the manager is built below.  The line
+        # the words come after goes into the history first.
+        'speaker_selection_method': helper_fun.joins_kept_words(
+            state_transition, user_prompt, lambda: manager,
+            on_join=lambda groupchat: record_round_line(groupchat.messages[-1])),
         'allow_repeat_speaker': False,  # Prevent same agent speaking twice
         'send_introductions': False,
         'role_for_select_speaker_messages': 'user',  # Qwen3.5 Jinja template rejects system messages mid-conversation
@@ -4065,8 +4157,13 @@ def create_time_agents(user_id, prompt_id,role,goal,actions):
                         time_actions[user_prompt].current_action += 1
                     return chat_instructor1
 
-                currentaction_id = last_json['action_id']
-                if action_is_autonomous(final_recipe[prompt_id]['actions'][currentaction_id-1]['can_perform_without_user_input']):
+                # A verdict on a timed step not yet done goes back to the
+                # agent, as it did for a step saved 'yes': the job runs on
+                # its own and asks through ask_person when it needs someone
+                # (owner 2026-12-01).  The saved "can run without the user"
+                # flag no longer decides it (owner 2026-12-02, D3).  A JSON
+                # that is no verdict (no action_id) falls through, as before.
+                if 'action_id' in last_json:
                     return time_agent
         except Exception as e:
             current_app.logger.error(f'Got Error while getting json for current actionid: {e}')
@@ -4330,16 +4427,14 @@ def should_continue_autonomously(user_prompt: str) -> bool:
     next_task = ledger.get_next_executable_task()
 
     if next_task:
-        # Does the task need the user?  The ONE rule (core.constants.
-        # autonomy_needs_user): a leading 'no'.  A missing value does not
-        # block, as before.  This read `.get(..., True)` and a truthiness
-        # test, so the string 'no' continued (review of cc1393825).
-        needs_user = autonomy_needs_user(
-            next_task.context.get('can_perform_without_user_input'))
+        # Does the task wait on the person?  Only when this run asked them
+        # and blocked it for the answer (input_required).  A saved "can run
+        # without the user" flag on the task no longer decides it (owner
+        # 2026-12-02, D3: running alone and asking are one coin).
         blocked_reason = next_task.blocked_reason
 
         # Don't continue if task needs user input
-        if blocked_reason == 'input_required' or needs_user:
+        if blocked_reason == 'input_required':
             current_app.logger.info(f'[Autonomous] Next task requires user input: {next_task.description}')
             return False
 
@@ -4899,6 +4994,7 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
     # reply; on a daemon turn it goes to the goal's person, not the expert
     # model (Part B; the owner's 2026-10-31 ruling).
     _question = None
+    _gc = None
     try:
         _gc = get_registered_groupchat(user_prompt)
         _asked = window_question(list(getattr(_gc, 'messages', None) or []),
@@ -4940,6 +5036,31 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
             return held_step_reply(user_prompt, action_id, _flow)
         return _needs_input_reply(action_id,
                                   helper_fun.strip_authored_tool_prefix(action_text))
+    # B2 (owner 2026-12-01, D2): "owner receives the questions always in
+    # plain words but agents shd propose a way to fix it".  The goal's person
+    # is told what the agent itself says is needed: the StatusVerifier's
+    # latest verdict in this window, its message (pending or error: "the
+    # missing evidence or user input") or, on a completed verdict the loop
+    # did not accept, its fallback_action.  Only a verdict from this step's
+    # own window, from its latest dispatch on (the seam window_question reads):
+    # after [ADVANCE] the step before's verdict stays last, and a step that
+    # wrote none would hand its person that step's words (review rv_8e57, F1).
+    # With no verdict there the cause is said as before.  Only the person's
+    # notice carries it: the reply below goes to the hive worker, never to a
+    # person.
+    from hartos.reuse_recipe import _reuse_parsed_verdict
+    _told = reason
+    _msgs = list(getattr(_gc, 'messages', None) or []) if _gc is not None else []
+    _at = latest_dispatch_index(_msgs, action_id)
+    _verdict = next((v for v in map(_reuse_parsed_verdict, reversed(_msgs[_at:]))
+                     if v is not None), None) if _at is not None else None
+    if _verdict:
+        _field = ('fallback_action'
+                  if str(_verdict.get('status') or '').strip().lower()
+                  in ('completed', 'success') else 'message')
+        _said = str(_verdict.get(_field) or '').strip()
+        if _said:
+            _told = f'{reason}. The agent says: {_said}'
     _ledger = user_ledgers.get(user_prompt)
     _task = _ledger.tasks.get(f"action_{action_id}") if _ledger else None
     if _task is not None:
@@ -4952,10 +5073,16 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
     from core.chat_client import daemon_goal_id
     from hartos.threadlocal import thread_local_data
     goal_id = daemon_goal_id(thread_local_data.get_request_id())
+    if _question and goal_id:
+        # Asked via the goal's card (B2b), recorded as REUSE records it, so
+        # the goal's next turn takes the card's answer (escalation_answer_for).
+        record_ask_delivered(user_prompt, action_id, thread_local_data.get_request_id(),
+                             _asked[0], get_current_flow(user_prompt),
+                             via='escalation', question=_question)
     # The step's open question (read above) goes to the goal's person; the
     # one hand-off REUSE uses too, so both write one record shape.
     stage = hand_goal_to_its_person(goal_id, user_prompt, prompt_id, action_id,
-                                    action_text, reason,
+                                    action_text, _told,
                                     get_current_flow(user_prompt), ask=_question)
     current_app.logger.warning(
         f'[ASK-FOR-HELP] action {action_id} of {user_prompt}: {reason}; '
@@ -5167,7 +5294,7 @@ def _answer_for_this_turn(user_prompt, text):
     return '\n'.join(parts)
 
 
-def _resume_prior_user_input_block(user_prompt, text, failure=False):
+def _resume_prior_user_input_block(user_prompt, text, failure=False, card=None):
     """Resume only a block that predates a genuine inbound user turn.
 
     ``get_response_group`` can set ``_needs_user_input_action_id`` while its
@@ -5182,6 +5309,9 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
     the same gate as a wait the ledger never held: the one writer records it,
     and a save the ledger refuses keeps it for their next turn (reviews of
     65db06972 and c906283b6).
+
+    ``card``: a goal's card answer for the current step (B2b,
+    escalation_answer_for), taken as the person's reply.
     """
     if failure:
         return False
@@ -5191,7 +5321,7 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
     # answers a held step and any question the window holds ("any later
     # request answers it"): the agent's goal sentence was recorded as the
     # child's answer (review of cfa9e29ee).
-    if not turn_text_is_the_persons.get():
+    if card is None and not turn_text_is_the_persons.get():
         return False
     task = user_tasks.get(user_prompt)
     if task is None:
@@ -5205,6 +5335,8 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
             '[USER-INPUT-GATE] Could not classify request; keeping any '
             'block: %s', exc)
         return False
+    if card is not None:
+        text, request_id, is_user = card['answer'], card['request_id'], True
     flow = get_current_flow(user_prompt)
     # A kept answer is only for an action that still waits for the person
     # (its gate flag, or person_waits_on in the ledger).  Once the assigned
@@ -5296,6 +5428,8 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
         action_id = current
         task._needs_user_input_action_id = action_id
         task._needs_user_input_kind = _taken_kind
+    if card is not None and action_id != getattr(task, 'current_action', None):
+        return False        # the card answers the current step only
     gate_kind = (getattr(task, '_needs_user_input_kind', None)
                  or USER_INPUT_GATE_HUMAN_REQUIRED)
     if is_user:
@@ -5403,7 +5537,7 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False):
         # ledger's reuse branch; add_actions_to_ledger skips a task id it
         # already holds), so flow 1's action_1 is flow 0's task.
         # _completed_verdict_still_waits reads it through lifecycle_hooks.
-        # ledger_user_answered (the one reader while the #160 stamp is held).
+        # ledger_user_answered (the one reader).
         # The same record closes the ask (same save).  An answer that could
         # not be recorded durably clears nothing: the gate stays and the
         # answer is KEPT on the task and retried at the person's next turn
@@ -5607,6 +5741,20 @@ def step_instruction(action_no, action_text, user_text) -> str:
     return f'Execute Action {action_no}: {action_text} ,Latest User message: {user_text}'
 
 
+def _order_with_results(user_prompt, action_no, text):
+    """CREATE's order ``text`` for action ``action_no`` with what the earlier
+    actions of the flow returned after it: the one builder REUSE's order
+    uses too (helper_ledger.order_with_results).  CREATE writes a flow's
+    dependencies only at the flow end (_write_action_dependencies), so every
+    CREATE order carries every earlier action of the flow."""
+    from hartos.helper_ledger import order_with_results, session_seats
+    task = user_tasks[user_prompt]
+    return order_with_results(text, '', getattr(task, 'ledger', None),
+                              getattr(task, 'actions', None), action_no,
+                              user_id=str(user_prompt).split('_', 1)[0],
+                              seats=session_seats(user_prompt))
+
+
 def _next_flow_reply(user_id, text, prompt_id, autonomous):
     """Run the next flow of this turn's plan and hand back its reply.
 
@@ -5693,7 +5841,14 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
     # review of ba153f51d).  Still before initiate_chat: a marker created by
     # the upcoming AutoGen round is a new request for input, not an answer
     # to itself.
-    _resume_prior_user_input_block(user_prompt, text, failure=Failure)
+    # A goal's turn after its person answered on the goal's card (B2b):
+    # once the gate takes it, the answer is this turn's words.
+    _card = None if Failure else escalation_answer_for(
+        user_prompt, getattr(user_tasks.get(user_prompt), 'current_action', None),
+        get_current_flow(user_prompt), request_id_list.get(user_prompt))
+    if _resume_prior_user_input_block(user_prompt, text, failure=Failure,
+                                      card=_card) and _card:
+        text = _card['answer']
     if not Failure:
         # The person's answer could not be saved: say so and run no model
         # round, which would only reach the gate and ask them again
@@ -5779,7 +5934,9 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
             current_state = get_action_state(user_prompt, current_action_id)
             _attach_named_for_create_step(agents_object, message, user_prompt)
 
-            message = step_instruction(user_tasks[user_prompt].current_action, message, text)
+            message = _order_with_results(
+                user_prompt, user_tasks[user_prompt].current_action,
+                step_instruction(user_tasks[user_prompt].current_action, message, text))
             _push_thinking(user_id, f'Executing action {user_tasks[user_prompt].current_action} of {_action_count}...')
             # No second publish here.  `message` at this point is the raw model
             # instruction — 'Execute Action N: <prompt> ,Latest User message:
@@ -6685,7 +6842,8 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                     current_app.logger.info(f'[EXECUTE-PENDING] Starting action {_ca_pending} (attempt {_attempt}): {actions_prompt}')
                     safe_set_state(user_prompt, _ca_pending, ActionState.IN_PROGRESS, "executing pending action")
                     _attach_named_for_create_step(agents_object, actions_prompt, user_prompt)
-                    _exec_msg = step_instruction(_ca_pending, actions_prompt, text)
+                    _exec_msg = _order_with_results(
+                        user_prompt, _ca_pending, step_instruction(_ca_pending, actions_prompt, text))
                     try:
                         result = chat_instructor.initiate_chat(
                             recipient=manager, message=_exec_msg, clear_history=False, silent=False)
@@ -7420,7 +7578,7 @@ def get_execute_next_action_message( prompt_id, user_prompt):
     message = user_tasks[user_prompt].get_action(user_tasks[user_prompt].current_action - 1)
     task_time[prompt_id]['timer'] = time.time()
     message = f'Execute Action {user_tasks[user_prompt].current_action}: {message} '
-    return message
+    return _order_with_results(user_prompt, user_tasks[user_prompt].current_action, message)
 
 
 def begin_agent_convo_to_get_schedulers_not_last(assistant_agent, chat_instructor,  manager, prompt_id,  updated_actions, user_prompt):
@@ -7458,7 +7616,7 @@ def request_recipe_for_action_last(current_action_id, prompt_id, role, user_prom
     safe_set_state(user_prompt, current_action_id, ActionState.RECIPE_REQUESTED, "recipe start")
     message = RECIPE_CREATE_PROMPT_PREFIX + ''' that includes only the necessary steps for this action from history, along with a suitable name. Provide the output in the following JSON format:
                         { "status": "done", "action": "''' + str(user_tasks[user_prompt].get_action(user_tasks[
-                                                                                                                      user_prompt].current_action - 1)) + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}],"can_perform_without_user_input":"can you perform this action on your own without user input in future. only say no when it is absolutely mandatory and you cannot proceed without it, if you can proceed by checking with other agents you should say yes.  say yes/no if no they give the reason as well e.g. no-i need user's likes and dislike", "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
+                                                                                                                      user_prompt].current_action - 1)) + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}], "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
                         Recipe Requirements:
                         1. Generalized Python Functions: Give the code which was created and executed successfully without any error handling edge cases. leave it blank when there is no code nedded to perform the action
                         2. Avoid directly storing any specific information provided by the author in the recipe. Use placeholders for variables instead.
@@ -7490,7 +7648,7 @@ def request_recipe_for_action(current_action_id, prompt_id, role, user_prompt, p
     _action_text = str(user_tasks[user_prompt].get_action(
         user_tasks[user_prompt].current_action - 1))
     message = RECIPE_CREATE_PROMPT_PREFIX + ''' that includes only the necessary steps for this action, along with a suitable name. Provide the output in the following JSON format:
-                        { "status": "done", "action": "''' + _action_text + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}],"can_perform_without_user_input":"can you perform this action on your own without user input in future. only say no when it is absolutely mandatory and you cannot proceed without it, if you can proceed by checking with other agents you should say yes.  say yes/no if no they give the reason as well e.g. no-i need user's likes and dislike", "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
+                        { "status": "done", "action": "''' + _action_text + '''","fallback_action":"", "persona":"","action_id": ''' + f'{user_tasks[user_prompt].current_action}' + ''', "recipe": [{{"steps":"steps here","tool_name":"If this step uses a tool, put the EXACT name of one of the tools provided to you in this request. Do not invent a name. If no provided tool fits, leave this empty string.","generalized_functions": "Only include this field if any Python code is created, otherwise omit it entirely."}}], "scheduled_tasks": [ { "cron_expression": "Create this only if a time-based job is present; if no time-based job exists, do not create it.","persona":"", "action_entry_point":"An integer action_id is required as an entrypoint from list of existing action_ids to perform this job","job_description": "Provide a description of the scheduled job without specifying the time or frequency" } ] }
                         Recipe Requirements:
                         1. Generalized Python Functions: Give the code which was created and excuted successfully without any error handling edge cases. leave it blank when there is no code nedded to perform the action
                         2. Avoid directly storing any specific information provided by the author in the recipe. Use placeholders for variables instead.
@@ -7827,30 +7985,15 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
                 'generalized_functions': '',
                 'agent_to_perform_this_action': 'Assistant',
             }]
-        # #160: 'yes' was stamped on every banked action, so a step that
-        # stopped for the person at creation replayed on its own in REUSE
-        # (_reuse_action_is_autonomous reads this field): the walk posted the
-        # autonomy nudge ("complete this task independently, make reasonable
-        # assumptions"), invented the person's answers and ran the whole flow
-        # in one message.  Measured live 2026-11-12 19:22-19:27 IST on build
-        # 72 (agent 1793366231447, every step 'yes'): one child message, 23
-        # model calls, 361 s, the parents' names invented.
-        #
-        # The ledger task records whether the person answered this action in
-        # THIS flow (lifecycle_hooks.record_user_answer / ledger_user_answered,
-        # the create gate's own reader).  The stamp was held out of 94354c536
-        # by a3820a8fe until a 'no' step was shown to advance on the person's
-        # reply in REUSE; that walk was measured live 2026-11-12 20:44-20:47
-        # IST on the same build with the agent's two ask steps 'no': the turn
-        # held at the question (24 s, 5 calls), the reply turn closed the step
-        # on the person's answer and held at the next ask (91 s), and the next
-        # reply closed that one (30 s).  The stamp is one constant: a recipe
-        # bundle leaves the node (push_recipe, peer_reuse's export) and the
-        # owner's rule of 2026-10-17 is that CREATE shares templates, never a
-        # person's data.
-        from core.constants import USER_ANSWERS_THIS_STEP
-        from hartos.lifecycle_hooks import ledger_user_answered
-        _answered = ledger_user_answered(user_prompt, action_id, flow)
+        # No 'can run without the user' stamp: the next run waits exactly
+        # when it asks the person (owner 2026-12-02, D3: running alone and
+        # asking are two sides of one coin).  The stamp (#160) existed so a
+        # step the person answered at creation was not driven with the
+        # autonomy nudge; that nudge now sends the model to the person for
+        # what only they can tell (reuse_recipe._REUSE_AUTONOMY_NUDGE), and
+        # the 12 Nov invention (agent 1793366231447: one child message, 23
+        # model calls, the parents' names invented) came from its old
+        # wording, 'make reasonable assumptions'.
         json_obj = {
             'status': 'done',
             'action': action_obj.get('action', ''),
@@ -7863,8 +8006,6 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
             'persona': '',
             'action_id': int(action_id),
             'recipe': steps,
-            'can_perform_without_user_input': (
-                USER_ANSWERS_THIS_STEP if _answered else 'yes'),
             'scheduled_tasks': [],
             'metadata': {},
             'recipe_source': 'execution_trace',
@@ -8875,8 +9016,7 @@ def _review_one_job(user_id, prompt_id, user_prompt, flow, flow_cfg, saved, job)
     when = _next_run_words(job)
     actions = [a for a in saved.get('actions') or [] if isinstance(a, dict)]
     try:
-        # The time group reads the flow's recipe (its prompt, and each
-        # action's can_perform_without_user_input in state_transition1).
+        # The time group reads the flow's recipe (its prompt).
         final_recipe[prompt_id] = saved
         time_agents[user_prompt] = create_time_agents(
             user_id, prompt_id, flow_cfg.get('persona') or 'creator', '', actions)

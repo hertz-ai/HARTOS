@@ -1467,6 +1467,7 @@ class ToolWorker:
         request_timeout: float = 120.0,
         idle_timeout: float = 300.0,
         python_exe: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
         # Back-compat aliases — callers on the old API still work
         worker_module: Optional[str] = None,
         worker_args: Optional[list] = None,
@@ -1502,6 +1503,10 @@ class ToolWorker:
                         `_get_or_start` time, so callers may set
                         `tool.python_exe = '...'` after construction
                         before first synth.
+            env: Variables the worker's process starts with, over this
+                 process's own (GPUWorker's env).  Read at each start, so a
+                 numeric pool is sized from them before anything is
+                 imported (speaker_turns: one OpenMP thread).
 
             worker_module / worker_args: DEPRECATED — legacy aliases. If
                 `tool_module` is not given, we fall back to `worker_module`.
@@ -1529,10 +1534,15 @@ class ToolWorker:
         self.request_timeout = request_timeout
         self.idle_timeout = idle_timeout
         self.python_exe = python_exe
+        self.env: Dict[str, str] = dict(env or {})
         # The device the orchestrator decided ('gpu', 'cpu'), handed over by
         # the model's loader before the start and read at _get_or_start time.
         # None (a tool started any other way) books VRAM as before.
         self.run_mode: Optional[str] = None
+        # The start (worker process) whose device the lifecycle was told
+        # (_note_device): a voice picks its device in its child at load
+        # (mms_tts, gpu_preferred_device) and names it only in its replies.
+        self._device_told_for: Optional[GPUWorker] = None
 
         self._worker: Optional[GPUWorker] = None
         self._lock = threading.Lock()
@@ -1669,6 +1679,7 @@ class ToolWorker:
                 answer = gated_weights_failure(gated, voice=self.tool_name)
                 answer['cause'] = _start_cause(e)
                 answer['start_failed'] = True
+                answer['died_of'] = _exception_type(_died_of(e) or str(e))
                 self._end_start_wait()
                 return answer
             # 'cause': what the child died of, for whoever asked (see
@@ -1676,8 +1687,14 @@ class ToolWorker:
             # 'start_failed': no worker is running, said as a field so a
             # caller need not read the words.  A crash or an error of a
             # worker that DID start never carries it.
+            # 'died_of': the type of the exception it died of, in lower case
+            # ('' when the line names none), as _passing_start_failure reads
+            # it: for a caller that acts on the kind of failure.  'cause' is
+            # written for people (masked, cut at 400 characters) and is never
+            # to be cut apart for its type (rv_b1c6 F1).
             answer = {'error': f'{self.tool_name} worker startup failed: {e}',
-                      'cause': _start_cause(e), 'start_failed': True}
+                      'cause': _start_cause(e), 'start_failed': True,
+                      'died_of': _exception_type(_died_of(e) or str(e))}
             if _passing_start_failure(e):
                 # The same flag a crash mid-request carries: try again
                 # later, the voice is not broken.  Later, not on the next
@@ -1715,7 +1732,9 @@ class ToolWorker:
         except WorkerError as e:
             return {'error': f'{self.tool_name} worker error: {e}'}
 
-        # Request succeeded — reset idle timer
+        # Request succeeded: tell the lifecycle where a voice runs and that
+        # it was used, reset idle timer
+        self._note_device(result)
         self._touch_idle()
         return result
 
@@ -1847,9 +1866,10 @@ class ToolWorker:
             if elapsed + 0.5 < self.idle_timeout:
                 return  # someone used it recently, skip
             if held and self._worker is not None and self._worker.is_alive():
-                # Its model is held (ModelLifecycleManager.holds: pinned, or
-                # the active voice with no memory pressure): look again
-                # after another idle period.  _last_used is left as it is,
+                # Its model is held (ModelLifecycleManager.holds: pinned, the
+                # active voice or a voice on the CPU, with no pressure on the
+                # memory it sits in): look again after another idle period.
+                # _last_used is left as it is,
                 # so LRU eviction (try_free_vram) still sees it idle, and an
                 # explicit stop() still stops it.  This timer used to stop
                 # the pinned voice after 300 s (walk 2026-11-23, mms_tts).
@@ -1890,6 +1910,35 @@ class ToolWorker:
         from integrations.service_tools.model_lifecycle import (
             get_model_lifecycle_manager)
         return get_model_lifecycle_manager().holds(self._lifecycle_name())
+
+    def _note_device(self, result: Dict[str, Any]) -> None:
+        """For a voice: tell the lifecycle, once per start, the device its
+        reply names, as whisper_tool tells its own load (notify_loaded); and
+        on every reply that it was used, as phonetic_tool marks its own.
+        Its record (ModelState.device) is the one place holds(), the
+        pressure phases and the dashboard read where it sits.  Any other
+        tool: its own load registers it, and nothing is told here."""
+        from integrations.channels.media.tts_router import ENGINE_REGISTRY
+        if self.tool_name not in ENGINE_REGISTRY:
+            return
+        said = result.get('device') if isinstance(result, dict) else None
+        worker = self._worker
+        try:
+            if said and worker is not None and self._device_told_for is not worker:
+                self._device_told_for = worker
+                from integrations.service_tools.model_orchestrator import (
+                    get_orchestrator)
+                # The reply's own word ('cuda', 'cpu'): notify_loaded is the
+                # one place it is read as the catalog's 'gpu'.
+                get_orchestrator().notify_loaded('tts', self.tool_name,
+                                                 device=said)
+            from integrations.service_tools.model_lifecycle import (
+                get_model_lifecycle_manager)
+            get_model_lifecycle_manager().notify_access(self._lifecycle_name())
+        except Exception:
+            # The reply stands; only the lifecycle's record of it is missing.
+            logger.exception(f"{self.tool_name}: the lifecycle was not told of "
+                             f"this reply")
 
     # ── Internals ─────────────────────────────────────────────────
 
@@ -1942,6 +1991,10 @@ class ToolWorker:
                     self.python_exe
                     or _resolve_backend_venv_python(self.tool_name)
                 )
+                # The tool's own variables; a worker put off the GPU sees no GPU.
+                env = dict(self.env)
+                if not on_gpu:
+                    env['CUDA_VISIBLE_DEVICES'] = NO_GPU
                 self._worker = GPUWorker(
                     name=self.tool_name,
                     module=self._DISPATCHER,
@@ -1949,7 +2002,7 @@ class ToolWorker:
                     request_timeout=self.request_timeout,
                     python_exe=spawn_python,
                     args=cli_args,
-                    env=None if on_gpu else {'CUDA_VISIBLE_DEVICES': NO_GPU},
+                    env=env or None,
                 )
                 self._worker.start()
                 spawned = True

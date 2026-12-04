@@ -293,7 +293,13 @@ testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 python_functions = ["test_*"]
 asyncio_mode = "auto"
-addopts = "-v --tb=short"
+# tests/hermetic_run.py is loaded as a plugin for every run, --noconftest runs
+# included (those skip conftest.py, never addopts): it refuses any start of
+# llama-server and gives the run a private home, so ~/.nunba and ~/.trueflow
+# are never the person's.  On 2 Dec 2026 --noconftest runs left seven
+# llama-servers on :8080 and 1.9 GB of weights in the owner's ~/.trueflow.
+# pytest puts `pythonpath` below on sys.path before it loads -p plugins.
+addopts = "-v --tb=short -p tests.hermetic_run"
 # agent_ledger is vendored in-tree (agent-ledger-opensource/agent_ledger) and
 # packaged by setup.py at INSTALL time — but tests run from the SOURCE
 # checkout, where `from agent_ledger import ...` (13+ call sites) has nothing
