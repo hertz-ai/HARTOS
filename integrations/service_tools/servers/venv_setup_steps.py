@@ -4,8 +4,9 @@ Owner 2026-12-04: "All Venv ,model inference setup can only ever be auto setup v
 model inference via model management only ever, if we are manually creating then it;s not part of
 product".  A model row's ``git_prepare`` script (servers/avatarforcing/setup_model.py,
 servers/acestep_setup/setup_model.py) runs on the app's venv creator before the model's own Python
-exists, so this module is standard library only, and is imported by those scripts from the folder
-beside them.
+exists, so this module uses only the standard library and HARTOS's own core package (which that
+interpreter already holds: python-embed has HARTOS in its site-packages), and is imported by those
+scripts from the folder beside them.
 
 The rule a venv must meet is the launcher's (core.venv_paths.venv_mismatch_at): made by the app's
 venv creator, on this Python's minor version.  A venv any other Python made - a hand-built one -
@@ -23,28 +24,22 @@ def python_in(venv: Path) -> Path:
     return venv / 'Scripts' / 'python.exe' if os.name == 'nt' else venv / 'bin' / 'python'
 
 
+# The one venv rule is the launcher's (core.venv_paths).  The app's python-embed has HARTOS in its
+# site-packages; a source run finds it at the checkout root, three folders up from this one.
+sys.path.append(str(Path(__file__).resolve().parents[3]))
+from core import venv_paths  # noqa: E402  (loads core/__init__ too: ~10 core modules, requests)
+
+
 def creator_home() -> Path:
-    """The home a venv made by this interpreter records: the caller runs a setup script with the
-    app's venv creator (core.venv_paths.venv_creator_python)."""
-    base = getattr(sys, '_base_executable', None) or sys.executable
-    return Path(base).resolve().parent
+    """The home a venv made by this interpreter records (core.venv_paths._creator_home): the
+    caller runs a setup script with the app's venv creator (venv_paths.venv_creator_python)."""
+    return Path(venv_paths._creator_home()).resolve()
 
 
 def made_by_this_python(venv: Path) -> bool:
-    """The venv's python exists and this interpreter's install made it, on its minor version."""
-    cfg = venv / 'pyvenv.cfg'
-    if not python_in(venv).is_file() or not cfg.is_file():
-        return False
-    values = {}
-    for line in cfg.read_text(encoding='utf-8', errors='replace').splitlines():
-        key, sep, value = line.partition('=')
-        if sep:
-            values[key.strip().lower()] = value.strip()
-    home = values.get('home', '')
-    version = values.get('version') or values.get('version_info') or ''
-    return (bool(home) and Path(home).is_dir()
-            and os.path.normcase(str(Path(home).resolve())) == os.path.normcase(str(creator_home()))
-            and '.'.join(version.split('.')[:2]) == '%d.%d' % sys.version_info[:2])
+    """The venv's python exists and the launcher would run it: core.venv_paths.venv_mismatch_at,
+    the one rule (review rv_demo3: this was a second copy of it)."""
+    return python_in(venv).is_file() and venv_paths.venv_mismatch_at(str(venv)) is None
 
 
 def set_aside(venv: Path, say) -> None:

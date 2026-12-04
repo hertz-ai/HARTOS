@@ -175,3 +175,38 @@ def test_a_short_drive_moves_nothing(tmp_path, monkeypatch):
 
 def test_setup_says_so_when_the_folder_is_not_an_acestep_checkout(tmp_path):
     assert _setup_module().main([str(tmp_path)]) == 2
+
+
+# --- forward fix of b3e398c77 (review rv_demo3): one venv rule, and a source run never moves ---
+# --- the installed app's venv aside ---
+
+def test_the_setup_step_asks_the_launchers_own_rule(tmp_path, monkeypatch):
+    """made_by_this_python is core.venv_paths.venv_mismatch_at, not a second copy of it: what
+    the launcher refuses, the setup step rebuilds, and the two can never disagree."""
+    _setup_module()  # puts servers/ on sys.path and imports the shared steps, as the script does
+    steps = sys.modules['venv_setup_steps']
+    venv = tmp_path / '.venv'
+    _venv(venv, steps.creator_home())
+    asked = []
+    monkeypatch.setattr(vp, 'venv_mismatch_at', lambda path, label='venv': asked.append(path) or 'no')
+    assert steps.made_by_this_python(venv) is False
+    assert asked == [str(venv)]
+    monkeypatch.setattr(vp, 'venv_mismatch_at', lambda path, label='venv': None)
+    assert steps.made_by_this_python(venv) is True
+
+
+def test_a_source_run_never_sets_up_over_a_venv_it_did_not_build(tmp_path, monkeypatch):
+    """A source run on a dev box shares the tool folder with the installed app: its setup step
+    would move the app's venv aside.  It says why and does not run the step (the rule Nunba's
+    tts/backend_venv.py keeps for its venvs)."""
+    other = tmp_path / 'python-embed'
+    other.mkdir()
+    model = tmp_path / 'acestep'
+    _venv(model / '.venv', other)
+    ran = []
+    monkeypatch.setattr(rm, 'run_bounded', lambda *a, **k: ran.append(a))
+    monkeypatch.delattr(sys, 'frozen', raising=False)
+    why = rm._git_prepare('acestep', str(SETUP), model)
+    assert why and 'does not replace' in why
+    assert ran == []
+    assert (model / '.venv').is_dir()

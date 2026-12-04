@@ -89,20 +89,19 @@ def venv_dir(model_dir: Path) -> Path:
     return _TEST_VENV or model_dir / '.venv'
 
 
-def venv_python(model_dir: Path) -> Path:
-    v = venv_dir(model_dir)
-    return v / 'Scripts' / 'python.exe' if os.name == 'nt' else v / 'bin' / 'python'
-
-
 #: The steps every model's setup shares (servers/venv_setup_steps.py, beside this folder).
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from venv_setup_steps import creator_home, made_by_this_python, set_aside  # noqa: E402,F401
+from venv_setup_steps import (  # noqa: E402,F401
+    creator_home, existing, made_by_this_python, need_free, python_in, run as _run, set_aside)
+
+
+def venv_python(model_dir: Path) -> Path:
+    return python_in(venv_dir(model_dir))
 
 
 def run(cmd, timeout):
-    """Run a step, its output streamed to ours (the setup log)."""
-    say('$ ' + ' '.join(str(c) for c in cmd))
-    return subprocess.run([str(c) for c in cmd], timeout=timeout, stdin=subprocess.DEVNULL).returncode
+    """A step through the shared runner, its output streamed to the setup log."""
+    return _run(cmd, timeout, say)
 
 
 def venv_base_ok(model_dir: Path) -> bool:
@@ -181,12 +180,10 @@ def pin_checkout(model_dir: Path) -> None:
 
 
 def check_disk(model_dir: Path) -> None:
+    """Room on the model folder's drive and the temp folder's (venv_setup_steps.need_free)."""
     import tempfile
-    for where, path, need in (("the model folder's drive", model_dir, MIN_FREE_BYTES),
-                              ("the temp folder's drive", tempfile.gettempdir(), MIN_FREE_TEMP_BYTES)):
-        free = shutil.disk_usage(path).free
-        if free < need:
-            raise SystemExit(f'needs {need / 2**30:.0f} GB free on {where}; {free / 2**30:.1f} GB is free')
+    need_free("the model folder's drive", existing(model_dir), MIN_FREE_BYTES)
+    need_free("the temp folder's drive", tempfile.gettempdir(), MIN_FREE_TEMP_BYTES)
 
 
 def patch_wav2vec2(model_dir: Path) -> None:

@@ -384,6 +384,20 @@ def _git_prepare(tool_name: str, script: str, model_dir) -> Optional[str]:
         python = sys.executable  # a source run: this interpreter
     if not python:  # a frozen build's sys.executable is the app, not Python
         return f'setting {tool_name} up failed: no Python here to prepare it with'
+    if not getattr(sys, 'frozen', False):
+        # A source run shares the tool folder with the installed app on a dev box, and the step
+        # moves a venv this interpreter did not build aside: the app's own.  Say why and stop,
+        # the rule Nunba's tts/backend_venv.py keeps (review rv_demo3 of b3e398c77).
+        tool_venv = os.path.join(str(model_dir), '.venv')
+        if os.path.isdir(tool_venv):
+            from core.venv_paths import venv_mismatch_at
+            foreign = venv_mismatch_at(tool_venv, f"{tool_name}'s venv")
+            if foreign:
+                # The way out is named, as Nunba's rule names its own: a source run (a dev box,
+                # or a non-frozen server image) gives itself its own model folder.
+                return _setup_reason(
+                    f'{foreign}.  A source run does not replace a venv it did not build; set '
+                    f'HEVOLVE_MODEL_DIR to give this run its own model folder', limit=None)
     with _pip_lock(tool_name):
         logger.info(f"{tool_name} setup: preparing {model_dir}")
         try:
