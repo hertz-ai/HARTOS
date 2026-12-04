@@ -780,7 +780,9 @@ class GoalManager:
         and the cause.  With a person (B2b) the result says 'ask_pending':
         the hand-off puts the question on one card once this pause commits
         (put_question_to_its_person); asked again only when that card is no
-        longer open.  No push carries the question (it is the card's field).
+        longer open, while a bell rung because no card could be shown stands
+        and is not rung again.  No push carries the question (it is the
+        card's field).
         """
         from datetime import datetime
         from integrations.social.models import AgentGoal

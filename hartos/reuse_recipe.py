@@ -608,14 +608,10 @@ def save_conversation_db(text, user_id, prompt_id, database_url, request_id):
 
 def _reuse_agent_personas(prompt_id):
     """The persona names this agent declares (its prompt file's 'personas');
-    [] when it declares none or the file cannot be read."""
-    try:
-        with open(helper_fun.safe_prompt_path(prompt_id), 'r', encoding='utf-8') as f:
-            data = json.load(f) or {}
-    except Exception:
-        return []
-    return [p['name'] for p in (data.get('personas') or [])
-            if isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'].strip()]
+    [] when it declares none or the file cannot be read.  The names of
+    core.flow_progress.agent_personas, the one reader of them (rv_c8910 M1)."""
+    from core.flow_progress import agent_personas
+    return [p['name'] for p in agent_personas(prompt_id)]
 
 
 def _reuse_place_persona(user_id, prompt_id, personas):
@@ -8964,9 +8960,11 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # refused).  When nothing of this turn passes, this turn's own prose
         # the rules refused (_reuse_turn_refused_prose), never raw verdict
         # JSON or the steer.  With no seed recorded for this request the walk
-        # reads the whole log as before.  When this turn wrote no prose, the
-        # text of its newest send that reached the person
-        # (_reuse_turn_delivered_send): the turn did reach them.  When it
+        # reads the whole log as before.  When this turn wrote no prose, its
+        # newest send that reached the person (_reuse_turn_delivered_send),
+        # as _reuse_send_reply_text replies with it: the words of the
+        # message that made it when the send carried only a piece of them,
+        # else the send's text (rv_96a5 F4): the turn did reach them.  When it
         # reached them with nothing at all, the reply is the one honest
         # failed-turn sentence (core.agent_tools.user_facing_error, which
         # is_user_facing_error recognises downstream), never the tail: live on build 69
@@ -9002,11 +9000,13 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                 _why = "this turn's own words the answer rules refused"
                 # Words riding a tool call are the model's note to its tool
                 # (_reuse_message_is_user_answer).  When this turn's send
-                # reached the person, that send is the reply (the branch
-                # below), not the note.  Live 2026-11-18 17:53 IST, speech
-                # agent 1794540972213 on the local 4B: "Arun!" reached the
-                # child, then the child read "I see the child responded with
-                # \"Aaa!\" ... Let me save the child's response:", the words
+                # reached the person, the branch below replies with it, not
+                # with the note: the send's text, or the words of the message
+                # that made it when the send carried only a piece of them
+                # (_reuse_send_reply_text, rv_96a5 F4).  Live 2026-11-18
+                # 17:53 IST, speech agent 1794540972213 on the local 4B:
+                # "Arun!" reached the child, then the child read "I see the
+                # child responded with \"Aaa!\" ... Let me save the child's response:", the words
                 # on the save call.  A lesson written into a save call in a
                 # turn that sent nothing is still delivered (p3c in
                 # tests/unit/test_a_reply_is_never_a_seats_own_note.py).
@@ -10445,7 +10445,7 @@ def _reuse_wait_for_the_person(user_prompt, action_id, reason):
         asked_in=request_id_list.get(user_prompt))
     current_app.logger.info(
         f"[REUSE-WAIT] action {action_id} holds for the person's reply "
-        f"({reason}); ledger block {'taken' if held else 'already held or refused'}")
+        f"({reason}); wait {'taken' if held else 'already held or refused'}")
     return held
 
 

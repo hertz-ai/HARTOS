@@ -20,7 +20,10 @@ Pinned here, on the real code:
      dropped results no longer rides on the system message.  It is a user
      message standing where the trim's first change is: the first dropped
      message, or the first cut one if that is earlier, and never before the
-     system message.  The system message is the caller's, byte for byte.
+     system message.  When that message is a tool result, the note stands
+     above the call it answers: a call and its results are one unit
+     (ContextFit._drop_units).  The system message is the caller's, byte
+     for byte.
      A user message because the served template refuses any other place for
      a system message: Qwen3.5-4B's /apply-template on the desktop answered
      500 "System message must be at the beginning" (measured 2026-12-03).
@@ -221,10 +224,13 @@ def test_a_dropped_result_is_named_where_the_drop_was(old, monkeypatch, tmp_path
     assert lol.read_elided(pid, lol.elision_scope(user_id='u1')) == body['messages'][2]['content']
 
 
-def test_a_cut_is_explained_right_above_the_message_it_cut(monkeypatch, tmp_path):
-    """W5, a cut and no drop: the note stands right above the first message
-    that carries a pointer, the system message is the caller's, the newest
-    message stays last, and the body is within its budget."""
+def test_a_cut_result_is_explained_above_the_call_it_answers(monkeypatch, tmp_path):
+    """W5, a cut and no drop: the cut message is a tool result, and a call
+    and its result are one unit (ContextFit._drop_units), so the note stands
+    right above the call, never between the call and its result (rv_d6 F1:
+    6 of 119 logged eliding bodies had that split).  The system message is
+    the caller's, the newest message stays last, and the body is within its
+    budget."""
     body, _ = cases()['w2_cut_pointer']
     new_body, n_dropped, _n_cut, _b, after, budget = _fit(
         'w2_cut_pointer', monkeypatch, tmp_path)
@@ -234,7 +240,8 @@ def test_a_cut_is_explained_right_above_the_message_it_cut(monkeypatch, tmp_path
     at = _note_at(msgs)
     first_pointer = next(i for i, m in enumerate(msgs)
                          if i != at and _POINTER.search(str(m.get('content'))))
-    assert at == first_pointer - 1
+    assert msgs[at + 1] == body['messages'][2]  # the call, as its caller sent it
+    assert at + 2 == first_pointer
     assert msgs[-1]['role'] == 'tool' and _POINTER.search(msgs[-1]['content'])
     assert 'get_data_by_key' in msgs[at]['content']
 

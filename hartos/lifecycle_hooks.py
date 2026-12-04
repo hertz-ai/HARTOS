@@ -5215,8 +5215,8 @@ def committed_answer_words(user_prompt: str, action_id: int,
 
     ``since`` (an aware datetime): the record must also have been made at or
     after it, by its own ``timestamp``; a record without a readable one is
-    not shown to be that recent, and gives None.  /chat's build turn passes
-    the moment the turn began (create_recipe.build_turn_answer, #355).
+    not shown to be that recent, and gives None.  create_recipe.recipe()
+    passes the moment its build turn began, through build_turn_answer (#355).
 
     All of these must hold, else None:
       * the action's NEWEST durable evidence record (_record_verifier_evidence

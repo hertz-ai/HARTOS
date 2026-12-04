@@ -3284,18 +3284,28 @@ class ContextFit:
         elif live and _save_elided(live):
             # The note stands where the trim first changed the body: the
             # first dropped message's place, or the first cut message's when
-            # that is earlier.  Never before the system message, which keeps
-            # the caller's bytes (a cut of it, the last resort above, carries
-            # its own pointer).  Everything before the note is the body as
-            # its caller built it, so the bytes a server's prompt cache can
-            # reuse end no earlier than the trim's own first change, and
-            # "below" in the note is true of every pointer it explains
-            # except one in a cut system prompt.  Before 2026-12-03 the note was appended
-            # to the system message, which changed the prompt's first bytes
-            # on every trim that elided (owner D6, "respect KV cache reuse").
-            first_change = min(dropped_at + [i for i, _m, _c in cut_log],
-                               default=start)
-            messages.insert(max(start, first_change), note)
+            # that is earlier, taken back to the first message of its unit
+            # (ContextFit._drop_units): a cut tool result's note stands above
+            # the call it answers, never between the two (review rv_d6 F1:
+            # 6 of 119 logged eliding bodies would have been split, 2 of
+            # them a person's chat turns).  Never before the system message,
+            # which keeps the caller's bytes (a cut of it, the last resort
+            # above, carries its own pointer).  Everything before the note
+            # is the body as its caller built it, so the bytes a server's
+            # prompt cache can reuse end at the trim's own first change (or
+            # at the call above it), and "below" in the note is true of
+            # every pointer it explains except one in a cut system prompt.
+            # Before 2026-12-03 the note was appended to the system message,
+            # which changed the prompt's first bytes on every trim that
+            # elided (owner D6, "respect KV cache reuse").
+            first_change = max(start, min(
+                dropped_at + [i for i, _m, _c in cut_log], default=start))
+            unit = (ContextFit._drop_units(messages).get(id(messages[first_change]))
+                    if first_change < len(messages) else None)
+            if unit:
+                first_change = min(i for i, m in enumerate(messages)
+                                   if any(m is u for u in unit))
+            messages.insert(first_change, note)
         elif live:
             messages[:] = [ContextFit.strip_pointers(m) for m in messages]
 
