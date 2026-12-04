@@ -1474,9 +1474,7 @@ class ToolWorker:
             request_timeout: Max seconds for a single request.
             idle_timeout: Seconds of inactivity after which the worker is
                           auto-stopped to free VRAM. Default 5 min.
-                          Set to 0 to disable auto-stop.  A worker off
-                          the GPU (holds_vram) holds none, so idle time
-                          alone does not stop it; RAM pressure does.
+                          Set to 0 to disable auto-stop.
             python_exe: Python interpreter to spawn the worker subprocess
                         under. None (default) = `_resolve_python_exe()`,
                         which picks python-embed when present else
@@ -1524,10 +1522,10 @@ class ToolWorker:
         # the model's loader before the start and read at _get_or_start time.
         # None (a tool started any other way) books VRAM as before.
         self.run_mode: Optional[str] = None
-        # The device the worker's own replies name ('cuda', 'cpu'): a tool
-        # that picks it in its child at load says it only there (mms_tts,
-        # gpu_preferred_device).  None until the first reply of each start.
-        self.device: Optional[str] = None
+        # The start (worker process) whose device the lifecycle was told
+        # (_note_device): a voice picks its device in its child at load
+        # (mms_tts, gpu_preferred_device) and names it only in its replies.
+        self._device_told_for: Optional[GPUWorker] = None
 
         self._worker: Optional[GPUWorker] = None
         self._lock = threading.Lock()
@@ -1717,7 +1715,8 @@ class ToolWorker:
         except WorkerError as e:
             return {'error': f'{self.tool_name} worker error: {e}'}
 
-        # Request succeeded: note the device it ran on, reset idle timer
+        # Request succeeded: tell the lifecycle where a voice runs and that
+        # it was used, reset idle timer
         self._note_device(result)
         self._touch_idle()
         return result
@@ -1782,12 +1781,6 @@ class ToolWorker:
         w = self._worker
         return w is not None and w.is_alive()
 
-    def holds_vram(self) -> bool:
-        """Whether this worker's model sits in GPU memory: the orchestrator
-        did not put it off the GPU (run_mode, as try_free_vram reads it) and
-        its own replies do not say it runs on the CPU (``device``)."""
-        return self.run_mode in (None, 'gpu') and self.device != 'cpu'
-
     def set_idle_timeout(self, seconds: float) -> None:
         """Update the idle auto-stop threshold.
 
@@ -1851,21 +1844,15 @@ class ToolWorker:
             return
         # Asked before taking our lock: the lifecycle manager takes its own.
         held = self._held_by_its_pin()
-        # A worker off the GPU holds no VRAM, so stopping it frees none and
-        # the next reply pays a cold start (live 2026-12-04, mms_tts on the
-        # CPU: 19.5 s for a first sentence of 19 characters).  Only RAM
-        # pressure, read as holds() reads it for a model on the CPU, stops it.
-        kept_off_gpu = not self.holds_vram() and not self._ram_is_short()
         with self._lock:
             elapsed = time.monotonic() - self._last_used
             if elapsed + 0.5 < self.idle_timeout:
                 return  # someone used it recently, skip
-            if ((held or kept_off_gpu)
-                    and self._worker is not None and self._worker.is_alive()):
-                # Its model is held (ModelLifecycleManager.holds: pinned, or
-                # the active voice with no memory pressure), or it is off the
-                # GPU with RAM to spare: look again after another idle
-                # period.  _last_used is left as it is,
+            if held and self._worker is not None and self._worker.is_alive():
+                # Its model is held (ModelLifecycleManager.holds: pinned, the
+                # active voice or a voice on the CPU, with no pressure on the
+                # memory it sits in): look again after another idle period.
+                # _last_used is left as it is,
                 # so LRU eviction (try_free_vram) still sees it idle, and an
                 # explicit stop() still stops it.  This timer used to stop
                 # the pinned voice after 300 s (walk 2026-11-23, mms_tts).
@@ -1878,8 +1865,7 @@ class ToolWorker:
             if self._worker is not None and self._worker.is_alive():
                 logger.info(
                     f"{self.tool_name}: idle for {self.idle_timeout:.0f}s, "
-                    f"stopping worker to free "
-                    f"{'VRAM' if self.holds_vram() else 'RAM'}"
+                    f"stopping worker to free VRAM"
                 )
                 try:
                     self._worker.stop()
@@ -1908,27 +1894,33 @@ class ToolWorker:
             get_model_lifecycle_manager)
         return get_model_lifecycle_manager().holds(self._lifecycle_name())
 
-    def _ram_is_short(self) -> bool:
-        """RAM is under pressure, by the lifecycle manager's reading (the one
-        its holds() applies to a model on the CPU)."""
-        from integrations.service_tools.model_lifecycle import (
-            get_model_lifecycle_manager)
-        return get_model_lifecycle_manager()._detect_ram_pressure()
-
     def _note_device(self, result: Dict[str, Any]) -> None:
-        """Keep the device a reply names, and say once per start when that
-        puts the worker off the GPU."""
-        said = result.get('device') if isinstance(result, dict) else None
-        if not said or said == self.device:
+        """For a voice: tell the lifecycle, once per start, the device its
+        reply names, as whisper_tool tells its own load (notify_loaded); and
+        on every reply that it was used, as phonetic_tool marks its own.
+        Its record (ModelState.device) is the one place holds(), the
+        pressure phases and the dashboard read where it sits.  Any other
+        tool: its own load registers it, and nothing is told here."""
+        from integrations.channels.media.tts_router import ENGINE_REGISTRY
+        if self.tool_name not in ENGINE_REGISTRY:
             return
-        was_on_gpu = self.holds_vram()
-        self.device = str(said)
-        if was_on_gpu and not self.holds_vram():
-            self._say_it_stays_loaded()
-
-    def _say_it_stays_loaded(self) -> None:
-        logger.info(f"{self.tool_name}: runs off the GPU, so idle time does not "
-                    f"stop it (no VRAM to free); RAM pressure still does")
+        said = result.get('device') if isinstance(result, dict) else None
+        worker = self._worker
+        try:
+            if said and worker is not None and self._device_told_for is not worker:
+                self._device_told_for = worker
+                from integrations.service_tools.model_orchestrator import (
+                    get_orchestrator)
+                get_orchestrator().notify_loaded(
+                    'tts', self.tool_name,
+                    device='gpu' if said == 'cuda' else 'cpu')
+            from integrations.service_tools.model_lifecycle import (
+                get_model_lifecycle_manager)
+            get_model_lifecycle_manager().notify_access(self._lifecycle_name())
+        except Exception:
+            # The reply stands; only the lifecycle's record of it is missing.
+            logger.exception(f"{self.tool_name}: the lifecycle was not told of "
+                             f"this reply")
 
     # ── Internals ─────────────────────────────────────────────────
 
@@ -1947,8 +1939,6 @@ class ToolWorker:
                 # no VRAM, stops no other worker, and its child sees no GPU
                 # (design 1125 H2).
                 on_gpu = self.run_mode in (None, 'gpu')
-                # A new child picks its device again (mms_tts: at its load).
-                self.device = None
                 # Allocate VRAM INSIDE the lock so concurrent call()
                 # invocations don't double-count. T138 fix (c).
                 # If allocate() returns False (GPU full), try evicting
@@ -1998,8 +1988,6 @@ class ToolWorker:
                 )
                 self._worker.start()
                 spawned = True
-                if not on_gpu:
-                    self._say_it_stays_loaded()
             worker = self._worker
         if spawned:
             # Fire observer event OUTSIDE the lock so callbacks can

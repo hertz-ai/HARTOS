@@ -97,6 +97,20 @@ def _is_language_model(state) -> bool:
     return state.name.startswith('llm-') or state.model_type == ModelType.LLM
 
 
+def _kept_through_idle(state) -> bool:
+    """Idle time alone never unloads this record: it is ``pressure_evict_only``
+    (J214: the active voice), or it is a voice on the CPU.  A voice on the CPU
+    holds no VRAM, so unloading it frees nothing on the GPU and its next reply
+    pays a cold start (live 2026-12-04 08:43: mms_tts on the CPU idled out and
+    the next reply's first sentence took 19.5 s).  RAM pressure (phase 4)
+    still takes it.  Where a voice sits is its record's device, which its
+    worker tells from its first reply (gpu_worker.ToolWorker._note_device).
+    The passive sweep (_update_priorities) and a worker's own idle timer
+    (holds) both read this, so the two give one answer."""
+    return state.pressure_evict_only or (
+        state.model_type == ModelType.TTS and state.device == ModelDevice.CPU)
+
+
 @dataclass
 class ModelState:
     """Per-model lifecycle state."""
@@ -936,7 +950,8 @@ class ModelLifecycleManager:
             voice (J214) carries it.  Main-tier chat LLMs carry it
             too, but no eviction path unloads a language-model record
             (``_is_language_model``), so for them it only caps the
-            priority.
+            priority.  A voice on the CPU is kept the same way
+            (``_kept_through_idle``).
         """
         now = time.time()
         with self._lock:
@@ -975,11 +990,11 @@ class ModelLifecycleManager:
                 else:
                     # Past the idle timeout. A normal model becomes
                     # EVICTABLE and is swept up by _evict_idle_models
-                    # in phase 7. A pressure_evict_only model is
-                    # capped at IDLE so it survives the passive sweep
-                    # and only gets unloaded when VRAM pressure forces
-                    # the hand in phase 3.
-                    if state.pressure_evict_only:
+                    # in phase 7. A pressure_evict_only model, or a
+                    # voice on the CPU, is capped at IDLE so it survives
+                    # the passive sweep and only gets unloaded when
+                    # memory pressure forces the hand (phases 3 and 4).
+                    if _kept_through_idle(state):
                         state.priority = ModelPriority.IDLE
                     else:
                         state.priority = ModelPriority.EVICTABLE
@@ -3005,24 +3020,31 @@ class ModelLifecycleManager:
 
     def holds(self, model_name: str) -> bool:
         """True while ``model_name`` is kept through idle time: it is
-        ``pinned``, or ``pressure_evict_only`` (J214: the active voice) and
-        the memory it sits in is not under pressure (VRAM for a model on
-        the GPU, RAM for one on the CPU, as phases 3 and 4 choose).  A pin
-        staged before the model was tracked counts too; where that model
-        sits is not known yet, so either pressure ends it.
+        ``pinned``, or kept by ``_kept_through_idle`` (J214: the active
+        voice; a voice on the CPU) and the memory it sits in is not under
+        pressure (VRAM for a model on the GPU, RAM for one on the CPU, as
+        phases 3 and 4 choose).  A pin staged before the model was tracked
+        counts too; where that model sits is not known yet, so either
+        pressure ends it.  So does a record a lifecycle phase marked
+        unloaded while its worker still runs (the unload of a voice row
+        stops no worker): it says nowhere.  It read as on the CPU, so a GPU
+        voice the VRAM-pressure phase had let go was kept under that
+        pressure by its worker's timer.
 
         For a loader that stops its own idle model (gpu_worker.ToolWorker's
-        idle timer); the passive sweep here reads the same two flags.
+        idle timer); the passive sweep here reads the same rule.
         """
         with self._lock:
             state = self._models.get(model_name)
             if state is not None:
                 if state.pinned:
                     return True
-                if not state.pressure_evict_only:
+                if not _kept_through_idle(state):
                     return False
                 on_gpu = state.device in (ModelDevice.GPU, ModelDevice.CPU_OFFLOAD)
-                on_cpu = not on_gpu
+                on_cpu = state.device == ModelDevice.CPU
+                if not (on_gpu or on_cpu):
+                    on_gpu = on_cpu = True
             else:
                 staged = self._persisted_hints.get(model_name) or {}
                 if not staged.get('pressure_evict_only'):
