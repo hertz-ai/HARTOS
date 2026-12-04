@@ -25,7 +25,8 @@ Each final logs one line of counts and tags, never its words: where it
 starts and ends in the connection, its kind, words decoded and sent, whether
 its tail label answered (tail=), its voices and their tags, whether a hint
 was applied, decode ms and the wait after the decode (ablation plan 12-03,
-2.1).
+2.1), and since C13 how many words the labels left undecided, how many of
+those speech_confidence dropped, and its state (none, learning, ready).
 
 Through the real stream handler, the real _SpeechLabels and _emit_final; the
 label op (speech_in), Whisper (_transcribe_buffer) and, for two voices, the
@@ -60,7 +61,9 @@ PER_FINAL = re.compile(
     r"STT final \((?P<kind>\w+)\): start=(?P<start>\S+) end=(?P<end>\S+) "
     r"decoded=(?P<decoded>\d+) sent=(?P<sent>\d+) tail=(?P<judged>yes|no) "
     r"voices=(?P<voices>\d+) tags=(?P<tags>\S+) hint=(?P<hint>yes|no) "
-    r"decode_ms=(?P<decode_ms>\d+) diarize_wait_ms=(?P<wait_ms>\d+)"
+    r"decode_ms=(?P<decode_ms>\d+) diarize_wait_ms=(?P<wait_ms>\d+) "
+    r"undecided=(?P<undecided>\d+) judged_out=(?P<judged_out>\d+) "
+    r"confidence=(?P<confidence>none|learning|ready)"
     r"(?P<unjudged> \(no tail label\))?$")
 
 

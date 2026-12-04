@@ -56,7 +56,7 @@ raw openai SDK all funnel through httpx here) and it is already where
 arithmetic are the same number by construction, which is what stops them
 drifting apart.
 
-RED BEFORE GREEN: ``_compact_tool_schema`` does not exist at HEAD, so every
+RED BEFORE GREEN: ``ContextFit.compact_tool_schema`` does not exist at HEAD, so every
 test below fails at import/attribute lookup.
 
     python -m pytest tests/unit/test_wire_compacts_the_tool_schema.py --noconftest -q
@@ -98,7 +98,7 @@ def test_optional_wrapper_collapses_to_the_plain_type(wire):
     on the measured body).
     """
     body = {'tools': [_tool('gh_pr_open', {'repo': _optional_str('repo')})]}
-    out, saved = wire._compact_tool_schema(body)
+    out, saved = wire.ContextFit.compact_tool_schema(body)
     spec = out['tools'][0]['function']['parameters']['properties']['repo']
     assert spec.get('type') == 'string', (
         'the non-null branch must survive as a plain type, got %r' % (spec,))
@@ -114,7 +114,7 @@ def test_a_required_argument_keeps_its_union(wire):
     normalise its serialisation.
     """
     body = {'tools': [_tool('t', {'x': _optional_str('x')}, required=['x'])]}
-    out, _ = wire._compact_tool_schema(body)
+    out, _ = wire.ContextFit.compact_tool_schema(body)
     spec = out['tools'][0]['function']['parameters']['properties']['x']
     assert 'anyOf' in spec, (
         'a REQUIRED property still has to admit null explicitly; collapsing '
@@ -132,7 +132,7 @@ def test_redundant_null_default_is_dropped_but_a_real_default_is_kept(wire):
         'mode': {'type': 'string', 'default': 'hybrid',
                  'description': "Search mode: 'hybrid', 'semantic', 'text'."},
     })]}
-    out, _ = wire._compact_tool_schema(body)
+    out, _ = wire.ContextFit.compact_tool_schema(body)
     props = out['tools'][0]['function']['parameters']['properties']
     assert 'default' not in props['since']
     assert props['mode']['default'] == 'hybrid', (
@@ -147,7 +147,7 @@ def test_name_echo_description_is_dropped_but_a_real_one_is_kept(wire):
         'query': {'type': 'string',
                   'description': 'What to look for, in natural language.'},
     })]}
-    out, _ = wire._compact_tool_schema(body)
+    out, _ = wire.ContextFit.compact_tool_schema(body)
     props = out['tools'][0]['function']['parameters']['properties']
     assert 'description' not in props['head_branch']
     assert props['query']['description'].startswith('What to look for'), (
@@ -177,7 +177,7 @@ def test_nothing_is_lost_that_the_model_needs(wire):
         _tool('get_user_id', {}),
     ]
     before = copy.deepcopy(tools)
-    out, saved = wire._compact_tool_schema({'tools': tools})
+    out, saved = wire.ContextFit.compact_tool_schema({'tools': tools})
 
     def shape(block):
         return {f['function']['name']: (
@@ -201,8 +201,8 @@ def test_it_is_idempotent(wire):
     reporting a saving would force a needless re-serialisation forever.
     """
     body = {'tools': [_tool('t', {'a': _optional_str('a')})]}
-    once, saved1 = wire._compact_tool_schema(body)
-    twice, saved2 = wire._compact_tool_schema(once)
+    once, saved1 = wire.ContextFit.compact_tool_schema(body)
+    twice, saved2 = wire.ContextFit.compact_tool_schema(once)
     assert saved1 > 0
     assert saved2 == 0
     assert twice['tools'] == once['tools']
@@ -211,7 +211,7 @@ def test_it_is_idempotent(wire):
 def test_a_body_with_no_tools_is_untouched(wire):
     """The 69% of bodies carrying no tools must not pay for this."""
     body = {'messages': [{'role': 'user', 'content': 'hi'}]}
-    out, saved = wire._compact_tool_schema(body)
+    out, saved = wire.ContextFit.compact_tool_schema(body)
     assert out is body and saved == 0
 
 
@@ -226,13 +226,13 @@ def test_malformed_schema_never_raises(wire):
                       {'function': {'name': 'x', 'parameters': 'not-a-dict'}},
                       {'function': {'name': 'y', 'parameters':
                                     {'properties': {'a': 'not-a-dict'}}}}]}
-    out, saved = wire._compact_tool_schema(body)
+    out, saved = wire.ContextFit.compact_tool_schema(body)
     assert saved == 0
     assert json.dumps(out)  # still serialisable
 
 
 def test_the_budget_sees_the_compacted_schema(wire, monkeypatch):
-    """``_trim_to_budget`` must charge what actually goes on the wire.
+    """``ContextFit.trim_to_budget`` must charge what actually goes on the wire.
 
     If the compaction happened after ``_schema_tokens`` was computed, the
     budget would be pessimistic by exactly the saving and the degrade branch
@@ -245,8 +245,8 @@ def test_the_budget_sees_the_compacted_schema(wire, monkeypatch):
             'messages': [{'role': 'user', 'content': 'go'}],
             'tools': tools}
     fat = wire._schema_tokens(body, None)
-    out = wire._trim_to_budget(copy.deepcopy(body))[0]
+    out = wire.ContextFit.trim_to_budget(copy.deepcopy(body))[0]
     lean = wire._schema_tokens(out, None)
     assert lean < fat, (
-        'the body returned by _trim_to_budget still carries the uncompacted '
+        'the body returned by ContextFit.trim_to_budget still carries the uncompacted '
         'schema (%d tok) - the wire pays the full cost' % lean)

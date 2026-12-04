@@ -119,7 +119,7 @@ LLAMA_SLOTS_DEFAULT: int = 1
 # room; the cost is a slightly shorter trimmed history, which autogen tolerates.
 WIRE_TRIM_SAFETY_MARGIN_TOKENS: int = 2816       # 256 base + ~2560 template-render reserve
 # Put where the wire trim elided the MIDDLE of a message (head and tail kept:
-# core.llm_outbound_logger._truncate_msg_content).
+# core.llm_outbound_logger.ContextFit.truncate_msg_content).
 WIRE_TRIM_MARKER: str = '\n...[truncated middle]...\n'
 # Where a REUSE dispatch turn's head (the action marker and the user's words)
 # ends and its recipe steps begin.  Written by
@@ -147,7 +147,7 @@ NO_TOOL_STEP_RECORD: str = 'no-op: action completed without tool execution'
 # same literal as _REUSE_ACTION_MESSAGE_PREFIX (its extract-and-exec tests need
 # its constants literal; tests/unit/test_wire_trim_keeps_the_newest_order.py
 # pins the two equal).  Read by the wire trim to find the NEWEST order in a
-# user turn the ROLE-ORDER-GUARD merged from several (keep_head_cut).
+# user turn the ROLE-ORDER-GUARD merged from several (ContextFit.keep_head_cut).
 ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # The seats a person's words arrive from in a group chat: CREATE's user proxy
 # (create_recipe.create_agents, 'UserProxy') and REUSE's ('User').  In a native

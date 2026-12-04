@@ -747,12 +747,23 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
+                    # C13: Whisper's own signals for each word, which the
+                    # decode used to throw away: the word's probability and
+                    # its segment's no-speech probability and log probability.
+                    # Speech or not is judged by them (speech_confidence);
+                    # without all three the row carries the times only.
+                    seg_signals = (getattr(seg, 'no_speech_prob', None),
+                                   getattr(seg, 'avg_logprob', None))
                     for w in words:
                         w_start, w_end = getattr(w, 'start', None), getattr(w, 'end', None)
                         if w_start is not None and w_end is not None:
-                            kept_words.append([round(float(w_start), 2),
-                                               round(float(w_end), 2),
-                                               getattr(w, 'word', '') or ''])
+                            row = [round(float(w_start), 2), round(float(w_end), 2),
+                                   getattr(w, 'word', '') or '']
+                            signals = (getattr(w, 'probability', None),) + seg_signals
+                            if all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                   for v in signals):
+                                row += [round(float(v), 4) for v in signals]
+                            kept_words.append(row)
                 yield seg.text
 
         # Consumed HERE: the encode runs while the segments iterate.
@@ -794,13 +805,16 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 QUIET_AFTER_WORDS = 'quiet_after_words_s'
 
 
-#: The words the model kept, as [start_s, end_s, word], in the decode's answer
-#: (worker JSON only, never sent to a page).  The stream cuts a buffer that
+#: The words the model kept, as [start_s, end_s, word, probability,
+#: no_speech_prob, avg_logprob] (the last three, Whisper's own signals, only
+#: when the engine gives all of them; C13), in the decode's answer (worker
+#: JSON only, never sent to a page).  Every reader reads fields 0-2 alone but
+#: speech_confidence.  The stream cuts a buffer that
 #: reached its 60 s ceiling in the longest quiet between them
 #: (_cut_at_longest_quiet), so the ceiling never splits a word or a sentence
 #: the pause would have ended (owner 2026-11-30: "we have auto pause based on
 #: pause duration"); and a final keeps the ones its speech labels call speech
-#: (_HeardSpeech).
+#: (_HeardSpeech), judging the ones they leave undecided (_speech_or_not).
 KEPT_WORDS = 'kept_words'
 #: How a stream's utterance ended, as the stream names its finals: the page
 #: ended it, its pause ended it, or its 60 s ceiling did.  Only these finals
@@ -2140,9 +2154,13 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
 
     ``heard``: an open mic's speech labels for this final, snapshotted when
     it closed (_HeardSpeech), and ``end``: where its audio ends in the
-    connection, in bytes.  The final keeps the words they place in or near
-    labelled speech.  Its start is taken here, after the finals before it
-    are done, since a ceiling final may have carried audio in front of it.
+    connection, in bytes.  The final keeps the words they place in labelled
+    speech, drops those in audio they settled silent, and has the words
+    they leave undecided (near speech, or not yet settled) judged by
+    speech_confidence (C13, _speech_or_not); after the send the camera may
+    teach it about those (_taught_by_sight).  Its start is taken here, after
+    the finals before it are done, since a ceiling final may have carried
+    audio in front of it.
     Its voice is heard by the labelled speech in it (_HeardSpeech.speech_of,
     C8): the voiceprint never takes the room around the speech, and the
     phones still hear all of it.  A final with labelled speech that Whisper
@@ -2199,7 +2217,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     label"), its voices and their tags, whether the decode was hinted
     (hint=yes|no, C12; until C12 a constant no), the decode's ms, and the
     ms from the decode to the send (the tail, who
-    spoke when and each voice's hearing).  tail=yes is not a verdict on
+    spoke when and each voice's hearing), and (C13) how many words the
+    labels left undecided, how many of those speech_confidence dropped
+    (judged_out), and its state (confidence=none|learning|ready).  tail=yes is not a verdict on
     every word: the keep rule drops a word only where ``needed`` windows
     answered, so the newest 1 to 1.5 s still goes out unjudged
     (hevolve-66e6 12-03; rv_9403 F1).
@@ -2274,11 +2294,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             tail.set_result(None)
         judged = bool(await tail)
     decoded = len(words) if words else len(text.split())
-    # An open mic's final keeps the words its speech labels place in or near
-    # labelled speech (_HeardSpeech; owner 11-30, "keep only the spkdn").  A
-    # final with no labels, or no word times, is sent as the model wrote it.
+    # An open mic's final keeps the words its speech labels place in labelled
+    # speech (_HeardSpeech; owner 11-30, "keep only the spkdn") and drops the
+    # ones in audio they settled silent; the words they leave undecided are
+    # judged by cross-modal confidence learned on this device (C13,
+    # _speech_or_not, on a thread).  A final with no labels, or no word
+    # times, is sent as the model wrote it.
+    undecided, judged_out = [], 0
     if heard is not None and words and text and start_s is not None:
-        said = [w for w in words if heard.keeps(start_s + w[0], start_s + w[1])]
+        said, undecided, judged_out = await loop.run_in_executor(
+            None, _speech_or_not, heard, start_s, words)
         if len(said) < len(words):
             text = ''.join(w[2] for w in said).strip()
             words = said
@@ -2400,15 +2425,34 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # voice model is still downloading).  Its own message, never a
         # transcript, so no page takes it for speech.
         await websocket.send(json.dumps({'notice': notice}))
+    # C13: the camera, where an agent already has it on, teaches speech or
+    # not about the words NeMo left undecided, kept or dropped: after the
+    # send, off the final's path, as the stream's one camera question in
+    # flight (lane.sight, shared with C11's binding), never a wait.
+    from integrations.audio import speech_confidence
+    confidence = speech_confidence.state()
+    if (undecided and lane is not None and closed is not None and user_id and not call_id
+            and start_s is not None and confidence != 'none'
+            and (lane.sight is None or lane.sight.done())):
+        signals = [speech_confidence.signals(w) for w in undecided]
+        if any(x is not None for x in signals):
+            back = closed[1] / bytes_per_s
+            s = start_s + min(w[0] for w in undecided)
+            e = start_s + max(w[1] for w in undecided)
+            lane.sight = loop.run_in_executor(
+                None, _taught_by_sight, user_id, signals,
+                closed[0] - (back - s), closed[0] - (back - e))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
-        "hint=%s decode_ms=%d diarize_wait_ms=%d%s", kind,
+        "hint=%s decode_ms=%d diarize_wait_ms=%d undecided=%d judged_out=%d "
+        "confidence=%s%s", kind,
         '-' if start_s is None else '%.2f' % start_s,
         '-' if start_s is None else '%.2f' % (start_s + len(pcm) / bytes_per_s),
         decoded, sent, 'yes' if judged else 'no', len(tags), ','.join(tags) or '-',
         'yes' if hint else 'no',
         (decoded_at - decode_from) * 1000, ((out_at or time.perf_counter()) - decoded_at) * 1000,
+        len(undecided), judged_out, confidence,
         '' if judged or not sent else ' (no tail label)')
     return bool(text)
 
@@ -2498,6 +2542,62 @@ def _bind_by_sight(user_id, voiced: bytes, seen_from: float, seen_to: float):
         return ResonanceIdentifier().bind_by_sight(str(user_id), voiced, seen_from, seen_to)
     except Exception:
         logger.warning('STT stream: the voice was not bound by sight', exc_info=True)
+        return None
+
+
+def _speech_or_not(heard, start_s: float, words):
+    """C13 (identity design 12-03 as review F6 changed it; owner 12-03:
+    "based on cross modal confidence in realtime ... we can do adaptive
+    confidence tuning realtime"): which of a final's ``words`` (KEPT_WORDS
+    rows, times from the final's start ``start_s``) are sent, by its labels
+    ``heard`` and the device's speech_confidence (HevolveAI's
+    RealityDiscriminator), on a thread:
+      * a word in labelled speech is sent, and teaches REAL;
+      * a word in audio the labels settled silent with no speech near
+        (_HeardSpeech.keeps says no) is not sent, as before, and teaches
+        GENERATED;
+      * a word NeMo leaves undecided (near labelled speech but not in it, or
+        in audio too few windows answered over) is judged by the
+        discriminator's reading, taken before this final teaches it: dropped
+        only on a reading of generated, kept with none (as before C13).
+    Returns (the words sent, the undecided words, how many of those were
+    dropped)."""
+    from integrations.audio import speech_confidence
+    said, undecided, lessons, dropped = [], [], [], 0
+    for w in words:
+        s, e = start_s + w[0], start_s + w[1]
+        x = speech_confidence.signals(w)
+        if heard.in_speech(s, e):
+            said.append(w)
+            lessons.append((x, speech_confidence.REAL))
+        elif not heard.keeps(s, e):
+            lessons.append((x, speech_confidence.GENERATED))
+        else:
+            undecided.append(w)
+            if speech_confidence.judge(x) is False:
+                dropped += 1
+            else:
+                said.append(w)
+    speech_confidence.teach(lessons)
+    return said, undecided, dropped
+
+
+def _taught_by_sight(user_id, signals, seen_from: float, seen_to: float):
+    """C13, on a thread after a final is sent: the camera teaches the
+    device's speech_confidence about the words NeMo left undecided
+    (``signals``, one per word, None for a word with none) from what one
+    frame in ``seen_from``..``seen_to`` (the camera's clock) shows
+    (ResonanceIdentifier.talking_by_sight): 'real', 'generated', or None
+    (nothing taught).  Any error is logged, never raised."""
+    try:
+        from core.resonance_identifier import ResonanceIdentifier
+        taught = ResonanceIdentifier().talking_by_sight(str(user_id), seen_from, seen_to)
+        if taught:
+            from integrations.audio import speech_confidence
+            speech_confidence.teach([(x, taught) for x in signals])
+        return taught
+    except Exception:
+        logger.warning('STT stream: the camera did not teach speech or not', exc_info=True)
         return None
 
 
@@ -2920,9 +3020,17 @@ class _HeardSpeech:
                 merged.append([s, e])
         return merged
 
+    def in_speech(self, start_s: float, end_s: float) -> bool:
+        """The word Whisper timed at [start_s, end_s] (connection seconds)
+        lies in labelled speech: NeMo heard someone there.  Always sent, and
+        speech_confidence's REAL lesson (C13)."""
+        return any(end_s >= s and start_s <= e for s, e in self.spans)
+
     def keeps(self, start_s: float, end_s: float) -> bool:
         """The word Whisper timed at [start_s, end_s] (connection seconds)
-        stays in its final."""
+        stays in its final by the labels alone (before C13, the whole rule;
+        since C13 a word this keeps outside labelled speech is judged by
+        speech_confidence, _speech_or_not)."""
         for s, e in self.spans:
             if end_s >= s - STREAM_PAUSE_SECONDS and start_s <= e + STREAM_PAUSE_SECONDS:
                 return True

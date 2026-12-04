@@ -6579,8 +6579,8 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     # never block a chat turn on the optimisation; an untrimmed oversized body
     # still fails loudly at llama-server exactly as it did before this line.
     try:
-        from core.llm_outbound_logger import _trim_to_budget
-        body = _trim_to_budget(body)[0]
+        from core.llm_outbound_logger import ContextFit
+        body = ContextFit.trim_to_budget(body)[0]
     except Exception:
         logging.getLogger(__name__).debug(
             "_pooled_post_with_refusal_check: wire-trim skipped", exc_info=True)

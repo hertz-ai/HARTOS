@@ -157,15 +157,35 @@ class TestASungPartDoesNotWaitForAColdStart:
         monkeypatch.setattr(ma, '_start_tool', start)
         got = ma._generate_audio_music('', 'Singing: la la la', 20, '')
         assert seen == [('acestep', ma.SING_START_WAIT_S)]
-        assert 0 < ma.SING_START_WAIT_S <= 10
+        # Sized to a refusal (it answers at once); a real start always takes far longer, so a
+        # bigger budget only holds the reply (review ad12b914).
+        assert 0 < ma.SING_START_WAIT_S <= 2
         assert 'installed but cannot run right now' in got['error']
 
-    def test_other_callers_still_wait_for_the_start(self, monkeypatch):
-        """No budget given (video and every other caller): setup_tool as before."""
+    def test_every_caller_joins_a_start_already_running(self, monkeypatch):
+        """No budget (video, game music): it waits for the start as before, but through the
+        runtime's per-tool setup, so a start a sung part left running is joined, never raced by
+        a second AceStep (review ad12b914; the face's two-server race, rv_36c0)."""
+        done = Future()
+        done.set_result({'running': True})
         monkeypatch.setattr(rm.runtime_tool_manager, 'get_tool_status',
                             lambda tool: {'running': False})
-        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool', lambda tool: {'running': True})
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool_async', lambda tool: done)
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool',
+                            lambda tool: pytest.fail('a plain setup_tool races a running start'))
         assert ma._start_tool('ltx2') == {'running': True}
+
+    def test_a_start_that_fails_after_the_budget_is_still_logged(self, monkeypatch, caplog):
+        """The sung part has moved on; the start it left running still says why it failed."""
+        later = Future()
+        monkeypatch.setattr(rm.runtime_tool_manager, 'get_tool_status',
+                            lambda tool: {'running': False})
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool_async', lambda tool: later)
+        with caplog.at_level(logging.WARNING, logger=ma.logger.name):
+            ma._start_tool('acestep', wait_s=0.05)
+            later.set_result({'running': False, 'error': 'no port within 180 s'})
+        assert any('Auto-start of acestep refused: no port within 180 s' in r.getMessage()
+                   for r in caplog.records), [r.getMessage() for r in caplog.records]
 
 
 class TestTheRefusalIsLogged:

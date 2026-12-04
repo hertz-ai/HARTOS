@@ -2470,14 +2470,14 @@ def _context_limiter_classes():
             # autogen keeps a message's first n tokens.  A REUSE dispatch
             # turn keeps its marker and the user's words whole instead and
             # loses only steps -- the rule the wire trim applies
-            # (core.llm_outbound_logger.must_keep_head).  Review of
+            # (core.llm_outbound_logger.ContextFit.must_keep_head).  Review of
             # f97b6bed8: words over the 1,000-token per-message cap were cut
             # here first, the "follow these steps:" boundary with them.
-            from core.llm_outbound_logger import keep_head_cut, must_keep_head
+            from core.llm_outbound_logger import ContextFit
             from core.constants import WIRE_TRIM_MARKER
             role = ('user' if text in getattr(self, '_user_texts', ())
                     else None)
-            keep = must_keep_head(text, role)
+            keep = ContextFit.must_keep_head(text, role)
             if not keep:
                 return super()._truncate_tokens(text, n_tokens)
             util = transforms.transforms_util
@@ -2491,7 +2491,7 @@ def _context_limiter_classes():
                 tail = rest[-max(1, int(len(rest) * room
                                         / max(1, util.count_text_tokens(rest))
                                         * 0.9)):]
-            return keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
+            return ContextFit.keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
 
         def _bound_message(self, msg):
             # The per-message cut autogen gives every message it keeps (head
@@ -2517,9 +2517,9 @@ def _context_limiter_classes():
             # results, 3,386,616 chars together, passed a 1000-token limit and
             # every call to the hosted model was a bare 400. The bundle is one
             # message, so its calls share that message's allowance, and only
-            # when they do not fit (fit_texts_to_token_budget). New dicts only:
+            # when they do not fit (ContextFit.cap_texts). New dicts only:
             # the list may be the group chat's own.
-            from core.token_utils import fit_texts_to_token_budget
+            from core.llm_outbound_logger import ContextFit
             responses = msg.get('tool_responses') if isinstance(msg, dict) else None
             if not isinstance(responses, list) or not responses:
                 return msg
@@ -2527,7 +2527,7 @@ def _context_limiter_classes():
                      if isinstance(r, dict) and isinstance(r.get('content'), str)]
             if not slots:
                 return msg
-            fitted = fit_texts_to_token_budget(
+            fitted = ContextFit.cap_texts(
                 [responses[i]['content'] for i in slots],
                 min(self._max_tokens, self._max_tokens_per_message))
             bounded, cut = list(responses), False
@@ -2895,8 +2895,8 @@ class ToolMessageHandler:
         # applies the same rule but only sees local llama-server traffic, so
         # this last step of the agent path applies it too.  Dropping empty
         # user messages above can itself be what leaves none.
-        from core.llm_outbound_logger import ensure_user_turn
-        if ensure_user_turn(messages):
+        from core.llm_outbound_logger import ContextFit
+        if ContextFit.ensure_user_turn(messages):
             current_app.logger.info(
                 "[ROLE-ORDER-GUARD] no user turn left; seeded one "
                 "(WIRE_USER_SEED_TEXT)")
@@ -3418,9 +3418,8 @@ class ToolMessageHandler:
                 continue
             if not words or verdict.get('message') == words:
                 continue
-            from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
-            from core.token_utils import fit_texts_to_token_budget
-            words = fit_texts_to_token_budget([words], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+            from core.llm_outbound_logger import ContextFit
+            words = ContextFit.cap_texts([words])[0]
             current_app.logger.info(
                 f"[VERDICT-WORDS] action {aid}: the verdict carries this run's accepted "
                 f"answer ({len(words)} chars), not the verifier's "
@@ -3849,10 +3848,8 @@ class ToolMessageHandler:
                                 # bound it the way the limiter bounds a tool
                                 # result (#104 review: a peer's whole answer
                                 # reached the model uncut).
-                                from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
-                                from core.token_utils import fit_texts_to_token_budget
-                                _real = fit_texts_to_token_budget(
-                                    [_real], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+                                from core.llm_outbound_logger import ContextFit
+                                _real = ContextFit.cap_texts([_real])[0]
                             placeholder = {
                                 'role': 'tool',
                                 'name': function_name or assistant_msg.get('name', 'Assistant'),
@@ -5918,10 +5915,17 @@ def create_visual_agent(user_id,prompt_id):
         is_termination_msg=_is_terminate_msg,
     )
 
+    # The window every other leg keeps (core.constants AUTOGEN_*); the
+    # visual leg kept 3500 tokens, the value the 2026-05-20 change lowered
+    # to 2500 in four other sites and missed here.
+    from core.constants import (AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                                AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=50, keep_first_message=True),
-            token_limiter(max_tokens=3500, max_tokens_per_message=1000, min_tokens=0),
+            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
+            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                          max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+                          min_tokens=0),
             ToolMessageHandler(),
         ]
     )

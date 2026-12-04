@@ -172,6 +172,67 @@ class ResonanceIdentifier:
         if (not unbound or len(voiced or b'') // 2
                 < voiceprint.MIN_SECONDS * voiceprint.SAMPLE_RATE):
             return None
+        asked = self._asked_by_sight(person, agent, personas, seen_from, seen_to)
+        if asked is None:
+            return None
+        seen, n_frames = asked
+        from core.flow_progress import persona_named
+        persona = (persona_named(seen['who'], unbound)
+                   if seen and seen['talking'] == 'yes' else None)
+        bound = bool(persona) and voiceprint.bind(person, agent, persona, voiced)
+        logger.info("Voice identity by sight: agent %s, %d frame(s) in the span, answer %s, "
+                    "bound %s", agent, n_frames, seen, persona if bound else 'none')
+        return persona if bound else None
+
+    def talking_by_sight(self, user_id: str, seen_from: float,
+                         seen_to: float) -> Optional[str]:
+        """What the camera saw while Whisper wrote words NeMo's labels left
+        undecided (C13, identity design 12-03, review F6: the camera teaches
+        speech_confidence and never decides a final): 'real' when one of the
+        person's current agent's personas is seen talking, 'generated' when
+        someone is seen and nobody is talking, None otherwise: nobody in
+        view (never a lesson, owner 11-24), unsure, a talker who is none of
+        the personas (a TV), no agent or personas, the camera off, no frame.
+        ``seen_from``..``seen_to``: the words' time on the camera's clock
+        (time.monotonic).  One question about one frame (_asked_by_sight);
+        one line is logged, never the image."""
+        person = str(user_id or '')
+        try:
+            from integrations.service_tools.phonetic_tool import current_agent
+            agent = current_agent(person) if person else None
+        except Exception as e:
+            logger.warning(f"The person's current agent could not be read: {e}")
+            return None
+        if not agent:
+            return None
+        from core.flow_progress import agent_personas, persona_named
+        personas = agent_personas(agent)
+        if not personas:
+            return None
+        asked = self._asked_by_sight(person, agent, personas, seen_from, seen_to)
+        if asked is None:
+            return None
+        seen, n_frames = asked
+        taught = None
+        if seen and seen['talking'] == 'yes' and persona_named(
+                seen['who'], [p['name'] for p in personas]):
+            taught = 'real'
+        elif seen and seen['someone_in_view'] and seen['talking'] == 'no':
+            taught = 'generated'
+        logger.info("Speech or not by sight: agent %s, %d frame(s) in the span, answer %s, "
+                    "taught %s", agent, n_frames, seen, taught or 'nothing')
+        return taught
+
+    def _asked_by_sight(self, person: str, agent, personas, seen_from: float,
+                        seen_to: float):
+        """ONE question to the running vision model about ONE camera frame of
+        ``person`` taken in ``seen_from``..``seen_to`` (time.monotonic), the
+        frame nearest the middle: who_is_talking among ``personas``.  (its
+        answer, how many frames lay in the span), or None: the camera is
+        turned off for ``agent``, no vision service runs, or no frame lies in
+        the span.  Only frames an agent's camera already sent are read: it
+        never wakes or holds the camera.  The one asking place of
+        bind_by_sight (C11) and talking_by_sight (C13)."""
         try:
             from integrations.social.consent_service import turned_off_for
             if turned_off_for('camera_capture', agent):
@@ -190,14 +251,7 @@ class ResonanceIdentifier:
             return None
         middle = (seen_from + seen_to) / 2.0
         frame = min(frames, key=lambda taken: abs(taken[0] - middle))[1]
-        seen = who_is_talking(vision, frame, personas)
-        from core.flow_progress import persona_named
-        persona = (persona_named(seen['who'], unbound)
-                   if seen and seen['talking'] == 'yes' else None)
-        bound = bool(persona) and voiceprint.bind(person, agent, persona, voiced)
-        logger.info("Voice identity by sight: agent %s, %d frame(s) in the span, answer %s, "
-                    "bound %s", agent, len(frames), seen, persona if bound else 'none')
-        return persona if bound else None
+        return who_is_talking(vision, frame, personas), len(frames)
 
     def enroll_voice(self, user_id: str, audio_bytes: bytes,
                      base_dir: str = None) -> bool:

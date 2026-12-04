@@ -216,7 +216,7 @@ def test_the_wire_trim_keeps_the_order_s_marker_when_it_must_cut_it(monkeypatch)
     max_tokens = 64
     monkeypatch.setattr(lol, '_get_budget_per_slot',
                         lambda: 900 + max_tokens + WIRE_TRIM_SAFETY_MARGIN_TOKENS)
-    out, _, n_cut, _, _, _ = lol._trim_to_budget(
+    out, _, n_cut, _, _, _ = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': _oversized_walk(),
          'max_tokens': max_tokens})
     assert n_cut > 0, 'fixture failed to force a cut'
@@ -261,7 +261,7 @@ def test_an_older_hartos_is_said_once_as_an_error(monkeypatch, caplog):
         got = protected_messages(chat)
         protected_messages(chat)
         # and the wire trim, which reads the set, still trims
-        out = lol._trim_to_budget({'model': 'llama', 'messages': _oversized_walk(),
+        out = lol.ContextFit.trim_to_budget({'model': 'llama', 'messages': _oversized_walk(),
                                    'max_tokens': 64})[0]
     assert chat[0] in got, 'the task turn is no longer protected'
     assert not _orders_in(got, _STEP_7)
@@ -308,7 +308,7 @@ def test_an_order_merged_behind_a_verdict_survives_the_wire_trim(monkeypatch):
     from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS
     monkeypatch.setattr(lol, '_get_budget_per_slot',
                         lambda: 900 + 64 + WIRE_TRIM_SAFETY_MARGIN_TOKENS)
-    out, _, n_cut, _, _, _ = lol._trim_to_budget(
+    out, _, n_cut, _, _, _ = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': _merged_walk(), 'max_tokens': 64})
     assert n_cut > 0, 'fixture failed to force a cut'
     texts = [str(m.get('content') or '') for m in out['messages']

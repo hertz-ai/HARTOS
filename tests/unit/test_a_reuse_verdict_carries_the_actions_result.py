@@ -52,7 +52,7 @@ def test_each_is_told_a_count_is_not_a_result():
 
 
 def test_the_verdict_shape_the_trim_reads_is_unchanged():
-    """core.llm_outbound_logger.reports_in finds '{"status": "completed"'."""
+    """core.llm_outbound_logger.ContextFit.reports_in finds '{"status": "completed"'."""
     for prompt in _verifier_prompts():
         assert '{"status": "completed","action": "current action"' in prompt
 

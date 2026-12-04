@@ -14,7 +14,8 @@ Pinned here, on the real code:
      tool call's arguments (W3), and the schema compaction + max_tokens pin
      + user seed (W6, W7, W9) give exactly the outputs the old free
      function ``_trim_to_budget`` gave.  Those outputs were captured from
-     the old code at cc2707374 (tests/fixtures/context_fit_old_outputs.json).
+     the old code at 57ec30121, where the wire module was as at 421aff1a9
+     (tests/fixtures/context_fit_old_outputs.json).
   2. Named change W5: the note that explains the pointers and names the
      dropped results no longer rides on the system message.  It is a user
      message standing where the trim's first change is: the first dropped
@@ -253,7 +254,10 @@ def test_the_system_prompt_cut_keeps_its_pointer_and_the_note_comes_after(
 
 def test_the_visual_leg_keeps_the_one_message_window():
     """X9: the visual leg's token limiter keeps at most the window every
-    other leg keeps (AUTOGEN_MESSAGE_TOKEN_BUDGET), not 3500."""
+    other leg keeps (AUTOGEN_MESSAGE_TOKEN_BUDGET), not 3500.  autogen keeps
+    whole messages while a whole per-message cap still fits, then one cut
+    message: 40 messages of about 152 tokens kept 2,754 tokens with 3500
+    (measured on the old code, 2026-12-03) and 1,683 with 2500."""
     pytest.importorskip('autogen')
     import hartos.helper as helper
     from autogen.agentchat.contrib.capabilities.transforms_util import count_text_tokens
@@ -266,7 +270,8 @@ def test_the_visual_leg_keeps_the_one_message_window():
                 'content': ('m%d ' % i) + 'word ' * 150} for i in range(40)]
     kept = limiter.apply_transform(copy.deepcopy(history))
     total = sum(count_text_tokens(m['content']) for m in kept)
-    assert AUTOGEN_MESSAGE_TOKEN_BUDGET - 300 < total <= AUTOGEN_MESSAGE_TOKEN_BUDGET
+    assert 0 < total <= AUTOGEN_MESSAGE_TOKEN_BUDGET
+    assert len(kept) < len(history)
 
 
 #: Each old free function and the ContextFit method that took its place.
