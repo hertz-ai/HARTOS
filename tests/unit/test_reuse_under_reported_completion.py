@@ -43,7 +43,7 @@ class TestBranchIsEvidenceGated:
 
     def test_branch_requires_both_autonomy_and_no_outstanding_tools(self):
         src = _source()
-        assert '_reuse_action_is_autonomous(' in src, 'autonomy predicate missing'
+        assert '_reuse_runs_alone(' in src, 'runs-alone predicate missing'
         assert '_reuse_outstanding_tools(' in src, 'tool-evidence predicate missing'
         # The guard must NEGATE outstanding tools: advancing while tools are
         # outstanding is exactly the forbidden force-completion.
@@ -165,35 +165,6 @@ class TestRequiresBreakdownIsNotAnUnderReport:
         assert '_REUSE_UNDERREPORT_STATUSES' in block, (
             'the branch must test membership in the shared constant so the '
             'status vocabulary has one home')
-
-
-class TestAutonomyPredicate:
-
-    def _probe(self, action):
-        rr = pytest.importorskip('hartos.reuse_recipe')
-
-        class _T:
-            actions = [action]
-
-        rr.user_tasks['probe_auto'] = _T()
-        try:
-            return rr._reuse_action_is_autonomous('probe_auto', 1)
-        finally:
-            rr.user_tasks.pop('probe_auto', None)
-
-    def test_yes_is_autonomous(self):
-        assert self._probe({'can_perform_without_user_input': 'yes'}) is True
-
-    @pytest.mark.parametrize('value', ['no', '', 'YES-ish', None])
-    def test_anything_else_is_not(self, value):
-        assert self._probe({'can_perform_without_user_input': value}) is False
-
-    def test_missing_field_is_not_autonomous(self):
-        assert self._probe({'action_id': 1}) is False
-
-    def test_absent_session_is_not_autonomous(self):
-        rr = pytest.importorskip('hartos.reuse_recipe')
-        assert rr._reuse_action_is_autonomous('no_such_prompt', 1) is False
 
 
 class TestToolEvidenceFailsClosed:

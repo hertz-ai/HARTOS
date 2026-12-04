@@ -10,17 +10,19 @@ Tests cover:
     fallback path).
   - morphable_agent.is_nunba_conversation handle matching.
 
-Deterministic + offline-friendly.  The live reply path now goes through
-the canonical /chat brain (agentic_router.dispatch_via_chat); it is
-fail-safe (None on any failure -> heuristic).  An autouse fixture stubs
-it to None so the heuristic-path tests run without a real loopback POST,
-and TestDispatchLiveReply covers the real-reply wire + its fallbacks.
+Deterministic + offline-friendly.  The live reply is a turn of this node's
+own assistant on its /chat (agentic_router.agent_turn_reply with no
+prompt_id, the one sender a call turn and ask_agent use); it is fail-safe
+(None on any failure -> heuristic).  Only the boundary is mocked: the HTTP
+post, the backend URL and the token mint.  An autouse fixture makes /chat
+unreachable, so the heuristic-path tests run with no real loopback POST, and
+TestDispatchLiveReply covers the real-reply wire + its fallbacks.
 """
 
 from __future__ import annotations
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from integrations.social import task_ledger, morphable_agent
 
@@ -33,15 +35,36 @@ def reset_ledger_store():
 
 
 @pytest.fixture(autouse=True)
-def stub_chat_unreachable():
-    # In the unit env there's no /chat server, so the real code's loopback
-    # would just fail to None.  Make that deterministic (and avoid a real
-    # network attempt) by stubbing dispatch_via_chat -> None, so the
-    # heuristic-path tests below exercise the fallback exactly.  Tests that
-    # want the live path re-patch this target inside their own `with`.
-    with patch('integrations.agentic_router.dispatch_via_chat',
-               return_value=None):
-        yield
+def chat(monkeypatch):
+    """This node's /chat, at the boundary: ``chat['answer']`` is what it
+    answers (an exception is raised by the post; None = unreachable, the
+    default, so the heuristic-path tests below run the fallback), ``posts``
+    and ``minted`` record each turn sent."""
+    import core.http_pool
+    import core.port_registry
+    from integrations.agent_engine import dispatch
+    state = {'answer': None, 'posts': [], 'minted': []}
+
+    def fake_post(url, json=None, headers=None, timeout=None, **kw):
+        state['posts'].append({'url': url, 'json': json, 'headers': headers})
+        answer = state['answer']
+        if answer is None:
+            raise ConnectionError('no /chat in the unit env')
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        return Mock(status_code=status, json=lambda: body, text='')
+
+    def fake_mint(user_id='system_daemon', username=None, role='admin',
+                  lane=None, rid=None):
+        state['minted'].append({'user_id': user_id, 'role': role})
+        return {'Authorization': 'Bearer t'}
+
+    monkeypatch.setattr(core.http_pool, 'pooled_post', fake_post)
+    monkeypatch.setattr(core.port_registry, 'get_local_backend_url',
+                        lambda: 'http://this-node')
+    monkeypatch.setattr(dispatch, '_internal_auth_headers', fake_mint)
+    return state
 
 
 # ── TaskLedger (pure data record) ────────────────────────────────────────
@@ -249,44 +272,59 @@ class TestDispatchMorphableTurn:
 # ── Live reply via the canonical /chat brain (#115) ──────────────────────
 
 class TestDispatchLiveReply:
-    """The reply now comes from the canonical /chat brain when reachable
-    (agentic_router.dispatch_via_chat); the heuristic is only the fail-safe
-    fallback.  These re-patch dispatch_via_chat inside the test, overriding
-    the autouse None-stub."""
+    """The reply comes from this node's own assistant on its /chat when it
+    answers; the heuristic is only the fail-safe fallback."""
 
-    def test_uses_chat_reply_when_available(self):
-        with patch('integrations.agentic_router.dispatch_via_chat',
-                   return_value="Here's the real answer.") as d:
-            reply, meta = morphable_agent.dispatch_morphable_turn(
-                'u-live', "weather?")
+    def test_uses_chat_reply_when_available(self, chat):
+        """FAILS BEFORE THE FIX: the turn went to localhost:6777 (the desktop
+        serves :5000) as prompt 8888, with no 'text' key, no token and no
+        request id."""
+        chat['answer'] = (200, {'response': "Here's the real answer."})
+        reply, meta = morphable_agent.dispatch_morphable_turn(
+            'u-live', "weather?")
         assert reply == "Here's the real answer."      # real reply, not heuristic
-        assert 'chat_instructor' not in reply
-        # agent_id=None -> /chat LangChain; owner_id carries the real user so
-        # /chat recall reads THEIR history; prompt forwarded verbatim.
-        d.assert_called_once_with(None, "weather?", {'owner_id': 'u-live'})
+        assert len(chat['posts']) == 1
+        sent = chat['posts'][0]
+        assert sent['url'] == 'http://this-node/chat'
+        body = sent['json']
+        # This node's own assistant, asked as the person, words verbatim.
+        assert body['prompt_id'] is None
+        assert body['user_id'] == 'u-live'
+        assert body['prompt'] == body['text'] == "weather?"
+        assert body['create_agent'] is False
+        assert body['media_mode'] == 'text'
+        from integrations.agent_engine.dispatch import is_genuine_user_request
+        assert is_genuine_user_request(body['request_id'])
+        assert chat['minted'] == [{'user_id': 'u-live', 'role': 'user'}]
+        assert sent['headers'] == {'Authorization': 'Bearer t'}
 
-    def test_falls_back_to_heuristic_on_none(self):
-        with patch('integrations.agentic_router.dispatch_via_chat',
-                   return_value=None):
-            reply, _ = morphable_agent.dispatch_morphable_turn(
-                'u-none', "hello")
-        assert 'chat_instructor' in reply              # None -> heuristic
+    def test_reads_the_bundled_desktops_text_answer(self, chat):
+        chat['answer'] = (200, {'text': 'From the desktop.'})
+        reply, _ = morphable_agent.dispatch_morphable_turn('u-desk', "hello")
+        assert reply == 'From the desktop.'
 
-    def test_falls_back_to_heuristic_on_error(self):
-        with patch('integrations.agentic_router.dispatch_via_chat',
-                   side_effect=RuntimeError('boom')):
-            reply, _ = morphable_agent.dispatch_morphable_turn(
-                'u-err', "hello")
+    def test_falls_back_to_heuristic_on_no_answer(self, chat):
+        chat['answer'] = (503, {'error': 'busy'})
+        reply, _ = morphable_agent.dispatch_morphable_turn('u-none', "hello")
+        assert 'chat_instructor' in reply              # no answer -> heuristic
+
+    def test_falls_back_to_heuristic_on_error(self, chat):
+        chat['answer'] = RuntimeError('boom')
+        reply, _ = morphable_agent.dispatch_morphable_turn('u-err', "hello")
         assert 'chat_instructor' in reply              # error -> heuristic, no raise
 
-    def test_empty_chat_reply_falls_back(self):
-        # dispatch_via_chat's contract is non-empty-or-None (it strips +
-        # nulls blanks itself), but morphable also treats any falsy reply
-        # as no-reply -> heuristic.
-        with patch('integrations.agentic_router.dispatch_via_chat',
-                   return_value=""):
-            reply, _ = morphable_agent.dispatch_morphable_turn(
-                'u-blank', "hello")
+    def test_a_failure_notice_falls_back(self, chat):
+        """A /chat answer that says it failed is no reply (chat_turn_answer)."""
+        chat['answer'] = (200, {'text': 'Your local AI is busy with another '
+                                        'task right now.',
+                                'error': 'local_llm_starting', 'success': False})
+        reply, _ = morphable_agent.dispatch_morphable_turn('u-busy', "hello")
+        assert 'busy' not in reply
+        assert 'chat_instructor' in reply
+
+    def test_empty_chat_reply_falls_back(self, chat):
+        chat['answer'] = (200, {'response': ''})
+        reply, _ = morphable_agent.dispatch_morphable_turn('u-blank', "hello")
         assert 'chat_instructor' in reply
 
 

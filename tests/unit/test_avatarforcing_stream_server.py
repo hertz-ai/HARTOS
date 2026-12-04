@@ -227,6 +227,132 @@ def test_a_face_replayed_from_the_memo_is_kept_under_its_new_sid_too(ss, reply, 
     assert kept.read_bytes() == b'moovfrag'
 
 
+# ── an open reply: ONE session, its later sentences appended (#121 face half) ──
+# A reply spoken sentence by sentence (HARTOS a36deb8d4) opened one session per sentence: a new
+# stream, the engine reset to the portrait's pose, started only after the sentence before it
+# ended (installed #24, 12-04 08:38 IST: one 2-sentence reply, sessions s2 and s3).  Now the
+# reply's first sentence opens a session that stays open; each later sentence's audio is
+# appended to it, and the last (or HARTOS's close) closes it.
+
+def _open(ss, reply, face):
+    return ss.new_session({}, reply.as_uri(), face.as_uri(), open_reply=True)
+
+
+def test_an_open_reply_is_never_answered_from_the_memo(ss, reply, face):
+    """Its first sentence alone may match a remembered short reply ("Hello."): an open session
+    is generated, and its memo key is named only when it closes (review: no memo hit at open)."""
+    ss.remember_stream(_session(ss, reply, face)['memo'], [b'moov'])
+    sess = _open(ss, reply, face)
+    assert sess['buf'] is None and sess['memo'] is None
+    assert sess['open'] and not sess['closed']
+
+
+def test_a_sentence_appended_grows_the_reply(ss, reply, face):
+    sess = _open(ss, reply, face)
+    assert sess['T'] == 25
+    out = ss.append_audio(sess['sid'], reply.as_uri(), final=False)
+    assert out == {'sid': sess['sid'], 'frames': 50, 'fps': 25, 'closed': False}
+    assert len(sess['audio']) == 32000
+
+
+def test_the_close_names_the_memo_over_the_whole_reply(ss, reply, face):
+    sess = _open(ss, reply, face)
+    ss.append_audio(sess['sid'], reply.as_uri(), final=False)
+    out = ss.append_audio(sess['sid'], None, final=True)  # a close with no new speech
+    assert out['closed'] and sess['closed'] and out['frames'] == 50
+    assert sess['memo'] == ss._memo_key(sess['image'], np.concatenate([AUDIO, AUDIO]))
+
+
+def test_a_closed_unknown_or_cancelled_reply_takes_no_more(ss, reply, face):
+    assert ss.append_audio('abcdef012345', reply.as_uri(), final=False) is None
+    sess = _open(ss, reply, face)
+    ss.append_audio(sess['sid'], None, final=True)
+    assert ss.append_audio(sess['sid'], reply.as_uri(), final=False) is None
+    cut = _open(ss, reply, face)
+    cut['buf'] = ss.LiveBuffer()
+    cut['buf'].cancel.set()  # the person cut in: its viewers left
+    assert ss.append_audio(cut['sid'], reply.as_uri(), final=False) is None
+
+
+def test_the_generation_waits_for_the_next_sentence(ss, reply, face):
+    sess = _open(ss, reply, face)
+    buf = ss.LiveBuffer()
+    got = {}
+    th = threading.Thread(target=lambda: got.setdefault('r', ss.wait_for_audio(sess, buf, 40)))
+    th.start()
+    th.join(0.4)
+    assert th.is_alive()  # 25 frames heard, 40 asked, the reply open: it waits
+    ss.append_audio(sess['sid'], reply.as_uri(), final=False)
+    th.join(5)
+    audio, T = got['r']
+    assert T == 50 and len(audio) == 32000
+
+
+def test_a_wait_ends_when_the_viewers_leave(ss, reply, face):
+    sess = _open(ss, reply, face)
+    buf = ss.LiveBuffer()
+    threading.Timer(0.2, buf.cancel.set).start()
+    assert ss.wait_for_audio(sess, buf, 40) is None
+
+
+def test_a_reply_whose_speech_stops_coming_is_closed(ss, reply, face, monkeypatch):
+    """A backstop only (HARTOS closes every reply it opens): an open reply that gets no speech
+    and no close for OPEN_REPLY_IDLE_S is closed, so it never holds the GPU."""
+    monkeypatch.setattr(ss, 'OPEN_REPLY_IDLE_S', 0.3)
+    sess = _open(ss, reply, face)
+    audio, T = ss.wait_for_audio(sess, ss.LiveBuffer(), 40)
+    assert T == 25 and sess['closed']
+
+
+def test_an_open_reply_is_generated_once_and_remembered_whole(ss, monkeypatch, reply, face):
+    sess = _open(ss, reply, face)
+    buf = ss.LiveBuffer()
+    seen = {}
+
+    def blocks(ctx, b, session, t_req, audio, user_audio, user_frame, T, demo, grow=None):
+        seen['grow'] = grow
+        ss.append_audio(sess['sid'], reply.as_uri(), final=True)
+        assert grow(50)[1] == 50
+        b.write(b'moov')
+        b.complete = True
+        ss.STATE['frames_sent'] = 50
+    monkeypatch.setattr(ss, '_generate_blocks', blocks)
+    monkeypatch.setattr(ss, 'face_reference', lambda ctx, path: 'ref')
+    ss.generate({'eng': MagicMock(), 'cur_ref': 'ref'}, buf, 1, 0.0, sess)
+    assert seen['grow'] is not None
+    assert ss.STREAM_MEMO[sess['memo']][0] == [b'moov']
+
+
+def test_over_http_an_open_reply_takes_sentences_and_a_close(ss, server, reply, face):
+    status, data = _request(server, 'POST', '/session', {
+        'audio_url': reply.as_uri(), 'image_url': face.as_uri(), 'open': True})
+    assert status == 200
+    sid = json.loads(data)['sid']
+    status, data = _request(server, 'POST', f'/session/{sid}/audio', {'audio_url': reply.as_uri()})
+    assert status == 200 and json.loads(data)['frames'] == 50
+    status, data = _request(server, 'POST', f'/session/{sid}/audio', {'final': True})
+    assert status == 200 and json.loads(data)['closed'] and ss.SESSIONS[sid]['closed']
+    status, _ = _request(server, 'POST', f'/session/{sid}/audio', {'audio_url': reply.as_uri()})
+    assert status == 404  # closed: quietly refused, never an error HARTOS backs off for
+
+
+def test_the_speed_reported_leaves_out_waits_for_speech(ss):
+    """/stats rate_fps is what HARTOS records as this machine's face speed: a block's wait for
+    the next sentence (gen_s, lowvram.session) is not generation time (review M2)."""
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), ss.make_handler({'ready': False}))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        ss.STATE['blocks'] = [{'t': i * 10, 't_end': i * 10 + 10, 'gpu_ms': 100.0, 'latency_ms': 0.0,
+                               'wall_s': i * 1.0, 'gen_s': i * 0.4} for i in range(8)]
+        status, data = _request(srv.server_address[1], 'GET', '/stats')
+        assert status == 200
+        assert json.loads(data)['rate_fps'] == pytest.approx(50 / 2.0)
+    finally:
+        ss.STATE['blocks'] = []
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_a_second_replay_of_the_same_face_is_linked_not_copied(ss, reply, face, tmp_path, monkeypatch):
     """rv_face2: every replay wrote a full copy; a replay of a face already kept is a hard link."""
     import os

@@ -505,7 +505,7 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
     and what llama-server adds to the wire's count.  Imported rather than
     recomputed so the wire's split and this ceiling are the same rule by
     construction — the precedent is ``hart_intelligence_entry.py``'s
-    ``_pooled_post_with_refusal_check``, which imports ``_trim_to_budget``
+    ``_pooled_post_with_refusal_check``, which calls ``ContextFit.trim_to_budget``
     from the same module for the same "one budget authority" reason.
     Prompt-side only; see that function for why ``max_tokens`` is not
     subtracted.

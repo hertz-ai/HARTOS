@@ -207,7 +207,24 @@ class MentionService:
             })
 
             # Agent dispatch (existing HARTOS topology — see plan B.4).
+            # Another person's private agent dispatches nothing, like a name
+            # that does not resolve: no turn, no fallback, nothing posted
+            # under its name (owner 12-01: "a private agent is simply not
+            # even listed").  Its User row names its prompt (prompt_id_of),
+            # whose record here says who made it private: the one private
+            # rule, core.prompt_files.agent_hidden_from.  Calls do not come
+            # through here: an agent is in a call by its owner's grant.
             if dispatch_agents and kind == 'agent' and uname in to_add and not blocked:
+                from core.platform_paths import get_recipe_prompts_dir
+                from core.prompt_files import agent_hidden_from
+                from integrations.google_a2a.dynamic_agent_registry import (
+                    prompt_id_of)
+                if agent_hidden_from(get_recipe_prompts_dir(),
+                                     prompt_id_of(getattr(u, 'agent_id', None)),
+                                     author_id):
+                    logger.info("MentionService: agent %s is hidden from the "
+                                "writer; the mention is not answered", u.id)
+                    continue
                 MentionService._dispatch_agent(
                     db, agent=u, source_kind=source_kind,
                     source_id=source_id, content=content,

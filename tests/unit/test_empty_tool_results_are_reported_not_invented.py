@@ -94,6 +94,12 @@ def _ns():
                     break
         elif isinstance(node, ast.FunctionDef) and node.name in _WANTED:
             body.append(node)
+        elif (isinstance(node, ast.ImportFrom) and node.module == 'core.constants'
+              and any((a.asname or a.name).startswith('_REUSE_')
+                      for a in node.names)):
+            # A _REUSE_* name bound from core.constants (the seat names since
+            # 2026-12-01; core.constants imports nothing heavy).
+            body.append(node)
 
     def retrieve_json(content):
         try:

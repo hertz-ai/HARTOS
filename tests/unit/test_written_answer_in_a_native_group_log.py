@@ -804,7 +804,7 @@ class TestAPersonsTurnGetsTheWholeReSteerBudget(_ReuseOnARealLog, _Harness):
         self.patch(rr, '_start_reuse_action', lambda *a, **k: None)
         self.patch(rr, 'get_role', lambda *a, **k: 'role')
         self.patch(rr.helper_fun, 'bind_agents_to_turn_model', lambda *a, **k: True)
-        self.patch(rr, '_reuse_greet_once', lambda up, response: response)
+        self.patch(rr, '_reuse_greet_once', lambda up, response, turn=None: response)
         self.patch(rr, '_reuse_spoke', lambda *a, **k: None)
         self.patch(rr, '_reuse_request_is_a_person',
                    lambda rid: str(rid or '').startswith('person'))
@@ -931,24 +931,33 @@ class TestAPersonsTurnGetsTheWholeReSteerBudget(_ReuseOnARealLog, _Harness):
 
 class TestTheMentionListIsOneList(unittest.TestCase):
     """"Is this message addressed to an agent" has one answer.  REUSE's loop
-    and send_message_to_user keep the same five literally (the REUSE module's
-    extract-and-exec tests need its constants literal), so they are pinned to
-    the one in core.constants that the gate reads."""
+    keeps the same five literally (the REUSE module's extract-and-exec tests
+    need its constants literal), so it is pinned to the one in core.constants
+    that the gate reads; send_message_to_user reads that one itself
+    (decisions.html B:AT-2)."""
 
     def test_reuse_reads_the_agents_the_gate_reads(self):
         from core.constants import AGENT_MENTIONS
         self.assertEqual(tuple(rr._REUSE_AGENT_MENTIONS), AGENT_MENTIONS)
 
-    def test_source_guard_send_message_to_user_reads_the_same_five(self):
-        import ast
+    def test_send_message_to_user_refuses_every_agent_the_gate_reads(self):
+        """Each of the gate's five, in any case, is routing: the tool says so
+        and nothing reaches the person."""
+        from core.agent_tools import build_core_tool_closures
         from core.constants import AGENT_MENTIONS
-        path = os.path.join(_ROOT, 'core', 'agent_tools.py')
-        tree = ast.parse(open(path, encoding='utf-8').read())
-        found = [ast.literal_eval(node.value) for node in ast.walk(tree)
-                 if isinstance(node, ast.Assign)
-                 and any(getattr(t, 'id', None) == '_AGENT_MENTIONS'
-                         for t in node.targets)]
-        self.assertEqual([tuple(v) for v in found], [AGENT_MENTIONS])
+        sent = []
+        tools = build_core_tool_closures({
+            'user_id': 123, 'prompt_id': 456, 'agent_data': {},
+            'helper_fun': None, 'user_prompt': '123_456',
+            'request_id_list': {}, 'recent_file_id': None, 'scheduler': None,
+            'send_message_to_user1': lambda *a, **k: sent.append(a),
+            'retrieve_json': json.loads, 'strip_json_values': lambda d: d,
+            'save_conversation_db': lambda *a, **k: None})
+        send = {name: fn for name, _desc, fn in tools}['send_message_to_user']
+        for mention in AGENT_MENTIONS:
+            out = send(f'{mention.upper()} please check step 2', expects_reply=False)
+            self.assertIn(f'Message directed to {mention} agent', str(out), mention)
+        self.assertEqual(sent, [], 'a message to an agent reached the person')
 
 
 class TestTheAnswerValueRuleIsOneRule(unittest.TestCase):

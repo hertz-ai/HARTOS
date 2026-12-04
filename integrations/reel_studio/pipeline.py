@@ -444,8 +444,7 @@ def _ok_message(media: Mapping, notes: Sequence[str], song_note: Optional[str] =
         text += (' No finished look was found in the clips, so the reel ends on the last shot; '
                  'say so.')
     from integrations.reel_studio.media.moments import (
-        ABSENT_DECLINED, ABSENT_NO_OWNER, ABSENT_NOT_DOWNLOADED, NOTE_VLM_ABSENT,
-        NOTE_VLM_BUDGET, NOTE_VLM_FALLBACK)
+        ABSENT_NOT_DOWNLOADED, NOTE_VLM_ABSENT, NOTE_VLM_BUDGET, NOTE_VLM_FALLBACK)
     stats = moments.get('stats') if isinstance(moments, Mapping) else None
     none_asked = isinstance(stats, Mapping) and stats.get('calls') == 0
     absent = next((n[len(NOTE_VLM_ABSENT % ''):] for n in notes
@@ -455,20 +454,12 @@ def _ok_message(media: Mapping, notes: Sequence[str], song_note: Optional[str] =
         # asked of it, so 'no answer' or 'still starting' would be false
         # (review of Nunba be748369).
         why = {
-            ABSENT_DECLINED: (
-                ' The owner of this computer said no to downloading the vision model that '
-                'judges the shots, so the shots were chosen by sharpness and filming order '
-                'instead; say so.'),
-            ABSENT_NO_OWNER: (
-                ' The vision model that judges the shots is not on this computer, and nobody '
-                'is set up on it to approve downloading it, so the shots were chosen by '
-                'sharpness and filming order instead; say so.'),
             ABSENT_NOT_DOWNLOADED: (
                 ' The vision model that judges the shots is not on this computer yet, so the '
-                'shots were chosen by sharpness and filming order instead; say so. It is '
-                'downloaded once the owner of this computer says yes on its setup card and '
-                'there is room for it on the disk (the setup card there says which is still '
-                'missing), and the reels after that use it.'),
+                'shots were chosen by sharpness and filming order instead; say so. It '
+                'downloads on its own once there is room for it on the disk and the download '
+                'can finish (the setup card there says what stopped it), and the reels after '
+                'that use it.'),
         }
         text += why.get(absent, why[ABSENT_NOT_DOWNLOADED])
     elif NOTE_VLM_FALLBACK in notes and NOTE_VLM_BUDGET in notes and none_asked:

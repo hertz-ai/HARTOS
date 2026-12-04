@@ -905,12 +905,6 @@ CASHFREE_API_VERSION = '2026-01-01'
 CASHFREE_WEBHOOK_MAX_AGE_S = 300
 #: The ledger 'kind' of a payment a payer makes on a link this node minted.
 PAYMENT_LINK_KIND = 'payment_link'
-#: The fields every payment-link record carries (the owner's billing model:
-#: a pilot runs under a centre's client ID; later, families subscribe).
-#: transaction_id is filled when Cashfree confirms the payment.
-PAYMENT_LINK_RECORD_FIELDS = ('payer_name', 'payer_phone', 'payer_email',
-                              'child', 'plan', 'period', 'next_due_date',
-                              'transaction_id', 'client_id')
 #: Ledger kinds that are money IN to this node's owner (PaymentLedger.
 #: revenue): a payer's payment link and a bought API tier (task #210: the
 #: canonical sum missed tier upgrades).  A McGroce cart (commerce_checkout)
@@ -2090,7 +2084,9 @@ def create_payment_link_function(agent_name: str,
                                  user_id: Optional[str] = None) -> Callable:
     """The ``create_payment_link`` tool: a Cashfree link a named payer opens
     to pay this node's owner, recorded in the ledger with the owner's billing
-    fields (PAYMENT_LINK_RECORD_FIELDS)."""
+    fields (the record below: a pilot runs under a centre's client ID; later,
+    families subscribe).  transaction_id is filled when Cashfree confirms
+    the payment."""
 
     def create_payment_link(
         payer_name: str,

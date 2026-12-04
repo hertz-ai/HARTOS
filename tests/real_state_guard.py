@@ -22,12 +22,16 @@ _SUBDIRS = ('', 'data', 'agent_data')
 
 
 def watched_root():
-    """The owner's real data root, or HARTOS_REAL_STATE_ROOT to point at a decoy."""
+    """The owner's real data root, or HARTOS_REAL_STATE_ROOT to point at a decoy.
+
+    A test run's home is a private folder (tests/hermetic_run.py), so the
+    root watched is the one under the person's own home, which it keeps."""
     override = os.environ.get('HARTOS_REAL_STATE_ROOT', '').strip()
     if override:
         return override
     from core.platform_paths import _platform_default_data_dir
-    return _platform_default_data_dir()
+    from tests.hermetic_run import persons_home
+    return _platform_default_data_dir(persons_home())
 
 
 def snapshot(root=None):

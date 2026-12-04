@@ -240,7 +240,7 @@ def test_a_task_cancel_while_the_permit_is_held_means_the_turn_never_starts(
         A2AMessageHandler, TaskState)
     agent = dar.TrainedAgent(
         agent_id='77_0', prompt_id=77, flow_id=0, persona='ops', action='a',
-        recipe=[], status='done', can_perform_without_user_input='yes',
+        recipe=[], status='done',
         fallback_action='', metadata={'user_id': 'u'}, recipe_file='')
     ex = dar.DynamicAgentExecutor.__new__(dar.DynamicAgentExecutor)
     ex.discovery = type('D', (), {'get_agent_by_id': lambda self, a: agent})()
@@ -320,7 +320,7 @@ def test_a_mid_turn_cancel_is_reported_as_what_happened(monkeypatch, caplog):
                         lambda *a, **k: ('cancelled', None))
     agent = dar.TrainedAgent(
         agent_id='77_0', prompt_id=77, flow_id=0, persona='ops', action='a',
-        recipe=[], status='done', can_perform_without_user_input='yes',
+        recipe=[], status='done',
         fallback_action='', metadata={'user_id': 'u'}, recipe_file='')
     ex = dar.DynamicAgentExecutor.__new__(dar.DynamicAgentExecutor)
     ex.discovery = types.SimpleNamespace(get_agent_by_id=lambda a: agent)

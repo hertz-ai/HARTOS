@@ -154,6 +154,15 @@ own reply in a practice or a lesson (a child saying a word, a learner's sentence
 credential or a consent.
 """
 
+#: The one sentence both plan writers get about goal_tags: the creating model
+#: marks an agent that must hear how speech sounds, in any language.  The
+#: record keeps what it writes (marketing_tools.stamp_goal_tags) and
+#: phonetic_tool.needs_phones reads the tag; 'phonetic' unlocks no tool family.
+GOAL_TAGS_RULE = """
+GOAL TAGS: "goal_tags" is ["phonetic"] when this agent must hear HOW the person's speech sounds
+(the sounds they make, not only their words); otherwise it is [].
+"""
+
 
 class _SchemaSeat:
     """Stands in for both agents a Tier-2 family registers on, and keeps
@@ -220,8 +229,9 @@ def family_tool_catalog(goal_tags) -> str:
 def plan_writer_tools(goal_tags=()) -> str:
     """What every plan writer is shown about doing the work: the tool list
     (select_autonomous_tool_catalog, its opt-out kept), the agent's family
-    tools, and PLAN_WAYS_RULE."""
-    return select_autonomous_tool_catalog() + family_tool_catalog(goal_tags) + PLAN_WAYS_RULE
+    tools, PLAN_WAYS_RULE and GOAL_TAGS_RULE."""
+    return (select_autonomous_tool_catalog() + family_tool_catalog(goal_tags)
+            + PLAN_WAYS_RULE + GOAL_TAGS_RULE)
 
 
 # Store user-specific agents & their chat history
@@ -295,7 +305,7 @@ AGENT_CREATOR_SYSTEM_MESSAGE = """You are a custom agent bot creator. Your task 
             Before finalizing, present a full review ONLY with:
                 {"status": "pending", "review_details": "All details in plain string here for user verification"}
             After confirmation, provide the final configuration ONLY with:
-                {"status": "completed", "name": "", "agent_name": "skill.region.name", "broadcast_agent": false, "personas": "", "tools": "", "flows": [{"flow_name": "", "persona": "", "actions": [], "sub_goal": ""}], "goal": "", "personality": {"primary_traits": ["3-5 cultural wisdom traits that match this agent's role, e.g. Meraki, Sisu, Aloha"], "tone": "warm-casual or focused-professional or playful-encouraging", "greeting_style": "A warm, personalized opening line for this agent", "identity": "A one-sentence description of who this agent IS (not what it does) - its character, like 'A patient mentor who celebrates every small win' or 'A sharp-eyed analyst who finds patterns others miss'"}}
+                {"status": "completed", "name": "", "agent_name": "skill.region.name", "broadcast_agent": false, "personas": "", "tools": "", "flows": [{"flow_name": "", "persona": "", "actions": [], "sub_goal": ""}], "goal": "", "goal_tags": [], "personality": {"primary_traits": ["3-5 cultural wisdom traits that match this agent's role, e.g. Meraki, Sisu, Aloha"], "tone": "warm-casual or focused-professional or playful-encouraging", "greeting_style": "A warm, personalized opening line for this agent", "identity": "A one-sentence description of who this agent IS (not what it does) - its character, like 'A patient mentor who celebrates every small win' or 'A sharp-eyed analyst who finds patterns others miss'"}}
             NEVER use em-dashes, smart quotes, or Unicode characters in your response. Use plain ASCII only.
             Your response must start with { and end with }. Nothing else.
 
@@ -357,7 +367,7 @@ THREE-STAGE FLOW (strict, autonomous, no human-in-loop):
 
 STAGE 1 — FIRST CALL: emit a COMPLETE proposed plan with atomic steps.
 Response shape (EXACT keys, JSON only):
-{{"status":"proposed_plan","name":"<short readable name>","agent_name":"skill.local.name","goal":"<one-line goal>","broadcast_agent":false,"personas":[{{"name":"Executor","description":"<one line>"}}],"flows":[{{"flow_name":"main","persona":"Executor","actions":["<atomic step 1>","<atomic step 2>","..."],"sub_goal":"<one line>"}}],"extra_information":"<optional>","review_required":true}}
+{{"status":"proposed_plan","name":"<short readable name>","agent_name":"skill.local.name","goal":"<one-line goal>","goal_tags":[],"broadcast_agent":false,"personas":[{{"name":"Executor","description":"<one line>"}}],"flows":[{{"flow_name":"main","persona":"Executor","actions":["<atomic step 1>","<atomic step 2>","..."],"sub_goal":"<one line>"}}],"extra_information":"<optional>","review_required":true}}
 
 FLOWS: "flows" is a list.  A simple task is ONE flow named "main".  A task
 description that names its own flows or stages (e.g. "Flow 1 ... Flow 7")

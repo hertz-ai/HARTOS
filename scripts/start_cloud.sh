@@ -64,7 +64,6 @@ export HEVOLVE_AGENT_ENGINE_ENABLED=true
 # leaves this unset so user images never silently leave the device.)
 export HEVOLVE_VISION_CLOUD_FALLBACK=true
 export ENABLE_FEDERATION=true
-# Diarization: auto-started as sidecar. Set HEVOLVE_DIARIZATION_URL to override.
 export HEVOLVE_DIARIZATION_URL="${HEVOLVE_DIARIZATION_URL:-ws://localhost:8000/spkdn}"
 
 echo "[MODE]       HEVOLVE_NODE_TIER=central"

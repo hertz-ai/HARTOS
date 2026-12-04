@@ -61,6 +61,18 @@ def _tail(rr, msg):
         {'role': 'user', 'name': 'User', 'content': 'do the thing'}, msg))
 
 
+def _bindings(src, name):
+    """How many times ``src`` binds ``name``: an assignment, or an import of
+    it under that name (``... import X as name``)."""
+    return src.count(f'{name} = ') + src.count(f' as {name}')
+
+
+def _constants_src():
+    import inspect
+    import core.constants
+    return inspect.getsource(core.constants)
+
+
 class TestSteerTextIsNotAnAnswer:
 
     def test_live_steer_tail_needs_synthesis(self, rr):
@@ -119,9 +131,15 @@ class TestSteerTextIsNotAnAnswer:
         """Shared with _reuse_group_terminate — no second list."""
         import inspect
         src = inspect.getsource(rr)
-        assert src.count('_REUSE_STEER_INITIATOR_NAMES = ') == 1, (
+        # RE-POINTED 2026-12-01, NOT weakened: the seat names moved into
+        # core.constants (STEERING_SEATS, VERIFIER_SEATS) so the thinking
+        # publisher reads the same names (test_agent_thoughts_are_typed);
+        # reuse_recipe binds each by one import, still one definition here,
+        # and core.constants defines each once.
+        assert _bindings(src, '_REUSE_STEER_INITIATOR_NAMES') == 1, (
             'the steer-seat names must have exactly one definition; a second '
             'copy drifts from the terminate predicate that also reads it')
+        assert _constants_src().count('STEERING_SEATS: tuple = ') == 1
         assert src.count('_REUSE_NON_ANSWER_SEATS = ') == 1, (
             'the non-answer seats must have exactly one definition')
         # RE-POINTED 2026-09-10.  The shape tests moved out of
@@ -221,7 +239,8 @@ class TestTheVerifiersAnswerKeyIsNotTheAnswer:
         """D79: the literal moved into its own name; it was not copied."""
         import inspect
         src = inspect.getsource(rr)
-        assert src.count('_REUSE_VERIFIER_SEATS = ') == 1
+        assert _bindings(src, '_REUSE_VERIFIER_SEATS') == 1
+        assert _constants_src().count('VERIFIER_SEATS: tuple = ') == 1
         assert rr._REUSE_VERIFIER_SEATS == ('StatusVerifier',)
         assert set(rr._REUSE_VERIFIER_SEATS) <= set(rr._REUSE_NON_ANSWER_SEATS)
         assert not set(rr._REUSE_VERIFIER_SEATS) & set(
