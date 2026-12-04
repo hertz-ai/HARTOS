@@ -420,7 +420,7 @@ def test_a_new_start_tells_the_lifecycle_its_device_again(mlm, orch, worker, mon
     monkeypatch.setattr(tw, '_allocate_vram', lambda: True)
     monkeypatch.setattr(tw, '_ensure_vram_headroom', lambda: None)
     tw.call({'text': 'again', 'output_path': 'x.wav'})
-    assert orch.told == [('tts', 'mms_tts', 'cpu'), ('tts', 'mms_tts', 'gpu')]
+    assert orch.told == [('tts', 'mms_tts', 'cpu'), ('tts', 'mms_tts', 'cuda')]
     assert _device(mlm) == 'gpu'
 
 
@@ -466,3 +466,47 @@ def test_a_pinned_voice_a_lifecycle_phase_unloaded_still_yields_to_pressure(
     tw = worker()
     tw._on_idle()
     assert (tw._worker is None) is stops
+
+
+# ── One word for the GPU (rv_5218, review of 521896865) ──────────────────
+# A voice's reply names its device as torch does: 'cuda' (gpu_preferred_device
+# and the fixed-GPU tools).  The voice engine passes that word on
+# (Nunba TTSEngine.speaks_on, read by the read-aloud route), and so does the
+# worker.  The catalog row, the VRAM book and the lifecycle record each read
+# 'gpu' only, so a voice that said 'cuda' was booked nowhere on the GPU and
+# recorded as on the CPU, which the keep rule holds through idle and through
+# VRAM pressure.  notify_loaded is the one place the word is translated.
+
+@pytest.mark.parametrize('said, on', [
+    ('cuda', 'gpu'), ('cuda:0', 'gpu'), ('gpu', 'gpu'), ('cpu', 'cpu')])
+def test_a_voice_that_says_cuda_is_on_the_gpu_in_all_three_books(
+        mlm, orch, monkeypatch, said, on):
+    from integrations.service_tools.vram_manager import vram_manager
+    booked = []
+    monkeypatch.setattr(vram_manager, 'allocate',
+                        lambda key: booked.append(key) or True)
+    entry = orch.orch._catalog.get(VOICE)
+    entry.vram_gb = 1.5
+    orch.orch.notify_loaded('tts', 'mms_tts', device=said)
+    assert entry.device == on, 'the catalog row'
+    assert _device(mlm) == on, 'the lifecycle record'
+    assert booked == ([orch.orch._vram_key(entry)] if on == 'gpu' else []), (
+        'the VRAM book')
+
+
+@pytest.mark.parametrize('said', ['cuda', 'cuda:0'])
+def test_a_cuda_worker_is_a_gpu_voice_that_vram_pressure_releases(
+        mlm, orch, worker, clock, said):
+    tw = worker()
+    tw._worker = proc = _Replying(said)
+    tw.call({'text': 'first', 'output_path': 'x.wav'})
+    assert orch.told == [('tts', 'mms_tts', said)], (
+        "the worker passes its reply's word on; notify_loaded translates it")
+    assert _device(mlm) == 'gpu'
+    mlm.mgr.set_pressure_evict_only(VOICE, True)       # the active voice, J214
+    assert mlm.mgr.holds(VOICE) is True
+    mlm.pressure['vram'] = True
+    assert mlm.mgr.holds(VOICE) is False, (
+        'a GPU voice was kept under VRAM pressure: its memory is never freed')
+    _reply_then_idle_out(tw, clock)
+    assert tw._worker is None and proc.stops == 1

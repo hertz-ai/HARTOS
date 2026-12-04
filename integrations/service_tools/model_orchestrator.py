@@ -1204,7 +1204,14 @@ class ModelOrchestrator:
 
     def notify_loaded(self, model_type: str, model_name: str,
                       device: str = 'gpu', vram_gb: float = 0) -> None:
-        """Called by subsystems that loaded a model outside the orchestrator."""
+        """Called by subsystems that loaded a model outside the orchestrator.
+
+        ``device`` may be torch's word, as a voice's reply names it ('cuda',
+        'cuda:0': gpu_worker, Nunba's read-aloud route).  It is read here,
+        once, as 'gpu', the word the catalog row, the VRAM book and the
+        lifecycle record each read."""
+        if isinstance(device, str) and device.startswith('cuda'):
+            device = 'gpu'
         entry = self._find_entry_by_name(model_type, model_name)
         if not entry:
             return

@@ -1911,9 +1911,10 @@ class ToolWorker:
                 self._device_told_for = worker
                 from integrations.service_tools.model_orchestrator import (
                     get_orchestrator)
-                get_orchestrator().notify_loaded(
-                    'tts', self.tool_name,
-                    device='gpu' if said == 'cuda' else 'cpu')
+                # The reply's own word ('cuda', 'cpu'): notify_loaded is the
+                # one place it is read as the catalog's 'gpu'.
+                get_orchestrator().notify_loaded('tts', self.tool_name,
+                                                 device=said)
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
             get_model_lifecycle_manager().notify_access(self._lifecycle_name())
