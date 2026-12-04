@@ -88,8 +88,8 @@ TEXT_RECIPE = {'actions': [
      'recipe': [{'steps': 'return', 'tool_name': ''}]},
 ]}
 
-# Same shape but action 4 really calls a tool — the existing gate's territory,
-# which this change must leave completely alone.
+# Same shape but action 4 banks a tool.  Its words name none, so it is still
+# a text step (the 10-21 rule: what a step REQUIRES is its words').
 TOOL_RECIPE = {'actions': [
     dict(TEXT_RECIPE['actions'][0]),
     dict(TEXT_RECIPE['actions'][1]),
@@ -115,10 +115,30 @@ TOOL_VERDICT = {
                 'formatted three-bullet summary."}'),
 }
 
+# The twin whose words DO name the banked tool: the tool gate's territory,
+# which the text check leaves alone.
+NAMED_SEND = 'send_message_to_user: send the summary to the user'
+NAMED_TOOL_RECIPE = {'actions': [
+    *TOOL_RECIPE['actions'][:3],
+    dict(TOOL_RECIPE['actions'][3], action=NAMED_SEND),
+]}
+NAMED_TOOL_DISPATCH_ECHO = dict(
+    TOOL_DISPATCH_ECHO,
+    content=TOOL_DISPATCH_ECHO['content'].replace(
+        'Action #4:Send the summary to the user', f'Action #4:{NAMED_SEND}'))
+
+
+class _Agent:
+    """An agent that serves these tools (lifecycle_hooks.action_named_tools
+    reads its _function_map)."""
+
+    def __init__(self, tools):
+        self._function_map = {t: (lambda **kw: None) for t in tools}
+
 
 class _Chat:
-    def __init__(self, messages):
-        self.agents = []
+    def __init__(self, messages, agents=()):
+        self.agents = list(agents)
         self.messages = list(messages)
 
 
@@ -154,14 +174,14 @@ def appctx():
 
 
 def _drive(rr, monkeypatch, recipe, messages, action_id=3,
-           completion_commit=None):
+           completion_commit=None, agents=()):
     """Call the REAL _advance_reuse_action over a real group history.
 
     Only the two things this test is NOT about are patched: the tool-side
     fabrication gate (forced clean, so a refusal can only come from the new
     text check) and the session registry that hands it the group chat.
     """
-    chat = _Chat(messages)
+    chat = _Chat(messages, agents)
     monkeypatch.setattr(rr, '_reuse_fabricated_tools',
                         lambda *a, **k: [], raising=True)
     import hartos.lifecycle_hooks as lh
@@ -247,21 +267,35 @@ class TestATextActionNeedsProducedText:
             'kind': 'user_visible_result',
         }
 
-    def test_a_tool_declaring_action_is_untouched(self, rr, appctx,
-                                                  monkeypatch):
+    def test_an_action_whose_words_name_its_banked_tool_is_untouched(
+            self, rr, appctx, monkeypatch):
         """NO REGRESSION on the existing gate's territory.
 
-        When the action declares a tool, whether it produced prose is not
-        this check's business — `_reuse_fabricated_tools` owns that verdict,
-        and here it is forced clean, so the action must advance.
+        When the action's words name a tool its agents serve, whether it
+        produced prose is not this check's business — `_reuse_fabricated_tools`
+        owns that verdict, and here it is forced clean.
         """
-        next_id, advanced = _drive(
-            rr, monkeypatch, TOOL_RECIPE,
-            [dict(TOOL_DISPATCH_ECHO), dict(TOOL_VERDICT)], action_id=4)
-        assert (next_id, advanced) != (None, False) or True
+        _drive(rr, monkeypatch, NAMED_TOOL_RECIPE,
+               [dict(NAMED_TOOL_DISPATCH_ECHO), dict(TOOL_VERDICT)], action_id=4,
+               agents=[_Agent(['send_message_to_user'])])
         assert (SESSION, 4) not in rr._reuse_fab_pending, (
-            'a tool-declaring action was held by the text check — the tool '
+            'an action naming its tool was held by the text check — the tool '
             'gate already owns it and reported it clean')
+
+    def test_an_action_that_only_banks_a_tool_still_owes_its_output(
+            self, rr, appctx, monkeypatch):
+        """The twin: the same banked send and the same agents, but the words
+        name no tool.  The tool gate reads the words and finds nothing to
+        check, so the text check is the only evidence gate it has: no output
+        is refused (news agent 358 step 3, 2026-12-02, gave up at once
+        instead)."""
+        _drive(rr, monkeypatch, TOOL_RECIPE,
+               [dict(TOOL_DISPATCH_ECHO), dict(TOOL_VERDICT)], action_id=4,
+               agents=[_Agent(['send_message_to_user'])])
+        assert rr._reuse_fab_pending.get((SESSION, 4)) == [
+            rr._REUSE_NO_OUTPUT_SENTINEL], (
+            'an action whose words name no tool advanced with no output '
+            'because its recipe banked one')
 
 
 class TestTheHelpersReadAuthoredTruth:

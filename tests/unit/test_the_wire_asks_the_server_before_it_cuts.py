@@ -9,7 +9,7 @@ server answers that question exactly (/apply-template + /tokenize, 60-85 ms,
 not held up by a running decode), so the reserve for a body about to be cut
 is what the server says, plus the flat overhead reserve.
 
-The real ``_trim_to_budget`` on real bodies; only the window and the
+The real ``ContextFit.trim_to_budget`` on real bodies; only the window and the
 server's answer are given by the test.
 
     python -m pytest tests/unit/test_the_wire_asks_the_server_before_it_cuts.py -q --noconftest
@@ -75,7 +75,7 @@ MEASURED_BUDGET = WINDOW - REPLY - lol._PROMPT_OVERHEAD_TOKENS
 def test_a_body_that_really_fits_is_not_cut(monkeypatch):
     server = _Server(monkeypatch, over=0)
     body = _sized_between(FIXED_BUDGET + 200, MEASURED_BUDGET - 200)
-    sent, dropped, cut_chars, before, after, budget = lol._trim_to_budget(body)
+    sent, dropped, cut_chars, before, after, budget = lol.ContextFit.trim_to_budget(body)
     assert (dropped, cut_chars) == (0, 0)
     assert sent['messages'] == body['messages']
     assert budget == MEASURED_BUDGET and server.asked == 1
@@ -84,7 +84,7 @@ def test_a_body_that_really_fits_is_not_cut(monkeypatch):
 def test_the_same_body_is_cut_when_the_server_cannot_be_asked(monkeypatch):
     server = _Server(monkeypatch, up=False)
     body = _sized_between(FIXED_BUDGET + 200, MEASURED_BUDGET - 200)
-    _sent, dropped, cut_chars, _b, _a, budget = lol._trim_to_budget(body)
+    _sent, dropped, cut_chars, _b, _a, budget = lol.ContextFit.trim_to_budget(body)
     assert dropped + cut_chars > 0
     assert budget == FIXED_BUDGET and server.asked == 1
 
@@ -92,9 +92,9 @@ def test_the_same_body_is_cut_when_the_server_cannot_be_asked(monkeypatch):
 def test_a_body_too_big_either_way_loses_less(monkeypatch):
     body = _sized_between(MEASURED_BUDGET + 800, MEASURED_BUDGET + 1500)
     _Server(monkeypatch, up=False)
-    _s, _d, cut_without, _b, after_without, _bud = lol._trim_to_budget(dict(body))
+    _s, _d, cut_without, _b, after_without, _bud = lol.ContextFit.trim_to_budget(dict(body))
     _Server(monkeypatch, over=0)
-    _s, _d, cut_with, _b, after_with, budget = lol._trim_to_budget(dict(body))
+    _s, _d, cut_with, _b, after_with, budget = lol.ContextFit.trim_to_budget(dict(body))
     assert 0 < cut_with < cut_without
     assert after_with <= budget == MEASURED_BUDGET
     assert after_with > after_without
@@ -103,7 +103,7 @@ def test_a_body_too_big_either_way_loses_less(monkeypatch):
 def test_what_the_server_counts_over_the_wire_is_held_back(monkeypatch):
     _Server(monkeypatch, over=300)
     body = _sized_between(FIXED_BUDGET + 200, MEASURED_BUDGET - 500)
-    _s, _d, _c, _b, _a, budget = lol._trim_to_budget(body)
+    _s, _d, _c, _b, _a, budget = lol.ContextFit.trim_to_budget(body)
     assert budget == MEASURED_BUDGET - 300
 
 
@@ -112,14 +112,14 @@ def test_a_server_far_over_the_wire_keeps_the_fixed_reserve(monkeypatch):
     constant it replaces."""
     _Server(monkeypatch, over=9000)
     body = _sized_between(FIXED_BUDGET + 200, MEASURED_BUDGET - 200)
-    _s, dropped, cut_chars, _b, _a, budget = lol._trim_to_budget(body)
+    _s, dropped, cut_chars, _b, _a, budget = lol.ContextFit.trim_to_budget(body)
     assert budget == FIXED_BUDGET and dropped + cut_chars > 0
 
 
 def test_a_body_that_fits_the_fixed_budget_never_asks(monkeypatch):
     server = _Server(monkeypatch)
     body = _body(2000)
-    sent, dropped, cut_chars, _b, _a, budget = lol._trim_to_budget(body)
+    sent, dropped, cut_chars, _b, _a, budget = lol.ContextFit.trim_to_budget(body)
     assert (dropped, cut_chars, server.asked) == (0, 0, 0)
     assert budget == FIXED_BUDGET
 
@@ -129,7 +129,7 @@ def test_the_server_is_asked_once_for_one_request(monkeypatch):
     re-run is handed the first answer."""
     server = _Server(monkeypatch, over=0)
     body = _sized_between(MEASURED_BUDGET + 800, MEASURED_BUDGET + 1500)
-    lol._trim_to_budget(body)
+    lol.ContextFit.trim_to_budget(body)
     assert server.asked == 1
 
 

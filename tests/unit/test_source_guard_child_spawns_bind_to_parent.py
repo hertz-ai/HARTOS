@@ -8,6 +8,8 @@ reused the stale one (HARTOS #141; measured on a 12 GB CPU-only laptop,
 process's one job.  The review of #141 (20 and 29 Nov) named the spawns that
 were still unbound: llamacpp_manager, the MiniCPM sidecar, diarization and
 runtime_manager; the caption server in lightweight_backend is the same case.
+The diarization sidecar itself was deleted on main (69cac5a2), so it is
+no longer listed.
 
 A source guard, because each of these spawns a real server (llama-server, a
 torch sidecar) that a unit test cannot start.  The behaviour of the binding
@@ -25,7 +27,6 @@ SPAWNS = {
     'integrations/service_tools/gpu_worker.py': 'self._proc',
     'integrations/service_tools/model_lifecycle.py': 'proc',
     'integrations/service_tools/llamacpp_manager.py': 'proc',
-    'integrations/audio/diarization_service.py': 'self._process',
     'integrations/service_tools/runtime_manager.py': 'proc',
     'integrations/vision/vision_service.py': 'self._minicpm_process',
     'integrations/vision/lightweight_backend.py': 'self._server_proc',

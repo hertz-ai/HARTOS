@@ -118,7 +118,9 @@ _MODE_CPU_FRACTION = {
 # 14.4 GB of commit with 3.1 GB resident in 223 threads (cc12b886
 # measured ~55 MB of commit per thread on this box: 59 threads 3.9 GB,
 # 10 threads 1.2 GB).  One worker per pool keeps the commit to what the
-# child touches; set with setdefault, so an operator's value wins.
+# child touches; an operator's value wins, and an empty or blank one counts
+# as not set.  This is the one owner of the child's pool sizes (F-D7-4):
+# the child's package root reads OMP_NUM_THREADS for torch and writes none.
 _CHILD_THREAD_POOL_VARS = (
     'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
     'NUMEXPR_NUM_THREADS',
@@ -296,7 +298,7 @@ def _resolve_python_exe() -> str:
     """Pick the interpreter the child should run under.
 
     ``core.venv_paths.venv_creator_python``, the one answer every worker
-    spawn uses (gpu_worker, diarization_service): frozen Nunba's bundled
+    spawn uses (gpu_worker, this supervisor): frozen Nunba's bundled
     python-embed, found beside the resolved app binary; ``sys.executable``
     from source.  Using ``sys.executable`` on a frozen build would launch
     a new Nunba GUI instead of Python, so that is only the last resort
@@ -1036,11 +1038,14 @@ class _Supervisor(ProcessSupervisor):
             env.pop('HEVOLVE_NODE_ID', None)
         # ONE WORKER PER NUMERIC POOL (see _CHILD_THREAD_POOL_VARS): set before
         # the child's first import, so numpy/torch size their pools from it.
+        # A blank inherited value is replaced: setdefault kept it, and the
+        # child's root then wrote its own 2 (F-D7-4 removed that second owner).
         for _var in _CHILD_THREAD_POOL_VARS:
-            env.setdefault(_var, '1')
-        # Said at every spawn: an operator's larger value is kept (setdefault),
-        # and with the RAM ceiling below a child with wide pools reaches it in
-        # hours (cc12b886, Master 11.487).
+            if not (env.get(_var) or '').strip():
+                env[_var] = '1'
+        # Said at every spawn: an operator's larger value is kept, and with
+        # the RAM ceiling below a child with wide pools reaches it in hours
+        # (cc12b886, Master 11.487).
         logger.info("hevolveai child: numeric pools %s",
                     ' '.join(f"{v}={env[v]}" for v in _CHILD_THREAD_POOL_VARS))
         # THE CHILD'S SHARE OF THIS MACHINE (owner 2026-11-27), from the one

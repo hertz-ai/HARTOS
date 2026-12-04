@@ -1,6 +1,6 @@
 """The wire trim's cut pass only ever cuts messages the drop kept.
 
-``_trim_to_budget`` drops messages first, then cuts the content of the ones
+``ContextFit.trim_to_budget`` drops messages first, then cuts the content of the ones
 the drop may not remove: the protected turns (the newest user message and
 the task turn) and the newest message.  The drop skips exactly those, so
 every message the cut pass looks for is still in the list when it looks.
@@ -16,7 +16,7 @@ it.
 The same corpus pins that the trim leaves no tool result without the call
 it answers (see test_wire_trim_keeps_tool_calls_with_results.py).
 
-Behavioural: the real ``_trim_to_budget`` on seeded random bodies (system or
+Behavioural: the real ``ContextFit.trim_to_budget`` on seeded random bodies (system or
 not, named and unnamed user turns, assistant replies, tool calls and their
 results), with only the per-slot budget pinned.
 """
@@ -80,7 +80,7 @@ def test_the_cut_pass_never_misses_a_message(monkeypatch):
         per_slot = rnd.randint(900, 2400)
         monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
         out, n_dropped, n_cut, est_before, est_after, budget = \
-            lol._trim_to_budget({'model': 'llama', 'messages': msgs,
+            lol.ContextFit.trim_to_budget({'model': 'llama', 'messages': msgs,
                                  'max_tokens': 64})
         kept = out['messages']
         if n_dropped or n_cut:

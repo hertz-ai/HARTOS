@@ -90,6 +90,18 @@ def test_an_operators_pool_size_is_kept_and_said(caplog):
     assert 'OMP_NUM_THREADS=4' in caplog.text
 
 
+def test_an_empty_inherited_pool_size_still_gets_one_worker():
+    """F-D7-4: the supervisor is the one owner of the child's pool sizes.
+    setdefault kept an empty or blank inherited value, and the child's
+    package root then wrote its own 2; the root writes nothing now, so a
+    blank value here must become the supervisor's 1."""
+    with patch.dict(os.environ, {'OMP_NUM_THREADS': '', 'OPENBLAS_NUM_THREADS': ' ',
+                                 'MKL_NUM_THREADS': '\t', 'NUMEXPR_NUM_THREADS': ''},
+                    clear=False):
+        env = _env()
+    assert {v: env[v] for v in POOLS} == {v: '1' for v in POOLS}
+
+
 def test_the_child_is_told_its_share_of_the_machine():
     env = _env()
     assert float(env['HEVOLVE_BUDGET_CPU_FRACTION']) == rg.HEVOLVEAI_CPU_FRACTION

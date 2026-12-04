@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import uuid
 from typing import Any, Dict, Optional
 
@@ -287,7 +286,8 @@ def _recipients(user_id: str) -> list:
     15:22-15:34: eleven runs for another user drove this desktop, every step
     was broadcast as targeted=0, and the owner's companion showed nothing.
     """
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     return [user_id] + ([owner] if owner and owner != user_id else [])
 
 

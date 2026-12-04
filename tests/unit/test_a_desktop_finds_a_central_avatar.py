@@ -59,7 +59,7 @@ def test_a_central_avatar_is_found_on_a_desktop_with_its_voice():
                           central_voice={'voice_sample_url': 'https://cdn.test/v.wav'})
     got = _lookup(fake)
     assert got == {'image_url': 'https://cdn.test/a.png', 'voice_id': 733,
-                   'audio_sample_url': 'https://cdn.test/v.wav', 'openvoice': False}
+                   'audio_sample_url': 'https://cdn.test/v.wav', 'openvoice': False, 'gender': None}
     assert calls == [f'{LOCAL}/get_image_by_id/1802', f'{CENTRAL}/get_image_by_id/1802',
                      f'{CENTRAL}/get_voice_sample_id/733']
 
@@ -82,7 +82,8 @@ def test_a_named_store_is_the_only_one_asked():
 def test_unknown_everywhere_is_the_old_answer():
     fake, calls = _stores(local_image=None, central_image=None)
     got = _lookup(fake)
-    assert got == {'image_url': None, 'voice_id': None, 'audio_sample_url': None, 'openvoice': True}
+    assert got == {'image_url': None, 'voice_id': None, 'audio_sample_url': None, 'openvoice': True,
+                   'gender': None}
     assert len(calls) == 2
 
 

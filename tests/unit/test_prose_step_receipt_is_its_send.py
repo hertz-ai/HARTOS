@@ -25,8 +25,8 @@ unseen, non-failed, non-placeholder send_message_to_user result in the step's
 own dispatch window, and the one completion gate judges it afterwards.  No
 other tool's result completes a prose step: a search result does not complete
 "write X" (owner ruling 2026-09-14: never record a completion that did not
-happen).  A REUSE step flagged 'no' is not done by its send either; that send
-is its ask.
+happen).  A send that asks is never a step's output; a send declared as a
+delivery is, whatever the recipe saved for the step (D3, owner 2026-12-02).
 
     python -m pytest tests/unit/test_prose_step_receipt_is_its_send.py -q
 """
@@ -261,13 +261,19 @@ class TestNoOtherResultCompletesAProseStep(_BothProjectors):
         rr.user_tasks[self.UP].evidence_seen_call_ids = {_CALL_ID}
         self.assertIsNone(rr._reuse_completion_evidence(self.UP, 1, self.gc))
 
-    def test_a_step_flagged_no_is_not_done_by_its_send(self):
-        """Its send is its ask.  On a person's turn the ask branch holds it
-        (#161); on any other turn it is still not the step's output."""
+    def test_a_step_saved_no_is_done_by_its_statement_send(self):
+        """D3 (owner 2026-12-02: running alone and asking the person are "two
+        sides of same coin"): what the recipe saved for "can run without the
+        user" no longer decides it.  This step was saved 'no' and its send
+        declares a delivery (expects_reply false), so the send is its output;
+        only a send that asks holds a step
+        (test_a_send_that_asks_never_completes.py).  It used to be held
+        here as the step's ask."""
         self._flow(_ACTION, flag='no')
         self._set_log(_dispatch(), *_send())
         self.assertFalse(rr._reuse_person_turn(self.UP))
-        self.assertIsNone(rr._reuse_completion_evidence(self.UP, 1, self.gc))
+        self.assertEqual(rr._reuse_completion_evidence(self.UP, 1, self.gc),
+                         {'message_index': 2, 'kind': 'tool_receipt'})
 
     def test_a_create_verdict_that_says_the_step_waits_is_not_done_by_its_send(self):
         """CREATE agrees (hartos-00's review): a completed verdict that also

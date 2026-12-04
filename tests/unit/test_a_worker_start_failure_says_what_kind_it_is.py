@@ -522,6 +522,24 @@ def test_the_cause_is_what_the_child_died_of(vault):
     assert answer.get('error') == f'indic_parler worker startup failed: {DIED}'
 
 
+def test_the_answer_names_the_type_it_died_of_as_a_field(vault):
+    """rv_b1c6 F1: 'cause' is written for people (masked, cut at 400
+    characters, worded by the setup helper), so a caller that acts on the
+    KIND of failure reads the type as a field, the one _exception_type
+    reads for this file's own transient rule, never by cutting the words."""
+    answer = _start_answer(
+        gw.WorkerCrash(DIED),
+        'loading model...\nTraceback (most recent call last):\n  File "x.py", line 1\n'
+        'integrations.audio.speaker_turns.NoDeviceOfThatKind: Vulkan lists no igpu device\n')
+    assert answer.get('start_failed') is True
+    assert answer.get('died_of') == 'nodeviceofthatkind'
+    # The child said nothing: the error's own words are read, as for 'cause'.
+    assert _start_answer(gw.WorkerError('RuntimeError: no model')).get('died_of') == \
+        'runtimeerror'
+    # A gated start's answer carries it too.
+    assert 'died_of' in _start_answer(gw.WorkerCrash(DIED), GATED_401)
+
+
 def test_a_secret_in_the_cause_is_masked_and_folders_are_dropped(vault):
     key = 'sk-' + 'A1b2C3d4E5f6G7h8' * 3
     answer = _start_answer(

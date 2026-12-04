@@ -84,13 +84,39 @@ def tree():
     return ast.parse(_SRC.read_text(encoding='utf-8', errors='replace'))
 
 
-def _module_assigns(tree):
+_CONSTANTS_SRC = (pathlib.Path(__file__).resolve().parents[2]
+                  / 'core' / 'constants.py')
+
+
+def _assigns_of(body):
     out = {}
-    for node in tree.body:
+    for node in body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     out[target.id] = node.value
+        elif (isinstance(node, ast.AnnAssign) and node.value is not None
+              and isinstance(node.target, ast.Name)):
+            out[node.target.id] = node.value
+    return out
+
+
+def _module_assigns(tree):
+    """The module's seat names by value.  Since 2026-12-01 the seat names
+    live in core.constants (STEERING_SEATS, VERIFIER_SEATS), which the
+    thinking publisher reads too, and reuse_recipe binds them by
+    ``from core.constants import X as _REUSE_...``; that import is followed
+    to the one definition, so the value checks below are unchanged."""
+    out = _assigns_of(tree.body)
+    constants = None
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == 'core.constants':
+            if constants is None:
+                constants = _assigns_of(ast.parse(
+                    _CONSTANTS_SRC.read_text(encoding='utf-8')).body)
+            for alias in node.names:
+                if alias.name in constants:
+                    out[alias.asname or alias.name] = constants[alias.name]
     return out
 
 
@@ -168,10 +194,14 @@ def test_the_walk_back_is_bounded_by_the_steering_seat_only(tree):
     dispatch bound) and must not hold the verifier (which it has to step past,
     and which _reuse_message_is_user_answer already refuses as an answer).
     """
+    # RE-POINTED 2026-12-01: since 2026-11-21 the walk's dispatch test lives
+    # in _reuse_written_answer_bound (the sibling guard in
+    # test_reuse_steer_text_is_not_an_answer was re-pointed then; this one
+    # was not, and has failed at HEAD since).  Same check, one function deeper.
     fn = next((n for n in ast.walk(tree)
                if isinstance(n, ast.FunctionDef)
-               and n.name == '_reuse_written_answer'), None)
-    assert fn is not None, '_reuse_written_answer is gone'
+               and n.name == '_reuse_written_answer_bound'), None)
+    assert fn is not None, '_reuse_written_answer_bound is gone'
     assigns = _module_assigns(tree)
     seat_sets = {}
     for inner in ast.walk(fn):

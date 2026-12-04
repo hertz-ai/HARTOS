@@ -48,6 +48,10 @@ LIFECYCLE_STATE_FILE = Path.home() / '.hevolve' / 'lifecycle_state.json'
 # models that the user actually doesn't use anymore).
 LIFECYCLE_STALENESS_S: float = 24 * 3600.0
 
+#: How often the wait for the chat model's gap between requests looks again: the slice the
+#: request scheduler waits in itself (core.llama_scheduler.LlamaScheduler.acquire).
+CHAT_MODEL_GAP_POLL_S: float = 0.25
+
 
 # ═══════════════════════════════════════════════════════════════
 # Enums and State
@@ -91,6 +95,20 @@ def _is_language_model(state) -> bool:
     eviction path (swap, VRAM, RAM and CPU pressure, the idle sweep) skips
     it, whatever its pinned / pressure_evict_only flags say."""
     return state.name.startswith('llm-') or state.model_type == ModelType.LLM
+
+
+def _kept_through_idle(state) -> bool:
+    """Idle time alone never unloads this record: it is ``pressure_evict_only``
+    (J214: the active voice), or it is a voice on the CPU.  A voice on the CPU
+    holds no VRAM, so unloading it frees nothing on the GPU and its next reply
+    pays a cold start (live 2026-12-04 08:43: mms_tts on the CPU idled out and
+    the next reply's first sentence took 19.5 s).  RAM pressure (phase 4)
+    still takes it.  Where a voice sits is its record's device, which its
+    worker tells from its first reply (gpu_worker.ToolWorker._note_device).
+    The passive sweep (_update_priorities) and a worker's own idle timer
+    (holds) both read this, so the two give one answer."""
+    return state.pressure_evict_only or (
+        state.model_type == ModelType.TTS and state.device == ModelDevice.CPU)
 
 
 @dataclass
@@ -340,6 +358,14 @@ class ModelLifecycleManager:
         self._swap_queue: collections.deque = collections.deque(maxlen=8)
         # Each entry: {'name': str, 'device': str, 'evicted_for': str, 'timestamp': float}
 
+        # ── The chat model's mode, the swap's first lever (step_chat_model_down) ──
+        # One move of the chat model at a time.  A step down is given back through the swap
+        # queue above, as an entry named 'llm' (_restore_swapped).
+        self._chat_mode_lock = threading.Lock()
+        # Set when a model leaves the GPU (_on_tool_stopped, _handle_dead_process): room may have
+        # returned, so the loop's sleep ends and the next tick runs now (_wd_sleep).
+        self._wake = threading.Event()
+
         # ── Pressure alert state (debounce) ───────────────────────
         self._last_pressure_alert: Dict[str, float] = {}  # type → timestamp
         self._pressure_alert_cooldown = 60.0  # seconds between alerts of same type
@@ -477,6 +503,13 @@ class ModelLifecycleManager:
         candidate whenever HEVOLVE_MODEL_LIFECYCLE_INTERVAL is set
         above the 300s frozen threshold. Using this helper collapses
         both problem classes to one primitive.
+
+        A wake (self._wake: a model left the GPU, so room may have returned) ends the sleep at
+        once, through the helper's own ``wait`` seam, and the tick runs now: the owner's "Both
+        revert the moment room returns" (12-02) gives a stepped-down chat model its room back
+        without the 120 s tick interval (rv_proj verdict_fwd).  The wake is used up by the sleep
+        it ends, so a sleep inside a tick (_wait_for_due_llm_restart) does not spin on one; phase
+        12 of that same tick answers it.
         """
         try:
             from security.node_watchdog import sleep_with_heartbeat
@@ -486,12 +519,20 @@ class ModelLifecycleManager:
                            "watchdog may restart this thread): %s", e, exc_info=True)
             time.sleep(seconds)
             return
+
+        def _woken(timeout: float) -> bool:
+            if self._wake.wait(timeout):
+                self._wake.clear()
+                return True
+            return False
         sleep_with_heartbeat('model_lifecycle', seconds,
-                             stop_check=lambda: not self._running)
+                             stop_check=lambda: not self._running, wait=_woken)
 
     def _tick(self):
         """Single lifecycle pass with heartbeat checkpoints between phases."""
         self._tick_count += 1
+        # This tick answers every wake set before it; one set from here on runs the next.
+        self._wake.clear()
 
         # Guardrail: circuit breaker
         try:
@@ -704,6 +745,8 @@ class ModelLifecycleManager:
             'model': tool_name,
             'capabilities': self._get_model_capabilities(tool_name),
         })
+        # Room may have returned: the loop ticks now, never this caller (_wd_sleep).
+        self._wake.set()
 
     # ── Cross-restart persistence (J211) ──────────────────────
     #
@@ -907,7 +950,8 @@ class ModelLifecycleManager:
             voice (J214) carries it.  Main-tier chat LLMs carry it
             too, but no eviction path unloads a language-model record
             (``_is_language_model``), so for them it only caps the
-            priority.
+            priority.  A voice on the CPU is kept the same way
+            (``_kept_through_idle``).
         """
         now = time.time()
         with self._lock:
@@ -946,11 +990,11 @@ class ModelLifecycleManager:
                 else:
                     # Past the idle timeout. A normal model becomes
                     # EVICTABLE and is swept up by _evict_idle_models
-                    # in phase 7. A pressure_evict_only model is
-                    # capped at IDLE so it survives the passive sweep
-                    # and only gets unloaded when VRAM pressure forces
-                    # the hand in phase 3.
-                    if state.pressure_evict_only:
+                    # in phase 7. A pressure_evict_only model, or a
+                    # voice on the CPU, is capped at IDLE so it survives
+                    # the passive sweep and only gets unloaded when
+                    # memory pressure forces the hand (phases 3 and 4).
+                    if _kept_through_idle(state):
                         state.priority = ModelPriority.IDLE
                     else:
                         state.priority = ModelPriority.EVICTABLE
@@ -1761,6 +1805,8 @@ class ModelLifecycleManager:
                 'model': tool_name,
                 'crash_count': state.crash_count if state else 0,
             })
+        # A model that died left the GPU: the loop ticks now (_wd_sleep).
+        self._wake.set()
 
     def _wait_for_due_llm_restart(self):
         """Phase 11 prelude: run a main-LLM restart in the tick that queued it.
@@ -1895,6 +1941,23 @@ class ModelLifecycleManager:
             else:
                 restart_mode = old_device      # Same mode as before
 
+            # The chat model stepped down for a model that still holds the room it made (its
+            # 'llm' entry on the swap queue, _chat_room_held) comes back in the mode it runs in
+            # now, never above it: 'gpu' would take that room (rv_proj MUST FIX 3).
+            if name == 'llm':
+                try:
+                    from .vram_manager import LLM_BUDGET_KEY, MODE_LADDER, vram_manager
+                    ladder = MODE_LADDER.get(LLM_BUDGET_KEY) or ()
+                    held = vram_manager.llm_mode()
+                    with self._lock:
+                        stepped = [e for e in self._swap_queue if e.get('name') == 'llm']
+                    if held in ladder and any(self._chat_room_held(e) for e in stepped) and not (
+                            restart_mode in ladder
+                            and ladder.index(restart_mode) > ladder.index(held)):
+                        restart_mode = held
+                except Exception:
+                    logger.exception("the chat model's stepped mode was not read")
+
             # A model with measured modes (vram_manager.MODE_LADDER) is not put back on the
             # generic downgrade: an OOM-class exit restarted avatarforcing in 'cpu_offload'
             # (0.40x real time on the measuring laptop), and every live reply after it stalled
@@ -1996,19 +2059,58 @@ class ModelLifecycleManager:
         try:
             from llama.llama_config import LlamaConfig
             config = LlamaConfig()
-            logger.info(
-                f"[LLM-WATCHDOG] Calling LlamaConfig.stop_server() to clean "
-                f"up any half-alive server state before restart"
-            )
-            config.stop_server()
-            config.config['use_gpu'] = (mode == 'gpu')
-            config._save_config()
-            logger.info(
-                f"[LLM-WATCHDOG] Calling LlamaConfig.start_server() "
-                f"(use_gpu={config.config['use_gpu']}, "
-                f"port={config.config.get('server_port')})"
-            )
-            ok = config.start_server()
+            # The mode travels to the spawn as config['run_mode'] (projector_offload.md D3);
+            # use_gpu stays a read of it.  It was reduced to use_gpu = (mode == 'gpu') here, so a
+            # 'cpu_projector' restart ran the whole model on the CPU.
+            config.set_run_mode(mode)
+            # The chat model's room is held through the restart (hartos-91's B2).  The start is
+            # said first, with its mode, and the old booking leaves before the stop: from the stop
+            # until the new server books 'llm', llm_reserve_gb holds what the target mode needs,
+            # so a face asking meanwhile gets the free memory less that, and the restart is never
+            # starved of its own room.
+            said = config.say_where_the_chat_model_goes()
+            ok = False
+            booked = 0.0
+            try:
+                from .vram_manager import LLM_LEDGER_KEY, vram_manager
+                booked = vram_manager.get_allocations().get(LLM_LEDGER_KEY) or 0.0
+                vram_manager.release(LLM_LEDGER_KEY)
+            except Exception:
+                logger.exception("_restart_llm: the old booking was not released")
+            try:
+                logger.info(
+                    f"[LLM-WATCHDOG] Calling LlamaConfig.stop_server() to clean "
+                    f"up any half-alive server state before restart"
+                )
+                config.stop_server()
+                if config.check_server_running() is True:
+                    # The stop could not act (its port's socket table unread, or what serves
+                    # there is no llama-server it may stop): a start now adopts the old server
+                    # in its old mode, and a restart into another mode would change nothing.
+                    # Only an explicit True counts, as request_swap reads a stop's answer.
+                    # The old server still holds its memory, so its booking goes back, through
+                    # Nunba's one writer of the row (rv_proj MUST FIX 2: released, every later
+                    # step down stopped at "holds no GPU room").
+                    logger.error(
+                        f"[LLM-WATCHDOG] restart into {mode!r} not made: the server on "
+                        f"port {config.config.get('server_port')} still serves after the stop")
+                    if booked:
+                        try:
+                            from llama.llama_config import book_llm_vram
+                            book_llm_vram(vram_manager, booked)
+                        except Exception:
+                            logger.exception("_restart_llm: the booking was not put back")
+                    return False
+                config._save_config()
+                logger.info(
+                    f"[LLM-WATCHDOG] Calling LlamaConfig.start_server() "
+                    f"(run_mode={mode!r}, use_gpu={config.config['use_gpu']}, "
+                    f"port={config.config.get('server_port')})"
+                )
+                ok = config.start_server()
+            finally:
+                if said:
+                    config._chat_model_start_ended(ok)
             if ok:
                 logger.info(
                     f"[LLM-WATCHDOG] Nunba LLM restart SUCCEEDED on port "
@@ -2356,7 +2458,7 @@ class ModelLifecycleManager:
             name = e.get('name')
             logger.info(f"Swap undone: restoring '{name}' (the load of '{evicted_for}' it made "
                         f"room for did not take the GPU)")
-            if self._restart_rtm_tool(name, e.get('device', 'gpu')):
+            if self._restore_swapped(e, wait=True):
                 restarted.append(name)
             else:
                 # No room yet (the failed load may still hold memory): back in the queue, to be
@@ -2365,6 +2467,196 @@ class ModelLifecycleManager:
                 with self._lock:
                     self._swap_queue.append(dict(e, undone=True))
         return restarted
+
+    def _restore_swapped(self, entry: dict, wait: bool) -> bool:
+        """Give one swap-queue entry back: a runtime tool restarts in its device
+        (_restart_rtm_tool); the chat model's step down ('llm', step_chat_model_down) moves back
+        up the ladder at its own gap (_restore_chat_model).  ``wait``: wait for that gap (a failed
+        load's undo) or only look once (the tick, which never waits out the chat model's
+        requests)."""
+        if entry.get('name') == 'llm':
+            return self._restore_chat_model(wait)
+        return self._restart_rtm_tool(entry.get('name'), entry.get('device', 'gpu'))
+
+    def _chat_room_held(self, entry: dict) -> bool:
+        """The room the chat model's step down (``entry``, 'llm') made is still its holder's: the
+        holder has not left the GPU.  Starting (no record of it yet, or one from before the step)
+        and loaded, idle or not, both hold it: an idle face still holds its memory, so the swap
+        queue's "displacer idle" trigger never gives this room back.  A load that failed gives it
+        back through undo_swap (the entry comes back 'undone')."""
+        if entry.get('undone'):
+            return False
+        with self._lock:
+            holder = self._models.get(entry.get('holder') or entry.get('evicted_for'))
+            return not (holder is not None
+                        and holder.last_access_time >= entry.get('timestamp', 0)
+                        and holder.device == ModelDevice.UNLOADED)
+
+    # ── The chat model's mode: the swap's first lever ─────────────
+    # projector_offload.md D4 rev 3.  Owner 12-02 ~11:00 IST: "The face's swap moves the 4B
+    # projector to the CPU at 1024 px first; the 0.8B pauses (captions on the 4B) only if it still
+    # doesn't fit. Both revert the moment room returns."  The chat model is the one ACTIVE
+    # MODE_LADDER model (an ACTIVE model is never evicted, so its ladder is the lever); a WARM
+    # ladder model is evicted by the swap as before.
+
+    def _chat_model_gap(self, wait: bool = True) -> bool:
+        """Wait for the chat model's own gap between requests: nothing in flight to it and nothing
+        waiting for its slot, read from core.llama_scheduler, the one admission queue every call to
+        the main llama-server goes through.  Waits at most as long as a call waits for its slot
+        (core.http_pool._SCHED_ACQUIRE_TIMEOUT_S); ``wait`` False looks once (the tick).  False
+        when no gap came: nothing moves."""
+        try:
+            from core.http_pool import _SCHED_ACQUIRE_TIMEOUT_S
+            from core.llama_scheduler import get_scheduler
+        except Exception:
+            logger.exception("_chat_model_gap: the scheduler could not be read; no move")
+            return False
+        end = time.monotonic() + _SCHED_ACQUIRE_TIMEOUT_S
+        while True:
+            try:
+                stats = get_scheduler().stats()
+            except Exception:
+                logger.exception("_chat_model_gap: the scheduler could not be read; no move")
+                return False
+            if not stats.get('in_flight') and not stats.get('waiting'):
+                return True
+            if not wait or time.monotonic() >= end:
+                return False
+            time.sleep(CHAT_MODEL_GAP_POLL_S)
+
+    def _chat_model_next_mode(self, current: str, leave_gb: float,
+                              below: Optional[str]) -> Optional[str]:
+        """The chat model's mode the ladder answers now (vram_manager.suggest_offload_mode, with
+        the chat model's own room counted back: running=True), or None when that is no mode
+        placed by its fit.  ``below``: a step down, which takes only the NEXT mode (a step never
+        moves the whole 4B to the CPU for room: the 0.8B pause is the next lever); otherwise a
+        step up, which takes any better mode.  'async': only the fit decides, the chat model's
+        speed is the same in its modes (only image turns are slower with the projector in RAM)."""
+        from .vram_manager import LLM_BUDGET_KEY, MODE_LADDER, vram_manager
+        ladder = MODE_LADDER.get(LLM_BUDGET_KEY) or ()
+        answer = vram_manager.suggest_offload_mode(LLM_BUDGET_KEY, need='async', running=True,
+                                                   below=below, leave_gb=leave_gb)
+        if answer not in ladder or vram_manager.mode_need_gb(LLM_BUDGET_KEY, answer) is None:
+            return None             # the ladder's fall-through: nothing fits by its need
+        if below is not None:
+            nxt = ladder.index(current) + 1
+            return answer if nxt < len(ladder) and answer == ladder[nxt] else None
+        return answer if ladder.index(answer) < ladder.index(current) else None
+
+    def _move_chat_model(self, mode: str, words: str) -> bool:
+        """Restart the chat model in ``mode`` and, once its start says that mode, tell the person
+        in words (owner 11-29: "informing the user saying rerouting compute from this to
+        whatever"), through the rerouting notice the swap already uses.  The caller holds
+        _chat_mode_lock and has waited for the gap.  llm_mode() is the mode the start SAID
+        (llm_start_ended), so the check below cannot see an adoption of the old server: that is
+        caught in _restart_llm, which refuses when the old server still serves after the stop.
+        A start that said another mode moved nothing, and nothing is said."""
+        from .vram_manager import vram_manager
+        if not self._restart_llm(mode):
+            logger.warning(f"Chat model not moved to {mode}: its restart failed")
+            return False
+        if vram_manager.llm_mode() != mode:
+            logger.warning(f"Chat model not moved to {mode}: its start said "
+                           f"{vram_manager.llm_mode()!r}")
+            return False
+        try:
+            vram_manager.refresh_gpu_info(force=True)
+        except Exception:
+            logger.exception("_move_chat_model: GPU reading not refreshed")
+        try:
+            from .model_orchestrator import ModelOrchestrator
+            ModelOrchestrator._tell_rerouted(None, [], message=words)
+        except Exception:
+            logger.exception("_move_chat_model: the person was not told")
+        return True
+
+    def step_chat_model_down(self, for_id: str, for_names, for_label: str,
+                             need_gb: float) -> bool:
+        """Step 1 of the swap for ``for_id``, before any model is evicted: the chat model steps
+        down to its NEXT mode when that leaves ``need_gb`` free beside it (on the 8 GB card: its
+        projector to the CPU).  The arithmetic is hartos-91's B1: free + the chat model's own
+        booking - ``need_gb``, asked below its current mode.  It moves at its own gap between
+        requests (the reply the face will speak is already written), and says so in words.  True
+        when it moved.  The step is then an entry on the swap queue, {'name': 'llm', 'device': the
+        mode it left, 'evicted_for': ``for_id``}, given back by the queue's own paths: undo_swap
+        when that load fails, and the tick (_process_swap_queue) once that model has left the GPU
+        (_chat_room_held).  ``for_names``: that model's lifecycle name first (the record the queue
+        reads), then its ledger row."""
+        try:
+            from core.http_pool import _SCHED_ACQUIRE_TIMEOUT_S
+            from .vram_manager import LLM_BUDGET_KEY, LLM_LEDGER_KEY, MODE_LADDER, vram_manager
+        except Exception:
+            logger.exception("step_chat_model_down: not asked")
+            return False
+        ladder = MODE_LADDER.get(LLM_BUDGET_KEY) or ()
+        if not vram_manager.get_allocations().get(LLM_LEDGER_KEY):
+            return False            # the chat model holds no GPU room here: nothing to step
+        if not self._chat_mode_lock.acquire(timeout=_SCHED_ACQUIRE_TIMEOUT_S):
+            logger.info(f"Chat model not stepped down for {for_id}: another move is under way")
+            return False
+        try:
+            current = vram_manager.llm_mode() or ladder[0]
+            if current not in ladder or self._chat_model_next_mode(
+                    current, need_gb, below=current) is None:
+                logger.info(f"Chat model not stepped down for {for_id}: its next mode from "
+                            f"{current} does not leave {need_gb:.2f} GB free")
+                return False
+            if not self._chat_model_gap():
+                logger.info(f"Chat model not stepped down for {for_id}: no gap between its "
+                            f"requests came")
+                return False
+            mode = self._chat_model_next_mode(current, need_gb, below=current)  # after the wait
+            if mode is None:
+                return False
+            words = (f"I'm moving my image reading to the CPU for now so {for_label} can use the "
+                     f"GPU. Questions about pictures will be slower until it moves back, which it "
+                     f"does as soon as there is room.")
+            if not self._move_chat_model(mode, words):
+                return False
+            logger.info(f"Chat model stepped down {current} -> {mode} for {for_id} "
+                        f"({need_gb:.2f} GB left free for it)")
+            with self._lock:
+                self._swap_queue.append({
+                    'name': 'llm', 'device': current, 'evicted_for': for_id,
+                    'holder': (list(for_names) or [for_id])[0], 'timestamp': time.time()})
+            return True
+        finally:
+            self._chat_mode_lock.release()
+
+    def _restore_chat_model(self, wait: bool) -> bool:
+        """The swap queue's give-back of a chat-model step down ('llm', _restore_swapped): move it
+        up to the best mode that fits now, at its own gap between requests (hartos-91 withdrew the
+        idle wait: the owner said "revert at the instant", 12-01, and "the moment room returns",
+        12-02).  True when it is back at its best mode, so the entry leaves the queue.  The cost: a
+        chat request that arrives during the 6-25 s restart waits for the server to come back."""
+        if not self._chat_mode_lock.acquire(blocking=False):
+            return False            # a move is under way; the next tick looks again
+        try:
+            from .vram_manager import LLM_BUDGET_KEY, MODE_LADDER, vram_manager
+            ladder = MODE_LADDER.get(LLM_BUDGET_KEY) or ()
+            current = vram_manager.llm_mode()
+            if current not in ladder or ladder.index(current) == 0:
+                return True         # already at its best: nothing left to give back
+            if self._chat_model_next_mode(current, 0.0, below=None) is None:
+                return False        # no room yet
+            if not self._chat_model_gap(wait=wait):
+                logger.info("Chat model not moved up yet: a request to it is under way")
+                return False
+            mode = self._chat_model_next_mode(current, 0.0, below=None)   # after the gap
+            if mode is None:
+                return False
+            words = ("There is room on the GPU again, so my image reading is back on it." if mode
+                     == ladder[0] else "There is more room on the GPU now, so more of me runs "
+                     "on it again.")
+            if not self._move_chat_model(mode, words):
+                return False
+            logger.info(f"Chat model moved up {current} -> {mode}: room returned")
+            return mode == ladder[0]
+        except Exception:
+            logger.exception("_restore_chat_model failed")
+            return False
+        finally:
+            self._chat_mode_lock.release()
 
     def ensure_inference_headroom(self, needed_gb: float = 1.0,
                                    requester: str = 'tts') -> bool:
@@ -2445,6 +2737,16 @@ class ModelLifecycleManager:
             evicted_for = entry.get('evicted_for')
             evicted_name = entry.get('name')
 
+            if evicted_name == 'llm':
+                # The chat model's step down (step_chat_model_down): its room is the holder's
+                # until the holder has left the GPU, idle or not (_chat_room_held).  The fit is
+                # the ladder's, asked when it moves (_restore_chat_model), not a budget row.
+                if self._chat_room_held(entry):
+                    continue
+                logger.info("Swap queue: the chat model's room returned; moving it back up")
+                if self._restore_swapped(entry, wait=False):
+                    restored.append(entry)
+                continue
             with self._lock:
                 # Check if the model that caused the eviction has become idle
                 displacer = self._models.get(evicted_for)
@@ -2722,24 +3024,31 @@ class ModelLifecycleManager:
 
     def holds(self, model_name: str) -> bool:
         """True while ``model_name`` is kept through idle time: it is
-        ``pinned``, or ``pressure_evict_only`` (J214: the active voice) and
-        the memory it sits in is not under pressure (VRAM for a model on
-        the GPU, RAM for one on the CPU, as phases 3 and 4 choose).  A pin
-        staged before the model was tracked counts too; where that model
-        sits is not known yet, so either pressure ends it.
+        ``pinned``, or kept by ``_kept_through_idle`` (J214: the active
+        voice; a voice on the CPU) and the memory it sits in is not under
+        pressure (VRAM for a model on the GPU, RAM for one on the CPU, as
+        phases 3 and 4 choose).  A pin staged before the model was tracked
+        counts too; where that model sits is not known yet, so either
+        pressure ends it.  So does a record a lifecycle phase marked
+        unloaded while its worker still runs (the unload of a voice row
+        stops no worker): it says nowhere.  It read as on the CPU, so a GPU
+        voice the VRAM-pressure phase had let go was kept under that
+        pressure by its worker's timer.
 
         For a loader that stops its own idle model (gpu_worker.ToolWorker's
-        idle timer); the passive sweep here reads the same two flags.
+        idle timer); the passive sweep here reads the same rule.
         """
         with self._lock:
             state = self._models.get(model_name)
             if state is not None:
                 if state.pinned:
                     return True
-                if not state.pressure_evict_only:
+                if not _kept_through_idle(state):
                     return False
                 on_gpu = state.device in (ModelDevice.GPU, ModelDevice.CPU_OFFLOAD)
-                on_cpu = not on_gpu
+                on_cpu = state.device == ModelDevice.CPU
+                if not (on_gpu or on_cpu):
+                    on_gpu = on_cpu = True
             else:
                 staged = self._persisted_hints.get(model_name) or {}
                 if not staged.get('pressure_evict_only'):

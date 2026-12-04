@@ -4,7 +4,7 @@ Owner direction (relayed 2026-09-27): "tool results shd be saved with
 pointers and whatever is trimmed needs pointers to memory", and "the pointer
 design shd be explicitly understood by the LLM ... and a pointer shd not
 influence the context".  The rules pinned here, on the real
-``_trim_to_budget`` and the real ``get_data_by_key`` tool:
+``ContextFit.trim_to_budget`` and the real ``get_data_by_key`` tool:
 
   * a message the trim shortens carries ``[elided:<id> <n> chars of <kind>]``
     where its middle was; a dropped tool result is listed the same way;
@@ -12,8 +12,9 @@ influence the context".  The rules pinned here, on the real
     ``elided``, the store behind get_data_by_key), and
     ``get_data_by_key(key="elided:<id>")`` returns it exactly, a page at a
     time -- also after the process forgets everything (a REUSE replay);
-  * the system message the model reads says what a pointer is and how to
-    expand it, only when the body carries one;
+  * a note the model reads, standing where the trim first changed the body,
+    says what a pointer is and how to expand it, only when the body carries
+    one; the system message stays the caller's (D6, 2026-12-03);
   * a pointer is inert: the caller's messages -- the history the banker,
     the completion gate and the verifier judge -- are never changed, and a
     pointer fits inside the trim's 64-token floor.
@@ -46,7 +47,7 @@ def _trim(msgs, budget, monkeypatch):
     # CREATE / REUSE turn: the elided text is stored in u1's scope.
     token = lol._user_id_var.set('u1')
     try:
-        out, _, _, _, est_after, got = lol._trim_to_budget(
+        out, _, _, _, est_after, got = lol.ContextFit.trim_to_budget(
             {'model': 'llama', 'messages': msgs, 'max_tokens': _MAX_TOKENS})
     finally:
         lol._user_id_var.reset(token)
@@ -62,6 +63,13 @@ def _shape():
     page = 'PAGEHEAD ' + ' '.join('row%d' % i for i in range(3000)) + ' PAGETAIL'
     result = {'role': 'tool', 'tool_call_id': 'c1', 'content': page}
     return sys_m, task, call, result, page
+
+
+def _note(msgs):
+    """The one message that explains the pointers (ContextFit._pointer_note)."""
+    notes = [m for m in msgs if 'get_data_by_key' in str(m.get('content'))]
+    assert len(notes) == 1 and notes[0]['role'] == 'user', notes
+    return notes[0]
 
 
 def _get_data_by_key(prompt_id='p1'):
@@ -140,17 +148,15 @@ def test_a_pointer_survives_the_process_forgetting(store, monkeypatch):
     assert out.stdout.decode('utf-8') == page, out.stderr.decode()[-500:]
 
 
-def test_the_system_message_explains_a_pointer_only_when_one_is_sent(
-        store, monkeypatch):
+def test_a_note_explains_a_pointer_only_when_one_is_sent(store, monkeypatch):
     sys_m, task, call, result, page = _shape()
     out, _, _ = _trim([sys_m, task, call, result], 900, monkeypatch)
-    system = out[0]['content']
-    assert system.startswith(sys_m['content'])
-    assert 'get_data_by_key' in system and 'elided:' in system
-    assert 'not the content' in system
+    assert out[0] == sys_m
+    note = _note(out)['content']
+    assert 'elided:' in note and 'not the content' in note
     small = [dict(sys_m), {'role': 'user', 'content': 'hi'}]
     out2, _, _ = _trim(small, 900, monkeypatch)
-    assert out2[0]['content'] == sys_m['content']
+    assert out2 == small
 
 
 def test_a_dropped_tool_pair_is_listed_with_a_pointer(store, monkeypatch):
@@ -164,9 +170,10 @@ def test_a_dropped_tool_pair_is_listed_with_a_pointer(store, monkeypatch):
     msgs = [sys_m, old_call, old_result, task, call, newer]
     out, est_after, budget = _trim(msgs, 900, monkeypatch)
     assert old_result not in out
-    pointers = _POINTER.findall(out[0]['content'])
+    assert out[0] == sys_m
+    pointers = _POINTER.findall(_note(out)['content'])
     assert any(kind == 'a tool result' and int(n) == len(old_result['content'])
-               for _, n, kind in pointers), out[0]['content'][-400:]
+               for _, n, kind in pointers), _note(out)['content'][-400:]
     pid = next(p for p, n, k in pointers if int(n) == len(old_result['content']))
     assert lol.read_elided(pid, lol.elision_scope(user_id='u1')) == old_result['content']
     assert est_after <= budget
@@ -195,7 +202,7 @@ def test_an_unstorable_original_still_cuts_with_the_plain_marker(
     kept = next(m for m in out if m.get('role') == 'tool')
     assert WIRE_TRIM_MARKER in kept['content']
     assert not _POINTER.search(kept['content'])
-    assert 'get_data_by_key' not in out[0]['content']
+    assert not any('get_data_by_key' in str(m.get('content')) for m in out)
     assert est_after <= budget
 
 
@@ -204,7 +211,7 @@ def test_the_user_seed_warns_and_is_counted(caplog):
     msgs = [{'role': 'system', 'content': 's'},
             {'role': 'assistant', 'content': 'a'}]
     with caplog.at_level('WARNING', logger=lol.logger.name):
-        assert lol.ensure_user_turn(msgs)
+        assert lol.ContextFit.ensure_user_turn(msgs)
     assert lol.user_seed_count() == before + 1
     assert any('seed' in r.getMessage().lower() for r in caplog.records
                if r.levelname == 'WARNING')
@@ -229,13 +236,13 @@ def test_a_rerun_for_the_explanation_starts_from_the_whole_body(
     msgs.append({'role': 'assistant', 'content': 'done'})
     per_slot = 900 + _MAX_TOKENS + WIRE_TRIM_SAFETY_MARGIN_TOKENS
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
-    out, n_dropped, _, _, est_after, budget = lol._trim_to_budget(
+    out, n_dropped, _, _, est_after, budget = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': msgs, 'max_tokens': _MAX_TOKENS})
     kept = out['messages']
     assert est_after <= budget
-    # +1: the seeded user turn.
-    assert n_dropped == len(msgs) + 1 - len(kept), (n_dropped, len(msgs), len(kept))
-    assert _POINTER.findall(kept[0]['content'])
+    # +1: the seeded user turn; -1: the note, which is not one of the body's.
+    assert n_dropped == len(msgs) + 1 - (len(kept) - 1), (n_dropped, len(msgs), len(kept))
+    assert _POINTER.findall(_note(kept)['content'])
 
 
 def test_a_pointer_resolves_only_for_the_user_it_was_elided_for(
@@ -292,7 +299,7 @@ def test_a_budget_too_small_for_the_explanation_sends_plain_markers(
     kept = next(m for m in out if m.get('role') == 'tool')
     assert WIRE_TRIM_MARKER in kept['content']
     assert not _POINTER.search(kept['content'])
-    assert 'get_data_by_key' not in out[0]['content']
+    assert not any('get_data_by_key' in str(m.get('content')) for m in out)
     big = explain * lol._ELIDED_MIN_BUDGET_MULTIPLE + 200
     out2, _, _ = _trim([sys_m, task, call, result], big, monkeypatch)
     assert _POINTER.search(next(m for m in out2 if m.get('role') == 'tool')

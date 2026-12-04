@@ -637,6 +637,7 @@ class TestPopulateFromSubsystems:
     # so the total below read 50 against 51 rows until 30 Nov.
     EXPECTED_SPEAKER_COUNT = 1
     EXPECTED_SPEAKER_TURNS_COUNT = 1  # Nemotron-3-Diarization (owner 30 Nov)
+    EXPECTED_BG_REMOVE_COUNT = 1  # U^2-Net human seg, the avatar-photo cut (owner 3 Dec)
 
     @property
     def EXPECTED_TTS_COUNT(self):
@@ -655,6 +656,7 @@ class TestPopulateFromSubsystems:
             + self.EXPECTED_PHONETIC_COUNT
             + self.EXPECTED_SPEAKER_COUNT
             + self.EXPECTED_SPEAKER_TURNS_COUNT
+            + self.EXPECTED_BG_REMOVE_COUNT
         )
 
     @pytest.fixture

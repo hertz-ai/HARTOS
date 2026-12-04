@@ -111,12 +111,16 @@ def held_step(tmp_path):
 
 def _tool(session_user=CHILD, request_id=TURN, agent=SPEECH):
     """The ask_person tool of one session with ``agent`` (the speech agent),
-    as the create loop builds it, each call in that build's turn (the
-    create_run marker): since #295 F6 a question asked on the person's own
-    turn outside a build goes in the chat and never becomes a card.
-    ``request_id`` is the turn's."""
+    as the create loop builds it, each call run from a background goal's turn
+    (core.llm_outbound_logger.request_id_context), so its card still goes out.
+    A question asked in the person's own running turn goes in the chat and
+    never becomes a card (#295 F6; in a build too since owner 2026-12-01 12:10
+    IST "all questions shd be part of conversation itself").  Until
+    2026-12-01 these calls were wrapped in a build marker that had done
+    nothing since 291cad361 read the running turn's id: no turn was bound.
+    ``request_id`` is the session's latest /chat id."""
     from core.agent_tools import build_core_tool_closures
-    from integrations.agent_engine import person_ask
+    from core.llm_outbound_logger import request_id_context
     user_prompt = f'{session_user}_{agent}'
     ctx = {'user_id': session_user, 'prompt_id': agent, 'agent_data': {},
            'helper_fun': MagicMock(), 'user_prompt': user_prompt,
@@ -126,13 +130,10 @@ def _tool(session_user=CHILD, request_id=TURN, agent=SPEECH):
            'save_conversation_db': lambda *a, **k: None}
     ask_person = {t[0]: t[2] for t in build_core_tool_closures(ctx)}['ask_person']
 
-    def in_the_build(*args, **kwargs):
-        token = person_ask._create_run_of.set((str(agent), str(session_user)))
-        try:
+    def on_a_background_turn(*args, **kwargs):
+        with request_id_context(f'daemon_goal-{agent}'):
             return ask_person(*args, **kwargs)
-        finally:
-            person_ask._create_run_of.reset(token)
-    return in_the_build
+    return on_a_background_turn
 
 
 def _ask(component=None, request_id=TURN):

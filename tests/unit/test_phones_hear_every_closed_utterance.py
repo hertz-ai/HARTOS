@@ -79,7 +79,7 @@ def vp(monkeypatch):
         n = int(0.2 * voiceprint.SAMPLE_RATE) if 'short' in str(path) else voiceprint.SAMPLE_RATE
         return np.full(n, 0.1, dtype='float32')
     monkeypatch.setattr(voiceprint, '_extractor', object())
-    monkeypatch.setattr(voiceprint, '_read_audio', read)
+    monkeypatch.setattr(voiceprint, 'read_audio', read)
     monkeypatch.setattr(voiceprint, '_embed_samples',
                         lambda ex, samples: list(voices[state['current']]))
     voiceprint.forget(PERSON)

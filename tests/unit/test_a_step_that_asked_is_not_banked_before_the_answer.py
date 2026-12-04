@@ -20,11 +20,16 @@ The parent answered at 12:27:16, after the flow had moved on.
 
 The rule now (hartos.lifecycle_hooks.verdict_the_tool_settles, read by
 state_transition and by the completion owner): a completed verdict on a step
-whose words name no tool but send_message_to_user, while the question it put
-to the person is still out (step_open_question), waits on the person: it
+whose words name no tool but send_message_to_user, while a consent card it
+put to the person is still open (step_open_card), waits on the person: it
 reads "no", so the existing #158 path holds the step and the loop says the
 step waits for the reply.  Once the answer is recorded the same verdict
-completes the step.
+completes the step.  A question asked in the chat no longer holds a verdict
+the verifier gave (owner 2026-12-01 09:51 IST: "it's the verifiers job to
+mark as complete or not ... a blocking question gets asked via consent card
+while a non conversation blocking question gets asked in the flow of
+conversation"); test_a_chat_question_never_holds_a_verdict.py pins that.
+The live 11-26 step had three cards open, so it is still held.
 
 An answer given on one of the step's cards is an answer too (hartos-17's
 MUST, owner 12:45 IST: the person is never asked again for what they
@@ -160,9 +165,21 @@ def selector(test_user_id, test_prompt_id, mock_flask_app, sample_config_json,
         yield built
 
 
-def test_the_live_verdict_holds_the_step_for_the_persons_answer(selector):
+def _the_live_cards(s, monkeypatch):
+    """The three cards the live step opened (12:07-12:21), none answered: still
+    open in the ask store.  They sit before the 12:20:40 note, as live."""
+    _the_card_says(monkeypatch, {'status': 'open', 'answer': None})
+    cards = []
+    for n in (1, 2, 3):
+        cards += _card(f'live{n}', f'L{n}', 'waiting_for_person')
+    s.group.messages[3:3] = cards
+
+
+def test_the_live_verdict_holds_the_step_for_the_persons_answer(selector,
+                                                                monkeypatch):
     s = selector
-    s.group.messages.append(_verdict())
+    _the_live_cards(s, monkeypatch)
+    s.group.messages.append(_verdict(index=len(s.group.messages) - 1))
     chosen = s.select(s.verify, s.group)
     assert chosen is None, (
         'a step whose question is still out went to the completion owner on '
@@ -173,9 +190,11 @@ def test_the_live_verdict_holds_the_step_for_the_persons_answer(selector):
         'the step has asked already; the loop must say it waits for the reply')
 
 
-def test_the_verdict_the_pipeline_acts_on_says_the_step_waits(selector):
+def test_the_verdict_the_pipeline_acts_on_says_the_step_waits(selector,
+                                                              monkeypatch):
     s = selector
-    verdict = json.loads(_verdict()['content'])
+    _the_live_cards(s, monkeypatch)
+    verdict = json.loads(_verdict(index=len(s.group.messages) - 1)['content'])
     before = json.dumps(verdict, sort_keys=True)
     settled = s.lh.verdict_the_tool_settles(s.up, 1, verdict)
     assert str(settled.get('can_perform_without_user_input')).lower().startswith('no'), (
@@ -309,9 +328,18 @@ def test_a_card_not_answered_closes_nothing(selector, tmp_path, monkeypatch, sta
     with _ledger_for(s.up, tmp_path, in_progress=True):
         chosen = s.select(s.verify, s.group)
         recorded = _recorded(s)
+        question = s.lh.step_open_question(s.up, 1)
     assert recorded == [], recorded
-    assert chosen is None and s.task._needs_user_input_action_id == 1, (
-        f'a card that is {state} is no answer; the step must wait')
+    assert question is not None, (
+        f'a card that is {state} is no answer; the chat question stays open')
+    if state['status'] == 'open':
+        assert chosen is None and s.task._needs_user_input_action_id == 1, (
+            'the card is still open; the step must wait')
+    else:
+        # The card can no longer be answered, and a chat question is the
+        # verifier's to weigh (owner 12-01 09:51): its yes stands.
+        assert chosen is s.chat_instructor, chosen
+        assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
 
 def test_an_answered_card_with_nothing_in_it_closes_nothing(selector, monkeypatch):
@@ -321,8 +349,12 @@ def test_an_answered_card_with_nothing_in_it_closes_nothing(selector, monkeypatc
     s.group.messages += _card('card4', 'A4', 'answered', {'child_day': ''})
     s.group.messages += _send('note2', NOTE, expects_reply=False)
     s.group.messages.append(_verdict(index=len(s.group.messages) - 1))
-    assert s.select(s.verify, s.group) is None
-    assert s.task._needs_user_input_action_id == 1
+    assert s.lh.step_open_question(s.up, 1) is not None, (
+        'an empty answer closed the question')
+    # The card is closed and the open question was asked in the chat: the
+    # verifier's yes stands (owner 12-01 09:51).
+    assert s.select(s.verify, s.group) is s.chat_instructor
+    assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
 
 def test_a_card_answered_before_a_later_question_leaves_that_question_open(selector):
@@ -333,8 +365,12 @@ def test_a_card_answered_before_a_later_question_leaves_that_question_open(selec
                               expects_reply=True)
     s.group.messages += _send('note2', NOTE, expects_reply=False)
     s.group.messages.append(_verdict(index=len(s.group.messages) - 1))
-    assert s.select(s.verify, s.group) is None
-    assert s.task._needs_user_input_action_id == 1
+    assert s.lh.step_open_question(s.up, 1) is not None, (
+        'the earlier card answer closed the later question')
+    # Asked in the chat, the later question is the verifier's to weigh
+    # (owner 12-01 09:51): its yes stands.
+    assert s.select(s.verify, s.group) is s.chat_instructor
+    assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
 
 def test_reuse_reads_an_answered_card_the_same_way(selector):
