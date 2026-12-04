@@ -14751,6 +14751,17 @@ def _stored_owner(envelope):
     return str((envelope or {}).get('owner') or '')
 
 
+def _bundle_agent_record(files, pid_str):
+    """The agent record a stored bundle carries (its ``<id>.json`` file,
+    parsed), or None when it carries none or one that is not JSON: what its
+    creator chose, read where the bundle is served (download_recipe_bundle)."""
+    content = files.get(f'{pid_str}.json') if isinstance(files, dict) else None
+    try:
+        return json.loads(content) if isinstance(content, str) else None
+    except ValueError:
+        return None
+
+
 _UNPROVEN_CENTRAL_REASON = (
     'this node sets HEVOLVE_NODE_TIER=central but holds no valid '
     'HEVOLVE_MASTER_PRIVATE_KEY, so it is not central and keeps no recipe '
@@ -15048,7 +15059,12 @@ def download_recipe_bundle(prompt_id):
     is needed (_sync_account; 401 without one), and the bundle's owner is
     the public/private line (owner, 2026-11-21: "treat them no owners as
     public agent; we have public or private demarcation"):
-      - a bundle stored with an owner is private: only that account reads it;
+      - a bundle stored with an owner is private: only that account reads it,
+        unless its own agent record says its creator ticked it public
+        (core.prompt_files.record_made_public; owner 2026-12-04: "created
+        locally + public selected then just sync to central ... public agents
+        gets synced to local users").  Then every signed-in account reads it,
+        under the same push checks as a bundle with no owner (below);
       - a bundle with no owner (kept before bundles had owners) is a public
         agent: every signed-in account reads it, as every caller could
         before owners.  fcaee0425 had locked those to everyone (404).
@@ -15063,8 +15079,9 @@ def download_recipe_bundle(prompt_id):
     (upload_recipe_bundle).
 
     Returns 404 when no blob has been uploaded yet, when the bundle is
-    another account's (a private agent is not revealed to someone it is not
-    theirs), and when a public one fails the checks above: the same body as
+    another account's and not ticked public (a private agent is not revealed
+    to someone it is not theirs), and when a public one fails the checks
+    above: the same body as
     no bundle in each case.
 
     Defense (post-shipment hardening, mirrors upload_recipe_bundle's
@@ -15087,6 +15104,7 @@ def download_recipe_bundle(prompt_id):
         return jsonify({
             'error': 'unsafe prompt_id - must be basename-safe',
         }), 400
+    from core.prompt_files import record_made_public
     from integrations.social.node_topology import central_standing
     standing = central_standing()
     if standing == 'unproven':
@@ -15119,12 +15137,15 @@ def download_recipe_bundle(prompt_id):
         if not isinstance(envelope, dict):
             return jsonify({'error': 'not_found'}), 404
         stored_owner = _stored_owner(envelope)
-        if stored_owner and stored_owner != owner:
-            return jsonify({'error': 'not_found'}), 404
-        if not stored_owner:
+        if stored_owner != owner:
+            files = envelope.get('files')
+            # Another account's agent is private unless its creator ticked
+            # it public (owner 12-04).
+            if stored_owner and not record_made_public(
+                    _bundle_agent_record(files, pid_str)):
+                return jsonify({'error': 'not_found'}), 404
             # A public agent: served only as a push would take it today
             # (upload_recipe_bundle's file checks, the same helpers).
-            files = envelope.get('files')
             if not (isinstance(files, dict) and files and all(
                     isinstance(fname, str) and _safe_filename(fname)
                     and belongs_to_prompt(fname, pid_str)

@@ -151,6 +151,15 @@ def record_made_private(record):
     return isinstance(record, dict) and record.get('is_public') is False
 
 
+def record_made_public(record):
+    """True when an agent record (already read) says its creator made it public: ``is_public`` True,
+    the create form's tick (hart_intelligence_entry _stamp_agent_public).  A record that names no
+    choice is not: only the tick lets central serve an owned agent's bundle to other accounts
+    (hart_intelligence_entry download_recipe_bundle; owner 12-04 "created locally + public selected
+    then just sync to central")."""
+    return isinstance(record, dict) and record.get('is_public') is True
+
+
 def hidden_from(record, person_id):
     """True when an agent record (already read) is another account's private agent: made private
     (record_made_private) and not ``person_id``'s (agent_account).  The one rule for which agents a
