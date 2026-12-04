@@ -39,12 +39,15 @@ impossible.
 
 Gates 2 and 3 are gone: their decisions on 2026-11-30 (owner: "remove all the
 frigging hand crafted filters which fails"; they dropped real speech), their
-code on 2026-12-01.  Gate 1 went on 2026-12-02 and is BACK on 2026-12-04,
-with Whisper's speech detector (vad_filter=True): owner, "on Nov 30th I meant
-we remove our loudness filter etc", so Whisper's own checks were never meant
-to go.  Without them room sound became turns (Japanese "thank you for
-watching", Korean, Chinese).  Its known cost: it drops a word like build
-#20's "Mama" (no_speech 0.75, logprob -0.3).  Gates 2 and 3 (ours) stay out;
+code on 2026-12-01.  Gate 1 went on 2026-12-02 and is BACK on 2026-12-04:
+owner, "on Nov 30th I meant we remove our loudness filter etc", so Whisper's
+own checks were never meant to go.  Without it room sound became turns
+(Japanese "thank you for watching", Korean, Chinese).  Its known cost: it
+drops a word like build #20's "Mama" (no_speech 0.75, logprob -0.3).
+Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
+~22:35 IST picked "Line only" after a bench of the real decode where the
+detector lost 14 of 48 words on the room clips and gate 1 alone lost none.
+Gates 2 and 3 (ours) stay out;
 on an open mic the speaker-turns labels also decide which words are speech
 (whisper_tool _HeardSpeech,
 test_a_final_keeps_whispers_words_inside_labelled_speech.py).
@@ -116,7 +119,9 @@ def test_faster_whisper_drops_a_segment_over_whispers_no_speech_line():
     assert out["language"] == "unknown"
 
 
-def test_faster_whisper_asks_for_whispers_own_speech_detector():
+def test_faster_whisper_leaves_whispers_built_in_detector_off():
+    # RED on a055b18a1 (it turned the detector on, and the bench lost 14 of 48
+    # words); owner 12-04 picked "Line only".
     seen = {}
 
     def _transcribe(path, **kw):
@@ -127,7 +132,7 @@ def test_faster_whisper_asks_for_whispers_own_speech_detector():
          patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
          patch.object(wt, '_record_whisper_success'):
         wt._faster_whisper_transcribe("/tmp/x.wav")
-    assert seen.get("vad_filter") is True
+    assert seen.get("vad_filter") is False
 
 
 def test_faster_whisper_no_segments_returns_empty_unknown():

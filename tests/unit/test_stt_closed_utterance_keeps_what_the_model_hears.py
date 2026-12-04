@@ -18,10 +18,11 @@ heard no speech in was put to the model under a stricter "sure" line, and
 its text carried a mark the post-filter read.  On 2026-11-30 the VAD, the
 sure line and the post-filter went (owner: "remove all the frigging hand
 crafted filters which fails"), and their code on 2026-12-01.  On 2026-12-04
-Whisper's own two checks came back, its detector inside the decode
-(vad_filter=True) and its segment line (no_speech_prob <= 0.6 and
-avg_logprob >= -1.0); owner: "on Nov 30th I meant we remove our loudness
-filter etc".  Our pre-check, the sure line and the post-filter stay out.
+Whisper's own segment line came back (no_speech_prob <= 0.6 and avg_logprob
+>= -1.0; owner: "on Nov 30th I meant we remove our loudness filter etc"),
+and its built-in detector stays off (owner 12-04 "Line only": it lost 14 of
+48 words on the room clips).  Our pre-check, the sure line and the
+post-filter stay out.
 What this file still pins is that every caller says whether an utterance is closed,
 and how it ended, all the way to the decode (the decode answers the
 stream's 60 s ceiling final, 'flush', with the model's kept words; that is

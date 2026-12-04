@@ -637,12 +637,15 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-# Whisper's own "is this speech?" checks, back as they were until 2026-11-30
+# Whisper's own "is this speech?" line, back as it was until 2026-11-30
 # (owner 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc";
 # OUR filters stay out: loudness floor, quiet-audio trim, the Silero
-# pre-check, the token cap):
-#   - vad_filter=True in the decode: faster-whisper's built-in speech
-#     detector cuts the non-speech audio out of the window before decoding.
+# pre-check, the token cap).  Its built-in speech detector (vad_filter) stays
+# OFF: owner 2026-12-04 ~22:35 IST picked "Line only" after a bench of the real
+# decode on the 20 recorded room clips, where the detector alone lost 14 of 48
+# words (whole "I want the red ball." on both voices, "apple", "dog", "Hello")
+# and the line alone kept all 44 the decode got without it.  Do not turn the
+# detector back on without a held-out bench that loses no words.
 #   - a segment is kept only when its no_speech_prob is at most 0.6 and its
 #     avg_logprob at least -1.0, Whisper's own default thresholds.  This line
 #     is STRICTER than the library's own skip, which drops a segment only
@@ -652,13 +655,12 @@ def _decode_on_faster_whisper(model_size: str, decode):
 #   - faster-whisper gives every segment of one 30 s decode window the same
 #     two scores, so the line keeps or drops a whole utterance (an interim,
 #     most finals), not single words.
-# Without them room sound became turns on 12-04 (Japanese "thank you for
+# Without the line room sound became turns on 12-04 (Japanese "thank you for
 # watching", Korean, Chinese, number strings; room noise decodes at
 # no_speech 0.81-0.88).  Real speech from a TV scores as speech and still
-# passes.  Known cost, told to the owner: an utterance Whisper scores over
-# 0.6 no-speech is dropped whole (build #20's real "Mama", 0.75), and the
-# detector heard no speech in 2 of 20 room clips at full loudness and 6 of 20
-# at a tenth (11-30).
+# passes.  Known costs, told to the owner: an utterance Whisper scores over
+# 0.6 no-speech is dropped whole (build #20's real "Mama", 0.75); and noise is
+# still decoded, only its text is dropped, so it still costs decode time.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 
@@ -704,9 +706,9 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         return None
 
     # Decode params:
-    #   - vad_filter=True → Whisper's own speech detector (faster-whisper's
-    #     built-in, at its defaults) cuts non-speech audio out before the
-    #     decode (owner 2026-12-04; see NO_SPEECH_PROB_MAX).
+    #   - vad_filter=False → the whole window reaches the model; faster-whisper's
+    #     built-in detector lost 14 of 48 real words on the room clips (owner
+    #     2026-12-04 picked "Line only"; see NO_SPEECH_PROB_MAX).
     #   - condition_on_previous_text=False → don't feed the model its own
     #     prior output back; that feedback is what makes whisper get stuck
     #     repeating a token in an autoregressive loop.
@@ -714,7 +716,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # is re-decoded every 2s and frequently contains gaps/silence.
     kwargs = {
         "beam_size": 5,
-        "vad_filter": True,
+        "vad_filter": False,
         "condition_on_previous_text": False,
         # Word times, so the stream can read a pause off the model's own
         # last word (measured 2026-11-30: +3% decode time on 20 clips).
@@ -734,9 +736,9 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     # None of OUR rules stands between the audio and the model (owner
     # 2026-11-30, as he meant it on 12-04: no Silero pre-check refusing a
-    # window, no 8-token cap, no 0.3 no-speech line, no loudness floor).
-    # Whisper's own two checks do: its detector inside the decode
-    # (vad_filter) and its segment line (_segment_is_speech).
+    # window, no 8-token cap, no 0.3 no-speech line, no loudness floor), and
+    # not Whisper's own detector either (owner 12-04 "Line only").  Whisper's
+    # own segment line decides afterwards (_segment_is_speech).
     source = audio_path
 
     # The words of the segments the model returned, with their times: a

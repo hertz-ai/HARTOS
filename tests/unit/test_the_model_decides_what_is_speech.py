@@ -15,10 +15,13 @@ once more after the decode when the VAD had heard nothing.
 Owner, 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc".
 So OUR rules stay out (the Silero pre-check that refused a window, the
 8-token cap, the 0.3 no-speech line, the loudness floor), and Whisper's own
-two checks are back as they were until 2026-11-30: its speech detector
-inside the decode (vad_filter=True) and its segment line (keep a segment only
-when no_speech_prob <= 0.6 and avg_logprob >= -1.0).  Without them room sound
-became turns on 12-04 (Japanese "thank you for watching", Korean, Chinese).
+segment line is back as it was until 2026-11-30 (keep a segment only when
+no_speech_prob <= 0.6 and avg_logprob >= -1.0).  Without it room sound became
+turns on 12-04 (Japanese "thank you for watching", Korean, Chinese).
+Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
+~22:35 IST picked "Line only" after a bench of this decode on the 20 recorded
+room clips, where the detector lost 14 of 48 words ("I want the red ball."
+whole, twice) and the line alone lost none.
 Known cost, told to the owner: every segment of one decode window carries the
 same two scores, so the line keeps or drops the whole utterance; one Whisper
 scores over 0.6 no-speech, like build #20's "Mama" (0.75), is lost whole.
@@ -60,19 +63,19 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
             raw = wt._faster_whisper_transcribe('clip.wav', **call)
         return model, json.loads(raw)
 
-    def test_whispers_own_speech_detector_runs_inside_the_decode(self):
-        # RED before 2026-12-04: vad_filter was False.
+    def test_whispers_built_in_detector_stays_off(self):
+        # RED on a055b18a1, which turned it on: on the recorded room clips it
+        # lost 14 of 48 words (owner 12-04 picked "Line only").
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertEqual(len(model.calls), 1)
-        self.assertIs(model.calls[0][1].get('vad_filter'), True)
+        self.assertIs(model.calls[0][1].get('vad_filter'), False)
 
     def test_no_token_cap_is_put_on_the_decode(self):
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertNotIn('max_new_tokens', model.calls[0][1])
 
     def test_the_model_is_handed_the_clip_itself(self):
-        # Not audio our old pre-check decoded and cut first (Whisper's own
-        # detector runs inside the decode, on this same clip).
+        # Not audio a pre-check or a detector cut first: the whole clip.
         model, _ = self._decode([_segment(' hello', 0.05)])
         self.assertEqual(model.calls[0][0], 'clip.wav')
 
