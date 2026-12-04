@@ -2,7 +2,7 @@
 
 The top-process scan (``psutil.process_iter`` + ``memory_percent`` per PID) is
 expensive and GIL-bound on Windows.  It is gated to fire only under a
-CPU/RAM/swap/disk breach — i.e. exactly when the box is already loaded — and
+CPU breach — i.e. exactly when the box is already loaded — and
 WITHOUT throttling it re-walked every MONITOR_INTERVAL, holding the GIL and
 hanging the HTTP/SSE event loop (py-spy caught ``compute_optimizer_monitor``
 active+gil while every dynamic route timed out — live PID 25248, 2026-06-17;

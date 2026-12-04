@@ -19,15 +19,20 @@ From hartos-c9's conditions (2 Nov):
     measured on the owner's desktop, 38 of 38 active goals name no owner
     (system_bootstrap) and a goal's REUSE session runs as an agent row, so
     nearly every background question is the node owner's;
-  * the notice says what works today and nothing more (no answer route
-    until Part B3);
+  * B2b (2026-12-03): the question is one answerable card
+    (person_ask.ask), filed once the hand-off has committed, no longer a
+    'goal_needs_help' notice nobody could answer (74 of them on the owner's
+    desktop, 44 goals still paused on them); the card, its answer and its
+    fallbacks are pinned in test_a_paused_goals_question_is_an_answerable_card;
   * a no-owner park is never silent: a warning names the goal and the cause;
   * a dashboard resume parks again, tells nobody twice, and never ends the
     goal done, skipped or retried.
 
-Real GoalManager, NotificationService and in-memory social DB; Firebase is
-recorded at core.fcm_sync.send_fcm_push (the harness of
-test_central_asks_reach_the_person.py).
+Real GoalManager, the one hand-off (lifecycle_hooks.hand_goal_to_its_person),
+person_ask, NotificationService and in-memory social DB; Firebase is recorded
+at core.fcm_sync.send_fcm_push (the harness of
+test_central_asks_reach_the_person.py) and the Liquid UI card at
+liquid_ui_service.push_agent_ui.
 
     python -m pytest tests/unit/test_a_daemon_ask_goes_to_the_owner.py -q
 """
@@ -45,7 +50,10 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from integrations.social.models import AgentGoal, User, db_session  # noqa: E402
+import pytest  # noqa: E402
+
+from integrations.social.models import (  # noqa: E402
+    AgentGoal, Notification, User, db_session)
 from tests.unit.test_central_asks_reach_the_person import (  # noqa: E402,F401
     _goal, _notifications, _person, _settle, pushes)
 
@@ -53,20 +61,46 @@ _QUESTION = 'Which topic should the next lesson cover, fractions or decimals?'
 _EXPERT = SimpleNamespace(model_id='qwen3.8-27b-expert')
 
 
+@pytest.fixture(autouse=True)
+def cards(monkeypatch):
+    """The Liquid UI cards put to people (push_agent_ui recorded), and the
+    question's chat.new and audit line kept off the live services (the
+    recording test_person_ask's legs fixture does)."""
+    import integrations.agent_engine.liquid_ui_service as lui
+    import security.audit_trail as audit_trail
+    from integrations.social import chat_messages
+    shown = []
+    monkeypatch.setattr(lui, 'push_agent_ui',
+                        lambda agent_id, card, user_id=None: shown.append(
+                            (user_id, dict(card))) or True)
+    monkeypatch.setattr(lui, 'withdraw_agent_ui', lambda msg_id: 0, raising=False)
+    monkeypatch.setattr(chat_messages, 'publish_new', lambda row: None)
+    monkeypatch.setattr(audit_trail, 'record_conversation_row', lambda row: None)
+    from integrations.agent_engine import person_ask
+    with person_ask._lock:
+        person_ask._asks.clear()
+    return shown
+
+
 def _ask(goal_id, monkeypatch, question=_QUESTION):
-    """The daemon turn's ask, handed on the way CREATE's _ask_for_help hands
-    a stuck action on, with the question as ``ask``.  An expert IS
-    configured: the question must still go to the person."""
+    """The daemon turn's ask, handed on the one way CREATE's _ask_for_help
+    and REUSE hand a stuck action on (lifecycle_hooks.hand_goal_to_its_person),
+    with the question as ``ask``.  An expert IS configured: the question must
+    still go to the person.  Returns the stage."""
+    from hartos.lifecycle_hooks import hand_goal_to_its_person
     from integrations.agent_engine.goal_manager import GoalManager
     monkeypatch.setattr(GoalManager, '_escalation_expert',
                         staticmethod(lambda goal_type=None: _EXPERT))
-    record = {'action_id': 3, 'action': 'Ask the learner which topic comes next',
-              'reason': 'the step asked a question', 'tried': ['local'],
-              'user_prompt': 'u_7'}
-    if question is not None:
-        record['ask'] = question
-    with db_session() as db:
-        return GoalManager.escalate_goal(db, goal_id, record)
+    return hand_goal_to_its_person(goal_id, 'u_342', '342', 3,
+                                   'Ask the learner which topic comes next',
+                                   'the step asked a question', 0, ask=question)
+
+
+def _card_row(ask_id):
+    """(person, type) of the bell row a card is filed under."""
+    with db_session(commit=False) as db:
+        row = db.query(Notification).filter_by(id=ask_id).first()
+        return None if row is None else (row.user_id, row.type)
 
 
 def _config(goal_id):
@@ -84,23 +118,24 @@ def _agent(owner_id=None):
     return uid
 
 
-def test_an_ask_goes_to_the_owner_even_with_an_expert_configured(pushes, monkeypatch):
+def test_an_ask_goes_to_the_owner_even_with_an_expert_configured(pushes, cards,
+                                                                monkeypatch):
     monkeypatch.setenv('HEVOLVE_OWNER_USER_ID', '10202')
     _person('10202')
     gid = _goal(created_by='system_bootstrap', title='Tutor the learner')
     result = _ask(gid, monkeypatch)
     _settle()
-    assert result.get('stage') == 'human', result
+    assert result == 'human', result
     status, cfg = _config(gid)
     assert status == 'paused'
     assert cfg.get('pause_cause') == 'needs_help'
     assert cfg['escalation'].get('ask') == _QUESTION
     assert 'expert' not in cfg['escalation'], cfg['escalation']
-    notes = _notifications('10202', gid)
-    assert [t for t, _g, _m in notes] == ['goal_needs_help']
-    assert _QUESTION in notes[0][2], 'the owner reads the question in the app'
-    assert 'no way to answer it from the app yet' in notes[0][2], (
-        'the notice says what works today: no answer route until Part B3')
+    ask_id = cfg['escalation'].get('ask_id')
+    assert _card_row(ask_id) == ('10202', 'agent_ask'), 'the owner gets an answerable card'
+    assert [c['fields'][0]['label'] for _u, c in cards if c.get('ask_id') == ask_id] == [
+        _QUESTION], 'the owner reads the question on the card'
+    assert _notifications('10202', gid) == [], 'no unanswerable goal_needs_help notice'
     assert len(pushes) == 1
     _user, title, body, _data = pushes[0]
     assert _QUESTION not in title and _QUESTION not in body, \
@@ -118,9 +153,10 @@ def test_a_goal_owned_by_an_agent_tells_the_agents_person(pushes, monkeypatch):
     orphan = _goal(owner_id=_agent(), title='Watch the news')
     _ask(orphan, monkeypatch)
     _settle()
-    assert [t for t, _g, _m in _notifications('learner-parent', owned)] == ['goal_needs_help']
-    assert _notifications('10202', owned) == []
-    assert [t for t, _g, _m in _notifications('10202', orphan)] == ['goal_needs_help']
+    owned_card = _config(owned)[1]['escalation'].get('ask_id')
+    orphan_card = _config(orphan)[1]['escalation'].get('ask_id')
+    assert _card_row(owned_card) == ('learner-parent', 'agent_ask')
+    assert _card_row(orphan_card) == ('10202', 'agent_ask')
 
 
 def test_a_node_with_nobody_to_tell_parks_no_owner_and_says_so(pushes, monkeypatch,
@@ -144,18 +180,20 @@ def test_a_node_with_nobody_to_tell_parks_no_owner_and_says_so(pushes, monkeypat
             and r.levelno == logging.WARNING], 'the no-owner park names the goal and cause'
 
 
-def test_the_same_ask_again_tells_the_owner_once(pushes, monkeypatch):
+def test_the_same_ask_again_tells_the_owner_once(pushes, cards, monkeypatch):
     monkeypatch.setenv('HEVOLVE_OWNER_USER_ID', '10202')
     _person('10202')
     gid = _goal(created_by='system_bootstrap', title='Tutor the learner again')
     for _ in range(3):
-        assert _ask(gid, monkeypatch).get('stage') == 'human'
+        assert _ask(gid, monkeypatch) == 'human'
     _settle()
-    assert [t for t, _g, _m in _notifications('10202', gid)] == ['goal_needs_help']
+    ask_id = _config(gid)[1]['escalation'].get('ask_id')
+    assert [c.get('ask_id') for _u, c in cards] == [ask_id], 'one card'
+    assert _notifications('10202', gid) == []
     assert [p[3].get('goal_id') for p in pushes if p[3].get('goal_id') == gid] == [gid]
 
 
-def test_a_dashboard_resume_parks_again_and_tells_nobody_twice(pushes, monkeypatch):
+def test_a_dashboard_resume_parks_again_and_tells_nobody_twice(pushes, cards, monkeypatch):
     """hartos-c9's condition 4.  The goal is resumed from the dashboard while
     its step still waits; its next background turn hands the same question
     on again (REUSE's held-step gate, CREATE's ask for help).  The goal parks
@@ -173,7 +211,10 @@ def test_a_dashboard_resume_parks_again_and_tells_nobody_twice(pushes, monkeypat
     status, cfg = _config(gid)
     assert status == 'paused'
     assert cfg.get('pause_cause') == 'needs_help'
-    assert [t for t, _g, _m in _notifications('10202', gid)] == ['goal_needs_help']
+    # The same open question is the same card (person_ask.ask's own rule).
+    assert {c.get('ask_id') for _u, c in cards} == {cfg['escalation'].get('ask_id')}
+    assert [p[3].get('goal_id') for p in pushes if p[3].get('goal_id') == gid] == [gid]
+    assert _notifications('10202', gid) == []
     assert status not in ('completed', 'archived', 'skipped', 'failed')
 
 
@@ -185,7 +226,7 @@ def test_a_stuck_action_that_asks_nothing_still_goes_to_the_expert_first(
     _person('10202')
     gid = _goal(created_by='system_bootstrap', title='Publish the post')
     result = _ask(gid, monkeypatch, question=None)
-    assert result.get('stage') == 'expert', result
+    assert result == 'expert', result
     status, cfg = _config(gid)
     assert status == 'active'
     assert cfg['escalation'].get('next') == 'expert'

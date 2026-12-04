@@ -14,8 +14,8 @@ read the child's attempt before asking for it.
 
 Now an approved plan is finalized in code (status 'completed', review_required
 dropped), and a plan nobody approved waits on its creator's approval card (the
-oscillation, three rounds without agreement, a reviewer that gave no verdict, a
-refinement that failed).  When the last answer holds no plan, nothing is built
+three rounds without agreement, a reviewer that gave no verdict, a refinement
+that failed; the oscillation guard that also held one was removed 12-02, C:E101).  When the last answer holds no plan, nothing is built
 and the turn says so.  Review of 06f729559 (hartos-16's reviewer, 11-10): a card
 that was never filed no longer traps the creator, a background hold is waiting
 and not work, an approved plan that cannot be built is never handed back to the
@@ -180,9 +180,13 @@ REFINEMENT = [a.replace('warm feedback', 'short warm feedback') for a in CREATOR
 APPROVE = {'status': 'answered', 'answer': {'decision': 'approve'}}
 
 
-def _oscillate(run):
-    run.answers = [_plan('proposed_plan', CREATOR[:2]), _plan('proposed_plan', LONGER)]
-    run.verdicts = [('needs_refinement', 'add the remaining steps')]
+def _disagree(run):
+    """A plan that does not settle in review: three rounds without agreement
+    hold the newest refinement, LONGER, for its creator's approval.  (Before
+    12-02 a step-count swing held it at once; that guard is gone, C:E101.)"""
+    run.answers = [_plan('proposed_plan', r) for r in ROUNDS] + [
+        _plan('proposed_plan', LONGER)]
+    run.verdicts = [('needs_refinement', 'tighten the feedback step')] * 3
 
 
 def _held(run, pid=PID):
@@ -207,10 +211,21 @@ def _approve_and_build(run, expected):
     return saved
 
 
-def test_an_oscillating_plan_waits_for_its_creators_approval(run):
-    """The oscillation guard saved the newest plan as it stood, approved by
-    nobody (live 11-07, agent 1794031134533).  Now it waits on one card."""
-    _oscillate(run)
+def test_a_step_count_swing_is_reviewed_like_any_refinement(run):
+    """C:E101, owner 12-02 ("remove this guard"): a refinement whose step
+    count swings by more than three is no longer held at once; the reviewer
+    reads it like any other, and its approval saves it."""
+    run.answers = [_plan('proposed_plan', CREATOR[:2]), _plan('proposed_plan', LONGER)]
+    run.verdicts = [('needs_refinement', 'add the remaining steps'), ('approved', '')]
+    saved = run.go()
+    assert run.reviewed == [CREATOR[:2], LONGER]
+    assert _actions(saved) == LONGER and run.asks.sent == []
+
+
+def test_a_plan_that_does_not_settle_waits_for_its_creators_approval(run):
+    """A plan nobody approved waits on one card (live 11-07, agent
+    1794031134533, saved as it stood); never saved unapproved."""
+    _disagree(run)
     reply = run.call()
     assert 'waits for your approval' in reply and 'Syllable Coach' in reply
     assert not run.saved_path.exists(), 'an unapproved plan was saved'
@@ -219,9 +234,6 @@ def test_an_oscillating_plan_waits_for_its_creators_approval(run):
     assert [(who, card['type'], bg) for who, card, bg in run.asks.sent] == [
         (USER, 'approval', False)]
     assert run.asks.sent[0][1]['action'] == f'approve_plan:{PID}'
-    # Never reviewed: still staged as its own round, with its ids.
-    assert _actions(run.staged(1)) == LONGER
-    assert (run.staged(1)['prompt_id'], run.staged(1)['creator_user_id']) == (PID, USER)
     _approve_and_build(run, LONGER)
 
 
@@ -385,7 +397,7 @@ def test_a_self_marked_completed_plan_that_was_rejected_is_never_saved(run):
     {'status': 'dismissed', 'answer': None}])
 def test_deny_drops_the_plan_and_names_it(run, answer):
     from core.prompt_files import held_plan
-    _oscillate(run)
+    _disagree(run)
     run.call()
     run.asks.state = answer
     reply = run.call()
@@ -397,7 +409,7 @@ def test_deny_drops_the_plan_and_names_it(run, answer):
 def test_while_the_card_is_open_the_creator_is_told_and_asked_nothing_more(run):
     """'Later' on a client closes its card and sends nothing, so the ask
     stays open: two more turns say it waits, with no second card."""
-    _oscillate(run)
+    _disagree(run)
     run.call()
     for _ in range(2):
         reply = run.call()
@@ -406,7 +418,7 @@ def test_while_the_card_is_open_the_creator_is_told_and_asked_nothing_more(run):
 
 
 def test_an_answer_no_longer_kept_is_asked_again_never_built(run):
-    _oscillate(run)
+    _disagree(run)
     run.call()
     run.asks.state = {'status': 'expired', 'answer': None}
     reply = run.call()
@@ -423,7 +435,7 @@ def test_an_ask_that_could_not_be_filed_holds_nothing_and_the_next_create_plans_
     from core.agent_tools import is_user_facing_error
     from core.prompt_files import held_plan
     run.asks.filed = False
-    _oscillate(run)
+    _disagree(run)
     reply = run.call()
     assert is_user_facing_error(reply) and 'approval card' in reply
     assert 'nothing was built' in reply
@@ -442,7 +454,7 @@ def test_an_ask_that_could_not_be_filed_holds_nothing_and_the_next_create_plans_
 # -- whose hold, under which id ------------------------------------------------
 
 def test_a_persons_next_create_with_a_new_id_finds_their_waiting_plan(run, hie):
-    _oscillate(run)
+    _disagree(run)
     run.call()
     assert hie._creation_prompt_id(USER, 999) == PID
     assert hie._creation_prompt_id('u-someone-else', 999) == 999
@@ -453,7 +465,7 @@ def test_a_persons_next_create_with_a_new_id_finds_their_waiting_plan(run, hie):
 
 def test_a_hold_whose_plan_no_longer_waits_is_cleared_not_followed(run, hie):
     from core.prompt_files import held_plan, proposed_plan_filename
-    _oscillate(run)
+    _disagree(run)
     run.call()
     os.remove(run.saved_path.parent / proposed_plan_filename(PID))
     assert hie._creation_prompt_id(USER, 999) == 999 and held_plan(USER) is None
@@ -463,7 +475,7 @@ def test_a_background_hold_is_kept_by_its_goal_never_by_the_persona(run, hie):
     """One daemon persona serves many goals, and the card goes to the owner:
     neither the persona nor the owner gets a person hold (hartos-16)."""
     from core.prompt_files import held_plan
-    _oscillate(run)
+    _disagree(run)
     run.call(user='daemon-persona', background=True)
     assert [(who, bg) for who, _c, bg in run.asks.sent] == [(OWNER, True)]
     assert held_plan('daemon-persona') is None and held_plan(OWNER) is None
@@ -473,7 +485,7 @@ def test_a_background_hold_is_kept_by_its_goal_never_by_the_persona(run, hie):
 
 def test_goal_b_on_the_same_persona_runs_fresh_beside_goal_as_hold(run):
     other = PID + 1
-    _oscillate(run)
+    _disagree(run)
     run.call(user='daemon-persona', background=True)
     run.answers = [_plan('proposed_plan', CREATOR)]
     run.verdicts = [('approved', '')]
@@ -491,16 +503,6 @@ def test_the_background_create_keeps_its_goals_own_id(hie):
     assert re.search(r"_autonomous_gather_info\(user_id, prompt, prompt_id,\s*background=True,"
                      r"\s*request_id=request_id\)", src)
     assert not re.search(r"\bprompt_id = _creation_prompt_id\(", src)
-
-
-def test_flows_written_as_text_never_read_as_an_oscillation():
-    """Review of 494d5a4e1, Y2: flows the model wrote as JSON text counted 0
-    actions, so a format slip read as a swing and would cost a card."""
-    from core.plan_oscillation import is_plan_oscillating, plan_action_count
-    as_list = {'flows': [{'actions': ['a'] * 9}]}
-    as_text = {'flows': json.dumps(as_list['flows'])}
-    assert plan_action_count(as_text) is None
-    assert not is_plan_oscillating(plan_action_count(as_list), plan_action_count(as_text))
 
 
 def test_a_first_answer_the_model_marked_completed_is_reviewed(run):
@@ -659,7 +661,7 @@ def test_a_background_hold_answers_waiting_never_work(run):
     from core.agent_tools import (is_help_pause, is_held_for_another_turn,
                                   is_user_facing_error, is_user_pause,
                                   is_waiting_for_person)
-    _oscillate(run)
+    _disagree(run)
     replies = [run.call(user='daemon-persona', background=True, request_id='daemon_g1')]
     replies.append(run.call(user='daemon-persona', background=True, request_id='daemon_g1'))
     run.asks.state = {'status': 'answered', 'answer': {'decision': 'deny'}}
@@ -674,7 +676,7 @@ def test_a_background_hold_answers_waiting_never_work(run):
 
 def test_a_persons_hold_reply_reads_as_written(run):
     from core.agent_tools import is_waiting_for_person
-    _oscillate(run)
+    _disagree(run)
     reply = run.call()
     assert not is_waiting_for_person(reply)
     assert reply.startswith('The plan for Syllable Coach')
@@ -687,7 +689,7 @@ def test_a_persons_own_turn_sent_autonomous_is_a_persons_turn(run):
     The turn's request id says it is the person's own."""
     from core.agent_tools import is_waiting_for_person
     from core.prompt_files import held_plan
-    _oscillate(run)
+    _disagree(run)
     reply = run.call(background=True, request_id='1762822187123')
     assert not is_waiting_for_person(reply), reply
     assert reply.startswith('The plan for Syllable Coach'), reply
@@ -699,7 +701,7 @@ def test_a_daemon_turn_where_no_flag_was_passed_still_waits(run):
     passed no background flag, so a daemon's create there answered the bare
     hold sentence and dispatch counted it as work."""
     from core.agent_tools import is_waiting_for_person
-    _oscillate(run)
+    _disagree(run)
     reply = run.call(user='daemon-persona', request_id='daemon_g1')
     assert is_waiting_for_person(reply), reply
 
@@ -740,7 +742,7 @@ def test_an_approved_plan_that_cannot_be_built_is_never_handed_to_the_planner(ru
 def test_only_the_creator_acts_on_a_held_plan(run):
     """Probe P3: another account naming the held id built the approved plan
     as its own, took an expired hold over, and read the plan's name."""
-    _oscillate(run)
+    _disagree(run)
     run.call()
     sent, asked = list(run.sent), list(run.asks.sent)
     for state in ({'status': 'open'}, APPROVE, {'status': 'expired', 'answer': None}):
@@ -762,7 +764,7 @@ def test_a_background_plan_reads_the_answer_of_the_person_asked(run, monkeypatch
     A daemon goal's card goes to the owner, so the owner's Approve is read as
     the owner's, never as the daemon persona's."""
     from integrations.agent_engine import person_ask
-    _oscillate(run)
+    _disagree(run)
     run.call(user='daemon-persona', background=True, request_id='daemon_g1')
     assert _held(run)[1]['asked'] == OWNER
     monkeypatch.setattr(person_ask, 'ask_state', lambda ask_id, user_id: (
@@ -777,6 +779,6 @@ def test_a_background_plan_reads_the_answer_of_the_person_asked(run, monkeypatch
 def test_a_background_card_goes_to_the_goals_person(run):
     """person_to_ask is given the turn's request id, so a daemon goal's card
     reaches its goal's person (review of 06f729559, should-fix 10)."""
-    _oscillate(run)
+    _disagree(run)
     run.call(user='daemon-persona', background=True, request_id='daemon_g1')
     assert run.asks.to_ask == [('daemon-persona', 'daemon_g1')]

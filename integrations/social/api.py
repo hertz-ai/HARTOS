@@ -1052,6 +1052,22 @@ def autocomplete_users():
     # post-filter / rank without missing scope-matched rows.
     candidates = qry.limit(limit * 3).all()
 
+    # Another person's private agent is not listed (owner 12-01: "a private
+    # agent is simply not even listed").  An agent's User row names its
+    # prompt (prompt_id_of), whose record on this node says who made it
+    # private: core.prompt_files.agent_hidden_from, the one private rule
+    # ask_agent and an @mention's turn use.
+    from core.platform_paths import get_recipe_prompts_dir
+    from core.prompt_files import agent_hidden_from
+    from integrations.google_a2a.dynamic_agent_registry import prompt_id_of
+    prompts_dir = get_recipe_prompts_dir()
+    candidates = [
+        u for u in candidates
+        if getattr(u, 'user_type', '') != 'agent'
+        or not agent_hidden_from(prompts_dir,
+                                 prompt_id_of(getattr(u, 'agent_id', None)),
+                                 g.user.id)]
+
     # Resolve scope-membership lookup once. Uses the new Membership
     # table from migration v41 — falls back gracefully if it isn't
     # populated yet (returns empty set).

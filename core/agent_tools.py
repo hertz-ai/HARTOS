@@ -277,33 +277,23 @@ def held_for_another_turn_reply(kept=False) -> str:
     held turn read nothing, and its message is in no history (review of
     0ad43fef4).  Written here, beside the predicate that recognises it.
 
-    ``kept``: the person's message was kept for the conversation's next turn
-    (hartos.helper.admit_turn), which reads it once the running turn ends and
-    sends its answer as a new message, so the sentence says that and asks for
-    nothing.  Owner 2026-11-26 on "Please send the same message again": "it
+    ``kept``: the person's message was kept (hartos.helper.admit_turn).  The
+    running turn reads it at its next round (hartos.helper.joins_kept_words)
+    and answers it in its own reply, or, when that turn cannot take it, the
+    conversation's next turn reads it once the running one ends.  So the
+    sentence promises an answer along with that one or right after it, not a
+    separate message (review rv_4c0b F3), and asks for nothing.  Owner 2026-11-26 on "Please send the same message again": "it
     shd be automatically associated and understood in n context".  Same
     marker either way, so every reader of a hold reads this one as held."""
     from core.constants import (HELD_FOR_ANOTHER_TURN_REASON,
                                 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX)
     if kept:
         return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}. "
-                f"I have this message too; my answer to it comes as a new message "
-                f"once that one is done.")
+                f"I have this message too and will answer it along with that one, "
+                f"or right after it.")
     return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
             f"so this message was not read. Please send the same message again "
             f"once that answer arrives.")
-
-
-def kept_messages_read_after_an_unfinished_turn_reply() -> str:
-    """What the person is told, before anything else, when the messages they
-    sent while the agent was answering are read after that answer's turn
-    ended without finishing (hartos.helper._run_the_waiting_turn found its
-    thread gone; review rv_303 round 2 S1).  Owner 2026-11-28: the agent
-    says what it is going to do before doing it, "rather than leaving the
-    user at search of what is happening".  Not a held line: the kept
-    messages are being read."""
-    return ("Sorry, I could not finish my answer to your earlier message. "
-            "Here is my answer to what you said since.")
 
 
 #: Why messages kept while the agent was answering could not be read when
@@ -342,7 +332,7 @@ def kept_messages_not_read_reply(status, reason=None):
 def still_answering_an_earlier_message_reply() -> str:
     """What the person is told, once, when the turn their newer messages
     wait for is still working at the age a person's turn is waited on
-    (hartos.helper._run_the_waiting_turn; review rv_303 round 2 S1).  It
+    (hartos.helper._tell_the_wait_goes_on; review rv_303 round 2 S1).  It
     promises no "now": that turn is still running, and its answer comes
     first."""
     return ("I'm still working on your earlier message. I'll get to what you "
@@ -3648,7 +3638,9 @@ def build_core_tool_closures(ctx):
         data['solid_color'] = "false"
         data['inpainting'] = "false"
         data['prompt'] = ""
-        data['gender'] = 'male'
+        # The avatar's face as the image model read it after the upload (#128);
+        # 'male' when the avatar has none, as every video was before.
+        data['gender'] = avatar.get('gender') or 'male'
 
         timeout = 60
         if not realtime:
@@ -3897,9 +3889,9 @@ def build_core_tool_closures(ctx):
     # ------------------------------------------------------------------
     # Guard absorbed from reuse_recipe's inline twin (#743 migration):
     # group-chat models sometimes route "@helper ..." steering text into
-    # this tool — that internal chatter must never reach the user.
-    _AGENT_MENTIONS = ("@statusverifier", "@status verifier", "@verification",
-                      "@helper", "@executor")
+    # this tool — that internal chatter must never reach the user.  The
+    # agents it names are core.constants.AGENT_MENTIONS, the list the
+    # completion gate reads (decisions.html B:AT-2: no copy here).
 
     # expects_reply is REQUIRED and has no default: a message that asks the
     # person something and one that only tells them something are different
@@ -3912,7 +3904,7 @@ def build_core_tool_closures(ctx):
     # nothing, so an omission is a visible failed call, never a silent ask
     # or a silent completion.  What it means is EXPECTS_REPLY_RULE's one
     # definition, shared with the tool description and REUSE's rule 11.ii.
-    from core.constants import EXPECTS_REPLY_RULE
+    from core.constants import AGENT_MENTIONS, EXPECTS_REPLY_RULE
 
     @log_tool_execution
     def send_message_to_user(
@@ -3922,7 +3914,7 @@ def build_core_tool_closures(ctx):
         response_type: Annotated[Optional[str], "Response mode: 'Realistic' (slower, better quality) or 'Realtime' (faster, lower quality)"] = 'Realtime',
     ) -> str:
         low = text.lower()
-        mention = next((m for m in _AGENT_MENTIONS if m in low), None)
+        mention = next((m for m in AGENT_MENTIONS if m in low), None)
         if mention is not None:
             tool_logger.info(
                 f'Message directed to agent ({mention}), not sending to user: {text[:50]}...')

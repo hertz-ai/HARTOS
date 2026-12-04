@@ -3,7 +3,7 @@ the system prompt, the task and the LATEST plan, and drops the turns in
 between first.
 
 THE DEFECT (2026-11-24, before the writer-cap commit): the wire trim
-(core/llm_outbound_logger._trim_to_budget) drops the leftmost unprotected
+(core/llm_outbound_logger.ContextFit.trim_to_budget) drops the leftmost unprotected
 message first.  Its protected set (protected_messages) is the newest user
 turn, the task turn (_task_turn), the newest tool result and the current
 order.  In the writer's two-seat chat every person turn comes from

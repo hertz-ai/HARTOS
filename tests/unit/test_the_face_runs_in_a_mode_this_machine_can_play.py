@@ -180,7 +180,7 @@ def test_with_no_measurement_live_takes_gpu_by_the_budget_only(vm):
 def _probe_just_closed(vm):
     """A speed probe was opened and its window has passed: the next one is an hour away."""
     import time
-    vm._speed_probes = {'avatarforcing': time.time() - vm_mod.SPEED_PROBE_WINDOW_S - 1}
+    vm._speed_probes = {('avatarforcing', 'gpu'): time.time() - vm_mod.SPEED_PROBE_WINDOW_S - 1}
 
 
 def test_a_gpu_measured_under_real_time_is_not_live(vm):

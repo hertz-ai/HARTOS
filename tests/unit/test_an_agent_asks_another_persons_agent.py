@@ -872,3 +872,279 @@ def test_the_join_card_says_the_members_agents_ask_each_other(env):
     said = env.rr._reuse_join_card(PARENT, P, 'Parent')['description']
     assert 'ask each other' in said, said
     assert 'move your chat to another of its flows' in said and 'for this agent only' in said
+
+
+# ── what the child's agent heard and saw: its memory graph ────────────────
+# Owner, 2026-12-04 ~11:25 IST: "are the captions not part of agent memory,
+# whatever agent consumes shd be in its memory".  A child's turn reaches its
+# agent as a step line: the child's words, and the captions of the last five
+# minutes of the child's camera with them (reuse_recipe's seed).  The graph
+# sink (shared_history.graph_conversation_sink) keeps those words, captions
+# included, as a 'User' conversation row of the child's MemoryGraph, and the
+# agent's replies as rows of their own.  The answer read the saved notes
+# only, so "what is my kid trying to say" never saw any of it.  The rows here
+# are written by the real MemoryGraph through the real sink.
+
+def _the_graphs(env, monkeypatch):
+    """Every person's graph under a temp folder (core.platform_paths
+    .get_memory_graph_dir, keyed '{user}_{prompt}' as the pipelines key it)."""
+    import core.platform_paths as platform_paths
+    base = env.tmp / 'graphs'
+    monkeypatch.setattr(platform_paths, 'get_memory_graph_dir',
+                        lambda session_key='': str(base / session_key) if session_key
+                        else str(base))
+    return base
+
+
+def _a_child_turn(words, captions):
+    """A child's step line as reuse sends it: the step, the child's words, the
+    camera window under its header, then the steps."""
+    from core.constants import ACTION_STEPS_SEPARATOR
+    from core.user_context import VISUAL_WINDOW_END, VISUAL_WINDOW_START
+    from hartos import reuse_recipe as rr
+    camera = '\n'.join([rr._CAMERA_WINDOW_HEADER, VISUAL_WINDOW_START, *captions,
+                        VISUAL_WINDOW_END])
+    return {'role': 'user', 'name': 'ChatInstructor',
+            'content': (f"{rr._REUSE_ACTION_MESSAGE_PREFIX}1:Say the word ball with the "
+                        f"child\n\n{words}\n\n{camera}{ACTION_STEPS_SEPARATOR}"
+                        f"[{{'get_data_by_key(key)': {{}}}}]")}
+
+
+def _the_agent_said(text):
+    return {'role': 'assistant', 'name': 'Assistant', 'content': text}
+
+
+def _kept_in_the_childs_graph(*messages, user=CHILD):
+    """``messages`` through the group chat's graph sink into ``user``'s own
+    MemoryGraph for this agent, oldest first."""
+    from core.platform_paths import get_memory_graph_dir
+    from integrations.channels.memory.memory_graph import MemoryGraph
+    from integrations.channels.memory.shared_history import graph_conversation_sink
+    graph = MemoryGraph(db_path=get_memory_graph_dir(f'{user}_{P}'), user_id=str(user))
+    try:
+        sink = graph_conversation_sink(graph, f'{user}_{P}')
+        for m in messages:
+            sink(m)
+    finally:
+        graph.close()
+    return os.path.join(get_memory_graph_dir(f'{user}_{P}'), 'memory_graph.db')
+
+
+def _the_rows(db_file):
+    """Every row of a graph as stored, read through a read-only connection."""
+    import pathlib
+    import sqlite3
+    conn = sqlite3.connect(pathlib.Path(db_file).resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        return conn.execute('SELECT id, content, metadata, created_at, updated_at '
+                            'FROM memory_items ORDER BY rowid').fetchall()
+    finally:
+        conn.close()
+
+
+def _on_disk(root):
+    """Every folder and file under ``root``, with each file's bytes."""
+    out = {}
+    for folder, dirs, names in os.walk(root):
+        for d in dirs:
+            out[os.path.relpath(os.path.join(folder, d), root)] = None
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, 'rb') as f:
+                out[os.path.relpath(path, root)] = f.read()
+    return out
+
+
+def _notes_block(env):
+    """What the answer's prompt holds as the notes (ROLE_ANSWER_PROMPT)."""
+    said = prompt_of(env)
+    return said.split('(your notes, as JSON):\n', 1)[1].split('\n\nTheir message:', 1)[0]
+
+
+EARLIER_CAPTIONS = ['[10:40:02] a child sits at a table holding a red ball']
+NEWEST_CAPTIONS = ['[10:42:11] the child points at a toy car on the floor',
+                   '[10:42:40] the child turns away from the screen']
+AGENT_PROMPT = 'Say ball with me: b-all. Your turn!'
+
+
+def a_childs_session(env, monkeypatch):
+    _the_graphs(env, monkeypatch)
+    return _kept_in_the_childs_graph(
+        _a_child_turn('i want ball', EARLIER_CAPTIONS),
+        _the_agent_said(AGENT_PROMPT),
+        _a_child_turn('baa... baa caa', NEWEST_CAPTIONS))
+
+
+def test_a_joined_parent_is_answered_from_what_the_childs_agent_heard_and_saw(
+        env, monkeypatch):
+    """(a) RED on HEAD: the prompt held the saved notes only."""
+    a_joined_parent(env)
+    a_childs_session(env, monkeypatch)
+    out = ask(env, PARENT, 'Child', 'What is my kid trying to say right now?')
+    assert out.startswith("Answered from Speech Coach's notes about Child")
+    said = prompt_of(env)
+    # The child's last words, and what the camera showed with them.
+    assert 'baa... baa caa' in said and 'i want ball' in said
+    for caption in NEWEST_CAPTIONS + EARLIER_CAPTIONS:
+        assert caption in said, caption
+    # The saved notes are still there, first, as before.
+    assert _notes_block(env).startswith('{"name_response": "answered 3 of 4 calls"}')
+
+
+def test_a_child_with_no_saved_notes_is_answered_from_their_chat(env, monkeypatch):
+    """RED on HEAD: 'has no notes about Child', and no model was asked."""
+    uses((CHILD, 'Child'), (PARENT, 'Parent'))
+    childs_chat(env, (PARENT, 'Parent'))
+    a_childs_session(env, monkeypatch)
+    out = ask(env, PARENT, 'Child')
+    assert out.startswith("Answered from Speech Coach's notes about Child"), out
+    assert 'the child turns away from the screen' in prompt_of(env)
+
+
+def test_an_agent_reply_is_read_beside_the_childs_attempt_each_labelled(env, monkeypatch):
+    """(g) What the agent asked is read with what the child tried, each row
+    saying who spoke: the person or the agent.  RED on HEAD."""
+    a_joined_parent(env)
+    a_childs_session(env, monkeypatch)
+    ask(env, PARENT, 'Child')
+    rows = [json.loads(line) for line in _notes_block(env).splitlines()
+            if 'Your turn!' in line or 'baa... baa caa' in line]
+    assert len(rows) == 2, _notes_block(env)
+    by = {next(k for k in row if k != 'at'): row for row in rows}
+    assert set(by) == {'person', 'agent'}, rows
+    assert by['agent']['agent'] == AGENT_PROMPT
+    assert by['person']['person'].startswith('baa... baa caa')
+    # When each was said, so 'right now' can be told from an hour ago.
+    from datetime import datetime
+    for row in rows:
+        datetime.fromisoformat(row['at'])
+
+
+def test_the_persons_words_the_chat_route_keeps_as_user_are_the_persons(env, monkeypatch):
+    """The chat route keeps the person's words under speaker 'user'
+    (hart_intelligence_entry, register_conversation('user', ...)), the group
+    chat's sink under 'User': both are the person.  RED on 2a2d8173e
+    (labelled 'agent'; rv_2a2d N1)."""
+    import core.platform_paths as platform_paths
+    from integrations.channels.memory.memory_graph import MemoryGraph
+    a_joined_parent(env)
+    _the_graphs(env, monkeypatch)
+    graph = MemoryGraph(db_path=platform_paths.get_memory_graph_dir(KEY), user_id=CHILD)
+    try:
+        graph.register_conversation('user', 'ball ball, i got the ball', KEY)
+    finally:
+        graph.close()
+    ask(env, PARENT, 'Child')
+    rows = [json.loads(line) for line in _notes_block(env).splitlines()
+            if 'i got the ball' in line]
+    assert rows and rows[0].get('person') == 'ball ball, i got the ball', rows
+
+
+def test_the_ask_writes_nothing_to_the_childs_graph(env, monkeypatch):
+    """Read only: the graph file and its rows are as they were (no access
+    count, no new row).  Guard: passes on HEAD, which never opened it."""
+    a_joined_parent(env)
+    db_file = a_childs_session(env, monkeypatch)
+    rows = _the_rows(db_file)
+    with open(db_file, 'rb') as f:
+        before = f.read()
+    ask(env, PARENT, 'Child')
+    with open(db_file, 'rb') as f:
+        assert f.read() == before
+    assert _the_rows(db_file) == rows
+
+
+def test_no_graph_is_answered_from_the_notes_and_makes_nothing_on_disk(env, monkeypatch):
+    """(b) A person whose agent kept no graph: the notes alone, as before, and
+    no folder, file or table is made for them.  Guard: passes on HEAD."""
+    graphs = _the_graphs(env, monkeypatch)
+    a_joined_parent(env)
+    before = _on_disk(env.tmp)
+    out = ask(env, PARENT, 'Child')
+    assert out.startswith("Answered from Speech Coach's notes about Child")
+    assert _notes_block(env) == '{"name_response": "answered 3 of 4 calls"}'
+    assert _on_disk(env.tmp) == before
+    assert not graphs.exists()
+
+
+def test_a_person_with_no_store_and_no_memory_gets_nothing_on_disk(env, monkeypatch):
+    """(f) No notes and no graph: 'no notes', and nothing is created on disk.
+    Guard: passes on HEAD."""
+    graphs = _the_graphs(env, monkeypatch)
+    uses((CHILD, 'Child'), (PARENT, 'Parent'))
+    childs_chat(env, (PARENT, 'Parent'))
+    before = _on_disk(env.tmp)
+    out = ask(env, PARENT, 'Child')
+    assert out.startswith(f"Speech Coach has no notes about Child (user {CHILD}) yet")
+    assert env.seen.posts == []
+    assert _on_disk(env.tmp) == before
+    assert not graphs.exists()
+
+
+def test_a_graph_that_cannot_be_read_is_answered_from_the_notes(env, monkeypatch):
+    """A broken graph file costs the rows, never the answer, and is left as
+    it is.  Guard: passes on HEAD."""
+    graphs = _the_graphs(env, monkeypatch)
+    a_joined_parent(env)
+    folder = graphs / f'{CHILD}_{P}'
+    folder.mkdir(parents=True)
+    (folder / 'memory_graph.db').write_bytes(b'not a database ' * 200)
+    before = _on_disk(env.tmp)
+    out = ask(env, PARENT, 'Child')
+    assert out.startswith("Answered from Speech Coach's notes about Child")
+    assert _notes_block(env) == '{"name_response": "answered 3 of 4 calls"}'
+    assert _on_disk(env.tmp) == before
+
+
+def test_a_secret_said_in_the_chat_reaches_neither_the_model_nor_the_reply(
+        env, monkeypatch):
+    """(c) The rows are cleared of secrets as the notes are (redact_secret_
+    leaves with credentials): a text naming a password with its value is
+    withheld whole, a key inside other words is replaced, the rest is read.
+    RED on HEAD: the rows were not read, so 'the red car' is missing."""
+    a_joined_parent(env)
+    _the_graphs(env, monkeypatch)
+    _kept_in_the_childs_graph(
+        _a_child_turn('my tablet password is Vb7!freeCCC3', EARLIER_CAPTIONS),
+        _the_agent_said(f'cloud key {SECRET_KEY} for backups'),
+        _a_child_turn('i want the red car', NEWEST_CAPTIONS))
+    out = ask(env, PARENT, 'Child')
+    said = prompt_of(env)
+    for secret in ('Vb7!freeCCC3', SECRET_KEY):
+        assert secret not in said and secret not in out, secret
+    assert 'i want the red car' in said and 'for backups' in said
+
+
+def test_the_notes_and_the_chat_stay_within_the_notes_budget_newest_kept(
+        env, monkeypatch):
+    """(d) The rows fill what the notes leave of ROLE_NOTES_MAX_CHARS, the
+    newest first, so the oldest are the ones left out.  RED on HEAD: the
+    newest row was not read."""
+    a_joined_parent(env)
+    _the_graphs(env, monkeypatch)
+    _kept_in_the_childs_graph(*[
+        _the_agent_said(f'turn {n:02d}: ' + 'said a word and the agent praised it. ' * 8)
+        for n in range(60)])
+    ask(env, PARENT, 'Child')
+    block = _notes_block(env)
+    assert len(block) <= env.pr.ROLE_NOTES_MAX_CHARS, len(block)
+    assert block.startswith('{"name_response": "answered 3 of 4 calls"}')
+    assert 'turn 59:' in block and 'turn 58:' in block
+    assert 'turn 00:' not in block
+
+
+def test_the_demo_childs_newest_turn_fits_beside_notes_of_its_size(env, monkeypatch):
+    """The speech agent's child on the owner's desktop (95568353503, 12-04):
+    its notes read 3,175 chars of ROLE_NOTES_MAX_CHARS, and its newest turns
+    with captions 1,437 to 2,231 chars.  The newest turn, its last caption
+    included, is read whole beside them.  RED on HEAD."""
+    a_joined_parent(env, {'session_log': 'n' * 3140})
+    _the_graphs(env, monkeypatch)
+    captions = [f'[10:{m:02d}:00] the child is at the table with the speech cards'
+                for m in range(20, 41)] + ['[10:42:40] the child turns away from the screen']
+    _kept_in_the_childs_graph(_a_child_turn('baa... baa caa', captions))
+    ask(env, PARENT, 'Child')
+    block = _notes_block(env)
+    assert 3100 < len(block.splitlines()[0]) < 3200       # the notes, as measured
+    assert 1400 < len('\n'.join(block.splitlines()[1:])) <= env.pr.ROLE_NOTES_MAX_CHARS
+    assert 'the child turns away from the screen' in block and ' ...[cut]' not in block

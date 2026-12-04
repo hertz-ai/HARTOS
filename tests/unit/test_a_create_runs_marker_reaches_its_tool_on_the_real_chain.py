@@ -73,7 +73,7 @@ def chain(legs, monkeypatch):
     return {'seen': seen, 'legs': legs}
 
 
-def _build_chat(user_id, prompt_id, question):
+def _build_chat(user_id, prompt_id, question, component=None):
     from autogen import Agent, ConversableAgent, GroupChat, GroupChatManager
     from core.agent_tool_menu import register_core_tools
     from core.tool_logging import log_tool_execution
@@ -93,8 +93,9 @@ def _build_chat(user_id, prompt_id, question):
             return True, {'role': 'assistant', 'content': None, 'tool_calls': [{
                 'id': 'call_1', 'type': 'function', 'function': {
                     'name': name, 'arguments': json.dumps({
-                        'component': json.dumps({'type': 'approval', 'action': 'name_it',
-                                                 'description': question}),
+                        'component': json.dumps(component or {
+                            'type': 'approval', 'action': 'name_it',
+                            'description': question}),
                         'wait_seconds': 0})}}]}
         return True, 'TERMINATE'
     helper.register_reply([Agent, None], scripted, position=0)
@@ -104,8 +105,19 @@ def _build_chat(user_id, prompt_id, question):
     return executor, GroupChatManager(groupchat=gc, llm_config=False), gc
 
 
+def _file_ask(question):
+    """A file request: on the person's own turn the one ask that still makes a
+    card (a file needs a picker), in a build as anywhere.  Every other own-turn
+    question goes in the chat, CREATE included (owner 2026-12-01 12:10 IST
+    "all questions shd be part of conversation itself"), so these tests ask
+    for a file to keep a card whose marker they can follow."""
+    return {'type': 'file_request', 'purpose': 'chat_attachment',
+            'description': question}
+
+
 def _recipe(question, reply, hop=None):
-    """A function decorated as create_recipe.recipe is, running the chat."""
+    """A function decorated as create_recipe.recipe is, running the chat.  Its
+    step asks for a file (_file_ask), so a card exists on the person's turn."""
     from core.llm_outbound_logger import with_llm_context
     from integrations.agent_engine import person_ask
     last = {}
@@ -116,7 +128,8 @@ def _recipe(question, reply, hop=None):
                text_is_the_persons=True):
         last['entry'] = {'thread': threading.get_ident(),
                          'run': person_ask._create_run_of.get()}
-        executor, manager, gc = _build_chat(user_id, prompt_id, question)
+        executor, manager, gc = _build_chat(user_id, prompt_id, question,
+                                            component=_file_ask(question))
 
         def go():
             executor.initiate_chat(manager, message=text, clear_history=False)

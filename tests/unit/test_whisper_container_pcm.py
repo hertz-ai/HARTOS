@@ -14,8 +14,10 @@ bare 'ffmpeg' can never be found, whatever this box has installed; the
 binary media_bin locates (IMAGEIO_FFMPEG_EXE or the imageio-ffmpeg package)
 does not come from PATH.  The STT worker is replaced at ``_stt_call``.
 """
+import array
 import asyncio
 import json
+import math
 import os
 import tempfile
 import wave
@@ -64,7 +66,12 @@ def _tone(tmp_path, name, *, seconds=1.0, codec='libopus', rate=48000, channels=
 
 
 def _is_speech_level(pcm):
-    return whisper_tool._pcm_peak_rms(pcm) > whisper_tool.STREAM_VAD_RMS_THRESHOLD
+    """The tone came through as samples, not silence: lavfi's 1/8-scale sine
+    has an RMS near 2900, a quiet room under 100.  (It read the stream's
+    loudness meter, _pcm_peak_rms, until that went on 2026-12-01.)"""
+    samples = array.array('h')
+    samples.frombytes(pcm[:len(pcm) - (len(pcm) % 2)])
+    return bool(samples) and math.sqrt(sum(s * s for s in samples) / len(samples)) > 400
 
 
 # ── the real binary ───────────────────────────────────────────────────────

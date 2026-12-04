@@ -21,7 +21,9 @@ THE RULE
   as "tool(arg, arg)".  The action's own title is unchanged, so a message the
   step quotes word for word (the Tamil speech agent's prompts) still reaches
   the model.  The recipe the ledger runs, and the file on disk, keep the saved
-  call.
+  call.  Since D6 (owner 2026-12-01) the Actions list carries each action's
+  plan and no step at all (test_the_actions_list_shows_the_plan_not_every_step);
+  the steps are read here where they are shown, in the step message.
 
     python -m pytest tests/unit/test_the_actions_list_carries_no_creation_values.py -q --noconftest
 """
@@ -136,12 +138,14 @@ def test_no_seat_is_shown_the_creation_runs_words(create_env, monkeypatch):
         seats = _system_messages(built)
         assert seats, 'no seat prompt carries an Actions section'
         for system in seats:
-            actions = _actions_section(system)
-            assert 'cappuccino' not in actions, (
-                "a seat's Actions list carries the creation run's words: a new "
+            assert 'cappuccino' not in system, (
+                "a seat's prompt carries the creation run's words: a new "
                 "person is answered with another person's conversation")
-            assert 'Meera' not in actions
-            assert 'send_message_to_user(expects_reply, text)' in actions
+            assert 'Meera' not in system
+        with create_env.app.app_context():
+            step = rr._build_reuse_action_message(UP, 1)
+        assert 'cappuccino' not in step and 'Meera' not in step, step
+        assert 'send_message_to_user(expects_reply, text)' in step, step
     finally:
         rr.user_agents.pop(UP, None)
         rr.request_id_list.pop(UP, None)
@@ -194,8 +198,9 @@ def test_a_model_authored_step_is_shown_as_written(create_env, monkeypatch):
         encoding='utf-8')
     rr, built = _build(create_env, monkeypatch)
     try:
-        for system in _system_messages(built):
-            assert 'greet the person warmly by their name' in _actions_section(system)
+        with create_env.app.app_context():
+            step = rr._build_reuse_action_message(UP, 1)
+        assert 'greet the person warmly by their name' in step, step
     finally:
         rr.user_agents.pop(UP, None)
         rr.request_id_list.pop(UP, None)

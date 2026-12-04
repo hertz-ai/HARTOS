@@ -147,8 +147,6 @@ def _run(rr, monkeypatch, history, round_messages=(), state='gave_up',
                         lambda user_prompt, action_id, flow: None, raising=True)
     monkeypatch.setattr(rr, '_reuse_action_flow',
                         lambda user_prompt, action_id: 0, raising=True)
-    monkeypatch.setattr(rr, '_reuse_action_declares_user_pause',
-                        lambda user_prompt, action_id: False, raising=True)
     monkeypatch.setattr(rr, 'get_action_state',
                         lambda user_prompt, action_id: getattr(
                             rr.ActionState, state.upper()), raising=True)

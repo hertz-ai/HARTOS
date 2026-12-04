@@ -187,21 +187,22 @@ def dispatch_morphable_turn(user_id: str, prompt: str,
     # persona and dynamic tools for free, and chat behaviour lives in
     # exactly one place (Gate-4 / no parallel path).
     #
-    # agent_id=None routes /chat to its LangChain assistant (the Nunba
-    # persona).  dispatch_via_chat is fail-safe: it returns the reply
-    # string, or None on ANY failure (chat unreachable / offline / CI /
-    # non-200), which falls through to the deterministic heuristic — so
-    # this stays testable with no network and never errors a chat turn.
-    # owner_id carries the real user so /chat recall reads THEIR history;
-    # no source_kind, so /chat returns the reply inline without fanning
-    # out to a channel.  (Routing a specialist turn to its OWN persona —
-    # passing the matched agent's User.id — is a follow-up: _match_
-    # specialist returns a name and that id mapping needs verifying.)
+    # One turn of this node's own assistant (prompt_id None), as this
+    # person, so /chat recall reads THEIR history, on this node's /chat:
+    # agent_turn_reply, the sender a call turn and ask_agent use.  It
+    # returns the reply, or None when /chat is not reached or gives no
+    # reply (a failure notice is none), which falls through to the
+    # deterministic heuristic, so this stays testable with no network and
+    # never errors a chat turn.  No channel context: the reply comes back
+    # inline.  (Routing a specialist turn to its OWN persona is a
+    # follow-up: _match_specialist returns a name and that id mapping
+    # needs verifying.)
     reply: Optional[str] = None
     try:
         from integrations import agentic_router
-        reply = agentic_router.dispatch_via_chat(
-            None, prompt or '', {'owner_id': user_id})
+        reply = agentic_router.agent_turn_reply(
+            user_id, None, prompt or '', None,
+            f"morphable_agent: Nunba chat turn for user {user_id}")
     except Exception as e:
         logger.warning(
             "morphable_agent: /chat dispatch failed, using heuristic: %s", e)

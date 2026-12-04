@@ -232,23 +232,31 @@ class TheDecodeGivesItsKeptWords(unittest.TestCase):
         seg.end = words[-1][1]
         return seg
 
-    def test_only_words_of_segments_the_model_kept(self):
+    def test_the_words_of_every_segment_the_model_returned(self):
+        # Whisper's own no-speech decision is the one kept (12-02): a segment
+        # it returned at no_speech 0.9 is a word said, as its text is.
         out = self._decode([self._seg(' hello there', [(0.2, 0.6, ' hello'), (0.7, 1.0, ' there')], 0.1),
                             self._seg(' Thank you.', [(4.0, 4.5, ' Thank'), (4.5, 5.0, ' you.')],
-                                      0.9, avg_logprob=-1.4)], 6.0)
-        self.assertEqual(out[wt.KEPT_WORDS], [[0.2, 0.6, ' hello'], [0.7, 1.0, ' there']])
+                                      0.9)], 6.0)
+        self.assertEqual(out[wt.KEPT_WORDS], [[0.2, 0.6, ' hello'], [0.7, 1.0, ' there'],
+                                              [4.0, 4.5, ' Thank'], [4.5, 5.0, ' you.']])
 
-    def test_only_the_streams_ceiling_final_gets_them(self):
+    def test_every_stream_final_gets_them_and_nothing_else_does(self):
         # rv_85b8 N2: every answer with text carried them, so the agents'
         # whisper tool handed them to the model (147 -> 654 bytes for 25
-        # words).  The agreed design: the stream's ceiling final only.
+        # words).  An interim and the upload route still get none; every
+        # stream final does since 12-02, for the speech labels to keep its
+        # words (whisper_tool _HeardSpeech).
         seg = self._seg(' hello there', [(0.2, 0.6, ' hello'), (0.7, 1.0, ' there')], 0.1)
-        for closed in (False, 'upload', 'pause', 'client'):
+        for closed in (False, 'upload'):
             self.assertNotIn(wt.KEPT_WORDS, self._decode([seg], 6.0, closed=closed), closed)
+        for closed in ('pause', 'client', 'flush'):
+            self.assertIn(wt.KEPT_WORDS, self._decode([seg], 6.0, closed=closed), closed)
 
     def test_no_kept_words_means_no_word_list(self):
-        out = self._decode([self._seg(' Thank you.', [(4.0, 4.5, ' Thank')], 0.9,
-                                      avg_logprob=-1.4)], 6.0)
+        seg = self._seg(' Thank you.', [(4.0, 4.5, ' Thank')], 0.1)
+        seg.words = []          # the decode gave no word times
+        out = self._decode([seg], 6.0)
         self.assertNotIn(wt.KEPT_WORDS, out)
 
 
