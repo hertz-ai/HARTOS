@@ -1715,8 +1715,14 @@ def _run_engine_chain(audio_path: str, language: str = None,
 # real-room timeline (window_bench.py): child 20/20, soft 20/20,
 # slow+fan+quiet 48/48 found; 2.9 s of 396 s of room called speech; 0.34
 # CPU-seconds per audio second on one thread.  The stream's first second has
-# no window with audio in front of it; the union reading labels a word there
-# (0 of 55 missed, n1_bench 12-02), so it is judged like any other (C2).
+# no window with audio in front of it, and it is judged like any other (C2).
+# What is measured about it: with the union reading, speech running past the
+# stream's first second is labelled after 1 s in 55 of 55 clips longer than
+# 1 s (the default reading missed 5; n1_bench 12-02, which skips clips of 1 s
+# or less and does not score the first second).  A word wholly inside the
+# first second was measured once: on installed build #24 (12-04 03:24Z, real
+# time, the S_edge probe, ablation_1203/runs/sedge_1204) a child's "ball" at
+# sample 0 was labelled (final start=0.00 end=2.30 judged=yes voices=1).
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
@@ -2880,8 +2886,10 @@ class _HeardSpeech:
         as without labels.  The window over the final's end counts as one
         more answer there, never as a verdict on its own (hevolve-66e6
         12-03: no drop on fewer answers than ``needed``).
-    So a word is dropped only where the labels settled the audio as silent
-    and no labelled speech is near: room Whisper wrote words for.
+    So a word is dropped where the labels settled the audio as silent and no
+    labelled speech is near (room Whisper wrote words for), or where
+    speech_confidence reads an undecided word as generated (C13,
+    _speech_or_not).
 
     ``voiced``: the label windows, (start_s, end_s), that heard two or more
     voices (speaker_turns.speech_in's ``voices``)."""
@@ -3124,8 +3132,11 @@ class _SpeechLabels:
         (None when none did).  The stream's first second is cut like any
         other (C2, pipeline plan 12-03): the floor that kept it was there
         because windows starting on the stream's first sample missed a word
-        there in 10 of 36 cases (rv_36c0), and the labels' union reading
-        labels such a word in 0 of 55 (n1_bench 12-02)."""
+        there in 10 of 36 cases (rv_36c0).  The labels' union reading labels
+        speech running past the first second, after 1 s, in 55 of 55 clips
+        longer than 1 s (n1_bench 12-02, which does not score the first
+        second), and labelled a child's "ball" at sample 0 in the one S_edge
+        probe on installed build #24 (12-04)."""
         start = head
         limit = received - self.settled
         i = start // self.bin

@@ -273,9 +273,15 @@ class TheFirstSecondIsJudgedByTheLabels(unittest.TestCase):
     rv_stt2 F1): live on build #24 at 20:19:09 IST, server.log read "STT final
     (pause): start=0.00 end=1.00 decoded=2 sent=2 judged=no ... (sent
     unjudged)" (build #24's wording; C6 made it tail=no and "(no tail
-    label)") and "Thank you." was dispatched as the person's turn.  The
-    labels' union reading hears a voice at a window's first sample (0 of 55
-    missed, n1_bench 12-02), which the old 10-of-36 miss was."""
+    label)") and "Thank you." was dispatched as the person's turn.  What is
+    measured about a word at the stream's first sample (the old miss there
+    was 10 of 36, rv_36c0): with the union reading, speech running past the
+    stream's first second is labelled after 1 s in 55 of 55 clips longer
+    than 1 s (the default missed 5; n1_bench 12-02 skips clips of 1 s or
+    less and does not score the first second), and on installed build #24
+    (12-04 03:24Z, real time) the S_edge probe's child "ball" at sample 0
+    was labelled: "STT final (pause): start=0.00 end=2.30 decoded=1 sent=1
+    judged=yes voices=1"."""
 
     def test_room_in_the_first_second_sends_nothing(self):
         first = _audio(1.0, 150)            # under the voice line, but not the room
