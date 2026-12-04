@@ -762,13 +762,24 @@ class ModelOrchestrator:
         self._unload_generic(entry)
         return None
 
+    @staticmethod
+    def _runtime_tool_name(entry: ModelEntry) -> Optional[str]:
+        """The RuntimeToolManager tool a row with no loader names: its id minus '<model_type>-',
+        when that is one of the manager's tools (TOOL_CONFIGS), else None.  The one rule the
+        generic load, the generic unload and the downloaded scan read (review rv_f8e0).  Not
+        TOOL_CONFIGS[...]['catalog_id']: that differs on vlm-minicpm-v2 and would let a node with no
+        Nunba start its multi-GB download unasked (an owner decision, not this rule's)."""
+        from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+        tool_name = entry.id.replace(f'{entry.model_type}-', '')
+        return tool_name if tool_name in TOOL_CONFIGS else None
+
     def _unload_generic(self, entry: ModelEntry) -> None:
-        """The mirror of _load_generic: stop the RuntimeToolManager sidecar the row names (the same
-        name rule), only when it is one of that manager's tools."""
+        """The mirror of _load_generic: stop the RuntimeToolManager sidecar the row names
+        (_runtime_tool_name), only when it is one of that manager's tools."""
         try:
-            from integrations.service_tools.runtime_manager import TOOL_CONFIGS, runtime_tool_manager
-            tool_name = entry.id.replace(f'{entry.model_type}-', '')
-            if tool_name in TOOL_CONFIGS:
+            from integrations.service_tools.runtime_manager import runtime_tool_manager
+            tool_name = self._runtime_tool_name(entry)
+            if tool_name:
                 runtime_tool_manager.stop_tool(tool_name)
         except Exception as e:
             logger.warning(f"Generic unload failed for {entry.id}: {e}")
@@ -786,7 +797,9 @@ class ModelOrchestrator:
         """Fallback: try RuntimeToolManager for sidecar-based tools."""
         try:
             from integrations.service_tools.runtime_manager import runtime_tool_manager
-            tool_name = entry.id.replace(f'{entry.model_type}-', '')
+            tool_name = self._runtime_tool_name(entry)
+            if not tool_name:
+                return False
             # Through the per-tool Future (setup_tool_async), so a setup already running for
             # this tool (POST /api/tools/<name>/setup, another load) is joined, not raced: a
             # plain setup_tool beside one spawned a second sidecar that RTM never tracked
@@ -1297,8 +1310,8 @@ class ModelOrchestrator:
         try:
             from integrations.service_tools.model_storage import model_storage
             from integrations.service_tools.runtime_manager import TOOL_CONFIGS
-            tool_name = entry.id.replace(f'{entry.model_type}-', '')
-            if tool_name in TOOL_CONFIGS:
+            tool_name = ModelOrchestrator._runtime_tool_name(entry)
+            if tool_name:
                 cfg = TOOL_CONFIGS[tool_name]
                 receipt = (model_storage.get_manifest() or {}).get('tools', {}).get(tool_name)
                 entry.downloaded = bool(

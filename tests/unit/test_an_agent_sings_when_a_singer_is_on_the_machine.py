@@ -163,6 +163,31 @@ class TestOnlyACompleteDownloadCounts:
         assert ace.downloaded is True
 
 
+class TestOneRuleNamesARowsTool:
+    """The row -> RuntimeToolManager tool rule lives in ONE helper, read by the generic load, the
+    generic unload and the downloaded scan (review rv_f8e0: a third copy is a reusable duplicate).
+    Same rule as before: the row id minus '<model_type>-', only when it names a TOOL_CONFIGS tool
+    (NOT TOOL_CONFIGS[...]['catalog_id']: that would let a HARTOS node without Nunba start
+    vlm-minicpm-v2's multi-GB download unasked)."""
+
+    @pytest.mark.parametrize('row_id, model_type, tool', [
+        ('audio_gen-acestep', 'audio_gen', 'acestep'),
+        ('audio_gen-diffrhythm', 'audio_gen', 'diffrhythm'),
+        ('video_gen-ltx2', 'video_gen', 'ltx2'),
+        ('video_gen-avatarforcing', 'video_gen', 'avatarforcing'),
+        ('audio_gen-foo', 'audio_gen', None),
+        ('vlm-minicpm-v2', 'vlm', None),
+    ])
+    def test_the_tool_a_row_names(self, row_id, model_type, tool):
+        assert ModelOrchestrator._runtime_tool_name(_row(row_id, model_type)) == tool
+
+    def test_a_load_of_a_row_no_tool_names_starts_nothing(self, monkeypatch):
+        monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool_async',
+                            lambda tool: pytest.fail(f'started {tool}'))
+        orch = ModelOrchestrator(catalog=_Catalog([]))
+        assert orch._load_generic(_row('audio_gen-foo', 'audio_gen'), 'cpu') is False
+
+
 class TestASetupMidSessionCounts:
     def test_a_row_the_runtime_marks_loaded_is_downloaded_too(self, monkeypatch):
         entry = SimpleNamespace(id='audio_gen-acestep', loaded=False, downloaded=False)
