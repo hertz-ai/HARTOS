@@ -32,7 +32,6 @@ import functools
 import inspect
 import json
 import logging
-import os
 import re
 import time
 from typing import Annotated, Any, Dict, List, Optional
@@ -550,7 +549,8 @@ def _tell_owner(payment, user_id, what: str, why: str, sent: bool) -> bool:
     it.  The shopper's sentence promises follow-up only when told.
     ``sent``: an order call left this node and no answer confirmed or
     refused it, so the order may exist and a refund must wait for a look."""
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         logger.error(f'held payment {payment.payment_id}: nobody was told, '
                      f'HEVOLVE_OWNER_USER_ID is not set')

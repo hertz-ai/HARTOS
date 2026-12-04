@@ -68,6 +68,14 @@ def rr(monkeypatch, tmp_path):
                                                {'name': 'Therapist'}], 'flows': []}),
                       encoding='utf-8')
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
+    # The other agent has the same personas, as safe_prompt_path above
+    # serves one file for every agent.
+    (tmp_path / f'{OTHER_AGENT}.json').write_text(prompt.read_text(encoding='utf-8'),
+                                                 encoding='utf-8')
+    for agent in (P, OTHER_AGENT):
+        cl._agent_config_cache.pop(str(agent), None)
     from integrations.social import consent_service
     monkeypatch.setattr(consent_service, '_emit', lambda *a, **k: None)
     monkeypatch.setattr(consent_service, '_audit', lambda *a, **k: None)
@@ -384,9 +392,10 @@ def test_ending_the_join_ends_every_persona_it_covered(rr, asks):
 def test_an_agent_with_no_personas_keeps_a_plain_join_and_asks_no_one_again(
         rr, asks, tmp_path, monkeypatch):
     from integrations.social.models import UserConsent, db_session
-    prompt = tmp_path / 'no_personas.json'
+    import core.cache_loaders as cl
+    prompt = tmp_path / f'{P}.json'      # the agent's file, now with no personas
     prompt.write_text(json.dumps({'personas': [], 'flows': []}), encoding='utf-8')
-    monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    cl._agent_config_cache.pop(str(P), None)
     child = _child(rr)
     assert rr._reuse_join_chat(PARENT, P, 'anything the model said', child) == 'terminate'
     with db_session() as db:

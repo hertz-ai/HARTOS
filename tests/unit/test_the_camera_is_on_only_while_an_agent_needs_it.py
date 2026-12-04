@@ -322,7 +322,8 @@ class TestThePageIsTold:
         reuse._visual_turn_running[(USER, AGENT)] = time.monotonic()
         page = _Page([USER, 'video_start'] + [_jpeg() for _ in range(20)])
         _run(svc, page)
-        assert len(svc.store._frames[USER]) == min(20, svc.store._max_frames)
+        # Every frame is kept: camera frames are kept by age, frame_ttl (C11).
+        assert len(svc.store._frames[USER]) == 20
         assert len(calls) == 1, f'asked {len(calls)} times for 20 frames'
 
     def test_a_screen_stream_is_not_held_by_the_cameras_rule(self, svc):
@@ -1561,7 +1562,7 @@ class TestAFailingAskIsSummarised:
         page = _Page([USER, 'video_start'] + [_jpeg() for _ in range(7)],
                      between={8: five_minutes_pass})
         _run(svc, page)
-        assert _told(page) == [] and len(svc.store._frames[USER]) == min(7, svc.store._max_frames), (
+        assert _told(page) == [] and len(svc.store._frames[USER]) == 7, (
             'a failed ask no longer keeps the camera as wanted')
         logged = self._logged(caplog)
         assert [bool(r.exc_info) for r in logged] == [True, False], (

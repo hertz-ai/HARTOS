@@ -1,10 +1,10 @@
-"""An avatar's idle face: 60 s of silence spoken by its portrait, by the live face's own model (owner
-27 Nov: "60 seconds of idle video using the same no volume audio that is used in central")."""
+"""An avatar's idle face: 60 s of quiet breathing spoken by its portrait, by the live face's own model
+(owner 27 Nov: "60 seconds of idle video using the same no volume audio that is used in central";
+12-02: "replace the silent audio that gets sent" with "some sighs and feeble audio")."""
 import importlib
 import itertools
 import json
 import os
-import wave
 from pathlib import Path
 
 import pytest
@@ -71,14 +71,8 @@ def _sidecar(monkeypatch, out, complete=True, sid='abcdef012345'):
     return posted
 
 
-def test_the_silence_is_sixty_seconds_of_zeros_at_the_engines_rate_written_once(out):
-    path = idle._silence()
-    with wave.open(str(path), 'rb') as w:
-        assert (w.getnchannels(), w.getframerate(), w.getnframes()) == (1, 16000, 60 * 16000)
-        assert set(w.readframes(16000)) == {0}
-    before = os.stat(path).st_mtime_ns
-    assert idle._silence() == path and os.stat(path).st_mtime_ns == before
-    assert path.parent == out.parent  # an input beside the output folder, never served
+# The idle sound itself (owner 12-02: breathing and sighs, no longer 60 s of zeros) is pinned in
+# tests/unit/test_an_idle_face_breathes.py.
 
 
 def test_a_clip_is_made_kept_under_its_portrait_version_and_replaces_the_old_one(out, portrait,
@@ -87,9 +81,9 @@ def test_a_clip_is_made_kept_under_its_portrait_version_and_replaces_the_old_one
     old.write_bytes(b'old')
     posted = _sidecar(monkeypatch, out)
     got = idle.make_clip(7, 4321)
-    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}.mp4' and got.read_bytes() == b'idle-face'
+    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}_breath.mp4' and got.read_bytes() == b'idle-face'
     assert not old.exists() and not (out / 'abcdef012345.mp4').exists()
-    assert posted[0]['audio_url'].endswith('idle_silence_60s.wav')
+    assert posted[0]['audio_url'].endswith('idle_breath_60s.wav')
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
     assert idle.stored_clip(7) == got
 
@@ -216,7 +210,7 @@ def test_a_warm_session_runs_for_a_kept_clips_avatar_and_keeps_nothing(out, port
     _warm_ready(monkeypatch)
     backoff = dict(af._backoff)
     assert idle.warm_session(7, 4321) is True
-    assert posted[0]['audio_url'].endswith(f'idle_silence_{idle.WARM_SECONDS}s.wav')
+    assert posted[0]['audio_url'].endswith(f'idle_breath_{idle.WARM_SECONDS}s.wav')
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
     assert not (out / 'abcdef012345.mp4').exists() and clip.read_bytes() == b'kept'
     assert list(out.glob('*.owner')) == [] and af._backoff == backoff
@@ -296,23 +290,21 @@ def test_a_setup_a_video_turn_started_warms_its_avatar_once_the_model_is_ready(m
 
     def run_setup(result):
         fut = concurrent.futures.Future()
+        monkeypatch.setattr(af, '_begin_load', lambda: fut)  # the orchestrator's load (F-D3-1)
 
         class _Rtm:
-            def setup_tool_async(self, tool):
-                return fut
-
             def get_tool_port(self, tool):
                 return 5123
         af._setup['started_at'] = 0.0
         af._start_setup(_Rtm(), 'req1', 7)
         fut.set_result(result)
 
-    run_setup({'port': 5123})
+    run_setup(object())  # the row, loaded
     for t in started:
         t.join(timeout=10)
     assert warmed == [(7, 5123)] and [t.name for t in started] == ['avatar-warm']
     warmed.clear()
-    run_setup({'error': 'no room'})
+    run_setup(None)  # not loaded: no room it could make
     assert warmed == [] and len(started) == 1
 
 
@@ -466,7 +458,7 @@ def _prompts_client(merge, central=None):
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'get_prompts']
     assert len(nodes) == 1
     app = flask.Flask('idle_face_listing_test')
-    ns = {'app': app, 'request': flask.request, 'jsonify': flask.jsonify, 'os': os,
+    ns = {'app': app, 'request': flask.request, 'jsonify': flask.jsonify, 'g': flask.g, 'os': os,
           'json': _json, 'PROMPTS_DIR': 'unused', 'CENTRAL_DB_URL': central,
           '_merge_prompts_with_cloud': merge}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), _ENTRY, 'exec'), ns)
@@ -528,6 +520,187 @@ def test_a_face_agent_lists_its_avatars_portrait_until_its_idle_clip_is_made(mon
     assert resp.status_code == 200, resp.get_data(as_text=True)
     got = {p['prompt_id']: p['image_url'] for p in resp.get_json()}
     assert got == {'42': '/uploads/avatars/e.jpg', '43': 'https://own.test/o.png', '44': ''}
+
+
+def test_a_linked_phone_gets_each_portrait_as_its_links_cloud_url(monkeypatch):
+    """Owner 12-02: the tablet showed the stock face on every agent; "when linked hybrid just like
+    desktop, when not linked only central".  A linked phone reads this list over the device link
+    (mobile_adapter: GET mailer /getprompt_userid/ -> /prompts; the security middleware marks the
+    call g.auth_source 'device') and loads each portrait with its image loader through the same
+    link, so a path this node serves is the /uploads/ row's cloud URL (aliases.cloud_url_for), the
+    card's image_url and the chat's teacher_image_url both; an http(s) image stays as it is.  The
+    page's own call (the test above) keeps its same-origin path."""
+    import flask
+    from core import port_registry, teacher_avatar
+    agents = [('42', {'name': 'E', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': ''}),
+              ('43', {'name': 'O', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 7,
+                      'image_url': 'https://own.test/o.png'}),
+              ('44', {'name': 'U', 'goal': 'g', 'status': 'completed', 'teacher_avatar_id': 9}),
+              # A desktop-made agent's id (13 digits, like Einstein's 1796072370280): the phone
+              # reads prompt_id as a 32-bit int, and this one row failed its whole list
+              # (review of 07a6d6307, F1: Gson JsonSyntaxException, no agents shown).
+              ('1796072370280', {'name': 'D', 'goal': 'g', 'status': 'completed',
+                                 'teacher_avatar_id': 7, 'image_url': ''})]
+    _listing(monkeypatch, agents)
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    monkeypatch.setattr(idle, 'with_idle_face', lambda fillers, *a, **k: list(fillers))
+    portraits = {7: '/uploads/avatars/e.jpg'}
+    monkeypatch.setattr(teacher_avatar, 'lookup_avatar',
+                        lambda aid, *a, **k: {'image_url': portraits.get(int(aid))})
+
+    def merge(prompts, url):   # central's copy of 42 and 44 carries the stock chat face
+        for p in prompts:
+            if p['prompt_id'] in ('42', '44'):
+                p['teacher_image_url'] = 'https://central.test/stock.png'
+    client = _prompts_client(merge, central='https://central.test')
+    client.application.before_request(lambda: setattr(flask.g, 'auth_source', 'device'))
+    resp = client.get('/prompts?user_id=u1')
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    got = {p['prompt_id']: (p['image_url'], p.get('teacher_image_url')) for p in resp.get_json()}
+    cloud = 'https://azurekong.hertzai.com/uploads/avatars/e.jpg'
+    assert got == {'42': (cloud, cloud),
+                   '43': ('https://own.test/o.png', 'https://own.test/o.png'),
+                   '44': ('', 'https://central.test/stock.png')}   # no 1796072370280
+    for row in resp.get_json():   # every id the phone gets fits its 32-bit int
+        assert 0 < int(row['prompt_id']) <= 2147483647
+    page = _prompts_client(merge, central='https://central.test').get('/prompts?user_id=u1')
+    assert '1796072370280' in [p['prompt_id'] for p in page.get_json()]   # the page lists it
+
+
+def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch):
+    """Owner 12-02 "when linked hybrid just like desktop, when not linked only central", and again
+    on the review's F2: "why not hybrid as per my instruction".  Not linked, the phone reads
+    central's getprompt_userid: the account's agents and every other account's public one, each
+    with its avatar's face and idle videos.  Linked, it got /prompts, whose central leg was
+    getprompt_onlyuserid (own rows, no face, no videos): measured for one account, 43 rows where
+    central gives 63, all 33 public agents gone (review rv_07a6 F2).  A device caller's central leg
+    is the list the phone reads unlinked, through the one merge (the node's copy first, central's
+    face and videos grafted onto it).  Owner 12-02 again: "always local + central if internet
+    available and only local agents if without internet": the page's call reads the same list,
+    and with no internet every caller gets the node's agents only."""
+    import copy
+    import flask
+    from core import port_registry
+    # The node's copy of a central-made agent holds no image (the sync writer stores none) and
+    # central's record holds its picture, so central's face and idle videos are its own
+    # (test_central_face_goes_only_onto_a_copy_showing_it).
+    _listing(monkeypatch, [('42', {'name': 'Local', 'goal': 'g', 'status': 'completed'})])
+    monkeypatch.setattr(port_registry, 'get_advertisable_base_url', lambda: '')
+    media = {'image_url': 'https://central.test/agent.png',
+             'teacher_image_url': 'https://central.test/face.png',
+             'fillers': [{'type': 'idle', 'video_link': 'https://central.test/idle.mp4'}]}
+    lists = {   # as measured on central: the own-rows list carries no face and no videos
+        'getprompt_onlyuserid': [{'prompt_id': 42, 'user_id': 'u1'}, {'prompt_id': 50, 'user_id': 'u1'}],
+        'getprompt_userid': [dict(prompt_id=42, user_id='u1', **media),
+                             dict(prompt_id=50, user_id='u1', **media),
+                             dict(prompt_id=60, user_id='u2', **media)]}   # another's public agent
+    asked = []
+
+    class _Reply:
+        status_code = 200
+
+        def __init__(self, rows):
+            self._rows = rows
+
+        def json(self):
+            return self._rows
+
+    def pooled_get(url, timeout=None):
+        asked.append(url)
+        return _Reply(copy.deepcopy(lists[url.split('/')[-2]]))
+
+    ns = _shipping_merge(pooled_get)
+    merge = ns['_merge_prompts_with_cloud']
+
+    phone = _prompts_client(merge, central='https://central.test')
+    phone.application.before_request(lambda: setattr(flask.g, 'auth_source', 'device'))
+    rows = {str(p['prompt_id']): p for p in phone.get('/prompts?user_id=u1').get_json()}
+    assert sorted(rows) == ['42', '50', '60']
+    assert rows['42']['source'] == 'local'   # the node's copy, not central's
+    for pid in ('42', '50', '60'):           # each with central's face and idle videos
+        assert rows[pid]['teacher_image_url'] == media['teacher_image_url'], pid
+        assert rows[pid]['fillers'] == media['fillers'], pid
+
+    # The desktop page lists the same: owner 12-02 (via avatar-lowvram) "always local + central
+    # if internet available and only local agents if without internet".
+    page = _prompts_client(merge, central='https://central.test')
+    page_rows = {str(p['prompt_id']): p for p in page.get('/prompts?user_id=u1').get_json()}
+    assert sorted(page_rows) == ['42', '50', '60']
+    assert page_rows['42']['source'] == 'local' and page_rows['60']['source'] == 'cloud'
+    assert asked == ['https://central.test/getprompt_userid/?user_id=u1'] * 2
+
+    def no_internet(url, timeout=None):
+        raise ConnectionError('central unreachable')
+    ns['pooled_get'] = no_internet
+    offline = _prompts_client(merge, central='https://central.test')
+    assert [str(p['prompt_id']) for p in offline.get('/prompts?user_id=u1').get_json()] == ['42']
+
+
+def _shipping_merge(pooled_get):
+    """_merge_prompts_with_cloud and _CLOUD_MEDIA_FIELDS as they ship, lifted by AST (the entry
+    module cannot be imported here), with ``pooled_get`` standing in for the network."""
+    import ast
+    import logging
+    with open(_ENTRY, encoding='utf-8') as f:
+        tree = ast.parse(f.read())
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name == '_merge_prompts_with_cloud')
+            or (isinstance(n, ast.Assign)
+                and any(getattr(t, 'id', '') == '_CLOUD_MEDIA_FIELDS' for t in n.targets))]
+    assert len(body) == 2
+    ns = {'pooled_get': pooled_get, 'logging': logging}
+    exec(compile(ast.Module(body=body, type_ignores=[]), _ENTRY, 'exec'), ns)
+    return ns
+
+
+def test_central_face_goes_only_onto_a_copy_showing_it():
+    """Owner 12-02 and again 12-03: "it shows same image for all agents".  Measured 3 Dec on
+    build 421aff1a9, /prompts for one account: all 12 agents made on this desktop that name their
+    own avatar (Rumi 368: avatar 1000000051, her portrait under /uploads/avatars) carried central's
+    stock teacher_image_url and its stock idle clip, and 14 made here with no face at all carried
+    the same; the merge grafted every field the node's copy lacked, and central's copy of an agent
+    made here is central's default face (avatar 1802) with no picture of its own.  Central's face
+    goes onto the node's copy only when central's record holds a picture of its own and the copy
+    shows no other: never onto one naming its own avatar (its face is that avatar's, get_prompts
+    step 3).  13, 54, 82 (made on central) hold no image in the node's records, 0 of 1316 do
+    (review rv_52f3, F1), and central's records hold their real face and clips.  avatar-lowvram
+    12-03: an agent made here shows its own avatar's media or none."""
+    import copy
+    stock = {'teacher_avatar_id': 1802, 'image_url': '',
+             'teacher_image_url': 'https://central.test/stock.png',
+             'fillers': [{'type': 'idle', 'video_link': 'https://central.test/stock_idle.mp4'}],
+             'video_text': 'stock'}
+    own = {'teacher_avatar_id': 2141, 'image_url': 'https://central.test/agent13.png',
+           'teacher_image_url': 'https://central.test/face13.png',
+           'fillers': [{'type': 'idle', 'video_link': 'https://central.test/idle13.mp4'}],
+           'video_text': 'hello'}
+    central = [dict(prompt_id=368, **stock), dict(prompt_id=350, **stock),
+               dict(prompt_id=13, **own), dict(prompt_id=99, **own)]
+
+    class _Reply:
+        status_code = 200
+
+        def json(self):
+            return copy.deepcopy(central)
+    merge = _shipping_merge(lambda url, timeout=None: _Reply())['_merge_prompts_with_cloud']
+    node = [{'prompt_id': '368', 'teacher_avatar_id': 1000000051, 'image_url': '', 'fillers': []},
+            {'prompt_id': '350', 'image_url': '', 'fillers': []},
+            {'prompt_id': '13', 'image_url': '', 'fillers': []},   # as the sync writer stores it
+            {'prompt_id': '99', 'image_url': '/uploads/other.png', 'fillers': []}]
+    central.append(dict(prompt_id=77, **own))   # only central lists it
+    rows = {str(p['prompt_id']): p for p in merge(node, 'https://central.test/x/')}
+    for pid in ('368', '350'):   # its own avatar's face, or none: nothing of central's
+        assert not rows[pid].get('teacher_image_url'), pid
+        assert rows[pid]['fillers'] == [] and not rows[pid]['image_url'], pid
+        assert not rows[pid].get('video_text'), pid
+    assert rows['13']['image_url'] == own['image_url']   # central's own picture, face and clips
+    assert rows['13']['teacher_image_url'] == own['teacher_image_url']
+    assert rows['13']['fillers'] == own['fillers'] and rows['13']['video_text'] == 'hello'
+    # A copy showing another picture keeps its own and takes nothing of central's.
+    assert rows['99']['image_url'] == '/uploads/other.png' and rows['99']['fillers'] == []
+    assert not rows['99'].get('teacher_image_url')
+    assert rows['77']['source'] == 'cloud'   # a row only central lists is listed as before
 
 
 def test_the_list_never_waits_long_for_a_portrait(monkeypatch):

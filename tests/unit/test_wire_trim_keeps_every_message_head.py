@@ -4,7 +4,7 @@ Live 2026-09-27, installed build (HARTOS 62649bc1), REUSE probe
 liveprobe_reuse_1, llm_outbound.jsonl: the dispatch turn reads
 ``Perform this action -> Action #1:get_self_build_status\\n\\nWhat is the
 current self-build status?\\n follow these steps: [...]`` -- marker, then the
-user's words, then the steps.  ``_truncate_msg_content`` cut from the HEAD,
+user's words, then the steps.  ``ContextFit.truncate_msg_content`` cut from the HEAD,
 so the first call went out as ``...[truncated head]...\\n: ''}}, {'get_data_
 by_key(...`` : the marker and the words were the part removed, the steps the
 part kept, and the reply was off-topic.  6 of the 77 calls carried the turn
@@ -13,7 +13,7 @@ head-cut this way.
 The rule pinned here: whatever the trim shortens -- a user turn, a tool
 result, the system message -- keeps its head and its tail, and the
 ``WIRE_TRIM_MARKER`` sits where the middle was.  Behavioural: the real
-``_trim_to_budget`` with only the budget pinned.
+``ContextFit.trim_to_budget`` with only the budget pinned.
 """
 import core.llm_outbound_logger as lol
 from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS, WIRE_TRIM_MARKER
@@ -30,17 +30,15 @@ _TAIL = "{'save_data_in_memory': 'LAST STEP'}]"
 def _trim(msgs, budget, monkeypatch):
     per_slot = budget + _MAX_TOKENS + WIRE_TRIM_SAFETY_MARGIN_TOKENS
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
-    out, _, n_cut, _, est_after, got = lol._trim_to_budget(
+    out, _, n_cut, _, est_after, got = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': msgs, 'max_tokens': _MAX_TOKENS})
     assert n_cut > 0, 'fixture failed to force a cut'
     return out['messages'], est_after, got
 
 
 def _assert_head_and_tail(text, head, tail):
-    # A body that carries a pointer gets the pointer explanation appended to
-    # its system message (test_wire_trim_elided_pointers.py); it is not part
-    # of the message's own text.
-    text = text.split(lol.ELIDED_POINTER_EXPLANATION)[0]
+    # The note that explains a pointer is a message of its own
+    # (test_wire_trim_elided_pointers.py), never part of another's text.
     assert text.startswith(head), 'the head was cut: %r' % text[:120]
     assert text.endswith(tail), 'the tail was cut: %r' % text[-120:]
     assert WIRE_TRIM_MARKER in text
@@ -108,7 +106,7 @@ def _seat(words):
 def _trim_any(msgs, budget, monkeypatch):
     per_slot = budget + _MAX_TOKENS + WIRE_TRIM_SAFETY_MARGIN_TOKENS
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
-    out, _, _, _, est_after, got = lol._trim_to_budget(
+    out, _, _, _, est_after, got = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': msgs, 'max_tokens': _MAX_TOKENS})
     return out['messages'], est_after, got
 

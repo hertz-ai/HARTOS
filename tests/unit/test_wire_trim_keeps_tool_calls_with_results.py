@@ -13,11 +13,11 @@ model reads an answer to a call it never sees -- which tool, which
 arguments.  The kept-together body renders the ``<tool_call>`` block.  A
 hosted OpenAI-style endpoint was not measured here.
 
-The rule these tests pin, inside the one trimmer (``_trim_to_budget``): an
+The rule these tests pin, inside the one trimmer (``ContextFit.trim_to_budget``): an
 assistant message carrying tool_calls and the role='tool' messages that
 answer it (matched by ``tool_call_id``) are one unit.  The drop removes the
 whole unit or none of it, and a unit holding the newest message is kept.
-Behavioural: the real ``_trim_to_budget`` with only the budget pinned.
+Behavioural: the real ``ContextFit.trim_to_budget`` with only the budget pinned.
 """
 import core.llm_outbound_logger as lol
 from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS, WIRE_TRIM_MARKER
@@ -43,7 +43,7 @@ def _result(call_id, content):
 
 def _trim(messages, per_slot, monkeypatch):
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
-    out, n_dropped, _, _, est_after, budget = lol._trim_to_budget(
+    out, n_dropped, _, _, est_after, budget = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': messages, 'max_tokens': _MAX_TOKENS})
     return out['messages'], n_dropped, est_after, budget
 

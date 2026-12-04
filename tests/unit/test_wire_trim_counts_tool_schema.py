@@ -2,7 +2,7 @@
 
 THE BUG
 ───────
-`_trim_to_budget` computed `budget = n_ctx/slots - max_tokens - safety` and then
+`ContextFit.trim_to_budget` (then `_trim_to_budget`) computed `budget = n_ctx/slots - max_tokens - safety` and then
 compared it against `count_tokens_for_messages(messages)` alone. llama-server bills
 prompt tokens for the SERIALISED TOOL SCHEMA exactly like message content, so the
 single largest consumer was invisible to the layer whose stated job is "the only
@@ -18,7 +18,7 @@ system_message + tools AFTER `transform_messages` runs, so the frozen_debug
 "=== FULL INPUT MESSAGES DEBUG ===" dump is a messages-only view. The wire layer is
 the only place the tools block is observable before it reaches the socket.
 
-These are behavioural tests — they call the real `_trim_to_budget` and assert on
+These are behavioural tests — they call the real `ContextFit.trim_to_budget` and assert on
 its returned budget and on the trimming it actually performs. No source-shape
 assertions; the sibling ctx-size drift guard covers what cannot be executed.
 """
@@ -37,7 +37,7 @@ def _mod():
 
     tests/unit/test_llm_outbound_logger.py::_reset_module does
     `del sys.modules['core.llm_outbound_logger']` so it can re-import the module
-    against a patched log dir. A module-scope `from ... import _trim_to_budget`
+    against a patched log dir. A module-scope `from ... import ContextFit`
     here would bind the function object from the module that existed at COLLECTION
     time, whose __globals__ belong to that now-discarded module. Every
     `patch('core.llm_outbound_logger.X')` would then patch the RE-IMPORTED module
@@ -57,7 +57,7 @@ def _mod():
 
 
 def _trim_to_budget(body):
-    return _mod()._trim_to_budget(body)
+    return _mod().ContextFit.trim_to_budget(body)
 
 
 def _tools(n, desc_len=400):

@@ -13,14 +13,19 @@ model used as a tool:
   * ONE place for speaker identity: core.resonance_identifier calls this, and
     the transcribe route calls ResonanceIdentifier (hartos-52's review: no
     second speaker pipeline);
-  * voices are told apart, not named.  Each utterance's voiceprint is matched
-    against the voices this person's device heard in the session ("voice A",
+  * voices are told apart.  Each utterance's voiceprint is matched against
+    the voices this person's device heard in the session ("voice A",
     "voice B"); the window that rides into the agent's turn says which voice
     said what, and the agent works out who voice A is from the conversation
-    (the user's ruling of 19 Nov: the agent understands the context);
-  * memory only.  Voiceprints and the window live in this process; nothing but
-    the weights is written to disk (owner: session consent covers it, child
-    audio retention N days still pending);
+    (the user's ruling of 19 Nov: the agent understands the context).  A
+    voice that matches one of the person's current agent's persona profiles
+    is named by that persona instead ("Child"; C9, identity design 12-03);
+  * memory only, but for a persona's profile.  Voiceprints and the window
+    live in this process; nothing but the weights is written to disk (owner:
+    session consent covers it, child audio retention N days still pending),
+    except a persona's voice profile, which is kept in the person's
+    flow_progress record for the agent with their mic consent, so it is named
+    again after a restart (C10, identity design 12-03).  Never audio;
   * a hint to the model, never a gate: no consent, permission, payment or flow
     move may read a voice letter (hartos-52's review, point 6).
 """
@@ -66,6 +71,15 @@ _extractor = None
 _voices: Dict[str, List[dict]] = {}
 _heard: Dict[str, deque] = {}
 _last_seen: Dict[str, float] = {}
+#: One voice profile per (account, agent, persona) (C9, identity design
+#: 12-03): {(person, agent): {persona: {'emb', 'n', 'at'}}}.  Apart from the
+#: letters, so neither the IDLE_S wipe nor the MAX_PERSONS eviction touches
+#: it.  A profile is bound by sight (C11) and kept on the device (C10).
+_profiles: Dict[tuple, Dict[str, dict]] = {}
+#: The (person, agent) pairs whose kept profiles have been read from the
+#: device into _profiles (C10): once, at the first hear with that agent while
+#: the person's mic consent holds.
+_loaded: set = set()
 
 
 def model_dir() -> Path:
@@ -94,10 +108,14 @@ def _embed_samples(extractor, samples) -> Optional[List[float]]:
     return list(extractor.compute(stream))
 
 
-def _read_audio(path):
+def read_audio(path):
     """16 kHz mono float32 samples of the file, or None.  ``path`` may also
     be the raw PCM16 16 kHz mono bytes of a live mic utterance (the desktop
-    stream's final), read in memory so no copy of the voice is written."""
+    stream's final), read in memory so no copy of the voice is written.
+
+    The one reader of a clip for a voice question: any channel count is
+    mixed down and any rate goes to 16 kHz.  Public since 12-02 (rv_c3 F6,
+    N-R1): Nunba's /voice/diarize counts a clip's voices with it."""
     import numpy as np
     if isinstance(path, (bytes, bytearray)):
         usable = len(path) - len(path) % 2
@@ -228,12 +246,179 @@ def _cosine(a, b) -> float:
     return float(a @ b / d) if d else 0.0
 
 
-def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
+def _consented(person) -> bool:
+    """The person's mic consent, the one check the mic path uses
+    (whisper_tool._mic_learning_consented, without filing an ask).  Any
+    failure is a no, as that check fails closed."""
+    try:
+        from integrations.service_tools.whisper_tool import _mic_learning_consented
+        return bool(_mic_learning_consented(person, ask=False))
+    except Exception:
+        logger.warning('voiceprint: the mic consent could not be read', exc_info=True)
+        return False
+
+
+def _load(person, agent) -> None:
+    """Read the persona profiles ``person``'s flow_progress record keeps for
+    ``agent`` into _profiles, once (C10).  A profile already in memory stays
+    as it is: it is the newer.  A failed read is logged and tried again at
+    the next hear."""
+    try:
+        from core.flow_progress import agent_personas, voices
+        kept = voices(person, agent, [p['name'] for p in agent_personas(agent)])
+    except Exception:
+        logger.warning('voiceprint: the kept voice profiles could not be read', exc_info=True)
+        return
+    with _lock:
+        profiles = _profiles.setdefault((person, str(agent)), {})
+        for persona, profile in kept.items():
+            profiles.setdefault(persona, profile)
+        _loaded.add((person, str(agent)))
+
+
+def _keep(person, agent, persona) -> None:
+    """Save ``persona``'s profile for ``agent``, as it stands now, in
+    ``person``'s flow_progress record (C10): its mean voiceprint, count and
+    time, never audio.  flow_progress.set_voice refuses a name that is not
+    one of the agent's personas.  A failed save is logged; the profile stays
+    in memory."""
+    with _lock:
+        profile = (_profiles.get((person, str(agent))) or {}).get(persona)
+        kept = (None if profile is None else
+                {'emb': list(profile['emb']), 'n': profile['n'], 'at': profile['at']})
+    if kept is None:
+        return
+    try:
+        from core.flow_progress import agent_personas, set_voice
+        set_voice(person, agent, persona, kept, [p['name'] for p in agent_personas(agent)])
+    except Exception:
+        logger.warning('voiceprint: the voice profile of %s was not kept', persona, exc_info=True)
+
+
+def bound(person, agent) -> set:
+    """The personas of ``agent`` that ``person``'s device holds a voice
+    profile for (C9, read from the device by C10)."""
+    with _lock:
+        return set(_profiles.get((person, str(agent))) or {})
+
+
+def bind(person: str, agent, persona: str, voiced) -> bool:
+    """The first voice profile of ``agent``'s ``persona`` on ``person``'s
+    device, from ``voiced``: the PCM16 of the speech NeMo labelled in one
+    final (C8), when the camera saw that persona talking in it (C11, identity
+    design 12-03; ResonanceIdentifier.bind_by_sight is the one caller).  One
+    off (owner 12-03): a persona that has a profile is never bound again; it
+    only grows as hear matches it.  Kept on the device as hear keeps a grown
+    one (C10), with the person's mic consent.  True when bound."""
+    if not person or not agent or not persona or not ready():
+        return False
+    try:
+        samples = read_audio(voiced)
+    except Exception:
+        logger.warning('voiceprint: the audio to bind could not be read', exc_info=True)
+        return False
+    if samples is None or len(samples) < MIN_SECONDS * SAMPLE_RATE:
+        return False
+    try:
+        emb = _embed_samples(_extractor, samples)
+    except Exception:
+        logger.warning('voiceprint: no voiceprint to bind', exc_info=True)
+        return False
+    if not emb:
+        return False
+    with _lock:
+        profiles = _profiles.setdefault((person, str(agent)), {})
+        if persona in profiles:
+            return False
+        profiles[persona] = {'emb': list(emb), 'n': 1, 'at': time.time()}
+    if _consented(person):
+        _keep(person, agent, persona)
+    return True
+
+
+def _embedded(samples):
+    """CAM++'s voiceprint of ``samples`` (SAMPLE_RATE mono floats), its use
+    stamped on the speaker model's lifecycle record (review of 5ecf725e8:
+    nothing stamped use, so it read as idle); None when it gives none or
+    fails.  _hear's one embed."""
+    try:
+        emb = _embed_samples(_extractor, samples)
+    except Exception:
+        logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
+        return None
+    if emb:
+        try:
+            from integrations.service_tools.model_lifecycle import (
+                get_model_lifecycle_manager)
+            get_model_lifecycle_manager().notify_access(SPEAKER_MODEL_ID)
+        except Exception:
+            logger.debug('voiceprint: the use was not stamped', exc_info=True)
+    return emb or None
+
+
+def _best_persona(person, agent, emb):
+    """The persona of ``agent`` whose profile on ``person``'s device is
+    nearest ``emb``, and its score; (None, -1.0) with none.  Under _lock."""
+    named, named_score = None, -1.0
+    for persona, profile in (_profiles.get((person, str(agent))) or {}).items():
+        s = _cosine(emb, profile['emb'])
+        if s > named_score:
+            named, named_score = persona, s
+    return named, named_score
+
+
+def hear(person: str, audio_path, words: str = '', voiced=None,
+         agent=None) -> Optional[dict]:
+    """Which voice said ``words`` in ``audio_path`` on ``person``'s device
+    (_hear), with ``agent``'s persona profiles kept on the device (C10,
+    identity design 12-03; owner 12-03: "save and reuse aacross app
+    rstarts").
+
+    The first hear with an agent reads the profiles the person's
+    flow_progress record keeps for it (_load); after a hear names a voice by
+    a persona, that profile, grown, is saved back (_keep).  Both run on this
+    thread, outside the lock.  One rule for every persona: the consent the
+    mic path uses (_consented).  Without it nothing is read or written, and
+    the profiles live in memory only, as before C10."""
+    if not person or not agent:
+        return _hear(person, audio_path, words, voiced, agent)
+    consented = None
+    if (person, str(agent)) not in _loaded:
+        consented = _consented(person)
+        if consented:
+            _load(person, agent)
+    told = _hear(person, audio_path, words, voiced, agent)
+    if told and told.get('persona'):
+        if consented is None:
+            consented = _consented(person)
+        if consented:
+            _keep(person, agent, told['voice'])
+    return told
+
+
+def _hear(person: str, audio_path, words: str = '', voiced=None,
+          agent=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
     {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
     model yet, audio too short or unreadable, no person).  For a person whose
     current agent works on speech, while the phonetic model is loaded, the
     line also keeps the sounds heard (phonetic_tool.phones).  Memory only.
+
+    ``voiced``: the PCM16 of the speech NeMo labelled in the audio (an open
+    mic's final; C8, identity design 12-03).  Given, the voiceprint is taken
+    from it alone, never from the room around it, while the phones still
+    hear the whole audio; b'' (no labelled speech) gives no voiceprint.
+    None: the whole audio, as the phone's clip and a final with no labels
+    are heard.
+
+    ``agent``: the prompt_id of the agent the person's own latest turn was
+    with (ResonanceIdentifier.hear_voice reads it; S0), or None.  With it,
+    the agent's persona profiles (_profiles) are matched first: a voice at
+    or above SAME_VOICE to one is named by the persona, {'voice': 'Child',
+    'persona': True, ...}, and that profile's mean grows (C9).  A line with
+    no words that holds labelled speech is heard for a stream with an agent
+    even with no sounds: its voice's profile grows from vocal sound with or
+    without words (owner 11-30).
 
     The sounds are heard first.  When the speaker part cannot place the voice
     (its model not loaded, a clip under MIN_SECONDS, no voiceprint), they
@@ -249,7 +434,7 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
     if not speaker and not _phones_wanted(person):
         return None
     try:
-        samples = _read_audio(audio_path)
+        samples = read_audio(audio_path)
     except Exception:
         logger.warning('voiceprint: the audio could not be read', exc_info=True)
         return None
@@ -266,25 +451,13 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
         said = ''
     words = str(words or '')
     spoken = bool(words.strip())
-    if not spoken and not said:
+    if not spoken and not said and not (voiced and agent):
         return None
+    # The voiceprint's audio: the labelled speech when the caller has it.
+    voice = samples if voiced is None else read_audio(voiced)
     emb = None
-    if speaker and len(samples) >= MIN_SECONDS * SAMPLE_RATE:
-        try:
-            emb = _embed_samples(_extractor, samples)
-        except Exception:
-            logger.warning('voiceprint: no voiceprint for this audio', exc_info=True)
-            emb = None
-        if emb:
-            # The speaker model was used: its lifecycle record's idle clock
-            # restarts (review of 5ecf725e8: nothing stamped use, so it read
-            # as idle).
-            try:
-                from integrations.service_tools.model_lifecycle import (
-                    get_model_lifecycle_manager)
-                get_model_lifecycle_manager().notify_access(SPEAKER_MODEL_ID)
-            except Exception:
-                logger.debug('voiceprint: the use was not stamped', exc_info=True)
+    if speaker and len(voice) >= MIN_SECONDS * SAMPLE_RATE:
+        emb = _embedded(voice)
     if not emb and not said:
         return None
     now = time.time()
@@ -297,6 +470,23 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
             oldest = min(_last_seen, key=_last_seen.get)
             for store in (_voices, _heard, _last_seen):
                 store.pop(oldest, None)
+        if emb and agent:
+            # C9: the agent's persona profiles first.  The best at or above
+            # SAME_VOICE names the voice by its persona and its mean grows as
+            # a letter's does, words or not; no letter is added or moved.
+            profiles = _profiles.get((person, str(agent))) or {}
+            named, named_score = _best_persona(person, agent, emb)
+            if named is not None and named_score >= SAME_VOICE:
+                profile = profiles[named]
+                n = profile['n']
+                profile['emb'] = [(x * n + y) / (n + 1) for x, y in zip(profile['emb'], emb)]
+                profile['n'] = n + 1
+                profile['at'] = now
+                if spoken or said:
+                    heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+                    heard.append((now, named, round(named_score, 2), words[:200], said, True))
+                return {'voice': named, 'persona': True, 'score': round(named_score, 2),
+                        'new': False}
         voices = _voices.setdefault(person, [])
         best, best_score = None, -1.0
         for v in (voices if emb else ()):
@@ -308,14 +498,16 @@ def hear(person: str, audio_path, words: str = '') -> Optional[dict]:
             # The voice is not placed: sounds with no voiceprint, or a line
             # with no words that matches no known voice.  Its sounds are kept
             # under '?', no voice is added (B2, B4).
-            heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
-            heard.append((now, '?', 0.0, words[:200], said))
+            if said:
+                heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+                heard.append((now, '?', 0.0, words[:200], said))
             return None
         if not spoken:
             # A line with no words names the known voice it matches and moves
-            # nothing: no averaging, no clock (B4).
-            heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
-            heard.append((now, best['letter'], round(best_score, 2), '', said))
+            # nothing: no averaging, no clock (B4).  Kept only with sounds.
+            if said:
+                heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
+                heard.append((now, best['letter'], round(best_score, 2), '', said))
             return {'voice': best['letter'], 'score': round(best_score, 2), 'new': False}
         if new:
             # A ninth voice drops the one heard longest ago and frees its
@@ -386,8 +578,11 @@ def voice_window(person: str, phones: bool = False) -> str:
     if (len({row[1] for row in rows}) < 2
             and not (phones and any(row[4] for row in rows))):
         return ''
-    lines = [f"voice {letter}: \"{words}\"" + (f" [{said}]" if phones and said else '')
-             for _at, letter, _score, words, said in rows]
+    # A voice that matched one of the agent's personas is named by it (C9);
+    # its row carries a sixth field.
+    lines = [(who if persona else f"voice {who}") + f": \"{words}\""
+             + (f" [{said}]" if phones and said else '')
+             for _at, who, _score, words, said, *persona in rows]
     header = VOICE_WINDOW_HEADER
     if phones and any(row[4] for row in rows):
         header += '\n' + VOICE_WINDOW_PHONES

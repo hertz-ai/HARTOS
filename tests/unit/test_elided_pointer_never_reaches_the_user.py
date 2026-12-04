@@ -148,12 +148,12 @@ def test_a_channel_reply_carries_no_pointer():
 
 
 def test_the_wire_fallback_leaves_exactly_the_plain_marker():
-    """_strip_pointers (elided text could not be saved) must leave the
+    """ContextFit.strip_pointers (elided text could not be saved) must leave the
     plain WIRE_TRIM_MARKER, not the marker plus the pointer's newline."""
     from core.constants import WIRE_TRIM_MARKER
     p = lol.elided_pointer('0123456789ab', 11240, 'a tool result')
     msg = {'role': 'tool', 'content': 'HEAD' + WIRE_TRIM_MARKER + p + '\n' + 'TAIL'}
-    assert lol._strip_pointers(msg)['content'] == 'HEAD' + WIRE_TRIM_MARKER + 'TAIL'
+    assert lol.ContextFit.strip_pointers(msg)['content'] == 'HEAD' + WIRE_TRIM_MARKER + 'TAIL'
 
 
 def test_source_guard_every_user_bound_send_strips_pointers():

@@ -4,6 +4,11 @@
                        the reply's speech and the avatar's portrait, as file: URLs of files on this
                        machine (HARTOS is the caller). Answers at once; generation starts when the
                        first viewer connects and stops when the last one leaves (or on DELETE).
+                       With "open": true the reply is still being spoken (one sentence at a time):
+    POST   /session/<sid>/audio  JSON {audio_url?, final?} -> {sid, frames, fps, closed}
+                       appends its next sentence's speech; "final" closes it. ONE stream and one
+                       generation run on through every sentence (no new face, no pose restart).
+                       An unknown, closed or abandoned reply answers 404.
     GET    /live.mp4   ?sid=... that reply's stream: ONE fragmented MP4, H.264 + AAC, each video
                        frame out about 40 ms after its block exists. A browser plays it through
                        Media Source Extensions; a phone's player (ExoPlayer) plays the URL as is.
@@ -91,6 +96,13 @@ LIVE = {"buf": None, "generating": None}
 SESSIONS = {}   # sid -> one reply: its audio, its agent's face, its stream
 KEEP_SESSIONS = 16  # a finished reply's stream can be fetched again (a player that reconnects)
 MAX_SESSION_S = 300  # the stream is kept in memory (~0.3 MB/s): a reply longer than this is cut
+#: An open reply that gets neither speech nor its close for this long is closed (a backstop: HARTOS
+#: closes every reply it opens), so a lost reply never holds GPU_RUN and the next one behind it.
+#: Longer than any voice may take to say one sentence: each voice's ToolWorker sets its own
+#: request_timeout, 120 s by default (gpu_worker.py) and 180 s for chatterbox_ml
+#: (chatterbox_tool.py), the largest; a reply closed under a sentence still being made would lose
+#: that sentence's clip (review rv_121h).  To come from the voices' own bounds, passed at start.
+OPEN_REPLY_IDLE_S = 210.0
 REF_CACHE = OrderedDict()  # (portrait path, mtime, size) -> cropped reference (one face detection each)
 #: A finished reply's whole stream, by (portrait version, audio digest): the same words in the same
 #: face (a conversation repeats its short phrases: a greeting, praise, "try again") are replayed
@@ -228,21 +240,37 @@ def remembered_stream(key):
     return buf
 
 
-def new_session(ctx, audio_url, image_url):
+def _frames_of(audio):
+    return int(np.ceil(len(audio) * FPS / SR))
+
+
+def new_session(ctx, audio_url, image_url, open_reply=False):
     """A spoken reply: its TTS audio (already in the avatar's voice) and the avatar's portrait.
 
     Answers at once (the audio decode is milliseconds); the portrait's face crop runs when the
-    stream starts, in the generation thread, so the caller's reply is never held up by it."""
+    stream starts, in the generation thread, so the caller's reply is never held up by it.
+
+    ``open_reply``: the reply is still being spoken, one sentence at a time; this is its first
+    sentence, the next ones come through append_audio and the last closes it.  It is never
+    answered from the memo (its first sentence alone may match a remembered short reply); its
+    memo key is named when it closes, over the whole reply."""
     audio = load_audio(_local_path(audio_url))
     if audio is None or not len(audio):
         raise ValueError("no audio in the file")
     audio = audio[:MAX_SESSION_S * SR]
     image = _local_path(image_url) if image_url else None
     sid = uuid.uuid4().hex[:12]
+    if open_reply:
+        SESSIONS[sid] = {"sid": sid, "audio": audio, "image": image, "memo": None,
+                         "T": _frames_of(audio), "buf": None, "open": True, "closed": False,
+                         "cv": threading.Condition(), "heard_at": time.monotonic()}
+        for old in list(SESSIONS)[:-KEEP_SESSIONS]:
+            SESSIONS.pop(old, None)
+        return SESSIONS[sid]
     key = _memo_key(image, audio)
     buf = remembered_stream(key)  # heard before in this face: no generation
     SESSIONS[sid] = {"sid": sid, "audio": audio, "image": image, "memo": key,
-                     "T": int(np.ceil(len(audio) * FPS / SR)), "buf": buf}
+                     "T": _frames_of(audio), "buf": buf}
     if buf is not None:  # its face is complete already: kept under this sid too, like a made one,
         # off the request thread so a replay still answers at once (review rv_face2)
         threading.Thread(target=keep_replay, args=(sid, key, list(buf.chunks)), daemon=True,
@@ -250,6 +278,61 @@ def new_session(ctx, audio_url, image_url):
     for old in list(SESSIONS)[:-KEEP_SESSIONS]:
         SESSIONS.pop(old, None)
     return SESSIONS[sid]
+
+
+def _close(sess):
+    """Close an open reply (the caller holds its cv): no more speech comes; its memo key is named
+    over the whole reply, so a complete stream of it is remembered like any other."""
+    sess["closed"] = True
+    sess["memo"] = _memo_key(sess["image"], sess["audio"])
+    sess["cv"].notify_all()
+
+
+def append_audio(sid, audio_url, final=False):
+    """The next sentence of an open reply (``audio_url`` None: no speech, only ``final``).
+
+    Returns {sid, frames, fps, closed}, or None when there is no such open reply: an unknown sid,
+    one already closed, or one whose viewers left (a barge-in) -- the caller drops the rest of the
+    reply's face quietly.  A reply past MAX_SESSION_S is cut there and closed."""
+    sess = SESSIONS.get(sid or "")
+    if sess is None or not sess.get("open"):
+        return None
+    audio = load_audio(_local_path(audio_url)) if audio_url else None
+    with sess["cv"]:
+        buf = sess.get("buf")
+        if sess["closed"] or (buf is not None and buf.cancel.is_set()):
+            return None
+        if audio is not None and len(audio):
+            joined = np.concatenate([sess["audio"], audio])
+            sess["audio"] = joined[:MAX_SESSION_S * SR]
+            if len(joined) > MAX_SESSION_S * SR:
+                final = True
+        sess["T"] = _frames_of(sess["audio"])
+        sess["heard_at"] = time.monotonic()
+        if final:
+            _close(sess)
+        sess["cv"].notify_all()
+        return {"sid": sess["sid"], "frames": sess["T"], "fps": FPS, "closed": sess["closed"]}
+
+
+def wait_for_audio(sess, buf, need):
+    """The generation's wait for an open reply's speech (lowvram.session.stream_blocks ``grow``):
+    (audio, T) once its audio covers frame ``need`` or it is closed; None when its viewers left.
+    A reply that gets neither speech nor its close for OPEN_REPLY_IDLE_S is closed here."""
+    with sess["cv"]:
+        while True:
+            if buf.cancel.is_set():
+                return None
+            if sess["closed"] or len(sess["audio"]) >= need * SPF:
+                return sess["audio"], sess["T"]
+            if time.monotonic() - sess["heard_at"] > OPEN_REPLY_IDLE_S:
+                sys.stderr.write(f"[live] {sess['sid']}: no more speech for {OPEN_REPLY_IDLE_S:.0f} s; "
+                                 f"closed at frame {sess['T']}" + chr(10))
+                _close(sess)
+                continue
+            sess["cv"].wait(timeout=0.1)  # a cancel is an Event, not this cv: looked at each turn
+
+
 CRLF = bytes([13, 10])
 
 
@@ -296,7 +379,12 @@ def generate(ctx, buf, session, t_req, sess=None):
         STATE.update(running=True, blocks=[], started=time.time(), ttff_ms=None, total_frames=T,
                      t0=time.perf_counter())
         demo = sess is None  # only the demo burns its timing line into the picture
-        _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo)
+        # A reply still being spoken: its next sentences are waited for, in this one generation.
+        grown = ({"grow": lambda need: wait_for_audio(sess, buf, need)}
+                 if sess is not None and sess.get("open") else {})
+        _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, **grown)
+        if sess is not None:
+            T = sess["T"]  # an open reply's whole length, once closed
         if (sess is not None and buf.complete and not buf.cancel.is_set()
                 and STATE.get("frames_sent", 0) >= T):
             remember_stream(sess.get("memo"), buf.chunks)
@@ -314,10 +402,20 @@ def generate(ctx, buf, session, t_req, sess=None):
         GPU_RUN.release()
 
 
-def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo):
+def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, grow=None):
     """Encode on a thread of its own while the GPU makes the next block; stop when the viewers
-    leave or the encoder dies."""
+    leave or the encoder dies.  ``grow``: the reply is still being spoken (wait_for_audio); its
+    audio grows as its sentences come, and the encoder muxes each block's speech from it."""
     work = queue.Queue()
+    src = {"audio": audio}
+    if grow is not None:
+        def _grow(need, _wait=grow):
+            got = _wait(need)
+            if got is not None:
+                src["audio"] = got[0]
+                STATE["total_frames"] = got[1]
+            return got
+        grow = _grow
 
     def encoder():
         """H.264/AAC encoding and muxing on a CPU thread of its own, overlapping the GPU work of the
@@ -347,7 +445,7 @@ def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T,
                         if STATE["ttff_ms"] is None:  # first video bytes handed to the viewers
                             STATE["ttff_ms"] = (time.perf_counter() - t_req) * 1e3
                             sys.stderr.write(f"[live] s{session} time to first frame {STATE['ttff_ms']:.0f} ms" + chr(10))
-                a = audio[blk["t"] * SPF: blk["t_end"] * SPF].astype(np.float32)
+                a = src["audio"][blk["t"] * SPF: blk["t_end"] * SPF].astype(np.float32)
                 a = np.pad(a, (0, (blk["t_end"] - blk["t"]) * SPF - len(a)))
                 af = av.AudioFrame.from_ndarray(a.reshape(1, -1), format="flt", layout="mono")
                 af.sample_rate, af.pts, af.time_base = SR, a_pts, Fraction(1, SR)
@@ -371,7 +469,7 @@ def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T,
     enc.start()
     STATE["frames_sent"] = 0
     blocks = stream_blocks(ctx["eng"], audio, user_audio, user_frame, T, pace=ctx["pace"] and demo,
-                           audio_window=50, guard=True, seed=ctx["seed"])
+                           audio_window=50, guard=True, seed=ctx["seed"], grow=grow)
     try:
         for blk in blocks:
             frames = blk.pop("frames")
@@ -488,10 +586,12 @@ def make_handler(ctx):
                 gm = [x["gpu_ms"] for x in steady]
                 el = time.perf_counter() - STATE.get("t0", time.perf_counter())
                 sent = STATE.get("frames_sent", 0)
+                # generation time only: an open reply's wait for its next sentence is not the GPU
+                clock = [x.get("gen_s", x["wall_s"]) for x in b]
                 return self._json({"session": STATE["session"], "running": STATE["running"], "blocks": len(b),
                                    "ttff_ms": STATE.get("ttff_ms"), "total_frames": STATE.get("total_frames"),
                                    "frames_sent": sent, "elapsed_s": el,
-                                   "rate_fps": (b[-1]["t_end"] - b[-6]["t_end"]) / max(1e-3, b[-1]["wall_s"] - b[-6]["wall_s"]) if len(b) > 6 else None,
+                                   "rate_fps": (b[-1]["t_end"] - b[-6]["t_end"]) / max(1e-3, clock[-1] - clock[-6]) if len(b) > 6 else None,
                                    "gpu_ms_p50": float(np.median(gm)) if gm else None,
                                    "blocks_over_400ms": int(sum(g > 400 for g in gm)),
                                    "latency_ms_last": b[-1]["latency_ms"] if b else None,
@@ -513,7 +613,12 @@ def make_handler(ctx):
         def do_POST(self):
             if not self._host_ok():
                 return
-            if self.path.split("?")[0] != "/session":
+            parts = self.path.split("?")[0].strip("/").split("/")
+            if parts == ["session"]:
+                appended = None
+            elif len(parts) == 3 and parts[0] == "session" and parts[2] == "audio":
+                appended = parts[1]  # the next sentence of an open reply
+            else:
                 return self.send_error(404)
             if not self._json_request():
                 return
@@ -522,7 +627,13 @@ def make_handler(ctx):
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 req = json.loads(self.rfile.read(n) or b"{}")
-                sess = new_session(ctx, req.get("audio_url"), req.get("image_url"))
+                if appended is not None:
+                    out = append_audio(appended, req.get("audio_url"), final=bool(req.get("final")))
+                    if out is None:  # unknown, closed or abandoned: the rest of its face is dropped
+                        return self._json({"error": "no open reply with that sid"}, 404)
+                    return self._json(out)
+                sess = new_session(ctx, req.get("audio_url"), req.get("image_url"),
+                                   open_reply=bool(req.get("open")))
                 return self._json({"sid": sess["sid"], "stream": f"/live.mp4?sid={sess['sid']}",
                                    "frames": sess["T"], "fps": FPS})
             except Exception as e:
