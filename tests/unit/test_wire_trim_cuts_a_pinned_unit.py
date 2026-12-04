@@ -5,7 +5,7 @@ and its results together.  Together they pinned the whole unit -- the
 assistant message carrying the tool_calls and every sibling result -- while
 the cut pass shrank only the protected messages and the newest one.  The
 pinned mass could be neither dropped nor cut.  Review of be96f2510
-(hartos-5e scratchpad be_probe.py), real _trim_to_budget at per_slot 12288,
+(hartos-5e scratchpad be_probe.py), real ContextFit.trim_to_budget at per_slot 12288,
 budget 7424:
 
   * [sys, task, call with 40k-char arguments, result, verdict]:
@@ -30,7 +30,7 @@ _PER_SLOT = 12288
 
 def _trim(msgs, monkeypatch, max_tokens=2048):
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: _PER_SLOT)
-    out, _, _, _, est_after, budget = lol._trim_to_budget(
+    out, _, _, _, est_after, budget = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': msgs, 'max_tokens': max_tokens})
     return out['messages'], est_after, budget
 
@@ -142,7 +142,7 @@ def test_quote_dense_arguments_are_cut_to_fit(monkeypatch):
 
 def test_a_call_whose_arguments_fit_their_share_is_left_as_written(
         monkeypatch):
-    """The pre-check in _truncate_tool_call_arguments: of two parallel calls,
+    """The pre-check in ContextFit._truncate_tool_call_arguments: of two parallel calls,
     only the one over its share is cut; the other keeps its arguments
     byte-identical, not wrapped in trimmed_arguments."""
     sys_m = {'role': 'system', 'content': 'sys ' * 500}

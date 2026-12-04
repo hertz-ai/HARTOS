@@ -18,10 +18,8 @@ Models downloaded lazily on first use to ~/.hevolve/models/stt/
 100% local, zero cloud costs — Nunba is forever free.
 """
 
-import array
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -31,8 +29,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-import wave
-from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -641,265 +637,21 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-# ── Anti-hallucination gate: "did a human actually speak, or is this noise?" ──
-# faster-whisper's vad_filter strips silent AUDIO regions before decoding, but a
-# short noise/music burst that VAD mis-reads as speech still decodes to a
-# hallucinated phrase (the classic "さて、さて、もみ" / "Thank you for watching" on
-# near-silence — submitted as a chat message, it makes the model reply in the
-# hallucinated language).  The reliable post-decode signals are the per-segment
-# no_speech_prob (P[this window is non-speech]) and avg_logprob (token
-# confidence).  These are Whisper's OWN thresholds, so the gate matches the
-# model's internal silence definition rather than inventing new numbers.
-NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
-AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
-# How sure the model itself must be that a window it was asked about, where
-# the VAD heard no speech, holds speech (_faster_whisper_transcribe, a closed
-# utterance only).  Measured 2026-11-29 on the installed build's model (small,
-# int8, CPU, this module's decode) over the 20 room clips and Windows' 70
-# system sounds (D:/claude_scratch/66e67cad/build16_1129/stt_no_precheck.json):
-# of the two words the VAD refused, "dog" came back "Dog." at no_speech_prob
-# 0.121 and "mama" came back "Amen." at 0.133 (misheard: the line cannot
-# tell a right word from a wrong one), and the two texts the model wrote
-# for alarms ("You") at 0.546 and 0.592.  A measured bound, picked on those clips, not one derived from the
-# model; it is re-measured on audio it was not picked on before it ships.
-NO_SPEECH_PROB_SURE = 0.3
+def _segments_text(texts) -> str:
+    """The text of the segments the model returned, joined: the one join the
+    faster-whisper and openai-whisper paths share.
 
-
-def _filter_speech_text(segments, no_speech_max: float = NO_SPEECH_PROB_MAX) -> str:
-    """Join only the segments that are real speech; drop silence/noise.
-
-    ``segments`` is an iterable of ``(text, no_speech_prob, avg_logprob)``.
-    Single source for the anti-hallucination gate shared by the faster-whisper
-    and openai-whisper (legacy) transcribe paths — no parallel filter.  A
-    segment is kept only when BOTH signals look like speech; a missing signal
-    (None) is treated as speech so we never over-drop when a backend doesn't
-    report it.  ``no_speech_max`` is NO_SPEECH_PROB_SURE where the VAD heard
-    no speech in the window and the model alone is asked.
-    """
-    kept = []
-    for text, no_speech_prob, avg_logprob in segments:
-        if _segment_is_speech(no_speech_prob, avg_logprob, no_speech_max):
-            kept.append((text or '').strip())
-    return " ".join(t for t in kept if t).strip()
-
-
-def _segment_is_speech(no_speech_prob, avg_logprob,
-                       no_speech_max: float = NO_SPEECH_PROB_MAX) -> bool:
-    """The model's own line for one segment: the one test _filter_speech_text
-    keeps text by and the pause is timed by, so a segment the filter drops
-    can never count as the last word said."""
-    nsp = no_speech_prob if no_speech_prob is not None else 0.0
-    alp = avg_logprob if avg_logprob is not None else 0.0
-    return nsp <= no_speech_max and alp >= AVG_LOGPROB_MIN
-
-
-# Whisper tokens per second of speech, measured 2026-11-27 on the installed
-# faster-whisper small (CPU int8, this module's own decode settings) over
-# synthetic Tamil, English and Tamil-then-English clips at a normal and a
-# fast speaking rate (D:/claude_scratch/66e67cad/stt_lang_agnostic/measure/
-# results.json): Tamil emitted at most 18.6 tokens per second of speech
-# after the VAD (median 12.5), English 6.1, the mixed clips 7.7.  A decode
-# may emit twice the fastest, so a fast Tamil speaker is never cut, while a
-# decode that loops on noise (11-27 12:52-12:53: 21 and 27 s per window,
-# holding every window behind it) stops after a few seconds' worth.
-_DECODE_TOKENS_PER_SPEECH_SECOND = 2 * 18.6
-# What the library does with max_new_tokens, measured 2026-11-28 by rv_fwd on
-# ctranslate2 4.7.1 and 4.9.1 (15 of 15 cut windows on each, and every capped
-# attempt of a 65 s clip: 221 at max_length 443, 107 at 214): a window
-# stopped by the bound emits floor((max_new_tokens + prompt) / 2) tokens,
-# prompt being start-of-transcript, language and task.  So the figure passed
-# is not the figure emitted.  _decode_token_bound asks for the max_new_tokens
-# whose real cap is the tokens wanted, and _decode_emit_cap is that real cap,
-# the one a cut is recognised by.
-_DECODE_PROMPT_TOKENS = 3
-# Whisper decodes at most 448 positions per window and its prompt
-# (start-of-transcript, language, task) takes the first few.
-_DECODE_TOKENS_MAX = 440
-# The shortest word still needs a few tokens, timestamps around it included.
-_DECODE_TOKENS_MIN = 8
-# The VAD-cannot-run warning has been logged in this process.
-_vad_failure_warned = False
-
-
-def _decode_emit_cap(max_new_tokens: int) -> int:
-    """The tokens a window really emits when ``max_new_tokens`` stops it."""
-    return (int(max_new_tokens) + _DECODE_PROMPT_TOKENS) // 2
-
-
-def _decode_token_bound(speech_seconds: float) -> int:
-    """The max_new_tokens for a decode of ``speech_seconds`` of speech: the
-    value whose real cap (_decode_emit_cap) is the tokens that much speech
-    may emit, inside what one Whisper window holds."""
-    wanted = max(_DECODE_TOKENS_MIN,
-                 math.ceil(speech_seconds * _DECODE_TOKENS_PER_SPEECH_SECOND))
-    return int(min(_DECODE_TOKENS_MAX, 2 * wanted - _DECODE_PROMPT_TOKENS))
-
-
-# Windows this process has seen cut at their token bound (decode_cuts()).
-_decode_cut_windows = 0
-
-
-def decode_cuts() -> int:
-    """How many decode windows were cut at their token bound since start."""
-    return _decode_cut_windows
-
-
-# What the speech model reads in one go: Whisper's own window, at the rate
-# _speech_in decodes to.  Not a limit of ours.
-_DECODE_WINDOW_SAMPLES = 30 * 16000
-
-
-def _fits_one_decode_window(audio) -> bool:
-    """Is ``audio`` (16 kHz mono, as _speech_in returns it) no longer than
-    the one window the speech model reads at a time?  Longer audio holds
-    whole windows that may be silent, and a silent window is where Whisper
-    invents text, so it keeps the VAD's cut.  Audio whose length cannot be
-    read keeps the cut too."""
-    try:
-        return len(audio) <= _DECODE_WINDOW_SAMPLES
-    except TypeError:
-        return False
-
-
-#: What the VAD last said, (audio path, seconds of speech): the decode asks
-#: it (_faster_whisper_transcribe) and the post-filter reads the same answer
-#: for the same clip instead of running the VAD a second time (_no_speech_in).
-#: One tuple, replaced whole and read once, so a reader never pairs one
-#: clip's path with another's seconds.
-_vad_said = (None, None)
-
-
-def _no_speech_in(audio_path) -> bool:
-    """True when the clip holds no speech, by the VAD's word (_speech_in:
-    the bundled Silero model).  The post-filter's guard against text an
-    engine invents from an empty room (_transcribe_impl).
-
-    It was a loudness line: peak RMS under 400 called the clip silent
-    (_audio_is_silent).  Speech is judged by models, not by loudness (owner,
-    2026-11-26), and the line cut real words: "ball" said at RMS about 297
-    came back '' (review of Nunba 713d4658, rv_stt1, C2), with ordinary
-    room clips only 11-13 dB above it.  The loudness reading is kept for
-    the one install that has no VAD to ask (no faster_whisper: sherpa-onnx
-    or openai-whisper alone), where the choice is that or no guard.  Fails
-    open like the line it replaces: a clip the VAD cannot read is not
-    called empty."""
-    said_of, seconds = _vad_said
-    if said_of == audio_path and seconds is not None:
-        return seconds <= 0
-    try:
-        return _speech_in(audio_path)[1] <= 0
-    except ImportError:
-        return _audio_is_silent(audio_path)
-    except Exception:
-        return False
-
-
-def _speech_in(audio_path):
-    """(audio, seconds of speech) for ``audio_path``: the clip as 16 kHz mono
-    float, and how much of it the bundled Silero VAD hears as speech.  It is
-    faster-whisper's own get_speech_timestamps with its default options, the
-    VAD transcribe runs itself (vad_filter), asked once before any decode.
-    Raises when the audio or the VAD cannot be read."""
-    from faster_whisper.audio import decode_audio
-    from faster_whisper.vad import get_speech_timestamps
-    global _vad_heard_with
-    audio = decode_audio(audio_path, sampling_rate=16000)
-    chunks, heard_with = get_speech_timestamps(audio), None
-    if not chunks:
-        # Nothing at the VAD's start threshold.  Before the window is called
-        # empty (an interim or a long window is then refused; a closed
-        # utterance of one window goes to the model alone), the VAD is asked
-        # once more at its own lower threshold (_second_look): quiet or flat
-        # speech sits between the two.
-        heard_with = _second_look()
-        chunks = get_speech_timestamps(audio, heard_with)
-    _vad_heard_with = heard_with if chunks else None
-    return audio, sum(c['end'] - c['start'] for c in chunks) / 16000.0
-
-
-#: The VAD options the last _speech_in heard its speech with: None at the
-#: first look (the library's defaults), the second look's options where only
-#: that heard it.  The decode of audio longer than one window keeps the
-#: library's own cut (vad_filter) and must cut with the same options, or it
-#: finds nothing in audio the pre-check let through (review of c9cce48b4,
-#: rv_stt3, F3: one model pass for an empty answer).
-_vad_heard_with = None
-
-
-#: Silero's own gap between the probability at which speech STARTS and the
-#: one at which it ENDS: faster_whisper.vad uses ``threshold - 0.15`` for
-#: ``neg_threshold`` when none is given.  It is that library's number, not a
-#: tuning of ours; the second look reads VadOptions' own value where set.
-_VAD_END_GAP = 0.15
-
-
-def _second_look():
-    """VadOptions for the second look of the speech pre-check: speech may
-    START at the probability the VAD itself treats as "still speech" (its
-    lower, ending threshold).
-
-    Why: a window the VAD hears no speech in is refused (a live interim, or
-    audio longer than one window) or put to the model alone under the sure
-    line (a closed utterance, _faster_whisper_transcribe).  At the start
-    threshold alone it refused real speech.
-    Measured 2026-11-29 on the 20 room clips (build #14, the app at 31 of
-    48 words): five clips came back empty, 13 of the 17 wrong words.  Their
-    highest VAD probability was 0.25-0.50, under the 0.5 start threshold; an
-    empty room peaks at 0.07.  With the second look three of the five are
-    heard (2.1-2.8 s of speech each: "apple", "I want the red ball." twice),
-    which the model alone transcribes right.  Two ("dog", "mama", peak 0.25)
-    are still not heard by the VAD.  As closed utterances they go to the
-    model alone: "dog" comes back "Dog." (no speech 0.121, right), "mama"
-    comes back "Amen." (0.133, wrong, where it was empty before).
-
-    The cost, measured the same day on Windows' 70 system sounds (decoded
-    on the CPU, int8): 19 reach the model where 8 did, so 11 more decodes of
-    sounds that are not speech.  Behind the segment gate the model wrote
-    text for one of the 11 (a ringtone: "Let me know what you think in the
-    comments down below and I'll see you in the next one."); for the other
-    ten, and for the 8 that already passed, nothing or text the gate drops.
-    Silence is refused as before and costs no decode.
-
-    Who catches that sentence, and who does not.  On the ALWAYS-ON mic a
-    final reaches /chat marked open_mic, and there the turn's model judges
-    it before the agent replies (integrations/audio/addressee).  The
-    judge's own question, put to the local model with that sentence and
-    three other texts Whisper invents ("Thank you for watching!", "I'll
-    see you in the next video.", "You"), called all of them room talk,
-    with and without an open question (8 of 8), while "Apple." under "Can
-    you say apple?" and "Nunba, can you hear me?" were taken as said to
-    the agent.
-
-    That judge does NOT stand in front of everything a decode reaches
-    (review of c9cce48b4, rv_stt3, F2).  These are older than the second
-    look; it raises how often non-speech gets to them (8 -> 19 of 70
-    sounds reach the model):
-      * a mic the person clicked on, or the native mic: its finals carry
-        no open_mic mark and are sent as the person's own words;
-      * the voice window: every desktop-mic final is kept two minutes
-        (_hear_voice) and read into the agent's next prompt;
-      * the learner (_maybe_ingest_audio_sensor): the sound is paired
-        with the invented words as if they were said;
-      * call streams (_maybe_enqueue_call_segment): no judge;
-      * a question the agent has open, when the judge cannot say (a busy
-        one-slot model): the words are answered as the reply, so in a
-        drill a chime's invented sentence can be taken for the child's
-        answer (addressee.decide_open_mic_turn);
-      * uploads: the phone route, Nunba's /voice/transcribe and its audio
-        watchers, channel voice notes, the shell's voice route.
-    The post-filter also keeps sherpa-onnx text on a second-look window,
-    and sherpa has no no_speech gate of its own (F4).
-
-    Speech is judged by the model and the context, not by a line of ours
-    (owner 2026-11-26), and a modality is not filtered ahead of that
-    judgment (owner 2026-11-29): this moves the refusal to where the VAD
-    itself stops calling it speech."""
-    from faster_whisper.vad import VadOptions
-    first = VadOptions()
-    lower = getattr(first, 'neg_threshold', None)
-    if lower is None:
-        lower = first.threshold - _VAD_END_GAP
-    return VadOptions(threshold=lower)
+    Whisper's own decision is the one kept.  It already drops a segment whose
+    no_speech probability is over 0.6 while its average log probability is
+    not over -1.0 (faster-whisper 1.2.1, transcribe.py:1215-1226; openai-whisper
+    the same, both at those defaults).  A line of ours dropped a segment when
+    EITHER held, so all it added was the loss of words Whisper kept with
+    confidence: live on build #20 an interim showed "Mama" and its final
+    (no_speech 0.75, log probability -0.3) went out empty.  Owner 11-29: "our
+    filtering must never lose a word the ASR model would get"; 11-30: "remove
+    all the frigging hand crafted filters".  On an open mic, what decides a
+    word is speech is the speaker-turns labels (_HeardSpeech)."""
+    return " ".join(t.strip() for t in texts if t and t.strip()).strip()
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
@@ -913,10 +665,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     ``closed`` is truthy for a finished utterance and False for a live
     interim; the stream and the upload route pass how it ended ('pause',
-    'client', 'flush', 'upload') so the log can count each kind.  A closed
-    utterance the VAD hears no speech in is still put to the model, and a
-    segment is kept only when the model is sure it is speech
-    (NO_SPEECH_PROB_SURE).
+    'client', 'flush', 'upload').  A stream final (STREAM_FINAL_KINDS) is
+    answered with the words the model kept and their times (KEPT_WORDS).
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -928,11 +678,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     if _whisper_load_breaker is not None and _whisper_load_breaker.is_open():
         return None
 
-    # Anti-hallucination params (fixes the "1.5% 1.5% 1.5%…" repetition
-    # loop on silence/non-speech, reported 2026-06-12):
-    #   - vad_filter=True → Silero VAD strips non-speech BEFORE decoding,
-    #     so a silent/noise window transcribes to '' instead of a
-    #     hallucinated repeated token. This is the #1 fix.
+    # Decode params:
+    #   - vad_filter=False → nothing strips audio before the model; the
+    #     model decides what is speech (tests/unit/test_the_model_decides_
+    #     what_is_speech.py).
     #   - condition_on_previous_text=False → don't feed the model its own
     #     prior output back; that feedback is what makes whisper get stuck
     #     repeating a token in an autoregressive loop.
@@ -958,12 +707,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # inside one window is an open defect of the model, not fixed here.
         kwargs["multilingual"] = True
 
-    # No speech, no decode (D22): the VAD runs first.  A window it hears no
-    # speech in is answered '' at once: no model load, no decode, and no
-    # language guessed from room noise (11-27: 'ko', 'nn', 'jw', 'ml' at
-    # 0.16-0.47 on noise, each followed by a long decode).  A window with
-    # speech is decoded with a bound that grows with its speech seconds.
-    # A VAD that cannot run leaves the decode as it was.
     # No rule stands between the audio and the model (owner 2026-11-30:
     # "remove all the frigging hand crafted filters which fails").  Until
     # then Silero ran before the decode and again inside it (vad_filter),
@@ -972,54 +715,51 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # day it heard no speech in 2 of 20 real room clips at full loudness
     # and 6 of 20 at a tenth ("Hello! Can you hear me?" among them); live,
     # 31 of 34 such utterances kept nothing.  The model hears every window
-    # whole and its own filter (_filter_speech_text, the library's
-    # defaults) says what is speech.
+    # whole and its own decision says what is speech (_segments_text).
     source = audio_path
 
-    # The words of the segments the model kept, with their times: the stream
-    # cuts a 60 s buffer in the longest quiet between them (KEPT_WORDS).
+    # The words of the segments the model returned, with their times: a
+    # stream final's (KEPT_WORDS).
     kept_words = []
 
     def _decode(model):
         segments, info = model.transcribe(source, **kwargs)
-        # Tokens each window emitted (faster-whisper stamps every segment
-        # with its window's seek and its tokens); the bound is per window.
-        emitted = {}
         last_word_end = [None]
         kept_words.clear()
 
         def _counted():
             for seg in segments:
-                seek = getattr(seg, 'seek', 0)
-                emitted[seek] = emitted.get(seek, 0) + len(
-                    getattr(seg, 'tokens', None) or ())
                 words = getattr(seg, 'words', None) or ()
                 end = words[-1].end if words else getattr(seg, 'end', None)
-                nsp = getattr(seg, 'no_speech_prob', None)
-                alp = getattr(seg, 'avg_logprob', None)
-                # Only a segment the model's filter keeps is a word said: a
-                # dropped "Thank you." after a kept "hello" read 0.5 s of
-                # quiet where there were 5.0 (review rv_36c0, F5).
-                kept = bool((seg.text or '').strip()) and _segment_is_speech(nsp, alp)
+                # Every segment with text is a word said: the pause is timed
+                # from the last one, as the text keeps it.
+                kept = bool((seg.text or '').strip())
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
+                    # C13: Whisper's own signals for each word, which the
+                    # decode used to throw away: the word's probability and
+                    # its segment's no-speech probability and log probability.
+                    # Speech or not is judged by them (speech_confidence);
+                    # without all three the row carries the times only.
+                    seg_signals = (getattr(seg, 'no_speech_prob', None),
+                                   getattr(seg, 'avg_logprob', None))
                     for w in words:
                         w_start, w_end = getattr(w, 'start', None), getattr(w, 'end', None)
                         if w_start is not None and w_end is not None:
-                            kept_words.append([round(float(w_start), 2),
-                                               round(float(w_end), 2),
-                                               getattr(w, 'word', '') or ''])
-                yield (seg.text, nsp, alp)
+                            row = [round(float(w_start), 2), round(float(w_end), 2),
+                                   getattr(w, 'word', '') or '']
+                            signals = (getattr(w, 'probability', None),) + seg_signals
+                            if all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                   for v in signals):
+                                row += [round(float(v), 4) for v in signals]
+                            kept_words.append(row)
+                yield seg.text
 
-        # Speech-only join: drop silence/noise hallucinations via the shared
-        # no_speech_prob/avg_logprob gate (vad_filter alone still lets a short
-        # noise burst decode to a hallucinated phrase).  Consumed HERE: the
-        # encode runs while the segments iterate.
-        text = _filter_speech_text(_counted())
+        # Consumed HERE: the encode runs while the segments iterate.
+        text = _segments_text(_counted())
         return text, info, (last_word_end[0] if text else None)
 
-    started = time.monotonic()
     try:
         text, info, word_end = _decode_on_faster_whisper(
             model_size or faster_whisper_model_size(), _decode)
@@ -1031,25 +771,21 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     _record_whisper_success()
     out = {
         "text": text,
-        # Nothing survived the speech gate → the window was noise/silence.
-        # Report 'unknown', not the language Whisper hallucinated from the
-        # noise (fixes wrong-language replies to non-speech audio).
+        # The model kept no words: report 'unknown', not the language it
+        # detected in a window with nothing said.
         "language": (info.language if (text and info.language) else "unknown"),
     }
     quiet = _quiet_after_last_word(word_end, getattr(info, 'duration', None))
     if quiet is not None:
         out[QUIET_AFTER_WORDS] = quiet
-    # The stream's ceiling final only (rv_85b8 N2): every other caller, the
-    # agents' whisper tool among them, hands the whole answer on.
-    if text and kept_words and closed == 'flush':
+    # A stream final only: the ceiling cuts in the longest quiet between them,
+    # and every final keeps the words its speech labels call speech
+    # (_emit_final).  Every other caller, the agents' whisper tool among them,
+    # hands the whole answer on, so it gets none (rv_85b8 N2).
+    if text and kept_words and closed in STREAM_FINAL_KINDS:
         out[KEPT_WORDS] = list(kept_words)
     return json.dumps(out)
 
-
-#: The mark _faster_whisper_transcribe puts on text the model was sure of in
-#: a window the VAD heard no speech in.  Only that decode sets it, and
-#: _transcribe_impl removes it before any caller sees the result.
-_MODEL_HEARD_SPEECH = 'model_heard_speech'
 
 #: Seconds of the decoded audio that came after the model's last kept word.
 #: The stream ends an utterance on it (STREAM_PAUSE_SECONDS): the pause is
@@ -1059,13 +795,21 @@ _MODEL_HEARD_SPEECH = 'model_heard_speech'
 QUIET_AFTER_WORDS = 'quiet_after_words_s'
 
 
-#: The words the model kept, as [start_s, end_s, word], in the decode's answer
-#: (worker JSON only, never sent to a page).  The stream cuts a buffer that
+#: The words the model kept, as [start_s, end_s, word, probability,
+#: no_speech_prob, avg_logprob] (the last three, Whisper's own signals, only
+#: when the engine gives all of them; C13), in the decode's answer (worker
+#: JSON only, never sent to a page).  Every reader reads fields 0-2 alone but
+#: speech_confidence.  The stream cuts a buffer that
 #: reached its 60 s ceiling in the longest quiet between them
 #: (_cut_at_longest_quiet), so the ceiling never splits a word or a sentence
 #: the pause would have ended (owner 2026-11-30: "we have auto pause based on
-#: pause duration").
+#: pause duration"); and a final keeps the ones its speech labels call speech
+#: (_HeardSpeech), judging the ones they leave undecided (_speech_or_not).
 KEPT_WORDS = 'kept_words'
+#: How a stream's utterance ended, as the stream names its finals: the page
+#: ended it, its pause ended it, or its 60 s ceiling did.  Only these finals
+#: are answered with KEPT_WORDS.
+STREAM_FINAL_KINDS = ('client', 'pause', 'flush')
 
 
 def _cut_at_longest_quiet(words, duration_s, not_before_s=0.0):
@@ -1416,15 +1160,12 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if language:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        # Same speech-only gate as the faster-whisper path (shared helper).
-        # openai-whisper exposes per-segment no_speech_prob/avg_logprob in
-        # result['segments']; if segments are absent, fall back to raw text.
+        # The segments the model returned, joined as the faster-whisper path
+        # joins them (its own no-speech decision already applied); with no
+        # segments, its raw text.
         segs = result.get("segments") or []
         if segs:
-            text = _filter_speech_text(
-                (s.get("text", ""), s.get("no_speech_prob"), s.get("avg_logprob"))
-                for s in segs
-            )
+            text = _segments_text(s.get("text", "") for s in segs)
         else:
             text = (result.get("text") or "").strip()
         return json.dumps({
@@ -1468,46 +1209,56 @@ def populate_stt_catalog(catalog) -> int:
     single source of truth for model names, VRAM requirements, and tier gates.
     Replaces the hardcoded VRAM thresholds in select_whisper_model().
 
-    Returns number of new entries added.
+    Returns number of new entries added.  A row already in the catalog (a
+    saved one) is updated to these definitions, as the LLM seed does
+    (ModelCatalog._populate_llm_models), so a corrected ranking reaches an
+    install that saved the old one; what the owner set (enabled, pinned,
+    auto_load, idle_timeout_s) and what the machine knows (downloaded,
+    loaded, the measured residency) stay as they are.
     """
     from integrations.service_tools.model_catalog import ModelEntry, ModelType
 
-    # (id, name, vram_gb, ram_gb, disk_gb, quality, speed, tags, min_tier)
+    # The ranking is select_best's: quality * 100 + priority (+200 on the GPU,
+    # +50 on disk).  Every row is at the default priority 50 but the approved
+    # size.  Whisper small int8_float16 is the 12-01 pipeline ablation's pick
+    # (codemix_1201/pipeline_ablation.py, owner's "best combination"): 44/48
+    # words at normal pitch and 24/48 at child pitch in 288 MiB, 0.15 s an
+    # utterance, where medium int8 heard 44/33 in 960 MiB at 0.28 s.  At 50
+    # medium (87 + 50) beat it (80 + 50) wherever it fit, so build #20 decoded
+    # with medium.  65 puts small above every bigger faster-whisper row by more
+    # than its quality gap: 145 over medium's 137 and large's 144.
+    # (id, name, vram_gb, ram_gb, disk_gb, quality, speed, tags, min_tier, priority)
     models = [
         # faster-whisper (primary engine, CTranslate2 INT8)
         ('stt-faster-whisper-tiny',   'Whisper Tiny (faster-whisper)',   0.0, 0.3, 0.15,
-         0.60, 0.98, ['multilingual', 'cpu-friendly', 'faster-whisper'], 'lite'),
+         0.60, 0.98, ['multilingual', 'cpu-friendly', 'faster-whisper'], 'lite', 50),
         ('stt-faster-whisper-base',   'Whisper Base (faster-whisper)',   0.2, 0.5, 0.30,
-         0.72, 0.95, ['multilingual', 'cpu-friendly', 'faster-whisper'], 'lite'),
+         0.72, 0.95, ['multilingual', 'cpu-friendly', 'faster-whisper'], 'lite', 50),
         ('stt-faster-whisper-small',  'Whisper Small (faster-whisper)',  0.5, 1.0, 0.46,
-         0.80, 0.85, ['multilingual', 'faster-whisper'], 'lite'),
+         0.80, 0.85, ['multilingual', 'faster-whisper'], 'lite', 65),
         ('stt-faster-whisper-medium', 'Whisper Medium (faster-whisper)', 1.5, 2.0, 1.50,
-         0.87, 0.72, ['multilingual', 'faster-whisper'], 'standard'),
+         0.87, 0.72, ['multilingual', 'faster-whisper'], 'standard', 50),
         ('stt-faster-whisper-large',  'Whisper Large v3 (faster-whisper)', 3.0, 4.0, 3.10,
-         0.94, 0.55, ['multilingual', 'faster-whisper'], 'full'),
+         0.94, 0.55, ['multilingual', 'faster-whisper'], 'full', 50),
         # sherpa-onnx (lightweight ONNX, no PyTorch)
         ('stt-sherpa-moonshine-tiny', 'Moonshine Tiny (sherpa-onnx, EN)', 0.0, 0.2, 0.08,
-         0.62, 0.99, ['english-only', 'onnx', 'sherpa-onnx', 'cpu-friendly'], 'lite'),
+         0.62, 0.99, ['english-only', 'onnx', 'sherpa-onnx', 'cpu-friendly'], 'lite', 50),
         ('stt-sherpa-moonshine-base', 'Moonshine Base (sherpa-onnx, EN)', 0.0, 0.3, 0.15,
-         0.68, 0.96, ['english-only', 'onnx', 'sherpa-onnx', 'cpu-friendly'], 'lite'),
+         0.68, 0.96, ['english-only', 'onnx', 'sherpa-onnx', 'cpu-friendly'], 'lite', 50),
         ('stt-sherpa-whisper-tiny',   'Whisper Tiny (sherpa-onnx)',      0.0, 0.3, 0.15,
-         0.61, 0.97, ['multilingual', 'onnx', 'sherpa-onnx', 'cpu-friendly'], 'lite'),
+         0.61, 0.97, ['multilingual', 'onnx', 'sherpa-onnx', 'cpu-friendly'], 'lite', 50),
         ('stt-sherpa-whisper-base',   'Whisper Base (sherpa-onnx)',      0.0, 0.4, 0.30,
-         0.72, 0.92, ['multilingual', 'onnx', 'sherpa-onnx'], 'lite'),
+         0.72, 0.92, ['multilingual', 'onnx', 'sherpa-onnx'], 'lite', 50),
         ('stt-sherpa-whisper-small',  'Whisper Small (sherpa-onnx)',     0.0, 0.7, 0.46,
-         0.79, 0.80, ['multilingual', 'onnx', 'sherpa-onnx'], 'lite'),
+         0.79, 0.80, ['multilingual', 'onnx', 'sherpa-onnx'], 'lite', 50),
         ('stt-sherpa-whisper-medium', 'Whisper Medium (sherpa-onnx)',    0.0, 1.5, 1.50,
-         0.86, 0.65, ['multilingual', 'onnx', 'sherpa-onnx'], 'standard'),
+         0.86, 0.65, ['multilingual', 'onnx', 'sherpa-onnx'], 'standard', 50),
     ]
 
     added = 0
-    for (mid, name, vram, ram, disk, quality, speed, tags, min_tier) in models:
-        # Claiming skip -- see populate_tts_catalog for why `get` is not
-        # enough: an entry no populator claims is swept as stale.
-        if catalog.already_registered(mid):
-            continue
-        entry = ModelEntry(
-            id=mid, name=name, model_type=ModelType.STT,
+    for (mid, name, vram, ram, disk, quality, speed, tags, min_tier, priority) in models:
+        definition = dict(
+            name=name, model_type=ModelType.STT,
             source='github' if 'sherpa' in mid else 'huggingface',
             vram_gb=vram, ram_gb=ram, disk_gb=disk,
             min_capability_tier=min_tier,
@@ -1522,17 +1273,21 @@ def populate_stt_catalog(catalog) -> int:
             # still works (load() bypasses matches_compute).
             supports_cpu=not ('faster-whisper' in tags and vram >= 1.0),
             supports_cpu_offload=False,
-            idle_timeout_s=300,
             capabilities={
                 'realtime': True,
                 'diarization': False,
                 'multilingual': ('multilingual' in tags),
             },
-            quality_score=quality, speed_score=speed,
+            quality_score=quality, speed_score=speed, priority=priority,
             languages=['multilingual'] if 'multilingual' in tags else ['en'],
             tags=tags,
         )
-        catalog.register(entry, persist=False)
+        # A saved row is brought up to this definition and claimed for this
+        # populate run, the way the LLM seed's rows are (update_seeded): this
+        # install's rows were all priority 50, so build #20 decoded with medium.
+        if catalog.update_seeded(mid, **definition):
+            continue
+        catalog.register(ModelEntry(id=mid, idle_timeout_s=300, **definition), persist=False)
         added += 1
     return added
 
@@ -1857,8 +1612,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
     ``model_size`` is the faster-whisper size the parent decided for this
     worker (see ``_stt_call``); the other engines pick their own.
 
-    Returns JSON string with 'text' and 'language' keys.  Callers should go
-    through _transcribe_impl, which post-filters this result.
+    Returns JSON string with 'text' and 'language' keys.  Callers go
+    through _transcribe_impl, which hands this result on as it is.
     """
     # 1. Try faster-whisper (preferred — CTranslate2, 4x faster, multilingual)
     try:
@@ -1945,15 +1700,29 @@ def _run_engine_chain(audio_path: str, language: str = None,
     return json.dumps({"error": "No STT engine available (install faster-whisper)"})
 
 
-# Who spoke when (integrations/audio/speaker_turns.py) is NOT asked here.
-# HARTOS 36c049749 asked it about every window before the decode and skipped
-# the decode when it answered "nobody".  Review rv_36c0 (30 Nov 2026), then
-# reproduced: a word that starts at the first sample of a window is missed
-# (10 of 36 cases; every case is found with 0.1 s of audio in front of it),
-# so that skip dropped a child's word said as the mic opened; and asking
-# about the whole window on every call cost 0.4 s at 6 s of audio and 4 s at
-# 20 s.  It comes back fed one stream per microphone, so the model always
-# has what came before, and as a label for the agent, never as a drop.
+# Who spoke when (integrations/audio/speaker_turns.py) is NOT asked here: a
+# window handed to the decode is decoded.  HARTOS 36c049749 asked it about
+# every window before the decode and skipped the decode when it answered
+# "nobody"; a word that starts at the first sample of a window was missed (10
+# of 36 cases, review rv_36c0, 30 Nov 2026), and asking about the whole
+# window cost 0.4 s at 6 s of audio and 4 s at 20 s.
+#
+# On an open mic its labels now decide what is kept, earlier, in the stream
+# handler (_SpeechLabels).  Owner 2026-12-01, on 60 s of room sound decoded as
+# 'jw': "we added NeMo for exactly this and benchmarked".  Fresh 4 s windows
+# stepping 1 s answer the first-sample miss: every second is labelled in 4
+# windows and 3 of them have audio in front of it.  Measured 12-01 on a 699 s
+# real-room timeline (window_bench.py): child 20/20, soft 20/20,
+# slow+fan+quiet 48/48 found; 2.9 s of 396 s of room called speech; 0.34
+# CPU-seconds per audio second on one thread.  The stream's first second has
+# no window with audio in front of it, and it is judged like any other (C2).
+# What is measured about it: with the union reading, speech running past the
+# stream's first second is labelled after 1 s in 55 of 55 clips longer than
+# 1 s (the default reading missed 5; n1_bench 12-02, which skips clips of 1 s
+# or less and does not score the first second).  A word wholly inside the
+# first second was measured once: on installed build #24 (12-04 03:24Z, real
+# time, the S_edge probe, ablation_1203/runs/sedge_1204) a child's "ball" at
+# sample 0 was labelled (final start=0.00 end=2.30 judged=yes voices=1).
 
 
 def _transcribe_impl(audio_path: str, language: str = None,
@@ -1962,34 +1731,19 @@ def _transcribe_impl(audio_path: str, language: str = None,
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
-    The ONE place every engine's result is post-filtered.  Both callers reach
+    The one place every engine's result leaves through.  Both callers reach
     STT through here (`whisper_transcribe` for files, `_transcribe_buffer` for
-    the realtime stream that feeds the composer), so the annotation gate covers
-    the whole surface and an engine added to the ladder later cannot skip it —
-    unlike the per-segment gate, which `_sherpa_transcribe` has never applied.
+    the realtime stream that feeds the composer); engine selection stays in
+    `_run_engine_chain`.
 
     Returns JSON string with 'text' and 'language' keys.
     """
-    raw = _run_engine_chain(audio_path, language, model_size, closed=closed)
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-    if 'text' not in payload:
-        return raw                       # {"error": ...} — pass through verbatim
-    # Text the model was sure of in a window the VAD heard no speech in
-    # (_faster_whisper_transcribe, closed utterances only).  The mark is
-    # read here and never leaves: the VAD's word does not drop it again.
-    model_heard = bool(payload.pop(_MODEL_HEARD_SPEECH, False))
-    if model_heard:
-        raw = json.dumps(payload)
-
     # Nothing drops or rewrites the model's text after the decode (owner
     # 2026-11-30: "ingest each seperated source so that the agent decides
     # what to respond to").  Until then an "energy gate" emptied it when a
     # voice detector had heard no speech, and a text rule emptied lines that
     # were only a sound tag such as "(applause)".
-    return raw
+    return _run_engine_chain(audio_path, language, model_size, closed=closed)
 
 
 # The faster-whisper size the live worker was spawned for.  Decided by
@@ -1999,6 +1753,31 @@ def _transcribe_impl(audio_path: str, language: str = None,
 # worker between sizes (each flip is a reload; a size never fetched is a
 # download inside the request window, #677).
 _stt_worker_size: Optional[str] = None
+
+
+def _stt_placement(vram_key: str) -> Optional[str]:
+    """Where the next STT worker starts: the one placement ladder's answer for a live stream
+    (vram_manager.suggest_offload_mode, asked as the speech labeller asks it,
+    speaker_turns._ask_the_ladder).  'gpu' when the card's free VRAM covers this size's need,
+    else 'cpu' at the same size, which is where every box without NVIDIA already decodes.  A
+    'cpu_only' answer (the CPU is measured below real time for it) starts on the CPU too, so
+    speech input is never switched off (rv_ladder F1; whether it should be is the owner's call).
+
+    The worker's run_mode is its own contract (gpu_worker): off the GPU it books no VRAM, stops
+    no other worker, and its child sees no CUDA, so the model loads on the CPU.  Build #20
+    (12-02): with run_mode left unset, a refused booking still started Whisper on a full card;
+    it hung 180 s twice and every open mic behind it got nothing.  None (the start as before)
+    only when the ladder cannot be asked."""
+    try:
+        from .vram_manager import vram_manager
+        mode = vram_manager.suggest_offload_mode(vram_key, need='live')
+    except Exception:
+        logger.warning("STT: the placement ladder could not be asked for %s; the worker "
+                       "starts as before", vram_key, exc_info=True)
+        return None
+    logger.info("STT: the worker starts on %s (%s; the ladder said %s)",
+                'the GPU' if mode == 'gpu' else 'the CPU', vram_key, mode)
+    return 'gpu' if mode == 'gpu' else 'cpu'
 
 
 def _stt_call(req: dict) -> dict:
@@ -2022,9 +1801,14 @@ def _stt_call(req: dict) -> dict:
     """
     global _stt_worker_size, _stt_worker_cannot_start
     if _stt_worker_cannot_start is None:
-        if not _stt_tool.is_alive() or _stt_worker_size is None:
+        # One reading of the worker's life decides both the size and the place, so a worker
+        # that dies between two readings is never sized for one life and placed for another.
+        alive = _stt_tool.is_alive()
+        if not alive or _stt_worker_size is None:
             _stt_worker_size = faster_whisper_model_size()
             _stt_tool.vram_budget = _vram_key_for_size(_stt_worker_size)
+        if not alive:
+            _stt_tool.run_mode = _stt_placement(_stt_tool.vram_budget)
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
@@ -2242,18 +2026,19 @@ def unload_whisper():
 
 
 # ═══════════════════════════════════════════════════════════════
-# Streaming STT WebSocket Server (faster-whisper with VAD)
+# Streaming STT WebSocket Server (faster-whisper)
 #
-# Pattern: same as diarization_server.py — standalone asyncio WebSocket
-# server started as a daemon thread by DiarizationService-style manager.
+# Pattern: a standalone asyncio WebSocket server started in a daemon thread.
 #
 # Protocol:
 #   Client → Server: binary PCM16 audio chunks (16kHz mono) OR
 #                     binary WebM/Opus blobs (auto-detected, converted via ffmpeg)
-#   Server → Client: JSON {"text": "...", "language": "en", "is_final": true/false}
+#   Server → Client: JSON {"text": "...", "language": "en", "is_final": true/false},
+#                     and {"flushed": true} after the final(s) of each
+#                     {"control": "final"} the client sends
 #
-# The server accumulates audio in a per-connection buffer. When VAD detects
-# a speech pause (or buffer exceeds 30s), it transcribes the buffer with
+# The server accumulates audio in a per-connection buffer. When the model's
+# words stop (or the buffer reaches its ceiling), it transcribes the buffer with
 # faster-whisper and sends back the result. Partial results are sent
 # every 2s of accumulated audio for low-latency interim display.
 # ═══════════════════════════════════════════════════════════════
@@ -2274,7 +2059,7 @@ STREAM_CHUNK_SECONDS = 1
 # pause shd decide them".
 STREAM_PAUSE_SECONDS = 1.0
 STREAM_CHUNK_BYTES = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE * STREAM_CHANNELS * STREAM_CHUNK_SECONDS
-# Max buffer before forced transcription (30s)
+# Max buffer before forced transcription (60 s)
 # Owner 2026-11-30: "or 60 seconds fixed interval" when no pause ends it (30 until then).
 STREAM_MAX_BUFFER_BYTES = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE * STREAM_CHANNELS * 60
 # Realtime guard: interim results re-decode only the most-recent N seconds of
@@ -2292,270 +2077,11 @@ STREAM_INTERIM_WINDOW_BYTES = (
 # When a stream ends, its last interim/final may still be decoding; the
 # handler waits this long for it (the worker's own bound is 180 s).
 STREAM_DRAIN_TIMEOUT_S = 30
-
-# ── Server-side VAD pause-finalization (#131) ────────────────────────
-# The streaming server finalizes on three signals: an explicit client
-# {control:final}, a 30s max-buffer flush, OR — added here — a detected
-# end-of-utterance silence.  The first relied entirely on the client being
-# smart enough to send {control:final}; a raw-PCM feeder (or a client that
-# never signals end-of-speech) would otherwise only ever finalize on the 30s
-# overflow.  Energy-based silence detection lets a client that never sends
-# {control:final} still finalize on time, without changing the client-driven
-# path (both still fire).
-STREAM_VAD_RMS_THRESHOLD = 400      # PCM16 RMS below this == silence (speech ~1-5k)
-STREAM_VAD_SILENCE_MS = 800         # trailing silence after speech that ends an utterance
-# Require this much speech first (ignore leading silence).  One page frame
-# (4096 samples, 256 ms) is a word: a child's "yes" or one syllable of a drill
-# often fits in it, and at 300 it was forgotten like a click and waited for
-# the 30 s flush (rv_1c17 on 1c1792a2f).
-STREAM_VAD_MIN_SPEECH_MS = 250
-# The pause gate hears the room (owner 2026-11-24: "it shd be adaptive based
-# on voice activity and energy").  Speech is sound this many times louder than
-# the room's own noise floor, and never quieter than STREAM_VAD_RMS_THRESHOLD:
-# that one line is also what _audio_is_silent calls silence (one definition;
-# it is what stopped Whisper inventing sentences from 0-173 RMS noise on
-# 2026-08-17).  A fixed 400 never saw a pause in a room whose fan sits above
-# 400, so every utterance there waited for the 30 s flush.
-STREAM_VAD_SPEECH_OVER_FLOOR = 1.4  # speech at 1.5x the room is heard
-STREAM_VAD_WARMUP_MS = 1000         # the room is heard this long before any decision
-# ...and longer, up to this, while every chunk heard is at or above the
-# silence line: a first second that is all speech would otherwise become the
-# floor, so "hello" said as the mic opens was never speech (rv_1c17).  The
-# first chunk under the silence line (STREAM_VAD_RMS_THRESHOLD) ends the
-# warm-up; a room at or above that line (a fan, or a room at 450) ends it
-# here, so speech at mic-open there gets its final when the warm-up ends,
-# not at its own pause (rv_987c).
-STREAM_VAD_WARMUP_MAX_MS = 5000
-STREAM_VAD_FLOOR_RISE_MS = 4000     # on chunks that are not speech the floor may at most double this often
-STREAM_VAD_ROOM_WINDOW_MS = 20000   # a room louder than the floor for this long becomes the floor
-STREAM_VAD_NEAR_FLOOR = 1.2         # only audio this close to the floor is quiet enough to drop
-# Cap the per-chunk RMS sum to a bounded tail so the GIL-held Python loop on
-# the async STT handler doesn't scale with chunk size (~100ms @ 16kHz).
-STREAM_RMS_MAX_SAMPLES = int(os.environ.get('HEVOLVE_STT_RMS_MAX_SAMPLES', '1600'))
-
-
-def _pcm_rms(pcm: bytes) -> float:
-    """Root-mean-square amplitude of PCM16LE mono ``pcm`` (0.0 == digital silence).
-
-    Pure + stdlib-only (``array``) so ``_StreamVadGate`` stays unit-testable
-    without numpy / faster-whisper loaded.  Single source for "how loud is this
-    chunk" — the handler calls this, not its own inline RMS.
-    """
-    n = len(pcm) - (len(pcm) % 2)
-    if n <= 0:
-        return 0.0
-    samples = array.array('h')
-    samples.frombytes(pcm[:n])
-    if not samples:
-        return 0.0
-    # Bound the GIL-held sum to a recent tail — end-of-utterance VAD only needs
-    # recent energy, and an unbounded per-chunk loop on the async handler would
-    # grow with chunk size.
-    if len(samples) > STREAM_RMS_MAX_SAMPLES:
-        samples = samples[-STREAM_RMS_MAX_SAMPLES:]
-    acc = 0
-    for s in samples:
-        acc += s * s
-    return math.sqrt(acc / len(samples))
-
-
-def _pcm_peak_rms(pcm: bytes, window_samples: int = STREAM_RMS_MAX_SAMPLES) -> float:
-    """Highest windowed RMS across ``pcm`` — "was there speech ANYWHERE?".
-
-    The whole-file counterpart to _pcm_rms, which answers a different question
-    and must not be used here: _pcm_rms reads only the trailing
-    STREAM_RMS_MAX_SAMPLES (~100ms), because end-of-utterance VAD only cares
-    about recent energy.  On a file, that would score speech ending in a quiet
-    tail as silence.
-
-    A single RMS over the whole file is also wrong: 2s of speech inside 30s of
-    silence averages below the threshold, so a real utterance would be dropped.
-    Peak-over-windows has neither failure — it asks whether ANY window carried
-    speech energy.
-
-    Same units and threshold as _pcm_rms (PCM16LE mono, compare against
-    STREAM_VAD_RMS_THRESHOLD), so there is one definition of "how loud is
-    silence" in this module.
-    """
-    n = len(pcm) - (len(pcm) % 2)
-    if n <= 0:
-        return 0.0
-    samples = array.array('h')
-    samples.frombytes(pcm[:n])
-    if not samples:
-        return 0.0
-    win = max(1, int(window_samples))
-    peak = 0.0
-    for start in range(0, len(samples), win):
-        chunk = samples[start:start + win]
-        if not chunk:
-            break
-        acc = 0
-        for s in chunk:
-            acc += s * s
-        rms = math.sqrt(acc / len(chunk))
-        if rms > peak:
-            peak = rms
-    return peak
-
-
-def _audio_is_silent(audio_path: str) -> bool:
-    """True when ``audio_path`` carries no speech-level energy in any window.
-
-    Whisper invents fluent, grammatical sentences from silence and scores them
-    as confident speech, so neither existing gate catches them:
-    _filter_speech_text keys on no_speech_prob / avg_logprob, and
-    _drop_non_speech_text keys on annotation shape (brackets, music notes).
-    Live 2026-08-17 conv 730fa326 answered four such phantom utterances on a
-    voice turn; the inputs measured 0-86 RMS against a threshold of 400.
-
-    FAILS OPEN.  Only WAV is decoded here (stdlib ``wave``); whisper_transcribe
-    also accepts WebM/MP3, and calling an undecodable container "silent" would
-    swallow real speech.  Anything unreadable returns False so the transcript
-    survives.  The realtime path already converts container chunks to PCM16
-    via ffmpeg (_container_to_pcm) and wraps them in WAV, and the file path
-    writes WAV temp files, so the common cases are covered.
-    """
-    try:
-        with wave.open(audio_path, 'rb') as w:
-            if w.getsampwidth() != 2:
-                return False          # not PCM16 — _pcm_peak_rms assumes it
-            channels = w.getnchannels() or 1
-            pcm = w.readframes(w.getnframes())
-    except Exception:
-        return False
-    if not pcm:
-        return False
-    if channels > 1:
-        # Take one channel; interleaved frames are channel-major per sample.
-        samples = array.array('h')
-        samples.frombytes(pcm[:len(pcm) - (len(pcm) % 2)])
-        pcm = samples[::channels].tobytes()
-    return _pcm_peak_rms(pcm) < STREAM_VAD_RMS_THRESHOLD
-
-
-class _StreamVadGate:
-    """Energy-based end-of-utterance detector for the streaming STT server.
-
-    Pure decision logic (no I/O, no model) so it is unit-testable in isolation:
-    feed each chunk's RMS energy + duration; ``update`` returns True exactly
-    once per utterance — when enough speech has been seen AND a trailing
-    silence gap then exceeds the threshold.  Fires once, then re-arms on the
-    next speech (auto-reset), so continued silence does not re-fire.
-
-    What counts as speech follows the room.  For its first
-    STREAM_VAD_WARMUP_MS the gate only listens: the floor is the quietest
-    chunk heard, and those chunks are then judged against the line that floor
-    sets (so a stream that opens on a fan never finalizes the fan).  While
-    every chunk so far is at or above the silence line it listens on, up to
-    STREAM_VAD_WARMUP_MAX_MS, so speech from the moment the mic opens is
-    judged against the quiet after it, not taken for the room.  After
-    that the floor drops at once to any quieter chunk and rises, at most 2x
-    per STREAM_VAD_FLOOR_RISE_MS, only on chunks that are not speech, so
-    speech never lifts the line over itself; a room that stays louder than
-    the floor for STREAM_VAD_ROOM_WINDOW_MS (a fan switched on) becomes the
-    floor.  Speech is STREAM_VAD_SPEECH_OVER_FLOOR times the floor and never
-    under ``rms_threshold``, the line _audio_is_silent also uses.
-    """
-
-    def __init__(self, rms_threshold: float = STREAM_VAD_RMS_THRESHOLD,
-                 silence_ms: float = STREAM_VAD_SILENCE_MS,
-                 min_speech_ms: float = STREAM_VAD_MIN_SPEECH_MS):
-        self.rms_threshold = rms_threshold
-        self.silence_ms = silence_ms
-        self.min_speech_ms = min_speech_ms
-        self._speech_ms = 0.0
-        self._silence_ms = 0.0
-        self._floor = None
-        self._heard_ms = 0.0
-        # (rms, ms) heard while the room is learned, judged when the warm-up
-        # ends; None once it has.
-        self._warmup = []
-        self._room = deque()        # (rms, ms) of the last STREAM_VAD_ROOM_WINDOW_MS
-        self._room_ms = 0.0
-
-    def speech_line(self) -> float:
-        """The RMS at or above which a chunk is speech in this room now."""
-        if self._floor is None:
-            return self.rms_threshold
-        return max(self.rms_threshold, self._floor * STREAM_VAD_SPEECH_OVER_FLOOR)
-
-    @property
-    def floor(self) -> Optional[float]:
-        """The room's floor now (None before the first chunk)."""
-        return self._floor
-
-    def near_floor(self, rms: float, floor: Optional[float] = None) -> bool:
-        """Quiet enough to be the room itself: nothing here is speech by any
-        line this module uses, so it may be dropped while nobody speaks.
-        ``floor`` is the room's floor to judge by; left out, the floor now."""
-        if floor is None:
-            floor = self._floor if self._floor is not None else 0.0
-        return rms < max(self.rms_threshold, floor * STREAM_VAD_NEAR_FLOOR)
-
-    @property
-    def heard_speech(self) -> bool:
-        """Speech has been heard since the last final."""
-        return self._speech_ms > 0
-
-    def update(self, rms: float, chunk_ms: float) -> bool:
-        """Feed one audio chunk. Returns True iff this chunk completes an
-        end-of-utterance pause (speech seen, then silence ≥ threshold)."""
-        self._heard_ms += chunk_ms
-        self._room.append((rms, chunk_ms))
-        self._room_ms += chunk_ms
-        while self._room and self._room_ms - self._room[0][1] >= STREAM_VAD_ROOM_WINDOW_MS:
-            self._room_ms -= self._room.popleft()[1]
-        if self._warmup is not None:
-            self._floor = rms if self._floor is None else min(self._floor, rms)
-            self._warmup.append((rms, chunk_ms))
-            if self._heard_ms < STREAM_VAD_WARMUP_MS:
-                return False
-            if (self._floor >= self.rms_threshold
-                    and self._heard_ms < STREAM_VAD_WARMUP_MAX_MS):
-                return False   # all loud so far: wait for a quieter chunk
-            # The room is heard: judge what came in meanwhile by its line.
-            # Ended by the chunk that reaches the warm-up, whatever its size
-            # (the page sends 256 ms frames, which never land on 1000 ms).
-            line, fired = self.speech_line(), False
-            heard, self._warmup = self._warmup, None
-            for r, ms in heard:
-                fired = self._account(r >= line, ms) or fired
-            return fired
-        is_speech = rms >= self.speech_line()
-        if rms < self._floor:
-            self._floor = rms
-        elif not is_speech:
-            self._floor = min(self._floor * 2 ** (chunk_ms / STREAM_VAD_FLOOR_RISE_MS), rms)
-        if self._room_ms >= STREAM_VAD_ROOM_WINDOW_MS - chunk_ms:
-            self._floor = max(self._floor, min(r for r, _ in self._room))
-        return self._account(is_speech, chunk_ms)
-
-    def _account(self, is_speech: bool, chunk_ms: float) -> bool:
-        """Speech/silence bookkeeping for one judged chunk."""
-        if is_speech:
-            self._speech_ms += chunk_ms
-            self._silence_ms = 0.0
-            return False
-        # Silence only counts after speech, so leading silence never
-        # finalizes an empty buffer.  Speech too short to be an utterance (a
-        # click) is forgotten after the same pause, instead of holding the
-        # stream in "speech heard" until the 30 s flush.
-        if self._speech_ms <= 0:
-            return False
-        self._silence_ms += chunk_ms
-        if self._silence_ms >= self.silence_ms:
-            fired = self._speech_ms >= self.min_speech_ms
-            self.reset()  # one final per utterance; next speech re-arms
-            return fired
-        return False
-
-    def reset(self):
-        """Forget the utterance (what the room sounds like is kept)."""
-        self._speech_ms = 0.0
-        self._silence_ms = 0.0
-        if self._warmup is not None:
-            self._warmup = []
+# An open mic's speech labels are counted per this much audio: the resolution
+# the label rules were replayed at on the 699 s real-room timeline
+# (replay_bench.py 12-01: 0 s of labelled speech cut, the closest cut 2.31 s
+# before a clip's first label).
+STREAM_LABEL_BIN_SECONDS = 0.05
 
 
 def _transcribe_final(audio_buffer, language=None, kind='final'):
@@ -2580,15 +2106,30 @@ def _carry_in_front(buf, carried: bytes) -> None:
     buf.carried_bytes = len(carried)
 
 
+def _cut_head(buf, nbytes: int) -> None:
+    """Take ``nbytes`` off the front of ``buf``, in the same object, so
+    whoever holds it keeps it; audio carried in front of it
+    (_carry_in_front) is less by what went."""
+    rest = buf.getvalue()[nbytes:]
+    buf.seek(0)
+    buf.truncate(0)
+    buf.write(rest)
+    carried = getattr(buf, 'carried_bytes', 0)
+    if carried:
+        buf.carried_bytes = max(0, carried - nbytes)
+
+
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
-                      kind: str = 'final', carry_into=None) -> bool:
+                      kind: str = 'final', carry_into=None, heard=None,
+                      end: Optional[int] = None, lane=None, tail=None,
+                      closed=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
-    Single source for finalization, shared by the {control:final}, 30s
-    max-buffer flush, and VAD pause-finalize paths so all three behave
+    Single source for finalization, shared by the {control:final}, 60 s
+    max-buffer flush, and pause-finalize paths so all three behave
     identically (no parallel finalization logic — #131 Gate-2/4).  Returns
-    whether a non-empty transcription was sent.  Caller resets the buffer +
-    VAD gate (those are caller-local).
+    whether a non-empty transcription was sent.  Caller resets the buffer
+    (it is caller-local).
 
     The learner's read of the utterance's PCM (``pcm``, handed to
     _maybe_ingest_audio_sensor below) comes BEFORE the transcribe:
@@ -2602,17 +2143,87 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     called the ingest directly with audio and stayed green.  Guarded by
     test_whisper_stream_call_id.FinalizeFeedsTheLearnerTheUtteranceTest,
     which pins the learner's bytes equal to the WAV the STT worker read.
+
+    ``heard``: an open mic's speech labels for this final, snapshotted when
+    it closed (_HeardSpeech), and ``end``: where its audio ends in the
+    connection, in bytes.  The final keeps the words they place in labelled
+    speech, drops those in audio they settled silent, and has the words
+    they leave undecided (near speech, or not yet settled) judged by
+    speech_confidence (C13, _speech_or_not); after the send the camera may
+    teach it about those (_taught_by_sight).  Its start is taken here, after
+    the finals before it are done, since a ceiling final may have carried
+    audio in front of it.
+    Its voice is heard by the labelled speech in it (_HeardSpeech.speech_of,
+    C8): the voiceprint never takes the room around the speech, and the
+    phones still hear all of it.  A final with labelled speech that Whisper
+    wrote no words for is heard too (voiceprint keeps it for a stream with
+    an agent).
+
+    ``lane``: that open mic's _SpeechLabels, given with ``heard``.  For a
+    mic final (design_1201 speaker_turns_live.md):
+      * No hint goes to the decode (rv_1ab3 F1: a chat hint rewrote one-word
+        answers, "ball" as "No. All.", and wrote the agent's own line in as
+        the person's words).  Nor do a speech agent's lesson words (C12,
+        removed by the owner 12-04 on rv_c12's measurement: 13 of 18 near
+        words right unhinted, 10 of 18 hinted, "bowl" heard as "ball").
+        The phones are never hinted: they hear the audio alone.
+      * S4: after the ONE decode, when a label window over the utterance
+        heard two or more voices (_HeardSpeech.two_voices), the final waits
+        for who spoke when in it (_SpeechLabels.diarize, at most
+        DIARIZE_TIMEOUT_S); a one-voice final goes out at once.  With two or
+        more voices ONE final carries the words grouped by voice, the
+        voices in the order they first spoke (_grouped_final).  Each
+        voice's own audio is heard for the voice window, and the phones a
+        speech agent wants are worked out per voice there.  No answer, or
+        one voice: today's final.
+
+    ``tail``: the label window over this final's end (_SpeechLabels.tail,
+    C1 plan 12-03), asked as it closed so it labels while the decode runs;
+    None when the labels were not acting then (off, lapsed, or a label
+    running past its step).  Its answer is in ``heard`` before the keep rule
+    and two_voices read it, so the final is judged up to its last sample.
+    The keep rule still drops a word only where ``needed`` windows answered:
+    the tail is one more answer, never a verdict on its own (hevolve-66e6
+    12-03).  A final whose window did not answer goes as today.
+
+    ``closed``: (time.monotonic(), the connection bytes received) when the
+    final closed, so its connection seconds map to the camera's frame times
+    (C11, identity design 12-03).  After an open mic's final is sent, when
+    its labels heard one voice and no persona profile named that voice, the
+    voice goes once, off the final's path, to ResonanceIdentifier
+    .bind_by_sight with the time of its longest labelled span: a camera frame
+    from that span may bind the first voice of one of the agent's personas
+    (owner 12-03: "leverage vision service for first voice signature
+    acquisition").  One at a time per stream, never a loop; the stream's end
+    waits for it as it waits for who spoke when (_SpeechLabels.close).
+
+    Every final logs one line of counts and tags, never its words (ablation
+    plan 12-03, 2.1): its start and end in connection seconds, its kind,
+    words decoded and sent, whether the label window over its end answered
+    before the send (tail=yes|no; a sent final with no answer ends "no tail
+    label"), its voices and their tags, the hint (none is applied), the
+    decode's ms, and the ms from the decode to the send (the tail, who
+    spoke when and each voice's hearing), and (C13) how many words the
+    labels left undecided, how many of those speech_confidence dropped
+    (judged_out), and its state (confidence=none|learning|ready).  tail=yes is not a verdict on
+    every word: the keep rule drops a word only where ``needed`` windows
+    answered, so the newest 1 to 1.5 s still goes out unjudged
+    (hevolve-66e6 12-03; rv_9403 F1).
     """
     import asyncio
     import functools
     loop = asyncio.get_running_loop()
     pcm = audio_buffer.getvalue()
+    bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
+    start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
+    decode_from = time.perf_counter()
     text, lang, kept = await loop.run_in_executor(None, functools.partial(
         _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
+    decoded_at = time.perf_counter()
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
     # heard, never where the bytes ran out: the words and audio before the
@@ -2621,8 +2232,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # and everything below hears only this final's own audio, so each byte
     # is heard once (hartos-91; rv_36c0 F1).  A final with no words before
     # the cut goes on the way any final with no words does.
+    words = kept
     if kind == 'flush' and carry_into is not None and text:
-        bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
         seconds = len(pcm) / bytes_per_s
         carried_before = getattr(audio_buffer, 'carried_bytes', 0) / bytes_per_s
         cut = (_cut_at_longest_quiet(kept, seconds, not_before_s=carried_before)
@@ -2635,13 +2246,81 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             if 0 < carry_from < len(pcm):
                 _carry_in_front(carry_into, pcm[carry_from:])
                 pcm = pcm[:carry_from]
-                text = ''.join(w[2] for w in kept[:cut[1]]).strip()
+                words = kept[:cut[1]]
+                text = ''.join(w[2] for w in words).strip()
                 logger.info("STT final (flush): cut in the longest quiet at "
                             "%.2f s; %d word(s) sent, %.1f s carried to the "
                             "next utterance", cut[0], cut[1], seconds - cut[0])
+    # C1: the label window over this final's end has been labelling while it
+    # decoded; the final waits for its answer (owner 12-03: NeMo is faster
+    # than real time), at most DIARIZE_TIMEOUT_S from the close.  A final
+    # with no words never waits past its decode.  A mic stop's final waits
+    # like any other (C2b, rv_a255 F1): the page closes the socket on the
+    # {"flushed": true} sent after it (Nunba e6c363a6), not on a timer.
+    judged = False
+    if tail is not None:
+        if not tail.done() and not text:
+            tail.set_result(None)
+        judged = bool(await tail)
+    decoded = len(words) if words else len(text.split())
+    # An open mic's final keeps the words its speech labels place in labelled
+    # speech (_HeardSpeech; owner 11-30, "keep only the spkdn") and drops the
+    # ones in audio they settled silent; the words they leave undecided are
+    # judged by cross-modal confidence learned on this device (C13,
+    # _speech_or_not, on a thread).  A final with no labels, or no word
+    # times, is sent as the model wrote it.
+    undecided, judged_out = [], 0
+    if heard is not None and words and text and start_s is not None:
+        said, undecided, judged_out = await loop.run_in_executor(
+            None, _speech_or_not, heard, start_s, words)
+        if len(said) < len(words):
+            text = ''.join(w[2] for w in said).strip()
+            words = said
+    # C8: the labelled speech in this final, which its voice is heard by (the
+    # phones still hear all of it).  None for a final with no labels, which
+    # is heard whole as before.
+    voiced = (heard.speech_of(start_s, pcm)
+              if heard is not None and start_s is not None else None)
+    # C8b: labelled speech under voiceprint's MIN_SECONDS (a one-word answer,
+    # "Ball!") gives CAM++ too little to take a voiceprint from, so the final
+    # is heard whole, as before C8 and as a final with no labels.  A final
+    # with no labelled speech at all (b'') still gets none.
+    from integrations.audio.voiceprint import MIN_SECONDS
+    if voiced and len(voiced) < MIN_SECONDS * STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE:
+        voiced = None
+    sent =len(words) if words and text else len(text.split())
+    tags, out_at = [], None
     if text:
+        # S4: who spoke when, before the send, only when a label window over
+        # this utterance heard two or more voices (rv_1ab3 F2); a one-voice
+        # final goes out at once, its audio kept as the next request's
+        # history.  Each voice's audio is heard (its voiceprint letter names
+        # it, its phones are worked out for a speech agent), and the one
+        # final carries every word by voice.
+        shown, each_heard = text, False
+        if lane is not None and user_id and not call_id and words:
+            asked = lane.diarize(pcm, ask=heard.two_voices(
+                start_s, start_s + len(pcm) / bytes_per_s) if start_s is not None else False)
+            turns = None
+            if asked is not None:
+                answer, offset_s = asked
+                turns = await answer
+            sources = _sources_of(turns, offset_s, pcm, words) if turns else None
+            if sources:
+                named = []
+                for audio, said in sources:
+                    told = await loop.run_in_executor(
+                        None, _hear_voice, user_id, audio,
+                        ''.join(str(w[2]) for w in said).strip())
+                    named.append((told, said))
+                    tag = (told or {}).get('voice') or '?'
+                    if said and tag not in tags:
+                        tags.append(tag)
+                each_heard = True
+                shown = _grouped_final(named) or text
+        out_at = time.perf_counter()
         await websocket.send(json.dumps({
-            'text': text, 'language': lang, 'is_final': True,
+            'text': shown, 'language': lang, 'is_final': True,
         }))
         _maybe_enqueue_call_segment(call_id, user_id, text, lang, True)
         # Feed this finalized mic segment to HevolveAI's world model for
@@ -2667,16 +2346,42 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # core.resonance_identifier; a hint for the agent's turn, never a
         # gate).  The phone's transcribe route already does this; the desktop
         # mic's stream never did, so nothing it heard reached the window.  A
-        # call's speakers are told apart by the diarization sidecar instead.
-        if user_id and not call_id:
-            loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
-    elif pcm and user_id and not call_id and _phones_wanted(user_id):
+        # call stream is not heard here.  An open mic's final with two or
+        # more voices was heard voice by voice above (S4); with one voice or
+        # no answer it is heard whole, as before, and the stream waits for
+        # that line so its end does not cut it off.
+        if user_id and not call_id and not each_heard:
+            if lane is not None:
+                told = await loop.run_in_executor(None, functools.partial(
+                    _hear_voice, user_id, pcm, text, voiced=voiced))
+                tags = [(told or {}).get('voice') or '?']
+                # C11: a voice no persona profile named, alone in its labels,
+                # may be bound by sight; bind_by_sight decides the rest (the
+                # agent, its personas, the camera, a frame in the span).
+                end_s = start_s + len(pcm) / bytes_per_s if start_s is not None else None
+                if (told and not told.get('persona') and voiced and closed is not None
+                        and not heard.two_voices(start_s, end_s)
+                        and (lane.sight is None or lane.sight.done())):
+                    s, e = max(heard.spans_in(start_s, end_s), key=lambda span: span[1] - span[0])
+                    back = closed[1] / bytes_per_s
+                    lane.sight = loop.run_in_executor(
+                        None, _bind_by_sight, user_id, voiced,
+                        closed[0] - (back - s), closed[0] - (back - e))
+            else:
+                loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+    elif pcm and user_id and not call_id and (voiced or _phones_wanted(user_id)):
         # A finished utterance Whisper wrote no words for still goes to the
         # phonetic model while the person's agent works on speech: a soft or
         # short child sound reaches the agent as sounds, on a line with no
-        # words (design asr_nothing_missed v3, B1).  Nothing is sent to the
-        # page; voiceprint.hear keeps the line only when there are sounds.
-        loop.run_in_executor(None, _hear_voice, user_id, pcm, '')
+        # words (design asr_nothing_missed v3, B1).  It is also heard when its
+        # labels place speech in it, from that speech (C8): voiceprint grows
+        # the voice's profile from it for a stream with an agent, words or
+        # not (owner 11-30).  Nothing is sent to the page; voiceprint.hear
+        # keeps the line only when there are sounds.  A final with no labels
+        # is heard as before.
+        hear = (_hear_voice if voiced is None
+                else functools.partial(_hear_voice, voiced=voiced))
+        loop.run_in_executor(None, hear, user_id, pcm, '')
         if notice:
             await websocket.send(json.dumps({'notice': notice}))
     elif notice:
@@ -2684,6 +2389,34 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # voice model is still downloading).  Its own message, never a
         # transcript, so no page takes it for speech.
         await websocket.send(json.dumps({'notice': notice}))
+    # C13: the camera, where an agent already has it on, teaches speech or
+    # not about the words NeMo left undecided, kept or dropped: after the
+    # send, off the final's path, as the stream's one camera question in
+    # flight (lane.sight, shared with C11's binding), never a wait.
+    from integrations.audio import speech_confidence
+    confidence = speech_confidence.state()
+    if (undecided and lane is not None and closed is not None and user_id and not call_id
+            and start_s is not None and confidence != 'none'
+            and (lane.sight is None or lane.sight.done())):
+        signals = [speech_confidence.signals(w) for w in undecided]
+        if any(x is not None for x in signals):
+            back = closed[1] / bytes_per_s
+            s = start_s + min(w[0] for w in undecided)
+            e = start_s + max(w[1] for w in undecided)
+            lane.sight = loop.run_in_executor(
+                None, _taught_by_sight, user_id, signals,
+                closed[0] - (back - s), closed[0] - (back - e))
+    # One line per final, counts and tags only, never its words (C1).
+    logger.info(
+        "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
+        "hint=no decode_ms=%d diarize_wait_ms=%d undecided=%d judged_out=%d "
+        "confidence=%s%s", kind,
+        '-' if start_s is None else '%.2f' % start_s,
+        '-' if start_s is None else '%.2f' % (start_s + len(pcm) / bytes_per_s),
+        decoded, sent, 'yes' if judged else 'no', len(tags), ','.join(tags) or '-',
+        (decoded_at - decode_from) * 1000, ((out_at or time.perf_counter()) - decoded_at) * 1000,
+        len(undecided), judged_out, confidence,
+        '' if judged or not sent else ' (no tail label)')
     return bool(text)
 
 
@@ -2699,14 +2432,164 @@ def _phones_wanted(user_id) -> bool:
         return False
 
 
-def _hear_voice(user_id, pcm: bytes, words: str) -> None:
+def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None):
     """Tell apart the voice of one finalized mic utterance (PCM16 16 kHz
-    mono, in memory: nothing is written) for ``user_id``'s voice window."""
+    mono, in memory: nothing is written) for ``user_id``'s voice window.
+    ``voiced``: its labelled speech, which the voiceprint is taken from (C8);
+    None for a final with no labels, heard whole.
+    Returns voiceprint's answer ({'voice': 'A', ...}), or None."""
     try:
         from core.resonance_identifier import ResonanceIdentifier
-        ResonanceIdentifier().hear_voice(str(user_id), pcm, words)
+        return ResonanceIdentifier().hear_voice(str(user_id), pcm, words, voiced=voiced)
     except Exception:
         logger.warning('STT stream: the voice was not told apart', exc_info=True)
+        return None
+
+
+def _bind_by_sight(user_id, voiced: bytes, seen_from: float, seen_to: float):
+    """ResonanceIdentifier.bind_by_sight for one final's voice, on a thread
+    (C11): ``voiced`` its labelled speech, ``seen_from``..``seen_to`` its
+    longest labelled span on the camera's clock.  The persona bound, or
+    None; any error is logged, never raised."""
+    try:
+        from core.resonance_identifier import ResonanceIdentifier
+        return ResonanceIdentifier().bind_by_sight(str(user_id), voiced, seen_from, seen_to)
+    except Exception:
+        logger.warning('STT stream: the voice was not bound by sight', exc_info=True)
+        return None
+
+
+def _speech_or_not(heard, start_s: float, words):
+    """C13 (identity design 12-03 as review F6 changed it; owner 12-03:
+    "based on cross modal confidence in realtime ... we can do adaptive
+    confidence tuning realtime"): which of a final's ``words`` (KEPT_WORDS
+    rows, times from the final's start ``start_s``) are sent, by its labels
+    ``heard`` and the device's speech_confidence (HevolveAI's
+    RealityDiscriminator), on a thread:
+      * a word in labelled speech is sent, and teaches REAL;
+      * a word in audio the labels settled silent with no speech near
+        (_HeardSpeech.keeps says no) is not sent, as before, and teaches
+        GENERATED;
+      * a word NeMo leaves undecided (near labelled speech but not in it, or
+        in audio too few windows answered over) is judged by the
+        discriminator's reading, taken before this final teaches it: dropped
+        only on a reading of generated, kept with none (as before C13).
+    Returns (the words sent, the undecided words, how many of those were
+    dropped)."""
+    from integrations.audio import speech_confidence
+    said, undecided, lessons, dropped = [], [], [], 0
+    for w in words:
+        s, e = start_s + w[0], start_s + w[1]
+        x = speech_confidence.signals(w)
+        if heard.in_speech(s, e):
+            said.append(w)
+            lessons.append((x, speech_confidence.REAL))
+        elif not heard.keeps(s, e):
+            lessons.append((x, speech_confidence.GENERATED))
+        else:
+            undecided.append(w)
+            if speech_confidence.judge(x) is False:
+                dropped += 1
+            else:
+                said.append(w)
+    speech_confidence.teach(lessons)
+    return said, undecided, dropped
+
+
+def _taught_by_sight(user_id, signals, seen_from: float, seen_to: float):
+    """C13, on a thread after a final is sent: the camera teaches the
+    device's speech_confidence about the words NeMo left undecided
+    (``signals``, one per word, None for a word with none) from what one
+    frame in ``seen_from``..``seen_to`` (the camera's clock) shows
+    (ResonanceIdentifier.talking_by_sight): 'real', 'generated', or None
+    (nothing taught).  Any error is logged, never raised."""
+    try:
+        from core.resonance_identifier import ResonanceIdentifier
+        taught = ResonanceIdentifier().talking_by_sight(str(user_id), seen_from, seen_to)
+        if taught:
+            from integrations.audio import speech_confidence
+            speech_confidence.teach([(x, taught) for x in signals])
+        return taught
+    except Exception:
+        logger.warning('STT stream: the camera did not teach speech or not', exc_info=True)
+        return None
+
+
+def _sources_of(turns, offset_s: float, pcm: bytes, words):
+    """One final's audio and words per voice, from who spoke when (C3), or
+    None when the answer places fewer than two voices in it.
+
+    ``turns``: (start_s, end_s, speaker) over the request, whose last
+    len(pcm) bytes are this final (``offset_s``: where the final starts in
+    it); the history before it is context for the model only.  ``words``:
+    the words sent, [start_s, end_s, text] from the final's first sample.
+
+    A voice's audio is its turns inside the final.  A word goes to the voice
+    whose turn overlaps it most; a word no turn overlaps (before the first,
+    between two, after the last) goes to the turn nearest it in time
+    (design_1201 S4).  No word is ever dropped.  Returned in the order the
+    voices first speak: [(audio, [word, ...]), ...]."""
+    bps = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE
+    duration = len(pcm) / float(bps)
+    spans = []
+    for s, e, k in turns:
+        s, e = max(0.0, s - offset_s), min(duration, e - offset_s)
+        if e > s:
+            spans.append((s, e, k))
+    spans.sort()
+    voices = []
+    for _s, _e, k in spans:
+        if k not in voices:
+            voices.append(k)
+    if len(voices) < 2:
+        return None
+    placed = []
+    for w in words:
+        ws, we = float(w[0]), float(w[1])
+        # How much a turn overlaps the word; less than 0 is the gap to it, so
+        # the largest is the turn it overlaps most, else the nearest.
+        _reach, k = max((min(we, e) - max(ws, s), k) for s, e, k in spans)
+        placed.append(k)
+    sources = []
+    for k in voices:
+        audio = b''.join(pcm[int(round(s * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE:
+                             int(round(e * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE]
+                         for s, e, v in spans if v == k)
+        sources.append((audio, [w for w, v in zip(words, placed) if v == k]))
+    return sources
+
+
+def _grouped_final(named) -> Optional[str]:
+    """ONE final's text with its words grouped by voice (design_1201 S4),
+    or None when the voices it names are fewer than two (the final is then
+    today's).
+
+    ``named``: [(voiceprint's answer for a voice's audio, its words), ...]
+    from _sources_of, each word [start_s, end_s, text].  A voice that matched
+    one of the agent's persona profiles is named by the persona ("Child:
+    ball"; C9, identity design 12-03); any other by voiceprint's letter
+    ("voice B: ball"); one it could not place is 'voice ?', and its words
+    stay (no decoded word is dropped).  Two labels voiceprint calls the same
+    voice are one group.  Each group's words are in time order, and the
+    groups are in the order the voices first spoke in the utterance, as a
+    transcript reads.  Only CAM++'s match to a persona profile names a
+    persona (owner 11-30); no "signed-in", "first" or "most-heard" voice
+    rule stands in for it, and the name is a hint, never a gate."""
+    groups = {}
+    for told, words in named:
+        if not words:
+            continue        # a voice with no words was heard, but has nothing to show
+        told = told or {}
+        tag = (told['voice'] if told.get('persona')
+               else 'voice %s' % (told.get('voice') or '?'))
+        groups.setdefault(tag, []).extend(words)
+    if len(groups) < 2:
+        return None
+    for words in groups.values():
+        words.sort(key=lambda w: float(w[0]))
+    order = sorted(groups, key=lambda k: float(groups[k][0][0]))
+    return '\n'.join('%s: %s' % (k, ''.join(str(w[2]) for w in groups[k]).strip())
+                     for k in order)
 
 
 def _ws_path(websocket) -> str:
@@ -2894,7 +2777,8 @@ def _maybe_ingest_audio_sensor(
         if user_id:
             subject, identity_source = str(user_id), 'ws_param'
         else:
-            owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+            from integrations.agent_engine.capability_setup import setup_owner
+            owner = setup_owner()
             if not owner:
                 return
             subject, identity_source = str(owner), 'owner_fallback'
@@ -2928,6 +2812,575 @@ def _maybe_ingest_audio_sensor(
             "(subject=%s): %s", subject, e)
 
 
+def _speech_labels_ready() -> bool:
+    """speaker_turns.labels_ready, for a thread: any error is a no."""
+    try:
+        from integrations.audio import speaker_turns
+        return bool(speaker_turns.labels_ready())
+    except Exception:
+        logger.warning('STT stream: could not tell whether speech labels can run',
+                       exc_info=True)
+        return False
+
+
+def _ask_for_the_speaker_model() -> None:
+    """voiceprint.ready, for a thread: model setup is asked for the speaker
+    model (CAM++, on the CPU, no GPU memory) in the background when it is not
+    loaded.  Any error is logged, never raised."""
+    try:
+        from integrations.audio import voiceprint
+        voiceprint.ready()
+    except Exception:
+        logger.warning('STT stream: the speaker model could not be asked for',
+                       exc_info=True)
+
+
+def _speech_labeller_loaded() -> bool:
+    """The speech labeller's loader has its files (SpeakerTurnsLoader.is_loaded,
+    true once model setup's load() finished): any error is a no.  Read on the
+    loop; it reads one flag."""
+    try:
+        from integrations.audio import speaker_turns
+        return bool(speaker_turns.SpeakerTurnsLoader().is_loaded(None))
+    except Exception:
+        logger.debug('STT stream: could not tell whether the speech labeller is loaded',
+                     exc_info=True)
+        return False
+
+
+def _place_label(answer, start: int, end: int, bps: int, bin_bytes: int,
+                 spans, voiced, answers) -> None:
+    """One label window's answer over connection bytes [start, end), placed
+    by the window's own start, so an answer that comes late lands where its
+    audio was: its speech goes on ``spans`` (connection seconds), the window
+    on ``voiced`` when it heard two or more voices (speech_in's ``voices``),
+    and each bin it labelled counts one more answer in ``answers``.  The
+    lane (_SpeechLabels.harvest) and a closing final's own copy of the
+    labels (_HeardSpeech.add) place an answer the same way."""
+    a, b = start / bps, end / bps
+    for s, e in answer:
+        s, e = max(a, a + s), min(b, a + e)
+        if e > s:
+            spans.append((s, e))
+    if getattr(answer, 'voices', 1) >= 2:
+        voiced.append((a, b))
+    for i in range(-(-start // bin_bytes), end // bin_bytes):
+        answers[i] = answers.get(i, 0) + 1
+
+
+class _HeardSpeech:
+    """What an open mic's speech labels said about a final's audio, taken
+    when the final closed (_SpeechLabels.snapshot) and joined by the answer
+    of the window over its end (add; C1 plan 12-03): the labelled speech,
+    and how many windows answered over each bin, in connection time.
+
+    A final keeps the words Whisper gave it that lie in labelled speech
+    (owner 2026-11-30: "keep only the spkdn"), with two allowances so no word
+    the model would get is lost (owner 11-29):
+      * an unlabelled word near labelled speech takes the nearest span: within
+        STREAM_PAUSE_SECONDS of one, the reach an utterance has by its own
+        pause rule (it ends only after that much labelled silence), which is
+        also more than Whisper's word times are off;
+      * a word in audio fewer than ``needed`` windows answered over (rule 1's
+        count: the newest seconds, or a labeller that was starting) is kept,
+        as without labels.  The window over the final's end counts as one
+        more answer there, never as a verdict on its own (hevolve-66e6
+        12-03: no drop on fewer answers than ``needed``).
+    So a word is dropped where the labels settled the audio as silent and no
+    labelled speech is near (room Whisper wrote words for), or where
+    speech_confidence reads an undecided word as generated (C13,
+    _speech_or_not).
+
+    ``voiced``: the label windows, (start_s, end_s), that heard two or more
+    voices (speaker_turns.speech_in's ``voices``)."""
+
+    def __init__(self, spans, answers, needed: int, bin_bytes: int, bps: int, voiced=()):
+        self.spans, self.answers, self.needed = spans, answers, needed
+        self.bin_bytes, self.bps = bin_bytes, bps
+        self.voiced = list(voiced)
+
+    def add(self, start: int, end: int, answer) -> None:
+        """One more window's answer, over connection bytes [start, end)."""
+        _place_label(answer, start, end, self.bps, self.bin_bytes,
+                     self.spans, self.voiced, self.answers)
+
+    def two_voices(self, start_s: float, end_s: float) -> bool:
+        """A label window over [start_s, end_s] heard two or more voices: the
+        final waits for who spoke when (rv_1ab3 F2; design_1201 S4)."""
+        return any(e > start_s and s < end_s for s, e in self.voiced)
+
+    def speech_of(self, start_s: float, pcm: bytes) -> bytes:
+        """The audio of the labelled speech inside a final that starts at
+        ``start_s`` (connection seconds) and holds ``pcm``: each stretch once,
+        however many windows labelled it, in time order.  b'' when the labels
+        place no speech in it.  What the final's voice is heard by (C8,
+        identity design 12-03): never the room around the speech."""
+        end_s = start_s + len(pcm) / float(self.bps)
+        return b''.join(
+            pcm[int(round((s - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE:
+                int(round((e - start_s) * STREAM_SAMPLE_RATE)) * STREAM_BYTES_PER_SAMPLE]
+            for s, e in self.spans_in(start_s, end_s))
+
+    def spans_in(self, start_s: float, end_s: float) -> list:
+        """The labelled speech between ``start_s`` and ``end_s`` (connection
+        seconds), each stretch once however many windows labelled it, in time
+        order: [[start_s, end_s], ...].  What speech_of takes, and where the
+        first voice bound by sight looks for a frame (C11)."""
+        merged = []
+        for s, e in sorted((max(s, start_s), min(e, end_s)) for s, e in self.spans):
+            if e <= s:
+                continue
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return merged
+
+    def in_speech(self, start_s: float, end_s: float) -> bool:
+        """The word Whisper timed at [start_s, end_s] (connection seconds)
+        lies in labelled speech: NeMo heard someone there.  Always sent, and
+        speech_confidence's REAL lesson (C13)."""
+        return any(end_s >= s and start_s <= e for s, e in self.spans)
+
+    def keeps(self, start_s: float, end_s: float) -> bool:
+        """The word Whisper timed at [start_s, end_s] (connection seconds)
+        stays in its final by the labels alone (before C13, the whole rule;
+        since C13 a word this keeps outside labelled speech is judged by
+        speech_confidence, _speech_or_not)."""
+        for s, e in self.spans:
+            if end_s >= s - STREAM_PAUSE_SECONDS and start_s <= e + STREAM_PAUSE_SECONDS:
+                return True
+        first = int(start_s * self.bps) // self.bin_bytes
+        end_byte = -(-(end_s * self.bps) // 1)        # where the word ends, rounded up
+        last = max(first, int(end_byte - 1) // self.bin_bytes)
+        return any(self.answers.get(i, 0) < self.needed for i in range(first, last + 1))
+
+
+class _SpeechLabels:
+    """Where one open mic's audio holds speech, as the speaker-turns model
+    labels it, for the stream handler's label rules (design D10).
+
+    Owner 2026-12-01, on 60 s of room sound decoded as 'jw' (349 such decodes
+    in one triage, and 0 finals for 28 of 30 clips stuck behind them): "we
+    added NeMo for exactly this and benchmarked".
+
+    * Every LABEL_STEP_SECONDS of audio received, the last LABEL_WINDOW_SECONDS
+      are labelled on their own (speaker_turns.speech_in), ending exactly on
+      the step.  The page's 0.256 s frames cross a step mid-frame; windows on
+      frame edges drift 1.024 s a step, which left about one bin in ten with
+      too few windows, and the cut stalled there.
+    * One label call at a time, on a thread, so the reader never waits.  A
+      step passed while a call was in flight is skipped; a catch-up window
+      fills what it would have labelled.
+    * Places are connection bytes (spans in connection seconds).  A window's
+      spans are placed by the window's own start, so an answer that comes
+      late lands where its audio was, and the buffer's start is always
+      computed from its length (received minus buffered).
+    * Every answer that arrives counts, late or not; the utterance it was
+      asked for decides only whether it may act (the handler checks that).
+    * Who spoke when (C3, S4): each final with word times asks here
+      (diarize) and waits for the answer, at most DIARIZE_TIMEOUT_S, before
+      it is sent.  One request at a time, over the stream's history and the
+      utterance, at most DIARIZE_MAX_SECONDS, sent only when no label call
+      is running (at the hand-over) or in flight or due (ask), so labels go
+      first on the worker they share.
+    * Every final is judged up to its last sample (C1, plan 12-03): as it
+      closes, the window ending where it ends is asked (tail) unless the
+      windows answered reach there.  It takes the one slot like any label,
+      before any window due after it, and the final waits for its answer at
+      most DIARIZE_TIMEOUT_S.
+    """
+
+    def __init__(self, received: int, hears_voices: bool = False):
+        import asyncio
+        from integrations.audio import speaker_turns
+        self._turns = speaker_turns
+        # The stream's finals are heard for the person's voice window
+        # (_emit_final: a signed-in person, never a call), so it wants the
+        # speaker model once its labels go on (on(), C7).
+        self.hears_voices = hears_voices
+        self._loop = asyncio.get_running_loop()
+        self.bps = STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE
+        self.window = int(speaker_turns.LABEL_WINDOW_SECONDS * self.bps)
+        self.step = int(speaker_turns.LABEL_STEP_SECONDS * self.bps)
+        # A bin is judged once every window over it has had its step to
+        # answer (5 s)...
+        self.settled = self.window + self.step
+        # ...and cut when all but one of those windows answered (3 of 4), so
+        # one skipped or late step delays a cut and never stops it.
+        self.needed = self.window // self.step - 1
+        self.bin = int(round(STREAM_LABEL_BIN_SECONDS * self.bps))
+        # 8 s: the earliest catch-up window of a bin just settled (ending one
+        # step after it) starts this far back.
+        self.ring_max = self.settled + self.window - self.step
+        self.ring = bytearray()
+        self.spans = []            # (start_s, end_s) of labelled speech
+        self.voiced = []           # (start_s, end_s) of windows that heard 2+ voices
+        self.answers = {}          # bin -> windows that answered over it
+        self.answered_ends = set()  # where the windows that answered ended
+        self.grid = received - received % self.step   # the last step asked
+        self.task = None           # (future, utterance, start, end, asked at)
+        self.tail_due = None       # a closing final's tail, waiting for the slot (C1)
+        self.lapsed = False        # the newest window got no answer
+        self._said = False
+        # Who spoke when (C3, S4): the audio of the finals asked about so far,
+        # newest last, at most DIARIZE_MAX_SECONDS; the final waiting to be
+        # asked about; and the request in flight.
+        self.history = b''
+        self.pending = None        # (request, the final's answer future)
+        self.asked = None
+        # A final's voice being bound by sight (C11): one at a time.
+        self.sight = None
+        # The stream's check, off the loop (it reads the files).  Whether the
+        # labeller's loader was loaded is taken as the check is sent, for
+        # on()'s one re-check.
+        self.loaded_at_check = _speech_labeller_loaded()
+        self.rechecked = False
+        self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
+
+    def on(self) -> bool:
+        """The stream's check said yes.
+
+        Asked as the stream opens, and once more if it said no while the
+        labeller's loader was not loaded and the loader has loaded since: a
+        "not yet" is not kept as a "no" for the whole stream.  Live 12-03, the
+        open mic's first stream opened while the labeller's files were being
+        fetched; they were here a minute later, and the stream stayed
+        unlabelled for 629 s and decoded room at the 60 s ceiling three times.
+
+        The re-check goes through the executor as the first one does (this
+        runs on the reader's loop, where _pins_hold never hashes), and its
+        answer is logged as the first one's is.  At most once per stream, and
+        never for a stream whose loader was already loaded when its check
+        said no ('cpu_only', pins that do not hold): nothing changed for it.
+
+        When a check says yes on a stream that hears voices, the speaker
+        model is asked for (C7, identity design 12-03), so it is loaded
+        before the stream's first labelled final; until then it was asked
+        for only inside that final's hear (live 12-03: loaded 07:22:44.494,
+        after the first turn left at 07:22:43.877).  Its own executor call,
+        sent once the answer is read: the labels never wait for it."""
+        if not self.gate.done():
+            return False
+        ok = bool(self.gate.result())
+        if not self._said:
+            self._said = True
+            logger.info('STT stream: speech labels %s', 'on' if ok else
+                        'off (a test process, no pinned runtime, or the files are not here)')
+            if ok and self.hears_voices:
+                self._loop.run_in_executor(None, _ask_for_the_speaker_model)
+        if (not ok and not self.rechecked and not self.loaded_at_check
+                and _speech_labeller_loaded()):
+            self.rechecked = True
+            self._said = False
+            self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
+        return ok
+
+    def hear(self, pcm: bytes) -> None:
+        self.ring += pcm
+        if len(self.ring) > self.ring_max:
+            del self.ring[:len(self.ring) - self.ring_max]
+
+    def harvest(self):
+        """Keep what the label call in flight answered, if it has: its spans
+        and the bins it labelled.  Returns (the utterance it was asked for,
+        the connection byte its window ended at), or None."""
+        if self.task is None or not self.task[0].done():
+            return None
+        future, utterance, start, end, _asked_at = self.task
+        self.task = None
+        try:
+            answer = future.result()
+        except Exception:
+            logger.warning('STT stream: a label call failed', exc_info=True)
+            answer = None
+        if answer is None:
+            if not self.lapsed:
+                logger.info('STT stream: a window got no speech labels; the stream goes '
+                            'on as without them until one does')
+            self.lapsed = True
+            return None
+        self.lapsed = False
+        _place_label(answer, start, end, self.bps, self.bin,
+                     self.spans, self.voiced, self.answers)
+        self.answered_ends.add(end)
+        return utterance, end
+
+    def acting(self, received: int) -> bool:
+        """Labels arrive: the check said yes, the newest window answered, and
+        the call in flight is not past its step."""
+        if not self.on() or self.lapsed:
+            return False
+        return self.task is None or received - self.task[4] < self.step
+
+    def holds_speech(self, head: int) -> bool:
+        head_s = head / self.bps
+        return any(e > head_s for _s, e in self.spans)
+
+    def paused(self, head: int, end: int) -> bool:
+        """Rule 3: the buffer holds labelled speech, and the window that
+        ended at ``end``, STREAM_PAUSE_SECONDS or more after its last span,
+        labelled nothing after it."""
+        head_s = head / self.bps
+        ends = [e for _s, e in self.spans if e > head_s]
+        return bool(ends) and end / self.bps >= max(ends) + STREAM_PAUSE_SECONDS
+
+    def silent_until(self, head: int, received: int):
+        """Rule 1, for a buffer that holds no labelled speech (so every window
+        that answered over it called it silent): how far its head may be cut,
+        and the first settled bin that stopped the cut for want of answers
+        (None when none did).  The stream's first second is cut like any
+        other (C2, pipeline plan 12-03): the floor that kept it was there
+        because windows starting on the stream's first sample missed a word
+        there in 10 of 36 cases (rv_36c0).  The labels' union reading labels
+        speech running past the first second, after 1 s, in 55 of 55 clips
+        longer than 1 s (n1_bench 12-02, which does not score the first
+        second), and labelled a child's "ball" at sample 0 in the one S_edge
+        probe on installed build #24 (12-04)."""
+        start = head
+        limit = received - self.settled
+        i = start // self.bin
+        while (i + 1) * self.bin <= limit and self.answers.get(i, 0) >= self.needed:
+            i += 1
+        short = i if (i + 1) * self.bin <= limit else None
+        end = i * self.bin
+        return (end if end > start else head), short
+
+    def ask(self, received: int, utterance: int, buf=None) -> None:
+        """Send the next label call when none is in flight (_ask_label); when
+        none went out and none is in flight, the waiting final's who-spoke-
+        when request (_send_diarize).  So that request never goes out while a
+        label is in flight or due, and a label due after it waits at most its
+        answer, under one step in every mode (gate 2)."""
+        self._ask_label(received, utterance, buf)
+        if self.task is None:
+            self._send_diarize()
+
+    def _ask_label(self, received: int, utterance: int, buf=None) -> None:
+        """Send the next label call when none is in flight: the newest window
+        ending on the step grid, if one is due; else, given the open buffer
+        (``buf``, while rule 1 may cut it), a catch-up window for the first
+        settled bin with too few answers.  A closing final's tail goes
+        first (C1)."""
+        if self.task is not None or not self.on():
+            return
+        if self.tail_due is not None and self._send_tail(received):
+            return
+        ring_start = received - len(self.ring)
+        grid = received - received % self.step
+        if grid > self.grid:
+            self.grid = grid
+            start = max(grid - self.window, ring_start, 0)
+            if grid > start:
+                self._send(utterance, start, grid,
+                           bytes(self.ring[start - ring_start:grid - ring_start]), received)
+            return
+        if buf is None:
+            return
+        head = received - buf.getbuffer().nbytes
+        _end, short = self.silent_until(head, received)
+        if short is None:
+            return
+        # The bin sits 2 s into the catch-up window, with audio on both sides
+        # of it; if that window already answered, 1 s or 3 s in.
+        half = self.window // 2
+        for ahead in (half, half - self.step, half + self.step):
+            end = (short + 1) * self.bin + ahead
+            if end in self.answered_ends or end > received:
+                continue
+            start = max(end - self.window, 0)
+            if start >= ring_start or head >= ring_start:
+                start = max(start, ring_start)
+                pcm = bytes(self.ring[start - ring_start:end - ring_start])
+            else:
+                # The ring no longer reaches back (labels were away a while):
+                # the open buffer holds the same audio further back.
+                start = max(start, head)
+                pcm = buf.getvalue()[start - head:end - head]
+            if pcm:
+                self._send(utterance, start, end, pcm, received)
+            return
+
+    def _send(self, utterance, start, end, pcm, received) -> None:
+        future = self._loop.run_in_executor(None, self._turns.speech_in, pcm)
+        self.task = (future, utterance, start, end, received)
+
+    def tail(self, heard: '_HeardSpeech', end: int, utterance: int, received: int):
+        """C1 (plan 12-03): the label window ending where a closing final
+        ends (connection byte ``end``), so the final is judged up to its
+        last sample.  Returns a future of True once that window's answer is
+        in the final's ``heard``, or at once when the windows answered
+        already reach ``end``; of None when it has no answer within
+        DIARIZE_TIMEOUT_S (diarize's limit), and the final goes as today.
+
+        Through the one slot (_send), as every label goes: out now when no
+        label is in flight, else as soon as the one in flight is answered
+        (_chain_tail), before any window due after it (_ask_label), so never
+        two label calls at once.  It is asked for the utterance that closed,
+        so harvest() counts its answer like any window's and it acts on
+        nothing in the next one.  A final still waiting for its window when
+        the next one closes gets None: one waits at most."""
+        answer = self._loop.create_future()
+        if end <= max(self.answered_ends, default=-1):
+            answer.set_result(True)
+            return answer
+        if self.tail_due is not None and not self.tail_due[-1].done():
+            self.tail_due[-1].set_result(None)
+        ring_start = received - len(self.ring)
+        start = max(end - self.window, ring_start, 0)
+        self.tail_due = (heard, utterance, start, end,
+                         bytes(self.ring[start - ring_start:end - ring_start]), answer)
+        self._loop.call_later(self._turns.DIARIZE_TIMEOUT_S,
+                              lambda: answer.done() or answer.set_result(None))
+        if self.task is None:
+            self._send_tail(received)
+        else:
+            self.task[0].add_done_callback(lambda _label: self._chain_tail(received))
+        return answer
+
+    def _chain_tail(self, received: int) -> None:
+        """The label that was in flight when a final closed is answered: the
+        final's tail goes next.  That label was asked before the close, so it
+        acts on nothing now; it is counted here (harvest) because no frame
+        may come to count it (a mic stop).  When it got no answer the labels
+        have lapsed, and the final goes as today."""
+        if self.tail_due is None:
+            return
+        if self.task is not None:
+            if not self.task[0].done():
+                self.task[0].add_done_callback(lambda _label: self._chain_tail(received))
+                return
+            self.harvest()
+        if self.lapsed:
+            answer, self.tail_due = self.tail_due[-1], None
+            if not answer.done():
+                answer.set_result(None)
+            return
+        self._send_tail(received)
+
+    def _send_tail(self, received: int) -> bool:
+        """Send the waiting tail window, unless its final stopped waiting for
+        it.  Its answer goes into that final's ``heard`` as it arrives."""
+        heard, utterance, start, end, pcm, answer = self.tail_due
+        self.tail_due = None
+        if answer.done():
+            return False        # its final stopped waiting before it could go
+        self._send(utterance, start, end, pcm, received)
+
+        def _answered(label):
+            if answer.done():
+                return
+            failed = label.cancelled() or label.exception() is not None
+            said = None if failed else label.result()
+            if said is not None:
+                heard.add(start, end, said)
+            answer.set_result(None if said is None else True)
+        self.task[0].add_done_callback(_answered)
+        return True
+
+    def diarize(self, pcm: bytes, ask: bool = True):
+        """Who spoke when in a final with word times (_emit_final, S4):
+        (a future of the answer's turns, or of None when there is none within
+        DIARIZE_TIMEOUT_S from now; where this final starts in the request, in
+        seconds).  ``pcm`` is the final's own audio (after a ceiling's cut).
+        The request is the stream's history and this audio together, at most
+        DIARIZE_MAX_SECONDS, ending with this audio; it goes out now when no
+        label call is running, else at the next ask with no label in flight
+        or due.  None at once when the utterance alone is longer than the
+        request may be.  A final still waiting when the next one comes gets
+        None: one waits at most.
+
+        ``ask`` False (a one-voice final, rv_1ab3 F2): its audio only joins
+        the history, so the next request has it as context; returns None."""
+        cap = int(self._turns.DIARIZE_MAX_SECONDS * STREAM_SAMPLE_RATE) * STREAM_BYTES_PER_SAMPLE
+        self.history = (self.history + pcm)[-cap:]
+        if not ask:
+            return None
+        answer = self._loop.create_future()
+        if len(pcm) > cap:
+            answer.set_result(None)
+            return answer, 0.0
+        if self.pending is not None and not self.pending[1].done():
+            self.pending[1].set_result(None)
+        self.pending = (self.history, answer)
+        # The final waits at most DIARIZE_TIMEOUT_S, whether its request is
+        # out or still waiting for a label to finish.
+        self._loop.call_later(self._turns.DIARIZE_TIMEOUT_S,
+                              lambda: answer.done() or answer.set_result(None))
+        # Out now when no label call is running (rv_c3 F2): a mic stop sends
+        # {control: final} and then no frame, so waiting for the next frame's
+        # ask would hold this final until the page closed the socket.
+        # .done(), not harvest(): the finished label's
+        # answer is the handler's to read on its next frame.  With a label
+        # running, it goes out when that label is answered, so it never
+        # waits for a frame that may not come.
+        if self.task is None or self.task[0].done():
+            self._send_diarize()
+        else:
+            self.task[0].add_done_callback(lambda _label: self._send_diarize())
+        return answer, (len(self.history) - len(pcm)) / float(self.bps)
+
+    def _send_diarize(self) -> None:
+        """Send the waiting final's request, when there is one and no other
+        request is in flight (the worker answers one at a time).  Its answer,
+        or None on a failure, settles the final's future unless its time ran
+        out first; a late request is never cancelled."""
+        if self.pending is None or (self.asked is not None and not self.asked.done()):
+            return
+        (request, answer), self.pending = self.pending, None
+        if answer.done():
+            return              # its time ran out before it could go
+        self.asked = self._loop.run_in_executor(None, self._turns.diarize, request)
+
+        def _answered(asked):
+            failed = asked.cancelled() or asked.exception() is not None
+            if failed and not asked.cancelled():
+                logger.warning('STT stream: who spoke when was not answered; the final '
+                               'is sent as today', exc_info=asked.exception())
+            if not answer.done():
+                answer.set_result(None if failed else asked.result())
+        self.asked.add_done_callback(_answered)
+
+    async def close(self) -> None:
+        """The stream ended: the waiting final's request goes out now (no
+        label will be due again), then the request in flight and a voice
+        being bound by sight (C11) are waited for, at most
+        STREAM_DRAIN_TIMEOUT_S, as the last decode is.  Never raises."""
+        import asyncio
+        try:
+            if self.pending is not None:
+                self._send_diarize()
+            waiting = [t for t in [self.asked, self.sight] if t is not None and not t.done()]
+            if waiting:
+                _done, left = await asyncio.wait(waiting, timeout=STREAM_DRAIN_TIMEOUT_S)
+                if left:
+                    logger.warning('STT stream: who spoke when or a voice bound by sight was '
+                                   'still running %s s after the stream ended',
+                                   STREAM_DRAIN_TIMEOUT_S)
+        except Exception:
+            logger.warning('STT stream: who spoke when did not close cleanly', exc_info=True)
+
+    def snapshot(self) -> Optional[_HeardSpeech]:
+        """What the labels say about the audio so far, for a final closed now
+        (copies: the stream goes on pruning its own).  None while the
+        stream's check has not said yes, so a stream without labels keeps
+        every word, exactly as before them."""
+        if not self.on():
+            return None
+        return _HeardSpeech(list(self.spans), dict(self.answers), self.needed,
+                            self.bin, self.bps, self.voiced)
+
+    def prune(self, head: int) -> None:
+        """Forget what lies before the buffer's start."""
+        head_s = head / self.bps
+        self.spans = [(s, e) for s, e in self.spans if e > head_s]
+        self.voiced = [(s, e) for s, e in self.voiced if e > head_s]
+        first = head // self.bin
+        for i in [i for i in self.answers if i < first]:
+            del self.answers[i]
+        self.answered_ends = {e for e in self.answered_ends if e > head}
+
+
 async def _stt_stream_handler(websocket):
     """Handle a single streaming STT WebSocket connection.
 
@@ -2940,6 +3393,9 @@ async def _stt_stream_handler(websocket):
     Sends back:
       - {"text": "...", "language": "en", "is_final": false} for interim
       - {"text": "...", "language": "en", "is_final": true} for final (pause detected)
+      - {"flushed": true} after the final(s) of each {"control": "final"}, so
+        a page that asked for the flush closes the socket when it is done
+        (S-flush a255b25eb; the desktop page since Nunba e6c363a6)
 
     Optional UNIF-G7 hook (Producer C):
       The connection URL MAY include ``?call_id=<id>&user_id=<u>``.
@@ -2955,7 +3411,7 @@ async def _stt_stream_handler(websocket):
         crashes and returns empty strings on failure.  Where no worker
         could be started the decode is in this process, and a C-level
         crash in it is not isolated.
-      - Protocol-level code (websocket frames, VAD, buffering) runs
+      - Protocol-level code (websocket frames, buffering) runs
         in the daemon thread with an outer try/except (below) so
         Python exceptions are caught and the connection closes cleanly.
       - Remaining risks are C-level crashes in the websockets library
@@ -2969,10 +3425,6 @@ async def _stt_stream_handler(websocket):
 
     audio_buffer = io.BytesIO()
     last_transcribe_size = 0
-    # Server-side VAD: auto-finalizes on a detected end-of-utterance silence
-    # so finalization no longer depends solely on the client sending
-    # {control:final} (#131).  Re-arms after each final.
-    vad = _StreamVadGate()
     # Connection-level forced language, honoured from a {"type":"config",
     # "language":"<code>"} control message (the docstring's promise — the code
     # previously ignored it).  None => faster-whisper auto-detects per utterance.
@@ -2996,18 +3448,26 @@ async def _stt_stream_handler(websocket):
     final_task = None
     received = 0
     ended_by = None
-    # (bytes, rms) of each chunk now in audio_buffer, for a stream that ends
-    # at pauses: what may be dropped while nobody speaks is decided per chunk.
-    held = deque()
     # Which utterance is open (counted from 0), and the one the page was last
     # shown words for by an interim.  An utterance it was shown words for
     # always ends on the page: with its final's words, or, when it ends with
-    # none kept (nothing left after the gates, only the room, dropped), with
+    # none kept (the model wrote no words, or the page reset), with
     # {"text": "", "is_final": true}.  Without that the page kept the last
     # interim on screen for good (rv_livemic MF-1, 2026-11-29).  Every page
     # reader skips a final with no text (Nunba useSpeechRecognition and
     # Demopage both guard on the text); only the live words read it.
     shown = {'utterance': 0, 'words_for': None}
+    # The label lane (design D10, _SpeechLabels): the speaker-turns model's
+    # speech labels decide what an open mic keeps and when its utterance
+    # ends.  Made on the first audio of a stream nobody releases (a call, a
+    # continuous mic); its rules act only while labels arrive, so a stream
+    # with no labels (no pinned runtime, no files, a test process, a worker
+    # that does not answer) goes on exactly as without them.
+    labels = None
+    # The last 'flush' final: until it is done it may still carry audio in
+    # front of the open buffer, so no label rule acts (the buffer's start is
+    # computed from its length).
+    flush_task = None
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -3027,16 +3487,32 @@ async def _stt_stream_handler(websocket):
             except Exception as e:
                 logger.debug(f"STT stream: an utterance's end was not sent: {e}")
 
-    def _finalize(buf, kind, carry_into=None):
+    def _finalize(buf, kind, carry_into=None, end=None):
         # ``kind``: how the utterance ended ('client': the page ended it;
-        # 'pause': the gate heard a pause; 'flush': the buffer reached its
-        # most), carried to the decode's log line.
+        # 'pause': the model's words stopped; 'flush': the buffer reached its
+        # most), carried to the decode's log line.  ``end``: where ``buf``
+        # ends in the connection, in bytes (all received so far by default).
+        # Every open-mic final is judged by its labels, the stream's first
+        # second too (C2).
         nonlocal final_task
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
         utterance = _close_utterance()
+        # The speech labels as they stand when this utterance closes: its
+        # words are kept by them (_HeardSpeech).  Its start is taken by
+        # _emit_final, after ``before``.
+        heard = labels.snapshot() if labels is not None else None
+        end = received if end is None else end
+        # C11: when it closed on the camera's clock, and how much the stream
+        # had received by then, so its seconds map to camera frame times.
+        closed = (time.monotonic(), received)
+        # C1: the window over its end is asked now, so it labels while the
+        # final decodes.  Labels that are not acting (off, lapsed, a label
+        # running past its step) ask nothing: the final goes as today.
+        tail = (labels.tail(heard, end, utterance, received)
+                if heard is not None and labels.acting(received) else None)
 
         async def _run():
             if before:
@@ -3044,17 +3520,30 @@ async def _stt_stream_handler(websocket):
             sent = False
             try:
                 sent = await _emit_final(websocket, buf, lang_now, call_id,
-                                         user_id, kind=kind, carry_into=carry_into)
+                                         user_id, kind=kind, carry_into=carry_into,
+                                         heard=heard, end=end,
+                                         lane=labels if heard is not None else None,
+                                         tail=tail, closed=closed)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
+            if kind == 'client':
+                # S-flush (rv_9403 F2): the flush the page asked for is over.
+                # One {"flushed": true} after its final and its end, every
+                # time, so a mic stop's page can close the socket when the
+                # server is done, not on a timer.  No text and no is_final,
+                # so no reader takes it for words.
+                try:
+                    await websocket.send(json.dumps({'flushed': True}))
+                except Exception as e:
+                    logger.debug(f"STT stream: a flush's end was not sent: {e}")
 
         final_task = asyncio.ensure_future(_run())
 
     def _drop_utterance():
-        # The open utterance is dropped undecoded (only the room was held, or
-        # the page reset): its shown words come off the page, in order after
-        # anything still being decoded.
+        # The open utterance is dropped undecoded (the page reset): its shown
+        # words come off the page, in order after anything still being
+        # decoded.
         nonlocal final_task
         before = [t for t in (final_task, interim_task) if t is not None]
         utterance = _close_utterance()
@@ -3084,9 +3573,7 @@ async def _stt_stream_handler(websocket):
                     if ctrl.get('control') == 'reset':
                         _drop_utterance()
                         audio_buffer = io.BytesIO()
-                        held.clear()
                         last_transcribe_size = 0
-                        vad.reset()
                         continue
                     if ctrl.get('control') == 'final':
                         # The page ended the utterance: everything it sent is decoded,
@@ -3098,9 +3585,7 @@ async def _stt_stream_handler(websocket):
                         # audio holds is the model's to say.
                         _finalize(audio_buffer, 'client')
                         audio_buffer = io.BytesIO()
-                        held.clear()
                         last_transcribe_size = 0
-                        vad.reset()
                         continue
                     if ctrl.get('type') == 'config':
                         # Honour the documented {type:config, language} message:
@@ -3135,10 +3620,15 @@ async def _stt_stream_handler(websocket):
                 # Raw PCM16 mono 16kHz
                 chunk_pcm = bytes(message)
             if chunk_pcm:
+                if (call_id or continuous) and labels is None:
+                    labels = _SpeechLabels(received, hears_voices=bool(user_id) and not call_id)
                 audio_buffer.write(chunk_pcm)
                 received += len(chunk_pcm)
+                if labels is not None:
+                    labels.hear(chunk_pcm)
 
             buf_size = audio_buffer.getbuffer().nbytes
+            labels_act = False
 
             # The 60 s ceiling: the final is cut in the longest quiet the model
             # heard, and what follows the cut goes in front of the next buffer
@@ -3146,16 +3636,19 @@ async def _stt_stream_handler(websocket):
             if buf_size >= STREAM_MAX_BUFFER_BYTES:
                 next_buffer = io.BytesIO()
                 _finalize(audio_buffer, 'flush', carry_into=next_buffer)
+                flush_task = final_task
                 audio_buffer = next_buffer
-                held.clear()
                 last_transcribe_size = 0
-                vad.reset()
                 continue
 
-            # VAD pause-finalize: when this chunk completes an end-of-utterance
-            # silence, flush a final immediately (don't wait for the client's
-            # {control:final} or the 30s overflow).  Energy on the decoded PCM
-            # of THIS chunk; chunk_ms = bytes / (16kHz * 2 bytes/ms).
+            # Pause-finalize: the pause is the model's own.  An interim decode
+            # said its words have been stopped for STREAM_PAUSE_SECONDS
+            # (_quiet_heard); the final is flushed here, in the reader, never
+            # inside the interim's own task (a final waits for the interim
+            # that is running).  No loudness rule decides it (owner
+            # 2026-11-30: "ideally the pause shd decide them"); until
+            # 2026-12-01 a loudness meter still ran on every chunk here with
+            # its answer thrown away.
             #
             # GATED to streams nobody releases: voice-room calls (call_id
             # present) and a mic that stays open (continuous).  The
@@ -3165,43 +3658,72 @@ async def _stt_stream_handler(websocket):
             # pause would split one utterance into two chat submissions.  An
             # open mic has no release: without this its only final was the
             # 30 s flush (owner 2026-11-24, "Nunba, hello" could wait 30 s).
+            #
+            # While speech labels arrive (_SpeechLabels, design D10), they
+            # decide instead, and the words' pause waits: no loudness rule
+            # either way.  Until 2026-11-30 audio under a loudness line was cut
+            # down to the newest interim window here, so a quiet voice lost
+            # everything older than ~6 s before any model heard it (owner
+            # 2026-11-30); what is cut now is only what the model's own labels
+            # called silent, in 3 or more windows.
             if (call_id or continuous) and chunk_pcm:
-                chunk_ms = len(chunk_pcm) / (
-                    STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE / 1000.0)
-                rms = _pcm_rms(chunk_pcm)
-                # Each held chunk keeps the level the pause gate hears (its
-                # last 100 ms), its loudest 100 ms window (the silence gate's
-                # own measure) and the room's floor before this chunk could
-                # move it.  The quiet trim below drops the room by the first,
-                # as the pause gate hears it, so a knock early in a frame goes
-                # with the room and never holds the front until the 30 s
-                # flush (hartos-17 on 861465ab5).  A client final judges "only
-                # the room" by the other two: a syllable early in a frame, or a
-                # soft voice that lifted the floor, is not the room.
-                held.append((len(chunk_pcm), rms, _pcm_peak_rms(chunk_pcm), vad.floor))
-                # The loudness gate still hears the room, but it no longer
-                # decides anything (owner 2026-11-30: no hand-written rule
-                # decides; "ideally the pause shd decide them").  The pause
-                # is the model's own: an interim decode said its words have
-                # been stopped for STREAM_PAUSE_SECONDS (_quiet_heard).  It
-                # is acted on here, in the reader, never inside the interim's
-                # own task (a final waits for the interim that is running).
-                vad.update(rms, chunk_ms)
-                if pause_due['utterance'] == shown['utterance']:
+                heard = labels.harvest() if labels is not None else None
+                labels_act = (labels is not None and labels.acting(received)
+                              and (flush_task is None or flush_task.done()))
+                if labels_act:
+                    pause_due['utterance'] = None
+                    head = received - buf_size          # the buffer's start, computed
+                    labels.prune(head)
+                    # The utterance an answer was asked for guards what it
+                    # does: one asked before the utterance ended acts on
+                    # nothing after it (its spans and bins still count).
+                    if heard is not None and heard[0] == shown['utterance']:
+                        if labels.holds_speech(head):
+                            # Rule 3: a labelled pause ends the utterance.
+                            if labels.paused(head, heard[1]):
+                                _finalize(audio_buffer, 'pause')
+                                audio_buffer = io.BytesIO()
+                                last_transcribe_size = 0
+                                continue
+                        else:
+                            # Rule 1: what every answered window called
+                            # silent is cut from the head, in place (whoever
+                            # holds the buffer keeps it).  Only while the
+                            # buffer holds no labelled speech, so the room
+                            # before speech stays in front of it (nothing
+                            # younger than a window and a step is cut).  The
+                            # stream's first second too (C2): until 12-03 it
+                            # went to Whisper on its own at the first cut and
+                            # its words were sent unjudged, and room in it
+                            # became a turn ("Thank you.", build #24 20:19:09).
+                            cut_to, _short = labels.silent_until(head, received)
+                            if cut_to > head:
+                                if shown['words_for'] == shown['utterance']:
+                                    # Words were shown for it: they come off the page.
+                                    _drop_utterance()
+                                _cut_head(audio_buffer, cut_to - head)
+                                # The interim tick counts bytes received since
+                                # the last interim: a cut comes off its mark too.
+                                last_transcribe_size -= cut_to - head
+                                buf_size -= cut_to - head
+                    labels.ask(received, shown['utterance'],
+                               buf=None if labels.holds_speech(received - buf_size)
+                               else audio_buffer)
+                elif pause_due['utterance'] == shown['utterance']:
                     pause_due['utterance'] = None
                     _finalize(audio_buffer, 'pause')
                     audio_buffer = io.BytesIO()
-                    held.clear()
                     last_transcribe_size = 0
                     continue
-                # Nothing is trimmed while "nobody has spoken": until 2026-11-30
-                # audio under the loudness line was cut down to the newest interim
-                # window here, so a quiet voice on an open mic lost everything
-                # older than ~6 s before any model heard it (owner 2026-11-30).
-                # The buffer is decoded whole at the pause, at the page's end, or
-                # at the long-buffer flush above, as on 2026-10-30.
+                elif labels is not None:
+                    # Asked on while they do not act, so they come back.
+                    labels.ask(received, shown['utterance'])
 
             # Interim transcription every STREAM_CHUNK_BYTES.
+            #
+            # Rule 2 of the labels: while they act, no interim is decoded for a
+            # buffer that holds no labelled speech, so room sound never reaches
+            # Whisper on the way.
             #
             # Realtime fix: decode ONLY the most-recent
             # STREAM_INTERIM_WINDOW_BYTES of audio, not the whole buffer
@@ -3214,7 +3736,8 @@ async def _stt_stream_handler(websocket):
             # on the newest window once it is done, so interims never queue up
             # behind the speaker.
             if (buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
-                    and (interim_task is None or interim_task.done())):
+                    and (interim_task is None or interim_task.done())
+                    and not (labels_act and not labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size
@@ -3234,6 +3757,10 @@ async def _stt_stream_handler(websocket):
             except asyncio.TimeoutError:
                 logger.warning("STT stream: the last decode did not finish within %s s",
                                STREAM_DRAIN_TIMEOUT_S)
+        if labels is not None:
+            # Who spoke when (C3, S4): a request still in flight finishes
+            # before the stream ends.
+            await labels.close()
         # Seen at INFO: on 2026-11-24 the owner's mic socket ended at ~14:39
         # with only a DEBUG line, and the page kept showing Stop.
         logger.info(
@@ -3474,7 +4001,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
 def start_stt_stream_server(port: int = 0) -> Optional[int]:
     """Start the streaming STT WebSocket server in a daemon thread.
 
-    Same pattern as DiarizationService — asyncio event loop in a thread.
+    An asyncio event loop in a thread.
 
     Args:
         port: Port to bind (0 = auto-select from port registry or dynamic)

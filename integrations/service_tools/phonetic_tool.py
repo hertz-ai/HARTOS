@@ -60,10 +60,13 @@ FETCH_FREE_SHARE = 0.5
 #: Only the voice window reads them; tool loading never does.
 PHONES_WORDS = ('speech therapy', 'speech delay', 'articulation', 'phonetic')
 
-#: The persons whose own latest turn was with an agent that works on speech,
-#: with when it was.  Phones are worked out only for them, for the speaker's
-#: session window: the phone's transcribe route hears inside its request, so
-#: phones for everyone made every transcription wait (review of 5ecf725e8).
+#: Each person's own latest turn: (when it was, its agent's prompt_id, whether
+#: that agent works on speech).  Phones are worked out only for persons whose
+#: turn says so, for the speaker's session window: the phone's transcribe
+#: route hears inside its request, so phones for everyone made every
+#: transcription wait (review of 5ecf725e8).  The agent is who the person is
+#: talking to now (current_agent), read by both hearing routes through the
+#: one speaker place (S0, identity design 12-03, review F1).
 _wanted = {}
 _wanted_lock = threading.Lock()
 
@@ -224,24 +227,38 @@ def ready() -> bool:
     return False
 
 
-def want_phones(person: str, wanted: bool) -> None:
-    """The person's own turn says whether their current agent works on speech
+def want_phones(person: str, wanted: bool, agent=None) -> None:
+    """The person's own turn says which agent they are talking to
+    (``agent``, its prompt_id) and whether it works on speech
     (reuse_recipe._reuse_agent_hears_phones); their latest turn decides.
     Marks older than the session window are forgotten here."""
     now = time.time()
     with _wanted_lock:
-        for gone in [p for p, at in _wanted.items() if now - at > IDLE_S]:
+        for gone in [p for p, mark in _wanted.items() if now - mark[0] > IDLE_S]:
             del _wanted[gone]
-        if wanted:
-            _wanted[str(person)] = now
-        else:
-            _wanted.pop(str(person), None)
+        _wanted[str(person)] = (now, None if agent is None else str(agent), bool(wanted))
+
+
+def _mark(person):
+    """The person's latest turn's mark within the session window, or None."""
+    with _wanted_lock:
+        mark = _wanted.get(str(person))
+    return mark if mark is not None and time.time() - mark[0] <= IDLE_S else None
 
 
 def _is_wanted(person) -> bool:
-    with _wanted_lock:
-        at = _wanted.get(str(person))
-    return at is not None and time.time() - at <= IDLE_S
+    mark = _mark(person)
+    return bool(mark and mark[2])
+
+
+def current_agent(person):
+    """The prompt_id of the agent ``person``'s own latest turn was with,
+    within the session window, or None (no turn yet, or an older one): whose
+    persona voice profiles a voice heard on their device is matched against
+    (S0, identity design 12-03).  Read by ResonanceIdentifier.hear_voice for
+    both hearing routes.  A hint, never a gate: it authorises nothing."""
+    mark = _mark(person)
+    return mark[1] if mark else None
 
 
 def phones_wanted(person) -> bool:

@@ -114,6 +114,90 @@ def test_a_failed_turn_over_http_is_not_training_data():
         'turn failed: ')
 
 
+# ── Every no-response says why (B2) ──
+# Owner 2026-12-01 (D2): a background agent's failure reaches its person in
+# plain words.  The daemon's dispatch-failure pause tells the goal's person
+# dispatch_failure_pause_reason(n, why), with "(last: why)" when dispatch
+# recorded a cause; all 10 such pauses on this desktop had none, because
+# these returns recorded nothing.  None of them is marked 'deferred:': what
+# counts toward the auto-pause is unchanged.
+
+def _held_reason(**overrides):
+    """dispatch_goal through the gates with one of them refusing, then the
+    reason it recorded."""
+    modules = _gates('unused')
+    # A failed POST re-queues the goal's prompt; nothing real is queued here.
+    modules['integrations.agent_engine.instruction_queue'] = MagicMock()
+    for name, module in overrides.pop('modules', {}).items():
+        modules[name] = module
+    with patch.dict('sys.modules', modules), \
+            patch.object(dispatch_mod, '_cb_record_failure'), \
+            patch.object(dispatch_mod, 'is_user_recently_active',
+                         return_value=False), \
+            patch.object(dispatch_mod, '_get_distributed_coordinator',
+                         return_value=None), \
+            patch.object(dispatch_mod, 'local_chat_dispatch',
+                         return_value=overrides.pop('local', ('unavailable', None))), \
+            patch.object(dispatch_mod, '_cb_is_open',
+                         return_value=overrides.pop('breaker_open', False)), \
+            patch.object(dispatch_mod, '_local_dispatch_base_url',
+                         return_value='http://127.0.0.1:1'), \
+            patch.object(dispatch_mod, '_internal_auth_headers',
+                         return_value={}), \
+            patch.object(dispatch_mod, 'pooled_post', **overrides):
+        assert dispatch_mod.dispatch_goal('p', 'u1', 'g-held', 'marketing') is None
+    why = dispatch_mod.dispatch_failure_reason('g-held')
+    assert why and not why.startswith('deferred:'), why
+    return why
+
+
+def test_a_budget_refusal_says_why():
+    gate = MagicMock(pre_dispatch_budget_gate=MagicMock(
+        return_value=(False, 'goal spark budget exhausted (120/120)')))
+    why = _held_reason(modules={'integrations.agent_engine.budget_gate': gate})
+    assert 'goal spark budget exhausted (120/120)' in why, why
+
+
+def test_a_guardrail_refusal_says_why():
+    guardrails = MagicMock()
+    guardrails.GuardrailEnforcer.before_dispatch.return_value = (
+        False, 'the goal asks for data_access consent', 'p')
+    why = _held_reason(modules={'security.hive_guardrails': guardrails})
+    assert 'the goal asks for data_access consent' in why, why
+
+
+def test_a_turn_the_local_model_did_not_take_says_why():
+    why = _held_reason(local=('deferred', None))
+    assert 'did not start' in why, why
+
+
+def test_an_unanswered_chat_service_says_why():
+    assert 'did not start' in _held_reason(breaker_open=True)
+
+
+def test_a_chat_service_error_says_its_status():
+    reply = SimpleNamespace(status_code=500, text='Internal Server Error')
+    assert 'HTTP 500' in _held_reason(return_value=reply)
+
+
+def test_an_unreachable_chat_service_says_why():
+    import requests
+    why = _held_reason(side_effect=requests.ConnectionError('refused'))
+    assert 'refused' in why, why
+
+
+def test_a_withheld_answer_says_why():
+    guardrails = MagicMock()
+    guardrails.GuardrailEnforcer.before_dispatch.return_value = (True, 'ok', 'p')
+    guardrails.GuardrailEnforcer.after_response.return_value = (
+        False, 'the answer named a private address')
+    reply = SimpleNamespace(status_code=200,
+                            json=lambda: {'response': 'Posted the thread.'})
+    why = _held_reason(modules={'security.hive_guardrails': guardrails},
+                       return_value=reply)
+    assert 'the answer named a private address' in why, why
+
+
 # ── The instruction queue ──
 
 _INSTRUCTION = SimpleNamespace(id='inst-0001', text='do the thing')

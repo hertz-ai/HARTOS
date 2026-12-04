@@ -309,14 +309,14 @@ def test_the_trim_takes_a_body_at_the_room_and_reports_one_token_more(
     body = {'model': 'llama', 'max_tokens': MAX_TOKENS, 'messages': msgs,
             'tools': [_entry_costing(wire, room)]}
     with caplog.at_level(logging.ERROR, logger=wire.logger.name):
-        _out, dropped, cut, _before, after, budget = wire._trim_to_budget(body)
+        _out, dropped, cut, _before, after, budget = wire.ContextFit.trim_to_budget(body)
     assert budget == floor and after == floor and (dropped, cut) == (0, 0)
     assert not _errors(caplog), _errors(caplog)
 
     caplog.clear()
     over = dict(body, tools=[_entry_costing(wire, room + 1)])
     with caplog.at_level(logging.ERROR, logger=wire.logger.name):
-        wire._trim_to_budget(over)
+        wire.ContextFit.trim_to_budget(over)
     assert any('TOOL SCHEMA' in m for m in _errors(caplog)), _errors(caplog)
 
 
@@ -332,7 +332,7 @@ def test_a_schema_the_fit_keeps_leaves_the_messages_their_floor(box, schema):
     body = {'model': 'llama', 'max_tokens': MAX_TOKENS,
             'messages': [{'role': 'user', 'content': 'hello'}],
             'tools': [_entry_costing(wire, schema)]}
-    budget = wire._trim_to_budget(body)[5]
+    budget = wire.ContextFit.trim_to_budget(body)[5]
     assert budget >= floor, (
         'a %d-token schema the fit keeps left the messages %d tokens, under '
         'the floor of %d' % (schema, budget, floor))
@@ -346,4 +346,4 @@ def test_a_body_without_a_schema_keeps_the_reserves_rule(wire, monkeypatch):
                         lambda: 900 + MAX_TOKENS + WIRE_TRIM_SAFETY_MARGIN_TOKENS)
     body = {'model': 'llama', 'max_tokens': MAX_TOKENS,
             'messages': [{'role': 'user', 'content': 'hello'}]}
-    assert wire._trim_to_budget(body)[5] == 900
+    assert wire.ContextFit.trim_to_budget(body)[5] == 900

@@ -60,6 +60,9 @@ def rr(monkeypatch, tmp_path):
                                                {'name': 'Therapist'}], 'flows': []}),
                       encoding='utf-8')
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
+    cl._agent_config_cache.pop(str(P), None)
     with Flask('join-test').app_context():
         yield rr
 

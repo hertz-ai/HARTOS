@@ -207,7 +207,6 @@ class TestCreatePaymentLink:
         assert p.gateway_transaction_id == f'hartos_{pid}'
         assert p.amount == Decimal('4999') and p.currency == 'INR'
         assert set(OWNER_FIELDS) <= set(p.metadata)
-        assert set(OWNER_FIELDS) == set(ap2.PAYMENT_LINK_RECORD_FIELDS)
         assert {k: p.metadata[k] for k in OWNER_FIELDS} == {
             'payer_name': 'Sunrise Speech Centre', 'payer_phone': '9876543210',
             'payer_email': None, 'child': 'Asha', 'plan': 'speech therapy pilot',

@@ -267,6 +267,27 @@ def test_the_desktop_note_carries_the_cards_fields(world, monkeypatch):
     assert note['request_id'] == push['data']['request_id']
 
 
+def test_the_note_carries_the_push_words(world, monkeypatch):
+    """AGT-73 (owner OW1113 2026-12-01 "Yes, copy title+body", re-confirmed 12-03: the phone's
+    in-app card shows the push's exact words): the ask's note carries its push's title and
+    body, the one builder's (consent_prompt_push), so the phone's card for a note says what its
+    lock-screen push says."""
+    _ask_post()
+    ((topic, data, msg_id),) = [e for e in world.emitted
+                                if e[0] == 'consent.request']
+    notes = []
+    from integrations.social import realtime
+    monkeypatch.setattr(realtime, 'on_notification',
+                        lambda uid, note, push=None: notes.append(note))
+    monkeypatch.setattr('core.platform.events.emit_event',
+                        lambda *a, **k: None)
+    _real_emit(topic, data, msg_id=msg_id)
+    (note,) = notes
+    (push,) = _pushes(world)
+    assert push['title'] and push['body']
+    assert (note['title'], note['body']) == (push['title'], push['body'])
+
+
 def test_the_desktop_answer_starts_the_channel(world, phone):
     """The desktop card answers as Android's card does (f2d640b49): its type,
     the ask's request_id and what was typed, naming no scope and no node, so

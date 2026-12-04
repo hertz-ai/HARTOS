@@ -85,7 +85,7 @@ def consent(monkeypatch):
 
     class _Consent:
         @staticmethod
-        def check_or_request(db, owner, ctype, scope='*', reason=''):
+        def check_or_request(db, owner, ctype, scope='*', reason='', items=None):
             ans = state['answers'].get(scope)
             if ans is None:
                 state['asked'].append(scope)

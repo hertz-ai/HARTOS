@@ -31,7 +31,7 @@ import pytest
 
 from integrations.agent_engine import person_ask as _person_ask
 from tests.unit.test_the_approved_plan_is_the_saved_plan import (  # noqa: F401
-    APPROVE, CREATOR, OWNER, PID, REFINEMENT, USER, _actions, _held, _oscillate,
+    APPROVE, CREATOR, OWNER, PID, REFINEMENT, USER, _actions, _held, _disagree,
     _plan, hie, run)
 
 #: The real ask and its reader, before the ``run`` fixture fakes them.
@@ -273,8 +273,9 @@ def test_the_owners_answer_wins_over_the_reviewer(real, answer):
 
 
 def test_a_hold_for_another_reason_is_put_to_the_owner_again(real):
-    """The yo-yo hold is the plan's own trouble, not the reviewer's."""
-    _oscillate(real)
+    """A plan held after three rounds without agreement is the plan's own
+    trouble, not the reviewer's."""
+    _disagree(real)
     real.call(**DAEMON)
     assert _held(real)[1]['why'] not in REASONS
     reviewed = len(real.reviewed)

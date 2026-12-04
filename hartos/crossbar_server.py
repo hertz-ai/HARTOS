@@ -145,7 +145,8 @@ async def on_compute_request(msg, subscribed_owner=None):
     # now follows sign-in, so once it no longer names the subscribed owner
     # this node has changed hands and the old topic's requests are dropped
     # until the session rejoins and subscribes for the new owner.
-    current_owner = os.environ.get('HEVOLVE_OWNER_USER_ID', '')
+    from integrations.agent_engine.capability_setup import setup_owner
+    current_owner = setup_owner() or ''
     owner_id = subscribed_owner if subscribed_owner is not None else current_owner
     if not owner_id:
         return
@@ -216,7 +217,8 @@ async def _subscribe_compute_relay(session):
     sign-in and sign-out, so reading it per message would run a request that
     arrived on the previous owner's topic as the new owner.
     """
-    owner_id = os.environ.get('HEVOLVE_OWNER_USER_ID', '')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner_id = setup_owner() or ''
     if owner_id:
         compute_topic = f"com.hertzai.hevolve.compute.request.{owner_id}"
 

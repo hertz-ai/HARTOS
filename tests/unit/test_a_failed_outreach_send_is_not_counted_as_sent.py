@@ -605,21 +605,21 @@ def test_a_long_bounce_list_is_bounded_and_the_trimmed_view_keeps_the_ab_stats(
     or 8,000 chars (n_ctx 4096 on the installed build) then dropped the A/B
     stats, which sat before the list.  Now the counts cover all of them,
     the list holds the newest UNDELIVERED_LIST_LIMIT, and ab_test is last."""
-    from core.llm_outbound_logger import _truncate_msg_content
+    from core.llm_outbound_logger import ContextFit
     _twenty_bounced(store, channels)
 
     out = _journey_tools(store, monkeypatch)['view_journey_pipeline']()
 
     assert len(out) > 4000, len(out)                    # the 4,000 cut happens
     for budget in (4000, 8000):
-        cut, _ = _truncate_msg_content({'role': 'tool', 'content': out},
+        cut, _ = ContextFit.truncate_msg_content({'role': 'tool', 'content': out},
                                        budget, '...', lambda c: c)
         assert '"ab_test"' in cut['content'], (budget, len(out))
         # Review of 82a1248ee: the counts sat before the list, where the
         # cut removed them, so the agent could not tell 20 had bounced.
         assert '"given_up": 20' in cut['content'], (budget, len(out))
     status = _tools(store, monkeypatch)['get_pipeline_status']()
-    cut, _ = _truncate_msg_content({'role': 'tool', 'content': status},
+    cut, _ = ContextFit.truncate_msg_content({'role': 'tool', 'content': status},
                                    4000, '...', lambda c: c)
     assert '"given_up": 20' in cut['content'], len(status)
     listed = _summary(out)

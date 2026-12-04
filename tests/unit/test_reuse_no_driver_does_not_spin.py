@@ -185,19 +185,16 @@ class ReuseNoDriverDoesNotSpin(unittest.TestCase):
                     "make real progress on their next pass")
 
     def test_predicate_is_the_existing_one(self):
-        """Reuse the canonical autonomy predicate — do not add a second.  The
-        guard reads it: _reuse_runs_alone calls _reuse_action_is_autonomous."""
-        self.assertEqual(
-            self.src.count('def _reuse_action_is_autonomous('), 1,
-            'one autonomy predicate, no parallel copy')
+        """The guard reads the one ask rule, this run's window_asked: a step
+        runs alone exactly when it has not asked (owner 2026-12-02, D3)."""
         guard = [n for n in ast.walk(self.tree)
                  if isinstance(n, ast.FunctionDef) and n.name == _GUARD]
         self.assertEqual(len(guard), 1, f'one {_GUARD}')
         self.assertTrue(
             [c for c in ast.walk(guard[0]) if isinstance(c, ast.Call)
              and isinstance(c.func, ast.Name)
-             and c.func.id == '_reuse_action_is_autonomous'],
-            f'{_GUARD} must read the canonical autonomy predicate')
+             and c.func.id == 'window_asked'],
+            f'{_GUARD} must read the one ask rule (window_asked)')
 
 
 if __name__ == '__main__':

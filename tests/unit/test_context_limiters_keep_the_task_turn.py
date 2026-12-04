@@ -116,7 +116,7 @@ def test_words_over_the_per_message_cap_keep_the_steps_boundary():
     head-first by the limiter, and the "follow these steps:" boundary went
     with them before the wire trim saw the turn.  The limiter keeps the
     marker and the words whole and cuts only the steps -- the rule the trim
-    uses (core.llm_outbound_logger.must_keep_head)."""
+    uses (core.llm_outbound_logger.ContextFit.must_keep_head)."""
     from core.constants import ACTION_STEPS_SEPARATOR
     words = ' '.join('word%d' % i for i in range(1500))
     head = 'Perform this action -> Action #1:summarize\n\n' + words

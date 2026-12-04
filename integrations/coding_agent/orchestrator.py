@@ -858,9 +858,10 @@ def _check_coding_capabilities() -> None:
         # 'runs_commands': someone can allow a command here, the owner
         # computer_control_block asks (HEVOLVE_OWNER_USER_ID, the variable
         # it reads on every call).  With none it refuses every command.
+        from integrations.agent_engine.capability_setup import setup_owner
         value = {'runs_tasks': get_coding_orchestrator().can_run(available),
                  'maps_repos': 'aider_native' in available,
-                 'runs_commands': bool(os.environ.get('HEVOLVE_OWNER_USER_ID'))}
+                 'runs_commands': bool(setup_owner())}
     except Exception as e:
         logger.warning("coding capability check failed (%s: %s); the last "
                        "answer stands", type(e).__name__, e)

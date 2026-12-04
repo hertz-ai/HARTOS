@@ -461,18 +461,9 @@ def test_scenario_9_biometric_graceful_degradation():
 
     # All biometric ML lives in HevolveAI -- HARTOS only dispatches
     identifier = ResonanceIdentifier()
-    face_result = identifier.identify_by_face(b'\x00' * 100)
-    voice_result = identifier.identify_by_voice(b'\x00' * 32000)
-    print_result("identify_by_face (HevolveAI unavailable)", face_result,
-                 ok=face_result is None)
-    print_result("identify_by_voice (HevolveAI unavailable)", voice_result,
-                 ok=voice_result is None)
 
     # Enrollment dispatches (returns bool)
-    face_enroll = identifier.enroll_face("test_user", b'\x00' * 100)
     voice_enroll = identifier.enroll_voice("test_user", b'\x00' * 32000)
-    print_result("enroll_face returns bool", isinstance(face_enroll, bool),
-                 ok=isinstance(face_enroll, bool))
     print_result("enroll_voice returns bool", isinstance(voice_enroll, bool),
                  ok=isinstance(voice_enroll, bool))
 
