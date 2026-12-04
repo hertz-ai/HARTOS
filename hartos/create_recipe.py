@@ -496,6 +496,7 @@ tool_logger.propagate = False  # Prevent double logging
 # ctx['log_tool_execution'] sourced from THIS module's namespace, so the
 # re-import here preserves their wiring with zero behavior change.
 from core.tool_logging import log_tool_execution  # noqa: E402  (after logger config)
+from core.tool_refusal import ToolRefused  # noqa: E402  (a tool's refusal, D2)
 
 
 from core.session_cache import TTLCache  # early import — needed before first TTLCache usage below
@@ -1632,17 +1633,19 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
             # Never dispatch destructive commands or control user's computer without consent
             from integrations.vlm.safety import (
                 destructive_computer_operation, computer_control_block)
-            from core.constants import TOOL_FAILURE_RESULTS
+            from integrations.vlm.response_view import refused_before_start
 
+            # A refused run raises (D2): the executor's one catch answers the
+            # model, and core.constants.tool_reply_failed reads it as failed.
             _op_refusal = destructive_computer_operation(instructions)
             if _op_refusal:
                 tool_logger.warning(f"Computer operation refused: {_op_refusal}")
-                return f"{TOOL_FAILURE_RESULTS[0]}\n{_op_refusal}"
+                raise refused_before_start('destructive_operation', _op_refusal)
 
             _consent_refusal = computer_control_block(prompt_id)
             if _consent_refusal:
                 tool_logger.warning(f"Computer control consent refused: {_consent_refusal}")
-                return f"{TOOL_FAILURE_RESULTS[0]}\n{_consent_refusal}"
+                raise refused_before_start('consent_required', _consent_refusal)
 
             user_prompt = f'{user_id}_{prompt_id}'
             role_number = get_current_flow(user_prompt)
@@ -1849,17 +1852,17 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
 
                     vlm_context = "\n\n".join(vlm_context_parts)
 
-                # Honest failure: if the action was refused or incomplete due to safety/consent,
-                # return TOOL_FAILURE_RESULTS so downstream verifier does not confuse it with success.
+                # Honest failure: an action refused or left incomplete
+                # (safety, consent, a pause, a timeout) raises, so the
+                # verifier and the banker read it as failed (D2).
                 if vlm_status in ('blocked', 'incomplete') or response.get('exit_reason') in ('consent_required', 'destructive_operation'):
-                    from core.constants import TOOL_FAILURE_RESULTS
                     from integrations.vlm import response_view as _rv_fail
                     # How it ended, what to do now (core.tool_refusal, owner
-                    # 11-09) and the steps the refusal names: the one layout
-                    # REUSE's command tool returns (response_view.failure_reply).
-                    return _rv_fail.failure_reply(
-                        TOOL_FAILURE_RESULTS[0], response,
-                        fallback=vlm_context or 'Computer action refused')
+                    # 11-09) and the steps the refusal names: the one refusal
+                    # REUSE's command tool raises too.
+                    _unfinished = _rv_fail.failure_refusal(response)
+                    if _unfinished is not None:
+                        raise _unfinished
 
                 # Create VLM agent file for future reuse if no matching recipe was found
                 if not matching_recipe and vlm_status == 'success':
@@ -2007,6 +2010,10 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
 
     Note: Received response in legacy format. Consider updating the {os_to_control} companion app."""
 
+        except ToolRefused:
+            # The tool's own refusal is its failed call, raised to the
+            # executor (D2), never this catch's reply.
+            raise
         except Exception as e:
             error_message = traceback.format_exc()
             tool_logger.error(f"Error executing command:\n{error_message}")
@@ -7836,11 +7843,12 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
             #  * a tool call, answered by a tool message whose tool_responses
             #    carry the call's id.  A reply that core.constants
             #    .tool_reply_failed reads as a failure means the call did not
-            #    do its work: the executor's "Error: ...", core.tool_logging's
-            #    error envelope, or one of TOOL_FAILURE_RESULTS -- which this
-            #    module's own execute_windows_or_android_command returns when
+            #    do its work: the executor's "Error: ..." -- which answers
+            #    this module's own execute_windows_or_android_command when
             #    it refuses (operator gate, computer-control consent, a VLM
-            #    loop that could not finish).  Banking those made a failed
+            #    loop that could not finish) -- or, in an older chat, one of
+            #    TOOL_FAILURE_RESULTS or core.tool_logging's former error
+            #    envelope.  Banking those made a failed
             #    save_data_in_memory the recipe, and (review of dd46b4da0) a
             #    desktop action refused for want of consent a step REUSE
             #    would replay.  The REUSE fabrication gate reads the same

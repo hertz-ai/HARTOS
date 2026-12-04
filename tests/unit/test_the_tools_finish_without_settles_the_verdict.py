@@ -121,7 +121,7 @@ def test_the_txt2img_alias_settles_an_image_step(completion):
     """The step names text_2_image and ran as txt2img (both names serve the
     one closure, as live)."""
     case = completion('text_2_image: make a picture of a bag of rice',
-                      image_not_made('txt2img', 'ReadTimeout'), 'txt2img',
+                      str(image_not_made('txt2img', 'ReadTimeout')), 'txt2img',
                       also_serves=('text_2_image',))
     assert case.verdict('pending')['action'] == 'force_fallback'
     assert case.state() == case.S.COMPLETED
@@ -155,7 +155,7 @@ def test_an_error_verdict_on_create_ads_own_refusal_completes_the_step(
 # ── (c) another tool's refusal is not this step's ─────────────────────
 
 def test_another_tools_finish_without_refusal_does_not_settle_it(completion):
-    case = completion(AD_STEP, image_not_made('txt2img', 'ReadTimeout'),
+    case = completion(AD_STEP, str(image_not_made('txt2img', 'ReadTimeout')),
                       'txt2img', also_serves=('create_ad',))
     verdict = {'status': 'pending', 'action_id': 1}
     assert case.lh.verdict_the_tool_settles(case.h.UP, 1, verdict) is verdict
@@ -204,7 +204,7 @@ _POSTED = '{"success": true, "post_id": "p1"}'
 
 
 def _two_tool_case(completion):
-    return completion(TWO_TOOL_STEP, image_not_made('txt2img', 'ReadTimeout'),
+    return completion(TWO_TOOL_STEP, str(image_not_made('txt2img', 'ReadTimeout')),
                       'txt2img', also_serves=('text_2_image',
                                               'create_social_post'))
 

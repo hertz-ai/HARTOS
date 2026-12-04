@@ -17,11 +17,15 @@ What these tests hold, each by calling the real code:
   * a JSON reply whose top-level status is 'refused' is a failed call, so the
     CREATE banker does not bank it as a recipe step (it did: ask_person's
     refusal opened with '{' and neither failure rule saw it);
-  * core.tool_logging.log_tool_execution, which every registered tool returns
-    through, logs one [TOOL-REFUSAL-NO-HINT] line for a failed reply that
-    carries no hint, and none for a hinted refusal or a real result;
-  * the envelope for a tool that RAISED tells the model what to do instead of
+  * the reply for a tool that RAISED tells the model what to do instead of
     "Check logs", which it cannot read.
+
+Design d2 (owner D1/D2, 2026-12-01): a call that cannot be done RAISES
+core.tool_refusal.ToolRefused, whose problem and fix are required, so the
+[TOOL-REFUSAL-NO-HINT] count of returned replies is gone; the tool's one
+catch writes one record per failed call
+(tests/unit/test_a_tool_failure_is_raised_and_caught_once.py).  A tool
+called directly here is read as the model reads it (tests/unit/tool_reply).
 """
 import asyncio
 import json
@@ -36,16 +40,15 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import core.tool_logging as tl  # noqa: E402
-from core.constants import (  # noqa: E402
-    TOOL_EXECUTION_FAILED_PREFIX, tool_reply_failed)
+from core.constants import tool_reply_failed  # noqa: E402
 from core.tool_logging import log_tool_execution  # noqa: E402
 import core.tool_refusal as tool_refusal  # noqa: E402
 from core.tool_refusal import (  # noqa: E402
     NOTE_KEY, RETRY_AFTER_FIX, RETRY_LATER, RETRY_NEVER, RETRY_OTHER_TOOL,
-    is_json_refusal, refusal_fields, refusal_has_hint, refuse)
+    is_json_refusal, refusal_fields, refuse)
 from tests.unit.test_trace_action_banking import banked  # noqa: E402,F401
-
-NO_HINT = '[TOOL-REFUSAL-NO-HINT]'
+from tests.unit.tool_reply import reply_of  # noqa: E402
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint  # noqa: E402
 
 # ask_person's refusal as HEAD writes it (person_ask.py, the tool reply).
 ASK_REFUSED = json.dumps({'answered': False, 'refused': 'too_many_open_asks',
@@ -75,10 +78,6 @@ def tool_log(monkeypatch):
     yield handler.lines
     logger.removeHandler(handler)
     logger.setLevel(old_level)
-
-
-def _no_hint_lines(lines):
-    return [line for line in lines if NO_HINT in line]
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +172,6 @@ def test_a_reply_that_cannot_be_a_refusal_is_never_parsed(monkeypatch):
     monkeypatch.setattr(tool_refusal, '_json_object', counting)
     big = json.dumps({'status': 'ok', 'rows': ['x' * 64] * 20000})
     assert not is_json_refusal(big)
-    assert not refusal_has_hint(big)
     assert parsed == [], parsed
     assert is_json_refusal(ASK_REFUSED)
     assert parsed, 'a reply naming "refused" must still be read'
@@ -195,93 +193,22 @@ def test_a_refused_ask_is_not_banked_as_a_recipe_step(banked):
 
 
 # ---------------------------------------------------------------------------
-# Enforcement: every registered tool's reply passes log_tool_execution.
-# ---------------------------------------------------------------------------
-@pytest.mark.parametrize('reply', [
-    'Error: Key not usable.',
-    ASK_REFUSED,
-])
-def test_a_failed_reply_with_no_hint_is_counted_once(tool_log, reply):
-    @log_tool_execution
-    def ask_person(question):
-        return reply
-
-    assert ask_person('Which day?') == reply      # the reply is not changed
-    lines = _no_hint_lines(tool_log)
-    assert len(lines) == 1, tool_log
-    assert 'ask_person' in lines[0], lines
-
-
-@pytest.mark.parametrize('reply', [
-    refuse('ask_person', 'three questions are already waiting',
-           'wait for an answer', retry=RETRY_LATER),
-    json.dumps({'answered': False, **refusal_fields(
-        'ask_person', 'too_many_open_asks', 'three questions are already '
-        'waiting', 'wait for an answer', retry=RETRY_LATER)}),
-    # A JSON refusal whose note a tool wrote in its own words, not through
-    # refuse() (person_ask's notes): the note is the hint.
-    json.dumps({'answered': False, 'refused': 'too_many_open_asks',
-                'status': 'refused',
-                'note': 'Three questions to this person are already waiting; '
-                        'wait for one to be answered before asking again.'}),
-    # An older failure text with the hint appended still says what to do.
-    'Not able to perform this action now please try later\n' + refuse(
-        'ask_person', 'the companion app is closed', 'open it first'),
-    'Saved at teach.10202',
-    json.dumps({'answered': True, 'status': 'answered', 'answer': 'Friday'}),
-])
-def test_a_hinted_refusal_or_a_real_result_is_not_counted(tool_log, reply):
-    @log_tool_execution
-    def ask_person(question):
-        return reply
-
-    assert ask_person('Which day?') == reply
-    assert _no_hint_lines(tool_log) == [], tool_log
-
-
-def test_an_async_tool_is_counted_the_same_way(tool_log):
-    @log_tool_execution
-    async def ask_person(question):
-        return ASK_REFUSED
-
-    assert asyncio.run(ask_person('Which day?')) == ASK_REFUSED
-    assert len(_no_hint_lines(tool_log)) == 1, tool_log
-
-
-def test_the_count_never_breaks_the_tool(tool_log, monkeypatch):
-    """It sits on every tool's return path: a fault in the check is a debug
-    line, never a lost reply."""
-    import core.constants as constants
-
-    def broken(_content):
-        raise RuntimeError('rule unavailable')
-
-    monkeypatch.setattr(constants, 'tool_reply_failed', broken)
-
-    @log_tool_execution
-    def ask_person(question):
-        return 'Error: Key not usable.'
-
-    assert ask_person('Which day?') == 'Error: Key not usable.'
-    assert _no_hint_lines(tool_log) == [], tool_log
-
-
-# ---------------------------------------------------------------------------
 # A tool that raised.
 # ---------------------------------------------------------------------------
 def test_a_tool_that_raised_tells_the_model_what_to_do(tool_log):
-    @log_tool_execution
+    """LangChain's wrapper answers the raise itself (plain_errors=True), with
+    the executor's text (core.tool_logging.refusal_for)."""
+    @log_tool_execution(name='list_book_chapters', plain_errors=True)
     def list_book_chapters(title):
         raise KeyError(title)
 
     reply = list_book_chapters('The Art of Computer Programming')
-    assert reply.startswith(TOOL_EXECUTION_FAILED_PREFIX)
+    assert reply.startswith('Error: the list_book_chapters call could not be '
+                            "done: it raised KeyError: 'The Art of Computer "
+                            "Programming'."), reply
     assert tool_reply_failed(reply), reply
-    payload = json.loads(reply[len(TOOL_EXECUTION_FAILED_PREFIX):])
-    suggestion = payload['suggestion']
-    assert 'log' not in suggestion.lower(), suggestion
-    assert 'list_book_chapters' in suggestion, suggestion
-    assert 'do not repeat it' in suggestion, suggestion
+    assert 'log' not in reply.lower(), reply
+    assert 'do not repeat the call' in reply, reply
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +297,7 @@ def test_a_placeholder_key_refusal_says_what_to_change(store_dir, tool):
     tools = _tools(_store())
     args = ('teach.<user_id>', PROGRESS) if tool == 'save_data_in_memory' \
         else ('teach.<user_id>',)
-    reply = tools[tool](*args)
+    reply = reply_of(tools[tool], *args)
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
     assert f'Call {tool} again only with that changed' in reply, reply
 
@@ -404,7 +331,7 @@ def vision(monkeypatch):
 def test_an_image_link_the_service_cannot_read_says_to_fix_the_link(
         store_dir, vision, status, words):
     vision.append(status)
-    reply = _tools(_store())['get_text_from_image']('http://example.test/a.png')
+    reply = reply_of(_tools(_store())['get_text_from_image'], 'http://example.test/a.png')
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
     assert words in reply and 'direct link to an image file' in reply, reply
     assert 'again only with that changed' in reply, reply
@@ -412,7 +339,7 @@ def test_an_image_link_the_service_cannot_read_says_to_fix_the_link(
 
 def test_a_failing_image_service_says_not_to_call_again_now(store_dir, vision):
     vision.append(503)
-    reply = _tools(_store())['get_text_from_image']('http://example.test/a.png')
+    reply = reply_of(_tools(_store())['get_text_from_image'], 'http://example.test/a.png')
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
     assert 'HTTP 503' in reply and 'do not call get_text_from_image again now' in reply
 
@@ -524,87 +451,26 @@ def test_an_image_link_the_filter_refuses_says_what_to_pass(store_dir, monkeypat
         raise ValueError('private address')
 
     monkeypatch.setattr(sanitize, 'validate_url', refuse_link)
-    reply = _tools(_store())['get_text_from_image']('http://10.0.0.5/a.png')
+    reply = reply_of(_tools(_store())['get_text_from_image'], 'http://10.0.0.5/a.png')
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
     assert 'private address' in reply and 'public http or https link' in reply
 
 
 # ---------------------------------------------------------------------------
-# Enforcement in the executor: tools registered as plain callables.
+# A plain tool's own return reaches the model as it was.
 # ---------------------------------------------------------------------------
-# Review of 2ddf102da, F2: the count lived only in log_tool_execution, so the
-# families that register plain callables (reel studio, news, finance,
-# commerce, remote desktop, media, ...) never reached it -- its probe logged 0
-# lines for a plain tool and 1 once the same tool was wrapped.  The patched
-# executor is the path every autogen tool reply takes, so it counts what the
-# wrapper did not.
-@pytest.mark.parametrize('run_async', [False, True])
-def test_a_plain_tools_unhinted_refusal_is_counted_by_the_executor(
-        executor, tool_log, run_async):
-    def list_reel_clips(project: str) -> str:
-        return 'Error: project not found'
-
-    reply = _executed(executor, {'list_reel_clips': list_reel_clips},
-                      'list_reel_clips', '{"project": "p1"}', run_async=run_async)
-    assert reply == 'Error: project not found'       # the reply is not changed
-    lines = _no_hint_lines(tool_log)
-    assert len(lines) == 1, tool_log
-    assert 'list_reel_clips' in lines[0], lines
-
-
-def test_an_async_plain_tool_is_counted_by_the_executor(executor, tool_log):
-    async def list_reel_clips(project: str) -> str:
-        return ASK_REFUSED
-
-    reply = _executed(executor, {'list_reel_clips': list_reel_clips},
-                      'list_reel_clips', '{"project": "p1"}', run_async=True)
-    assert reply == ASK_REFUSED
-    assert len(_no_hint_lines(tool_log)) == 1, tool_log
-
-
-@pytest.mark.parametrize('run_async', [False, True])
-def test_a_wrapped_tool_is_counted_once_through_the_executor(
-        executor, tool_log, run_async):
-    """A tool wrapped by log_tool_execution counted its own reply; the
-    executor does not count it a second time."""
-    @log_tool_execution
-    def ask_person(question: str) -> str:
-        return ASK_REFUSED
-
-    _executed(executor, {'ask_person': ask_person}, 'ask_person',
-              '{"question": "Which day?"}', run_async=run_async)
-    assert len(_no_hint_lines(tool_log)) == 1, tool_log
-
-
-def test_an_async_wrapped_tool_is_counted_once_through_the_executor(
-        executor, tool_log):
-    """An async def gets log_tool_execution's other wrapper (async_wrapper),
-    which must carry the same mark, or the async executor counts its reply a
-    second time.  The proof run of 2026-11-12 left that mark's removal
-    (mutant E5) alive: every wrapped tool above is a plain def."""
-    @log_tool_execution
-    async def ask_person(question: str) -> str:
-        return ASK_REFUSED
-
-    reply = _executed(executor, {'ask_person': ask_person}, 'ask_person',
-                      '{"question": "Which day?"}', run_async=True)
-    assert reply == ASK_REFUSED
-    assert len(_no_hint_lines(tool_log)) == 1, tool_log
-
-
 @pytest.mark.parametrize('reply', [
+    'Error: project not found',
     refuse('list_reel_clips', 'no project named p1',
            'call list_reel_projects and use one of its names'),
     'clip_1.mp4, clip_2.mp4',
 ])
-def test_a_plain_tools_hinted_refusal_or_result_is_not_counted(
-        executor, tool_log, reply):
+def test_a_plain_tools_reply_is_not_changed(executor, reply):
     def list_reel_clips(project: str) -> str:
         return reply
 
     assert _executed(executor, {'list_reel_clips': list_reel_clips},
                      'list_reel_clips', '{"project": "p1"}') == reply
-    assert _no_hint_lines(tool_log) == [], tool_log
 
 
 # ---------------------------------------------------------------------------
@@ -663,7 +529,7 @@ def _send_tools():
 def test_a_message_that_still_holds_a_placeholder_is_refused_and_not_sent(
         tool_log, text, placeholder):
     tools, sent, _scheduled = _send_tools()
-    reply = tools['send_message_to_user'](text, False)
+    reply = reply_of(tools['send_message_to_user'], text, False)
     assert sent == [], 'the person must not receive the fill-in mark'
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
     assert placeholder in reply, reply
@@ -696,7 +562,8 @@ def test_a_message_without_a_placeholder_is_sent_as_written(tool_log, text):
 def test_a_timed_message_with_a_placeholder_is_refused_and_not_scheduled(
         tool_log):
     tools, _sent, scheduled = _send_tools()
-    reply = tools['send_message_in_seconds'](
+    reply = reply_of(
+        tools['send_message_in_seconds'],
         "Good morning, <child_name>! Ready for today's sounds?", 30)
     assert scheduled == [], scheduled
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
@@ -737,7 +604,7 @@ def _asked(monkeypatch, text, where):
 def test_a_blank_a_message_refuses_an_ask_refuses_too(
         tool_log, monkeypatch, where, text, blank):
     tools, sent, _scheduled = _send_tools()
-    reply = tools['send_message_to_user'](text, False)
+    reply = reply_of(tools['send_message_to_user'], text, False)
     assert sent == [] and blank in reply, reply
     out = _asked(monkeypatch, text, where)
     assert out['refused'] == 'unfilled_placeholder', out

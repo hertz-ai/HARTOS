@@ -23,6 +23,8 @@ THE RULE (core.tool_refusal.refuse)
   * RETRY_AFTER_FIX and RETRY_OTHER_TOOL do not: the agent can fix the
     call itself.
   * Text stored before the change still reads the same.
+  * The builders a tool raises (search, image, memory) return a
+    core.tool_refusal.ToolRefused; the model reads its text (design d2).
 
     python -m pytest tests/unit/test_a_refusal_the_agent_cannot_fix_tells_the_person.py -q
 """
@@ -53,6 +55,15 @@ def _sentence():
 def _said(reply):
     """How many times ``reply`` tells the model to tell the person."""
     return reply.lower().count('tell the person')
+
+
+def _text(refusal):
+    """The reply the model reads for a refusal a tool raises: the
+    executor's one catch hands it str(refusal) (core.tool_logging.
+    refusal_for)."""
+    from core.tool_refusal import ToolRefused
+    assert isinstance(refusal, ToolRefused), refusal
+    return str(refusal)
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +120,7 @@ def test_an_unknown_tool_is_not_told_to_tell_the_person():
 # The search refusals: the sentence once, their own copy gone.
 # ---------------------------------------------------------------------------
 def test_the_refused_search_says_it_once():
-    reply = empty_search_result(['mojeek: a bot-check page'])
+    reply = _text(empty_search_result(['mojeek: a bot-check page']))
     assert _sentence() in reply, reply
     assert _said(reply) == 1, reply
     assert 'make up a link' in reply and 'GOOGLE_API_KEY' in reply, reply
@@ -118,7 +129,7 @@ def test_the_refused_search_says_it_once():
 def test_a_refused_google_key_says_it_once():
     from hartos.helper import google_search_refusal
     refused_key = types.SimpleNamespace(status_code=401)
-    reply = google_search_refusal(refused_key, keyless_tried=False)
+    reply = _text(google_search_refusal(refused_key, keyless_tried=False))
     assert 'do not call google_search again now' in reply, reply
     assert _sentence() in reply, reply
     assert _said(reply) == 1, reply
@@ -147,14 +158,14 @@ _OLD_IMAGE = (
 
 
 def test_an_image_refusal_still_lets_its_step_finish():
-    for reply in (image_not_made('txt2img', 'unreachable'), _OLD_IMAGE):
+    for reply in (_text(image_not_made('txt2img', 'unreachable')), _OLD_IMAGE):
         assert refusal_lets_step_finish(reply, 'txt2img'), reply
         assert tool_reply_is_step_work(reply, 'txt2img'), reply
         assert tool_reply_failed(reply), reply
 
 
 def test_a_memory_refusal_still_lets_its_step_finish():
-    reply = recall_failed('recall_memory', 'long-term', OSError('disk'))
+    reply = _text(recall_failed('recall_memory', 'long-term', OSError('disk')))
     assert _sentence() in reply, reply
     assert refusal_lets_step_finish(reply, 'recall_memory'), reply
     assert tool_reply_is_step_work(reply, 'recall_memory'), reply
@@ -163,7 +174,7 @@ def test_a_memory_refusal_still_lets_its_step_finish():
 @pytest.mark.parametrize('said', [[], ['mojeek: a bot-check page']])
 def test_an_empty_search_still_reads_as_empty_and_finishes(said, monkeypatch):
     monkeypatch.delenv('SEARXNG_URL', raising=False)
-    reply = empty_search_result(said)
+    reply = _text(empty_search_result(said))
     assert is_empty_search_result(reply), reply
     assert refusal_lets_step_finish(reply, 'google_search'), reply
     assert tool_reply_is_step_work(reply, 'google_search'), reply

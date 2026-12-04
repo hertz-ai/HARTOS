@@ -1490,17 +1490,18 @@ def _search_said_line(said) -> str:
     return ('; '.join(said)[:600]).replace('\n', ' ')
 
 
-def search_refused_result(said) -> str:
-    """The refused answer: refuse('google_search', ...) naming what each
-    engine answered (``said``).  SEARXNG_URL is offered to the machine's
+def search_refused_result(said):
+    """The refused answer, a core.tool_refusal.ToolRefused for
+    'google_search' naming what each engine answered (``said``); its text
+    (str) is what the agent reads.  SEARXNG_URL is offered to the machine's
     owner only when it is not set already, and named, never its value."""
-    from core.tool_refusal import RETRY_FINISH_WITHOUT, refuse
+    from core.tool_refusal import RETRY_FINISH_WITHOUT, ToolRefused
     owner_can = "set GOOGLE_API_KEY and GOOGLE_CSE_ID"
     if not (_os.environ.get('SEARXNG_URL') or '').strip():
         owner_can += ", or set SEARXNG_URL to a SearXNG server"
     # What the person is told, and that the fix is theirs or the owner's, is
     # refuse()'s one sentence (core.tool_refusal.TELL_THE_PERSON).
-    return refuse(
+    return ToolRefused(
         'google_search',
         f"{SEARCH_REFUSED_PROBLEM}.  {SEARCH_ENGINES_SAID}{_search_said_line(said)}",
         "Do not make up a link or cite a source, and do not answer from "
@@ -1514,8 +1515,8 @@ def search_refused_result(said) -> str:
 NO_ENGINE_SAID: str = "no engine reported an answer"
 
 
-def empty_search_result(said=()) -> str:
-    """What a web search that gave no usable row tells the agent: the
+def empty_search_result(said=()):
+    """What a web search that gave no usable row raises: the
     search refusal (search_refused_result) naming what each engine answered
     (``said``, the engine's own words: "mojeek: a bot-check page ...").
 
@@ -1544,7 +1545,7 @@ def is_empty_search_result(body) -> bool:
     if head.strip() == EMPTY_SEARCH_RESULT.strip() and '\n' not in said:
         return True
     if (SEARCH_REFUSED_PROBLEM not in s or '\n' in s
-            or not s.startswith(search_refused_result(['\0']).split('\0')[0])):
+            or not s.startswith(str(search_refused_result(['\0'])).split('\0')[0])):
         return False
     from core.tool_refusal import refusal_lets_step_finish
     return refusal_lets_step_finish(s, 'google_search')
@@ -1606,15 +1607,22 @@ def tool_result_is_empty(body) -> bool:
 # [FAB-GUARD] unrun=[].  The gate asked "did a result come back", never "did
 # the tool do the work", so the one thing it exists to prevent happened with
 # the gate green.
+#
+# LEGACY READ ONLY (D2, commit B): no tool writes these any more -- a call
+# that cannot be done raises core.tool_refusal.ToolRefused -- and they are
+# still read because old conversations and banked steps carry them, as
+# EMPTY_SEARCH_RESULT is.
 TOOL_FAILURE_RESULTS: tuple = (
     "Not able to perform this action now please try later",
     "I'm unable to perform this action since the Hevolve A I Companion App is "
     "not running in your computer, Open the companion app & try again",
 )
 
-# How core.tool_logging's error envelope opens: a wrapped tool that RAISED
-# answers "Tool execution failed: {json}".  Here, not in tool_logging, so the
-# envelope's writer and tool_reply_failed below read one spelling.
+# How core.tool_logging's error envelope opened: a wrapped tool that RAISED
+# answered "Tool execution failed: {json}".  LEGACY READ ONLY (D2, commit
+# B): a raise is now answered by core.tool_logging.refusal_for ("Error: the
+# <tool> call could not be done: ..."); this is still read because old
+# conversations and banked steps carry it.
 TOOL_EXECUTION_FAILED_PREFIX: str = "Tool execution failed:"
 
 # How long one Shell_Command may run before it is killed
@@ -1662,13 +1670,17 @@ def tool_reply_failed(content) -> bool:
         (reuse_recipe._reuse_fabricated_tools, _reuse_completion_evidence,
         _reuse_own_tool_progress) -- a failed call is not the action's work.
 
-    Two kinds of failure, matched the way their producers write them:
+    The kinds of failure, matched the way their producers write them:
       * TOOL_ERROR_REPLY_PREFIXES open the reply (after leading whitespace).
-        Prefix only: a real result may QUOTE an error mid-text.
-      * TOOL_FAILURE_RESULTS appear anywhere in it: the tool returns one with
-        its reason APPENDED on a new line (execute_windows_or_android_command,
-        CREATE and REUSE), and the REUSE gate has always matched them by
-        substring.
+        Prefix only: a real result may QUOTE an error mid-text.  "Error:"
+        opens every reply the executor or the LangChain wrapper gives for a
+        raised core.tool_refusal.ToolRefused or API error
+        (core.tool_logging.refusal_for).
+      * A JSON refusal: top-level {"status": "refused"} (below).
+      * TOOL_FAILURE_RESULTS appear anywhere in it: tools used to return one
+        with its reason APPENDED on a new line (execute_windows_or_android_
+        command, CREATE and REUSE), and the REUSE gate has always matched
+        them by substring.  Legacy read: nothing writes them now (D2).
 
     Why one rule (review of dd46b4da0): the banker kept its own prefix list
     and never read TOOL_FAILURE_RESULTS, so a desktop call refused for want

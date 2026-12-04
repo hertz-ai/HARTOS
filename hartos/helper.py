@@ -30,8 +30,8 @@ from core.optional_import import lazy_module
 from core.constants import (
     EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, PERSON_SEATS,
     empty_search_result, outline_marker)
-from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, finish_without_marker,
-                               refusal_lets_step_finish)
+from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, ToolRefused,
+                               finish_without_marker, refusal_lets_step_finish)
 # This module's own ``autogen`` proxy is bound below on_autogen_import, its
 # hook (the gate on every seat's code blocks); nothing here uses the name at
 # import time.
@@ -893,8 +893,8 @@ def _google_search_failure(error):
             "GOOGLE_CSE_ID")
 
 
-def google_search_refusal(error, keyless_tried=True) -> str:
-    """What google_search answers when no search gave a result and the Google
+def google_search_refusal(error, keyless_tried=True) -> ToolRefused:
+    """What google_search raises when no search gave a result and the Google
     call raised: a core.tool_refusal refusal that says what was wrong and how
     to fix it, never the error's own text (it carries the key).
 
@@ -907,10 +907,10 @@ def google_search_refusal(error, keyless_tried=True) -> str:
     search the same way, so that refusal says not to call google_search
     again (review of a59caf223, F2: it said "Search again with different
     words", and every retry got the same 401)."""
-    from core.tool_refusal import RETRY_LATER, refuse
+    from core.tool_refusal import RETRY_LATER
     what, owner_fix = _google_search_failure(error)
     if not keyless_tried and not _google_search_may_answer_again(error):
-        return refuse(
+        return ToolRefused(
             'google_search',
             f"{what}, so no result came back",
             "Google answers every search from this chat the same way until "
@@ -923,7 +923,7 @@ def google_search_refusal(error, keyless_tried=True) -> str:
              if keyless_tried else '')
     keyless_fix = (", or set SEARXNG_URL to a SearXNG server for the keyless "
                    "search" if keyless_tried else '')
-    return refuse(
+    return ToolRefused(
         'google_search',
         f"{first}{what}, so no result came back",
         "Search again with different words, or tell the person plainly that "
@@ -993,7 +993,7 @@ def top5_results(query):
             # as a failure): the agent is told which engine said what, not
             # to search again now, and the owner's fix.
             said, _refused = keyless_search_report()
-            return empty_search_result(said)
+            raise empty_search_result(said)
         try:
             top_2_search_res = search.results(query, 2) or []
         except Exception as e:
@@ -1006,7 +1006,9 @@ def top5_results(query):
                 current_app.logger.warning(
                     f"top5_results: keyless search found nothing and {what}, "
                     f"for: {query}")
-                return google_search_refusal(e)
+                # ``from None``: the error (its url carries the key) is not
+                # chained to the refusal any reader might print.
+                raise google_search_refusal(e) from None
             # No connection, a timeout, a 5xx, a 429 that names no quota:
             # ask once more and return that call's rows, as top5_results did
             # before a59caf223 (results(query, 2), then results(query, 4)).
@@ -1021,7 +1023,7 @@ def top5_results(query):
                 current_app.logger.warning(
                     f"top5_results: keyless search found nothing and, asked "
                     f"twice, {what}, for: {query}")
-                return google_search_refusal(again)
+                raise google_search_refusal(again) from None
         # langchain answers an empty search with [{'Result': 'No good Google
         # Search Result was found'}], a row with no 'link'.
         top_2_search_res_link = [res['link'] for res in top_2_search_res
@@ -1076,6 +1078,10 @@ def top5_results(query):
             current_app.logger.warning("Crawl4AI API service unavailable, using fallback")
             raise Exception("Crawl4AI service unavailable")
 
+    except ToolRefused:
+        # The search's own refusal (no result, a refused key): the caller's
+        # answer, never this fallback's crawl of no links (D2).
+        raise
     except Exception as e:
         current_app.logger.warning(f"Crawl4AI API method failed: {e}, trying fallback")
 
@@ -4484,7 +4490,7 @@ _CAMERA_FRAME_POLL_S = 0.25
 
 
 def camera_off_for_this_agent(tool=None):
-    """The refusal a camera tool gives when this computer's owner turned the
+    """The refusal (core.tool_refusal.ToolRefused) a camera tool raises when this computer's owner turned the
     camera off for the turn's own agent (consent_service.turned_off_for, the
     one reading), None when they did not.  The camera is shared and stays on
     for the agents still allowed, so every reader of a frame asks for its
@@ -4496,11 +4502,11 @@ def camera_off_for_this_agent(tool=None):
     from hartos.threadlocal import thread_local_data
     if not turned_off_for('camera_capture', thread_local_data.get_prompt_id()):
         return None
-    from core.tool_refusal import RETRY_NEVER, refuse
+    from core.tool_refusal import RETRY_NEVER
     # The real reason and where the owner acts (owner 2026-11-22: "Real
     # failure reasons should be available to the agent so that it can ask
     # correct questions").
-    return refuse(
+    return ToolRefused(
         tool or _CAMERA_TOOL,
         "the owner of this computer turned the camera off for this agent",
         "Do not ask for the camera again; answer without it. "
@@ -4515,9 +4521,9 @@ def _camera_frame_after_now(user_id):
     (hart_intelligence_entry.parse_visual_context).
 
     No frame is read, and the camera is not woken, for an agent the owner
-    turned the camera off for: RuntimeError with the refusal
-    (camera_off_for_this_agent), which get_user_camera_inp gives as its
-    answer.  The chat's camera tool asks first and answers in its own way;
+    turned the camera off for: the refusal is raised
+    (camera_off_for_this_agent), and the executor gives it as
+    get_user_camera_inp's answer.  The chat's camera tool asks first and answers in its own way;
     this is what makes it hold for any reader of the wait.
 
     The call is the agent's need for the camera (owner 2026-11-21: the agent
@@ -4530,7 +4536,7 @@ def _camera_frame_after_now(user_id):
     pipeline writes to Redis) it reads through get_frame as before."""
     refused = camera_off_for_this_agent()
     if refused:
-        raise RuntimeError(refused)
+        raise refused
     from core.safe_hartos_attr import safe_hartos_attr
     get_frame_store = safe_hartos_attr('get_frame_store')
     store = get_frame_store() if get_frame_store is not None else None
@@ -4561,8 +4567,10 @@ def _camera_frame_after_now(user_id):
 def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual context"],user_id:int,request_id:str) -> str:
     """Answer ``inp`` from the user's latest camera frame.
 
-    Raises RuntimeError when there is nothing to answer from: no frame for
-    this user, or a frame no vision model could read.  Both used to RETURN
+    Raises when there is nothing to answer from: the refusal
+    (_no_camera_frame_reason, a core.tool_refusal.ToolRefused) when no frame
+    came for this user, RuntimeError for a frame no vision model could
+    read.  Both used to RETURN
     'failed to get visual context ask user to check if the camera is turned
     on', so core.tool_logging logged TOOL EXECUTION SUCCESS and
     core.constants.tool_reply_failed (CREATE's trace banker, REUSE's
@@ -4570,8 +4578,8 @@ def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual c
     desktop, agent_system.log + .1, 2026-09-22 to 09-29: 732 calls, all 732
     that sentence, all 732 logged as a success, 530 of them from the daemon's
     own account (hevolve_system_agent), which no camera is ever keyed to.
-    Raised, the call reaches the model as the canonical failure envelope.
-    The text names the camera, never the Redis leg of get_frame: naming Redis
+    Raised, the call reaches the model through the executor's one catch
+    (executor_refusal).  The text names the camera, never the Redis leg of get_frame: naming Redis
     sent agents off to start it (tests/unit/test_get_frame_redis_down.py).
     """
     current_app.logger.info('Using Vision to answer question')
@@ -4634,13 +4642,13 @@ def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual c
                 "could read it, so this question about the camera was not "
                 "answered.") from e
     else:
-        raise RuntimeError(_no_camera_frame_reason(inp, user_id))
+        raise _no_camera_frame_reason(inp, user_id)
 
 
 _CAMERA_TOOL = 'get_user_camera_inp'
 
 
-def _no_camera_frame_reason(inp, user_id, tool=None) -> str:
+def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
     """Why get_user_camera_inp (or ``tool``, the chat's Visual_Context_Camera)
     had no frame, after asking through the one ask.
 
@@ -4657,14 +4665,15 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> str:
     2026-11-07: the owner's turns called this tool 28 times with no frame,
     and no ask was ever filed (0 camera_capture rows).
 
-    The text is a core.tool_refusal refusal (owner 2026-11-09: every refusal
-    says what was wrong and what to do), so the model stops calling the
-    camera and tells the person instead of retrying it.  It names the camera,
+    It is a core.tool_refusal.ToolRefused, which the caller raises (owner
+    2026-11-09: every refusal says what was wrong and what to do), so the
+    model stops calling the camera and tells the person instead of retrying
+    it.  It names the camera,
     never the Redis leg of get_frame (tests/unit/test_get_frame_redis_down.py).
     """
-    from core.tool_refusal import RETRY_LATER, RETRY_NEVER, refuse
+    from core.tool_refusal import RETRY_LATER, RETRY_NEVER
     tool = tool or _CAMERA_TOOL
-    nothing = refuse(
+    nothing = ToolRefused(
         tool,
         "no camera frame is shared for this user right now, so there is "
         "nothing to look at",
@@ -4687,29 +4696,28 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> str:
         current_app.logger.exception('camera consent ask could not be made')
         return nothing
     if outcome == OWNER_ASKED:
-        return refuse(
+        return ToolRefused(
             tool,
             "no camera frame is shared yet: the owner of this computer has "
             "been asked to allow the camera",
-            "Tell the person the camera can be used once they allow it on the "
-            "card now showing",
+            "The camera can be used once the person allows it on the card now "
+            "showing",
             retry=RETRY_LATER)
     if outcome == OWNER_ALLOWED:
         # Not "open Nunba": the window may be open with its camera paused
         # (it is freed while no agent needs it, and this call asked for it
         # back) or held by another app (review of 1fef56008).
-        return refuse(
+        return ToolRefused(
             tool,
             f"the owner has allowed the camera, but no camera frame came "
             f"within {CAMERA_FRAME_WAIT_S:g} seconds of this question: this "
             f"computer's Nunba window is closed, or its camera is paused and "
             f"did not start again in time, or another app holds it",
-            "Tell the person you could not see through the camera just now; "
-            "asking again starts a paused camera, with Nunba open on this "
+            "Asking again starts a paused camera, with Nunba open on this "
             "computer and the camera free",
             retry=RETRY_LATER)
     if outcome == OWNER_SAID_NO:
-        return refuse(
+        return ToolRefused(
             tool,
             "the owner of this computer said no to camera access",
             "Do not ask for the camera again; answer without it",
@@ -6306,8 +6314,10 @@ def safe_function_call(func, arguments):
         return result
 
     except TypeError as e:
-        logger.error(f"    TypeError: {e}")
-        logger.error(f"   TypeError traceback:\n{traceback.format_exc()}")
+        # Debug only: a TypeError that is not remapped below is re-raised to
+        # the executor, whose one record (executor_refusal) masks it (D2, G4).
+        logger.debug(f"    TypeError: {e}")
+        logger.debug(f"   TypeError traceback:\n{traceback.format_exc()}")
 
         # A positional list that did not bind: try the sentinel-free list
         # named after the signature (a list headed by a dict already WAS a
@@ -6324,18 +6334,20 @@ def safe_function_call(func, arguments):
                     logger.info("    Success with intelligent mapping")
                     return result
 
+            except ToolRefused:
+                # The tool ran with the remapped arguments and refused: that
+                # is its answer, not a failed remap.
+                raise
             except Exception as mapping_error:
-                logger.error(f"    Enhanced list handling failed: {mapping_error}")
-                logger.error(f"   Mapping traceback:\n{traceback.format_exc()}")
+                logger.debug(f"    Enhanced list handling failed: {mapping_error}")
+                logger.debug(f"   Mapping traceback:\n{traceback.format_exc()}")
 
         # Re-raise if we can't handle it
-        logger.error("    Cannot handle - re-raising original TypeError")
+        logger.debug("    Cannot handle - re-raising original TypeError")
         raise e
-
-    except Exception as e:
-        logger.error(f"    Unexpected error: {e}")
-        logger.error(f"   Unexpected error traceback:\n{traceback.format_exc()}")
-        raise e
+    # Any other exception goes on to the executor's one catch
+    # (executor_refusal), which writes the call's one masked record; this
+    # function used to log it, unmasked, and re-raise (D2, G4).
 
 
 def _is_numeric_annotation(annotation):
@@ -6467,11 +6479,13 @@ def executor_refusal(func_name, function_map, raised=None) -> str:
       exists nowhere).  The reply lists this agent's own tool names (already
       in the schemas it was sent), so the next call can use one; no guess is
       made at which one.
-    * ``raised`` an exception: a tool not wrapped by core.tool_logging
-      raised while it ran.  It was "Error: <exception text>", with no word on
-      whether calling again could help.  Whether the agent can fix it is not
-      known, so it carries refuse()'s sentence telling the person
-      (refuse(raised=True), core.tool_refusal.TELL_THE_PERSON).
+    * ``raised`` an exception: the tool raised while it ran -- a
+      core.tool_refusal.ToolRefused (a call that cannot be done) or any
+      other exception (an API error).  THE one catch for autogen's path (D2,
+      commit B): the reply is core.tool_logging.refusal_for's (a refusal's
+      own text; an API error as refuse(raised=True), with the sentence
+      telling the person), masked by the credential vault, and the call's
+      one record is written (core.tool_logging.log_refused_call).
 
     The unknown-tool reply ends with RETRY_OTHER_TOOL, not "call it again
     with that changed" (review of 2ddf102da, F3: that told the model to call
@@ -6484,9 +6498,10 @@ def executor_refusal(func_name, function_map, raised=None) -> str:
     from core.tool_refusal import (RETRY_NEVER, RETRY_OTHER_TOOL, refuse)
     name = str(func_name or '').strip() or 'unnamed'
     if raised is not None:
-        return refuse(name, f"it raised {type(raised).__name__}: {raised}",
-                      "If that names one of your arguments or its value, fix it; "
-                      "otherwise do not repeat the call", raised=True)
+        from core.tool_logging import log_refused_call, refusal_for
+        reply = refusal_for(name, raised)
+        log_refused_call(name, reply, raised=raised)
+        return reply
     names = sorted(str(n) for n in (function_map or {}))
     problem = f"no tool named {name} is registered with this agent"
     if not names:
@@ -6930,14 +6945,7 @@ def force_apply_autogen_json_fix():
                     print(f" EXECUTED: Successfully executed {func_name}")
                 except Exception as e:
                     content = executor_refusal(func_name, self._function_map, raised=e)
-                    print(f" EXECUTION FAILED: {func_name}: {e}")
-                if is_exec_success:
-                    # A plain callable's refusal that says nothing the model
-                    # can fix is counted here (a wrapped tool counted its
-                    # own).  Outside the try: the count can never turn a
-                    # tool that ran into a failed call.
-                    from core.tool_logging import note_executor_reply
-                    note_executor_reply(func, func_name, content)
+                    print(f" EXECUTION FAILED: {func_name} (its record: executor_refusal)")
         else:
             content = executor_refusal(func_name, self._function_map)
 
@@ -6994,10 +7002,7 @@ def force_apply_autogen_json_fix():
                     print(f" EXECUTED ASYNC: Successfully executed {func_name}")
                 except Exception as e:
                     content = executor_refusal(func_name, self._function_map, raised=e)
-                    print(f" EXECUTION ASYNC FAILED: {func_name}: {e}")
-                if is_exec_success:
-                    from core.tool_logging import note_executor_reply
-                    note_executor_reply(func, func_name, content)
+                    print(f" EXECUTION ASYNC FAILED: {func_name} (its record: executor_refusal)")
         else:
             content = executor_refusal(func_name, self._function_map)
 

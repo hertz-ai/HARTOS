@@ -94,7 +94,9 @@ def _send(call_id='s1', expects_reply=False, text=_TELLS, reply=_SENT):
 def _tool(send1):
     """The send tool as both recipe paths build it: wrapped by
     core.tool_logging (create_recipe.py and reuse_recipe.py pass it in ctx),
-    whose error envelope is what the model reads for an omission."""
+    which passes an omission's raise on to the executor's one catch
+    (hartos.helper.executor_refusal, design d2): its reply is what the model
+    reads."""
     from core.agent_tools import build_core_tool_closures
     from core.tool_logging import log_tool_execution
     ctx = {
@@ -115,7 +117,10 @@ def test_a_send_that_does_not_say_whether_it_asks_sends_nothing():
     failed call naming the argument, and nothing reaches the person."""
     send1 = MagicMock(return_value='Message sent successfully to user with request_id: r1')
     _desc, send = _tool(send1)
-    out = send(text='Ready to begin?')
+    from hartos.helper import executor_refusal
+    with pytest.raises(TypeError) as raised:
+        send(text='Ready to begin?')
+    out = executor_refusal('send_message_to_user', {}, raised=raised.value)
     send1.assert_not_called()
     assert 'expects_reply' in str(out), out
 

@@ -679,22 +679,23 @@ def _send_message_to_roles_impl(
     step-holding group on the sender's words.  ``publish_fn`` is still
     accepted, so both tool registrations call as before, and is not used.
 
-    Returns the tool's reply (autogen tool contract): the answer, or a
-    refusal that says what was wrong and what to do (core.tool_refusal)."""
-    from core.tool_refusal import RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT, refuse
+    Returns the tool's reply (autogen tool contract): the answer.  A call
+    that cannot be done raises a core.tool_refusal.ToolRefused saying what
+    was wrong and what to do."""
+    from core.tool_refusal import RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT, ToolRefused
     key = f"{user_id}_{prompt_id}"
 
     def refused(reason, problem, fix, target=None, caller_role=None,
                 retry=RETRY_FINISH_WITHOUT):
         _audit_role_ask(prompt_id, user_id, caller_role, target, role, message,
                         f'refused: {reason}')
-        return refuse(ROLE_TOOL, problem, fix, retry=retry)
+        return ToolRefused(ROLE_TOOL, problem, fix, retry=retry)
 
     if not role:
         logger.warning(
             "send_message_to_roles: empty role arg for %s_%s",
             user_id, prompt_id)
-        return refused('empty role', "Cannot broadcast: role argument is empty",
+        raise refused('empty role', "Cannot broadcast: role argument is empty",
                        "Set role to the persona of the person to ask about",
                        retry=RETRY_AFTER_FIX)
     try:
@@ -716,7 +717,7 @@ def _send_message_to_roles_impl(
         if wanted in {r.strip().lower() for r in turned_off}:
             logger.warning("send_message_to_roles: role=%r in session %s was let "
                            "in by a join that is turned off", role, key)
-            return refused(
+            raise refused(
                 'join turned off',
                 f"No persona with role={role!r} in session: their join to this "
                 f"chat was turned off",
@@ -724,7 +725,7 @@ def _send_message_to_roles_impl(
                 + (f"; the roles that can be asked about now are: {', '.join(names)}"
                    if names else ''), caller_role=caller_role)
         if caller_role and wanted == str(caller_role).strip().lower():
-            return refused(
+            raise refused(
                 'own role',
                 f"role={role!r} is the person you are serving, not another person "
                 f"in this chat",
@@ -732,7 +733,7 @@ def _send_message_to_roles_impl(
                 + (f", or set role to one of: {', '.join(names)}" if names else ''),
                 caller_role=caller_role)
         if wanted in {r.strip().lower() for r in held}:
-            return refused(
+            raise refused(
                 'not the chat joined',
                 f"No persona with role={role!r} can be asked about from here: only "
                 f"a person who joined can ask about the person whose chat they "
@@ -741,7 +742,7 @@ def _send_message_to_roles_impl(
                  if names else "No one can be asked about from this chat"),
                 caller_role=caller_role)
         if not names and away:
-            return refused(
+            raise refused(
                 'other computer',
                 f"No persona with role={role!r} in session on this computer: user "
                 f"{away[0]}, whose chat with this agent is shared, is not on this "
@@ -752,7 +753,7 @@ def _send_message_to_roles_impl(
             logger.warning(
                 "send_message_to_roles: no agent_session for %s; "
                 "personas not initialized yet?", key)
-            return refused(
+            raise refused(
                 'no session',
                 f"No personas registered for session {key}",
                 "Run gather-requirements first; another person can be asked about "
@@ -761,18 +762,18 @@ def _send_message_to_roles_impl(
             "send_message_to_roles: no persona with role=%r in session %s "
             "(available roles=%s)", role, key, names)
         if not names:
-            return refused(
+            raise refused(
                 'no such role',
                 f"No persona with role={role!r} in session: no other person has "
                 f"joined this chat",
                 "Another person can be asked about once they have joined this chat",
                 caller_role=caller_role)
-        return refused(
+        raise refused(
             'no such role', f"No persona with role={role!r} in session",
             f"Set role to one of the roles in this chat: {', '.join(names)}",
             caller_role=caller_role, retry=RETRY_AFTER_FIX)
     if not _kept_on_this_computer(target, prompt_id):
-        return refused(
+        raise refused(
             'other computer',
             f"{role} (user {target}) is not on this computer: this agent has "
             f"nothing of theirs here to answer from",
@@ -806,7 +807,7 @@ def _send_message_to_roles_impl(
     }.get(outcome, (f"{role}'s agent did not answer: the model gave no reply "
                     f"within {ROLE_ANSWER_TIMEOUT_S:.0f} s of being asked, and it "
                     f"was asked once"))
-    return refused(outcome.replace('_', ' '), problem,
+    raise refused(outcome.replace('_', ' '), problem,
                    f"Carry on without it and say that {role}'s agent could not "
                    f"be asked. {nothing_kept}", target=target, caller_role=caller_role)
 

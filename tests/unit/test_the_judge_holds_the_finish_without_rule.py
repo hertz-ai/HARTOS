@@ -42,7 +42,7 @@ SAVE_KEY = 'campaign.pending_images.shopper_kitchen'
 
 def _live_refusal():
     from core.tool_refusal import image_not_made
-    return image_not_made('txt2img', LIVE_REFUSAL_WHY)
+    return str(image_not_made('txt2img', LIVE_REFUSAL_WHY))
 
 
 def _create_judge():

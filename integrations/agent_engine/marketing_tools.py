@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Annotated, Optional
 
 from core.intelligence_preference import IntelligencePreference
+from core.tool_refusal import ToolRefused
 
 logger = logging.getLogger('hevolve_social')
 
@@ -253,7 +254,8 @@ def _connect_or_ask_locked(channel: str, meta: dict, adapter, known=None,
         LINKED_FROM_PHONE, SERVER_SETTINGS, SEVERAL_CREDENTIALS, START_FAILED,
         build_channel_tool_closures, chat_connect_blocker,
         credential_fingerprint, owner_credential_name, owner_key_name,
-        owner_setting, setup_fields, start_verdict, starts_from_its_values)
+        owner_setting, register_channel_says, setup_fields, start_verdict,
+        starts_from_its_values)
     from integrations.channels.base import ChannelStatus
     display = meta.get('display_name') or channel
     status = getattr(adapter, 'get_status', lambda: None)()
@@ -396,8 +398,8 @@ def _connect_or_ask_locked(channel: str, meta: dict, adapter, known=None,
             # It connected with this value and has since dropped.
         register = next(t[2] for t in build_channel_tool_closures(
             {'user_id': owner}) if t[0] == 'register_channel')
-        started = vault.mask_secrets(register(
-            channel, json.dumps({**(known or {}), key: value})))
+        started = vault.mask_secrets(register_channel_says(
+            register, channel, json.dumps({**(known or {}), key: value})))
         after = start_verdict(channel, account)
         if (after is not None and after.get('fp') == fp
                 and after['start'] != (latest or {}).get('start')
@@ -807,10 +809,11 @@ def _retry_when_no_call_can_fix() -> str:
             else RETRY_FINISH_WITHOUT)
 
 
-def _ad_refused(user_id, budget, result) -> str:
-    """create_ad's answer when AdService.create_ad refused ``result``: the
-    service's own fields, success False, and a core.tool_refusal refusal
-    saying what was wrong and how to fix it.
+def _ad_refused(user_id, budget, result):
+    """The refusal create_ad raises when AdService.create_ad refused
+    ``result``: a core.tool_refusal.ToolRefused whose reply is the service's
+    own fields, success False, and the refusal saying what was wrong and how
+    to fix it.
 
     Live on central 2026-11-20, McGroce goal 09bbc67a: its create_ad step
     ran as 'system_daemon', which has no Spark (a wallet made for it starts
@@ -818,7 +821,7 @@ def _ad_refused(user_id, budget, result) -> str:
     was retried 3 times until the goal paused needs_help.  When no budget
     the service accepts fits the balance, a background turn may finish the
     step without the ad; a person's turn tells the person."""
-    from core.tool_refusal import RETRY_AFTER_FIX, refusal_fields
+    from core.tool_refusal import RETRY_AFTER_FIX, ToolRefused
     from integrations.social.ad_service import AD_COSTS
     minimum = AD_COSTS['min_budget']
     retry = RETRY_AFTER_FIX
@@ -845,12 +848,13 @@ def _ad_refused(user_id, budget, result) -> str:
         code = 'missing_title_or_link'
         problem = f"the ad service refused it: {result.get('error')}"
         fix = "Give the ad a title, and the URL it links to as target_url"
-    return json.dumps(dict(result, success=False, **refusal_fields(
-        'create_ad', code, problem, fix, retry=retry)))
+    return ToolRefused('create_ad', problem, fix, retry=retry,
+                       fields=dict(result, success=False, refused=code))
 
 
-def _post_author_missing(user_id) -> str:
-    """create_social_post's answer when ``user_id``, the account the turn
+def _post_author_missing(user_id):
+    """The refusal (ToolRefused) create_social_post raises when ``user_id``,
+    the account the turn
     posts as, has no users row: PostService.create takes the author's row,
     so no post can be made, and the author is the turn's account, not an
     argument the agent can change.
@@ -858,7 +862,7 @@ def _post_author_missing(user_id) -> str:
     Live on central 2026-11-20, McGroce goal 09bbc67a: its create_social_post
     step ran as 'system_daemon', which has none (a hand-built row is stored
     only with foreign keys off; with them on it fails posts.author_id)."""
-    from core.tool_refusal import refusal_fields
+    from core.tool_refusal import ToolRefused
     problem = (f"the account {user_id!r} this turn posts as has no account "
                f"on this node's social platform (no users row), and a post "
                f"needs an author who has one")
@@ -868,10 +872,11 @@ def _post_author_missing(user_id) -> str:
            "node's own publisher 'nunba', which "
            "UserService.ensure_system_user makes and the benchmark and "
            "announcement posts use), or this step goes on without the post")
-    return json.dumps(dict(
-        {'success': False, 'error': f"No account {user_id!r} to post as"},
-        **refusal_fields('create_social_post', 'author_has_no_account',
-                         problem, fix, retry=_retry_when_no_call_can_fix())))
+    return ToolRefused('create_social_post', problem, fix,
+                       retry=_retry_when_no_call_can_fix(),
+                       fields={'success': False,
+                               'error': f"No account {user_id!r} to post as",
+                               'refused': 'author_has_no_account'})
 
 
 def _platform_post_media(media_url):
@@ -879,8 +884,8 @@ def _platform_post_media(media_url):
     media rule (_media_for): ``(media_urls, link_url, refusal)``.
 
     A URL naming a sendable file type is the post's media; a URL that names
-    none is its link.  A file on this node is refused (``refusal`` is
-    create_social_post's reply): a post keeps a link, and nobody else can
+    none is its link.  A file on this node is refused (``refusal`` is the
+    ToolRefused create_social_post raises): a post keeps a link, and nobody else can
     open a path on this node.  Review of b7e41e7: record_demo_video's path,
     given as media_url, was stored and sent to central and followers as a
     public post, naming the machine's user folder."""
@@ -891,7 +896,7 @@ def _platform_post_media(media_url):
         return None, str(media_url).strip(), None
     if media and media[0].url:
         return [media[0].url], None, None
-    from core.tool_refusal import refusal_fields
+    from core.tool_refusal import ToolRefused
     text = str(media_url).strip()
     problem = (f"media_url {text!r} is a file on this node, not a link: a "
                f"platform post keeps its media as a link, and nobody else "
@@ -901,10 +906,10 @@ def _platform_post_media(media_url):
     if cannot_send is None:
         fix += (". To send this file itself, post it on a channel with "
                 "post_to_channel, which sends the file")
-    return None, None, json.dumps(dict(
-        {'success': False, 'error': f"{text} is not a link"},
-        **refusal_fields('create_social_post', 'media_not_a_link',
-                         problem, fix)))
+    return None, None, ToolRefused(
+        'create_social_post', problem, fix,
+        fields={'success': False, 'error': f"{text} is not a link",
+                'refused': 'media_not_a_link'})
 
 
 def _community_not_found(given) -> dict:
@@ -953,10 +958,10 @@ def register_marketing_tools(helper, assistant, user_id: str):
             try:
                 author = UserService.get_by_id(db, str(user_id))
                 if author is None:
-                    return _post_author_missing(user_id)
+                    raise _post_author_missing(user_id)
                 media_urls, link_url, refused = _platform_post_media(media_url)
                 if refused:
-                    return refused
+                    raise refused
                 community_name = None
                 if community_id:
                     community = db.query(Community).filter(
@@ -977,6 +982,10 @@ def register_marketing_tools(helper, assistant, user_id: str):
                 return json.dumps(out)
             finally:
                 db.close()
+        except ToolRefused:
+            # Its own refusal is the tool's failed call, raised to the
+            # executor (D2), never this catch's success-shaped reply.
+            raise
         except Exception as e:
             return json.dumps({'success': False, 'error': str(e)})
 
@@ -1037,11 +1046,13 @@ def register_marketing_tools(helper, assistant, user_id: str):
                 if 'error' in result:
                     # The service refused (budget under its minimum, not
                     # enough Spark): no ad was made and nothing charged.
-                    return _ad_refused(user_id, budget, result)
+                    raise _ad_refused(user_id, budget, result)
                 db.commit()
                 return json.dumps({'success': True, 'ad': result})
             finally:
                 db.close()
+        except ToolRefused:
+            raise
         except Exception as e:
             return json.dumps({'success': False, 'error': str(e)})
 

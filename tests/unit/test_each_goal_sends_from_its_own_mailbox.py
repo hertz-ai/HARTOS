@@ -328,11 +328,20 @@ def _mailbox(channels, address, timeout=10.0):
     raise AssertionError(f'{address} never connected on this node')
 
 
+def _as_the_model_reads(func):
+    """``func`` answering what the model reads: a refusal it raises is its
+    text (design d2: the executor's one catch hands the model str() of a
+    core.tool_refusal.ToolRefused; tests/unit/tool_reply)."""
+    from tests.unit.tool_reply import as_the_model_reads
+    return as_the_model_reads(func)
+
+
 def _tools(monkeypatch, store):
     from core import labeled_autogen_function
     tools = {}
-    monkeypatch.setattr(labeled_autogen_function, 'register_labeled_function',
-                        lambda func, **kw: tools.__setitem__(func.__name__, func))
+    monkeypatch.setattr(
+        labeled_autogen_function, 'register_labeled_function',
+        lambda func, **kw: tools.__setitem__(func.__name__, _as_the_model_reads(func)))
     store.register_outreach_tools(object(), object(), OWNER)
     return tools
 
@@ -417,8 +426,9 @@ def _journey_tools(monkeypatch):
     from core import labeled_autogen_function
     from integrations.agent_engine.journey_engine import register_journey_tools
     tools = {}
-    monkeypatch.setattr(labeled_autogen_function, 'register_labeled_function',
-                        lambda func, **kw: tools.__setitem__(func.__name__, func))
+    monkeypatch.setattr(
+        labeled_autogen_function, 'register_labeled_function',
+        lambda func, **kw: tools.__setitem__(func.__name__, _as_the_model_reads(func)))
     register_journey_tools(object(), object(), OWNER)
     return tools
 

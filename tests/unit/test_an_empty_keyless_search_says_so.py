@@ -34,9 +34,17 @@ import logging
 import types
 
 import hartos.helper as helper
+from tests.unit.tool_reply import reply_of
 
 ROWS = [{'text': 'Speech Therapy Apps — help children practise (https://example.org/a)',
          'source': ['https://example.org/a'], 'method': 'serp_snippets'}]
+
+
+def _searched(query):
+    """hartos.helper.top5_results's answer as the model reads it: its rows,
+    or the text of the refusal it raises (design d2: an empty search is a
+    failed call, raised; tests/unit/tool_reply)."""
+    return reply_of(helper.top5_results, query)
 
 
 def _rig(monkeypatch, keyless):
@@ -48,7 +56,7 @@ def _rig(monkeypatch, keyless):
 
 def test_an_empty_search_on_a_machine_with_no_key_says_nothing_was_found(monkeypatch):
     _rig(monkeypatch, [])
-    out = helper.top5_results('speech therapy apps for children')
+    out = _searched('speech therapy apps for children')
     assert isinstance(out, str) and out, out
     assert 'no search engine gave a usable answer' in out
     assert 'Do not make up a link' in out
@@ -58,7 +66,7 @@ def test_an_empty_search_on_a_machine_with_no_key_says_nothing_was_found(monkeyp
 
 def test_the_answer_is_not_the_empty_list_the_model_cannot_read(monkeypatch):
     _rig(monkeypatch, [])
-    out = helper.top5_results('speech therapy apps for children')
+    out = _searched('speech therapy apps for children')
     assert out != [] and str(out) != '[]'
 
 
@@ -69,11 +77,11 @@ def test_the_answer_is_the_one_search_refusal_the_gates_read_as_empty(monkeypatc
     from core import constants
     from core.tool_refusal import refusal_lets_step_finish
     _rig(monkeypatch, [])
-    out = helper.top5_results('speech therapy apps for children')
+    out = _searched('speech therapy apps for children')
     assert constants.is_empty_search_result(out) and constants.tool_result_is_empty(out)
     assert refusal_lets_step_finish(out, 'google_search')
 
 
 def test_a_search_that_found_results_returns_them_unchanged(monkeypatch):
     _rig(monkeypatch, ROWS)
-    assert helper.top5_results('speech therapy apps for children') is ROWS
+    assert _searched('speech therapy apps for children') is ROWS

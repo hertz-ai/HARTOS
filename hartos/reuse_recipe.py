@@ -23,7 +23,6 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     HISTORICAL_TOOL_PLACEHOLDER,
     NUNBA_WEB_FETCH_POLICY,
     SCHEDULER_JOB_DEFAULTS,
-    TOOL_FAILURE_RESULTS,
     TOOL_OBSERVATION_MAX_CHARS,
     VERDICT_COMPLETION_STATUSES,
     tool_name_in,
@@ -325,6 +324,7 @@ from hartos.threadlocal import thread_local_data
 # so each inner `def` inside create_agents_for_user(...) can decorate
 # with `@log_tool_execution` directly.
 from core.tool_logging import log_tool_execution
+from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 # UI status labels for these inner tools live in the canonical static
 # dict at core/constants.py:TOOL_LABELS — no per-import registration.
 
@@ -2916,7 +2916,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             current_app.logger.warning(
                 f'register_visual_watcher refused on turn {camera_turn_id()!r}: '
                 f"not the person's own")
-            return camera_refusal('register_visual_watcher')
+            raise camera_refusal('register_visual_watcher')
         # Its own name, for the refusals the handler gives.
         return _handle(input_text, tool='register_visual_watcher')
 
@@ -2959,25 +2959,28 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             current_app.logger.warning(
                 f'create_scheduled_jobs refused for background turn {_rid}: '
                 f'cron {cron_expression!r}')
-            return (f'{TOOL_FAILURE_RESULTS[0]}\nNo job was scheduled: this '
-                    'is a background turn, and only a person can start a '
-                    'recurring job.')
+            # Raised (D2): the executor's one catch answers the model.
+            from core.tool_refusal import RETRY_LATER
+            raise ToolRefused(
+                'create_scheduled_jobs',
+                'this is a background turn, and only a person can start a '
+                'recurring job',
+                'No job was scheduled; the person can ask for it in their own '
+                'chat', retry=RETRY_LATER)
         if not scheduler.running:
             scheduler.start()
 
-        try:
-            # The one crontab reader: from_crontab read cron's 1 (Monday) as
-            # APScheduler's 1 (Tuesday).
-            from integrations.channels.automation.cron import crontab_trigger
-            trigger = crontab_trigger(cron_expression)
-            job_id = f"job_{int(time.time())}"
-            scheduler.add_job(execute_python_file, trigger=trigger, id=job_id,
-                              args=[job_description, user_id, prompt_id, 0])
-            current_app.logger.info('Successfully created scheduler job')
-            return 'Successfully created scheduler job'
-        except Exception as e:
-            current_app.logger.info(f'Error in create_scheduled_jobs: {str(e)}')
-            return f"Error creating scheduled job: {str(e)}"
+        # The one crontab reader: from_crontab read cron's 1 (Monday) as
+        # APScheduler's 1 (Tuesday).  A cron expression it cannot read
+        # raises, and the executor's one catch says so (D2): this tool's
+        # catch-all answered "Error creating scheduled job: ..." itself.
+        from integrations.channels.automation.cron import crontab_trigger
+        trigger = crontab_trigger(cron_expression)
+        job_id = f"job_{int(time.time())}"
+        scheduler.add_job(execute_python_file, trigger=trigger, id=job_id,
+                          args=[job_description, user_id, prompt_id, 0])
+        current_app.logger.info('Successfully created scheduler job')
+        return 'Successfully created scheduler job'
 
     # --- MemoryGraph provenance tools (remember, recall, backtrace) ---
     if memory_graph is not None:
@@ -3024,7 +3027,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             current_app.logger.warning(
                 f'get_user_camera_inp_by_mins refused on turn {_rid!r}: not '
                 f"the person's own")
-            return camera_refusal('get_user_camera_inp_by_mins')
+            raise camera_refusal('get_user_camera_inp_by_mins')
         current_app.logger.info(f'CHECKING FOR VIDEO FOR PAST {minutes} MINS')
         visual_context = helper_fun.get_visual_context(user_id, minutes)
         current_app.logger.info(f'GOT RESPONSE AS {visual_context}')
@@ -3057,17 +3060,19 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # Never dispatch destructive commands or control user's computer without consent
         from integrations.vlm.safety import (
             destructive_computer_operation, computer_control_block)
-        from core.constants import TOOL_FAILURE_RESULTS
+        from integrations.vlm.response_view import refused_before_start
 
+        # A refused run raises (D2): the executor's one catch answers the
+        # model, and core.constants.tool_reply_failed reads it as failed.
         _op_refusal = destructive_computer_operation(instructions)
         if _op_refusal:
             current_app.logger.warning(f"Computer operation refused: {_op_refusal}")
-            return f"{TOOL_FAILURE_RESULTS[0]}\n{_op_refusal}"
+            raise refused_before_start('destructive_operation', _op_refusal)
 
         _consent_refusal = computer_control_block(prompt_id)
         if _consent_refusal:
             current_app.logger.warning(f"Computer control consent refused: {_consent_refusal}")
-            return f"{TOOL_FAILURE_RESULTS[0]}\n{_consent_refusal}"
+            raise refused_before_start('consent_required', _consent_refusal)
 
         # Generate a unique key for this command
         command_key = f"windows_command_{user_id}_{prompt_id}"
@@ -3432,10 +3437,11 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 #
                 # Same helper and same source (`response`) as the other
                 # return, so the two cannot describe one run differently.
-                # If a summary ever carried a TOOL_FAILURE_RESULTS string
-                # the fabrication gate would read the action as not-run --
-                # that direction is the safe one: it under-reports and
-                # re-steers rather than faking a completion.
+                # If a summary ever carried a failure reply (an "Error:"
+                # opening, a TOOL_FAILURE_RESULTS string) the fabrication
+                # gate would read the action as not-run -- that direction
+                # is the safe one: it under-reports and re-steers rather
+                # than faking a completion.
                 _observed = _rv.observation_text(response)
                 if _observed:
                     return (
@@ -3444,15 +3450,6 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                         + _observed)
                 return 'Successfully ran the command in user\'s computer.'
             else:
-                # Returned from core.constants, not restated here: the
-                # fabrication gate keys on these exact strings to tell "the
-                # tool ran and refused" from "the tool did the work".  A
-                # literal at this end could drift from the reader's copy and
-                # a failed action would silently count as completed again.
-                if 'message' in response and 'Failed to capture screenshot' in response['message']:
-                    _failure = TOOL_FAILURE_RESULTS[1]
-                else:
-                    _failure = TOOL_FAILURE_RESULTS[0]
                 # The loop accumulates every command it fired and its
                 # reasoning on EVERY exit — done, max_iterations, timeout,
                 # stopped, action_error — and publishes exit_reason so a
@@ -3463,17 +3460,21 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 # model is about to decide whether to retry, adapt, or tell
                 # the user it could not.
                 #
-                # APPENDED, never substituted.  The fabrication gate matches
-                # by substring (core.constants.tool_reply_failed), so the
-                # constant still reads as a
-                # refusal and a failed action still cannot count as
-                # completed.  Verified by
-                # test_the_failure_contract_is_untouched.
-                # How it ended, what to do now (core.tool_refusal, so a
-                # paused or stuck run is not read as "start the step over",
-                # owner 11-09) and the steps: the one layout CREATE's command
-                # tool returns (response_view.failure_reply).
-                return _rv.failure_reply(_failure, response)
+                # Raised, never returned (D2): the executor's one catch
+                # answers the model with its "Error:" text, which the
+                # fabrication gate (core.constants.tool_reply_failed) reads
+                # as a refusal, so a failed action cannot count as
+                # completed.  How it ended, what to do now
+                # (core.tool_refusal, so a paused or stuck run is not read as
+                # "start the step over", owner 11-09) and the steps: the one
+                # refusal CREATE's command tool raises too; a screen that
+                # could not be captured says the companion app is not
+                # running (response_view.failure_refusal).
+                raise _rv.failure_refusal(response)
+        except ToolRefused:
+            # The tool's own refusal is its failed call, raised to the
+            # executor (D2), never this catch's reply.
+            raise
         except Exception as e:
             error_message = traceback.format_exc()  # Capture full traceback
             current_app.logger.error(f"Error executing command:\n{error_message}")

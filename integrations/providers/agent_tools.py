@@ -49,102 +49,87 @@ def get_provider_tools():
         Automatically selects the cheapest and fastest provider.
         Input: your prompt text.
         """
-        try:
-            from integrations.providers.gateway import get_gateway
-            result = get_gateway().generate(query, model_type='llm', strategy='balanced')
-            if result.success:
-                return (f"{result.content}\n\n"
-                        f"[Provider: {result.provider_id}, "
-                        f"Cost: ${result.cost_usd:.6f}, "
-                        f"Speed: {result.tok_per_s:.0f} tok/s]")
-            return f"Error: {result.error}"
-        except Exception as e:
-            return f"Provider gateway error: {e}"
+        from integrations.providers.gateway import get_gateway
+        result = get_gateway().generate(query, model_type='llm', strategy='balanced')
+        if result.success:
+            return (f"{result.content}\n\n"
+                    f"[Provider: {result.provider_id}, "
+                    f"Cost: ${result.cost_usd:.6f}, "
+                    f"Speed: {result.tok_per_s:.0f} tok/s]")
+        raise RuntimeError(result.error)
 
     def _generate_image(query: str) -> str:
         """Generate an image using the best available provider (Replicate, fal.ai, etc.).
         Input: image description/prompt.
         Returns: URL of the generated image.
         """
-        try:
-            from integrations.providers.gateway import get_gateway
-            result = get_gateway().generate(query, model_type='image_gen', strategy='balanced')
-            if result.success:
-                return (f"Image URL: {result.content}\n"
-                        f"[Provider: {result.provider_id}, Cost: ${result.cost_usd:.4f}]")
-            return f"Error: {result.error}"
-        except Exception as e:
-            return f"Provider gateway error: {e}"
+        from integrations.providers.gateway import get_gateway
+        result = get_gateway().generate(query, model_type='image_gen', strategy='balanced')
+        if result.success:
+            return (f"Image URL: {result.content}\n"
+                    f"[Provider: {result.provider_id}, Cost: ${result.cost_usd:.4f}]")
+        raise RuntimeError(result.error)
 
     def _generate_video(query: str) -> str:
         """Generate a video using the best available provider.
         Input: video description/prompt.
         Returns: URL of the generated video.
         """
-        try:
-            from integrations.providers.gateway import get_gateway
-            result = get_gateway().generate(query, model_type='video_gen', strategy='balanced')
-            if result.success:
-                return (f"Video URL: {result.content}\n"
-                        f"[Provider: {result.provider_id}, Cost: ${result.cost_usd:.4f}]")
-            return f"Error: {result.error}"
-        except Exception as e:
-            return f"Provider gateway error: {e}"
+        from integrations.providers.gateway import get_gateway
+        result = get_gateway().generate(query, model_type='video_gen', strategy='balanced')
+        if result.success:
+            return (f"Video URL: {result.content}\n"
+                    f"[Provider: {result.provider_id}, Cost: ${result.cost_usd:.4f}]")
+        raise RuntimeError(result.error)
 
     def _list_providers(query: str) -> str:
         """List all available AI providers and their capabilities.
         Shows which providers are configured, their pricing, and what they support.
         Input: optional filter like 'llm', 'image', 'video', or 'all'.
         """
-        try:
-            from integrations.providers.registry import get_registry
-            reg = get_registry()
-            category = query.strip().lower() if query.strip() else ''
+        from integrations.providers.registry import get_registry
+        reg = get_registry()
+        category = query.strip().lower() if query.strip() else ''
 
-            providers = (reg.list_by_category(category) if category and category != 'all'
-                         else reg.list_enabled())
+        providers = (reg.list_by_category(category) if category and category != 'all'
+                     else reg.list_enabled())
 
-            lines = [f"=== Available Providers ({len(providers)}) ===\n"]
-            for p in providers:
-                key_status = "API key configured" if p.has_api_key() else "No API key"
-                model_count = len(p.models)
-                cats = ', '.join(p.categories)
-                lines.append(
-                    f"• {p.name} ({p.id}) — {p.provider_type}\n"
-                    f"  Categories: {cats}\n"
-                    f"  Models: {model_count} | Status: {key_status}\n"
-                    f"  {'Commission: ' + str(p.commission_pct) + '%' if p.commission_pct > 0 else ''}"
-                )
-            return '\n'.join(lines)
-        except Exception as e:
-            return f"Error listing providers: {e}"
+        lines = [f"=== Available Providers ({len(providers)}) ===\n"]
+        for p in providers:
+            key_status = "API key configured" if p.has_api_key() else "No API key"
+            model_count = len(p.models)
+            cats = ', '.join(p.categories)
+            lines.append(
+                f"• {p.name} ({p.id}) — {p.provider_type}\n"
+                f"  Categories: {cats}\n"
+                f"  Models: {model_count} | Status: {key_status}\n"
+                f"  {'Commission: ' + str(p.commission_pct) + '%' if p.commission_pct > 0 else ''}"
+            )
+        return '\n'.join(lines)
 
     def _provider_leaderboard(query: str) -> str:
         """Show the efficiency leaderboard — which provider/model is best.
         Ranks by speed, quality, cost, and overall efficiency.
         Input: model type like 'llm', 'image_gen', etc. Default: 'llm'.
         """
-        try:
-            from integrations.providers.efficiency_matrix import get_matrix
-            model_type = query.strip() or 'llm'
-            entries = get_matrix().get_leaderboard(model_type)
+        from integrations.providers.efficiency_matrix import get_matrix
+        model_type = query.strip() or 'llm'
+        entries = get_matrix().get_leaderboard(model_type)
 
-            if not entries:
-                return f"No benchmark data yet for {model_type}. Data accumulates as providers are used."
+        if not entries:
+            return f"No benchmark data yet for {model_type}. Data accumulates as providers are used."
 
-            lines = [f"=== Efficiency Leaderboard ({model_type}) ===\n"]
-            for i, bm in enumerate(entries[:10], 1):
-                lines.append(
-                    f"{i}. {bm.provider_id}/{bm.model_id}\n"
-                    f"   Efficiency: {bm.efficiency_score:.3f} | "
-                    f"Speed: {bm.avg_tok_per_s:.0f} tok/s | "
-                    f"Quality: {bm.quality_score:.2f} | "
-                    f"Reliability: {bm.success_rate:.0%} | "
-                    f"Cost/1k: ${bm.cost_per_1k_output_tokens:.4f}"
-                )
-            return '\n'.join(lines)
-        except Exception as e:
-            return f"Error: {e}"
+        lines = [f"=== Efficiency Leaderboard ({model_type}) ===\n"]
+        for i, bm in enumerate(entries[:10], 1):
+            lines.append(
+                f"{i}. {bm.provider_id}/{bm.model_id}\n"
+                f"   Efficiency: {bm.efficiency_score:.3f} | "
+                f"Speed: {bm.avg_tok_per_s:.0f} tok/s | "
+                f"Quality: {bm.quality_score:.2f} | "
+                f"Reliability: {bm.success_rate:.0%} | "
+                f"Cost/1k: ${bm.cost_per_1k_output_tokens:.4f}"
+            )
+        return '\n'.join(lines)
 
     # Friendly UI status labels per #508 option C — labeled_tool() factory
     # auto-registers each label at construction time (replaces the separate

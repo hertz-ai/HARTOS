@@ -11,6 +11,7 @@ if sys.platform == 'win32':
     import asyncio as _asyncio_boot
     _asyncio_boot.set_event_loop_policy(_asyncio_boot.WindowsSelectorEventLoopPolicy())
 from core.subprocess_safe import run_bounded
+from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
 import io
 if sys.platform == 'win32' and not _under_test():
@@ -3171,7 +3172,8 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
     from core.agent_tools import camera_refusal_on_a_background_turn
     refused = camera_refusal_on_a_background_turn(tool)
     if refused:
-        return refused
+        # Raised (D2): the calling tool's one catch answers the model.
+        raise refused
 
     parts = {}
     for segment in input_text.split('|'):
@@ -3192,7 +3194,7 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
         from hartos.helper import camera_off_for_this_agent
         refused = camera_off_for_this_agent(tool)
         if refused:
-            return refused
+            raise refused
 
     user_id = thread_local_data.get_user_id() or 'default'
     # Its own name: two watchers made in the same second shared one, and the
@@ -3207,16 +3209,17 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
     # can tell the person (owner 2026-11-09: a refusal says what to do).
     live = _active_watchers.get(user_id, [])
     if len(live) >= WATCHERS_MAX_PER_PERSON:
-        from core.tool_refusal import RETRY_LATER, refuse
+        from core.tool_refusal import RETRY_LATER, ToolRefused
         watched = '; '.join(f"'{w['condition']}'" for w in live)
         import math
         ends_in = max(1, math.ceil((min(w['expires_at'] for w in live) - _time.time()) / 60))
-        return refuse(
+        # RETRY_LATER carries the sentence that tells the person; the fix
+        # keeps its own content once (F3).
+        raise ToolRefused(
             tool,
             f"{len(live)} watchers are already live for this person, the most "
             f"one person has at a time, watching for: {watched}",
-            f"Tell the person what is already being watched and that the "
-            f"next watcher can be added once one ends; the first ends in "
+            f"The next watcher can be added once one ends; the first ends in "
             f"about {ends_in} minutes",
             retry=RETRY_LATER)
 
@@ -5389,8 +5392,10 @@ def _with_tool_logging(func, tool_name):
     (#114, single tool-log impl; no more parallel emit/error logic here).
 
     LangChain ``Tool`` objects carry a ``.name`` distinct from ``func.__name__``
-    (-> name=tool_name for the correct UI label), and the agent_executor wants a
-    plain-string error rather than the autogen JSON envelope (-> plain_errors).
+    (-> name=tool_name for the correct UI label), and the agent_executor wants
+    the failed call answered as text, not raised (-> plain_errors: the
+    wrapper's one catch answers a raised core.tool_refusal.ToolRefused or
+    API error with core.tool_logging.refusal_for's text).
     The per-tool UI stage emit + TOOL_LABELS lookup now live once in
     core.tool_logging._emit_tool_call_stage.
     """
@@ -7324,27 +7329,31 @@ def parse_text_to_image(inp):
         headers = {}
         response = requests.request(
             "POST", url, headers=headers, data=payload, timeout=240)
-        # The one image refusal core.agent_tools.text_2_image answers too
+        # The one image refusal core.agent_tools.text_2_image raises too
         # (core.tool_refusal.image_not_made): this returned None for any
         # status but 200 and the exception's text when the call raised
-        # (review of e0b313bdd), so the model had nothing to act on.
+        # (review of e0b313bdd), so the model had nothing to act on.  Raised
+        # (D2): the LangChain wrapper's one catch answers the model.
         from core.tool_refusal import image_not_made
         if response.status_code == 200:
             img_url = response.json().get("img_url")
             if img_url:
                 return img_url
-            return image_not_made('Text to image', 'its reply held no image')
+            raise image_not_made('Text to image', 'its reply held no image')
         else:
             post_dict = {'user_id': thread_local_data.get_user_id(), 'status': TaskStatus.ERROR.value, 'task_name': TaskNames.STABLE_DIFF.value, 'uid': thread_local_data.get_request_id(
             ), 'task_id': f"{TaskNames.STABLE_DIFF.value}_{str(thread_local_data.get_request_id())}", 'request_id': thread_local_data.get_request_id(), 'failure_reason': f'Exception happend at stable diff for req_id: {thread_local_data.get_request_id()}'}
             publish_async('com.hertzai.longrunning.log', post_dict)
-            return image_not_made('Text to image', f'HTTP {response.status_code}')
+            raise image_not_made('Text to image', f'HTTP {response.status_code}')
+    except ToolRefused:
+        # Its own refusal above, raised as it is, not re-said as a timeout.
+        raise
     except Exception as e:
         post_dict = {'user_id': thread_local_data.get_user_id(), 'status': TaskStatus.TIMEOUT.value, 'task_name': TaskNames.ANIMATE_CHARACTER.value, 'uid': thread_local_data.get_request_id(
         ), 'task_id': f"{TaskNames.ANIMATE_CHARACTER.value}_{str(thread_local_data.get_request_id())}", 'request_id': thread_local_data.get_request_id(), 'failure_reason': f'Exception happend at stable diff for req_id: {thread_local_data.get_request_id()} timed out'}
         publish_async('com.hertzai.longrunning.log', post_dict)
         from core.tool_refusal import image_not_made
-        return image_not_made('Text to image', type(e).__name__)
+        raise image_not_made('Text to image', type(e).__name__) from e
 
 
 def parse_image_to_text(inp):
@@ -7596,7 +7605,8 @@ def parse_visual_context(inp: str):
     from core.agent_tools import camera_refusal_on_a_background_turn
     refused = camera_refusal_on_a_background_turn('Visual_Context_Camera')
     if refused:
-        return refused
+        # Raised (D2): the LangChain wrapper's one catch answers the model.
+        raise refused
     # The camera is shared and stays on for the agents still allowed, so an
     # agent the owner turned it off for is refused before the service is
     # started or a frame is read (review of 2dd5600a9: this tool read one
@@ -7604,7 +7614,7 @@ def parse_visual_context(inp: str):
     from hartos.helper import camera_off_for_this_agent
     refused = camera_off_for_this_agent('Visual_Context_Camera')
     if refused:
-        return refused
+        raise refused
     user_id = thread_local_data.get_user_id()
     request_id = thread_local_data.get_request_id()
     app.logger.info('Using Vision to answer question')
@@ -7668,7 +7678,7 @@ def parse_visual_context(inp: str):
         # refusal the autogen camera tool gives (it files the owner's camera
         # ask once and says what to tell the person); it said "give it a
         # couple of seconds and ask again" while nothing woke the camera.
-        return _no_camera_frame_reason(inp, user_id, tool='Visual_Context_Camera')
+        raise _no_camera_frame_reason(inp, user_id, tool='Visual_Context_Camera')
     if frame is not None:
         image_path = f"output_images/{user_id}_{request_id}_call.jpg"
         # Ensure the directory exists
@@ -7947,7 +7957,9 @@ def top5_results(query):
         from hartos.helper import google_search_refusal
         app.logger.warning(
             f"top5_results: search.results() failed: {type(e).__name__}")
-        return google_search_refusal(e, keyless_tried=False)
+        # Raised (D2), without the error's text (``from None``): the
+        # LangChain wrapper's one catch answers the model.
+        raise google_search_refusal(e, keyless_tried=False) from None
 
     top_2_search_res_link = [
         res['link'] for res in top_2_search_res

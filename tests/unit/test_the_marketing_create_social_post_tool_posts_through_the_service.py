@@ -64,11 +64,13 @@ class _Agents:
 
 
 def _post_reply(author_id, *args, **kwargs):
-    """The tool's reply text, as the agent reads it."""
+    """The tool's reply text, as the agent reads it (a refusal it raises is
+    its text, tests/unit/tool_reply)."""
     from integrations.agent_engine.marketing_tools import register_marketing_tools
+    from tests.unit.tool_reply import reply_of
     agents = _Agents()
     register_marketing_tools(agents, agents, author_id)
-    return agents.tools['create_social_post'](*args, **kwargs)
+    return reply_of(agents.tools['create_social_post'], *args, **kwargs)
 
 
 def _make_person(session_factory):
@@ -146,8 +148,8 @@ def test_the_system_account_with_no_users_row_is_refused_and_may_finish(
         social_db):
     """09bbc67a: the goal's turn ran as 'system_daemon'."""
     from core.constants import tool_reply_failed
-    from core.tool_refusal import (RETRY_FINISH_WITHOUT, refusal_has_hint,
-                                   refusal_lets_step_finish)
+    from core.tool_refusal import RETRY_FINISH_WITHOUT, refusal_lets_step_finish
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     reply = _post_reply('system_daemon', 'How McGroce works', 'body',
                         media_url='https://shop.example/a.png')
     out = json.loads(reply)
@@ -171,8 +173,8 @@ def _assert_file_refused(reply, session_factory, person):
     """A file on this node never goes on a platform post: refused with what
     to pass instead, the agent may retry with that, nothing stored."""
     from core.constants import tool_reply_failed
-    from core.tool_refusal import (RETRY_AFTER_FIX, refusal_has_hint,
-                                   refusal_lets_step_finish)
+    from core.tool_refusal import RETRY_AFTER_FIX, refusal_lets_step_finish
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     out = json.loads(reply)
     assert out['success'] is False and out['retry'] == RETRY_AFTER_FIX
     note = out['note']

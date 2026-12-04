@@ -90,11 +90,13 @@ class _Agents:
 
 
 def _create_ad_reply(advertiser, **kwargs):
-    """The tool's reply text, as the agent reads it."""
+    """The tool's reply text, as the agent reads it (a refusal it raises is
+    its text, tests/unit/tool_reply)."""
     from integrations.agent_engine.marketing_tools import register_marketing_tools
+    from tests.unit.tool_reply import reply_of
     agents = _Agents()
     register_marketing_tools(agents, agents, advertiser)
-    return agents.tools['create_ad'](**kwargs)
+    return reply_of(agents.tools['create_ad'], **kwargs)
 
 
 def _create_ad(advertiser, **kwargs):
@@ -154,7 +156,8 @@ def test_the_system_account_without_spark_may_finish_its_step_without_the_ad(
         social_db, budget):
     """09bbc67a: 'system_daemon' has no users row and no wallet."""
     from core.constants import tool_reply_failed
-    from core.tool_refusal import refusal_has_hint, refusal_lets_step_finish
+    from core.tool_refusal import refusal_lets_step_finish
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     reply = _create_ad_reply('system_daemon', budget=budget, **_AD)
     out = json.loads(reply)
     assert out['success'] is False
@@ -183,8 +186,8 @@ def test_on_a_persons_turn_the_same_refusal_says_to_tell_them(social_db,
 
 
 def test_a_budget_under_the_minimum_names_the_minimum_to_retry_with(social_db):
-    from core.tool_refusal import (RETRY_AFTER_FIX, refusal_has_hint,
-                                   refusal_lets_step_finish)
+    from core.tool_refusal import RETRY_AFTER_FIX, refusal_lets_step_finish
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     advertiser = _make_advertiser(social_db, spark=500)
     reply = _create_ad_reply(advertiser, budget=10, **_AD)
     out = json.loads(reply)
@@ -209,7 +212,8 @@ def test_spark_short_of_the_budget_but_enough_for_a_smaller_ad_says_how_much(
 
 
 def test_an_ad_without_its_link_says_to_give_one(social_db):
-    from core.tool_refusal import RETRY_AFTER_FIX, refusal_has_hint
+    from core.tool_refusal import RETRY_AFTER_FIX
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     advertiser = _make_advertiser(social_db, spark=500)
     reply = _create_ad_reply(advertiser, title='Lash kits', content='x',
                              target_url='', budget=60)

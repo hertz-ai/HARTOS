@@ -275,7 +275,7 @@ def test_a_tests_own_double_still_receives_the_start(tmp_path, monkeypatch):
     monkeypatch.setattr(ModelLifecycleManager, '_find_llama_server_binary',
                         staticmethod(lambda: exe))
     monkeypatch.setattr(ModelLifecycleManager, '_find_model_files',
-                        staticmethod(lambda: (model, None)))
+                        staticmethod(lambda: (model, None, None)))
 
     with patch('core.health_probe.probe_llm', lambda *a, **k: {'status': 'down'}), \
             patch('subprocess.Popen') as double:
@@ -318,9 +318,9 @@ def test_the_watchdog_finds_nothing_of_the_persons_home(tmp_path):
     person, private = helper.home_pair()
 
     binary = ModelLifecycleManager._find_llama_server_binary()
-    model, projector = ModelLifecycleManager._find_model_files()
+    model, projector, engram = ModelLifecycleManager._find_model_files()
 
-    for found in (binary, model, projector):
+    for found in (binary, model, projector, engram):
         assert found is None or not _within(found, os.path.join(person, '.nunba'))
         assert found is None or not _within(found, os.path.join(person, '.trueflow'))
 
@@ -507,7 +507,7 @@ def test_a_binary_and_a_model_found_still_start_nothing(at_the_os, monkeypatch, 
     monkeypatch.setattr(ModelLifecycleManager, '_find_llama_server_binary',
                         staticmethod(lambda: str(exe)))
     monkeypatch.setattr(ModelLifecycleManager, '_find_model_files',
-                        staticmethod(lambda: (str(model), None)))
+                        staticmethod(lambda: (str(model), None, None)))
 
     started = ModelLifecycleManager()._restart_llm('cpu')
 
