@@ -23,10 +23,11 @@ by every reader of a send:
     transition (mark_action_waiting_for_user, ledger BLOCKED
     input_required, ActionState PENDING), and the reply is the user_reply
     receipt (#161);
-  * this run's verdict saying the step waits on the person (status
-    'pending', or can_perform_without_user_input 'no') makes its send an
-    ask too for the receipt readers and the under-report escape, in REUSE
-    as in CREATE;
+  * REUSE's run verdict saying the step waits on the person (status
+    'pending') makes its send an ask too, for its receipt readers and the
+    under-report escape; in CREATE the step's own open ask makes a
+    completed verdict pending (lifecycle_hooks.verdict_the_tool_settles,
+    owner 2026-12-04), so the hold comes before any receipt is looked for;
   * the drive decision for a 'yes' step (the autonomy nudge and the
     no-driver break, reuse_recipe._reuse_runs_alone) reads the declaration
     alone: 'pending' is also a step's plain "not done yet", and a declared
@@ -65,6 +66,10 @@ from tests.unit.test_create_loop_end_to_end import (  # noqa: E402,F401  (fixtur
     PROMPT_ID, create_env)
 from tests.unit.test_reuse_scheduler_stays_gated import (  # noqa: E402,F401  (fixture)
     reuse_agents)
+from tests.unit.test_a_step_that_asked_is_not_banked_before_the_answer import (  # noqa: E402,F401  (fixtures)
+    mock_flask_app, sample_config_json, selector, test_prompt_id, test_user_id)
+from tests.unit.test_only_the_steps_open_ask_holds_its_verdict import (  # noqa: E402
+    _through_the_completion_owner)
 
 S = lh.ActionState
 
@@ -161,13 +166,16 @@ def test_a_string_declaration_is_read_as_its_value():
 
 
 def test_a_verdict_that_waits_makes_any_send_an_ask():
+    """REUSE's run verdict: pending makes even a declared delivery its
+    question.  The old flag waits on nothing (owner 2026-12-04)."""
     msgs = _send('f', False)
-    for verdict in ({'status': 'pending'},
+    assert lh.verdict_waits_on_person({'status': 'pending'})
+    assert lh.send_is_ask(msgs, 'f', {'status': 'pending'})
+    for verdict in ({'status': 'completed'},
                     {'status': 'completed',
                      'can_perform_without_user_input': 'no - needs the topic'}):
-        assert lh.verdict_waits_on_person(verdict)
-        assert lh.send_is_ask(msgs, 'f', verdict)
-    assert not lh.verdict_waits_on_person({'status': 'completed'})
+        assert not lh.verdict_waits_on_person(verdict)
+        assert not lh.send_is_ask(msgs, 'f', verdict)
 
 
 # ── every reader: a question is never the step done ──────────────────────
@@ -186,19 +194,6 @@ class TestAQuestionIsNeverTheReceipt(_BothProjectors):
     def test_a_send_declared_as_telling_is_the_steps_receipt(self):
         self._set_log(_dispatch(), *_send(expects_reply=False))
         self._assert_both({'message_index': 2, 'kind': 'tool_receipt'})
-
-    def test_a_completed_verdict_citing_a_question_is_refused(self):
-        """Whatever the verifier wrote: the gate refuses an ask-send cited
-        as the receipt, and tells the verifier what the honest verdict is."""
-        self._set_log(_dispatch(), *_send(expects_reply=True, text=_LIVE_TEXT))
-        self._state(S.IN_PROGRESS)
-        result = lh.lifecycle_hook_process_verifier_response(
-            self.UP, {'status': 'completed', 'action_id': 1,
-                      'evidence': {'message_index': 2, 'kind': 'tool_receipt'}},
-            SimpleNamespace(current_action=1))
-        self.assertEqual(result['action'], 'force_completion')
-        self.assertNotEqual(lh.get_action_state(self.UP, 1), S.COMPLETED)
-        self.assertIn('pending', result['message'])
 
     def test_a_step_that_names_the_send_is_not_done_by_its_question(self):
         named = 'send_message_to_user: ask the learner which topic they want'
@@ -469,6 +464,49 @@ class TestAQuestionIsNeverTheReceipt(_BothProjectors):
         self._set_log(_dispatch(), calls, results)
         self._assert_both(None)
         self.assertIsNone(lh.user_output_receipt(self.UP, 1, self.gc))
+
+
+def test_a_completed_verdict_citing_a_question_is_refused(selector, tmp_path,
+                                                          monkeypatch):
+    """Whatever the verifier wrote, a send that asked, cited as the receipt,
+    completes nothing.  Since 2026-12-04 (owner: "with the flag gone the
+    framework shd use !(can this action be completed autonomously)") CREATE
+    reads such a verdict as pending itself, because the step's ask is open
+    (verdict_the_tool_settles), so the step is held for the answer before
+    any receipt is looked for: the person's turn holds it, and the
+    completion owner marks it waiting.  Until then the owner refused the
+    receipt and told the verifier to report pending."""
+    from hartos.threadlocal import thread_local_data
+    s = selector
+    s.ledger.tasks['action_1'].description = _ACTION
+    del s.group.messages[:]
+    s.group.messages += [{'role': 'user', 'name': 'ChatInstructor',
+                          'content': f'Execute Action 1: {_ACTION} ,Latest User message: '},
+                         *_send(expects_reply=True, text=_LIVE_TEXT)]
+    verdict = {'status': 'completed', 'action_id': 1,
+               'evidence': {'message_index': 2, 'kind': 'tool_receipt'}}
+    assert lh.verdict_the_tool_settles(s.up, 1, verdict).get('status') == 'pending'
+    # From IN_PROGRESS the owner leaves a pending verdict to the selector.
+    result = lh.lifecycle_hook_process_verifier_response(
+        s.up, verdict, SimpleNamespace(current_action=1))
+    assert lh.get_action_state(s.up, 1) == S.IN_PROGRESS, result
+    # The person's turn: the selector holds the step for her answer.
+    s.group.messages.append({'role': 'user', 'name': 'StatusVerifier',
+                             'content': json.dumps(verdict)})
+    previous = thread_local_data.get_request_id()
+    thread_local_data.set_request_id('msg_learner_turn')
+    try:
+        chosen = s.select(s.verify, s.group)
+    finally:
+        thread_local_data.set_request_id(previous or '')
+    assert chosen is None, getattr(chosen, 'name', chosen)
+    assert s.task._needs_user_input_action_id == 1
+    # From STATUS_VERIFICATION_REQUESTED the owner marks the step waiting.
+    state, result = _through_the_completion_owner(
+        s, tmp_path, monkeypatch, _ACTION, [(_LIVE_TEXT, True)],
+        {'status': 'completed'})
+    assert result['action'] == 'force_completion', result
+    assert state == S.PENDING, (state, result)
 
 
 # ── the live shape through the real REUSE walk ───────────────────────────

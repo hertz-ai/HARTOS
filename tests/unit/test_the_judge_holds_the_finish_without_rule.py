@@ -55,8 +55,7 @@ def _create_judge():
             mock.patch.object(cr, 'user_tasks', {
                 'system_daemon_09bbc67a': SimpleNamespace(
                     actions=['text_2_image: a shopper in her kitchen'])}):
-        seat = cr.instantiate_status_verifier_agent('system_daemon_09bbc67a',
-                                                    autonomous=True)
+        seat = cr.instantiate_status_verifier_agent('system_daemon_09bbc67a')
     assert isinstance(seat, autogen.ConversableAgent)
     give_judge_view(seat)
     return seat

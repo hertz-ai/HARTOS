@@ -78,6 +78,34 @@ def _verdict(gate, status='pending'):
         'can_perform_without_user_input': gate})}
 
 
+def _send_pair(call_id, text):
+    """A delivered send_message_to_user that declared nothing: an ask
+    (send_is_ask)."""
+    from tests.unit.test_completion_needs_real_work import _call, _result
+    return [_call(call_id, 'send_message_to_user', json.dumps({'text': text})),
+            _result(call_id, f'Message sent successfully to user with request_id: '
+                             f'msg_{call_id}-intermediate')]
+
+
+def _asked(monkeypatch, status, gate=None):
+    """The step asked the person, then the verdict: the group log, registered
+    as the session's group chat, where the gate's reader of the open ask
+    (lifecycle_hooks.step_open_ask) looks.  Owner 2026-12-04: the step's
+    open ask holds it, not the verdict's flag."""
+    import hartos.lifecycle_hooks as lh
+    group = SimpleNamespace(
+        messages=[POSTED, *_send_pair('ask1', 'What should the experiment be about?'),
+                  _verdict(gate, status=status)],
+        agents=[])
+    monkeypatch.setattr(lh, 'get_registered_groupchat', lambda _up: group)
+    return group
+
+
+def _answered(group, text):
+    """The person's reply, as the next turn posts it, before the verdict."""
+    group.messages.insert(-1, {'role': 'user', 'name': 'UserProxy', 'content': text})
+
+
 @contextmanager
 def _ledger_for(up, tmp_path, in_progress):
     """A real ledger holding action_1, registered for the session the way
@@ -166,10 +194,10 @@ def _built_selector(test_user_id, test_prompt_id, autonomous=False):
 
 class TestTheGateEndsTheInnerChat:
 
-    def test_a_flagged_verdict_ends_the_chat_at_once(self, selector):
+    def test_a_flagged_verdict_ends_the_chat_at_once(self, selector, monkeypatch):
         s = selector
         assert get_action_state(s.up, 1) != ActionState.TERMINATED
-        group = SimpleNamespace(messages=[POSTED, _verdict('no')], agents=[])
+        group = _asked(monkeypatch, 'pending')
         chosen = s.select(s.verify, group)
         assert s.task._needs_user_input_action_id == 1, 'the gate did not flag'
         assert chosen is None, (
@@ -194,50 +222,41 @@ class TestACompletedVerdictThatNeedsThePersonStillAsks:
     flow 7 agent 1793371954882 action 1 at 20:23:18).  The handler returned on
     `completed` before reading the flag, so a step the verifier itself said
     needed the person was closed, the model wrote the child's reply, and four
-    agents banked flows whose recipes hold invented exchanges.  A verdict that
-    says the action cannot be performed without the person is the gate's case
-    whatever its status word says.
+    agents banked flows whose recipes hold invented exchanges.  Those sends
+    asked, so a completed verdict on such a step reads pending now and the
+    gate holds it, whatever the verdict's flag says (owner 2026-12-04).
     """
 
-    def test_completed_plus_no_flags_and_ends_the_chat(self, selector):
+    def test_a_completed_verdict_on_a_step_that_asked_flags_and_ends_the_chat(
+            self, selector, monkeypatch):
         s = selector
         assert get_action_state(s.up, 1) != ActionState.TERMINATED
-        group = SimpleNamespace(
-            messages=[POSTED, _verdict('no', status='completed')], agents=[])
+        group = _asked(monkeypatch, 'completed', 'yes')
         chosen = s.select(s.verify, group)
         assert s.task._needs_user_input_action_id == 1, (
-            'completed + no closed the step instead of asking the person '
-            '(live 18:44:09, 18:44:40, 20:23:18 on 2026-10-30)')
+            'a completed verdict closed a step that asked instead of waiting '
+            'for the person (live 18:44:09, 18:44:40, 20:23:18 on 2026-10-30)')
         assert chosen is None, 'the gate must end the round so the OUTER loop asks'
         # G8: the step has asked already; the turn answers with the step's own
-        # question (the ONE hold-reply rule).  Here it is on no record and in
-        # no window: the plain line, never "Step 1 ... is waiting for your
-        # reply", and no model is asked for it.
+        # question (the ONE hold-reply rule).  After a restart it is on no
+        # record and in no window: the plain line, never "Step 1 ... is
+        # waiting for your reply", and no model is asked for it.
         assert s.task._needs_user_input_kind == 'awaiting_reply'
         import core.llm_json
         from hartos.lifecycle_hooks import HELD_STEP_FALLBACK_LINE
         with patch.object(core.llm_json, 'ask_model_json', return_value=None) as model:
-            line = cr.held_step_reply(s.up, 1, 0, messages=group.messages)
+            line = cr.held_step_reply(s.up, 1, 0, messages=[POSTED])
         assert line == HELD_STEP_FALLBACK_LINE, line
         assert not line.startswith('Step') and "isn't coming together" not in line, line
         assert not model.called, 'the model was asked for the held step line'
 
-    def test_a_pending_plus_no_still_reads_as_human_required(self, selector):
+    def test_a_pending_step_that_asked_nothing_goes_back_to_the_agent(self, selector):
+        """Owner 2026-12-04: the flag decides nothing; a pending step with no
+        ask out is its agent's, on every build (owner 2026-11-04)."""
         s = selector
         group = SimpleNamespace(messages=[POSTED, _verdict('no', status='pending')], agents=[])
-        assert s.select(s.verify, group) is None
-        assert s.task._needs_user_input_kind == 'human_required'
-
-    def test_the_reasoned_no_is_read_the_same_way(self, selector):
-        """The CREATE prompt asks for 'no' WITH a reason; autonomy_needs_user
-        is the one reader of that value."""
-        s = selector
-        group = SimpleNamespace(
-            messages=[POSTED, _verdict('no - the child has to answer first',
-                                       status='completed')], agents=[])
-        chosen = s.select(s.verify, group)
-        assert s.task._needs_user_input_action_id == 1
-        assert chosen is None
+        assert s.select(s.verify, group) is s.assistant
+        assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
     def test_a_completed_verdict_without_no_still_goes_to_the_completion_owner(self, selector):
         """Preservation: the main-loop lifecycle hook stays the only completion
@@ -250,43 +269,41 @@ class TestACompletedVerdictThatNeedsThePersonStillAsks:
         assert getattr(s.task, '_needs_user_input_action_id', None) is None
         assert chosen is s.chat_instructor
 
-    def test_once_the_person_has_answered_a_completed_plus_no_closes_the_step(
-            self, selector, tmp_path):
-        """hartos-f9's review of 51c6f6c2d: the verifier's prompt lets
-        `completed` carry `no` when the action verbatim asks the person to
-        choose, confirm or approve, so on a completed verdict `no` describes
-        the action, not "still waiting".  Gating every such verdict asked
-        without bound: the flag stays `no` after the reply, so a replay asked
-        7 times in 7 turns and the step never closed.  The answer the gate
-        took lives on the ledger task (record_user_answer), and that is what
-        closes the question."""
+    def test_once_the_person_has_answered_the_step_closes(
+            self, selector, tmp_path, monkeypatch):
+        """hartos-f9's review of 51c6f6c2d: gating every `completed` + `no`
+        asked without bound (the flag stays `no` after the reply, so a
+        replay asked 7 times in 7 turns and the step never closed).  The
+        answer the gate took lives on the ledger task (record_user_answer),
+        and with the person's line in the window it closes the step's
+        question (step_open_question), so the same verdict goes on."""
         s = selector
-        asked = SimpleNamespace(
-            messages=[POSTED, _verdict('no', status='completed')], agents=[])
+        asked = _asked(monkeypatch, 'completed', 'yes')
         with _ledger_for(s.up, tmp_path, in_progress=True):
             assert s.select(s.verify, asked) is None, 'precondition: the first ask'
             assert s.task._needs_user_input_action_id == 1
             # The person's next turn, through the create loop's own resume.
             cr.request_id_list[s.up] = 'user-request-1'
             assert cr._resume_prior_user_input_block(s.up, 'black holes') is True
+            _answered(asked, 'black holes')
             chosen = s.select(s.verify, asked)
         assert getattr(s.task, '_needs_user_input_action_id', None) is None, (
             'the person already answered; asking again is the unbounded loop')
         assert chosen is s.chat_instructor
 
     def test_an_answer_the_ledger_could_not_block_for_still_closes_the_step(
-            self, selector, tmp_path):
+            self, selector, tmp_path, monkeypatch):
         """block_for_user_input refuses a task that is not in progress (live
         2026-10-10, agent 54: a resumed session's FAILED action_2); the reply
         then releases the gate through ledger_holds_no_block with no resume.
-        The answer must still be recorded, or every later `completed` + `no`
-        asks again (hartos-f9's reading of my first design).  A task that has
-        only not started yet is resumed before the block now
-        (_hold_for_the_person), so the refusal is the live FAILED task."""
+        The answer must still be recorded, or the step's question stays
+        open and every later verdict asks again (hartos-f9's reading of my
+        first design).  A task that has only not started yet is resumed
+        before the block now (_hold_for_the_person), so the refusal is the
+        live FAILED task."""
         from agent_ledger.core import TaskStatus
         s = selector
-        asked = SimpleNamespace(
-            messages=[POSTED, _verdict('no', status='completed')], agents=[])
+        asked = _asked(monkeypatch, 'completed', 'yes')
         with _ledger_for(s.up, tmp_path, in_progress=False) as led:
             led.tasks['action_1'].status = TaskStatus.FAILED
             assert s.select(s.verify, asked) is None
@@ -295,23 +312,24 @@ class TestACompletedVerdictThatNeedsThePersonStillAsks:
                 'precondition: the ledger refused the block')
             cr.request_id_list[s.up] = 'user-request-2'
             assert cr._resume_prior_user_input_block(s.up, 'black holes') is True
+            _answered(asked, 'black holes')
             chosen = s.select(s.verify, asked)
         assert getattr(s.task, '_needs_user_input_action_id', None) is None
         assert chosen is s.chat_instructor
 
     def test_an_answer_from_an_earlier_flow_does_not_close_this_flows_step(
-            self, selector, tmp_path):
+            self, selector, tmp_path, monkeypatch):
         """action_id restarts per flow and the flow boundary keeps the ledger
         (create_action_with_ledger's reuse branch; add_actions_to_ledger
         skips a task id it already holds), so flow 1's action_1 is flow 0's
         task.  Flow 0's answer must not close flow 1's question."""
         s = selector
-        asked = SimpleNamespace(
-            messages=[POSTED, _verdict('no', status='completed')], agents=[])
+        asked = _asked(monkeypatch, 'completed', 'yes')
         with _ledger_for(s.up, tmp_path, in_progress=True):
             assert s.select(s.verify, asked) is None
             cr.request_id_list[s.up] = 'user-request-3'
             assert cr._resume_prior_user_input_block(s.up, 'black holes') is True
+            _answered(asked, 'black holes')
             assert s.select(s.verify, asked) is s.chat_instructor, 'flow 0 closes'
             # Flow 1 is a later turn: the selector's stuck-loop guard counts
             # byte-identical verdicts within one turn and breaks at its
@@ -319,6 +337,10 @@ class TestACompletedVerdictThatNeedsThePersonStillAsks:
             cr._STATE_TRANSITION_LOOP_STATE.pop(s.up, None)
             cr.recipe_for_persona[s.up] = 1
             try:
+                # Flow 1's step 1 runs and puts its own question out.
+                verdict = asked.messages.pop()
+                asked.messages += [POSTED, *_send_pair('ask2', 'Which story tonight?'),
+                                   verdict]
                 chosen = s.select(s.verify, asked)
                 flagged = s.task._needs_user_input_action_id
             finally:
@@ -326,17 +348,19 @@ class TestACompletedVerdictThatNeedsThePersonStillAsks:
         assert flagged == 1, 'flow 1 has not been answered; it must ask'
         assert chosen is None
 
-    def test_a_finished_action_keeps_its_route_to_the_completion_owner(self, selector):
-        """`completed` + `no` on an action the gate refuses to block (already
-        terminal, _should_block_on_user_input) has nothing left to ask about
-        and goes to the completion owner, never to the Assistant (which would
-        run the chat on).  Pins the terminal hunk the review found untested."""
+    def test_a_finished_action_keeps_its_route_to_the_completion_owner(
+            self, selector, monkeypatch):
+        """A completed verdict on an action already terminal has nothing left
+        to ask about, even with its question still in the window: a finished
+        step waits for nobody (lifecycle_hooks._verdict_the_question_holds,
+        _should_block_on_user_input).  It goes to the completion owner, never
+        to the Assistant (which would run the chat on).  Pins the terminal
+        hunk the review found untested."""
         s = selector
         force_state_through_valid_path(s.up, 1, ActionState.TERMINATED,
                                        'flow-complete force')
         assert get_action_state(s.up, 1) == ActionState.TERMINATED
-        group = SimpleNamespace(
-            messages=[POSTED, _verdict('no', status='completed')], agents=[])
+        group = _asked(monkeypatch, 'completed', 'no')
         chosen = s.select(s.verify, group)
         assert getattr(s.task, '_needs_user_input_action_id', None) is None
         assert chosen is s.chat_instructor
@@ -345,8 +369,12 @@ class TestACompletedVerdictThatNeedsThePersonStillAsks:
         """A daemon or flywheel dispatch has no person to answer.  Gating its
         `completed` + `no` parked the goal (the parent flow finished 3 of 3
         banked; the same flow under the gate paused at action 2 with 1
-        banked), so it closes as it did before 51c6f6c2d.  The one request
-        discriminator decides (is_current_request_autonomous: a daemon_ id)."""
+        banked); a step with no ask out closes as it did before 51c6f6c2d,
+        and the flag decides nothing (owner 2026-12-04).  One whose send
+        asked goes back to its agent, retried then handed to the owner
+        (test_a_create_step_that_asked_waits_for_its_answer.py).  The one
+        request discriminator decides (is_current_request_autonomous: a
+        daemon_ id)."""
         s = selector
         previous_rid = thread_local_data.get_request_id()
         thread_local_data.set_request_id('daemon_goal_turn')
@@ -375,8 +403,8 @@ class TestARunItsCreatorFreedKeepsWorking:
 
     A freed run's pending step goes back to the agent, which asks the person
     itself if it really must; the loop's existing bounds (3 attempts, 30
-    rounds, 30 minutes) end in _ask_for_help as before.  A step that already
-    asked the person (`completed` + `no`) still waits for the reply (#158).
+    rounds, 30 minutes) end in _ask_for_help as before.  A step whose ask to
+    the person is open still waits for the reply (owner 2026-12-04).
     """
 
     def test_a_verifier_no_on_a_pending_step_goes_back_to_the_agent(self, freed_selector):
@@ -387,10 +415,10 @@ class TestARunItsCreatorFreedKeepsWorking:
             'a freed run was stopped to ask the person (342 step 2, 12:50:36)')
         assert chosen is s.assistant
 
-    def test_a_step_that_asked_the_person_still_waits_for_the_reply(self, freed_selector):
+    def test_a_step_that_asked_the_person_still_waits_for_the_reply(
+            self, freed_selector, monkeypatch):
         s = freed_selector
-        group = SimpleNamespace(
-            messages=[POSTED, _verdict('no', status='completed')], agents=[])
+        group = _asked(monkeypatch, 'completed', 'yes')
         assert s.select(s.verify, group) is None
         assert s.task._needs_user_input_action_id == 1
         assert s.task._needs_user_input_kind == 'awaiting_reply'
@@ -398,12 +426,16 @@ class TestARunItsCreatorFreedKeepsWorking:
     def test_its_verifier_is_not_told_to_keep_a_no(self, freed_selector):
         prompt = freed_selector.verifier_prompt
         assert 'USER-INPUT GATE (HARD RULE)' not in prompt
+        assert 'can_perform_without_user_input' not in prompt
         # The rest of the verifier's contract is unchanged.
         assert 'Completion evidence rule' in prompt
         assert 'Status Verification Agent' in prompt
 
-    def test_an_interactive_build_keeps_the_rule(self, selector):
-        assert 'USER-INPUT GATE (HARD RULE)' in selector.verifier_prompt
+    def test_no_build_tells_the_verifier_the_old_flag(self, selector):
+        """Owner 2026-12-04: the flag is gone, so no verifier is asked for it
+        or told to keep it; the HARD RULE went with it."""
+        assert 'USER-INPUT GATE (HARD RULE)' not in selector.verifier_prompt
+        assert 'can_perform_without_user_input' not in selector.verifier_prompt
 
 
 @pytest.fixture
