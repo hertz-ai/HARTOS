@@ -38,7 +38,13 @@ def _ensure_vendored_agent_ledger() -> None:
     _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _vendored = os.path.join(_repo_root, 'agent-ledger-opensource')
     if os.path.isdir(_vendored) and _vendored not in sys.path:
-        sys.path.insert(0, _vendored)
+        # APPEND, not insert(0): the vendored checkout has its own `tests/`
+        # and `examples/` packages, and at index 0 they hid HARTOS's own
+        # (find_spec('tests') resolved to agent-ledger-opensource/tests;
+        # review of HARTOS #142, measured).  agent_ledger is not importable
+        # from anywhere else here (find_spec above), so the end of the path
+        # still finds it.
+        sys.path.append(_vendored)
 
 
 _ensure_vendored_agent_ledger()
