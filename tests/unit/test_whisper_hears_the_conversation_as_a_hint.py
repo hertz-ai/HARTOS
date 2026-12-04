@@ -13,18 +13,21 @@ follow and change the subject, other-word clips, noise).
 
 So, through the real stream handler and the real _transcribe_buffer, with
 the decode worker (_stt_call) stood in for: whatever the chat holds, the
-decode request carries no hint from it, and the phones get none either.
+decode request carries no hint, and the phones get none either.  The way a
+hint went to the decoder is gone too (rv_444a N1); a benched hint brings
+its own.
 
-C12 (identity design 12-03, review F5; pipeline plan 12-03) brings the
-benched hint back, the 12-01 ablation's word list: the lesson words the
-agent's own memory keeps for the person (known_words), as faster-whisper's
-hotwords, through 1ab3dff12's path (the request's 'hint', the worker's
-hotwords).  Only for a final whose labels heard one voice, whose labelled
-speech CAM++ matches one of the agent's personas (owner 12-01: "a device's
-signed-in persona never decides whose a clip is"), while the person's
-current agent works on speech (phonetic_tool's mark, review F5b).  Gated on
-NeMo speech, personas only; the phones and interims stay unhinted, and the
-one CAM++ call is reused for the voice window.
+C12 (8eedf8465, record 3b4ed6476) brought a word-list hint back: the lesson
+words a speech agent's memory keeps for the person (known_words), as
+faster-whisper's hotwords, for a final whose one voice CAM++ matched one of
+the agent's personas.  rv_c12 rejected it: on the 11-29 near-miss clips
+Whisper got 13 of 18 near words right unhinted and 10 of 18 with the hint
+"ball cat dog" ("bowl" became "ball", "cap" "cat", "dot" "Dodd"), so a
+child's near attempt reads as the target word.  Owner 12-04: "Remove the
+hint (Recommended)".  So even with everything C12 hinted on present (a
+speech agent, the Child's voice matched to its profile, lesson words in the
+person's memory), the final is decoded with no hint, its line says hint=no,
+and the lesson words are never read for it.
 """
 import logging
 import os
@@ -152,7 +155,7 @@ class NoHintReachesTheDecoder(unittest.TestCase):
         self.assertEqual((args[0], kwargs, len(args)), (PERSON, {}, 2))
 
 
-# ── C12: the agent's lesson words, for one of its personas' voices ──────────
+# ── C12 removed (owner 12-04): a persona's voice and its lesson words ───────
 
 AGENT = '9312'
 #: CAM++'s answer (test_each_voice_of_a_final_reaches_the_voice_window's
@@ -174,13 +177,15 @@ class _FinalLines(logging.Handler):
 
 
 def _lesson_mic(test, messages, known=('ball', 'apple'), speech_agent=True, profile=CHILD,
-                labels=None, phones=None):
+                labels=None, phones=None, reads=None):
     """The real handler on an open mic for PERSON, whose own latest turn was
     with AGENT (a speech agent unless ``speech_agent`` is False), whose memory
     for AGENT keeps ``known`` under known_words, and whose device holds the
     Child's voice profile ``profile`` for AGENT (None: no profile).  The real
     ResonanceIdentifier and voiceprint, CAM++ stood in for and counted.
-    Returns (socket, the worker's requests, CAM++ calls, per-final lines)."""
+    ``reads``: given, each memory store read is appended to it.
+    Returns (socket, the worker's requests, CAM++ calls as (samples, final
+    decodes asked for before the call), per-final lines)."""
     from tests.unit.test_each_voice_of_a_final_reaches_the_voice_window import (
         Diarizer, _embed, _runs)
     requests, embeds = [], []
@@ -198,12 +203,14 @@ def _lesson_mic(test, messages, known=('ball', 'apple'), speech_agent=True, prof
         return out
 
     def _cam(extractor, samples):
-        embeds.append(len(samples))
+        embeds.append((len(samples), len(_finals(requests))))
         return _embed(extractor, samples)
 
     def _memory(store_id):
         # The person's own store for AGENT holds the lesson words; the
         # agent's shared store holds none.
+        if reads is not None:
+            reads.append(str(store_id))
         return {'known_words': list(known)} if str(store_id) != AGENT else {}
 
     lines, level = _FinalLines(), wt.logger.level
@@ -240,19 +247,27 @@ def _two_voices():
             *_frames(3.0, ROOM)]
 
 
-class TheAgentsLessonWordsAreTheHint(unittest.TestCase):
+class APersonasVoiceWithLessonWordsIsDecodedUnhinted(unittest.TestCase):
+    """Owner 12-04, "Remove the hint (Recommended)", on rv_c12's near-word
+    loss (13/18 unhinted, 10/18 hinted)."""
 
-    def test_a_childs_voice_with_a_speech_agent_is_decoded_with_its_lesson_words(self):
-        """RED before C12: no request carried a hint."""
+    def test_a_childs_voice_with_a_speech_agent_and_lesson_words_is_decoded_unhinted(self):
+        """RED at 8eedf8465 (C12): the final's request carried 'ball apple'
+        and its line read hint=yes."""
         socket, requests, _embeds, lines = _lesson_mic(self, _one_voice())
-        self.assertEqual([r.get('hint') for r in _finals(requests)], ['ball apple'])
+        self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
         self.assertEqual(socket.finals(), ['hello there'])
         self.assertEqual(len(lines), 1, lines)
-        self.assertIn(' hint=yes ', lines[0])
+        self.assertIn(' hint=no ', lines[0])
 
-    def test_the_one_cam_plus_call_is_reused_for_the_voice_window(self):
+    def test_the_voiceprint_is_taken_once_after_the_decode(self):
+        """One CAM++ call per one-voice final, the voice window's, after the
+        decode (rv_c12 M2: a voiceprint taken before the decode was reused
+        after the tail label had grown the labelled speech).  RED at
+        8eedf8465: the one call came before the final's decode."""
         _s, _r, embeds, _l = _lesson_mic(self, _one_voice())
-        self.assertEqual(len(embeds), 1, 'CAM++ ran %d times for one final' % len(embeds))
+        self.assertEqual([before for _n, before in embeds], [1],
+                         'CAM++ calls (samples, final decodes before it): %s' % embeds)
         # The voice window's line for it is the Child's (C9), from that call.
         self.assertEqual([row[1] for row in voiceprint._heard.get(PERSON) or ()], ['Child'])
 
@@ -273,18 +288,19 @@ class TheAgentsLessonWordsAreTheHint(unittest.TestCase):
         self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
         self.assertIn(' hint=no ', lines[0])
 
-    def test_no_profile_yet_no_hint(self):
-        _s, requests, _e, _l = _lesson_mic(self, _one_voice(), profile=None)
-        self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
-
     def test_an_agent_that_does_not_work_on_speech_no_hint(self):
         _s, requests, embeds, _l = _lesson_mic(self, _one_voice(), speech_agent=False)
         self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
         self.assertEqual(len(embeds), 1, 'the voice window still hears it once')
 
-    def test_no_lesson_words_no_hint(self):
-        _s, requests, _e, _l = _lesson_mic(self, _one_voice(), known=())
+    def test_the_lesson_words_are_never_read_for_a_final(self):
+        """RED at 8eedf8465: _lesson_words read the agent's and the person's
+        memory stores for a persona-matched final, before its decode."""
+        reads = []
+        _s, requests, _e, lines = _lesson_mic(self, _one_voice(), reads=reads)
         self.assertEqual([r.get('hint') for r in _finals(requests)], [None])
+        self.assertEqual(reads, [], 'memory read for a final: %s' % reads)
+        self.assertIn(' hint=no ', lines[0])
 
     def test_an_interim_is_never_hinted(self):
         _s, requests, _e, _l = _lesson_mic(self, _one_voice())
@@ -300,7 +316,7 @@ class TheAgentsLessonWordsAreTheHint(unittest.TestCase):
         self.assertEqual((args[0], kwargs, len(args)), (PERSON, {}, 2))
 
 
-class TheWorkerHandsTheHintToWhisperAsHotwords(unittest.TestCase):
+class TheWorkerNeverHandsWhisperAHint(unittest.TestCase):
 
     def _decode(self, **kw):
         seen = []
@@ -319,19 +335,15 @@ class TheWorkerHandsTheHintToWhisperAsHotwords(unittest.TestCase):
             wt._faster_whisper_transcribe('clip.wav', closed='pause', **kw)
         return seen[0]
 
-    def test_a_hint_is_hotwords_never_a_prompt(self):
-        """RED before C12: the decode took no hint."""
-        kwargs = self._decode(hint='ball apple')
-        self.assertEqual(kwargs.get('hotwords'), 'ball apple')
+    def test_the_decode_gets_no_hotwords_and_no_prompt(self):
+        kwargs = self._decode()
+        self.assertNotIn('hotwords', kwargs)
         self.assertNotIn('initial_prompt', kwargs)
-        self.assertNotIn('max_new_tokens', kwargs)
 
-    def test_no_hint_no_hotwords(self):
-        self.assertNotIn('hotwords', self._decode())
-
-    def test_the_request_hint_reaches_the_faster_whisper_decode(self):
-        """The worker's op: req['hint'] -> _transcribe_impl -> _run_engine_chain
-        -> _faster_whisper_transcribe."""
+    def test_a_requests_hint_never_reaches_the_faster_whisper_decode(self):
+        """A request that still carries 'hint' (C12's field) is decoded as one
+        without it.  RED at 8eedf8465: req['hint'] went _transcribe_impl ->
+        _run_engine_chain -> _faster_whisper_transcribe as hotwords."""
         got = []
         with mock.patch.object(wt, '_faster_whisper_transcribe',
                                lambda path, language=None, model_size=None, closed=False,
@@ -341,7 +353,7 @@ class TheWorkerHandsTheHintToWhisperAsHotwords(unittest.TestCase):
                                   'closed': 'pause', 'hint': 'ball apple'})
             wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'clip.wav',
                                   'closed': 'pause'})
-        self.assertEqual(got, [{'hint': 'ball apple'}, {}])
+        self.assertEqual(got, [{}, {}])
 
 
 if __name__ == '__main__':

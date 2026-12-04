@@ -64,17 +64,14 @@ def who_is_talking(vision, frame_bytes: bytes, personas) -> Optional[dict]:
 class ResonanceIdentifier:
     """Dispatch biometric operations to HevolveAI. No local ML."""
 
-    def hear_voice(self, user_id: str, audio_path, words: str = '', voiced=None,
-                   emb=None):
+    def hear_voice(self, user_id: str, audio_path, words: str = '', voiced=None):
         """Which voice on ``user_id``'s device said ``words`` (the audio file
         the device sent): {'voice': 'A', 'score': .., 'new': ..} or None.
 
         ``voiced``: the speech labelled in that audio, which the voiceprint
         is taken from (an open mic's final; C8, identity design 12-03, review
         F2: it comes through here, never to voiceprint directly).  None hears
-        the whole audio, as the phone's clip is heard.  ``emb``: that
-        voiceprint, when persona_voice already took it before the final's
-        decode (C12), so CAM++ runs once per final.
+        the whole audio, as the phone's clip is heard.
 
         The one place speaker identity is asked for (hartos-52's review of V1:
         the diarization sidecar and the transcribe route both come here, no
@@ -98,37 +95,10 @@ class ResonanceIdentifier:
             logger.warning(f"The person's current agent could not be read: {e}")
         try:
             from integrations.audio import voiceprint
-            return voiceprint.hear(person, audio_path, words, voiced=voiced, agent=agent,
-                                   **({'emb': emb} if emb else {}))
+            return voiceprint.hear(person, audio_path, words, voiced=voiced, agent=agent)
         except Exception as e:
             logger.warning(f"Voice could not be told apart: {e}")
             return None
-
-    def persona_voice(self, user_id: str, audio) -> Optional[dict]:
-        """Which persona of the person's current agent speaks in ``audio``
-        (PCM16 of one open-mic final's labelled speech), asked BEFORE that
-        final is decoded (C12, identity design 12-03, review F5): {'agent':
-        prompt_id, 'persona': a persona's name or None, 'emb': CAM++'s
-        voiceprint or None}, or None with no current agent.  Any persona of
-        the agent counts (owner 12-01: "a device's signed-in persona never
-        decides whose a clip is").  Nothing moves: the voiceprint goes back
-        to hear_voice after the send (its ``emb``)."""
-        person = str(user_id or '')
-        try:
-            from integrations.service_tools.phonetic_tool import current_agent
-            agent = current_agent(person) if person else None
-        except Exception as e:
-            logger.warning(f"The person's current agent could not be read: {e}")
-            return None
-        if not agent:
-            return None
-        try:
-            from integrations.audio import voiceprint
-            persona, emb = voiceprint.persona_of(person, agent, audio)
-        except Exception as e:
-            logger.warning(f"The voice could not be matched to a persona: {e}")
-            return None
-        return {'agent': agent, 'persona': persona, 'emb': emb}
 
     def bind_by_sight(self, user_id: str, voiced: bytes, seen_from: float,
                       seen_to: float) -> Optional[str]:

@@ -656,8 +656,7 @@ def _segments_text(texts) -> str:
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
                                model_size: Optional[str] = None,
-                               closed: bool = False,
-                               hint: Optional[str] = None) -> Optional[str]:
+                               closed: bool = False) -> Optional[str]:
     """Transcribe using faster-whisper. Returns JSON string or None on failure.
 
     ``model_size`` is the size the parent decided for this worker's life
@@ -668,13 +667,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     interim; the stream and the upload route pass how it ended ('pause',
     'client', 'flush', 'upload').  A stream final (STREAM_FINAL_KINDS) is
     answered with the words the model kept and their times (KEPT_WORDS).
-
-    ``hint``: an open-mic final's lesson words (C12, _persona_hint), given as
-    ``hotwords``, the form the 12-01 ablation's hint arm used
-    (codemix_1201/pipeline_ablation.py), restored from 1ab3dff12.  Never
-    initial_prompt; no max_new_tokens is set, and faster-whisper keeps at
-    most 223 of its tokens (max_length // 2 - 1), so the prompt and the
-    answer stay within Whisper's 448.
 
     Symptom #10 guard (2026-04-16): each call is gated by the module
     circuit breaker, so after N consecutive load failures we refuse
@@ -714,8 +706,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # language, the English half dropped on 3/4).  Code-switching
         # inside one window is an open defect of the model, not fixed here.
         kwargs["multilingual"] = True
-    if hint:
-        kwargs["hotwords"] = hint
 
     # No rule stands between the audio and the model (owner 2026-11-30:
     # "remove all the frigging hand crafted filters which fails").  Until
@@ -1615,13 +1605,12 @@ _stt_tool = ToolWorker(
 
 def _run_engine_chain(audio_path: str, language: str = None,
                       model_size: Optional[str] = None,
-                      closed: bool = False, hint: Optional[str] = None) -> str:
+                      closed: bool = False) -> str:
     """Try each STT engine in priority order; return the first that answers.
 
     Engine priority: faster-whisper → sherpa-onnx → openai-whisper.
     ``model_size`` is the faster-whisper size the parent decided for this
     worker (see ``_stt_call``); the other engines pick their own.
-    ``hint`` reaches faster-whisper only (_faster_whisper_transcribe).
 
     Returns JSON string with 'text' and 'language' keys.  Callers go
     through _transcribe_impl, which hands this result on as it is.
@@ -1629,8 +1618,8 @@ def _run_engine_chain(audio_path: str, language: str = None,
     # 1. Try faster-whisper (preferred — CTranslate2, 4x faster, multilingual)
     try:
         import faster_whisper  # noqa: F401
-        result = _faster_whisper_transcribe(audio_path, language, model_size, closed=closed,
-                                            **({'hint': hint} if hint else {}))
+        result = _faster_whisper_transcribe(audio_path, language, model_size,
+                                            closed=closed)
         if result:
             return result
     except ImportError:
@@ -1732,7 +1721,7 @@ def _run_engine_chain(audio_path: str, language: str = None,
 
 def _transcribe_impl(audio_path: str, language: str = None,
                      model_size: Optional[str] = None,
-                     closed: bool = False, hint: Optional[str] = None) -> str:
+                     closed: bool = False) -> str:
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
@@ -1748,8 +1737,7 @@ def _transcribe_impl(audio_path: str, language: str = None,
     # what to respond to").  Until then an "energy gate" emptied it when a
     # voice detector had heard no speech, and a text rule emptied lines that
     # were only a sound tag such as "(applause)".
-    return _run_engine_chain(audio_path, language, model_size, closed=closed,
-                             **({'hint': hint} if hint else {}))
+    return _run_engine_chain(audio_path, language, model_size, closed=closed)
 
 
 # The faster-whisper size the live worker was spawned for.  Decided by
@@ -2090,13 +2078,11 @@ STREAM_DRAIN_TIMEOUT_S = 30
 STREAM_LABEL_BIN_SECONDS = 0.05
 
 
-def _transcribe_final(audio_buffer, language=None, kind='final', hint=None):
+def _transcribe_final(audio_buffer, language=None, kind='final'):
     """One final decode on this thread: (words, language, the model's kept
-    words with their times, or None when the decode gave none).  ``hint``
-    (C12) is passed on only when there is one."""
+    words with their times, or None when the decode gave none)."""
     _decode_timing.kept_words = None
-    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind,
-                                    **({'hint': hint} if hint else {}))
+    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind)
     return text, lang, getattr(_decode_timing, 'kept_words', None)
 
 
@@ -2169,17 +2155,12 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
 
     ``lane``: that open mic's _SpeechLabels, given with ``heard``.  For a
     mic final (design_1201 speaker_turns_live.md):
-      * C12 (identity design 12-03, review F5): before the decode, a final
-        whose labels hold speech and heard one voice, while the person's
-        current agent works on speech (phonetic_tool's mark), has that
-        speech matched to the agent's personas by CAM++
-        (ResonanceIdentifier.persona_voice).  A match to ANY persona of the
-        agent gives the decode the lesson words the agent's memory keeps
-        for the person (known_words) as hotwords (_persona_hint), the 12-01
-        ablation's hint arm.  The chat is never a hint (rv_1ab3 F1: a chat
-        hint rewrote "ball" as "No. All.").  That CAM++ voiceprint is handed
-        to the voice window's hear after the send, so a final has one CAM++
-        call.  Interims and the phones are never hinted.
+      * No hint goes to the decode (rv_1ab3 F1: a chat hint rewrote one-word
+        answers, "ball" as "No. All.", and wrote the agent's own line in as
+        the person's words).  Nor do a speech agent's lesson words (C12,
+        removed by the owner 12-04 on rv_c12's measurement: 13 of 18 near
+        words right unhinted, 10 of 18 hinted, "bowl" heard as "ball").
+        The phones are never hinted: they hear the audio alone.
       * S4: after the ONE decode, when a label window over the utterance
         heard two or more voices (_HeardSpeech.two_voices), the final waits
         for who spoke when in it (_SpeechLabels.diarize, at most
@@ -2214,9 +2195,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     plan 12-03, 2.1): its start and end in connection seconds, its kind,
     words decoded and sent, whether the label window over its end answered
     before the send (tail=yes|no; a sent final with no answer ends "no tail
-    label"), its voices and their tags, whether the decode was hinted
-    (hint=yes|no, C12; until C12 a constant no), the decode's ms, and the
-    ms from the decode to the send (the tail, who
+    label"), its voices and their tags, the hint (none is applied), the
+    decode's ms, and the ms from the decode to the send (the tail, who
     spoke when and each voice's hearing), and (C13) how many words the
     labels left undecided, how many of those speech_confidence dropped
     (judged_out), and its state (confidence=none|learning|ready).  tail=yes is not a verdict on
@@ -2230,30 +2210,13 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     pcm = audio_buffer.getvalue()
     bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
-    from integrations.audio.voiceprint import MIN_SECONDS
-    min_voiced = MIN_SECONDS * STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE
-    # C12: an open mic's one-voice final with labelled speech, for a person
-    # whose current agent works on speech, is decoded with the lesson words
-    # of the agent's memory when CAM++ matches that speech to one of the
-    # agent's personas (_persona_hint).  The voiceprint (``emb``) is reused
-    # by the voice window's hear below, so CAM++ runs once per final.
-    hint, emb, matched_len = None, None, None
-    if (lane is not None and heard is not None and user_id and not call_id
-            and start_s is not None):
-        spoken = heard.speech_of(start_s, pcm)
-        if spoken and not heard.two_voices(start_s, start_s + len(pcm) / bytes_per_s):
-            # C8b: under MIN_SECONDS of labelled speech the final is heard
-            # whole, so it is matched whole too.
-            hint, emb = await loop.run_in_executor(
-                None, _persona_hint, user_id, spoken if len(spoken) >= min_voiced else pcm)
-            matched_len = len(pcm)
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
     decode_from = time.perf_counter()
     text, lang, kept = await loop.run_in_executor(None, functools.partial(
-        _transcribe_final, audio_buffer, language=stt_lang, kind=kind, hint=hint))
+        _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
     decoded_at = time.perf_counter()
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
@@ -2316,13 +2279,10 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # "Ball!") gives CAM++ too little to take a voiceprint from, so the final
     # is heard whole, as before C8 and as a final with no labels.  A final
     # with no labelled speech at all (b'') still gets none.
-    if voiced and len(voiced) < min_voiced:
+    from integrations.audio.voiceprint import MIN_SECONDS
+    if voiced and len(voiced) < MIN_SECONDS * STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE:
         voiced = None
-    # C12's voiceprint stands for this final's voice unless the ceiling cut
-    # the final after it was taken; then the hear takes its own.
-    if matched_len != len(pcm):
-        emb = None
-    sent = len(words) if words and text else len(text.split())
+    sent =len(words) if words and text else len(text.split())
     tags, out_at = [], None
     if text:
         # S4: who spoke when, before the send, only when a label window over
@@ -2387,8 +2347,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         if user_id and not call_id and not each_heard:
             if lane is not None:
                 told = await loop.run_in_executor(None, functools.partial(
-                    _hear_voice, user_id, pcm, text, voiced=voiced,
-                    **({'emb': emb} if emb else {})))
+                    _hear_voice, user_id, pcm, text, voiced=voiced))
                 tags = [(told or {}).get('voice') or '?']
                 # C11: a voice no persona profile named, alone in its labels,
                 # may be bound by sight; bind_by_sight decides the rest (the
@@ -2415,8 +2374,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # keeps the line only when there are sounds.  A final with no labels
         # is heard as before.
         hear = (_hear_voice if voiced is None
-                else functools.partial(_hear_voice, voiced=voiced,
-                                       **({'emb': emb} if emb else {})))
+                else functools.partial(_hear_voice, voiced=voiced))
         loop.run_in_executor(None, hear, user_id, pcm, '')
         if notice:
             await websocket.send(json.dumps({'notice': notice}))
@@ -2445,12 +2403,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
-        "hint=%s decode_ms=%d diarize_wait_ms=%d undecided=%d judged_out=%d "
+        "hint=no decode_ms=%d diarize_wait_ms=%d undecided=%d judged_out=%d "
         "confidence=%s%s", kind,
         '-' if start_s is None else '%.2f' % start_s,
         '-' if start_s is None else '%.2f' % (start_s + len(pcm) / bytes_per_s),
         decoded, sent, 'yes' if judged else 'no', len(tags), ','.join(tags) or '-',
-        'yes' if hint else 'no',
         (decoded_at - decode_from) * 1000, ((out_at or time.perf_counter()) - decoded_at) * 1000,
         len(undecided), judged_out, confidence,
         '' if judged or not sent else ' (no tail label)')
@@ -2469,67 +2426,18 @@ def _phones_wanted(user_id) -> bool:
         return False
 
 
-def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None,
-                emb=None):
+def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None):
     """Tell apart the voice of one finalized mic utterance (PCM16 16 kHz
     mono, in memory: nothing is written) for ``user_id``'s voice window.
     ``voiced``: its labelled speech, which the voiceprint is taken from (C8);
-    None for a final with no labels, heard whole.  ``emb``: that voiceprint,
-    already taken before the decode (_persona_hint, C12).
+    None for a final with no labels, heard whole.
     Returns voiceprint's answer ({'voice': 'A', ...}), or None."""
     try:
         from core.resonance_identifier import ResonanceIdentifier
-        return ResonanceIdentifier().hear_voice(str(user_id), pcm, words, voiced=voiced,
-                                                **({'emb': emb} if emb else {}))
+        return ResonanceIdentifier().hear_voice(str(user_id), pcm, words, voiced=voiced)
     except Exception:
         logger.warning('STT stream: the voice was not told apart', exc_info=True)
         return None
-
-
-def _persona_hint(user_id, audio: bytes):
-    """C12, on a thread before an open-mic final's decode: (the hint, the
-    voiceprint), either None.  Only while the person's current agent works on
-    speech (phonetic_tool's mark, review F5b), ``audio`` (the final's
-    labelled speech, one voice) is matched to the agent's personas by CAM++
-    (ResonanceIdentifier.persona_voice); a match to any of them gives the
-    lesson words the agent's memory keeps for the person (_lesson_words).
-    The voiceprint is returned whenever CAM++ took one, for the voice
-    window's hear.  Any error is logged and gives no hint, never a failed
-    final."""
-    try:
-        from integrations.service_tools.phonetic_tool import _is_wanted
-        if not _is_wanted(str(user_id)):
-            return None, None
-        from core.resonance_identifier import ResonanceIdentifier
-        told = ResonanceIdentifier().persona_voice(str(user_id), audio)
-        if not told or not told.get('emb'):
-            return None, None
-        hint = _lesson_words(user_id, told['agent']) if told.get('persona') else ''
-        return (hint or None), told['emb']
-    except Exception:
-        logger.warning('STT stream: no hint for this final', exc_info=True)
-        return None, None
-
-
-def _lesson_words(user_id, agent) -> str:
-    """The lesson words agent ``agent``'s memory keeps for ``user_id``: the
-    value of the standard person key known_words (lifecycle_hooks
-    PERSON_BLANKS; review F5c) in the person's memory view for the agent
-    (core.agent_tools.memory_view, the view their memory tools read), as one
-    line.  '' when none.  No drill-word key exists (review open point 4), so
-    none is read."""
-    from core.agent_tools import memory_view, person_store_for
-    from core.cache_loaders import load_agent_data
-    own = person_store_for(user_id, agent)
-    view = memory_view({str(agent): load_agent_data(str(agent)) or {},
-                        own: load_agent_data(own) or {}},
-                       str(agent), f'{user_id}_{agent}')
-    known = view.get('known_words') if isinstance(view, dict) else None
-    if isinstance(known, str):
-        return known.strip()
-    if isinstance(known, (list, tuple)):
-        return ' '.join(str(w).strip() for w in known if str(w).strip())
-    return ''
 
 
 def _bind_by_sight(user_id, voiced: bytes, seen_from: float, seen_to: float):
@@ -3994,15 +3902,13 @@ def _transcribe_with_quiet(audio_buffer, language=None):
 
 def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                        language: Optional[str] = None,
-                       kind: str = 'final', hint: Optional[str] = None) -> tuple:
+                       kind: str = 'final') -> tuple:
     """Transcribe accumulated audio buffer on the STT worker (in this
     process only where no worker could be started: _stt_call).
 
     Returns (text, language) tuple.  ``language`` is an optional forced
     language code (from the stream's {type:config} message); None lets
-    faster-whisper auto-detect per utterance.  ``hint``: an open-mic
-    final's lesson words (C12), the request's 'hint', for faster-whisper's
-    hotwords.
+    faster-whisper auto-detect per utterance.
 
     With ``keep_buffer`` False (the final path) the caller's buffer is
     EMPTIED before the decode, so a caller that also needs the utterance's
@@ -4048,7 +3954,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             wf.writeframes(buf_bytes)
         tmp.close()
 
-        req = {
+        result = _stt_call({
             'op': 'transcribe',
             'audio_path': tmp.name,
             'language': language,
@@ -4056,10 +3962,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             # how it ended (``kind``); an interim is ghost text a final will
             # replace.
             'closed': False if keep_buffer else kind,
-        }
-        if hint:
-            req['hint'] = hint
-        result = _stt_call(req)
+        })
         _stt_last_notice = None
         if 'error' in result and not result.get('raw_json'):
             logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
@@ -4451,8 +4354,7 @@ def _synthesize(_model, req: dict) -> dict:
     model_size = req.get('model_size')     # stamped by the parent's _stt_call
     if op == 'transcribe':
         raw = _transcribe_impl(req.get('audio_path'), req.get('language'),
-                               model_size, closed=req.get('closed') or False,
-                               **({'hint': req['hint']} if req.get('hint') else {}))
+                               model_size, closed=req.get('closed') or False)
     elif op == 'detect_language':
         raw = _detect_language_impl(req.get('audio_path'), model_size)
     else:
