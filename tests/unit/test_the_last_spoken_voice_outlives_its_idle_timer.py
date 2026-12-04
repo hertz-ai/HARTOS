@@ -25,6 +25,9 @@ THE RULE
     later.  Memory pressure, the lifecycle's pressure phase, LRU eviction
     (try_free_vram) and an explicit stop() still end it; so does moving the
     pin to another voice.
+  * A worker off the GPU (the orchestrator's run_mode, or the device its
+    own replies name) holds no VRAM, so idle time alone never stops it; RAM
+    pressure still does (live 4 Dec 2026, mms_tts on the CPU).
 
 Real ModelLifecycleManager, ModelOrchestrator._register_lifecycle and
 ToolWorker; stand-ins only for the worker process, the pressure readings
@@ -237,3 +240,119 @@ def test_an_explicit_stop_still_stops_a_pinned_voice(mlm, worker):
     proc = tw._worker
     tw.stop()
     assert tw._worker is None and proc.stops == 1
+
+
+# ── A worker off the GPU holds no VRAM: idle time alone does not stop it ──
+#
+# Live, installed build #24, 4 Dec 2026: the mms_tts worker that loaded at
+# 08:36 with 0.92 GB of the card free took the CPU (gpu_preferred_device, in
+# its child), and its idle timer stopped it at 08:43:06 "to free VRAM" it
+# never held.  The next reply paid a cold start: sentence 0 synth_ms=19484
+# for 19 chars at 09:02:23, sentence 1 of the same reply 812 ms.
+
+class _Replying(_Process):
+    """The worker subprocess, answering from the device its model sits on
+    (None: a tool whose replies name no device)."""
+
+    def __init__(self, device):
+        super().__init__()
+        self.device = device
+
+    def call(self, request):
+        out = {'path': request.get('output_path'), 'duration': 1.0}
+        if self.device is not None:
+            out['device'] = self.device
+        return out
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A fake monotonic clock for gpu_worker's idle check, nothing else."""
+    from integrations.service_tools import gpu_worker
+    now = {'t': 1000.0}
+    fake = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time)
+                                    if not k.startswith('_')})
+    fake.monotonic = lambda: now['t']
+    monkeypatch.setattr(gpu_worker, 'time', fake)
+    return now
+
+
+def _reply_then_idle_out(tw, clock):
+    """A reply, then the idle time passes on the fake clock and the idle
+    timer fires (run here instead of waited for)."""
+    tw.call({'text': 'hi', 'output_path': 'x.wav'})
+    clock['t'] += IDLE + 1
+    tw._idle_timer.cancel()
+    tw._on_idle()
+
+
+def _said(caplog, words):
+    return [r for r in caplog.records if words in r.getMessage()]
+
+
+def test_a_worker_on_the_cpu_is_not_stopped_by_idle_time(mlm, worker, clock, caplog):
+    caplog.set_level('INFO', logger='integrations.service_tools.gpu_worker')
+    tw = worker()
+    tw._worker = proc = _Replying('cpu')
+    tw.call({'text': 'first', 'output_path': 'x.wav'})
+    _reply_then_idle_out(tw, clock)
+    assert tw._worker is proc and proc.stops == 0, (
+        'the idle timer stopped a CPU worker: it frees no VRAM and the next '
+        'reply waits for a cold start')
+    assert tw._idle_timer is not None and tw._idle_timer.is_alive(), (
+        'the kept worker is not looked at again, so RAM pressure could not end it')
+    assert not _said(caplog, 'stopping worker to free VRAM')
+    assert len(_said(caplog, 'no VRAM to free')) == 1, (
+        'a CPU worker says once per start that it stays loaded')
+
+
+def test_a_worker_on_the_gpu_still_stops_after_its_idle_time(mlm, worker, clock, caplog):
+    caplog.set_level('INFO', logger='integrations.service_tools.gpu_worker')
+    tw = worker()
+    tw._worker = proc = _Replying('cuda')
+    _reply_then_idle_out(tw, clock)
+    assert tw._worker is None and proc.stops == 1
+    assert len(_said(caplog, 'stopping worker to free VRAM')) == 1
+
+
+def test_a_worker_the_orchestrator_put_on_the_cpu_is_not_stopped_by_idle_time(
+        mlm, worker, clock):
+    tw = worker('phonetic')
+    tw.run_mode = 'cpu'
+    tw._worker = proc = _Replying(None)
+    _reply_then_idle_out(tw, clock)
+    assert tw._worker is proc and proc.stops == 0
+
+
+def test_ram_pressure_still_stops_a_worker_on_the_cpu(mlm, worker, clock):
+    """The rule above (a CPU voice yields to RAM pressure) holds for a
+    worker that said it runs on the CPU."""
+    mlm.pressure['ram'] = True
+    tw = worker()
+    tw._worker = proc = _Replying('cpu')
+    _reply_then_idle_out(tw, clock)
+    assert tw._worker is None and proc.stops == 1
+
+
+def test_a_new_start_learns_its_device_again(worker, monkeypatch):
+    """A restarted worker may land elsewhere: the device a reply of the old
+    one named is not kept."""
+    from integrations.service_tools import gpu_worker
+
+    class _Started(_Process):
+        def __init__(self, **kwargs):
+            super().__init__()
+
+        def start(self):
+            pass
+
+    tw = worker()
+    tw.device = 'cpu'
+    tw._worker = None
+    monkeypatch.setattr(gpu_worker, 'GPUWorker', _Started)
+    # No real per-voice venv is read or repaired.
+    monkeypatch.setattr(gpu_worker, '_resolve_backend_venv_python', lambda name: None)
+    monkeypatch.setattr(tw, '_allocate_vram', lambda: True)
+    monkeypatch.setattr(tw, '_ensure_vram_headroom', lambda: None)
+    tw._get_or_start()
+    assert tw.device is None
