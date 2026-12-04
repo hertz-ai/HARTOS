@@ -951,43 +951,38 @@ def register_marketing_tools(helper, assistant, user_id: str):
         so every call failed (central, McGroce goal 09bbc67a, 2026-11-20).
         media_url is read by post_to_channel's rule (_platform_post_media):
         a file on this node is refused, never posted."""
+        # A refusal it raises, or an error it did not expect, is the
+        # executor's one catch's (D2; review rv_c33e F2).
+        from integrations.social.models import Community, get_db
+        from integrations.social.services import PostService, UserService
+        db = get_db()
         try:
-            from integrations.social.models import Community, get_db
-            from integrations.social.services import PostService, UserService
-            db = get_db()
-            try:
-                author = UserService.get_by_id(db, str(user_id))
-                if author is None:
-                    raise _post_author_missing(user_id)
-                media_urls, link_url, refused = _platform_post_media(media_url)
-                if refused:
-                    raise refused
-                community_name = None
-                if community_id:
-                    community = db.query(Community).filter(
-                        Community.id == str(community_id)).first()
-                    community_name = (community.name if community
-                                      else str(community_id))
-                post = PostService.create(
-                    db, author, title, content,
-                    content_type='media' if media_urls else 'text',
-                    community_name=community_name,
-                    media_urls=media_urls,
-                    link_url=link_url,
-                )
-                db.commit()
-                out = {'success': True, 'post': post.to_dict()}
-                if community_id and post.community_id is None:
-                    out.update(_community_not_found(community_id))
-                return json.dumps(out)
-            finally:
-                db.close()
-        except ToolRefused:
-            # Its own refusal is the tool's failed call, raised to the
-            # executor (D2), never this catch's success-shaped reply.
-            raise
-        except Exception as e:
-            return json.dumps({'success': False, 'error': str(e)})
+            author = UserService.get_by_id(db, str(user_id))
+            if author is None:
+                raise _post_author_missing(user_id)
+            media_urls, link_url, refused = _platform_post_media(media_url)
+            if refused:
+                raise refused
+            community_name = None
+            if community_id:
+                community = db.query(Community).filter(
+                    Community.id == str(community_id)).first()
+                community_name = (community.name if community
+                                  else str(community_id))
+            post = PostService.create(
+                db, author, title, content,
+                content_type='media' if media_urls else 'text',
+                community_name=community_name,
+                media_urls=media_urls,
+                link_url=link_url,
+            )
+            db.commit()
+            out = {'success': True, 'post': post.to_dict()}
+            if community_id and post.community_id is None:
+                out.update(_community_not_found(community_id))
+            return json.dumps(out)
+        finally:
+            db.close()
 
     def create_campaign(
         name: Annotated[str, "Campaign name"],
@@ -1028,33 +1023,30 @@ def register_marketing_tools(helper, assistant, user_id: str):
         target_audience: Annotated[Optional[str], "Target audience description"] = None,
     ) -> str:
         """Create a targeted ad unit using the Ad Service."""
+        # A refusal it raises, or an error it did not expect, is the
+        # executor's one catch's (D2; review rv_c33e F2).
+        from integrations.social.ad_service import AdService
+        from integrations.social.models import get_db
+        db = get_db()
         try:
-            from integrations.social.ad_service import AdService
-            from integrations.social.models import get_db
-            db = get_db()
-            try:
-                result = AdService.create_ad(
-                    db,
-                    advertiser_id=str(user_id),
-                    title=title,
-                    content=content,
-                    click_url=target_url,
-                    ad_type=ad_type,
-                    budget_spark=budget,
-                    targeting={'audience': target_audience} if target_audience else {},
-                )
-                if 'error' in result:
-                    # The service refused (budget under its minimum, not
-                    # enough Spark): no ad was made and nothing charged.
-                    raise _ad_refused(user_id, budget, result)
-                db.commit()
-                return json.dumps({'success': True, 'ad': result})
-            finally:
-                db.close()
-        except ToolRefused:
-            raise
-        except Exception as e:
-            return json.dumps({'success': False, 'error': str(e)})
+            result = AdService.create_ad(
+                db,
+                advertiser_id=str(user_id),
+                title=title,
+                content=content,
+                click_url=target_url,
+                ad_type=ad_type,
+                budget_spark=budget,
+                targeting={'audience': target_audience} if target_audience else {},
+            )
+            if 'error' in result:
+                # The service refused (budget under its minimum, not
+                # enough Spark): no ad was made and nothing charged.
+                raise _ad_refused(user_id, budget, result)
+            db.commit()
+            return json.dumps({'success': True, 'ad': result})
+        finally:
+            db.close()
 
     def post_to_channel(
         channel: Annotated[str, _CHANNEL_ARG],

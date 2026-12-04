@@ -3471,15 +3471,9 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 # could not be captured says the companion app is not
                 # running (response_view.failure_refusal).
                 raise _rv.failure_refusal(response)
-        except ToolRefused:
-            # The tool's own refusal is its failed call, raised to the
-            # executor (D2), never this catch's reply.
-            raise
-        except Exception as e:
-            error_message = traceback.format_exc()  # Capture full traceback
-            current_app.logger.error(f"Error executing command:\n{error_message}")
-            return {"error": e}
         finally:
+            # An error it did not expect raises to the executor's one catch
+            # (executor_refusal: masked, one record; review rv_c33e F2).
             # Mark the command as complete
             with _active_tools_lock:
                 if command_key in _active_tools:

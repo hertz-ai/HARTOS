@@ -149,13 +149,15 @@ def test_browser_post_proceeds_with_consent():
 
 def test_internal_platform_post_is_not_consent_gated():
     """create_social_post stays on-platform — it must NOT require public_exposure
-    even when external consent is denied."""
+    even when external consent is denied: it goes on to the database, whose
+    error here raises to the executor's one catch (review rv_c33e F2: its
+    catch-all, which answered it as JSON, is gone), never consent_required."""
     funcs = _marketing_funcs()
     with _consent(False), \
          patch('integrations.social.models.get_db',
                side_effect=RuntimeError('no db in test')):
-        out = json.loads(funcs['create_social_post']('title', 'body'))
-    assert 'consent_required' not in out
+        with pytest.raises(RuntimeError, match='no db in test'):
+            funcs['create_social_post']('title', 'body')
 
 
 def test_external_post_allowed_fails_closed_on_error():

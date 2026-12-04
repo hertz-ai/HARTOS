@@ -37,7 +37,9 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
+import textwrap
 
 import pytest
 
@@ -132,6 +134,93 @@ def _failure_records(records, tool):
             if r.startswith(('[TOOL-CALL-REFUSED]', 'TOOL EXECUTION ERROR:',
                              'TOOL EXECUTION SUCCESS:'))
             and tool in r]
+
+
+# ---------------------------------------------------------------------------
+# The one catch is in place on every path, with no CREATE in the process
+# (review rv_c33e F1).  The executor fixture above installs the patch itself,
+# so it cannot see whether a process installs it.  It was installed only by
+# create_recipe.create_agents; a REUSE turn first after a restart (the
+# desktop on 12-04: 642 tool calls, no CREATE that day) ran autogen's own
+# executor, and a refusal read "Error: Error: ...", with no record.
+# ---------------------------------------------------------------------------
+_MARK = '@@ONE_CATCH@@'
+
+#: One fresh process.  argv: repo root, the import order.  'reuse': REUSE's
+#: own proxy loads autogen.  'autogen_first': autogen is imported before any
+#: hartos module, as hart_intelligence_entry does, so the hook runs while
+#: hartos.helper itself is still being imported.  Prints one marked line.
+_ONE_CATCH_PROBE = textwrap.dedent('''
+    import json, logging, os, sys
+    ROOT, ORDER = sys.argv[1], sys.argv[2]
+    sys.path.insert(0, ROOT)
+    os.chdir(ROOT)
+    import pytest
+    from tests.conftest import refuse_all_network
+    refuse_all_network(pytest.MonkeyPatch())
+    if ORDER == 'autogen_first':
+        import autogen  # noqa: F401
+    import hartos.reuse_recipe as rr
+    agent_cls = rr.autogen.ConversableAgent
+    import core.tool_logging as tl
+    tl._emit_tool_call_stage = lambda name: None
+    tl.credential_vault = lambda: None
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+    log = logging.getLogger('agent_logger')
+    log.addHandler(Keep())
+    log.setLevel(logging.DEBUG)
+    from core.tool_refusal import ToolRefused
+
+    @tl.log_tool_execution
+    def get_data_by_key(key: str) -> str:
+        raise ToolRefused('get_data_by_key', 'no value is stored under teach.1',
+                          'call get_saved_keys first')
+    asker = agent_cls('asker', llm_config=False, human_input_mode='NEVER')
+    runner = agent_cls('runner', llm_config=False, human_input_mode='NEVER')
+    runner.register_function(
+        {'get_data_by_key': runner._wrap_function(get_data_by_key)})
+    asker.send({'role': 'assistant', 'content': None,
+                'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {
+                    'name': 'get_data_by_key',
+                    'arguments': '{"key": "teach.1"}'}}]},
+               runner, request_reply=False, silent=True)
+    _, reply = runner.generate_tool_calls_reply(sender=asker)
+    print(%r + json.dumps({
+        'reply': reply['tool_responses'][0]['content'],
+        'records': [r for r in records if r.startswith(
+            ('[TOOL-CALL-REFUSED]', 'TOOL EXECUTION ERROR:',
+             'TOOL EXECUTION SUCCESS:'))]}), flush=True)
+    os._exit(0)
+''' % _MARK)
+
+
+def _one_catch_in_a_fresh_process(order):
+    proc = subprocess.run(
+        [sys.executable, '-c', _ONE_CATCH_PROBE, ROOT, order],
+        capture_output=True, text=True, encoding='utf-8', errors='replace',
+        cwd=ROOT, timeout=900,
+        env=dict(os.environ, HEVOLVE_PEER_LINK_RELAY='0',
+                 PYTHONIOENCODING='utf-8'))
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith(_MARK)]
+    assert lines, ('the probe printed no result (exit %s)\nSTDOUT:%s\nSTDERR:%s'
+                   % (proc.returncode, proc.stdout[-1500:], proc.stderr[-3000:]))
+    return json.loads(lines[-1][len(_MARK):])
+
+
+@pytest.mark.parametrize('order', ['reuse', 'autogen_first'])
+def test_a_reuse_process_with_no_create_answers_through_the_one_catch(order):
+    got = _one_catch_in_a_fresh_process(order)
+    assert got['reply'] == refuse('get_data_by_key',
+                                  'no value is stored under teach.1',
+                                  'call get_saved_keys first'), got
+    assert not got['reply'].startswith('Error: Error:'), got
+    assert [r for r in got['records']
+            if r.startswith('[TOOL-CALL-REFUSED] get_data_by_key')] == got['records'], got
+    assert len(got['records']) == 1, got
 
 
 # ---------------------------------------------------------------------------

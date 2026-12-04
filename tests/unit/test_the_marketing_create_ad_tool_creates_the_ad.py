@@ -220,3 +220,21 @@ def test_an_ad_without_its_link_says_to_give_one(social_db):
     out = json.loads(reply)
     assert out['success'] is False and out['retry'] == RETRY_AFTER_FIX
     assert 'target_url' in out['note'] and refusal_has_hint(reply)
+
+
+def test_an_error_the_tool_did_not_expect_raises_to_the_executor(monkeypatch):
+    """Review rv_c33e F2: its catch-all answered {"success": false, "error":
+    str(e)}, unmasked, which core.constants.tool_reply_failed reads as work
+    done, so a database error was credited as the step's ad.  It raises to
+    the executor's one catch (hartos.helper.executor_refusal), which masks it
+    and writes its one record."""
+    import integrations.social.models as models
+    from integrations.agent_engine.marketing_tools import register_marketing_tools
+
+    def _locked():
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(models, 'get_db', _locked)
+    agents = _Agents()
+    register_marketing_tools(agents, agents, 'advertiser_1')
+    with pytest.raises(RuntimeError, match='database is locked'):
+        agents.tools['create_ad'](budget=60, **_AD)

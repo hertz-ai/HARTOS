@@ -244,3 +244,21 @@ def test_on_a_persons_turn_the_same_refusal_says_to_tell_them(social_db,
     assert out['success'] is False and out['retry'] == RETRY_NEVER
     assert "'nobody_here'" in out['note'] and 'Tell the person in plain words' in out['note']
     assert refusal_lets_step_finish(reply, 'create_social_post') is False
+
+
+def test_an_error_the_tool_did_not_expect_raises_to_the_executor(monkeypatch):
+    """Review rv_c33e F2: its catch-all answered {"success": false, "error":
+    str(e)}, unmasked, which core.constants.tool_reply_failed reads as work
+    done, so a database error was credited as the step's post.  It raises to
+    the executor's one catch (hartos.helper.executor_refusal), which masks it
+    and writes its one record."""
+    import integrations.social.models as models
+    from integrations.agent_engine.marketing_tools import register_marketing_tools
+
+    def _locked():
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(models, 'get_db', _locked)
+    agents = _Agents()
+    register_marketing_tools(agents, agents, 'poster_1')
+    with pytest.raises(RuntimeError, match='database is locked'):
+        agents.tools['create_social_post']('How McGroce works', 'body')

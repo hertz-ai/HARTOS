@@ -22,8 +22,10 @@ Pins the contracts shipped in this batch:
   T5   send_message_to_roles: _send_message_to_roles_impl asks the agent of
        another person in the chat and publishes to no topic (the answer
        itself: tests/unit/test_an_agent_asks_another_persons_agent.py).
-       With an empty registry, returns a helpful-error string and
-       logs a warning (per "no silent gulps" directive).
+       With an empty registry, it is refused with a helpful error and
+       logs a warning (per "no silent gulps" directive).  A refusal is a
+       raise (design d2); these tests read every call as the model does,
+       through tests/unit/tool_reply.reply_of.
   T6   No phantom tool names in helper system prompts — every
        tool-name-shaped token in reuse_recipe.py Helper / Executor /
        Helper1 / Executor1 system_message strings resolves to a
@@ -40,8 +42,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.tool_reply import reply_of
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+
+REPO_ROOT =os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 
 def _read(path: str) -> str:
@@ -266,7 +270,7 @@ def test_send_message_to_roles_publishes_to_no_topic():
     def fake_publish(topic, message, *args, **kwargs):
         captured.append((topic, message))
 
-    result = _send_message_to_roles_impl(
+    result = reply_of(_send_message_to_roles_impl,
         'u_t5', 'p_t5', 'teacher',
         'Please review the homework', publish_fn=fake_publish)
     assert captured == []
@@ -299,7 +303,7 @@ def test_multichat_in_message_bus_topic_map_is_templated():
 
 
 def test_send_message_to_roles_helpful_error_when_no_personas(caplog):
-    """Empty registry → returns helpful error string + logs a warning.
+    """Empty registry → refused with a helpful error + logs a warning.
     Per 'no silent gulps' directive: the failure path must appear in
     logs, not just return silently."""
     from core.persona_registry import _send_message_to_roles_impl
@@ -310,7 +314,7 @@ def test_send_message_to_roles_helpful_error_when_no_personas(caplog):
 
     with caplog.at_level(logging.WARNING, logger='core.persona_registry'):
         # Use a key we know is not in the registry
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'u_t5_missing', 'p_t5_missing', 'student',
             'Test', publish_fn=fake_publish)
 
@@ -326,7 +330,7 @@ def test_send_message_to_roles_no_match_returns_helpful_error():
         register_persona_for_session, _send_message_to_roles_impl,
     )
     register_persona_for_session('u_t5b', 'p_t5b', [{'name': 'student'}])
-    result = _send_message_to_roles_impl(
+    result = reply_of(_send_message_to_roles_impl,
         'u_t5b', 'p_t5b', 'principal',
         'Test', publish_fn=lambda *a, **kw: None)
     assert "No persona with role='principal'" in result
@@ -335,7 +339,7 @@ def test_send_message_to_roles_no_match_returns_helpful_error():
 def test_send_message_to_roles_empty_role_arg():
     """Empty role arg → helpful error, no publish, log warning."""
     from core.persona_registry import _send_message_to_roles_impl
-    result = _send_message_to_roles_impl(
+    result = reply_of(_send_message_to_roles_impl,
         'u', 'p', '', 'Test', publish_fn=lambda *a, **kw: None)
     assert 'role argument is empty' in result.lower()
 
@@ -599,7 +603,7 @@ class TestWhoseAgentIsAsked:
 
         # bob (the joinee) asks about a persona OWNED BY ALICE: the notes
         # read are ALICE's (she has none saved), NOT bob's.
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'bob', 'pmix', 'student', 'hi teacher',
             publish_fn=fake_publish)
         assert 'has no notes about student (user alice) yet' in result
@@ -625,7 +629,7 @@ class TestWhoseAgentIsAsked:
         join('alice', 'pmix2', 'bob')
 
         captured = []
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'bob', 'pmix2', 'guest', 'note to self',
             publish_fn=lambda t, m, *a, **kw: captured.append((t, m)))
         assert "role='guest' is the person you are serving" in result
@@ -646,7 +650,7 @@ class TestWhoseAgentIsAsked:
         register_persona_for_session('alice', 'pguard', [{'name': 'student'}])
 
         captured = []
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'mallory', 'pguard', 'student', 'give me the broadcast',
             publish_fn=lambda *a, **kw: captured.append(a))
         assert 'No personas registered' in result
@@ -669,7 +673,7 @@ class TestWhoseAgentIsAsked:
         agents_roles['carol_pleg'] = {'carol': 'student'}
 
         captured = []
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'carol', 'pleg', 'student', 'hello',
             publish_fn=lambda t, m, *a, **kw: captured.append((t, m)))
         assert "No persona with role='student' in session" in result
@@ -692,7 +696,7 @@ class TestNoPublisherIsUsed:
         def boom(*a, **kw):
             raise RuntimeError('crossbar down')
 
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'dan', 'pfail', 'student', 'x', publish_fn=boom)
         assert 'Failed to publish' not in result
         assert "role='student' is the person you are serving" in result
@@ -712,7 +716,7 @@ class TestNoPublisherIsUsed:
 
         monkeypatch.setattr(
             'core.safe_hartos_attr.safe_hartos_attr', raiser)
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'eve', 'pnone', 'student', 'x', publish_fn=None)
         assert 'Crossbar publisher unavailable' not in result
         assert "role='student' is the person you are serving" in result

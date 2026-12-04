@@ -32,9 +32,9 @@ from core.constants import (
     empty_search_result, outline_marker)
 from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, ToolRefused,
                                finish_without_marker, refusal_lets_step_finish)
-# This module's own ``autogen`` proxy is bound below on_autogen_import, its
-# hook (the gate on every seat's code blocks); nothing here uses the name at
-# import time.
+# This module's own ``autogen`` proxy is bound below
+# force_apply_autogen_json_fix, which its hook (on_autogen_import) installs;
+# nothing here uses the name at import time.
 transform_messages = lazy_module(
     "autogen.agentchat.contrib.capabilities.transform_messages")
 transforms = lazy_module(
@@ -4262,6 +4262,13 @@ def on_autogen_import():
     only two proxies ran it, so the plan writer ran a person's python block
     with no consent, policy or audit until a CREATE or REUSE seat existed.
 
+    It also installs the tool executor, the one catch for a tool call
+    (force_apply_autogen_json_fix: executor_refusal answers a raise with the
+    refusal's own text, masked, and one record).  Review rv_c33e F1: only
+    create_recipe.create_agents installed it, so a REUSE turn first after a
+    restart, the plan writer and the role path ran autogen's own executor,
+    which answers a raise "Error: <its text>" unmasked and writes no record.
+
     Whichever proxy fires first installs; the rest find it in place and do
     nothing (run_code is looked up on the class at each block)."""
     from autogen.agentchat.conversable_agent import ConversableAgent
@@ -4270,12 +4277,11 @@ def on_autogen_import():
     from core.io_guard import install_autogen_iostream
     install_autogen_iostream()
     ConversableAgent.run_code = gated_run_code
-
-
-#: This module's autogen proxy (see the note at the top): bound here, after
-#: its hook, so the hook exists even when autogen is already imported and
-#: lazy_module runs it at once.
-autogen = lazy_module("autogen", on_import=on_autogen_import)
+    if not force_apply_autogen_json_fix():
+        # The function prints why; lazy_module logs a raising hook as a
+        # WARNING naming what is not in place.
+        raise RuntimeError('the tool executor (force_apply_autogen_json_fix) '
+                           'was not installed')
 
 
 class Action:
@@ -7068,12 +7074,11 @@ def force_apply_autogen_json_fix():
         return False
 
 
-
-# Also provide a manual trigger function for Flask startup
-def apply_autogen_fix_on_startup():
-    """Manual function to call during Flask app startup if automatic patch fails."""
-    print("[INIT] Manually applying autogen JSON fix...")
-    return force_apply_autogen_json_fix()
+#: This module's autogen proxy (see the note at the top): bound here, after
+#: its hook and the executor the hook installs, so both exist when autogen
+#: is already imported and lazy_module runs the hook at once (it is, when
+#: hart_intelligence_entry imported it before this module).
+autogen = lazy_module("autogen", on_import=on_autogen_import)
 
 # ========================================================================================
 # END AUTOGEN JSON HANDLING ENHANCEMENT

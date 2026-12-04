@@ -65,9 +65,9 @@ import re
 import json
 from flask import current_app
 try:
-    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, apply_autogen_fix_on_startup, load_vlm_agent_files, PROMPTS_DIR, _is_terminate_msg, history_limiter, token_limiter, give_judge_view
+    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, load_vlm_agent_files, PROMPTS_DIR, _is_terminate_msg, history_limiter, token_limiter, give_judge_view
 except Exception:
-    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, apply_autogen_fix_on_startup, load_vlm_agent_files, _is_terminate_msg, history_limiter, token_limiter, give_judge_view
+    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, load_vlm_agent_files, _is_terminate_msg, history_limiter, token_limiter, give_judge_view
     PROMPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'prompts'))
 os.makedirs(PROMPTS_DIR, exist_ok=True)
 from hartos import helper as helper_fun
@@ -1235,13 +1235,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     user_prompt = f'{user_id}_{prompt_id}'
     individual_json[user_prompt] = None
 
-    try:
-        tool_logger.info("[INIT] Trying to initialise...")
-
-        apply_autogen_fix_on_startup()
-    except Exception:
-        tool_logger.info("[INFO] Autogen JSON enhancement ready - will be applied when Flask starts")
-
     # Initialize SimpleMem for this session (from gpt4.1)
     simplemem_store = None
     if HAS_SIMPLEMEM:
@@ -2012,35 +2005,18 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
 
         except ToolRefused:
             # The tool's own refusal is its failed call, raised to the
-            # executor (D2), never this catch's reply.
+            # executor (D2) whole.
             raise
         except Exception as e:
-            error_message = traceback.format_exc()
-            tool_logger.error(f"Error executing command:\n{error_message}")
-
-            # Provide specific error guidance
-            if 'Failed to capture screenshot' in str(e):
-                return f""" COMPANION APP REQUIRED
-
-    OS: {os_to_control}
-    Task: {instructions}
-
-    Nunba - Your Local HART Companion App is not running on your {os_to_control} device.
-
-    STEPS TO RESOLVE:
-    1. Open Nunba - Your Local HART Companion App
-    2. Ensure it's connected and running
-    3. Try the command again
-
-    Error: {str(e)}"""
-            else:
-                return f"""⚠️ SYSTEM ERROR
-
-    OS: {os_to_control}
-    Task: {instructions}
-    Error: {str(e)}
-
-    A system error occurred while communicating with the {os_to_control} agent. Please try again or contact support if the issue persists."""
+            # A screen that could not be captured raises the refusal
+            # response_view.failure_refusal gives for one, as REUSE's does.
+            # Any other error is the executor's one catch's
+            # (executor_refusal: masked, one record), never a reply here
+            # (review rv_c33e F2).
+            if 'Failed to capture screenshot' not in str(e):
+                raise
+            from integrations.vlm.response_view import failure_refusal
+            raise failure_refusal({'message': str(e)}) from e
 
 
 

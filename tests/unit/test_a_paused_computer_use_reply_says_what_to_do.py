@@ -603,6 +603,60 @@ def test_create_with_no_summary_still_lists_the_steps(computer, monkeypatch):
     assert DONE_STEP in reply, reply
 
 
+# --- review rv_c33e F2: an error the tool did not expect is the executor's
+# --- (hartos.helper.executor_refusal: masked, one record), not a reply -----
+
+def _vlm_breaks(message):
+    raise RuntimeError('the VLM socket closed')
+
+
+def test_reuse_raises_an_error_it_did_not_expect_and_frees_the_tool(
+        reuse_sent, monkeypatch):
+    """Its catch-all answered {"error": e}, a dict the fabrication gate read
+    as the action done.  The error raises; the tool is free for the next
+    call (its finally)."""
+    run, _sent = reuse_sent
+    finished = list_steps._done
+    monkeypatch.setattr(list_steps, '_done', lambda: _vlm_breaks(None))
+    with pytest.raises(RuntimeError, match='the VLM socket closed'):
+        run('Check the weather on the desktop widget', action=3)
+    monkeypatch.setattr(list_steps, '_done', finished)
+    assert 'already being executed' not in str(
+        run('Check the weather on the desktop widget', action=3))
+
+
+def test_create_raises_an_error_it_did_not_expect(computer, monkeypatch):
+    """Its catch-all answered a hand-written "SYSTEM ERROR ... Please try
+    again" text, which no reader took as a failed call."""
+    import integrations.vlm.vlm_adapter as adapter
+    _env, run, _sent = computer
+    monkeypatch.setattr(adapter, 'execute_vlm_instruction', _vlm_breaks)
+    with pytest.raises(RuntimeError, match='the VLM socket closed'):
+        run('Open Notepad', 'open notepad', action=2)
+
+
+def test_create_says_a_screen_it_could_not_capture_as_the_one_refusal_does(
+        computer, monkeypatch):
+    """Its catch-all answered "COMPANION APP REQUIRED ... Try the command
+    again"; the refusal response_view.failure_refusal gives for a screen it
+    could not capture is raised instead, as REUSE's is."""
+    from core.tool_refusal import ToolRefused
+    from integrations.vlm import response_view as rv
+    import integrations.vlm.vlm_adapter as adapter
+    _env, run, _sent = computer
+    said = 'Failed to capture screenshot: no display'
+
+    def _no_screen(message):
+        raise RuntimeError(said)
+    monkeypatch.setattr(adapter, 'execute_vlm_instruction', _no_screen)
+    with pytest.raises(ToolRefused) as raised:
+        run('Open Notepad', 'open notepad', action=2)
+    assert str(raised.value) == str(rv.failure_refusal({'message': said}))
+    assert 'companion app is not running' in str(raised.value)
+    assert 'try again' not in str(raised.value).replace(
+        'never ask them to send it again or try again', '')
+
+
 def test_source_guard_the_heading_is_written_once():
     import os
     from integrations.vlm import response_view as rv

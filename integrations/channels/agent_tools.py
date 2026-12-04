@@ -1774,11 +1774,12 @@ def register_channel_says(register, channel_type: str, config_json: str) -> str:
 
     A tool raises what it could not do, and only the agent's executor or
     LangChain's wrapper catches it (core.tool_logging.refusal_for).  The
-    owner's card answer (consent_api), the connect form (api_channels) and
-    post_to_channel's connect (marketing_tools) call register_channel
-    directly and read its words: a raise there was an uncaught 500, or, for
-    a goal's mailbox, the setup form instead of why.  The raise is logged
-    here, with its traceback."""
+    owner's card answer (consent_api), the connect form (api_channels),
+    post_to_channel's connect (marketing_tools) and the OAuth callback
+    (oauth_api) call register_channel directly and read its words: a raise
+    there was an uncaught 500, or, for a goal's mailbox, the setup form
+    instead of why, or, on the OAuth page, "Registration error" with 500.
+    The raise is logged here, with its traceback."""
     try:
         return register(channel_type, config_json)
     except Exception as e:
