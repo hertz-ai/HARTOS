@@ -6,7 +6,7 @@ message and got a bare 400 "invalid request". Against the same endpoint,
 splitting the bundled tool results alone still got the 400; adding a user turn
 as well got a 200. The wire trim in core.llm_outbound_logger already seeded a
 missing user turn, but it only intercepts local llama-server ports, so
-central's hosted traffic never passed through it. ensure_user_turn is now the
+central's hosted traffic never passed through it. ContextFit.ensure_user_turn is now the
 one rule, applied by the wire trim and by ToolMessageHandler.validate_messages,
 the last step of the agent path.
 
@@ -53,9 +53,9 @@ def _central_turn():
 class EnsureUserTurnTests(unittest.TestCase):
     def setUp(self):
         from core.constants import WIRE_USER_SEED_TEXT
-        from core.llm_outbound_logger import ensure_user_turn
+        from core.llm_outbound_logger import ContextFit
         self.seed_text = WIRE_USER_SEED_TEXT
-        self.ensure = ensure_user_turn
+        self.ensure = ContextFit.ensure_user_turn
 
     def test_adds_one_right_after_the_system_message(self):
         msgs = [{'role': 'system', 'content': 's'},

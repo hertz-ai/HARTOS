@@ -64,6 +64,9 @@ def rr(monkeypatch, tmp_path):
     prompt.write_text(json.dumps({'personas': [{'name': n} for n in PERSONAS], 'flows': FLOWS}),
                       encoding='utf-8')
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
+    cl._agent_config_cache.pop(str(P), None)
     # No consent store in this test process: a join lasts this process
     # (core.persona_registry.record_join's None), as on a node without one.
     monkeypatch.setattr(rr, 'record_join', lambda *_a: None)

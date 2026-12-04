@@ -466,7 +466,8 @@ def computer_control_block(agent_id, *, wait=True,
     user_consents can hold per-agent grants: its UNIQUE constraint rejects a
     per-agent grant once a per-agent ask exists.  A check that fails is a no.
     """
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         logger.warning('computer control refused: no owner identity '
                        '(HEVOLVE_OWNER_USER_ID is not set)')

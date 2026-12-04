@@ -22,10 +22,6 @@ from typing import Dict, List, Any, Optional, Set
 from dataclasses import dataclass
 from pathlib import Path
 
-# core.constants, not hartos.lifecycle_hooks: the latter pulls hartos.helper
-# (autogen + langchain), 7.35 s cold on the first agent-card read.
-from core.constants import action_is_autonomous
-
 logger = logging.getLogger(__name__)
 
 # ── What we have already REPORTED, per prompts directory ────────────────────
@@ -65,18 +61,11 @@ class TrainedAgent:
     action: str
     recipe: List[Dict[str, Any]]
     status: str
-    can_perform_without_user_input: str
     fallback_action: str
     metadata: Dict[str, Any]
     recipe_file: str
     flow_name: str = ""
     sub_goal: str = ""
-
-    @property
-    def is_autonomous(self) -> bool:
-        """The recipe's can_perform_without_user_input, read by the ONE
-        rule (core.constants.action_is_autonomous)."""
-        return action_is_autonomous(self.can_perform_without_user_input)
 
 
 def prompt_id_of(agent_id) -> Optional[str]:
@@ -276,7 +265,6 @@ class DynamicAgentDiscovery:
             action=recipe_data.get("action", ""),
             recipe=recipe_data.get("recipe", []),
             status=recipe_data.get("status", "unknown"),
-            can_perform_without_user_input=recipe_data.get("can_perform_without_user_input", "no"),
             fallback_action=recipe_data.get("fallback_action", ""),
             metadata=recipe_data.get("metadata", {}),
             recipe_file=recipe_file,
@@ -330,7 +318,6 @@ class DynamicAgentDiscovery:
                 "flow_id": agent.flow_id,
                 "flow_name": agent.flow_name,
                 "persona": agent.persona,
-                "autonomous": agent.is_autonomous,
                 "has_fallback": bool(agent.fallback_action),
                 "recipe_steps": len(agent.recipe)
             }
@@ -370,9 +357,6 @@ class DynamicAgentDiscovery:
         description = f"Trained specialist for '{prompt_name}' - {persona_desc}. "
         description += f"Specialized in: {agent.action}. "
         description += f"Recipe contains {len(agent.recipe)} steps. "
-
-        if agent.is_autonomous:
-            description += "Can operate autonomously. "
 
         if agent.fallback_action:
             description += f"Has fallback strategy: {agent.fallback_action}"

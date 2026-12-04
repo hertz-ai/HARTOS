@@ -53,7 +53,7 @@ def vp(monkeypatch):
     import numpy as np
     voices = {'person': [1.0, 0.0, 0.0], 'other': [0.0, 1.0, 0.0]}
     monkeypatch.setattr(voiceprint, '_extractor', _FakeExtractor())
-    monkeypatch.setattr(voiceprint, '_read_audio',
+    monkeypatch.setattr(voiceprint, 'read_audio',
                         lambda path: np.full(voiceprint.SAMPLE_RATE, 0.1, dtype='float32'))
     monkeypatch.setattr(voiceprint, '_embed_samples',
                         lambda ex, samples: list(voices[voiceprint._current]))

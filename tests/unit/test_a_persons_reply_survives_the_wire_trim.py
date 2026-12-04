@@ -22,7 +22,7 @@ it, so the verdict is never sent, or read back, as the person's words
 (hartos-52's review).
 
 Real code: hartos.helper ToolMessageHandler.validate_messages, the seats'
-token limiter, and core.llm_outbound_logger._trim_to_budget, with only the
+token limiter, and core.llm_outbound_logger.ContextFit.trim_to_budget, with only the
 model's context size pinned.
 
     python -m pytest tests/unit/test_a_persons_reply_survives_the_wire_trim.py -q --noconftest
@@ -125,7 +125,7 @@ def _wire_trim(messages, monkeypatch):
                                   'messages': [{'role': 'system',
                                                 'content': 'You are the reuse assistant.'}]
                                   + messages}))
-    out, n_dropped, _, est_before, est_after, budget = lol._trim_to_budget(body)
+    out, n_dropped, _, est_before, est_after, budget = lol.ContextFit.trim_to_budget(body)
     assert n_dropped > 0 and est_before > budget, 'fixture failed to force a trim'
     return out['messages'], est_after, budget
 

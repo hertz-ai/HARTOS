@@ -28,8 +28,8 @@ from core.optional_import import lazy_module
 # The fabrication gate in reuse_recipe keys on this EXACT string to tell a
 # back-filled stand-in from a real tool result — one definition, no drift.
 from core.constants import (
-    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, empty_search_result,
-    outline_marker)
+    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, PERSON_SEATS,
+    empty_search_result, outline_marker)
 from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, finish_without_marker,
                                refusal_lets_step_finish)
 # This module's own ``autogen`` proxy is bound below on_autogen_import, its
@@ -989,11 +989,12 @@ def top5_results(query):
             current_app.logger.warning(
                 "top5_results: keyless search found nothing and no Google key "
                 f"is set, for: {query}")
-            # What each engine really answered goes with it: an engine that
-            # refused (a captcha, a bot check) is not one that found nothing,
-            # and the agent is told which and what to do.
-            said, refused = keyless_search_report()
-            return empty_search_result(said, refused)
+            # What each engine really answered goes with it, in the one
+            # search refusal (owner 2026-12-01, D1: an empty search counts
+            # as a failure): the agent is told which engine said what, not
+            # to search again now, and the owner's fix.
+            said, _refused = keyless_search_report()
+            return empty_search_result(said)
         try:
             top_2_search_res = search.results(query, 2) or []
         except Exception as e:
@@ -2469,14 +2470,14 @@ def _context_limiter_classes():
             # autogen keeps a message's first n tokens.  A REUSE dispatch
             # turn keeps its marker and the user's words whole instead and
             # loses only steps -- the rule the wire trim applies
-            # (core.llm_outbound_logger.must_keep_head).  Review of
+            # (core.llm_outbound_logger.ContextFit.must_keep_head).  Review of
             # f97b6bed8: words over the 1,000-token per-message cap were cut
             # here first, the "follow these steps:" boundary with them.
-            from core.llm_outbound_logger import keep_head_cut, must_keep_head
+            from core.llm_outbound_logger import ContextFit
             from core.constants import WIRE_TRIM_MARKER
             role = ('user' if text in getattr(self, '_user_texts', ())
                     else None)
-            keep = must_keep_head(text, role)
+            keep = ContextFit.must_keep_head(text, role)
             if not keep:
                 return super()._truncate_tokens(text, n_tokens)
             util = transforms.transforms_util
@@ -2490,7 +2491,7 @@ def _context_limiter_classes():
                 tail = rest[-max(1, int(len(rest) * room
                                         / max(1, util.count_text_tokens(rest))
                                         * 0.9)):]
-            return keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
+            return ContextFit.keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
 
         def _bound_message(self, msg):
             # The per-message cut autogen gives every message it keeps (head
@@ -2516,9 +2517,9 @@ def _context_limiter_classes():
             # results, 3,386,616 chars together, passed a 1000-token limit and
             # every call to the hosted model was a bare 400. The bundle is one
             # message, so its calls share that message's allowance, and only
-            # when they do not fit (fit_texts_to_token_budget). New dicts only:
+            # when they do not fit (ContextFit.cap_texts). New dicts only:
             # the list may be the group chat's own.
-            from core.token_utils import fit_texts_to_token_budget
+            from core.llm_outbound_logger import ContextFit
             responses = msg.get('tool_responses') if isinstance(msg, dict) else None
             if not isinstance(responses, list) or not responses:
                 return msg
@@ -2526,7 +2527,7 @@ def _context_limiter_classes():
                      if isinstance(r, dict) and isinstance(r.get('content'), str)]
             if not slots:
                 return msg
-            fitted = fit_texts_to_token_budget(
+            fitted = ContextFit.cap_texts(
                 [responses[i]['content'] for i in slots],
                 min(self._max_tokens, self._max_tokens_per_message))
             bounded, cut = list(responses), False
@@ -2894,8 +2895,8 @@ class ToolMessageHandler:
         # applies the same rule but only sees local llama-server traffic, so
         # this last step of the agent path applies it too.  Dropping empty
         # user messages above can itself be what leaves none.
-        from core.llm_outbound_logger import ensure_user_turn
-        if ensure_user_turn(messages):
+        from core.llm_outbound_logger import ContextFit
+        if ContextFit.ensure_user_turn(messages):
             current_app.logger.info(
                 "[ROLE-ORDER-GUARD] no user turn left; seeded one "
                 "(WIRE_USER_SEED_TEXT)")
@@ -3417,9 +3418,8 @@ class ToolMessageHandler:
                 continue
             if not words or verdict.get('message') == words:
                 continue
-            from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
-            from core.token_utils import fit_texts_to_token_budget
-            words = fit_texts_to_token_budget([words], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+            from core.llm_outbound_logger import ContextFit
+            words = ContextFit.cap_texts([words])[0]
             current_app.logger.info(
                 f"[VERDICT-WORDS] action {aid}: the verdict carries this run's accepted "
                 f"answer ({len(words)} chars), not the verifier's "
@@ -3848,10 +3848,8 @@ class ToolMessageHandler:
                                 # bound it the way the limiter bounds a tool
                                 # result (#104 review: a peer's whole answer
                                 # reached the model uncut).
-                                from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
-                                from core.token_utils import fit_texts_to_token_budget
-                                _real = fit_texts_to_token_budget(
-                                    [_real], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+                                from core.llm_outbound_logger import ContextFit
+                                _real = ContextFit.cap_texts([_real])[0]
                             placeholder = {
                                 'role': 'tool',
                                 'name': function_name or assistant_msg.get('name', 'Assistant'),
@@ -4519,9 +4517,9 @@ def _camera_frame_after_now(user_id):
 
     No frame is read, and the camera is not woken, for an agent the owner
     turned the camera off for: RuntimeError with the refusal
-    (camera_off_for_this_agent).  Both tools ask that first and answer it
-    in their own way; this is what makes it hold for any reader of the
-    wait.
+    (camera_off_for_this_agent), which get_user_camera_inp gives as its
+    answer.  The chat's camera tool asks first and answers in its own way;
+    this is what makes it hold for any reader of the wait.
 
     The call is the agent's need for the camera (owner 2026-11-21: the agent
     decides at reuse time): while it waits the camera is held for this person
@@ -4578,12 +4576,9 @@ def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual c
     sent agents off to start it (tests/unit/test_get_frame_redis_down.py).
     """
     current_app.logger.info('Using Vision to answer question')
-    # The camera is shared and stays on for the agents still allowed, so an
-    # agent the owner turned it off for is refused here, before any frame is
-    # read (owner 2026-11-21; review of HARTOS 59ff12f67).
-    refused = camera_off_for_this_agent(_CAMERA_TOOL)
-    if refused:
-        raise RuntimeError(refused)
+    # An agent the owner turned the camera off for is refused by the wait
+    # itself, before any frame is read, with this tool's refusal (owner
+    # 2026-11-21; decisions.html B:HP-2: no second check here).
     frame = _camera_frame_after_now(user_id)
     if frame is not None:
         image_path = f"output_images/{user_id}_{request_id}_call.jpg"
@@ -5321,23 +5316,15 @@ def exclusive_turn(user_prompt, group, wait_s):
 # TURN_WAITERS keeps, per key, the ONE person's turn waiting for the
 # conversation to fall free: the requests whose words it will read, in the
 # order sent.  It is that turn's input only: admit_turn writes it, the
-# waiter takes it once when it enters, and then it is gone.  PERSON_TURNS
-# keeps, per key, the threads whose admitted turn is a person's (with their
-# depth): background work is held while one runs or waits.
+# running turn may take its words at a round (joins_kept_words), the turn
+# that reads the rest takes it once when it enters, and then it is gone.
+# No thread waits on it: the turn that leaves the conversation free starts
+# the one that reads it (leave_admitted_turn; D4, owner 2026-12-01: "do not
+# keep a seperate server keep").  PERSON_TURNS keeps, per key, the threads
+# whose admitted turn is a person's (with their depth): background work is
+# held while one runs or waits.
 TURN_WAITERS = {}
 PERSON_TURNS = {}
-#: A waiting turn says in the log, at most this often, that it still waits
-#: and on whom, so a running turn that never ends (and the foreground mark
-#: the waiter holds meanwhile) shows (review of #288 v2, condition a).
-_WAITER_LOG_EVERY_S = 60
-
-
-def conversation_taken(user_prompt, group):
-    """True while a turn of the conversation runs or a person's turn waits
-    for it (admit_turn)."""
-    key = (user_prompt, group)
-    with _TURNS_IN_FLIGHT_LOCK:
-        return bool(TURNS_IN_FLIGHT.get(key)) or key in TURN_WAITERS
 
 
 def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
@@ -5346,28 +5333,31 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
 
     Returns 'run' when this thread now drives the conversation (marked as
     turn_in_flight marks; it leaves through leave_admitted_turn), 'kept'
-    when a person's turn found it busy, or 'held' when background work found
-    a person's turn running or waiting.
+    when a person's turn found it busy, or 'held' when background work
+    found a person's turn running or waiting.
 
     - A thread that already drives the conversation runs again inside its
       own turn (re-entrant, as turn_in_flight is).
     - A person's turn runs when nothing runs and nobody waits.  Otherwise
       ``kept`` (that request: its words and what replays it) joins the ONE
-      waiting turn's input, and the first kept request starts that turn: a
-      plain thread, never a request's, so no request waits and none pins a
-      server thread (Nunba :5000, 2026-11-26 12:14-12:17 IST: 118 held
-      re-sends).  When the conversation falls free it enters it, atomically,
-      and calls ``run_kept(requests, overdue=...)`` with every request kept
-      meanwhile, in order; the caller reads them as ONE turn and delivers its
-      reply.  ``overdue`` is True when a running turn ended without leaving,
-      so its answer never came; ``still_waiting(requests)`` is called once
-      when a live running turn is still going at the age a person's turn is
-      waited on (_run_the_waiting_turn).
+      waiting turn's input, in the order sent, and the request returns at
+      once: no request waits and none pins a server thread (Nunba :5000,
+      2026-11-26 12:14-12:17 IST: 118 held re-sends).  The running turn
+      may read the words at its next round (joins_kept_words); what is left
+      is read once the conversation falls free, by the waiting turn the
+      turn leaving it starts (leave_admitted_turn), which calls
+      ``run_kept(requests)`` with every request kept meanwhile, in order;
+      the caller reads them as ONE turn and delivers its reply.  No thread
+      waits meanwhile (D4; owner 2026-12-01: "do not keep a seperate server
+      keep").  ``still_waiting(requests)`` is called once, by the busy
+      stretch's timer, if the words still wait at the age a person's turn
+      is waited on (_tell_the_wait_goes_on).
     - Background work (a daemon's, the hive's) never waits: while a person's
       turn runs or waits it is held, and its dispatcher retries it.  One
-      already running ends at its next round boundary: the waiter holds the
-      foreground mark (core.foreground.foreground_request), which
-      background_work_must_yield reads."""
+      already running ends at its next round boundary: the kept words hold
+      a foreground count (core.foreground.enter_foreground) from the first
+      keep until they are read, which background_work_must_yield reads."""
+    from core.foreground import enter_foreground
     key = (user_prompt, group)
     me = threading.get_ident()
     asked = _turn_asks_for()
@@ -5385,8 +5375,13 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
                 waiting = TURN_WAITERS.get(key)
                 if waiting is None:
                     waiting = TURN_WAITERS[key] = {'kept': [], 'run_kept': run_kept,
-                                                   'still_waiting': still_waiting,
-                                                   'since': time.monotonic()}
+                                                   'still_waiting': still_waiting}
+                    # Held until the words are read (_run_the_waiting_turn),
+                    # entered before any thread can see the entry, so that
+                    # exit never comes first.  Only the count's 0->1 edge
+                    # does more (it ends background model calls, marks the
+                    # governor); none of it takes this lock.
+                    enter_foreground()
                     start = waiting
                 waiting['kept'].append(kept)
         elif key in TURN_WAITERS or any(t != me for t in persons):
@@ -5398,28 +5393,35 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
             if person or me in persons:
                 PERSON_TURNS.setdefault(key, {})[me] = persons.get(me, 0) + 1
     if start is not None:
+        # The busy stretch's one timer for its "still working" line (review
+        # rv_303 round 2 S1), kept until the owner rules on dropping it.
+        from core.foreground import FOREGROUND_MARKER_MAX_AGE_S
+        timer = threading.Timer(FOREGROUND_MARKER_MAX_AGE_S, _tell_the_wait_goes_on,
+                                args=(user_prompt, group, start))
+        timer.name, timer.daemon = f'kept-wait-line-{user_prompt}', True
+        start['timer'] = timer
         try:
-            threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, start),
-                             name=f'kept-turn-{user_prompt}', daemon=True).start()
+            timer.start()
         except Exception as e:
-            # No waiter, no keeping: a waiting entry nobody reads would keep
-            # every later message of the conversation for an answer that
-            # never comes (review rv_303 MUST-1; "can't start new thread"
-            # at under 1 GB free commit).  This message is held as before.
-            with _TURNS_IN_FLIGHT_LOCK:
-                if TURN_WAITERS.get(key) is start:
-                    TURN_WAITERS.pop(key, None)
-            _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn could '
-                               f'not start ({e}); this message is held, not kept')
-            verdict = 'held'
-    if verdict != 'run':
+            _safe_log('warning', f'[TURN] {user_prompt} {group}: no timer for the '
+                                 f'"still working" line ({e}); the kept words are '
+                                 f'still read when the running turn leaves')
+    if verdict in ('kept', 'held'):
         _safe_log('info', f'[TURN] {user_prompt} {group}: a turn is running or '
                           f'waiting; this {"message is kept for the waiting turn" if verdict == "kept" else "background turn is held"}')
     return verdict
 
 
 def leave_admitted_turn(user_prompt, group):
-    """Undo one level of this thread's admit_turn mark."""
+    """Undo one level of this thread's admit_turn mark.  When that leaves
+    the conversation free and a person's words were kept meanwhile, start
+    the waiting turn that reads them (_run_the_waiting_turn): the turn that
+    held the conversation hands it over as it leaves, so no thread waits
+    for it (D4).  When no thread can start ("can't start new thread",
+    review rv_303 MUST-1), this thread reads them before it returns, so
+    they are still read and nobody is asked to send them again (owner
+    12-02: "just do a simple replay retry"); what this thread was doing
+    waits for that."""
     key = (user_prompt, group)
     me = threading.get_ident()
     with _TURNS_IN_FLIGHT_LOCK:
@@ -5432,107 +5434,201 @@ def leave_admitted_turn(user_prompt, group):
                 if not persons:
                     del PERSON_TURNS[key]
     _leave_turn(key, me)
+    with _TURNS_IN_FLIGHT_LOCK:
+        waiting = TURN_WAITERS.get(key)
+        if waiting is None or TURNS_IN_FLIGHT.get(key) or waiting.get('started'):
+            return
+        waiting['started'] = True
+    try:
+        threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, waiting),
+                         name=f'kept-turn-{user_prompt}', daemon=True).start()
+    except Exception as e:
+        _safe_log('error', f'[TURN] {user_prompt} {group}: the turn that reads the kept '
+                           f'messages could not start ({e}); this thread reads them')
+        _run_the_waiting_turn(user_prompt, group, waiting)
+
+
+def take_kept_words(user_prompt):
+    """Take, in the order sent, every request kept (admit_turn) for a
+    conversation of ``user_prompt`` whose running turn is this thread's, as
+    (key, request) pairs.  They leave the waiting turn's input, so that turn
+    then reads no words and runs nothing (_read_kept_messages returns on
+    none) unless they are given back (give_back_kept_words).  Any other
+    thread takes nothing: the words go only to the turn that holds their
+    conversation."""
+    me = threading.get_ident()
+    taken = []
+    with _TURNS_IN_FLIGHT_LOCK:
+        for key, waiting in TURN_WAITERS.items():
+            if key[0] == user_prompt and me in (TURNS_IN_FLIGHT.get(key) or {}):
+                taken.extend((key, one) for one in waiting['kept'])
+                waiting['kept'].clear()
+    return taken
+
+
+def give_back_kept_words(taken):
+    """Put requests take_kept_words took back into the waiting turn they
+    came from, ahead of anything kept since, so it reads them all in the
+    order sent.  The waiting entry outlives the running turn (it leaves
+    TURN_WAITERS only when the waiting turn enters), and the running turn is
+    the thread giving them back, so it is still there; were it gone, the
+    error names how many requests were not given back."""
+    by_key = {}
+    for key, one in taken:
+        by_key.setdefault(key, []).append(one)
+    with _TURNS_IN_FLIGHT_LOCK:
+        for key, requests in by_key.items():
+            waiting = TURN_WAITERS.get(key)
+            if waiting is None:
+                _safe_log('error', f'[TURN] {key[0]} {key[1]}: {len(requests)} kept '
+                                   f'message(s) could not go back; their waiting '
+                                   f'turn is gone')
+                continue
+            waiting['kept'][0:0] = requests
+
+
+def joins_kept_words(select, user_prompt, manager_of, on_join=None):
+    """The speaker selection ``select`` of a turn's main group chat, which
+    at each round boundary first appends to the running turn, as the
+    person's new message, what they sent while it ran.  Owner 2026-12-01: a
+    message sent while busy is added "part of its next request to LLM while
+    still processing previous message ... this is just a check before if
+    there is a response for last request and append as new user message".
+
+    While the group's last message carries a pending tool call nothing is
+    taken (its result must directly follow it): ``select`` chooses as
+    before.  Otherwise the words this thread's turn holds (take_kept_words),
+    a resend once (create_recipe._same_message), are recorded as ONE message
+    of the person seat (core.constants.PERSON_SEATS) the way autogen's
+    run_chat records a speaker's: the seat sends it to the manager, the
+    group appends it, and the manager sends it to every other seat.  Then
+    ``select(seat, groupchat)`` chooses who answers them, seeing the person
+    spoke last, as it does for any message of theirs (CREATE records it as
+    the person's in the history and both route it to the Assistant).  When
+    that selection ends the chat (None) or raises, nobody in this turn
+    answers them, so they go back to the waiting turn (give_back_kept_words),
+    which reads them as before: nothing a person sent is lost.  A group with
+    no person seat takes nothing.  ``manager_of()`` returns the group's
+    manager, which is built after the group.
+
+    ``on_join(groupchat)``, when given, runs just before the words are
+    appended, while the line they come after is still the newest: no
+    selection sees that line once the words follow it, so a turn that keeps
+    each round's line (CREATE's conversation history, its state_transition
+    records the newest) records it there (review rv_4c0b F1)."""
+    def selection(last_speaker, groupchat):
+        messages = groupchat.messages
+        if has_pending_tool_calls(messages):
+            return select(last_speaker, groupchat)
+        seat = next((a for a in groupchat.agents
+                     if getattr(a, 'name', None) in PERSON_SEATS), None)
+        if seat is None:
+            return select(last_speaker, groupchat)
+        taken = take_kept_words(user_prompt)
+        if not taken:
+            return select(last_speaker, groupchat)
+        from hartos.create_recipe import _same_message
+        words, sent = [], 0
+        for _key, one in taken:
+            said = str((one or {}).get('words') or '')
+            if not said.strip():
+                continue
+            sent += 1
+            if not any(_same_message(said, w) for w in words):
+                words.append(said)
+        if not words:
+            give_back_kept_words(taken)
+            return select(last_speaker, groupchat)
+        try:
+            if on_join is not None:
+                on_join(groupchat)
+            manager = manager_of()
+            seat.send('\n'.join(words), manager, request_reply=False, silent=True)
+            message = manager.last_message(seat)
+            groupchat.append(message, seat)
+            for agent in groupchat.agents:
+                if agent != seat:
+                    manager.send(message, agent, request_reply=False, silent=True)
+            _safe_log('info', f'[TURN] {user_prompt}: {sent} message(s) sent while '
+                              f'busy joined the running turn')
+            chosen = select(seat, groupchat)
+        except BaseException:
+            give_back_kept_words(taken)
+            raise
+        if chosen is None:
+            give_back_kept_words(taken)
+            _safe_log('info', f'[TURN] {user_prompt}: the round ended on the '
+                              f'{sent} message(s) sent while busy; they go back to '
+                              f'the waiting turn')
+        return chosen
+    return selection
+
+
+def _tell_the_wait_goes_on(user_prompt, group, waiting):
+    """The busy stretch's one "still working" line (review rv_303 round 2
+    S1; owner 2026-11-28: the person must not be left "in search of what is
+    happening"), called by the stretch's timer (admit_turn) at the age a
+    person's turn is waited on (core.foreground.FOREGROUND_MARKER_MAX_AGE_S,
+    from the first kept message).  It goes, through ``still_waiting``, only
+    while the kept words still wait for a running turn: once the turn that
+    reads them has started there is nothing to say.  Never raises."""
+    key = (user_prompt, group)
+    with _TURNS_IN_FLIGHT_LOCK:
+        if TURN_WAITERS.get(key) is not waiting or waiting.get('started'):
+            return
+        requests = list(waiting['kept'])
+        running = len(TURNS_IN_FLIGHT.get(key) or ())
+    still_waiting = waiting.get('still_waiting')
+    _safe_log('warning', f'[TURN] {user_prompt} {group}: {len(requests)} kept '
+                         f'message(s) still wait for {running} running turn(s)')
+    if still_waiting is None:
+        return
+    try:
+        still_waiting(requests)
+    except Exception as e:
+        _safe_log('warning', f'[TURN] {user_prompt} {group}: the person was not told '
+                             f'the wait goes on: {e}')
 
 
 def _run_the_waiting_turn(user_prompt, group, waiting):
-    """The one waiting turn of a conversation (admit_turn): it waits, under
-    the foreground mark, for the conversation to fall free, enters it in the
-    same step under the registry's lock (nothing slips in between), takes
-    every request kept meanwhile and runs them as one turn.  Never raises.
-
-    A turn that still runs is never pushed aside: two turns on one group
-    chat is the defect #303 exists to end.  At every wake (a turn ending, or
-    each _WAITER_LOG_EVERY_S) two things are checked (review rv_303 round 2
-    S1; owner 2026-11-28: the person must not be left "in search of what is
-    happening"):
-    - a running thread that no longer exists (threading.enumerate) ended
-      without leaving: its marks are dropped, an error names it, and once
-      no live turn is left the kept messages run with ``overdue=True``, so
-      the person hears first that the earlier answer did not finish;
-    - a turn still alive past the age a person's turn is waited on
-      (core.foreground.FOREGROUND_MARKER_MAX_AGE_S, from the first kept
-      message) gets the person told once, in plain words, that the agent is
-      still on the earlier message (``still_waiting(requests)``); its marks
-      stay and the wait goes on.
-    A thread id another live thread took over reads as alive: the safe
-    side, the wait goes on."""
-    from core.foreground import FOREGROUND_MARKER_MAX_AGE_S, foreground_request
+    """The one waiting turn of a conversation (admit_turn), started by the
+    turn that left the conversation free (leave_admitted_turn), so it enters
+    at once, under the registry's lock: nothing slips in between, since a
+    person's message meanwhile is kept and background work is held while
+    the waiting entry stands.  It takes every request kept meanwhile, runs
+    them as one turn and leaves; then the foreground count the kept words
+    held (admit_turn) is given back.  Never raises."""
+    from core.foreground import exit_foreground
     key = (user_prompt, group)
     me = threading.get_ident()
-    said_at = time.monotonic()
-    tell_at = waiting['since'] + FOREGROUND_MARKER_MAX_AGE_S
-    told = False
-    overdue = False
     try:
-        with foreground_request():
-            with _TURN_ENDED:
-                while TURNS_IN_FLIGHT.get(key):
-                    running = TURNS_IN_FLIGHT[key]
-                    live = {t.ident for t in threading.enumerate()} - {me}
-                    dead = [t for t in running if t not in live]
-                    if dead:
-                        overdue = True
-                        for t in dead:
-                            running.pop(t, None)
-                            TURN_MODELS.get(key, {}).pop(t, None)
-                            PERSON_TURNS.get(key, {}).pop(t, None)
-                        for registry in (TURNS_IN_FLIGHT, TURN_MODELS, PERSON_TURNS):
-                            if not registry.get(key, True):
-                                del registry[key]
-                        _safe_log('error', f'[TURN] {user_prompt} {group}: running '
-                                           f'turn thread(s) {sorted(dead)} ended without '
-                                           f'leaving the conversation; their marks are '
-                                           f'dropped')
-                        continue
-                    if not told and time.monotonic() >= tell_at:
-                        told = True
-                        still_waiting = waiting.get('still_waiting')
-                        if still_waiting is not None:
-                            requests = list(waiting['kept'])
-                            # The registry lock is not held across the
-                            # telling (it publishes): admissions go on.
-                            _TURN_ENDED.release()
-                            try:
-                                still_waiting(requests)
-                            except Exception as e:
-                                _safe_log('warning', f'[TURN] {user_prompt} {group}: '
-                                                     f'the person was not told the '
-                                                     f'wait goes on: {e}')
-                            finally:
-                                _TURN_ENDED.acquire()
-                        continue
-                    _TURN_ENDED.wait(_WAITER_LOG_EVERY_S if told else
-                                     max(0.0, min(_WAITER_LOG_EVERY_S,
-                                                  tell_at - time.monotonic())))
-                    if (TURNS_IN_FLIGHT.get(key)
-                            and time.monotonic() - said_at >= _WAITER_LOG_EVERY_S):
-                        said_at = time.monotonic()
-                        _safe_log('warning', f'[TURN] {user_prompt} {group}: '
-                                             f'{len(waiting["kept"])} kept message(s) '
-                                             f'still wait, '
-                                             f'{int(said_at - waiting["since"])}s, '
-                                             f'for {len(TURNS_IN_FLIGHT[key])} running '
-                                             f'turn(s)')
-                TURN_WAITERS.pop(key, None)
-                _enter_turn(key, me, None)
-                PERSON_TURNS.setdefault(key, {})[me] = 1
+        timer = waiting.get('timer')
+        if timer is not None:
+            timer.cancel()
+        with _TURNS_IN_FLIGHT_LOCK:
+            if TURN_WAITERS.get(key) is waiting:
+                del TURN_WAITERS[key]
+            _enter_turn(key, me, None)
+            PERSON_TURNS.setdefault(key, {})[me] = 1
             kept = list(waiting['kept'])
-            try:
-                _safe_log('info', f'[TURN] {user_prompt} {group}: the conversation '
-                                  f'is free; {len(kept)} kept message(s) read as one '
-                                  f'turn')
-                waiting['run_kept'](kept, overdue=overdue)
-            except Exception as e:
-                _safe_log('error', f'[TURN] {user_prompt} {group}: the kept '
-                                   f'messages\' turn failed: {e}')
-            finally:
-                leave_admitted_turn(user_prompt, group)
+        try:
+            _safe_log('info', f'[TURN] {user_prompt} {group}: the conversation '
+                              f'is free; {len(kept)} kept message(s) read as one '
+                              f'turn')
+            waiting['run_kept'](kept)
+        except Exception as e:
+            _safe_log('error', f'[TURN] {user_prompt} {group}: the kept '
+                               f'messages\' turn failed: {e}')
+        finally:
+            leave_admitted_turn(user_prompt, group)
     except Exception as e:
         with _TURNS_IN_FLIGHT_LOCK:
             if TURN_WAITERS.get(key) is waiting:
                 TURN_WAITERS.pop(key, None)
         _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn '
                            f'could not run: {e}')
+    finally:
+        exit_foreground()
 
 
 def another_turn_in_flight(user_prompt, group):
@@ -5819,10 +5915,17 @@ def create_visual_agent(user_id,prompt_id):
         is_termination_msg=_is_terminate_msg,
     )
 
+    # The window every other leg keeps (core.constants AUTOGEN_*); the
+    # visual leg kept 3500 tokens, the value the 2026-05-20 change lowered
+    # to 2500 in four other sites and missed here.
+    from core.constants import (AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                                AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=50, keep_first_message=True),
-            token_limiter(max_tokens=3500, max_tokens_per_message=1000, min_tokens=0),
+            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
+            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                          max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+                          min_tokens=0),
             ToolMessageHandler(),
         ]
     )

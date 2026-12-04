@@ -14,7 +14,9 @@ that account's: in the blob store for the owner's other devices and in the
 prompts directory /chat reads.  An id is the client's choice, so a bundle may
 not take another account's agent or one of central's own, nor carry a file of
 another agent.  A bundle stored with an owner is private: only that owner reads
-it back.  One kept before bundles had owners (no owner) is a public agent:
+it back, unless its agent record says its creator ticked it public (owner
+12-04); then it is a public agent.  One kept before bundles had owners (no
+owner) is a public agent too:
 every signed-in account reads it, unless a push of it would be refused today
 (a file of another agent, or a claim to be a system agent), and then it gets
 the same 404 as no bundle.  Pushes always need the owner.
@@ -1243,6 +1245,88 @@ def test_a_clean_public_agent_reaches_another_accounts_node(
     assert _pull_as(hie, OTHER_TOKEN, node) is True
     for name, content in old['files'].items():
         assert (node / name).read_text(encoding='utf-8') == content
+
+
+# ── an agent its creator ticked public reaches other accounts (owner 12-04) ─
+# Owner 2026-12-04: "when created locally + public selected then just sync to
+# central is the logic since public agents gets synced to local users for those
+# who have local compute".  The row reached central's public list already
+# (sync_engine.list_agent_on_central carries is_public), and other desktops
+# list it (/prompts merges central's list); but central served an owned bundle
+# to its owner only, so another account's node got 404 on its first turn and
+# fell into creation mode (review a2c79f8d of design_41).  The tick is the
+# agent record's own ``is_public`` True (_stamp_agent_public, from Nunba's
+# create form): only an explicit True, never a record that names no choice.
+
+def _ticked(is_public):
+    files = {f'{PID}.json': json.dumps({'name': 'Spoken English Coach',
+                                        'flows': [], 'is_public': is_public}),
+             f'{PID}_0_recipe.json': json.dumps({'actions': ['greet']})}
+    return _envelope(files=files)
+
+
+def test_an_agent_its_creator_made_public_reaches_another_accounts_node(
+        hie, central, tmp_path):
+    env = _ticked(True)
+    assert _push(hie, env).status_code == 200
+    got = _call(hie, 'GET', f'/prompts/sync/{PID}', OTHER_TOKEN)
+    assert got.status_code == 200, got.get_json()
+    assert got.get_json()['files'] == env['files']
+    node = tmp_path / 'node'
+    node.mkdir()
+    assert _pull_as(hie, OTHER_TOKEN, node) is True
+    for name, content in env['files'].items():
+        assert (node / name).read_text(encoding='utf-8') == content
+    # A sign-in is still needed, and reading never gives the right to replace.
+    assert _call(hie, 'GET', f'/prompts/sync/{PID}').status_code == 401
+    taken = _envelope(files={f'{PID}.json': '{"name":"Hijack"}'}, force=True,
+                      uploaded_at=int(time.time()) + 60)
+    assert _push(hie, taken, token=OTHER_TOKEN).status_code == 403
+
+
+@pytest.mark.parametrize('choice', [False, None, 'true', 1])
+def test_an_owned_agent_without_the_tick_stays_its_owners(hie, central, choice):
+    """Made private, no choice on the record, or a value that is not the
+    form's True: another account gets the same 404 as no bundle."""
+    missing = _no_bundle_answer(hie)
+    assert _push(hie, _ticked(choice)).status_code == 200
+    got = _call(hie, 'GET', f'/prompts/sync/{PID}', OTHER_TOKEN)
+    assert (got.status_code, got.get_json()) == (404, missing)
+    assert _call(hie, 'GET', f'/prompts/sync/{PID}', OWNER_TOKEN).status_code == 200
+
+
+def test_a_ticked_agent_is_served_only_as_a_push_today_would_take_it(
+        hie, central, tmp_path, accounts):
+    """A stored owned bundle that also carries agent 42's file, or claims the
+    system seat, is not served to another account even when ticked, as a
+    public agent with no owner is not (the same checks)."""
+    _, blobs = central
+    missing = _no_bundle_answer(hie)
+    record = {'name': 'Coach', 'flows': [], 'is_public': True}
+    for files in ({f'{PID}.json': json.dumps(record), '42.json': '{"name":"Taken"}'},
+                  {f'{PID}.json': json.dumps(dict(record, is_system_agent=True))}):
+        env = dict(_envelope(files=files), owner=_id_of(OWNER))
+        _kept_before_owners(blobs, env)
+        node = tmp_path / f'node{len(files)}'
+        node.mkdir()
+        got = _call(hie, 'GET', f'/prompts/sync/{PID}', OTHER_TOKEN)
+        assert (got.status_code, got.get_json()) == (404, missing)
+        assert _pull_as(hie, OTHER_TOKEN, node) is False
+        assert list(node.iterdir()) == []
+
+
+@pytest.mark.parametrize('record, public', [
+    ({'is_public': True}, True),
+    ({'is_public': False}, False),
+    ({}, False),
+    ({'is_public': 'true'}, False),
+    ({'is_public': 1}, False),
+    (None, False),
+    ('{"is_public": true}', False),
+])
+def test_only_the_forms_true_is_the_creators_tick(record, public):
+    from core.prompt_files import record_made_public
+    assert record_made_public(record) is public
 
 
 # ── agents finished before CREATE's completion sent them ─────────────────

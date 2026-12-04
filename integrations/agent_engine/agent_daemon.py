@@ -363,7 +363,8 @@ def _copilot_consent(db, goal, esc):
     if copilot_enabled():
         ensure_claude_code_registered()
         return None
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from .capability_setup import setup_owner
+    owner = setup_owner()
     # Each reason is the real one and says where the copilot is turned back
     # on, so whoever reads the escalation can ask the right question (owner
     # 2026-11-22: "Real failure reasons should be available to the agent").

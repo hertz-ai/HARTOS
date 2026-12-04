@@ -51,11 +51,37 @@ instagram-agent-skill
    The changes made are listed in integrations/reel_studio/igkit/__init__.py
    and, for the tables, in human_voice.py's docstring.
 
+U^2-Net (network definition)
+   Location: integrations/vision/u2net.py, the network the avatar-photo
+   background remover runs (integrations/vision/bg_remove.py).  Vendored
+   from backgroundremover 0.2.8, https://github.com/nadermx/backgroundremover,
+   commit 5988aa2 (backgroundremover/u2net/u2net.py); only U2NET is kept.
+   Copyright (c) 2021 Johnathan Nader, (c) 2020 Lucas Nestler,
+   (c) 2020 Dr. Tim Scarfe, (c) 2020 Daniel Gatis.
+   License: MIT. Full text: the top of integrations/vision/u2net.py.
+   The network is from Qin et al., "U^2-Net: Going Deeper with Nested
+   U-Structure for Salient Object Detection",
+   https://github.com/xuebinqin/U-2-Net (Apache-2.0).
+
 THIRD-PARTY SOFTWARE SET UP AT RUNTIME (NOT INCLUDED)
 
 The following is not part of HART OS: it is not in this repository and not
-in any build.  A node downloads it at runtime, only once its operator has
-switched the feature on and its owner has said yes on the consent card.
+in any build.  A node downloads it at runtime, when its entry below says.
+
+DviTTS-Nano (voice for Hindi, Marathi, Bengali, Punjabi, Gujarati, Odia)
+   Used by: the dvitts_nano voice, integrations/service_tools/dvitts_tool.py.
+   Set up: the files of https://huggingface.co/prakharkhatri/dvitts-nano at
+   revision 64d8dc359770a59ec46cbc1a1d2e19390119330f are fetched into the
+   node's models folder the first time a reply in one of those languages
+   needs the voice.
+   License: Apache-2.0 (the repository's LICENSE).  Its THIRD_PARTY_LICENSES
+   lists AudioSeal (Meta), Silero VAD and the indic-numtowords data, all MIT.
+   Preset voices: the 18 voices in voices/ are speakers from the Rasa and
+   IndicVoices-R datasets (AI4Bharat) and from LibriTTS-R, used under the
+   Creative Commons Attribution 4.0 International license (CC BY 4.0),
+   https://creativecommons.org/licenses/by/4.0/; voices/index.json names
+   each voice's source.  Every line the voice speaks carries the model's
+   AudioSeal watermark.
 
 Remotion
    Used by: Reel Studio's animated overlays, integrations/reel_studio/motion/
@@ -64,6 +90,8 @@ Remotion
    with the packages they depend on) and the headless browser Remotion
    downloads for rendering are set up in the node's models folder by
    integrations/service_tools/runtime_manager.py (row 'reel_motion').
+   Set up: only once the node's operator has switched the feature on and
+   its owner has said yes on the consent card.
    Copyright (c) 2026 Remotion, https://www.remotion.dev.
    License: the Remotion License,
    https://github.com/remotion-dev/remotion/blob/main/LICENSE.md, which is

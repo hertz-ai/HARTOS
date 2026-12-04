@@ -1,0 +1,340 @@
+{
+ "dispatch_turn_plain": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. ",
+     "role": "system"
+    },
+    {
+     "content": "Perform this action -> Action #1: Fetch the feed\n\nRead BBC World and send me the top story.\n follow these steps: [{'step 0': 'crawl the page and keep every row'}, {'step 1': 'crawl the page and keep every row'}, {'step 2': 'cr\n...[truncated middle]...\nand keep every row'}, {'step 196': 'crawl the page and keep every row'}, {'step 197': 'crawl the page and keep every row'}, {'step 198': 'crawl the page and keep every row'}, {'step 199': 'crawl the page and keep every row'}]",
+     "name": "User",
+     "role": "user"
+    },
+    {
+     "content": "working working working working working working working working working working working working working working working working working working working working working working working working working working working working workin\n...[truncated middle]...\nking working working working working working working working working working working working working working working working working working working working working working working working working working working working working ",
+     "name": "Assistant",
+     "role": "assistant"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  12493,
+  3278,
+  249,
+  300
+ ],
+ "report_led_turn_plain": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. ",
+     "role": "system"
+    },
+    {
+     "content": "{\"status\": \"completed\", \"action\": \"Fetch feed 1\", \"action_id\": 1, \"message\": \"Top headlines: story 0 https://example.com/0 | story 1 https://example.com/1 | story 2 https://example.com/2 | story 3 https://example.com/3 | story 4 https://example.com/4 | story 5 https://example.com/5 | story 6 https://example.com/6 | sto\n...[truncated middle]...\nPerform this action -> Action #2: Fetch the feed\n\nCombine the feeds.\n follow these steps: \n...[truncated middle]...\nep every row'}, {'step 194': 'crawl the page and keep every row'}, {'step 195': 'crawl the page and keep every row'}, {'step 196': 'crawl the page and keep every row'}, {'step 197': 'crawl the page and keep every row'}, {'step 198': 'crawl the page and keep every row'}, {'step 199': 'crawl the page and keep every row'}]",
+     "name": "User",
+     "role": "user"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  13568,
+  4096,
+  271,
+  300
+ ],
+ "schema_pin_seed": [
+  {
+   "max_tokens": 4096,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. ",
+     "role": "system"
+    },
+    {
+     "content": "Please continue with the current task and produce the final result now.",
+     "name": "User",
+     "role": "user"
+    },
+    {
+     "content": "a",
+     "role": "assistant"
+    }
+   ],
+   "model": "llama",
+   "tools": [
+    {
+     "function": {
+      "description": "Crawl a page.",
+      "name": "crawl",
+      "parameters": {
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "url": {
+         "description": "The page to read.",
+         "type": "string"
+        }
+       },
+       "required": [
+        "url"
+       ],
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ]
+  },
+  0,
+  0,
+  63,
+  63,
+  2048
+ ],
+ "tool_args_plain": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. ",
+     "role": "system"
+    },
+    {
+     "content": "Summarise the two pages for me.",
+     "name": "User",
+     "role": "user"
+    },
+    {
+     "content": null,
+     "name": "Assistant",
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "arguments": "{\"trimmed_arguments\": \"{\\\"text\\\": \\\"x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x \\n...[truncated middle]...\\nx x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x \\\"}\"}",
+        "name": "crawl"
+       },
+       "id": "c0",
+       "type": "function"
+      }
+     ]
+    },
+    {
+     "content": "written",
+     "role": "tool",
+     "tool_call_id": "c0"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  19704,
+  10098,
+  266,
+  300
+ ],
+ "w1_drop_pointer": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. \n\nSome messages below were shortened to fit. A mark like [elided:ID N chars of KIND] stands where text was removed: the mark is not the content and is not a result. Judge only what is shown. If you need the removed text and can call tools, call get_data_by_key with key=\"elided:ID\"; it returns the text a page at a time, and each page names the offset of the next. Removed earlier: [elided:f8644b0d9a41 8004 chars of a tool result].",
+     "role": "system"
+    },
+    {
+     "content": "Summarise the two pages for me.",
+     "name": "User",
+     "role": "user"
+    },
+    {
+     "content": null,
+     "name": "Assistant",
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "arguments": "{}",
+        "name": "crawl"
+       },
+       "id": "c1",
+       "type": "function"
+      }
+     ]
+    },
+    {
+     "content": "the new page",
+     "role": "tool",
+     "tool_call_id": "c1"
+    }
+   ],
+   "model": "llama"
+  },
+  2,
+  0,
+  2137,
+  208,
+  900
+ ],
+ "w1_drops_plain": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. ",
+     "role": "system"
+    },
+    {
+     "content": "Summarise the two pages for me.",
+     "name": "User",
+     "role": "user"
+    },
+    {
+     "content": null,
+     "name": "Assistant",
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "arguments": "{}",
+        "name": "crawl"
+       },
+       "id": "c5",
+       "type": "function"
+      }
+     ]
+    },
+    {
+     "content": "P5 row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row ro\n...[truncated middle]...\n row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row row ",
+     "role": "tool",
+     "tool_call_id": "c5"
+    },
+    {
+     "content": "done",
+     "name": "Assistant",
+     "role": "assistant"
+    }
+   ],
+   "model": "llama"
+  },
+  10,
+  177,
+  1506,
+  265,
+  300
+ ],
+ "w2_cut_plain": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. ",
+     "role": "system"
+    },
+    {
+     "content": "HEAD word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor\n...[truncated middle]...\nrd word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word TAIL",
+     "name": "User",
+     "role": "user"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  14204,
+  3049,
+  217,
+  250
+ ],
+ "w2_cut_pointer": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. You are the reuse assistant. \n\nSome messages below were shortened to fit. A mark like [elided:ID N chars of KIND] stands where text was removed: the mark is not the content and is not a result. Judge only what is shown. If you need the removed text and can call tools, call get_data_by_key with key=\"elided:ID\"; it returns the text a page at a time, and each page names the offset of the next.",
+     "role": "system"
+    },
+    {
+     "content": "Summarise the two pages for me.",
+     "name": "User",
+     "role": "user"
+    },
+    {
+     "content": null,
+     "name": "Assistant",
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "arguments": "{}",
+        "name": "crawl"
+       },
+       "id": "c1",
+       "type": "function"
+      }
+     ]
+    },
+    {
+     "content": "PAGEHEAD row0 row1 row2 row3 row4 row5 row6 row7 row8 row9 row10 row11 row12 row13 row14 row15 row16 row17 row18 row19 row20 row21 row22 row23 row24 row25 row26 row27 row28 row29 row30 row31 row32 row33 row34 row35 row36 row37 row38 row39 row40 row41 row42 row43 row44 row45 row46 row47 row48 row49 row50 row51 row52 row53 row54 row55 row56 row57 row58 row59 row60 row61 row62 row63 row64 row65 row66 row67 row68 row69 row70 row71 row72 row73 row74 row75 row76 row77 row78 row79 row80 row81 row82 row83 row84 row85 row86 row87 row88 row89 row90 row91 row92 row93 row94 row95 row96 row97 row98 row99 row100 row101 row102 row103 row104 row105 row106 row107 row108 row109 row110 row111 row112 row113 row114 row115 row116 row117 row118 row119 row120 row121 row122 row123 row124 row125 row126 row127 row128 row129 row130 row131 row132 row133 row134 row135 row136 row137 row138 row139 row140 \n...[truncated middle]...\n[elided:72b88704ab2c 22907 chars of a tool result]\n2890 row2891 row2892 row2893 row2894 row2895 row2896 row2897 row2898 row2899 row2900 row2901 row2902 row2903 row2904 row2905 row2906 row2907 row2908 row2909 row2910 row2911 row2912 row2913 row2914 row2915 row2916 row2917 row2918 row2919 row2920 row2921 row2922 row2923 row2924 row2925 row2926 row2927 row2928 row2929 row2930 row2931 row2932 row2933 row2934 row2935 row2936 row2937 row2938 row2939 row2940 row2941 row2942 row2943 row2944 row2945 row2946 row2947 row2948 row2949 row2950 row2951 row2952 row2953 row2954 row2955 row2956 row2957 row2958 row2959 row2960 row2961 row2962 row2963 row2964 row2965 row2966 row2967 row2968 row2969 row2970 row2971 row2972 row2973 row2974 row2975 row2976 row2977 row2978 row2979 row2980 row2981 row2982 row2983 row2984 row2985 row2986 row2987 row2988 row2989 row2990 row2991 row2992 row2993 row2994 row2995 row2996 row2997 row2998 row2999 PAGETAIL",
+     "role": "tool",
+     "tool_call_id": "c1"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  21136,
+  8098,
+  826,
+  900
+ ],
+ "w4_system_plain": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "PERSONA recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step rec\n...[truncated middle]...\n step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step  END",
+     "role": "system"
+    },
+    {
+     "content": "hi",
+     "name": "User",
+     "role": "user"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  35127,
+  6014,
+  168,
+  200
+ ],
+ "w4_system_pointer": [
+  {
+   "max_tokens": 64,
+   "messages": [
+    {
+     "content": "PERSONA recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe\n...[truncated middle]...\n[elided:d7c446931b7d 36012 chars of the system prompt]\ncipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step recipe step  END\n\nSome messages below were shortened to fit. A mark like [elided:ID N chars of KIND] stands where text was removed: the mark is not the content and is not a result. Judge only what is shown. If you need the removed text and can call tools, call get_data_by_key with key=\"elided:ID\"; it returns the text a page at a time, and each page names the offset of the next.",
+     "role": "system"
+    },
+    {
+     "content": "hi",
+     "name": "User",
+     "role": "user"
+    }
+   ],
+   "model": "llama"
+  },
+  0,
+  31856,
+  6014,
+  824,
+  900
+ ]
+}

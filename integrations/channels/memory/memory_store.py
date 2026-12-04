@@ -12,7 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 _TOKEN_RE = re.compile(r'[A-Za-z0-9_]+')
 
@@ -716,7 +716,30 @@ class MemoryStore:
                 self._conn.close()
                 self._conn = None
 
-    def _row_to_item(self, row: sqlite3.Row) -> MemoryItem:
+    @staticmethod
+    def newest_of_source(db_path: Union[str, Path], source: str) -> Iterator[MemoryItem]:
+        """The items of the store kept in file ``db_path`` whose source is
+        ``source``, newest first (two written in one clock tick in the order
+        they were written), read one at a time.
+
+        Read only, for a reader that is not the store's writer: no store is
+        built and the file is opened mode=ro, so no folder, file, table or
+        row is written and no access is counted.  SQLite may leave its two
+        empty side files (-wal, -shm) beside a store no writer holds open;
+        the next writer's close removes them.  Raises sqlite3.Error when the
+        file is missing or is not a store."""
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            for row in conn.execute(
+                    "SELECT * FROM memory_items WHERE source = ? "
+                    "ORDER BY created_at DESC, rowid DESC", (source,)):
+                yield MemoryStore._row_to_item(row)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_to_item(row: sqlite3.Row) -> MemoryItem:
         """Convert a database row to a MemoryItem."""
         embedding = None
         if row['embedding']:

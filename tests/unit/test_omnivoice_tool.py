@@ -54,15 +54,23 @@ class LanguagePriorityTest(unittest.TestCase):
     """OmniVoice takes precedence over indic_parler / chatterbox_ml /
     cosyvoice3 in every non-English priority list."""
 
-    def test_omnivoice_first_for_all_indic(self):
+    def test_omnivoice_first_for_indic_after_dvitts_nano(self):
         indic_langs = (
             'hi', 'ta', 'te', 'bn', 'gu', 'kn', 'ml', 'mr', 'or', 'pa',
             'ur', 'as', 'ne', 'sa',
         )
+        # DviTTS-Nano (CPU, realtime) heads the six languages it speaks (#127, owner
+        # 2026-12-03: "DviTTS-Nano on CPU for speed"); omnivoice is next there and first
+        # everywhere else.
+        nano_first = ('hi', 'mr', 'bn', 'pa', 'gu', 'or')
         for lang in indic_langs:
             with self.subTest(lang=lang):
+                ladder = LANG_ENGINE_PREFERENCE[lang]
+                first = ladder[1] if lang in nano_first else ladder[0]
+                if lang in nano_first:
+                    self.assertEqual(ladder[0], 'dvitts_nano')
                 self.assertEqual(
-                    LANG_ENGINE_PREFERENCE[lang][0],
+                    first,
                     'omnivoice',
                     f'omnivoice should be primary for {lang}',
                 )
