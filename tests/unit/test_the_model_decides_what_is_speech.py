@@ -1,5 +1,5 @@
 """The speech model decides what is speech: no rule of ours stands in front of
-it or behind it, and Whisper's own two checks do.
+it or behind it, and Whisper's own segment line does.
 
 Owner, 2026-11-30: "its filtering out geunine speech"; "remove all the
 frigging hand crafted filters which fails".

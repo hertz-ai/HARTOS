@@ -7,9 +7,10 @@ later ones got missed for months.
 GATE 1, probabilistic (#159).  A noise/silence window must NOT surface as a
 (hallucinated) phrase, and its auto-detected language must NOT leak to the
 caller as if a human had spoken it (the live "さて、さて、もみ" → Japanese reply
-incident).  vad_filter=True strips silent audio regions but a short noise burst
-still decodes to a hallucinated segment; the post-decode
-no_speech_prob/avg_logprob gate is what catches it.
+incident).  When this was written vad_filter=True stripped silent audio
+regions, but a short noise burst still decoded to a hallucinated segment; the
+post-decode no_speech_prob/avg_logprob gate is what catches it (the detector
+is off since 12-04, see below).
 
 GATE 2, textual (#604).  Whisper is TRAINED to emit bracketed annotations for
 non-speech audio — "[Music]", "(applause)" — and it emits them confidently, so
