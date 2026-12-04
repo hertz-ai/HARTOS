@@ -1285,13 +1285,26 @@ class ModelOrchestrator:
     def _scan_runtime_tool_download(entry: ModelEntry) -> None:
         """Set ``entry.downloaded`` from model_storage when the row names one of
         RuntimeToolManager's tools (the same name rule as _load_generic); leave any
-        other row as it is."""
+        other row as it is.  A download with a receipt counts only while its bytes
+        are all there (hf_download_is_complete): LTX2 here held 5.15 of 26.45 GB,
+        and "any file" called it installed, so a video request answered "installed
+        but cannot run right now" and the setup that would repair it was never
+        offered (hevolve-66e6, 12-04).  Asked the way setup_tool's step 1 asks: a Hugging
+        Face download under the tool's own hf_allow_patterns (the filter its
+        receipt records); a git or other download, and one placed by another path
+        with no receipt (AvatarForcing here), by its files (is_downloaded), so a
+        git checkout's tree is never sized at boot (review ad12b914)."""
         try:
             from integrations.service_tools.model_storage import model_storage
             from integrations.service_tools.runtime_manager import TOOL_CONFIGS
             tool_name = entry.id.replace(f'{entry.model_type}-', '')
             if tool_name in TOOL_CONFIGS:
-                entry.downloaded = bool(model_storage.is_downloaded(tool_name))
+                cfg = TOOL_CONFIGS[tool_name]
+                receipt = (model_storage.get_manifest() or {}).get('tools', {}).get(tool_name)
+                entry.downloaded = bool(
+                    model_storage.hf_download_is_complete(tool_name, cfg.get('hf_allow_patterns'))
+                    if receipt and cfg.get('download_type') == 'hf'
+                    else model_storage.is_downloaded(tool_name))
         except Exception:
             logger.exception("_scan_runtime_tool_download: swallowed Exception")
 

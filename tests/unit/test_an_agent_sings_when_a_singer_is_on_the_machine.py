@@ -60,9 +60,10 @@ def _row(row_id, model_type, downloaded=False, source='huggingface', caps=None):
 
 @pytest.fixture
 def on_disk(monkeypatch):
-    """model_storage.is_downloaded answers from a set the test fills."""
+    """model_storage.is_downloaded answers from a set the test fills; no download receipts."""
     tools = set()
     monkeypatch.setattr(store, 'is_downloaded', lambda tool: tool in tools)
+    monkeypatch.setattr(store, 'get_manifest', lambda: {})
     return tools
 
 
@@ -97,6 +98,69 @@ class TestTheCatalogKnowsWhatIsOnDisk:
         orch = ModelOrchestrator(catalog=_Catalog([ace]))
         orch.register_loader('audio_gen', _No())
         assert ace.downloaded is False
+
+
+class TestOnlyACompleteDownloadCounts:
+    """hevolve-66e6 12-04: LTX2 on this box is 5.15 GB of a 26.45 GB download.  "Any file" would
+    call it installed, so a video request would answer "installed but cannot run right now" and
+    the setup that repairs it would never be offered.  A download with a receipt counts only while its
+    bytes are there (model_storage.hf_download_is_complete); one placed by another path, with no
+    receipt (AvatarForcing here), counts by its files, as before.  A real model store in tmp."""
+
+    def test_an_incomplete_download_reads_not_downloaded(self, tmp_path, monkeypatch):
+        # The module itself: the package exports the INSTANCE under the module's name.
+        import importlib
+        msm = importlib.import_module('integrations.service_tools.model_storage')
+        mgr = msm.ModelStorageManager(base_dir=tmp_path)
+        for tool in ('ltx2', 'acestep', 'avatarforcing'):
+            folder = mgr.get_tool_dir(tool)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'weights.bin').write_bytes(b'x' * 10)
+        mgr.manifest_file.write_text(json.dumps({'tools': {
+            'ltx2': {'source_url': 'hf://x/ltx', 'size_bytes': 1000},   # 1% of it here
+            'acestep': {'source_url': 'https://x/acestep', 'size_bytes': 10},
+        }}))
+        monkeypatch.setattr(msm, 'model_storage', mgr)
+        rows = [_row('video_gen-ltx2', 'video_gen'), _row('audio_gen-acestep', 'audio_gen'),
+                _row('video_gen-avatarforcing', 'video_gen')]
+        ModelOrchestrator(catalog=_Catalog(rows))
+        assert [r.downloaded for r in rows] == [False, True, True]
+
+    def test_a_repaired_download_under_its_filter_reads_downloaded(self, tmp_path, monkeypatch):
+        """The repair (setup_tool -> download_hf_model) writes a receipt that records the tool's
+        hf_allow_patterns; the scan must ask under the same filter or it reads a complete
+        download as missing for ever (review ad12b914)."""
+        import importlib
+        msm = importlib.import_module('integrations.service_tools.model_storage')
+        mgr = msm.ModelStorageManager(base_dir=tmp_path)
+        folder = mgr.get_tool_dir('ltx2')
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'weights.bin').write_bytes(b'x' * 100)
+        mgr.manifest_file.write_text(json.dumps({'tools': {'ltx2': {
+            'source_url': 'hf://x/ltx', 'size_bytes': 100,
+            'patterns': sorted(rm.TOOL_CONFIGS['ltx2']['hf_allow_patterns'])}}}))
+        monkeypatch.setattr(msm, 'model_storage', mgr)
+        ltx = _row('video_gen-ltx2', 'video_gen')
+        ModelOrchestrator(catalog=_Catalog([ltx]))
+        assert ltx.downloaded is True
+
+    def test_a_git_checkout_is_never_walked_file_by_file(self, tmp_path, monkeypatch):
+        """A git tool's receipt is written at clone time; sizing its tree (27,158 files for
+        acestep, 2-5 s at boot) says nothing, so it counts by its files (review ad12b914)."""
+        import importlib
+        msm = importlib.import_module('integrations.service_tools.model_storage')
+        mgr = msm.ModelStorageManager(base_dir=tmp_path)
+        folder = mgr.get_tool_dir('acestep')
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'cli.py').write_bytes(b'x')
+        mgr.manifest_file.write_text(json.dumps({'tools': {'acestep': {
+            'source_url': 'https://x/acestep', 'size_bytes': 10 ** 9}}}))
+        monkeypatch.setattr(mgr, 'get_tool_size',
+                            lambda tool: pytest.fail('a git checkout was sized file by file'))
+        monkeypatch.setattr(msm, 'model_storage', mgr)
+        ace = _row('audio_gen-acestep', 'audio_gen')
+        ModelOrchestrator(catalog=_Catalog([ace]))
+        assert ace.downloaded is True
 
 
 class TestASetupMidSessionCounts:
