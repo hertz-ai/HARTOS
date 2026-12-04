@@ -251,6 +251,11 @@ class TestSidecarEnvironmentContract:
         venv_python = tmp_path / '.venv' / sub / exe
         venv_python.parent.mkdir(parents=True)
         venv_python.write_text('')
+        # Built by the app's venv creator, the only tool venv the launcher uses (#136).
+        from core.venv_paths import _creator_home
+        (tmp_path / '.venv' / 'pyvenv.cfg').write_text(
+            'home = %s\nversion = %d.%d.%d\n' % ((_creator_home(),) + tuple(sys.version_info[:3])),
+            encoding='utf-8')
 
         captured = {}
         real_popen = subprocess.Popen

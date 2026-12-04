@@ -43,6 +43,12 @@ PINNED_COMMIT = '507e3046ad539c938e0412ac7a74cf6e3ba2a61c'
 MIN_FREE_BYTES = 7 * 2**30
 MIN_FREE_TEMP_BYTES = 3 * 2**30
 PIP = ['-m', 'pip', 'install', '--no-warn-script-location', '--no-cache-dir']
+#: requirements.txt's packages that exist only as source (no wheel): built first, without pip's
+#: build isolation (make_venv says why).  omegaconf 2.3.0 pins antlr4-python3-runtime 4.9.*.
+SOURCE_ONLY = ('antlr4-python3-runtime==4.9.3',)
+#: Written into the venv last, once it imports the engine's packages and sees a CUDA GPU: a venv
+#: whose install was cut off has the app's Python but not the packages, and is not ready.
+VENV_MARKER = 'hartos_setup.txt'
 
 #: (file in pretrained_dir, Google Drive id, size in bytes) -- download_weights.sh's two ids.
 CHECKPOINTS = (
@@ -74,9 +80,23 @@ def say(msg):
     print(f'[avatarforcing setup] {msg}', flush=True)
 
 
+#: Where the venv goes when a test of this script names one (second argument); else None.
+_TEST_VENV = None
+
+
+def venv_dir(model_dir: Path) -> Path:
+    """The model's own venv: <model folder>/.venv (only a test of this script puts it elsewhere)."""
+    return _TEST_VENV or model_dir / '.venv'
+
+
 def venv_python(model_dir: Path) -> Path:
-    v = model_dir / '.venv'
+    v = venv_dir(model_dir)
     return v / 'Scripts' / 'python.exe' if os.name == 'nt' else v / 'bin' / 'python'
+
+
+#: The steps every model's setup shares (servers/venv_setup_steps.py, beside this folder).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from venv_setup_steps import creator_home, made_by_this_python, set_aside  # noqa: E402,F401
 
 
 def run(cmd, timeout):
@@ -86,16 +106,11 @@ def run(cmd, timeout):
 
 
 def venv_base_ok(model_dir: Path) -> bool:
-    """The venv's python and the interpreter it was made from both exist: a venv whose base
-    moved or was removed cannot start."""
-    cfg = model_dir / '.venv' / 'pyvenv.cfg'
-    if not venv_python(model_dir).is_file() or not cfg.is_file():
-        return False
-    for line in cfg.read_text(encoding='utf-8', errors='replace').splitlines():
-        key, _, value = line.partition('=')
-        if key.strip() == 'home':
-            return Path(value.strip()).is_dir()
-    return False
+    """The venv's python exists and the app's venv creator made it, on this Python's minor
+    version - the launcher's rule (core.venv_paths.venv_mismatch_at; owner 12-04: "all model
+    inference via model management only ever").  A venv whose base moved, or any other Python
+    built (a hand-built one), is rebuilt."""
+    return made_by_this_python(venv_dir(model_dir))
 
 
 def venv_ready(model_dir: Path) -> bool:
@@ -151,6 +166,7 @@ def is_ready(model_dir) -> bool:
     """Everything this script makes is there (files only: every start of the model asks)."""
     model_dir = Path(model_dir)
     return (w2v_patched(model_dir) and weights_ready(model_dir) and venv_base_ok(model_dir)
+            and (venv_dir(model_dir) / VENV_MARKER).is_file()
             and git_head(model_dir) in (None, PINNED_COMMIT))
 
 
@@ -185,19 +201,37 @@ def patch_wav2vec2(model_dir: Path) -> None:
         raise SystemExit('models/wav2vec2.py is not the upstream file this setup knows')
 
 
+def mark_venv(model_dir: Path) -> None:
+    """VENV_MARKER, written once the venv imports the engine's packages and sees a CUDA GPU."""
+    venv = venv_dir(model_dir)
+    venv.mkdir(parents=True, exist_ok=True)
+    (venv / VENV_MARKER).write_text('built and checked by HARTOS avatarforcing setup\n',
+                                    encoding='utf-8')
+
+
 def make_venv(model_dir: Path) -> None:
     if venv_ready(model_dir):
+        mark_venv(model_dir)
         say('venv ready')
         return
     py = venv_python(model_dir)
     if not venv_base_ok(model_dir):
-        if run([sys.executable, '-m', 'venv', '--clear', model_dir / '.venv'], timeout=600) != 0:
+        venv = venv_dir(model_dir)
+        set_aside(venv, say)  # not the app's: moved aside, not wiped (never launched either way)
+        if run([sys.executable, '-m', 'venv', '--clear', venv], timeout=600) != 0:
             raise SystemExit('could not create the venv')
     run([py, *PIP, '--upgrade', 'pip'], timeout=600)
+    # Source-only packages are built against the venv's own setuptools: pip's isolated build
+    # environment cannot load setuptools on the app's embedded Python ("backend-unavailable",
+    # measured 12-04 on python-embed 3.12.6 for omegaconf's antlr4-python3-runtime 4.9.3).
+    if run([py, *PIP, 'setuptools', 'wheel'], timeout=600) != 0 \
+            or run([py, *PIP, '--no-build-isolation', *SOURCE_ONLY], timeout=1200) != 0:
+        raise SystemExit('pip could not build the source-only packages (see the lines above)')
     if run([py, *PIP, '-r', REQUIREMENTS], timeout=3600) != 0:
         raise SystemExit('pip could not install the engine packages (see the lines above)')
     if not venv_ready(model_dir):
         raise SystemExit('the venv was built but cannot import the engine packages or see a CUDA GPU')
+    mark_venv(model_dir)
     say('venv ready')
 
 
@@ -237,10 +271,12 @@ def fetch_weights(model_dir: Path) -> None:
 
 
 def main(argv) -> int:
-    if len(argv) != 1:
+    global _TEST_VENV
+    if len(argv) not in (1, 2):
         print(__doc__)
         return 2
     model_dir = Path(argv[0]).resolve()
+    _TEST_VENV = Path(argv[1]).resolve() if len(argv) == 2 else None
     if not (model_dir / 'configs' / 'inference.yaml').is_file():
         say('the model folder is not an AvatarForcing checkout (no configs/inference.yaml)')
         return 2

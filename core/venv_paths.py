@@ -220,22 +220,31 @@ def venv_mismatch(backend: Optional[str]) -> Optional[str]:
         return None
     if not os.path.isfile(candidate):
         return None
-    vpath = venv_path(backend)
+    return venv_mismatch_at(venv_path(backend), f"venv {backend!r}")
+
+
+def venv_mismatch_at(vpath: str, label: str = "venv") -> Optional[str]:
+    """``venv_mismatch`` for a venv at a path (a model tool's own
+    ``<tool>/.venv``): why it may not be used by this process, or None when
+    ``venv_creator_python()`` built it.  A venv built by any other Python (a
+    hand-built one) is refused: owner 12-04, "all model inference via model
+    management only ever, if we are manually creating then it;s not part of
+    product"."""
     want_home = _creator_home()
     want_version = "%d.%d" % sys.version_info[:2]
     if not want_home:
-        return (f"venv {backend!r} at {vpath}: this process has no "
+        return (f"{label} at {vpath}: this process has no "
                 f"interpreter to run backend venvs with")
     cfg = _read_pyvenv_cfg(vpath)
     if not cfg:
-        return (f"venv {backend!r} at {vpath} has no readable pyvenv.cfg, so "
+        return (f"{label} at {vpath} has no readable pyvenv.cfg, so "
                 f"what built it is unknown; this process runs venvs built "
                 f"from {want_home} (Python {want_version})")
     home = cfg.get("home", "")
     version = cfg.get("version") or cfg.get("version_info") or ""
     got_version = ".".join(version.split(".")[:2])
     if not home or not _same_dir(home, want_home) or got_version != want_version:
-        return (f"venv {backend!r} at {vpath} was built from {home or '?'} "
+        return (f"{label} at {vpath} was built from {home or '?'} "
                 f"(Python {version or '?'}); this process runs venvs built "
                 f"from {want_home} (Python {want_version})")
     return None

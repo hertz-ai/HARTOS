@@ -496,8 +496,12 @@ class TestRuntimeToolManager:
         mock_proc.pid = 4242
         mock_proc.poll.return_value = None
 
+        # ACE-Step's setup step (its git_prepare, #136) builds its venv; here it answers ready,
+        # so the test reaches the spawn it is about.
         with patch('integrations.service_tools.runtime_manager'
                    '.subprocess.Popen', return_value=mock_proc) as mock_popen, \
+             patch('integrations.service_tools.runtime_manager._git_prepare',
+                   return_value=None), \
              patch.object(rtm, '_read_port_from_stdout', return_value=51234), \
              patch.object(rtm, '_drain_pipes'), \
              patch.object(rtm, '_wait_for_listen', return_value=True):
@@ -544,7 +548,8 @@ class TestRuntimeToolManager:
 
         ACE-Step requires torch==2.7.1+cu128 while the host runs
         torch 2.3.0+cpu, so its sidecar must not launch on the host
-        interpreter.
+        interpreter.  The venv is one the app's venv creator built (its pyvenv.cfg says so, #136);
+        a hand-built one is never used (test_a_model_env_is_built_by_its_setup).
         """
         tool_dir = rtm.storage.get_tool_dir('acestep')
         sub = 'Scripts' if sys.platform == 'win32' else 'bin'
@@ -552,6 +557,10 @@ class TestRuntimeToolManager:
         venv_py = tool_dir / '.venv' / sub / name
         venv_py.parent.mkdir(parents=True)
         venv_py.write_text('#!/bin/sh\n')
+        from core.venv_paths import _creator_home
+        (tool_dir / '.venv' / 'pyvenv.cfg').write_text(
+            'home = %s\nversion = %d.%d.%d\n' % ((_creator_home(),) + tuple(sys.version_info[:3])),
+            encoding='utf-8')
 
         assert rtm._resolve_python_for('acestep') == str(venv_py)
 

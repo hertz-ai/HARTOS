@@ -536,6 +536,11 @@ TOOL_CONFIGS = {
         'server_script': os.path.join(SERVERS_DIR, 'acestep_server.py'),
         'download_type': 'git',
         'catalog_id': 'audio_gen-acestep',
+        # Its own Python, built by this setup step and no one else (owner 12-04: "All Venv ,model
+        # inference setup can only ever be auto setup via nunba"): upstream's own pip install into
+        # <checkout>/.venv with the app's venv creator, refused when a drive is short; a .venv any
+        # other Python built is never launched (_resolve_python_for).
+        'git_prepare': os.path.join(SERVERS_DIR, 'acestep_setup', 'setup_model.py'),
     },
     'diffrhythm': {
         # MEASURED 2026-09-21: 'DiffRhythm/diffrhythm-v1' does not exist —
@@ -1340,8 +1345,16 @@ class RuntimeToolManager:
         candidate = (tool_venv / 'Scripts' / 'python.exe' if sys.platform == 'win32'
                      else tool_venv / 'bin' / 'python')
         if candidate.is_file():
-            logger.info(f"{tool_name}: using tool-local venv {candidate}")
-            return str(candidate)
+            # Only a venv the app built (owner 12-04: "all model inference via model management
+            # only ever, if we are manually creating then it;s not part of product"): the one rule
+            # backend venvs already follow (core.venv_paths, the venv creator's home and Python).
+            # Hand-built venvs hid that nothing built ACE-Step's or the face's on a fresh install.
+            from core.venv_paths import venv_mismatch_at
+            why = venv_mismatch_at(str(tool_venv), f"{tool_name}'s venv")
+            if why is None:
+                logger.info(f"{tool_name}: using tool-local venv {candidate}")
+                return str(candidate)
+            logger.warning(f"{tool_name}: not used: {why}")
 
         # In frozen builds (cx_Freeze), sys.executable is Nunba.exe — not a
         # Python interpreter. Use the bundled python-embed/ instead.
