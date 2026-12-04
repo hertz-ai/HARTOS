@@ -185,6 +185,18 @@ class TTSEngineSpec:
 # still imports, so we cap below 0.29 for the chatterbox / kokoro chain.
 _HF_HUB_PIN = 'huggingface_hub>=0.27.0,<0.29.0'
 
+# llama-cpp-python as the project's prebuilt CPU wheel for the interpreter
+# Nunba's Windows installer ships (python-embed 3.12), so a venv never has to
+# compile it (see neutts_air below).  0.3.19 is the newest cp312 win_amd64
+# wheel on https://abetlen.github.io/llama-cpp-python/whl/cpu/ as of
+# 2026-11-29; PyPI has only sdists.  The marker makes pip skip it anywhere
+# the wheel cannot install.
+_LLAMA_CPP_PREBUILT_WHEEL = (
+    'llama-cpp-python @ https://github.com/abetlen/llama-cpp-python/'
+    'releases/download/v0.3.19/llama_cpp_python-0.3.19-cp312-cp312-'
+    'win_amd64.whl ; sys_platform == "win32" and python_version == "3.12"'
+)
+
 # Chatterbox plan — `chatterbox-tts` on PyPI omits MULTIPLE runtime
 # imports from its install_requires.  Each one only surfaces when the
 # install proceeds far enough for the next one to be reached:
@@ -444,8 +456,27 @@ ENGINE_REGISTRY: Dict[str, TTSEngineSpec] = {
         # onnxruntime.  Pin huggingface_hub via _HF_HUB_PIN so the
         # transformers chain stays consistent with the rest of the
         # English ladder (chatterbox / kokoro use the same pin).
+        #
+        # Measured 2026-11-29 (installed app's python-embed 3.12, Windows,
+        # Nunba's install_into_venv into a scratch venv):
+        # - PyPI has only an sdist of llama-cpp-python 0.3.38, so pip built
+        #   it from source: a 283-char path broke it without Windows long
+        #   paths, and with them its scikit-build-core backend could not be
+        #   imported (venvs from python-embed ignore PYTHONPATH, which pip's
+        #   build isolation relies on); a C++ toolchain would come next.
+        #   The project's prebuilt CPU wheel goes in first instead; pip then
+        #   counts neutts[all]'s llama-cpp-python as satisfied.  Its marker
+        #   limits it to the interpreter the wheel is built for; elsewhere
+        #   pip skips the line and neutts[all] resolves it as before.
+        # - neutts imports torchtune 0.6.1, which imports
+        #   torchao.dtypes.nf4tensor; torchao 0.18 removed it ("No module
+        #   named 'torchao.dtypes.nf4tensor'").  0.17.0 imports.
+        # With this plan: llama_cpp 0.3.19, torch 2.15.0+cpu and neutts
+        # all import in the venv.  Speech synthesis not yet run with it.
         pip_install_plan=(
             _HF_HUB_PIN,
+            _LLAMA_CPP_PREBUILT_WHEEL,
+            'torchao<0.18',
             'neutts[all]',
             'soundfile',  # explicit — wrapper requires soundfile.write
         ),
@@ -631,11 +662,34 @@ ENGINE_REGISTRY: Dict[str, TTSEngineSpec] = {
         tool_function='xtts_synthesize',
         tool_worker_attr='_tool',
         required_package='TTS',           # `from TTS.api import TTS`
+        # Measured 2026-11-29 (installed app's python-embed 3.12, Windows,
+        # Nunba's install_into_venv into a scratch venv, then speech through
+        # xtts_tool._load/_synthesize, transcribed back with faster-whisper):
+        # - coqui-tts 0.28.0 does not depend on torch, so the venv had none
+        #   ("Coqui TTS requires the PyTorch and Torchaudio libraries").
+        # - With torch 2.15 it needs torchcodec (its `codec` extra), and
+        #   torchcodec needs FFmpeg's SHARED DLLs, which a Windows user does
+        #   not have: voice cloning failed reading the reference clip
+        #   ("Could not load libtorchcodec").  Below 2.9 torchaudio reads it
+        #   through soundfile, so torch / torchaudio are held < 2.9.
+        # - coqui-tts asks for transformers>=4.57 with no ceiling; with 5.24
+        #   generation failed ("'NoneType' object has no attribute
+        #   'get_seq_length'"), so transformers is held < 5, BEFORE
+        #   coqui-tts (each entry is its own pip run, so a later entry would
+        #   otherwise pull 5.x back in).
+        # - TTS.api imports `six`, which nothing declares.
+        # - No _HF_HUB_PIN: coqui-tts requires huggingface-hub>=0.36, so the
+        #   pin's <0.29 only contradicted it.
+        # With this plan: torch 2.8.0+cpu, transformers 4.57.6; English and
+        # Hindi spoken and transcribed back close to the input.
         pip_install_plan=(
-            _HF_HUB_PIN,
+            'torch<2.9',
+            'torchaudio<2.9',
+            'transformers>=4.57,<5',
             'coqui-tts',                  # idiap-maintained 2026 fork on PyPI;
                                           # ships `from TTS.api import TTS` so
                                           # the import path is stable.
+            'six',
             'soundfile',
         ),
         # install_target='venv' — coqui-tts pulls trainer/encodec/etc.

@@ -241,6 +241,19 @@ def _synthesize(state, req: dict) -> dict:
             text = roman
 
     inputs = tokenizer(text=text, return_tensors='pt')
+    # Text with no character in this voice's alphabet ('नमस्ते', emoji or
+    # '...' to the English voice) tokenizes to zero ids, and VitsModel
+    # then crashes ("input size 0 ... negative output size"), which used
+    # to demote the whole engine.  Measured 2026-11-29 with
+    # facebook/mms-tts-eng.  Refuse it: the next engine can speak it.
+    if inputs['input_ids'].shape[-1] == 0:
+        return {
+            'error': (
+                f"mms-tts-{iso3} has no speakable character in this text "
+                f"(nothing in its alphabet)"
+            ),
+            'transient': False,
+        }
     if state.device == 'cuda':
         try:
             inputs = {k: v.to('cuda') for k, v in inputs.items()}
