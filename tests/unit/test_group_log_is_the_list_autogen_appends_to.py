@@ -83,6 +83,9 @@ def role_group(tmp_path, monkeypatch):
     ]}), encoding='utf-8')
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path',
                         lambda *parts, **kw: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
+    cl._agent_config_cache.pop(str(prompt_id), None)
     monkeypatch.setattr(rr, 'get_coding_workspace_dir', lambda: str(tmp_path))
     history = _FakeHistory()
     monkeypatch.setattr(sh, '_get_persistent_history', lambda user_id: history)

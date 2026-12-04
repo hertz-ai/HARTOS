@@ -4,7 +4,7 @@ and capped.
 THE DEFECT (2026-11-24, before the writer-cap commit): the writer's
 llm_config (hartos/gather_agentdetails.create_agents_for_user) carries no
 max_tokens: it keeps only hartos.helper.get_llm_config()['config_list'],
-dropping the 1500 beside it.  core/llm_outbound_logger._trim_to_budget then
+dropping the 1500 beside it.  core/llm_outbound_logger.ContextFit.trim_to_budget then
 pinned every body that names none to 2048, a number of its own (the third
 value).  On the desktop (Qwen3.5-4B, 12288 per slot) the merged speech
 agent's first writer call is about 5,700 prompt tokens, which leaves room,
@@ -149,7 +149,7 @@ def test_a_trimmed_request_is_given_what_its_kept_prompt_leaves():
         msgs.append({'role': 'user', 'name': 'user_proxy_t', 'content': f'answer {n}'})
     body = {'model': 'llama', 'messages': msgs}
     with patch.object(hook, '_get_budget_per_slot', lambda: SLOT):
-        out, n_dropped, _cut, before, after, room = hook._trim_to_budget(body)
+        out, n_dropped, _cut, before, after, room = hook.ContextFit.trim_to_budget(body)
     assert before > SLOT and n_dropped, (before, n_dropped)
     assert room == SLOT - FLOOR - MARGIN, room
     kept = count_tokens_for_messages(out['messages'], 'llama')

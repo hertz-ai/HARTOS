@@ -37,7 +37,7 @@ from integrations.google_a2a.register_dynamic_agents import (
 _AGENT = TrainedAgent(
     agent_id='7700000123_0', prompt_id=7700000123, flow_id=0,
     persona='livetest_persona', action='summarise', recipe=[],
-    status='completed', can_perform_without_user_input='yes',
+    status='completed',
     fallback_action='', metadata={'user_id': 'livetest_owner'},
     recipe_file='')
 

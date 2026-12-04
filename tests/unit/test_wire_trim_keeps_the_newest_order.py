@@ -103,16 +103,16 @@ def _result(cid, text):
 def _trim(msgs, budget, monkeypatch):
     per_slot = budget + _MAX_TOKENS + WIRE_TRIM_SAFETY_MARGIN_TOKENS
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
-    out, _, n_cut, _, est_after, got = lol._trim_to_budget(
+    out, _, n_cut, _, est_after, got = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': msgs, 'max_tokens': _MAX_TOKENS})
     assert n_cut > 0, 'fixture failed to force a cut'
     return out['messages'], est_after, got
 
 
 def _text(msg):
-    # A body that carries a pointer gets the pointer explanation appended to
-    # its system message; it is not part of the message's own text.
-    return str(msg.get('content') or '').split(lol.ELIDED_POINTER_EXPLANATION)[0]
+    # The note that explains a pointer is a message of its own, never part
+    # of another's text (test_wire_trim_elided_pointers.py).
+    return str(msg.get('content') or '')
 
 
 # ── 1. the merged turn keeps its newest order ───────────────────────────
@@ -160,30 +160,30 @@ def test_the_newest_end_still_closes_the_turn(monkeypatch):
 # ── 2. one order: the cut is the one it always was ──────────────────────
 
 def test_a_turn_with_one_order_is_cut_as_before():
-    """keep_head_cut is the shared cut; with one order it keeps the head
+    """ContextFit.keep_head_cut is the shared cut; with one order it keeps the head
     and the tail and nothing else."""
     turn = A1 + 'LAST'
-    keep = lol.must_keep_head(turn, 'user')
+    keep = lol.ContextFit.must_keep_head(turn, 'user')
     assert keep == len(A1_HEAD)
-    assert (lol.keep_head_cut(turn, keep, 40, WIRE_TRIM_MARKER)
+    assert (lol.ContextFit.keep_head_cut(turn, keep, 40, WIRE_TRIM_MARKER)
             == turn[:keep] + WIRE_TRIM_MARKER + turn[-40:])
 
 
 def test_an_order_already_inside_the_tail_is_not_kept_twice():
     turn = _merged(A1, _verdict(1), A3)
-    keep = lol.must_keep_head(turn, 'user')
+    keep = lol.ContextFit.must_keep_head(turn, 'user')
     tail = len(turn) - turn.index(A3_HEAD) + 10
-    out = lol.keep_head_cut(turn, keep, tail, WIRE_TRIM_MARKER)
+    out = lol.ContextFit.keep_head_cut(turn, keep, tail, WIRE_TRIM_MARKER)
     assert out.count(A3_HEAD) == 1
     assert out == turn[:keep] + WIRE_TRIM_MARKER + turn[-tail:]
 
 
 def test_the_shared_cut_keeps_both_orders():
-    """keep_head_cut is the ONE cut the wire trim and the seats' token
+    """ContextFit.keep_head_cut is the ONE cut the wire trim and the seats' token
     limiter make of a dispatch turn; the newest order survives it."""
     turn = _merged(A1, _verdict(1), A2, _verdict(2), A3) + 'LAST'
-    keep = lol.must_keep_head(turn, 'user')
-    out = lol.keep_head_cut(turn, keep, 0, WIRE_TRIM_MARKER)
+    keep = lol.ContextFit.must_keep_head(turn, 'user')
+    out = lol.ContextFit.keep_head_cut(turn, keep, 0, WIRE_TRIM_MARKER)
     assert out.startswith(A1_HEAD) and A3_HEAD in out, out
     assert A2_HEAD not in out
     assert len(out) < len(turn)

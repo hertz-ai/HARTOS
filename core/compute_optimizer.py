@@ -404,22 +404,23 @@ class ComputeOptimizer:
         BECOMES the load (py-spy caught this loop active+gil while every dynamic
         route timed out, 2026-06-17).  Three layers keep the system responsive
         in ANY state — this scan must never make a hot box hang harder:
-          1. breach-gate  — only worth walking when a process is actually hot;
+          1. breach-gate: walk only on a CPU breach, the one breach whose
+             reader (the CPU branch of ``_suggest_optimizations``) reads this
+             list.  The RAM, swap and disk branches never read it, so walking
+             for them is GIL time for nobody (live 12-03: C: over 90% made
+             this walk hold the GIL 10-17 s every ~62-73 s on an idle app);
           2. cooldown     — at most one walk per TOPPROC_SCAN_COOLDOWN even
              under a sustained breach (reuse the previous result in between), so
              the per-process GIL cost stays bounded however long the box is hot;
           3. GIL yield    — release the GIL every TOPPROC_YIELD_EVERY PIDs so a
              single walk interleaves with the server instead of blocking it.
-        The data is only read by ``_suggest_optimizations`` on a breach; an
-        empty list when nothing is hot costs nothing downstream.
+        The data is only read by ``_suggest_optimizations`` on a CPU breach;
+        an empty list otherwise costs nothing downstream.
         """
         psutil = _try_import_psutil()
         if psutil is None:
             return
-        if not (snap.cpu_percent > CPU_HIGH_THRESHOLD
-                or snap.ram_percent > RAM_HIGH_THRESHOLD
-                or snap.swap_percent > SWAP_HIGH_THRESHOLD
-                or snap.disk_usage_percent > DISK_HIGH_THRESHOLD):
+        if not snap.cpu_percent > CPU_HIGH_THRESHOLD:
             return
         # Cooldown: under a sustained breach, reuse the last walk's result rather
         # than re-walking every tick — this is what stops the optimizer from

@@ -62,9 +62,8 @@ Line numbers are as of 2026-10-14.
     media index runs ``ffprobe`` on every music and video file.
   * integrations/agent_engine/shell_system_apis.py:2161 -- webcam capture,
     ``ffmpeg -f v4l2``.
-  * hartos/hartos_speech_stitch.py:41 and
-    integrations/audio/diarization_server.py:156 -- pydub's mp3 decode and
-    export, which find ffmpeg by pydub's own lookup.
+  * hartos/hartos_speech_stitch.py:41 -- pydub's mp3 decode and export,
+    which find ffmpeg by pydub's own lookup.
   * integrations/service_tools/acestep_tool.py:66-76 and
     integrations/service_tools/media_agent.py:683 and :1213 -- the ACE-Step
     sidecar's mp3/opus/aac writer needs ffmpeg on the sidecar's PATH;

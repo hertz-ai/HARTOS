@@ -457,10 +457,16 @@ def test_start_tool_keeps_the_runtime_reason():
     """_ensure_tool_running folded 'Insufficient VRAM' into a bare False."""
     from unittest.mock import MagicMock, patch
     import integrations.service_tools.media_agent as ma
+    from concurrent.futures import Future
     rt = MagicMock()
     rt.get_tool_status.return_value = {'running': False}
-    rt.setup_tool.return_value = {
-        'error': 'Insufficient VRAM for acestep (free=4.9GB); try cpu_only', 'oom': True}
+    # Through the runtime's per-tool setup (setup_tool_async), so a start already running is
+    # joined, never raced by a second sidecar (#30, review ad12b914).
+    refused = Future()
+    refused.set_result({
+        'error': 'Insufficient VRAM for acestep (free=4.9GB); try cpu_only', 'oom': True})
+    rt.setup_tool_async.return_value = refused
+    rt.setup_tool.side_effect = AssertionError('a plain setup_tool races a running start')
     fake = MagicMock(runtime_tool_manager=rt)
     with patch.dict(sys.modules, {'integrations.service_tools.runtime_manager': fake}):
         out = ma._start_tool('acestep')

@@ -79,6 +79,7 @@ class ModelType(str, Enum):
     SPEAKER   = 'speaker'    # speaker voiceprints (integrations/audio/voiceprint.py)
     PHONETIC  = 'phonetic'   # sounds as IPA (integrations/service_tools/phonetic_tool.py)
     SPEAKER_TURNS = 'speaker_turns'  # who spoke when (integrations/audio/speaker_turns.py)
+    BG_REMOVE = 'bg_remove'  # a photo's background cut away (integrations/vision/bg_remove.py)
 
     @property
     def label(self) -> str:
@@ -101,6 +102,7 @@ _MODEL_TYPE_LABELS = {
     ModelType.SPEAKER:   'Speaker Voiceprint',
     ModelType.PHONETIC:  'Phonetic Transcription (IPA)',
     ModelType.SPEAKER_TURNS: 'Speaker Turns (who spoke when)',
+    ModelType.BG_REMOVE: 'Photo Background Removal',
 }
 
 # Backwards-compatible dict for code that iterates MODEL_TYPES
@@ -243,6 +245,29 @@ MODEL_WEIGHT_BYTES = {
         (204_987_232, 'measured 2026-10-15 (~/.nunba/models; the 2026-10-14 '
                       'download of the repo\'s mmproj-F16.gguf was the same '
                       'size, sha256 equal)'),
+    # The main models' projectors, for the same reason: the room check before
+    # a main model's download sums the weights AND the projector, and a file
+    # with no size here is refused without asking the person ("its size is
+    # not in the model catalog").  Each file was stat'd through any link to
+    # the file itself and found whole: its GGUF tensor table ends at its last
+    # byte, the check that also gives the 0.8B projector's row above exactly.
+    # The other main models' projectors (9B, 27B, both 35B-A3Bs and the
+    # non-MTP Tiel-Coder) were not on this machine.
+    'mmproj-Qwen3.5-4B-F16.gguf':
+        (672_423_616, 'measured 2026-12-02 (~/.trueflow/models; whole by its '
+                      'GGUF tensor table)'),
+    'mmproj-Qwen3.5-2B-F16.gguf':
+        (668_227_264, 'measured 2026-12-02 (~/.trueflow/models; whole by its '
+                      'GGUF tensor table)'),
+    'mmproj-Qwen3-VL-2B-F16.gguf':
+        (819_395_232, 'measured 2026-12-02 (~/.trueflow/models, stored under '
+                      'the repo\'s own name mmproj-F16.gguf; its GGUF header '
+                      'names Qwen3-Vl-2B-Instruct, projector qwen3vl_merger; '
+                      'whole by its GGUF tensor table)'),
+    'mmproj-Tiel-Coder-35B-A3B-MTP-BF16.gguf':
+        (902_822_016, 'measured 2026-12-02 through the symlink in '
+                      '~/.nunba/models (the link itself is 0 bytes) to '
+                      'F:/hevolve/models; whole by its GGUF tensor table)'),
 }
 
 
@@ -403,6 +428,19 @@ def read_gguf_facts(path: str) -> dict:
         facts['mtp_layers'] = nextn
     elif arch:
         facts['mtp'] = False
+
+    # A vision projector's image grid: the pixels along one side of the square one image token
+    # covers, its patch size times its spatial merge (mmproj-Qwen3.5-4B-F16.gguf: 16 x 2).  Read so
+    # an image-token cap can be stated in pixels (Nunba llama_config._mode_flags: the owner's
+    # 1024 px for a projector on the CPU).
+    patch = kv.get('clip.vision.patch_size')
+    if patch:
+        try:
+            facts['image_token_px'] = int(patch) * int(
+                kv.get('clip.vision.spatial_merge_size') or 1)
+        except (TypeError, ValueError):
+            logger.warning("read_gguf_facts(%s): image patch %r is not an integer; leaving "
+                           "the image grid unknown", path, patch)
     return facts
 
 
@@ -1089,6 +1127,32 @@ class ModelCatalog:
         """Get a model by ID."""
         return self._entries.get(model_id)
 
+    def update_seeded(self, model_id: str, **definition) -> bool:
+        """Bring a saved row a populator owns up to the definition its code
+        gives today, and claim it for this populate run (already_registered).
+        False when no row is saved: the caller registers one.
+
+        UPDATE, do not skip: "add if absent" pins the first definition ever
+        written, so a corrected file name, a bumped min_build or a new ranking
+        never reached a box that had saved the old row (the STT rows stayed at
+        priority 50 and build #20 decoded with medium).  What the owner set
+        (enabled / pinned / auto_load, an admin-UI idle_timeout_s) and runtime
+        state (downloaded / loaded) are not in a definition, so they stay.
+
+        What this machine measured is carried: the residency record lives in
+        capabilities, which a definition replaces whole, so every boot erased
+        it (#110, measured).  residency() refuses a record taken against a
+        different weight file, so a re-pointed row cannot use a stale number.
+        The LLM seed and the STT populator both update through here (rv_stt2
+        F2: the STT populator had copied this branch)."""
+        if not self.already_registered(model_id):
+            return False
+        kept = (self._entries[model_id].capabilities or {}).get('residency')
+        if kept:
+            definition['capabilities'] = {
+                **(definition.get('capabilities') or {}), 'residency': kept}
+        return self.override(model_id, persist=False, **definition)
+
     def already_registered(self, model_id: str, placement_tags=()) -> bool:
         """Whether ``model_id`` is in the catalogue -- the question a
         populator asks about an entry it has emitted before.
@@ -1643,6 +1707,7 @@ class ModelCatalog:
             added += self._populate_speaker_models()
             added += self._populate_phonetic_models()
             added += self._populate_speaker_turns_models()
+            added += self._populate_bg_remove_models()
             claimed = self._claimed_this_run
         finally:
             # Claims never outlive the run that made them, or an entry
@@ -1934,26 +1999,10 @@ class ModelCatalog:
                 purposes=list(purposes),
                 tags=['local', 'chat', 'qwen'] + (['vision'] if mmproj else []),
             )
-            if mid in self._entries:
-                # UPDATE, do not skip. A seeded row is owned by this method, so a
-                # corrected definition (a wrong file name, a missing mmproj, a
-                # bumped min_build) has to reach boxes that already persisted the
-                # old one -- "add if absent" silently pins the first version ever
-                # written and makes the catalog uncorrectable. User-owned flags
-                # (enabled / pinned / auto_load) and runtime state (downloaded /
-                # loaded) are NOT in _definition, so they survive untouched.
-                #
-                # Nor does what this machine MEASURED: the residency record
-                # lives in capabilities, which the seed replaces whole, so
-                # every boot erased it (#110, measured). It is carried
-                # forward; residency() already refuses a record taken
-                # against a different weight file, so a re-pointed seed
-                # cannot put a stale number into use.
-                kept = (self._entries[mid].capabilities or {}).get('residency')
-                if kept:
-                    _definition['capabilities'] = {
-                        **_definition['capabilities'], 'residency': kept}
-                self.override(mid, persist=False, **_definition)
+            # A seeded row is owned by this method: a saved one is brought up
+            # to this definition, keeping what the owner set and what the
+            # machine measured (update_seeded).
+            if self.update_seeded(mid, **_definition):
                 continue
             self.register(ModelEntry(id=mid, **_definition), persist=False)
             added += 1
@@ -2144,6 +2193,30 @@ class ModelCatalog:
         ), persist=False)
         return 1
 
+    def _populate_bg_remove_models(self) -> int:
+        """The photo background-removal row (owner 2026-12-03: an avatar upload loses its
+        background with "the same model that is used in makeittalk", "packaged within our code
+        and model management of hartos").  Model setup fetches it on need through the
+        orchestrator's 'bg_remove' loader (integrations/vision/bg_remove.py, BgRemoveLoader);
+        nothing bundled.  U^2-Net human seg (Apache-2.0), 176 MB, CPU only: it runs once per
+        upload, so it never takes GPU memory from the main model, and is evicted when idle."""
+        from integrations.vision.bg_remove import (
+            BG_FILE, BG_LICENSE, BG_MODEL_ID, BG_REPO)
+        if self.already_registered(BG_MODEL_ID):
+            return 0
+        self.register(ModelEntry(
+            id=BG_MODEL_ID, name='Photo background remover (U^2-Net human seg)',
+            model_type=ModelType.BG_REMOVE, source='huggingface',
+            repo_id=BG_REPO, files={'model': BG_FILE},
+            vram_gb=0.0, ram_gb=0.8, disk_gb=0.18,
+            backend='torch', supports_gpu=False, supports_cpu=True,
+            idle_timeout_s=300,
+            capabilities={'background_removal': True},
+            quality_score=0.7, speed_score=0.7,
+            tags=['local', 'vision', 'cpu-friendly', f'license:{BG_LICENSE}'],
+        ), persist=False)
+        return 1
+
     def _populate_speaker_turns_models(self) -> int:
         """The speaker-turns row (owner 2026-11-30: "CAM++ is replaced by
         Nemotron-3-Diarization"; CAM++ stays only to name the persona).  It
@@ -2151,8 +2224,13 @@ class ModelCatalog:
         words are written.  Model setup fetches the weights and the runtime
         for this platform on need through the orchestrator's 'speaker_turns'
         loader (integrations/audio/speaker_turns.py, SpeakerTurnsLoader);
-        nothing bundled, nothing fetched by hand.  CPU only: 107 MB of
-        weights, about 155 MB of RAM, no GPU memory (measured 30 Nov)."""
+        nothing bundled, nothing fetched by hand.  107 MB of weights; about
+        155 MB of RAM on the CPU (measured 30 Nov).  Where it runs is the
+        placement ladder's answer (vram_manager.MODE_LADDER: NVIDIA, then the
+        integrated GPU, then the CPU), not this row's: its loader only
+        fetches and verifies files, so its fields decide no device.  Its
+        ram_gb is the declared RAM the ladder reads for a mode not measured
+        yet (VRAMManager._ram_covers)."""
         from integrations.audio.speaker_turns import (
             RUNTIME_LICENSE, RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID,
             TURNS_REPO)

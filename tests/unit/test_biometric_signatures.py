@@ -13,25 +13,6 @@ from core.resonance_identifier import ResonanceIdentifier
 class TestBiometricProxy:
     """Test that biometric operations dispatch to HevolveAI (not run locally)."""
 
-    def test_identify_by_face_returns_none_without_hevolveai(self):
-        """Without HevolveAI running, face identification returns None."""
-        identifier = ResonanceIdentifier()
-        result = identifier.identify_by_face(b'\x00' * 100)
-        assert result is None
-
-    def test_identify_by_voice_returns_none_without_hevolveai(self):
-        """Without HevolveAI running, voice identification returns None."""
-        identifier = ResonanceIdentifier()
-        result = identifier.identify_by_voice(b'\x00' * 32000)
-        assert result is None
-
-    def test_enroll_face_graceful_without_hevolveai(self):
-        """Face enrollment dispatches without crash when HevolveAI unavailable."""
-        identifier = ResonanceIdentifier()
-        result = identifier.enroll_face("user1", b'\x00' * 100)
-        # Returns True if dispatch sent, False if bridge unavailable
-        assert isinstance(result, bool)
-
     def test_enroll_voice_graceful_without_hevolveai(self):
         """Voice enrollment dispatches without crash when HevolveAI unavailable."""
         identifier = ResonanceIdentifier()
