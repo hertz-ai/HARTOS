@@ -332,6 +332,18 @@ class ModelOrchestrator:
             except Exception:
                 logger.exception("load: swallowed Exception")
 
+        # A row that wants the GPU is fitted by a reading taken now, the same forced read
+        # _attempt_swap takes after a swap.  The saved reading is read again only when the
+        # bookings change, and a process that takes GPU memory without a booking leaves it high:
+        # live 12-04 09:02 (msg_1796355120657_ydt6ng) the face was fitted 'gpu' by a 1.23 GB
+        # reading taken just before mms_tts spawned, with 0.87 GB free, so the step down that
+        # makes its room never ran and its start was refused.
+        if entry.supports_gpu and entry.vram_gb > 0:
+            try:
+                from integrations.service_tools.vram_manager import vram_manager
+                vram_manager.refresh_gpu_info(force=True)
+            except Exception:
+                logger.exception("load: swallowed Exception")
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])

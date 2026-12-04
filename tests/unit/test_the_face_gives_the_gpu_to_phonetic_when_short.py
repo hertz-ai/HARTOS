@@ -120,8 +120,10 @@ def test_short_of_room_the_phonetic_model_takes_the_gpu_from_the_face(world):
     assert world['orch'].load(PHON) is world['phon']
     assert world['events'] == [('unload', FACE), ('load', PHON, 'gpu')]
     assert world['cat'].get(FACE).loaded is False
-    # Review rv4: a face in an offload mode booked no VRAM, so only a FORCED reading sees its room.
-    assert world['refreshes'] == [True]
+    # Two forced readings: the load's own before its fit (a saved one goes stale when a process
+    # takes memory without a booking change; msg_1796355120657_ydt6ng), then the swap's.  Review
+    # rv4: a face in an offload mode booked no VRAM, so only a FORCED reading sees its room.
+    assert world['refreshes'] == [True, True]
     # The lifecycle's own swap: the face is queued to come back when the phonetic model idles.
     assert [(q['name'], q['evicted_for']) for q in world['mlm']._swap_queue] == [
         ('avatarforcing', PHON)]
