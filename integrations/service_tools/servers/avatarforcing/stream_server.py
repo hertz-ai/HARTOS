@@ -98,10 +98,11 @@ KEEP_SESSIONS = 16  # a finished reply's stream can be fetched again (a player t
 MAX_SESSION_S = 300  # the stream is kept in memory (~0.3 MB/s): a reply longer than this is cut
 #: An open reply that gets neither speech nor its close for this long is closed (a backstop: HARTOS
 #: closes every reply it opens), so a lost reply never holds GPU_RUN and the next one behind it.
-#: Longer than one sentence may take to be said: HARTOS's ToolWorker lets one synthesis run up to
-#: its request_timeout of 120 s (gpu_worker.py), and a reply closed under a sentence still being
-#: made would lose that sentence's clip (review rv_121h).
-OPEN_REPLY_IDLE_S = 150.0
+#: Longer than any voice may take to say one sentence: each voice's ToolWorker sets its own
+#: request_timeout, 120 s by default (gpu_worker.py) and 180 s for chatterbox_ml
+#: (chatterbox_tool.py), the largest; a reply closed under a sentence still being made would lose
+#: that sentence's clip (review rv_121h).  To come from the voices' own bounds, passed at start.
+OPEN_REPLY_IDLE_S = 210.0
 REF_CACHE = OrderedDict()  # (portrait path, mtime, size) -> cropped reference (one face detection each)
 #: A finished reply's whole stream, by (portrait version, audio digest): the same words in the same
 #: face (a conversation repeats its short phrases: a greeting, praise, "try again") are replayed
