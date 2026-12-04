@@ -991,6 +991,10 @@ class LlamaCppManager:
 
         try:
             proc = subprocess.Popen(cmd, **popen_kwargs)
+            # Die with this process (core.child_lifecycle): an orphaned
+            # llama-server keeps its RAM and CPU after Nunba quits.
+            from core.child_lifecycle import bind_to_parent
+            bind_to_parent(proc)
             logger.info(f"llama-server started (PID {proc.pid}) on port {port}")
         except FileNotFoundError:
             logger.error(f"Binary not found or not executable: {binary}")

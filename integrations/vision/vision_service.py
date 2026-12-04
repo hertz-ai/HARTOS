@@ -754,6 +754,9 @@ class VisionService:
         if sys.platform == 'win32':
             _popen_kw['creationflags'] = subprocess.CREATE_NO_WINDOW
         self._minicpm_process = subprocess.Popen(cmd, **_popen_kw)
+        # Die with this process (core.child_lifecycle).
+        from core.child_lifecycle import bind_to_parent
+        bind_to_parent(self._minicpm_process)
         self._wait_for_minicpm(timeout=120)
 
     def _wait_for_minicpm(self, timeout: float = 120):

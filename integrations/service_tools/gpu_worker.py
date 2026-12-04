@@ -466,6 +466,15 @@ class GPUWorker:
     # 0.0 and the parent ignores the reading.
     VRAM_MARKER_PREFIX = '__WORKER_VRAM_GB__'
 
+    # A worker still loading when startup_timeout passes is NOT killed: the
+    # caller gets WorkerTimeout, and the next start() keeps waiting on the
+    # same process.  Killing it and spawning again restarted the cold import
+    # from zero every time, so on a busy CPU it never got there (Nunba,
+    # 2026-10-01: whisper respawned every 60s for minutes while llama-server
+    # held the CPU, and the mic returned empty text).  Only a worker that is
+    # still not ready after this many startup_timeouts is treated as hung.
+    STARTUP_GIVE_UP_FACTOR = 5
+
     def __init__(
         self,
         name: str,
@@ -499,6 +508,7 @@ class GPUWorker:
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self._ready = False
+        self._starting_since: Optional[float] = None
         self._stderr_thread: Optional[threading.Thread] = None
         # The child's last stderr lines: a startup death carries them, so the
         # parent can read why (a gated repo) and not only the exit code.
@@ -512,11 +522,23 @@ class GPUWorker:
     def start(self) -> None:
         """Spawn the subprocess and wait for READY handshake."""
         with self._lock:
-            if self._proc and self._proc.poll() is None and self._ready:
-                return  # already running
-
-            self._spawn()
+            if self._proc and self._proc.poll() is None:
+                if self._ready:
+                    return  # already running
+                # A previous start() timed out while this process was still
+                # loading: keep waiting on it rather than spawning again.
+            else:
+                self._spawn()
+                self._starting_since = time.monotonic()
             self._wait_ready()
+
+    def is_starting(self) -> bool:
+        """True if the subprocess is alive but has not reported READY yet."""
+        return (
+            self._proc is not None
+            and self._proc.poll() is None
+            and not self._ready
+        )
 
     def is_alive(self) -> bool:
         """True if subprocess is running and READY."""
@@ -525,6 +547,15 @@ class GPUWorker:
             and self._proc.poll() is None
             and self._ready
         )
+
+    def startup_give_up_left(self) -> float:
+        """Seconds until a start that is still loading is treated as hung
+        (startup_timeout x STARTUP_GIVE_UP_FACTOR from the spawn); 0 when no
+        start is loading."""
+        if not self.is_starting() or self._starting_since is None:
+            return 0.0
+        give_up = self.startup_timeout * self.STARTUP_GIVE_UP_FACTOR
+        return max(0.0, give_up - (time.monotonic() - self._starting_since))
 
     def stop(self, timeout: float = 5.0) -> None:
         """Gracefully stop the worker. Falls back to kill after timeout."""
@@ -548,6 +579,7 @@ class GPUWorker:
                         logger.warning("stop: swallowed subprocess.TimeoutExpired", exc_info=True)
             self._proc = None
             self._ready = False
+            self._starting_since = None
 
     # ── Request/response ───────────────────────────────────────────
 
@@ -676,6 +708,10 @@ class GPUWorker:
             encoding='utf-8',
             errors='replace',
         )
+        # Die with this process.  Nunba quits via os._exit(0), and a worker
+        # left behind holds its RAM until reboot.
+        from core.child_lifecycle import bind_to_parent
+        bind_to_parent(self._proc)
 
         # Drain stderr in a thread so it doesn't fill the pipe buffer.
         # Also forward worker log lines to our logger.
@@ -1099,22 +1135,52 @@ class GPUWorker:
             line = self._read_line_with_timeout(0.5)
             if line is None:
                 continue
-            stripped = line.strip()
-            if stripped == self.READY_MARKER:
-                self._ready = True
-                logger.info(f"{self.name}: worker ready")
+            if self._take_startup_line(line):
                 return
-            # VRAM-measurement marker — emitted by workers BEFORE READY.
-            # Forward the measurement and keep looping for READY.
-            if stripped.startswith(self.VRAM_MARKER_PREFIX):
-                self._handle_vram_marker(stripped)
-                continue
-            # Ignore any other startup chatter
-            logger.debug(f"[{self.name}] startup: {stripped}")
 
-        # Timeout
+        # Timeout.  Still loading and within the give-up budget: fail this
+        # caller but leave the process running for the next start().
+        started = self._starting_since or 0.0
+        give_up = self.startup_timeout * self.STARTUP_GIVE_UP_FACTOR
+        if (self._proc is not None and self._proc.poll() is None
+                and time.monotonic() - started < give_up):
+            raise WorkerTimeout(
+                f"{self.name}: startup timeout ({self.startup_timeout}s), still starting")
         self._reap(force=True)
         raise WorkerTimeout(f"{self.name}: startup timeout ({self.startup_timeout}s)")
+
+    def _take_startup_line(self, line: str) -> bool:
+        """One line a starting worker printed: True when it is the READY
+        marker (the worker is then ready)."""
+        stripped = line.strip()
+        if stripped == self.READY_MARKER:
+            self._ready = True
+            self._starting_since = None
+            logger.info(f"{self.name}: worker ready")
+            return True
+        # VRAM-measurement marker — emitted by workers BEFORE READY.
+        # Forward the measurement and keep looking for READY.
+        if stripped.startswith(self.VRAM_MARKER_PREFIX):
+            self._handle_vram_marker(stripped)
+            return False
+        # Ignore any other startup chatter
+        logger.debug(f"[{self.name}] startup: {stripped}")
+        return False
+
+    def poll_ready(self) -> bool:
+        """Read, without waiting, what a loading worker has printed since
+        its start timed out; True once it is ready.  A worker that finished
+        loading with no start() waiting on it has said READY into its stdout
+        queue, where only a start() looked until now."""
+        with self._lock:
+            while not self._ready:
+                if self._proc is None or self._proc.poll() is not None:
+                    return False
+                line = self._read_line_with_timeout(0)
+                if line is None:
+                    return False
+                self._take_startup_line(line)
+            return True
 
     def _handle_vram_marker(self, stripped_line: str) -> None:
         """Parse a '__WORKER_VRAM_GB__<n>' startup marker and forward the
@@ -1176,6 +1242,7 @@ class GPUWorker:
                 self._proc.kill()
         self._proc = None
         self._ready = False
+        self._starting_since = None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1534,6 +1601,10 @@ class ToolWorker:
         # in the LRU sort, causing premature eviction before first use.
         self._last_used: float = time.monotonic()
         self._idle_timer: Optional[threading.Timer] = None
+        # Armed when a start timed out on a cold load that is still running
+        # (_start_worker): stops that worker at its give-up time if no later
+        # call has waited on it by then.
+        self._give_up_timer: Optional[threading.Timer] = None
         # State change observers. Listeners receive (tool_name, event)
         # where event is 'spawned' | 'stopped' | 'crashed'. Fired AFTER
         # the state transition is complete so observers can probe
@@ -1805,6 +1876,7 @@ class ToolWorker:
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
                 self._idle_timer = None
+            self._cancel_start_give_up()
             if self._worker is not None:
                 was_running = True
                 try:
@@ -1935,7 +2007,12 @@ class ToolWorker:
         """
         spawned = False
         with self._lock:
-            if self._worker is None or not self._worker.is_alive():
+            if self._worker is not None and self._worker.is_starting():
+                # The last call timed out on a cold start that is still
+                # loading.  Wait on it -- a second GPUWorker would orphan
+                # this process and start a new import from zero.
+                self._start_worker(self._worker)
+            elif self._worker is None or not self._worker.is_alive():
                 # A worker the orchestrator put off the GPU (run_mode) books
                 # no VRAM, stops no other worker, and its child sees no GPU
                 # (design 1125 H2).
@@ -1987,7 +2064,7 @@ class ToolWorker:
                     args=cli_args,
                     env=env or None,
                 )
-                self._worker.start()
+                self._start_worker(self._worker)
                 spawned = True
             worker = self._worker
         if spawned:
@@ -1995,6 +2072,68 @@ class ToolWorker:
             # safely call back into this ToolWorker without deadlocking.
             self._notify('spawned')
         return worker
+
+    def _start_worker(self, worker: GPUWorker) -> None:
+        """``worker.start()``, under our lock.  A start that timed out on a
+        cold load that is still running leaves the process loading for the
+        next call (GPUWorker.start); if no call comes, nothing else would
+        stop it: _on_idle stops only live workers, and the give-up check runs
+        only inside a later start.  So that case arms a timer that stops it
+        at its give-up time and frees its VRAM (review of #141, 29 Nov: a
+        TTS engine tried once kept its VRAM until Quit)."""
+        try:
+            worker.start()
+        except WorkerTimeout:
+            if worker.is_starting():
+                self._arm_start_give_up(worker)
+            raise
+        self._cancel_start_give_up()
+
+    def _arm_start_give_up(self, worker: GPUWorker) -> None:
+        self._cancel_start_give_up()
+        timer = threading.Timer(worker.startup_give_up_left(),
+                                self._give_up_start, args=(worker,))
+        timer.daemon = True
+        self._give_up_timer = timer
+        timer.start()
+
+    def _cancel_start_give_up(self) -> None:
+        if self._give_up_timer is not None:
+            self._give_up_timer.cancel()
+            self._give_up_timer = None
+
+    def _give_up_start(self, worker: GPUWorker) -> None:
+        """The give-up time of a start nobody has waited on since it timed
+        out: stop it if it is still loading.  Inside the lock, like _on_idle,
+        so a call that took the worker in the meantime keeps it."""
+        became_ready = False
+        with self._lock:
+            # Forget the timer only if it is this one (a Timer is the thread
+            # its function runs on): a later call may have armed a newer one,
+            # which stop() must still be able to cancel.
+            if self._give_up_timer is threading.current_thread():
+                self._give_up_timer = None
+            if self._worker is not worker or not worker.is_starting():
+                return
+            became_ready = worker.poll_ready()
+        if became_ready:
+            # It finished loading with no call since: it is now an idle
+            # worker like any other, under the idle timer.
+            self._touch_idle()
+            return
+        with self._lock:
+            if self._worker is not worker or not worker.is_starting():
+                return
+            logger.warning(
+                f"{self.tool_name}: still loading at its give-up time "
+                f"({worker.startup_timeout * worker.STARTUP_GIVE_UP_FACTOR:.0f}s) "
+                f"with no call waiting on it; stopping it to free its memory")
+            try:
+                worker.stop(timeout=2.0)
+            except Exception:
+                logger.exception("_give_up_start: swallowed Exception")
+            self._worker = None
+            self._release_vram()
 
     def _ensure_vram_headroom(self) -> None:
         """Evict LRU workers if VRAM is too tight for this tool to fit.
