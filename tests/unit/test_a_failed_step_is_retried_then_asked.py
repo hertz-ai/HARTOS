@@ -100,12 +100,9 @@ def _assert_not_the_verdict(reply):
     assert '"status"' not in reply and '"action_id"' not in reply and (
         'tool_receipt' not in reply), (
         f"the person was handed the verifier's JSON verdict: {reply[:300]}")
-    # Its words reach a person only as what the agent says the step needs,
-    # inside the build's question (owner 2026-12-01, D2: agents propose a
-    # way to fix it); never on their own.
-    if _VERDICT['message'] in reply:
-        assert (f"could not be finished. The agent says: {_VERDICT['message']} "
-                f"Tell me more") in reply, reply
+    # Nor its words: the verdict's message is written for the pipeline (tool
+    # names, "the user"), and a person reads plain words (rv_4b62 F1).
+    assert _VERDICT['message'] not in reply
 
 
 def test_a_persons_turn_gets_a_question_not_the_verdict(create_env, caplog):
@@ -121,7 +118,7 @@ def test_a_persons_turn_gets_a_question_not_the_verdict(create_env, caplog):
     _assert_not_the_verdict(reply)
     assert reply.startswith(f'I need your input to finish building this agent. '
                             f'Step {_FAILED} '), reply[:300]
-    assert f"The agent says: {_VERDICT['message']}" in reply, reply[:300]
+    assert "isn't coming together from what I have so far." in reply, reply[:300]
     assert 'reaching max iterations' not in caplog.text, (
         'the loop spun to its iteration cap on a failed step')
     assert 2 <= _posts_of(env, _FAILED) <= 4, (

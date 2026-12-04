@@ -4865,7 +4865,7 @@ def _completed_verdict_still_waits(user_prompt, action_id, gate_value):
     return step_open_question(user_prompt, action_id) is not None
 
 
-def _needs_input_reply(action_id, action_text, said=''):
+def _needs_input_reply(action_id, action_text):
     """The creator line: the build asks how a step it could not bring
     together should work.  The step is named by its number (the creator
     reviewed the numbered plan) and its words, which _ask_for_help passes
@@ -4873,23 +4873,12 @@ def _needs_input_reply(action_id, action_text, said=''):
     read 'Step 5 ("send_message_to_user: Get every flow's saved results
     ...")'.  A step that asked and waits answers with its own question
     instead (lifecycle_hooks.held_step_reply, the ONE hold-reply rule); this
-    line said "Step N ... is waiting for your reply" then.
-
-    ``said``: what the agent itself says the step needs, the StatusVerifier's
-    verdict in the step's own window (_ask_for_help reads it).  With it the
-    line says the step could not be finished and quotes it, in place of
-    "isn't coming together" (owner 2026-12-01, D2: agents propose a way to
-    fix it); the ask how the step should work stays."""
+    line said "Step N ... is waiting for your reply" then."""
     step = f' ("{action_text}")' if action_text else ''
-    said = str(said or '').strip()
-    if said:
-        why = ("could not be finished. The agent says: "
-               + (said if said.endswith(('.', '?', '!')) else said + '.'))
-    else:
-        why = "isn't coming together from what I have so far."
     return (f"I need your input to finish building this agent. Step {action_id}"
-            f"{step} {why} Tell me more about how this step should work, and "
-            f"I'll continue building from there.")
+            f"{step} isn't coming together from what I have so far. Tell me "
+            f"more about how this step should work, and I'll continue building "
+            f"from there.")
 
 
 def _hold_for_the_person(user_prompt, action_id, reason,
@@ -5016,30 +5005,6 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
         current_app.logger.debug(
             f'[ASK-FOR-HELP] action {action_id}: the window could not be read '
             f'for a question', exc_info=True)
-    # B2 (owner 2026-12-01, D2): "owner receives the questions always in
-    # plain words but agents shd propose a way to fix it".  What the agent
-    # itself says is needed: the StatusVerifier's latest verdict in this
-    # window, its message (pending or error: "the missing evidence or user
-    # input") or, on a completed verdict the loop did not accept, its
-    # fallback_action.  Only a verdict from this step's own window, from its
-    # latest dispatch on (the seam window_question reads): after [ADVANCE]
-    # the step before's verdict stays last, and a step that wrote none would
-    # hand its person that step's words (review rv_8e57, F1).  Read once for
-    # both branches: the person on her own turn is told it below, and a
-    # background goal's person through the hand-off.  With no verdict there
-    # the cause is said as before.
-    _said = ''
-    _msgs = list(getattr(_gc, 'messages', None) or []) if _gc is not None else []
-    _at = latest_dispatch_index(_msgs, action_id)
-    if _at is not None:
-        from hartos.reuse_recipe import _reuse_parsed_verdict
-        _verdict = next((v for v in map(_reuse_parsed_verdict, reversed(_msgs[_at:]))
-                         if v is not None), None)
-        if _verdict:
-            _field = ('fallback_action'
-                      if str(_verdict.get('status') or '').strip().lower()
-                      in ('completed', 'success') else 'message')
-            _said = str(_verdict.get(_field) or '').strip()
     if not is_current_request_autonomous():
         # A step the gate already holds keeps its own hold and kind.  The
         # loop-break only flags its step (RECOVERABLE_STALL, a stall an
@@ -5070,11 +5035,32 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
         if _kind == USER_INPUT_GATE_AWAITING_REPLY or _question is not None:
             return held_step_reply(user_prompt, action_id, _flow)
         return _needs_input_reply(action_id,
-                                  helper_fun.strip_authored_tool_prefix(action_text),
-                                  _said)
-    # Only the goal's person's notice carries what the agent says: the reply
-    # below goes to the hive worker, never to a person.
-    _told = f'{reason}. The agent says: {_said}' if _said else reason
+                                  helper_fun.strip_authored_tool_prefix(action_text))
+    # B2 (owner 2026-12-01, D2): "owner receives the questions always in
+    # plain words but agents shd propose a way to fix it".  The goal's person
+    # is told what the agent itself says is needed: the StatusVerifier's
+    # latest verdict in this window, its message (pending or error: "the
+    # missing evidence or user input") or, on a completed verdict the loop
+    # did not accept, its fallback_action.  Only a verdict from this step's
+    # own window, from its latest dispatch on (the seam window_question reads):
+    # after [ADVANCE] the step before's verdict stays last, and a step that
+    # wrote none would hand its person that step's words (review rv_8e57, F1).
+    # With no verdict there the cause is said as before.  Only the person's
+    # notice carries it: the reply below goes to the hive worker, never to a
+    # person.
+    from hartos.reuse_recipe import _reuse_parsed_verdict
+    _told = reason
+    _msgs = list(getattr(_gc, 'messages', None) or []) if _gc is not None else []
+    _at = latest_dispatch_index(_msgs, action_id)
+    _verdict = next((v for v in map(_reuse_parsed_verdict, reversed(_msgs[_at:]))
+                     if v is not None), None) if _at is not None else None
+    if _verdict:
+        _field = ('fallback_action'
+                  if str(_verdict.get('status') or '').strip().lower()
+                  in ('completed', 'success') else 'message')
+        _said = str(_verdict.get(_field) or '').strip()
+        if _said:
+            _told = f'{reason}. The agent says: {_said}'
     _ledger = user_ledgers.get(user_prompt)
     _task = _ledger.tasks.get(f"action_{action_id}") if _ledger else None
     if _task is not None:

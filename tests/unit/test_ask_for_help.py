@@ -472,43 +472,32 @@ def _persons_reply(window, reason='it did not complete after 3 attempts'):
     return ns, reply
 
 
-def test_a_live_users_step_that_could_not_finish_says_what_the_agent_says():
-    """D2 (owner 2026-12-01: "owner receives the questions always in plain
-    words but agents shd propose a way to fix it").  B2 gave the verdict's
-    proposal to a background goal's person only; on her own turn she was
-    told the step "isn't coming together from what I have so far".  Now the
-    StatusVerifier's verdict in the step's window reaches her too, and the
-    ask how the step should work stays."""
+def test_a_live_users_step_keeps_the_plain_line_not_the_verifiers_words():
+    """On her own turn the person reads the build's plain line, never the
+    StatusVerifier's verdict.  Its message is written for the pipeline:
+    rv_4b62 (F1) counted this desktop's verdicts of 12-03..12-04, and 4 of
+    the 39 pending or error messages were plain words, 27 carried tool names
+    or machine words and 15 said "the user".  4b62af71f quoted it to her
+    ("could not be finished. The agent says: ..."); the owner's rule is
+    plain words (D2, 2026-12-01).  A background goal's person still gets
+    the verdict through the hand-off (B2,
+    test_a_hand_off_carries_what_the_verifier_says_is_missing above)."""
     import json
-    verdict = {'status': 'pending', 'action_id': 2,
-               'message': 'The search refused the key: a working search API key is needed'}
+    verdict = {'status': 'error', 'action_id': 2,
+               'message': ("Action failed. The tool 'google_search' returned "
+                           "the action's own description instead of data.")}
     window = [{'content': _DISPATCH_2},
               {'content': 'Searching now.'},
               {'content': json.dumps(verdict)},
               {'content': 'You should continue with the action.'}]
     ns, reply = _persons_reply(window)
+    assert reply == ns['_needs_input_reply'](2, 'Collect the sources'), reply
     assert reply == (
         'I need your input to finish building this agent. Step 2 ("Collect the '
-        'sources") could not be finished. The agent says: The search refused '
-        'the key: a working search API key is needed. Tell me more about how '
-        "this step should work, and I'll continue building from there."), reply
-    assert "isn't coming together" not in reply
-
-
-def test_a_live_users_step_with_no_verdict_of_its_own_says_it_as_before():
-    """Only this step's own verdict is quoted (rv_8e57 F1, the same read as
-    the hand-off's): the step before's proposal is not, and with none the
-    line is today's."""
-    import json
-    before = {'status': 'completed', 'action_id': 1, 'message': 'Step 1 done.',
-              'fallback_action': 'Retry the web search for step 1.'}
-    window = [{'content': 'Execute Action 1: Search the web'},
-              {'content': json.dumps(before)},
-              {'content': _DISPATCH_2},
-              {'content': 'Searching now.'}]
-    ns, reply = _persons_reply(window)
-    assert reply == ns['_needs_input_reply'](2, 'Collect the sources'), reply
-    assert "isn't coming together from what I have so far" in reply
+        "sources\") isn't coming together from what I have so far. Tell me more "
+        "about how this step should work, and I'll continue building from "
+        'there.'), reply
+    assert verdict['message'] not in reply and 'The agent says' not in reply
 
 
 def test_a_node_with_an_expert_hands_the_step_to_it():
