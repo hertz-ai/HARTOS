@@ -110,9 +110,11 @@ def _generate_msg_id() -> str:
 make_msg_id = _generate_msg_id
 
 
-# Words the always-on mic heard that the agent judged were not said to it
-# (integrations.audio.addressee.record_heard).  Kept on record, the whole
-# meeting (owner 2026-11-24/25), but never the person's turn: they have their
+# Words the always-on mic heard that the open mic's judge called not said to
+# the agent, written by its record_heard until the judge was removed (agreed
+# with the owner 2026-11-30 19:34 IST, owner 2026-12-01).  Nothing writes
+# them now; the rows written before stay on record, but never as the
+# person's turn: they have their
 # own role, so no reader takes them for what the person said to the agent,
 # and every reader that feeds an agent or a device (the agent's history tool,
 # pull_since, the unified inbox) skips them with not_heard() unless it asks

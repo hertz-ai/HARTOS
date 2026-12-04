@@ -42,7 +42,7 @@ def vp(monkeypatch):
     voices = {'child': [1.0, 0.0, 0.0], 'parent': [0.0, 1.0, 0.0],
               'child2': [0.97, 0.05, 0.0]}
     monkeypatch.setattr(voiceprint, '_extractor', _FakeExtractor())
-    monkeypatch.setattr(voiceprint, '_read_audio',
+    monkeypatch.setattr(voiceprint, 'read_audio',
                         lambda path: np.full(voiceprint.SAMPLE_RATE, 0.1, dtype='float32')
                         if 'short' not in str(path) else np.zeros(10, dtype='float32'))
     monkeypatch.setattr(voiceprint, '_embed_samples',

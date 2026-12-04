@@ -52,7 +52,7 @@ def make_agent(agent_id, persona='analyst'):
     return R.TrainedAgent(
         agent_id=agent_id, prompt_id=int(prompt_id), flow_id=int(flow_id),
         persona=persona, action='do a thing', recipe=[], status='ready',
-        can_perform_without_user_input='yes', fallback_action='',
+        fallback_action='',
         metadata={}, recipe_file='%s_recipe.json' % agent_id)
 
 

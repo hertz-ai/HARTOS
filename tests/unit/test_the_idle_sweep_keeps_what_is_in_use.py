@@ -147,7 +147,7 @@ def test_a_phonetic_row_in_use_is_not_idle(node, monkeypatch):
 def test_hearing_a_voice_stamps_the_speaker_record(node, monkeypatch):
     from integrations.audio import voiceprint
     monkeypatch.setattr(voiceprint, '_extractor', object())
-    monkeypatch.setattr(voiceprint, '_read_audio',
+    monkeypatch.setattr(voiceprint, 'read_audio',
                         lambda path: np.full(voiceprint.SAMPLE_RATE, 0.1, dtype='float32'))
     monkeypatch.setattr(voiceprint, '_embed_samples', lambda ex, samples: [1.0, 0.0, 0.0])
     voiceprint.forget('person')

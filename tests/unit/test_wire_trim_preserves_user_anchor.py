@@ -9,7 +9,7 @@ thread spec_expert_0, 3 occurrences in llm_outbound.jsonl):
 
 The template's tool branch fires whenever a role='tool' message survives in
 the history, and it then searches backward for a user message to anchor on.
-`_trim_to_budget` left-drops from index 1 with no regard for role, so the
+`ContextFit.trim_to_budget` left-drops from index 1 with no regard for role, so the
 earliest messages — where the user's task instruction lives — go first, and
 the surviving assistant/tool tail is exactly the shape the template refuses.
 The function's own docstring promises to "always keep at least the system
@@ -47,7 +47,7 @@ def _long_conversation():
 def _trim_with_tiny_budget(monkeypatch, messages):
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: 900)
     body = {'model': 'llama', 'messages': messages, 'max_tokens': 64}
-    trimmed, n_dropped, _, _, _, _ = lol._trim_to_budget(body)
+    trimmed, n_dropped, _, _, _, _ = lol.ContextFit.trim_to_budget(body)
     assert n_dropped > 0, 'fixture failed to force any trimming'
     return trimmed['messages']
 
@@ -134,7 +134,7 @@ def test_trim_still_reaches_budget_with_anchor_kept(monkeypatch):
     messages = _long_conversation()
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: 900)
     body = {'model': 'llama', 'messages': messages, 'max_tokens': 64}
-    _, n_dropped, _, _, est_after, budget = lol._trim_to_budget(body)
+    _, n_dropped, _, _, est_after, budget = lol.ContextFit.trim_to_budget(body)
     assert n_dropped > 0
     assert est_after <= budget, (
         'post-trim estimate %d exceeds budget %d' % (est_after, budget))

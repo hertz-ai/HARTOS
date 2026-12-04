@@ -123,8 +123,8 @@ def node_identity(owner_of):
     and an unset variable (a HARTOS node without Nunba) all fall back.  So
     the owner's own vote and their node's agents are ONE identity: the
     owner plus their own machine can never approve alone."""
-    import os
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if owner:
         row = owner_of(owner)
         if row is not None and is_person(row):

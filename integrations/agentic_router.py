@@ -339,144 +339,38 @@ def dispatch_to_agent(agent_id: str, prompt: str,
     ).start()
 
 
-def dispatch_via_chat(agent_id: str, rewritten_prompt: str,
-                      context: Dict) -> Optional[str]:
-    """Reuse the canonical /chat endpoint instead of doing a raw
-    ``llm.invoke``.
-
-    /chat already runs the full agent runtime (autogen / langchain /
-    draft-first routing, persona via
-    ``agent_identity.build_identity_prompt``, dynamic per-agent tools,
-    multi-turn history) that ``flask_integration._handle_message`` has
-    used for 31-channel adapter inbound since 2026-01-31.  Social-
-    platform mention dispatch should use the same runtime — this
-    helper lets it.
-
-    Body shape mirrors what ``flask_integration._handle_message``
-    builds at line 150 so /chat sees the same payload regardless of
-    which caller dispatched.  Missing ``agent_id``/``prompt_id``/recipe
-    is the existing /chat fallback signal that routes to LangChain.
-
-    Transport is HTTP loopback to localhost via ``pooled_post`` — the
-    same connection-pooled transport ``flask_integration`` uses, so we
-    don't open a parallel HTTP client.  In every HARTOS deploy mode
-    (flat / regional / central / Docker / ISO / pip-installed server)
-    the HARTOS Flask app is reachable on its configured backend port,
-    so loopback is universally available.
-
-    Returns the agent reply text on success, or ``None`` on any failure
-    (chat unreachable, non-200, malformed response, missing
-    ``response`` field).  Caller falls back to raw ``llm.invoke`` so
-    agents still respond rather than going silent.
-
-    Public, fail-safe helper (returns None on any error).  Two callers:
-    the agent-MENTION worker below gates its use behind the
-    ``HEVOLVE_FLAG_DISPATCH_VIA_CHAT`` env flag (default off, dormant
-    until production verifies the /chat path for social-platform agent
-    dispatches); the morphable Nunba chat (#115) calls it directly so the
-    Nunba assistant shares the canonical /chat brain — that path is
-    unconditionally fail-safe to its heuristic, so it needs no flag.
-    """
-    try:
-        from core.http_pool import pooled_post
-    except Exception as e:
-        logger.warning("dispatch_via_chat: core.http_pool unavailable (%s)", e)
-        return None
-
-    try:
-        from core.constants import DEFAULT_USER_ID, DEFAULT_PROMPT_ID
-    except Exception:
-        DEFAULT_USER_ID, DEFAULT_PROMPT_ID = 10077, 8888
-
-    try:
-        from core.port_registry import get_port
-        port = get_port('backend')
-    except Exception:
-        port = int(os.environ.get('FLASK_PORT')
-                   or os.environ.get('HEVOLVE_BACKEND_PORT')
-                   or '5000')
-
-    body = {
-        'user_id': context.get('owner_id') or DEFAULT_USER_ID,
-        # /chat early-validation requires prompt_id key to exist —
-        # DEFAULT_PROMPT_ID is the social-platform fallback.  /chat's
-        # own logic resolves the actual recipe / persona for this
-        # dispatch from agent_id (when set) before falling back to the
-        # prompt_id default; this field is just the validation
-        # placeholder.
-        'prompt_id': context.get('prompt_id') or DEFAULT_PROMPT_ID,
-        'prompt': rewritten_prompt,
-        # agent_id is the social-platform agent's User.id — /chat uses
-        # this to load the persona via agent_identity, register tools,
-        # and route to the autogen runtime.  When absent /chat
-        # gracefully falls back to LangChain (per the existing check).
-        'agent_id': agent_id,
-        # Don't auto-create — social agents are pre-registered via
-        # UserService.register_agent at signup / onboarding time.
-        'create_agent': False,
-        # Forward the originating room context so /chat's response
-        # router can fan out to the right surface.
-        'channel_context': dict({
-            'source_kind': context.get('source_kind'),
-            'source_id': context.get('source_id'),
-        }, **(context.get('channel_context') or {})),
-    }
-
-    url = f"http://localhost:{port}/chat"
-    try:
-        resp = pooled_post(url, json=body, timeout=120)
-    except Exception as e:
-        logger.warning(
-            "dispatch_via_chat: pooled_post to %s failed: %s", url, e)
-        return None
-
-    if getattr(resp, 'status_code', 0) != 200:
-        logger.warning(
-            "dispatch_via_chat: /chat returned %s for agent=%s — body=%s",
-            getattr(resp, 'status_code', '?'),
-            agent_id,
-            (getattr(resp, 'text', '') or '')[:200])
-        return None
-
-    try:
-        data = resp.json()
-    except Exception as e:
-        logger.warning(
-            "dispatch_via_chat: response not JSON for agent=%s: %s",
-            agent_id, e)
-        return None
-
-    reply = data.get('response') if isinstance(data, dict) else None
-    if not isinstance(reply, str) or not reply.strip():
-        return None
-    return reply.strip()
-
-
 def _call_turn_reply(agent_id: str, prompt: str, context: Dict) -> Optional[str]:
-    """What the agent answers to words spoken to it in a call, or None (with
-    a warning naming the agent) when it cannot be asked.
+    """What the agent answers to words a person spoke to it in a call or wrote
+    to it in an @mention, or None (with a warning naming the agent) when no
+    turn can be asked for them.
 
-    A call turn is a turn of the agent itself (owner rule: a turn from the
-    phone is agentic, CREATE/REUSE): this node's own /chat with the agent's
-    prompt_id, as the person who spoke, built by the contract every turn
-    sent for a person uses (channels.chat_contract) and sent by the one /chat
-    client (core.chat_client.post_chat).  Only:
+    A call or mention turn is a turn of the agent itself (owner rules: a turn
+    from the phone is agentic, CREATE/REUSE; 12-01: "An @mention of a
+    finished agent runs that agent's own turn as the person who mentioned it
+    along with what they said as input"): this node's own /chat with the
+    agent's prompt_id, as the person (agent_turn_reply).  Only:
+      - as a person here: the turn runs as whoever spoke or wrote, so an
+        author who is no person on this node (an unattributed speaker, a
+        LiveKit session id, an agent) is never minted a token;
       - an agent with a prompt here (its User row keeps '{prompt_id}_{flow_id}'
         or, for one a person built, the bare prompt_id: prompt_id_of) whose
         every flow has its recipe here (is_complete_here) -- /chat then
-        REUSEs it, so words in a call never build or resume building an
-        agent, and never leave the node (Nunba's /chat sends a turn whose
-        prompt is not here to the cloud);
-      - as a person here: the turn runs as whoever spoke, so an author who is
-        no person on this node (an unattributed speaker, a LiveKit session
-        id, an agent) is never minted a token.
-    /chat is asked for text only (media_mode 'text'); the call's bridge
-    speaks the reply into the room, so /chat and Nunba's /chat must not voice
-    it too.  An answer that is a failure notice (chat_turn_answer) is no
-    reply: it is never spoken as the agent's words.
+        REUSEs it, so these words never build or resume building an agent,
+        and never leave the node (Nunba's /chat sends a turn whose prompt is
+        not here to the cloud).
+    A mention of an agent that is not complete here is a turn of this node's
+    own assistant instead (prompt_id None; owner 12-01: "If agent is not
+    available here then it can run the same agent we are speaking to").  A
+    call turn of one is no turn: the call hears the plain model, as before.
+    A mention of an agent hidden from the writer never reaches here
+    (social.mention_service MentionService.parse_and_record dispatches
+    nothing for it).  The reply lands where the words came from
+    (_post_agent_reply), so /chat is asked for text only: a call's bridge
+    speaks it into the room.
     """
     from integrations.google_a2a.dynamic_agent_registry import (
         is_complete_here, prompt_id_of)
+    source_kind = context.get('source_kind')
     speaker = context.get('author_id')
     try:
         from integrations.social.models import User, db_session
@@ -486,24 +380,31 @@ def _call_turn_reply(agent_id: str, prompt: str, context: Dict) -> Optional[str]
             person = (db.query(User.user_type).filter(User.id == speaker).first()
                       if speaker else None)
     except Exception as e:
-        logger.warning("dispatch_to_agent: agent=%s call turn: its rows could "
-                       "not be read (%s)", agent_id, e)
+        logger.warning("dispatch_to_agent: agent=%s %s turn: its rows could "
+                       "not be read (%s)", agent_id, source_kind, e)
+        return None
+    if person is None or person[0] == 'agent':
+        logger.warning("dispatch_to_agent: agent=%s %s turn: the speaker %r is "
+                       "no person on this node; answered by the plain model",
+                       agent_id, source_kind, speaker)
         return None
     prompt_id = prompt_id_of(trained_id)
     if prompt_id is None or not is_complete_here(prompt_id):
+        if source_kind == 'call':
+            logger.warning("dispatch_to_agent: agent=%s (agent_id %r) is not "
+                           "an agent complete on this node; its call turn is "
+                           "answered by the plain model", agent_id, trained_id)
+            return None
         logger.warning("dispatch_to_agent: agent=%s (agent_id %r) is not an "
-                       "agent complete on this node; its call turn is answered "
-                       "by the plain model", agent_id, trained_id)
-        return None
-    if person is None or person[0] == 'agent':
-        logger.warning("dispatch_to_agent: agent=%s call turn: the speaker %r is "
-                       "no person on this node; answered by the plain model",
-                       agent_id, speaker)
-        return None
+                       "agent complete on this node; its %s turn is answered "
+                       "by this node's own assistant",
+                       agent_id, trained_id, source_kind)
+        prompt_id = None
     return agent_turn_reply(
         speaker, prompt_id, prompt,
-        {'source_kind': 'call', 'source_id': context.get('source_id')},
-        f"dispatch_to_agent: agent={agent_id} call turn")
+        dict({'source_kind': source_kind, 'source_id': context.get('source_id')},
+             **(context.get('channel_context') or {})),
+        f"dispatch_to_agent: agent={agent_id} {source_kind} turn")
 
 
 def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
@@ -521,9 +422,13 @@ def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
     (chat_turn_answer) is no reply: it is never passed off as the agent's
     words.  The caller has checked that the agent is complete here
     (is_complete_here, so /chat REUSEs it) and whom the turn runs as.
-    Shared by a call turn (_call_turn_reply) and an agent asking another
-    (ask_agent_tool).  ``request_id``, when given, is the turn's id (a
-    background turn's daemon id, so it stays background); else
+    ``prompt_id`` None names no agent: this node's own assistant answers
+    (HARTOS's /chat runs a turn with no prompt_id as its casual companion
+    session; Nunba's resolves it to its default agent).
+    Shared by a call or mention turn (_call_turn_reply), an agent asking
+    another (ask_agent_tool) and the morphable Nunba chat
+    (social.morphable_agent).  ``request_id``, when given, is the turn's id
+    (a background turn's daemon id, so it stays background); else
     chat_turn_request mints a person's."""
     from core.chat_client import post_chat
     from core.port_registry import get_local_backend_url
@@ -561,21 +466,20 @@ _waiting_lock = threading.Lock()
 
 def _agents_a_person_may_ask(person_id: str, asker_id: str) -> List[tuple]:
     """``[(prompt_id, name)]`` of the agents on this node that ``person_id``'s
-    agent ``asker_id`` may ask, newest record first: the person's own
-    (core.prompt_files.agent_account) and every agent its creator did not
-    make private (core.prompt_files.record_made_private, the one private
-    rule, read from the record already in hand), never the asking agent
-    itself.  Read from the folder recipes are saved to and /chat reads
+    agent ``asker_id`` may ask, newest record first: every agent not hidden
+    from the person (core.prompt_files.hidden_from, the one private rule,
+    read from the record already in hand: the person's own and every agent
+    its creator did not make private), never the asking agent itself.  Read
+    from the folder recipes are saved to and /chat reads
     (core.platform_paths.get_recipe_prompts_dir)."""
     from core.platform_paths import get_recipe_prompts_dir
-    from core.prompt_files import (
-        agent_account, local_agent_prompts, record_made_private)
+    from core.prompt_files import hidden_from, local_agent_prompts
     folder = get_recipe_prompts_dir()
     found = []
     for pid, record in local_agent_prompts(folder):
         if pid == asker_id:
             continue
-        if agent_account(record) != person_id and record_made_private(record):
+        if hidden_from(record, person_id):
             continue
         try:
             changed = os.path.getmtime(os.path.join(folder, f'{pid}.json'))
@@ -695,44 +599,26 @@ def _dispatch_to_agent_worker(agent_id: str, prompt: str, context: Dict):
     # _call_turn_reply.  Every other source takes one of two paths, gated
     # by HEVOLVE_FLAG_DISPATCH_VIA_CHAT:
     #
-    #   ON (target state) — delegate to the canonical /chat HTTP
-    #     endpoint flask_integration._handle_message has used for
-    #     31-channel adapter inbound since 2026-01-31.  /chat brings:
-    #       - autogen / langchain / draft-first routing (chooses the
-    #         right runtime per request, with the existing
-    #         "no agent_id/prompt_id/recipe → langchain" fallback)
-    #       - per-agent persona via build_identity_prompt(agent_config)
-    #       - dynamic tool registration per agent
-    #       - multi-turn conversation history
-    #     This is the unification the social-platform dispatch was
-    #     missing — without it, social agents make raw single-shot
-    #     llm.invoke calls and have NO tools / persona / history.
+    #   ON (Nunba turns it on for the desktop) — the same /chat turn a call
+    #     turn is: the mentioned agent's own, as the person who wrote
+    #     (_call_turn_reply), or this node's own assistant when that agent
+    #     cannot run here.  /chat brings the agent's recipe (REUSE), its
+    #     persona, its tools and the person's history.
     #
-    #   OFF (default — preserves existing behavior) — raw `llm.invoke`
-    #     via safe_hartos_attr('get_llm').  Same code path social
-    #     agents have used since the 2026-05-04 Phase-7+8+9 mega-commit.
-    #     Flag stays off until the /chat path is validated for social-
-    #     platform dispatches; flipping the flag is the rollout switch.
+    #   OFF (default on standalone and central nodes) — raw `llm.invoke`
+    #     via safe_hartos_attr('get_llm'), the path social agents have used
+    #     since the 2026-05-04 Phase-7+8+9 commit.
     #
-    # On flag-on `dispatch_via_chat` returning None (chat endpoint
-    # unreachable, non-200, malformed response), we fall back to raw
-    # llm.invoke so agents still respond rather than going silent.
+    # When /chat gives no reply (_call_turn_reply returns None and says
+    # why), the plain model below answers, so the person is not met with
+    # silence.
     reply_text: Optional[str] = None
     use_chat = (
         os.environ.get('HEVOLVE_FLAG_DISPATCH_VIA_CHAT', '').strip().lower()
         in ('1', 'true', 'yes', 'on')
     )
-    if (context or {}).get('source_kind') == 'call':
-        # A call turn is always the agent's own: _call_turn_reply.  When it
-        # cannot be asked (it says why) the plain model below answers, so the
-        # person in the call is not met with silence.
+    if (context or {}).get('source_kind') == 'call' or use_chat:
         reply_text = _call_turn_reply(agent_id, rewritten, context or {})
-    elif use_chat:
-        reply_text = dispatch_via_chat(agent_id, rewritten, context)
-        if reply_text is None:
-            logger.info(
-                "dispatch_to_agent: /chat path failed; falling back to "
-                "raw LLM for agent=%s", agent_id)
 
     if not reply_text:
         try:

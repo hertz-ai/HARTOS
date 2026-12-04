@@ -82,6 +82,9 @@ def chat(monkeypatch, tmp_path):
         {'name': n, 'description': f'the {n.lower()}'} for n in PERSONAS], 'flows': []}),
         encoding='utf-8')
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
+    cl._agent_config_cache.pop(str(P), None)
     monkeypatch.setattr(rr, 'get_coding_workspace_dir', lambda: str(tmp_path))
     monkeypatch.setattr(sh, '_get_persistent_history', lambda user_id: _History())
     asks = Asks()
