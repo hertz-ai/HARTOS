@@ -1020,6 +1020,26 @@ def test_an_agent_reply_is_read_beside_the_childs_attempt_each_labelled(env, mon
         datetime.fromisoformat(row['at'])
 
 
+def test_the_persons_words_the_chat_route_keeps_as_user_are_the_persons(env, monkeypatch):
+    """The chat route keeps the person's words under speaker 'user'
+    (hart_intelligence_entry, register_conversation('user', ...)), the group
+    chat's sink under 'User': both are the person.  RED on 2a2d8173e
+    (labelled 'agent'; rv_2a2d N1)."""
+    import core.platform_paths as platform_paths
+    from integrations.channels.memory.memory_graph import MemoryGraph
+    a_joined_parent(env)
+    _the_graphs(env, monkeypatch)
+    graph = MemoryGraph(db_path=platform_paths.get_memory_graph_dir(KEY), user_id=CHILD)
+    try:
+        graph.register_conversation('user', 'ball ball, i got the ball', KEY)
+    finally:
+        graph.close()
+    ask(env, PARENT, 'Child')
+    rows = [json.loads(line) for line in _notes_block(env).splitlines()
+            if 'i got the ball' in line]
+    assert rows and rows[0].get('person') == 'ball ball, i got the ball', rows
+
+
 def test_the_ask_writes_nothing_to_the_childs_graph(env, monkeypatch):
     """Read only: the graph file and its rows are as they were (no access
     count, no new row).  Guard: passes on HEAD, which never opened it."""

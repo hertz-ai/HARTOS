@@ -565,7 +565,7 @@ def _role_talk(user_prompt: str, room: int) -> str:
                 break
             said, _withheld = redact_secret_leaves(
                 {'at': datetime.fromtimestamp(node.created_at).isoformat(timespec='seconds'),
-                 'person' if node.source_agent == 'User' else 'agent': node.content},
+                 'person' if str(node.source_agent).lower() == 'user' else 'agent': node.content},
                 credentials=True)
             line = json.dumps(said, ensure_ascii=False, default=str)
             room -= 1 + len(line)
