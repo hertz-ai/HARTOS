@@ -3345,6 +3345,23 @@ class ContextFit:
         return (new_body, n_dropped, n_truncated_chars,
                 est_before, _est_after, budget)
 
+    @staticmethod
+    def fit_for_url(url, body: dict) -> dict:
+        """``body`` fitted to the served window (trim_to_budget) when ``url``
+        is the node's own llama-server by the rule the httpx and urllib hooks
+        trim by (_is_target_request); otherwise ``body`` itself, unchanged.
+
+        For a caller that posts outside httpx, so no hook fits its body: the
+        LangChain wrappers' requests path (hart_intelligence_entry
+        _pooled_post_with_refusal_check).  It fitted every body, so a call
+        to a hosted GPT_API was cut to the local slot, a window that is not
+        the hosted model's (D6 round 2, W10).  A URL urlsplit cannot parse
+        raises its ValueError."""
+        from urllib.parse import urlsplit
+        if not _is_target_request(urlsplit(str(url or '')), 'POST'):
+            return body
+        return ContextFit.trim_to_budget(body)[0]
+
 
 def _apply_trim_to_request(httpx_module, request, body: dict) -> tuple:
     """Trim ``body`` if over budget and mutate ``request`` so the wire

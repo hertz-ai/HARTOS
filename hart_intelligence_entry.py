@@ -6578,9 +6578,12 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     # fit — so no second trim implementation and no budget drift.  Best-effort:
     # never block a chat turn on the optimisation; an untrimmed oversized body
     # still fails loudly at llama-server exactly as it did before this line.
+    # Only a body bound for the node's own llama-server is fitted, by the
+    # hooks' own target rule (ContextFit.fit_for_url): a hosted GPT_API is
+    # not served from this slot, and the hooks never cut its calls either.
     try:
         from core.llm_outbound_logger import ContextFit
-        body = ContextFit.trim_to_budget(body)[0]
+        body = ContextFit.fit_for_url(api_url, body)
     except Exception:
         logging.getLogger(__name__).debug(
             "_pooled_post_with_refusal_check: wire-trim skipped", exc_info=True)
