@@ -42,9 +42,13 @@ MODULE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     'hartos', 'reuse_recipe.py')
 
-# Verbatim from the live 12:55:21 log line.
-NUDGE = ('You should complete this task independently. Feel free to make '
-         'reasonable assumptions where necessary')
+# The nudge as it reads now.  The live 12:55:21 text above was "You should
+# complete this task independently. Feel free to make reasonable assumptions
+# where necessary"; owner 2026-12-02 (D3) replaced it, because "make
+# reasonable assumptions" invented the parents' names on 12 Nov.
+NUDGE = ('Do this step on your own with what you already know: what is saved in '
+         'memory and what the earlier steps found. If it needs something only the '
+         'person can tell you, ask them; never make it up.')
 
 
 def _src():

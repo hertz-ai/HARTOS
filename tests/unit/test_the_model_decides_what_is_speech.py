@@ -13,7 +13,12 @@ live, 31 of 34 such utterances kept nothing.  Text that survived was dropped
 once more after the decode when the VAD had heard nothing.
 
 What stays is the model's own filter with the library's defaults
-(no_speech 0.6, avg_logprob -1.0).
+(no_speech 0.6, avg_logprob -1.0), applied inside the model: it drops a
+segment only when both fail.  The detector's code went on 2026-12-01
+(owner: "remove all junk filters we agreed to remove"), so nothing here
+patches it any more: there is nothing left to ask.  Our copy of that line
+went on 2026-12-02: it dropped a segment when EITHER failed, so it lost
+words the model kept (build #20: "Mama" at no_speech 0.75, logprob -0.3).
 """
 import json
 import os
@@ -46,12 +51,9 @@ class TheDecodeRefusesNothing(unittest.TestCase):
 
     def _decode(self, segments, **call):
         model = _Model(segments)
-        # A VAD that hears no speech: it must change nothing.
         with mock.patch.object(wt, '_decode_on_faster_whisper',
                                lambda size, decode: decode(model)), \
-                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'), \
-                mock.patch.object(wt, '_speech_in', lambda path: (object(), 0.0)), \
-                mock.patch.object(wt, '_fits_one_decode_window', lambda audio: True):
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
             raw = wt._faster_whisper_transcribe('clip.wav', **call)
         return model, json.loads(raw)
 
@@ -64,6 +66,26 @@ class TheDecodeRefusesNothing(unittest.TestCase):
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertNotIn('max_new_tokens', model.calls[0][1])
 
+    def test_the_model_is_handed_the_clip_itself(self):
+        # Not audio a detector decoded and cut first.
+        model, _ = self._decode([_segment(' hello', 0.05)])
+        self.assertEqual(model.calls[0][0], 'clip.wav')
+
+    def test_no_language_is_pinned(self):
+        # Owner 2026-11-27: "multilanguage lang agnostic".  Moved here from
+        # test_stt_decodes_only_speech_and_is_bounded.py when its VAD and
+        # token-bound tests went with that code (2026-12-01).
+        model, _ = self._decode([_segment(' hello', 0.05)])
+        kw = model.calls[0][1]
+        self.assertNotIn('language', kw)
+        self.assertIs(kw['multilingual'], True)
+
+    def test_a_language_the_caller_names_is_kept(self):
+        model, _ = self._decode([_segment(' vanakkam', 0.05)], language='ta')
+        kw = model.calls[0][1]
+        self.assertEqual(kw['language'], 'ta')
+        self.assertNotIn('multilingual', kw)
+
     def test_an_interim_window_is_decoded_whatever_a_detector_says(self):
         model, out = self._decode([_segment(' ball', 0.2)], closed=False)
         self.assertEqual(len(model.calls), 1, 'the window was refused before the model')
@@ -74,14 +96,22 @@ class TheDecodeRefusesNothing(unittest.TestCase):
         _, out = self._decode([_segment(' water', 0.5)], closed='pause')
         self.assertEqual(out['text'], 'water')
 
-    def test_the_models_own_filter_still_drops_what_it_calls_no_speech(self):
-        _, out = self._decode([_segment(' Thank you.', 0.9, avg_logprob=-1.4)])
-        self.assertEqual(out['text'], '')
+    def test_the_models_own_line_is_its_defaults_and_what_it_returns_is_kept(self):
+        # The model drops a segment at its own defaults (no thresholds are
+        # handed to it), so a segment it returned is one it kept: nothing of
+        # ours drops it again, whatever its no-speech score.
+        model, out = self._decode([_segment(' Mama', 0.75)])
+        kw = model.calls[0][1]
+        self.assertNotIn('no_speech_threshold', kw)
+        self.assertNotIn('log_prob_threshold', kw)
+        self.assertEqual(out['text'], 'Mama')
 
 
 class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
     # Review rv_36c0 F5: the quiet after the words was timed from the last
-    # segment with text, including one the model's own filter dropped.
+    # segment with text, including one our filter dropped.  That filter is
+    # gone (12-02): every segment the model returns is kept, so the quiet is
+    # timed from the last one, as the text keeps it.
 
     def _quiet(self, segments, duration):
         model = _Model(segments)
@@ -97,11 +127,11 @@ class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
         seg.words = [types.SimpleNamespace(end=end)]
         return seg
 
-    def test_a_dropped_segment_after_the_words_does_not_shorten_the_quiet(self):
+    def test_the_quiet_is_timed_from_the_last_word_the_text_keeps(self):
         out = self._quiet([self._seg(' hello', 1.0, 0.1),
-                           self._seg(' Thank you.', 5.5, 0.9, avg_logprob=-1.4)], 6.0)
-        self.assertEqual(out['text'], 'hello')
-        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 5.0)
+                           self._seg(' Thank you.', 5.5, 0.9)], 6.0)
+        self.assertEqual(out['text'], 'hello Thank you.')
+        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 0.5)
 
     def test_a_kept_last_word_is_what_the_quiet_is_timed_from(self):
         out = self._quiet([self._seg(' hello', 1.0, 0.1), self._seg(' there', 5.5, 0.1)], 6.0)
@@ -112,8 +142,7 @@ class NothingDropsTheTextAfterTheDecode(unittest.TestCase):
 
     def test_text_is_kept_when_a_detector_heard_no_speech_in_the_audio(self):
         raw = json.dumps({'text': 'hello can you hear me', 'language': 'en'})
-        with mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: raw), \
-                mock.patch.object(wt, '_no_speech_in', lambda path: True):
+        with mock.patch.object(wt, '_run_engine_chain', lambda *a, **k: raw):
             out = json.loads(wt._transcribe_impl('clip.wav'))
         self.assertEqual(out['text'], 'hello can you hear me')
 

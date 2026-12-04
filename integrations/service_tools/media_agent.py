@@ -105,7 +105,29 @@ def _degraded_reason(model_type: str, what: str) -> str:
 # Auto-start helpers
 # ═══════════════════════════════════════════════════════════════
 
-def _start_tool(tool_name: str) -> dict:
+#: How long a sung part waits for AceStep's start (#30).  A sung part is spoken on Nunba's TTS
+#: thread, and a cold start takes minutes (180 s port + 600 s first load), against ~1.5 s for a
+#: spoken reply: past this, the start goes on in the background and the words are spoken now, so
+#: the next sung part sings.  Sized to a REFUSAL (not enough memory, nothing downloaded), which
+#: answers at once; a real start always takes far longer, so a bigger budget would only hold the
+#: reply (review ad12b914).
+SING_START_WAIT_S = 1.0
+
+
+def _log_late_start(tool_name: str, future) -> None:
+    """The outcome of a start a caller stopped waiting for: a refusal or a crash is said, once
+    per caller that stopped waiting, in the same line a caller that waited would have logged
+    (the face's background start logs its outcome the same way)."""
+    try:
+        result = future.result() or {}
+    except Exception as e:
+        logger.warning(f"Auto-start failed for {tool_name}: {e}")
+        return
+    if not result.get('running') and result.get('error'):
+        logger.warning(f"Auto-start of {tool_name} refused: {result['error']}")
+
+
+def _start_tool(tool_name: str, wait_s: float = None) -> dict:
     """Start a tool if it is not running, and keep the runtime's reason when
     it could not.
 
@@ -114,13 +136,29 @@ def _start_tool(tool_name: str) -> dict:
     on the card -- and _ensure_tool_running folded that into a bare False, so
     a caller could only say "not running".  Same shape as the runtime's own
     answer: 'running', plus 'error' when it is not.
+
+    Every caller goes through the runtime's per-tool setup (setup_tool_async), so
+    a start already running -- one a sung part left going, or the setup route's --
+    is joined, never raced by a second sidecar (review ad12b914; the face's
+    two-server race, rv_36c0).  ``wait_s``: wait at most this long; past it the
+    answer is "still starting", the start goes on, and its outcome is logged when
+    it ends (_log_late_start).  None waits for it, as every caller but a sung
+    part does.
     """
     try:
+        from concurrent.futures import TimeoutError as _Timeout
+
         from integrations.service_tools.runtime_manager import runtime_tool_manager
         status = runtime_tool_manager.get_tool_status(tool_name)
         if status.get('running'):
             return {'running': True}
-        result = runtime_tool_manager.setup_tool(tool_name) or {}
+        future = runtime_tool_manager.setup_tool_async(tool_name)
+        try:
+            result = future.result(timeout=wait_s) or {}
+        except _Timeout:
+            logger.info(f"{tool_name} is still starting after {wait_s:g} s; its start goes on")
+            future.add_done_callback(lambda f, name=tool_name: _log_late_start(name, f))
+            return {'running': False, 'error': 'still starting'}
         if not result.get('running') and result.get('error'):
             # never silent: this is the line an operator greps for
             logger.warning(f"Auto-start of {tool_name} refused: {result['error']}")
@@ -696,14 +734,21 @@ def _generate_audio_music(context: str, input_text: str,
     # download ~10 GB without asking; the owner's ruling (2026-09-23) is
     # ask once, then set up -- so this answer is ABSENT, which is what
     # routes the agent to the consent card (capability_setup).
-    if not _node_has_any('audio_gen'):
+    # A model that can MAKE MUSIC (music_gen: only AceStep), not any audio_gen
+    # row: DiffRhythm alone on the disk would otherwise start AceStep, whose
+    # first start fetches ~8.5 GB unasked (review ad12b914 F5).
+    if not _node_has_any('audio_gen', 'music_gen'):
+        logger.info("audio_music not made: AceStep not downloaded on this node")
         return {'status': 'error',
                 'error': 'AceStep not available on this node (not downloaded)',
                 'output_modality': 'audio_music'}
-    started = _start_tool('acestep')
+    # A sung part waits only SING_START_WAIT_S for a cold start; every other
+    # music caller waits for it as before.
+    started = _start_tool('acestep', wait_s=SING_START_WAIT_S if lyrics else None)
     if not started.get('running'):
         why = str(started.get('error') or 'auto-start failed')
-        if _node_has_any('audio_gen'):
+        logger.info(f"audio_music not made: AceStep not running ({why})")
+        if _node_has_any('audio_gen', 'music_gen'):
             # Installed and will not fit this instant.  Worded so that
             # classify_error reads UNREACHABLE, never ABSENT: offering to
             # install what is on the disk is its own defect.

@@ -50,6 +50,8 @@ def _prompt(tmp_path, personas=PERSONAS, flows=FLOWS):
     prompt = tmp_path / f'{P}.json'
     prompt.write_text(json.dumps({'personas': [{'name': n} for n in personas], 'flows': flows}),
                       encoding='utf-8')
+    import core.cache_loaders as cl     # agent_personas reads this file, not a cached copy
+    cl._agent_config_cache.pop(str(P), None)
     return prompt
 
 
@@ -63,6 +65,8 @@ def rr(monkeypatch, tmp_path):
         monkeypatch.setattr(rr, name, {}, raising=False)
     prompt = _prompt(tmp_path)
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
     with Flask('reuse-flow-test').app_context():
         yield rr
 

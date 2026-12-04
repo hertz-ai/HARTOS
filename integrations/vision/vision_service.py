@@ -345,7 +345,8 @@ class VisionService:
         if central_lacks('screen_capture'):
             logger.info("Screen capture idle: central has no screen")
             return
-        if not os.environ.get('HEVOLVE_OWNER_USER_ID'):
+        from integrations.agent_engine.capability_setup import setup_owner
+        if not setup_owner():
             logger.info("Screen capture idle: no HEVOLVE_OWNER_USER_ID "
                         "identity to consent-ask or file frames under")
             return
@@ -367,7 +368,8 @@ class VisionService:
             # sign-out, and a captured value kept asking the boot-time guest
             # (no subscriber) after the real user signed in.  The owner who
             # consents this tick is the one its frame is filed under.
-            owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+            from integrations.agent_engine.capability_setup import setup_owner
+            owner = setup_owner()
             state['owner'] = owner
             if not owner:
                 return False
@@ -505,6 +507,30 @@ class VisionService:
             self._evaluate_visual_triggers(user_id, desc, 'screen')
             self._frames_described += 1
         return desc
+
+    def ask_frame(self, frame_bytes: bytes, prompt: str) -> Optional[str]:
+        """One question about one frame, put to the vision model this service
+        runs: its backend's rate_frame (temperature 0, thinking off, a short
+        answer; it never starts a model server, so a model that is not up
+        answers None).  The answer as the model wrote it, or None when no
+        backend runs here or it gave none.
+
+        For a caller's own question about a frame it already holds (owner
+        11-24: ask the vision service "a different question"; C11, identity
+        design 12-03: the first voice bound by sight).  Nothing is captioned,
+        stored, posted, sent to the visual triggers or kept as anyone's turn,
+        and the frame is not kept.  Never raises."""
+        backend = self._vision_backend
+        if backend is None:
+            return None
+        try:
+            answer = backend.rate_frame(frame_bytes, prompt)
+        except Exception:
+            logger.warning('A question about one frame was not answered', exc_info=True)
+            return None
+        logger.info('Vision: one frame asked of %s: %s', getattr(backend, 'name', backend),
+                    'answered' if answer else 'no answer')
+        return answer
 
     def register_visual_trigger(
         self,
@@ -695,29 +721,6 @@ class VisionService:
             self._trigger_manager.evaluate(trigger_type, event_data)
         except Exception as e:
             logger.debug(f"Visual trigger evaluation error: {e}")
-
-    # ─── Face Signature Enrollment ───
-
-    def _enroll_face_signature(self, user_id: str, frame_bytes: bytes):
-        """Dispatch face enrollment to HevolveAI via WorldModelBridge.
-
-        Piggybacks on existing frame processing. Zero extra I/O.
-        Enrolls up to 5 face samples per user, then stops.
-        All ML (embedding extraction, matching) runs in HevolveAI.
-        """
-        try:
-            from core.resonance_profile import get_or_create_profile
-            profile = get_or_create_profile(user_id)
-            if profile.face_enrollment_count >= 5:
-                return  # Already enrolled enough samples
-            from core.resonance_identifier import ResonanceIdentifier
-            identifier = ResonanceIdentifier()
-            if identifier.enroll_face(user_id, frame_bytes):
-                logger.debug(f"Face enrollment dispatched to HevolveAI for user {user_id}")
-        except ImportError:
-            pass
-        except Exception as e:
-            logger.debug(f"Face enrollment skipped: {e}")
 
     # ─── Sidecar Management ───
 
@@ -1022,8 +1025,6 @@ class VisionService:
                         f"skipped={self._frames_skipped}"
                     )
                     if frame_bytes:
-                        # Piggyback face signature enrollment (zero extra I/O)
-                        self._enroll_face_signature(user_id, frame_bytes)
                         if self._should_describe(user_id, frame_bytes, 'camera'):
                             _t0 = time.monotonic()
                             desc = self._describe_frame(user_id, frame_bytes)
@@ -1188,11 +1189,14 @@ class VisionService:
             bridge = get_world_model_bridge()
             model_id = self._vision_backend.name if self._vision_backend else 'minicpm-v2'
 
-            # 1. Text description (existing path)
+            # 1. Text description (existing path).  The prompt is the app's
+            # own words, so it is never taken in as the person's utterance
+            # (F-cam 12-03; the caption is still recorded).
             bridge.record_interaction(
                 user_id=user_id, prompt_id=f'vision_{channel}',
                 prompt=f'[{channel}] describe what you see',
-                response=description, model_id=model_id)
+                response=description, model_id=model_id,
+                ingest_user_utterance=False)
 
             # 2. Raw frame for visual encoding + autoregressive learning
             # Only when frame bytes available and scene changed (caller already filtered)

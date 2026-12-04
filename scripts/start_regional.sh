@@ -55,7 +55,6 @@ export HEVOLVE_AGENT_ENGINE_ENABLED=true
 # vision path here, not a third-party egress.  (Flat/desktop tier
 # leaves this unset so user images never silently leave the device.)
 export HEVOLVE_VISION_CLOUD_FALLBACK=true
-# Diarization: auto-started as sidecar. Set URL only to override with external service.
 # export HEVOLVE_DIARIZATION_URL="ws://external-host:8004"
 
 echo "[MODE]   HEVOLVE_NODE_TIER=regional"

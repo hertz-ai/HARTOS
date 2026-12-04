@@ -141,11 +141,6 @@ class TestReauthoringKeepsTheGoal(unittest.TestCase):
         out = self.merge([dict(_SAVED_ACTION_3)], [dict(_RELEARNED_ACTION_3)])
         self.assertEqual(out[0]['persona'], 'Executor')
 
-    def test_autonomy_flag_still_preserved(self):
-        """Regression guard: 'no' in 47 of 47 files cost 99 rounds live."""
-        out = self.merge([dict(_SAVED_ACTION_3)], [dict(_RELEARNED_ACTION_3)])
-        self.assertEqual(out[0]['can_perform_without_user_input'], 'yes')
-
     def test_an_orphan_relearning_adds_no_action(self):
         """No flow action carries id 99, so there is no goal to refine: the
         file is an orphan and is dropped.  A re-learning never creates an

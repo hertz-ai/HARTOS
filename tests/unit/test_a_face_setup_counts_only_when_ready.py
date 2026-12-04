@@ -141,12 +141,13 @@ def test_every_setup_is_confirmed_even_without_an_avatar(monkeypatch):
     ran = []
     monkeypatch.setattr(af, '_warm_when_ready', lambda rtm, port, aid: ran.append((port, aid)))
     fut = concurrent.futures.Future()
+    monkeypatch.setattr(af, '_begin_load', lambda: fut)  # the orchestrator's load (F-D3-1)
 
     class _R:
-        def setup_tool_async(self, tool):
-            return fut
+        def get_tool_port(self, tool):  # where the loaded row's server listens
+            return 5123
     af._start_setup(_R(), 'req1')  # no avatar
-    fut.set_result({'port': 5123})
+    fut.set_result(object())  # the row, loaded
     for t in started:
         t.join(timeout=5)
     assert ran == [(5123, None)]

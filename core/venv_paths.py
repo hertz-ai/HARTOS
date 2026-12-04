@@ -154,8 +154,8 @@ def venv_creator_python() -> Optional[str]:
     On the frozen build ``sys.executable`` is the app binary, not Python;
     the interpreter is the bundled ``python-embed`` beside it
     (``python_embed_dir``).  Running from source, it is ``sys.executable``.
-    Every worker spawn asks this (gpu_worker, hevolveai_supervisor,
-    diarization_service), so one answer decides which python runs a worker.
+    Every worker spawn asks this (gpu_worker, hevolveai_supervisor), so one
+    answer decides which python runs a worker.
     """
     if getattr(sys, "frozen", False):
         embed = python_embed_dir()

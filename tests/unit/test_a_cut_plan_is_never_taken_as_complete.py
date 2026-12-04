@@ -6,7 +6,7 @@ flows, 51 actions):
   * The plan writer's llm_config (hartos/gather_agentdetails.py,
     create_agents_for_user) sets no max_tokens: it keeps only
     get_llm_config()['config_list'] and drops the 1500 beside it, and
-    core/llm_outbound_logger._trim_to_budget then pins every body that
+    core/llm_outbound_logger.ContextFit.trim_to_budget then pins every body that
     names none to 2048.
   * The writer's plan for that spec needs about 2,150 to 2,300 tokens, so the
     reply is cut at 2048 with finish_reason 'length'.

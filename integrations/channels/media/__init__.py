@@ -3,7 +3,6 @@ Media Processing Module for Multi-Channel Messaging.
 
 Provides unified media handling for:
 - Vision/Image analysis (vision.py)
-- Audio transcription (audio.py)
 - Text-to-Speech synthesis (tts.py)
 - Image generation (image_gen.py)
 - Link processing (links.py)
@@ -19,16 +18,6 @@ from .vision import (
     DetectedObject,
     BoundingBox,
     OCRResult,
-)
-
-# Audio Processing (Speech-to-Text)
-from .audio import (
-    AudioProvider,
-    AudioProcessor,
-    TranscriptionResult,
-    TranscriptionSegment,
-    TranscriptionWord,
-    LanguageDetection,
 )
 
 # Text-to-Speech
@@ -89,13 +78,6 @@ __all__ = [
     "DetectedObject",
     "BoundingBox",
     "OCRResult",
-    # Audio (STT)
-    "AudioProvider",
-    "AudioProcessor",
-    "TranscriptionResult",
-    "TranscriptionSegment",
-    "TranscriptionWord",
-    "LanguageDetection",
     # TTS
     "TTSProvider",
     "TTSEngine",

@@ -25,6 +25,9 @@ from .memory_store import MemoryStore, MemoryItem, SearchResult
 
 logger = logging.getLogger(__name__)
 
+#: The file a graph keeps in its folder (a MemoryGraph's db_path).
+GRAPH_DB_FILE = "memory_graph.db"
+
 
 @dataclass
 class MemoryNode:
@@ -108,7 +111,7 @@ class MemoryGraph:
 
         # Ensure directory exists
         Path(db_path).mkdir(parents=True, exist_ok=True)
-        db_file = str(Path(db_path) / "memory_graph.db")
+        db_file = str(Path(db_path) / GRAPH_DB_FILE)
 
         self._store = MemoryStore(
             db_path=db_file,
@@ -570,3 +573,17 @@ class MemoryGraph:
     def close(self):
         """Close the underlying MemoryStore connection."""
         self._store.close()
+
+
+def newest_memories(db_path: str, memory_type: str):
+    """The memories of ``memory_type`` in the graph kept in folder
+    ``db_path`` (a MemoryGraph's db_path), newest first, read only
+    (MemoryStore.newest_of_source): no MemoryGraph is built, so no folder,
+    file or table is made for a person who has none, and no access is
+    counted.  Nothing when the folder holds no graph; raises sqlite3.Error
+    when its file cannot be read."""
+    db_file = Path(db_path) / GRAPH_DB_FILE
+    if not db_file.is_file():
+        return
+    for item in MemoryStore.newest_of_source(db_file, memory_type):
+        yield MemoryNode.from_memory_item(item)
