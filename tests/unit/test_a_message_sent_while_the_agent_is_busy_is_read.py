@@ -346,15 +346,12 @@ def test_an_open_mic_final_to_a_free_conversation_runs_as_its_turn(hie, seam):
 
 
 def test_no_open_mic_judge_is_left():
-    """The judge and its second look are gone; the readers it used stay for
-    the speaker-turns hint (speaker_turns_live.md S5, hartos-91's review)."""
+    """The judge and its second look are gone.  The module that held the
+    judge (integrations.audio.addressee) is deleted with the readers it
+    left, which nothing read (D8)."""
     import hart_intelligence_entry as hie_module
-    from integrations.audio import addressee
-    for name in ('decide_open_mic_turn', 'patient_judge', 'record_heard'):
-        assert not hasattr(addressee, name), f'addressee.{name} is still there'
     for name in ('_judge_heard_words_again', '_kept_final_is_for_the_agent', '_REJUDGING'):
         assert not hasattr(hie_module, name), f'hart_intelligence_entry.{name} is still there'
-    assert callable(getattr(addressee, 'open_question', None))
 
 
 def test_a_daemon_turn_is_held_while_a_persons_turn_runs(hie, seam):
@@ -843,7 +840,6 @@ def test_words_under_an_open_question_are_the_persons_turn_with_no_judge(hie, se
     seam.release.set()
     rows, recording = _heard_rows()
     with recording, \
-            patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
             patch('core.llm_json.ask_model_json',
                   side_effect=AssertionError('a model judged the final')):
         status, reply = _ask(hie, _body('ご視聴ありがとうございました',
@@ -864,9 +860,8 @@ def test_a_kept_final_under_an_open_question_is_read_with_the_typed_ones(hie):
             {'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x'},
              'request_id': 'msg_1795671200013_vvvvvv', 'words': 'ball',
              'headers': {}, 'remote_addr': '127.0.0.1'}]
-    with patch('integrations.audio.addressee.open_question', return_value='Say ball'), \
-            patch('core.llm_json.ask_model_json',
-                  side_effect=AssertionError('a model judged the final')), \
+    with patch('core.llm_json.ask_model_json',
+               side_effect=AssertionError('a model judged the final')), \
             patch.object(hie, '_replay_chat',
                          side_effect=lambda body, *_a: replayed.append(body)
                          or (200, {'response': 'Great, ball!'})), \

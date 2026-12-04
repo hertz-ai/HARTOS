@@ -37,7 +37,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from integrations.audio import addressee, speaker_turns, voiceprint  # noqa: E402
+from integrations.audio import speaker_turns, voiceprint  # noqa: E402
 from integrations.service_tools import phonetic_tool  # noqa: E402
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
@@ -85,9 +85,6 @@ def _mic(test, messages, rows=(), question=None, labels=None, said=None, phones=
             mock.patch.object(speaker_turns, 'diarize', lambda pcm: None, create=True), \
             mock.patch.object(wt, '_stt_call', _worker(requests, said)), \
             mock.patch.object(wt, '_maybe_ingest_audio_sensor', lambda *a: None), \
-            mock.patch.object(addressee, '_recent_turns', lambda user_id, prompt_id: list(rows)), \
-            mock.patch.object(addressee, 'open_question', lambda user_id, prompt_id: question), \
-            mock.patch.object(addressee, '_agent_name', lambda prompt_id: 'Buddy'), \
             mock.patch.object(voiceprint, 'ready', lambda: False), \
             mock.patch.object(voiceprint, '_phones_wanted', lambda person: phones is not None), \
             mock.patch.object(phonetic_tool, 'phones',

@@ -1,8 +1,7 @@
 """Words the always-on mic heard that its "is this for me?" judge called not
 said to the agent stay on record, but they are never the person's turn.
 They carry their own role, and every reader of the conversation table that
-feeds an agent or a device skips them unless it asks for heard speech; the
-context reader (addressee._recent_turns) lists them apart.
+feeds an agent or a device skips them unless it asks for heard speech.
 
 The judge and its writer (addressee.record_heard) are gone (agreed with the
 owner 2026-11-30 19:34 IST; owner 2026-12-01), so nothing writes heard rows
@@ -155,44 +154,6 @@ def test_the_unified_inbox_skips_overheard_words_unless_asked(table, monkeypatch
     assert body['pagination']['total'] == len(shown)
     asked = _inbox(table, monkeypatch, f'?channel_type={HEARD_CHANNEL}')
     assert sorted(_contents(asked['data'])) == sorted([OVERHEARD, OVERHEARD_BEFORE])
-
-
-def _context_turns(user, prompt_id):
-    """[(role, text)] the conversation-context reader gives (addressee
-    ._recent_turns, the speaker-turns hint's source)."""
-    from integrations.audio import addressee
-    return [(role, text) for role, text, _ in addressee._recent_turns(user, prompt_id)]
-
-
-def test_the_context_reader_lists_said_to_the_agent_and_heard_apart(table):
-    """The overheard lines come under their own role, the turns said to the
-    agent under theirs: never mixed."""
-    turns = _context_turns(USER, AGENT)
-    assert ('user', SAID) in turns and ('assistant', REPLY) in turns
-    assert ('heard', OVERHEARD) in turns and ('heard', OVERHEARD_BEFORE) in turns, (
-        f'overheard words were read as the person speaking: {turns}')
-    assert ('user', OVERHEARD) not in turns and ('user', OVERHEARD_BEFORE) not in turns
-
-
-def test_the_context_reader_reads_only_the_turns_agents_conversation(table):
-    """Another agent's turns with the same person are not this agent's
-    context (review of bb839586d: the recent turns were the person's, of
-    every agent)."""
-    assert OTHER_AGENTS_TURN not in [line for _, line in _context_turns(USER, AGENT)], (
-        "another agent's turn was read as this agent's chat")
-    assert [line for _, line in _context_turns(USER, OTHER_AGENT)] == [OTHER_AGENTS_TURN]
-
-
-def test_old_room_talk_never_pushes_the_agents_own_line_out(table):
-    """The agent's turns and the heard lines are read apart, so a burst of
-    heard rows after its last line (a parent and a therapist talking) leaves
-    that line in the context."""
-    from integrations.audio import addressee
-    for i in range(addressee.RECENT_TURNS + 2):
-        _write_heard(USER, f'room talk {i}', AGENT)
-    said = [text for role, text in _context_turns(USER, AGENT) if role == 'assistant']
-    assert said and said[-1] == REPLY, (
-        "room talk pushed the agent's own last line out of the context")
 
 
 def test_the_audit_trail_keeps_heard_speech_as_a_persons_words_coming_in(table):
