@@ -14,11 +14,15 @@ tool_receipt and user_visible_result only: nothing could say "the person
 answered after the ask".
 
 The contract (hartos-f9's reviews of 30 and 31 Oct):
-  * an ASK is recorded per step, only for a step whose recipe flag reads
-    'no' (autonomy_needs_user) and whose words name no tool other than
-    send_message_to_user, when its send receipt or its written question sits
-    in that step's dispatch window; at most one ask is open per step and the
-    oldest open one is the one a reply answers;
+  * an ASK is recorded per step, only for a step whose words name no tool
+    other than send_message_to_user, when THIS run asked the person in that
+    step's dispatch window: a send that asks, or its written question on a
+    'pending' verdict, or the text its turn returned when its words name the
+    send tool (D3, owner 2026-12-02: the saved can_perform_without_user_input
+    no longer decides it; rv_d3wa's option A-prime keeps #161's written
+    ask).  The fixtures below still save 'no' on the ask step; nothing reads
+    it.  At most one ask is open per step and the oldest open one is the one
+    a reply answers;
   * the person's reply is captured when the reuse seed is built (text and
     request id); the seed says the question was already delivered and the
     words are the reply to judge, not to ask again; the evidence points at

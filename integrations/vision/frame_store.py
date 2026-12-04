@@ -132,8 +132,9 @@ class FrameStore:
     - **camera**: Physical camera frames (MiniCPM-described, also saved to DB)
     - **screen**: Screen capture frames (shorter TTL, stale faster)
 
-    Each user_id gets bounded frame buffers and latest descriptions per channel.
-    All access is guarded by a single RLock.
+    Each user_id gets bounded frame buffers and latest descriptions per channel:
+    camera frames by age (the last ``frame_ttl`` seconds), screen frames by
+    count (``max_frames``).  All access is guarded by a single RLock.
     """
 
     def __init__(
@@ -166,7 +167,12 @@ class FrameStore:
         # takes a frame out when the camera stops, so the last one was read
         # as live for as long as the process ran (measured 2026-11-10: the
         # description loop logged a camera frame 46 s after the session
-        # ended).  A streaming camera sends several frames a second.
+        # ended).  A streaming camera sends several frames a second.  It is
+        # also how long camera frames are kept (put_frame): the reach of an
+        # open mic's utterance back from its close, so a final finds the
+        # frames taken while it was spoken (frames_between; C11, identity
+        # design 12-03).  Kept by count, 5 frames, they reached about one
+        # second back.
         self._frame_ttl = frame_ttl
         self._description_ttl = description_ttl
         self._screen_description_ttl = screen_description_ttl
@@ -191,21 +197,25 @@ class FrameStore:
 
     def put_frame(self, user_id: str, frame_bytes: bytes,
                   source: Optional[str] = None):
-        """Store a raw camera frame for a user (FIFO bounded); dropped while
-        the camera may not be sensed.  ``source`` says who sent it (the
+        """Store a raw camera frame for a user, kept for the frame age limit
+        (by count, max_frames, only for a store with no age limit); dropped
+        while the camera may not be sensed.  ``source`` says who sent it (the
         producer and its connection); see frame_source."""
         with self._lock:
             if not self._open('camera', self._frames):
                 return
             if user_id not in self._frames:
-                self._frames[user_id] = deque(maxlen=self._max_frames)
+                self._frames[user_id] = deque(
+                    maxlen=None if self._frame_ttl else self._max_frames)
             # Each frame keeps who sent it: kept per person instead, a caption
             # of A's frame was posted as B's when B's frame landed while A's
             # was being described (review of a7d79664d).  Monotonic time, so
             # a clock set back does not keep a stopped camera live.
             now = time.monotonic()
-            self._frames[user_id].append(
-                (now, frame_bytes, source or self.UNSTATED))
+            held = self._frames[user_id]
+            held.append((now, frame_bytes, source or self.UNSTATED))
+            while self._frame_ttl and now - held[0][0] > self._frame_ttl:
+                held.popleft()
             if str(source or '').startswith('device:'):
                 self._phone_frame_at[str(user_id)] = now
 
@@ -256,6 +266,20 @@ class FrameStore:
         have source provenance?")."""
         got = self.latest(user_id, channel)
         return got[1] if got else None
+
+    def frames_between(self, user_id: str, t0: float, t1: float) -> List[Tuple[float, bytes]]:
+        """``user_id``'s camera frames taken from ``t0`` to ``t1`` (the
+        time.monotonic clock put_frame stamps with), oldest first, as (taken,
+        frame bytes); [] when there are none or the camera may not be sensed
+        (the sense gate, _open, which drops what is held as well).  For a
+        question about a stretch of time that has passed: which frames show
+        it (C11, identity design 12-03: the first voice bound by sight)."""
+        with self._lock:
+            if not self._open('camera', self._frames):
+                return []
+            return [(taken, frame_bytes)
+                    for taken, frame_bytes, _sent_by in self._frames.get(user_id) or ()
+                    if t0 <= taken <= t1]
 
     def get_frame(self, user_id: str) -> Optional[bytes]:
         """Get the latest camera frame for a user, or None (see latest)."""

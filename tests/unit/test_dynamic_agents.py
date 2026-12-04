@@ -23,8 +23,7 @@ def _mk_agent(prompt_id, flow_id):
     from integrations.google_a2a.dynamic_agent_registry import TrainedAgent
     return TrainedAgent(
         agent_id=f"{prompt_id}_{flow_id}", prompt_id=prompt_id, flow_id=flow_id,
-        persona="p", action="a", recipe=[], status="done",
-        can_perform_without_user_input="yes", fallback_action="",
+        persona="p", action="a", recipe=[], status="done", fallback_action="",
         metadata={}, recipe_file=f"{prompt_id}_{flow_id}_recipe.json",
     )
 
@@ -81,7 +80,6 @@ def test_dynamic_discovery():
         print(f"  Status: {agent.status}")
         print(f"  Action: {agent.action[:80]}...")
         print(f"  Recipe Steps: {len(agent.recipe)}")
-        print(f"  Autonomous: {agent.can_perform_without_user_input}")
         print(f"  Has Fallback: {bool(agent.fallback_action)}")
 
         # Show skills
@@ -115,9 +113,6 @@ def test_agent_grouping():
     for status, count in info['by_status'].items():
         print(f"  {status}: {count}")
 
-    print(f"\nAutonomous Agents: {len(info['autonomous_agents'])}")
-    if info['autonomous_agents']:
-        print(f"  {info['autonomous_agents']}")
 
     print(f"\nAgents with Fallback: {len(info['agents_with_fallback'])}")
     if info['agents_with_fallback']:

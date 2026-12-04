@@ -740,30 +740,6 @@ async def handle(message):
                 )
 ```
 
-### Audio Transcription (Speech-to-Text)
-
-```python
-from integrations.channels.media import AudioProcessor, AudioProvider
-
-audio = AudioProcessor(provider=AudioProvider.WHISPER)
-
-@adapter.on_message
-async def handle(message):
-    if message.has_media:
-        for media in message.media:
-            if media.type in (MessageType.AUDIO, MessageType.VOICE):
-                # Transcribe audio
-                result = await audio.transcribe(
-                    audio_url=media.url,
-                    language="auto",  # Auto-detect
-                )
-
-                await adapter.send_message(
-                    message.chat_id,
-                    f"You said: {result.text}"
-                )
-```
-
 ### Text-to-Speech
 
 ```python

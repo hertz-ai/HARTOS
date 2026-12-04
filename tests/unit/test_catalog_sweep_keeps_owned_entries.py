@@ -67,10 +67,13 @@ def catalog(tmp_path, monkeypatch):
     """A catalogue with the built-in populators silenced, so a test says
     something about the sweep rather than about what ships today."""
     cat = ModelCatalog(catalog_path=str(tmp_path / 'model_catalog.json'))
-    for name in ('_populate_llm_models', '_populate_tts_models',
-                 '_populate_stt_models', '_populate_vlm_models',
-                 '_populate_embodied_models', '_populate_videogen_models',
-                 '_populate_audiogen_models'):
+    # Every built-in one, by name: a hand list missed the speaker, phonetic and
+    # speaker-turns rows added after it (19 Nov - 30 Nov), so a populate here
+    # returned 4 where the test counted 1, and each new row added one more.
+    populators = [n for n in dir(ModelCatalog)
+                  if n.startswith('_populate_') and n.endswith('_models')]
+    assert len(populators) >= 11, populators
+    for name in populators:
         monkeypatch.setattr(cat, name, lambda: 0)
     return cat
 

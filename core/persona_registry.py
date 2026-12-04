@@ -498,9 +498,12 @@ def _role_notes(target_user_id: Any, prompt_id: Any) -> Optional[str]:
     credential-named key withheld whole whatever its type, a text that names
     a password or a credential withheld whole, a secret inside any other
     text replaced), the person's own entries first, cut at
-    ROLE_NOTES_MAX_CHARS.  '' when nothing is saved.  Read only: nothing is
-    loaded into a session's cache and nothing is written.  Raises when the
-    secrets cannot be taken out, so the notes are withheld, never sent raw."""
+    ROLE_NOTES_MAX_CHARS; then, in what the notes leave of it, the newest
+    of what was said in their chat with the agent (_role_talk; owner
+    2026-12-04, "whatever agent consumes shd be in its memory").  '' when
+    nothing is saved or said.  Read only: nothing is loaded into a session's
+    cache and nothing is written.  Raises when the secrets cannot be taken
+    out, so the notes are withheld, never sent raw."""
     import json
     from core.agent_tools import memory_view, person_store_for
     from core.cache_loaders import load_agent_data
@@ -510,16 +513,68 @@ def _role_notes(target_user_id: Any, prompt_id: Any) -> Optional[str]:
     own = load_agent_data(own_key)
     stores = {prompt_id: load_agent_data(prompt_id) or {}, own_key: own or {}}
     view = memory_view(stores, prompt_id, user_prompt)
-    if not view:
+    text = ''
+    if view:
+        view, _withheld = redact_secret_leaves(view, credentials=True)
+        mine = [k for k in view if isinstance(own, dict) and k in own]
+        ordered = mine + [k for k in view if k not in mine]
+        text = '\n'.join(json.dumps({k: view[k]}, ensure_ascii=False, default=str)
+                         for k in ordered)
+        if len(text) > ROLE_NOTES_MAX_CHARS:
+            text = text[:ROLE_NOTES_MAX_CHARS] + '\n[the rest of the notes is not shown]'
+    talk = _role_talk(user_prompt, ROLE_NOTES_MAX_CHARS - len(text))
+    return '\n'.join(t for t in (text, talk) if t)
+
+
+def _role_talk(user_prompt: str, room: int) -> str:
+    """The newest of what was said in ``user_prompt``'s chat with the agent,
+    within ``room`` chars: the conversation rows of that person's own
+    MemoryGraph for the agent (shared_history.graph_conversation_sink keeps
+    their words there, with the camera captions that rode with them, and
+    the agent's replies), read by memory_graph.newest_memories, so nothing
+    is made on disk for a person who has none and no access is counted.
+    One JSON line per row, oldest first, saying when ('at') and who spoke
+    ('person' or 'agent'), secrets out as the notes' are (redact_secret_
+    leaves with credentials).  Rows are taken newest first while they fit,
+    each line with the line break before it; the newest is cut to the room
+    when it alone does not fit.  '' when there is no room, no graph, or the
+    graph cannot be read.  Raises only when the secrets cannot be taken out."""
+    import json
+    from contextlib import closing
+    from datetime import datetime
+    from core.platform_paths import get_memory_graph_dir
+    from core.token_utils import bound_text
+    from integrations.channels.memory.memory_graph import newest_memories
+    from security.edge_privacy import redact_secret_leaves
+    picked = []
+    try:
+        rows = newest_memories(get_memory_graph_dir(user_prompt), 'conversation')
+    except Exception:
+        logger.warning("send_message_to_roles: %s's chat with the agent could not "
+                       "be found; the notes alone", user_prompt, exc_info=True)
         return ''
-    view, _withheld = redact_secret_leaves(view, credentials=True)
-    mine = [k for k in view if isinstance(own, dict) and k in own]
-    ordered = mine + [k for k in view if k not in mine]
-    text = '\n'.join(json.dumps({k: view[k]}, ensure_ascii=False, default=str)
-                     for k in ordered)
-    if len(text) > ROLE_NOTES_MAX_CHARS:
-        text = text[:ROLE_NOTES_MAX_CHARS] + '\n[the rest of the notes is not shown]'
-    return text
+    with closing(rows):
+        while room > 1:
+            try:
+                node = next(rows, None)
+            except Exception:
+                logger.warning("send_message_to_roles: %s's chat with the agent could "
+                               "not be read; the notes alone", user_prompt, exc_info=True)
+                break
+            if node is None:
+                break
+            said, _withheld = redact_secret_leaves(
+                {'at': datetime.fromtimestamp(node.created_at).isoformat(timespec='seconds'),
+                 'person' if str(node.source_agent).lower() == 'user' else 'agent': node.content},
+                credentials=True)
+            line = json.dumps(said, ensure_ascii=False, default=str)
+            room -= 1 + len(line)
+            if room < 0:
+                if not picked:
+                    picked.append(bound_text(line, room + len(line)))
+                break
+            picked.append(line)
+    return '\n'.join(reversed(picked))
 
 
 def _answer_from_role_notes(target_user_id: Any, prompt_id: Any, role: str,

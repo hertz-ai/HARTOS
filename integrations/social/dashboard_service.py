@@ -1255,8 +1255,8 @@ def steering_caller() -> SteeringCaller:
         finally:
             if token_db is not None:
                 token_db.close()
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
-    return SteeringCaller(user_id=owner or None, is_admin=False, is_local=local)
+    from integrations.agent_engine.capability_setup import setup_owner
+    return SteeringCaller(user_id=setup_owner(), is_admin=False, is_local=local)
 
 
 def goal_to_steer(db, agent_id: str, verb: str, caller: SteeringCaller,

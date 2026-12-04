@@ -75,12 +75,12 @@ def node(monkeypatch, tmp_path):
                         {'free_gb': 2.0, 'cuda_available': True})
     started = []
 
-    def setup_async(tool):
-        started.append(tool)
+    def begin_load():  # the orchestrator's load of the face's row (F-D3-1): the row, loaded
+        started.append('avatarforcing')
         f = Future()
-        f.set_result({'port': 4321})
+        f.set_result(object())
         return f
-    monkeypatch.setattr(rm.runtime_tool_manager, 'setup_tool_async', setup_async)
+    monkeypatch.setattr(af, '_begin_load', begin_load)
     return started
 
 
@@ -88,6 +88,12 @@ def _why(caplog):
     """The reason lines logged for RID."""
     return [r.getMessage() for r in caplog.records
             if f'request {RID} heard, not seen' in r.getMessage()]
+
+
+def _short(caplog):
+    """The short-of-room lines logged for RID: the figures the setup's swap is asked to fix."""
+    return [r.getMessage() for r in caplog.records
+            if f'request {RID}: short of room now' in r.getMessage()]
 
 
 def _turn(bundle, audio, avatar=7, mode='video'):
@@ -130,10 +136,12 @@ def test_no_room_names_the_answer_and_both_free_vram_figures(bundle, audio, node
                         lambda t, need=None: asked.append(need) or 'cpu_only')
     monkeypatch.setattr(rm.runtime_tool_manager.vram, 'get_free_vram', lambda: 0.6)
     assert _turn(bundle, audio) is False
-    (line,) = _why(caplog)
+    (line,) = _short(caplog)
     assert "live mode answer 'cpu_only'" in line
     assert re.search(r"free 0\.6 GB \(read \d+ s ago\)", line), line
-    assert node == []  # nothing set up, as before
+    (why,) = _why(caplog)
+    assert 'setting it up' in why
+    assert node == ['avatarforcing']  # the orchestrator's load is asked to make room (F-D3-1)
     assert set(asked) == {'live'}  # the face only ever asks for a mode a person can watch
 
 
@@ -152,7 +160,7 @@ def test_a_reading_never_timed_says_its_age_is_unknown(bundle, audio, node, capl
     monkeypatch.setattr(rm.runtime_tool_manager.vram, 'suggest_offload_mode', lambda t, need=None: 'cpu_only')
     monkeypatch.setattr(rm.runtime_tool_manager.vram, '_gpu_info_ts', 0.0)
     assert _turn(bundle, audio) is False
-    (line,) = _why(caplog)
+    (line,) = _short(caplog)
     assert 'free 2.0 GB (age unknown)' in line
 
 
@@ -161,7 +169,7 @@ def test_no_reading_yet_is_never_a_stale_zero(bundle, audio, node, caplog, monke
     monkeypatch.setattr(rm.runtime_tool_manager.vram, 'get_free_vram', lambda: 0.0)
     monkeypatch.setattr(rm.runtime_tool_manager.vram, '_gpu_info', None)
     assert _turn(bundle, audio) is False
-    (line,) = _why(caplog)
+    (line,) = _short(caplog)
     assert 'no reading yet' in line and '0.0 GB' not in line
 
 
@@ -292,13 +300,22 @@ def test_a_face_lookup_that_raises_says_so(bundle, audio, node, caplog, monkeypa
     assert 'live avatar skipped: RuntimeError: worker broke' in line
 
 
-def test_a_setup_the_gpu_lost_room_for_says_so(bundle, audio, node, caplog, monkeypatch):
-    """Room at the first look (live_session), none by the setup's own look (_start_setup)."""
-    answers = iter([True, False])
-    monkeypatch.setattr(af, '_can_run_here', lambda rtm: next(answers))
+def test_a_load_that_made_no_room_is_a_failed_setup(bundle, audio, node, caplog, monkeypatch):
+    """The orchestrator's load answered None (nothing it could swap out, or the setup failed):
+    a failed setup, so the next turn waits SETUP_RETRY_AFTER_FAILURE_S, not SETUP_RETRY_S
+    (fold review F-D3-1; the setup's own room check that answered this before is gone)."""
+    def begin_load():
+        f = Future()
+        f.set_result(None)
+        return f
+    monkeypatch.setattr(af, '_begin_load', begin_load)
+    assert _turn(bundle, audio) is False
+    assert any('the orchestrator could not load it' in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    monkeypatch.setitem(af._setup, 'started_at', af.time.time() - af.SETUP_RETRY_S - 1)
     assert _turn(bundle, audio) is False
     (line,) = _why(caplog)
-    assert 'not set up: no CUDA GPU with room' in line and node == []
+    assert 'it failed' in line and f'after {af.SETUP_RETRY_AFTER_FAILURE_S:.0f} s' in line
 
 
 def test_a_seen_turn_logs_no_reason(bundle, audio, node, caplog, monkeypatch):

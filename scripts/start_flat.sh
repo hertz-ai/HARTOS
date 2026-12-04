@@ -27,7 +27,6 @@ done
 
 export HEVOLVE_NODE_TIER=flat
 export HEVOLVE_LOCAL_LLM_URL="http://127.0.0.1:${LLM_PORT}/v1"
-# Diarization: auto-started as sidecar. Set URL only to override with external service.
 # export HEVOLVE_DIARIZATION_URL="ws://external-host:8004"
 
 echo "[MODE] HEVOLVE_NODE_TIER=flat"
