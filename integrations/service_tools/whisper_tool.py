@@ -2398,7 +2398,7 @@ def _cut_head(buf, nbytes: int) -> None:
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
                       end: Optional[int] = None, lane=None, tail=None,
-                      closed=None, record=None) -> bool:
+                      closed=None, record=None, clip: bool = False) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 60 s
@@ -2477,6 +2477,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     (owner 12-03: "leverage vision service for first voice signature
     acquisition").  One at a time per stream, never a loop; the stream's end
     waits for it as it waits for who spoke when (_SpeechLabels.close).
+
+    ``clip``: the connection carries one finished clip from a person's
+    device (transcribe_clip), answered at {"flushed": true}, after which the
+    phone sends the words as a turn at once.  Such a final's voice is heard
+    before this returns, so that turn's voice window already holds it, with
+    the sounds a speech agent wants, as the phone's route heard a clip
+    before it answered.  Any other stream's final with no labels (the
+    page's push-to-talk, an open mic before its labels act) is heard off
+    the path as before: the page acts on the final itself.  A labelled
+    final already waits for its voice; a call's is not heard here.
 
     Every final logs one line of counts and tags, never its words (ablation
     plan 12-03, 2.1): its start and end in connection seconds, its kind,
@@ -2660,7 +2670,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                         None, _bind_by_sight, user_id, voiced,
                         closed[0] - (back - s), closed[0] - (back - e))
             else:
-                loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                hearing = loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                if clip:
+                    await hearing   # a clip is answered at flushed (``clip``)
                 handed = 'whole'
     elif pcm and user_id and not call_id and (voiced or _phones_wanted(user_id)):
         # A finished utterance Whisper wrote no words for still goes to the
@@ -3835,6 +3847,7 @@ async def _stt_stream_handler(websocket):
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
+        clip_now = clip
         utterance = _close_utterance()
         # The speech labels as they stand when this utterance closes: its
         # words are kept by them (_HeardSpeech).  Its start is taken by
@@ -3859,7 +3872,8 @@ async def _stt_stream_handler(websocket):
                                          user_id, kind=kind, carry_into=carry_into,
                                          heard=heard, end=end,
                                          lane=labels if heard is not None else None,
-                                         tail=tail, closed=closed, record=record)
+                                         tail=tail, closed=closed, record=record,
+                                         clip=clip_now)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -4345,8 +4359,9 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             'closed': False if keep_buffer else kind,
         })
         _stt_last_notice = None
-        # The producer's own rule (whisper_transcribe): an error with no
-        # words is a failed decode, whatever its shape.  The engine chain's
+        # The phone route's own rule (voice_transcribe, hart_intelligence_
+        # entry): an error with no words is a failed decode, whatever its
+        # shape.  The engine chain's
         # "No STT engine available" comes back through _synthesize as
         # {'raw_json': raw, **parsed}, which the old test (no raw_json)
         # passed as "nothing said": a phone's clip got a 200 with no words

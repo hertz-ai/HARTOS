@@ -231,6 +231,36 @@ def test_the_notice_still_reaches_the_page_when_phones_are_wanted(monkeypatch):
     assert heard == [('u7', '')]
 
 
+def test_a_clips_final_waits_for_its_voice_and_the_pages_does_not(monkeypatch):
+    """Of the finals with no speech labels, a clip's returns after its voice
+    is heard (``clip``): the phone sends its words as a turn the moment
+    they come back.  The page's push-to-talk final does not wait: the page
+    acts on the final itself.  (A labelled final already waited, and a
+    call's is not heard here.)  Counted inside the coroutine, before
+    asyncio.run waits for the executor."""
+    import integrations.service_tools.whisper_tool as wt
+    heard = []
+    monkeypatch.setattr(wt, '_transcribe_buffer',
+                        lambda buf, keep_buffer=False, language=None, kind='final', languages=None: ('ball', 'en'))
+    monkeypatch.setattr(wt, '_narrowing_languages', lambda person, language=None: None)
+    monkeypatch.setattr(wt, '_maybe_ingest_audio_sensor', lambda *a: None)
+
+    def _slow(uid, pcm, words, voiced=None):
+        time.sleep(0.2)
+        heard.append((uid, words))
+    monkeypatch.setattr(wt, '_hear_voice', _slow)
+
+    async def _heard_by_return(clip):
+        before = len(heard)
+        await wt._emit_final(_WS(), io.BytesIO(b'\0' * 32000), None, None, 'u7',
+                             kind='client', clip=clip)
+        return len(heard) - before
+
+    assert asyncio.run(_heard_by_return(False)) == 0     # the desktop's final goes first
+    assert asyncio.run(_heard_by_return(True)) == 1      # a clip's voice lands first
+    assert heard == [('u7', 'ball'), ('u7', 'ball')]
+
+
 # -- B3: the phone's transcribe route ----------------------------------------
 class TestThePhoneRouteReadsTheSameCheck:
 
@@ -468,8 +498,9 @@ def speech_loop(stream_port, monkeypatch, tmp_path):
     monkeypatch.setattr(wt, '_audit_transcript', lambda *a: None)
     monkeypatch.setattr(hearing_record, 'root', lambda: str(tmp_path))
     yield stream_port
-    # The voice and the learner run off the final's path: let them land
-    # while the stand-ins are still in place.
+    # The learner runs off the final's path, and so does the voice of a
+    # clip with no words: let them land while the stand-ins are still in
+    # place.
     time.sleep(0.3)
 
 
@@ -529,6 +560,19 @@ class TestAClipGoesThroughTheSpeechLoop:
         assert loop.narrowed == ['10202']                    # decoded in the person's languages
         assert loop.learned == ['10202']                     # the learner, under the person's consent
         assert loop.converted == []                          # a WAV in the stream's format goes in as it is
+
+    def test_a_clips_voice_lands_before_its_words_come_back(self, loop, tmp_path, monkeypatch):
+        """The phone sends a clip's words as a turn at once, and that turn
+        reads the voice window then: the clip's voice is in it already, as
+        the phone's route heard a clip before it answered (no settling)."""
+        from integrations.service_tools import whisper_tool as wt
+
+        def _slow(uid, pcm, words, voiced=None):
+            time.sleep(0.2)
+            loop.heard.append((uid, len(pcm), words))
+        monkeypatch.setattr(wt, '_hear_voice', _slow)
+        assert self._clip(tmp_path, _wav(2.0))['text'] == 'pandhu'
+        assert loop.heard == [('10202', 64000, 'pandhu')]
 
     def test_a_clip_is_decoded_once_with_no_live_words(self, loop, tmp_path):
         # Two seconds start an interim decode on a live stream, and the final

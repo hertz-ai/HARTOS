@@ -133,8 +133,10 @@ class TestThePhoneRoute:
     """The phone's clip is heard by the speech loop the route hands it to
     (owner 2026-12-05: one place where the phone's speech and the desktop
     mic's meet), through the same speaker place, reading the same record.
-    The loop hears a clip's voice off the final's path, so each post waits
-    for its own hearing before the next turn changes the agent."""
+    A clip with words is answered after its voice is heard (_emit_final's
+    ``clip``); each post still waits for its own hearing before the next
+    turn changes the agent, so a clip heard off the path would fail here
+    too."""
 
     @pytest.fixture
     def client(self, speech_loop, monkeypatch):
