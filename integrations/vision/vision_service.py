@@ -151,6 +151,12 @@ class VisionService:
     Visual triggers: delegates to TriggerManager (VISUAL_MATCH / SCREEN_MATCH).
     """
 
+    # The port the frame socket listens on now; None before the bind, after
+    # it closes, after a failed bind, and for a start that binds no socket.
+    # _ws_port keeps the configured (then last bound) port; read this one
+    # through bound_ws_port().
+    _bound_ws_port: Optional[int] = None
+
     def __init__(
         self,
         minicpm_port: int = None,
@@ -595,6 +601,17 @@ class VisionService:
         """
         return bool(self._running)
 
+    def bound_ws_port(self) -> Optional[int]:
+        """The port the frame socket listens on now, or None while it does
+        not listen (before the bind, after close, a failed bind, a start
+        that binds no socket).  get_status()['ws_port'] is _ws_port, which
+        is never None (the configured port before the bind, the last bound
+        port after close), and get_status() also probes the MiniCPM sidecar
+        when no vision backend is set.  This reads a field and asks nothing.
+        For a page that must dial the socket this service actually opened
+        (F-D6-8), the shape of whisper_tool's get_stt_stream_port."""
+        return self._bound_ws_port
+
     def get_status(self) -> Dict:
         """Return service status for health dashboards."""
         backend_name = self._vision_backend.name if self._vision_backend else 'minicpm'
@@ -834,11 +851,13 @@ class VisionService:
         if server.sockets:
             actual_port = server.sockets[0].getsockname()[1]
             self._ws_port = actual_port
+            self._bound_ws_port = actual_port
         logger.info(f"WebSocket frame receiver on port {self._ws_port}")
         try:
             while self._running:
                 await asyncio.sleep(1)
         finally:
+            self._bound_ws_port = None
             server.close()
             await server.wait_closed()
 
