@@ -32,6 +32,8 @@ class ASavedAnswerNamesItsLanguages(unittest.TestCase):
             'ta-IN': ['ta'], 'en-IN': ['en'], 'English (Indian)': ['en'],
             'Chinese (Mandarin)': ['zh'], 'Tamil and English': ['ta', 'en'],
             'Hindi/English': ['hi', 'en'], 'Tamil or English': ['ta', 'en'],
+            # Odia's own code is the word 'or' (rv_L2 N1).
+            'or': ['or'], 'or-IN': ['or'], 'Odia or English': ['or', 'en'],
         }
         for value, codes in cases.items():
             with self.subTest(value=value):

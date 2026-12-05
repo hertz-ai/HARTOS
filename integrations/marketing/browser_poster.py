@@ -30,7 +30,8 @@ def _host_os() -> str:
 
 def post_to_platform_via_browser(platform, body=None, code=None,
                                  user_id='system', prompt_id='browser_post',
-                                 tier='inprocess', max_eta=600):
+                                 tier='inprocess', max_eta=600,
+                                 tool='post_to_channel_via_browser'):
     """Open ``platform``'s web composer in the logged-in browser and publish.
 
     Resolves the composer URL + default body from ``marketing.intents`` (single
@@ -39,19 +40,37 @@ def post_to_platform_via_browser(platform, body=None, code=None,
     Returns ``{ok, platform, code, status, detail}`` — ``ok`` is True only when
     the loop reports success.  ``ok=False`` (with ``error``) for an unknown
     platform or one with no browser composer (e.g. whatsapp → use its adapter).
+
+    A post it cannot make (those two, the loop failing, the loop ending
+    without publishing) also carries ``tool``'s refusal fields
+    (core.tool_refusal.refusal_fields: status 'refused', its code, retry and
+    note), so the tool that hands it on raises it (raise_if_refused, D2;
+    #370 item 12).  The loop's own status is then under 'browser_status'.
     """
+    from core.tool_refusal import RETRY_AFTER_FIX, RETRY_LATER, refusal_fields
     from integrations.marketing.intents import get_intents
     intents = get_intents(platform)
     if not intents:
-        return {'ok': False, 'platform': platform,
-                'error': f'no canonical intent for platform {platform!r} '
-                         f'(see marketing/intents.py)'}
+        error = (f'no canonical intent for platform {platform!r} '
+                 f'(see marketing/intents.py)')
+        composers = ', '.join(sorted({i.platform for i in get_intents()
+                                      if i.intent_url}))
+        return {'ok': False, 'platform': platform, 'error': error,
+                **refusal_fields(
+                    tool, 'no_such_platform', error,
+                    f"Call it with channel set to a platform that has a web "
+                    f"composer: {composers}", retry=RETRY_AFTER_FIX)}
 
     intent = next((i for i in intents if code and i.code == code), intents[0])
     if not intent.intent_url:
+        error = (f'{platform} has no browser composer URL — use its '
+                 f'channel adapter (e.g. whatsapp_adapter) instead')
         return {'ok': False, 'platform': platform, 'code': intent.code,
-                'error': f'{platform} has no browser composer URL — use its '
-                         f'channel adapter (e.g. whatsapp_adapter) instead'}
+                'error': error,
+                **refusal_fields(
+                    tool, 'no_web_composer', error,
+                    f"Post on {platform} with post_to_channel, which uses its "
+                    f"channel adapter", retry=RETRY_AFTER_FIX)}
 
     text = (body or intent.body_text or '').strip()
     # Carry the intent's own notes into the instruction.
@@ -88,14 +107,36 @@ def post_to_platform_via_browser(platform, body=None, code=None,
         from integrations.vlm.local_loop import run_local_agentic_loop
         result = run_local_agentic_loop(message, tier=tier) or {}
     except Exception as e:
-        logger.warning(f"browser post to {platform} failed: {e}")
-        return {'ok': False, 'platform': platform, 'code': intent.code, 'error': str(e)}
+        # A refusal, not the executor's plain-exception answer: the browser
+        # failing may clear with no one acting, so the agent may call again
+        # later (RETRY_LATER), where a plain raise tells it never to repeat.
+        # The exception's type stays in the note and its traceback in this log.
+        logger.warning(f"browser post to {platform} failed: {e}", exc_info=True)
+        return {'ok': False, 'platform': platform, 'code': intent.code,
+                'error': str(e),
+                **refusal_fields(
+                    tool, 'browser_failed',
+                    f"the browser on this machine could not post to "
+                    f"{platform}: {type(e).__name__}: {e}",
+                    "Nothing was posted. Call it again later, once the "
+                    "browser on this machine works", retry=RETRY_LATER)}
 
     status = str(result.get('status', 'unknown')).lower()
-    return {
+    out = {
         'ok': status in ('success', 'done', 'completed'),
         'platform': platform,
         'code': intent.code,
         'status': status,
         'detail': result.get('extracted_responses'),
     }
+    if not out['ok']:
+        # The loop ended without publishing: a refusal, whose status takes
+        # the key, so the loop's own word is kept under browser_status.
+        out['browser_status'] = status
+        out.update(refusal_fields(
+            tool, 'not_published',
+            f"the browser did not finish the post on {platform} (the loop "
+            f"ended '{status}')",
+            f"Look at {platform} before posting it again: the post may be "
+            f"there in part or whole", retry=RETRY_LATER))
+    return out

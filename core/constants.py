@@ -156,6 +156,14 @@ ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # (core.llm_outbound_logger._task_turn) reads it with no hartos import
 # (74668cc85); hartos.lifecycle_hooks reads it from here.
 PERSON_SEATS: frozenset = frozenset({'UserProxy', 'User'})
+# The control token autogen agents emit to end a round: the literal the
+# UserProxyAgents carry as ``default_auto_reply``.  One name for the
+# termination check (hartos.helper._is_terminate_msg) and the
+# ROLE-ORDER-GUARD's rule that drops a consumed one
+# (core.llm_outbound_logger.ContextFit.role_order_runs), so the two agree by
+# construction.  Here, not in hartos, so that rule reads it with no hartos
+# import.
+TERMINATE_TOKEN: str = 'TERMINATE'
 # The group chat's control seats, the same names in CREATE and REUSE: the seat
 # that steers the Assistant (its dispatches, re-steers and the "write the
 # answer now" steer) and the seat that judges it.  What either writes is
@@ -1642,9 +1650,11 @@ CODING_COMMAND_TIMEOUT_S: int = 300
 # both reach the agent.  The coding goal's prompt quotes the number
 # (goal_manager._coding_tools).
 SHELL_COMMAND_OUTPUT_CHARS: int = 2000
-# The same, for a coding command, whose reply an autogen seat reads: every
-# seat keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE (1,000) tokens of a message
-# and cuts the rest from the end, the summary first.  Two streams of 1,400
+# The same, for a coding command, whose reply an autogen seat reads: a seat
+# on a turn with a hosted model keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
+# (1,000) tokens of a message and cuts the rest from the end, the summary
+# first; on an all-local turn the reply reaches the wire whole
+# (ContextFit.seat_window), so the cap is a safe upper bound.  Two streams of 1,400
 # characters of dense test output are 2 x 480 tokens (measured 2026-11-22,
 # core.token_utils, pytest lines at 2.9 characters a token; 2 x 2,000 were
 # 1,368), so the whole reply fits one message and nothing cuts its tail.

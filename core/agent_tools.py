@@ -5146,9 +5146,10 @@ def build_core_tool_closures(ctx):
                     "command safety list. Try again in a moment.")
         root = resolve_task_workspace(prompt_id=prompt_id,
                                       explicit=_coding_workdir(working_dir))
-        # The whole reply fits one seat message: every seat keeps
-        # AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens of a message and cuts the
-        # end, where stderr's exception is (review of 2982773f7).
+        # The whole reply fits one seat message: a seat on a turn with a
+        # hosted model keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens of a
+        # message and cuts the end, where stderr's exception is (review of
+        # 2982773f7); on an all-local turn the reply reaches the wire whole.
         return handler(command, timeout_s=CODING_COMMAND_TIMEOUT_S,
                        output_chars=CODING_COMMAND_OUTPUT_CHARS, cwd=root,
                        reply_tokens=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)

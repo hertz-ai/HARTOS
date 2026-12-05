@@ -146,7 +146,7 @@ class TestThePhoneRoute:
             def close(self):
                 pass
         monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang: json.dumps({'text': 'ball'}))
+                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=PERSON), _Db()))
         resp = client.post('/api/voice/transcribe', data={

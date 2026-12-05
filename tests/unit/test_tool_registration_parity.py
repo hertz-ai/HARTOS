@@ -44,8 +44,7 @@ import pytest
 
 from tests.unit.tool_reply import reply_of
 
-
-REPO_ROOT =os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 
 def _read(path: str) -> str:

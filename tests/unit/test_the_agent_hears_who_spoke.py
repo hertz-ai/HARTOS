@@ -237,7 +237,7 @@ class TestTheTranscribeRouteHearsTheSignedInPerson:
             def close(self):
                 closed.append(True)
         monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang: json.dumps({'text': 'ball'}))
+                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=42), _Db()))
         monkeypatch.setattr(ResonanceIdentifier, 'hear_voice',
@@ -263,7 +263,7 @@ class TestTheTranscribeRouteHearsTheSignedInPerson:
             def close(self):
                 closed.append(True)
         monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang: json.dumps({'text': 'ball'}))
+                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (None, _Db()))
         monkeypatch.setattr(ResonanceIdentifier, 'hear_voice',

@@ -1992,7 +1992,7 @@ def _stt_call(req: dict) -> dict:
             'cause': _stt_worker_cannot_start, 'start_failed': True}
 
 
-def whisper_transcribe(audio_path: str, language: str = None) -> str:
+def whisper_transcribe(audio_path: str, language: str = None, person=None) -> str:
     """Transcribe audio file to text, on the STT worker.
 
     Runs the STT engine chain in a dedicated worker subprocess so that
@@ -2004,14 +2004,21 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
     Args:
         audio_path: Path to audio file (WAV, MP3, WebM, etc.)
         language: Optional language code. Auto-detect if None.
+        person: the signed-in person the clip is from (the phone's upload;
+            owner 2026-12-05: the child speaks on the phone).  A clip
+            Whisper is unsure of is decoded in their languages and English,
+            as their own mic's stream is (_narrowing_languages).  None
+            decodes as before.
 
     Returns:
         JSON string with 'text' and 'language' keys.
     """
+    languages = _narrowing_languages(person, language)
     result = _stt_call({
         'op': 'transcribe',
         'audio_path': audio_path,
         'language': language,
+        'languages': list(languages) if languages else None,
         # An uploaded clip is a whole utterance (the phone route, Nunba's
         # /voice/transcribe, channel voice notes): the same rule as a
         # stream's final, so both hear the same words.
@@ -2286,7 +2293,7 @@ def _cut_head(buf, nbytes: int) -> None:
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
                       end: Optional[int] = None, lane=None, tail=None,
-                      closed=None) -> bool:
+                      closed=None, record=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 60 s
@@ -2350,6 +2357,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     the tail is one more answer, never a verdict on its own (hevolve-66e6
     12-03).  A final whose window did not answer goes as today.
 
+    ``record``: the stream's hearing record (#336), or None.  It is given the
+    bytes Whisper decoded, the labelled speech the voiceprint was given, each
+    voice's audio after who spoke when, and this final's counts and tags
+    (the log line's, never its words).
+
     ``closed``: (time.monotonic(), the connection bytes received) when the
     final closed, so its connection seconds map to the camera's frame times
     (C11, identity design 12-03).  After an open mic's final is sent, when
@@ -2378,6 +2390,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     import functools
     loop = asyncio.get_running_loop()
     pcm = audio_buffer.getvalue()
+    decoded_pcm = pcm       # what Whisper decodes, before any flush cut
     bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
     # On a thread, not the loop: the loop also reads every stream's audio and
@@ -2446,6 +2459,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # is heard whole as before.
     voiced = (heard.speech_of(start_s, pcm)
               if heard is not None and start_s is not None else None)
+    labelled = voiced       # the labels' speech, before C8b (#336's record)
     # C8b: labelled speech under voiceprint's MIN_SECONDS (a one-word answer,
     # "Ball!") gives CAM++ too little to take a voiceprint from, so the final
     # is heard whole, as before C8 and as a final with no labels.  A final
@@ -2455,6 +2469,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         voiced = None
     sent =len(words) if words and text else len(text.split())
     tags, out_at = [], None
+    # What the voice hearing got (#336's record): 'voices' (each voice's
+    # audio, S4), 'whole', 'speech' (the labelled speech) or 'none' (no
+    # voiceprint); None when nothing was heard.  Each voice's clip is kept
+    # for the record, which writes after the send.
+    handed, voices = None, []
     if text:
         # S4: who spoke when, before the send, only when a label window over
         # this utterance heard two or more voices (rv_1ab3 F2); a one-voice
@@ -2481,7 +2500,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                     tag = (told or {}).get('voice') or '?'
                     if said and tag not in tags:
                         tags.append(tag)
-                each_heard = True
+                    if record is not None:
+                        voices.append((tag, audio))
+                each_heard, handed = True, 'voices'
                 shown = _grouped_final(named) or text
         out_at = time.perf_counter()
         await websocket.send(json.dumps({
@@ -2519,6 +2540,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             if lane is not None:
                 told = await loop.run_in_executor(None, functools.partial(
                     _hear_voice, user_id, pcm, text, voiced=voiced))
+                handed = 'whole' if voiced is None else 'speech' if voiced else 'none'
                 tags = [(told or {}).get('voice') or '?']
                 # C11: a voice no persona profile named, alone in its labels,
                 # may be bound by sight; bind_by_sight decides the rest (the
@@ -2534,6 +2556,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                         closed[0] - (back - s), closed[0] - (back - e))
             else:
                 loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                handed = 'whole'
     elif pcm and user_id and not call_id and (voiced or _phones_wanted(user_id)):
         # A finished utterance Whisper wrote no words for still goes to the
         # phonetic model while the person's agent works on speech: a soft or
@@ -2547,6 +2570,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         hear = (_hear_voice if voiced is None
                 else functools.partial(_hear_voice, voiced=voiced))
         loop.run_in_executor(None, hear, user_id, pcm, '')
+        handed = 'whole' if voiced is None else 'speech' if voiced else 'none'
         if notice:
             await websocket.send(json.dumps({'notice': notice}))
     elif notice:
@@ -2571,6 +2595,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             lane.sight = loop.run_in_executor(
                 None, _taught_by_sight, user_id, signals,
                 closed[0] - (back - s), closed[0] - (back - e))
+    if record is not None:
+        # #336: this final's audio as each model got it, and the log line's
+        # counts and tags (never its words), written after the send.
+        record.final(
+            decoded_pcm, end, len(pcm), labelled,
+            heard.spans_in(start_s, start_s + len(pcm) / bytes_per_s)
+            if heard is not None and start_s is not None else None,
+            voices=voices, kind=kind, decoded=decoded, sent=sent, language=lang,
+            tags=tags, undecided=len(undecided), judged_out=judged_out,
+            tail=judged, voiceprint=handed, person=bool(user_id))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
@@ -3633,6 +3667,19 @@ async def _stt_stream_handler(websocket):
     # front of the open buffer, so no label rule acts (the buffer's start is
     # computed from its length).
     flush_task = None
+    # #336: what the models hear on this device's own mic, kept as audio
+    # while the device's owner has switched it on (hearing_record); never a
+    # call's, which carries other people's voices.  Off, it only reads the
+    # switch.  It never raises into the stream.
+    record = None
+    try:
+        from integrations.audio import hearing_record
+        if not call_id:
+            record = hearing_record.Record('mic', rate=STREAM_SAMPLE_RATE,
+                                           width=STREAM_BYTES_PER_SAMPLE)
+    except Exception:
+        hearing_record = None
+        logger.warning("STT stream: no hearing record for this stream", exc_info=True)
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -3688,7 +3735,7 @@ async def _stt_stream_handler(websocket):
                                          user_id, kind=kind, carry_into=carry_into,
                                          heard=heard, end=end,
                                          lane=labels if heard is not None else None,
-                                         tail=tail, closed=closed)
+                                         tail=tail, closed=closed, record=record)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -3760,6 +3807,12 @@ async def _stt_stream_handler(websocket):
                             stt_lang = _cfg_lang
                         if ctrl.get('continuous') is True:
                             continuous = True
+                        # Which mic the page opened, as it says (#336): the
+                        # device's name and its echo, noise and gain processing.
+                        if hearing_record is not None and isinstance(ctrl.get('mic'), dict):
+                            logger.info("STT stream mic: %s", hearing_record.mic_line(ctrl['mic']))
+                        if record is not None:
+                            record.config(ctrl)
                         continue
                 except (json.JSONDecodeError, ValueError):
                     logger.debug("_stt_stream_handler: swallowed json.JSONDecodeError, ValueError", exc_info=True)
@@ -3791,6 +3844,8 @@ async def _stt_stream_handler(websocket):
                 received += len(chunk_pcm)
                 if labels is not None:
                     labels.hear(chunk_pcm)
+                if record is not None:
+                    record.frames(chunk_pcm, received - len(chunk_pcm))
 
             buf_size = audio_buffer.getbuffer().nbytes
             labels_act = False
@@ -3867,6 +3922,8 @@ async def _stt_stream_handler(websocket):
                                     # Words were shown for it: they come off the page.
                                     _drop_utterance()
                                 _cut_head(audio_buffer, cut_to - head)
+                                if record is not None:
+                                    record.cut(head, cut_to)
                                 # The interim tick counts bytes received since
                                 # the last interim: a cut comes off its mark too.
                                 last_transcribe_size -= cut_to - head
@@ -3910,7 +3967,8 @@ async def _stt_stream_handler(websocket):
                     websocket, interim_buf, stt_lang,
                     on_words=functools.partial(_words_shown, shown['utterance']),
                     on_quiet=functools.partial(_quiet_heard, shown['utterance']),
-                    person=user_id if user_id and not call_id else None))
+                    person=user_id if user_id and not call_id else None,
+                    record=record, end=received))
 
     except Exception as e:
         ended_by = e
@@ -3927,6 +3985,8 @@ async def _stt_stream_handler(websocket):
             # Who spoke when (C3, S4): a request still in flight finishes
             # before the stream ends.
             await labels.close()
+        if record is not None:
+            record.close()
         # Seen at INFO: on 2026-11-24 the owner's mic socket ended at ~14:39
         # with only a DEBUG line, and the page kept showing Stop.
         logger.info(
@@ -3939,19 +3999,23 @@ async def _stt_stream_handler(websocket):
 
 
 async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
-                        on_quiet=None, person=None) -> None:
+                        on_quiet=None, person=None, record=None, end=None) -> None:
     """Decode one interim window on a thread and send its words, if any.
 
     Runs beside the stream's reader (see _stt_stream_handler), never in it.
     ``on_words``: called once the words are sent, so the handler knows the
     page was shown words for this utterance.  ``person``: the user whose own
-    mic this is, None for a call (_narrowing_languages)."""
+    mic this is, None for a call (_narrowing_languages).  ``record``: the
+    stream's hearing record (#336), told where the window ends in the
+    connection (``end``, bytes) and how many words it decoded."""
     import asyncio
     import functools
     try:
         text, lang, quiet = await asyncio.get_running_loop().run_in_executor(
             None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang,
                                     person=person))
+        if record is not None and end is not None:
+            record.interim(end, interim_buf.getbuffer().nbytes, text, lang)
         # ``on_quiet``: how long the model's words have been stopped; the
         # handler ends the utterance on it (STREAM_PAUSE_SECONDS).
         if (text or '').strip() and quiet is not None and on_quiet is not None:

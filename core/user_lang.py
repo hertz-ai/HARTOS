@@ -247,7 +247,10 @@ def language_codes(value) -> List[str]:
     for part in parts:
         if not isinstance(part, str):
             continue
-        for piece in re.split(r'[,/&+;]|\band\b|\bor\b', part, flags=re.IGNORECASE):
+        # 'or' separates only as a spaced word ('Tamil or English'): alone it
+        # is Odia's own code ('or', 'or-IN'), which a bare \bor\b split away
+        # (rv_L2 N1 on f96478f58).
+        for piece in re.split(r'[,/&+;]|\band\b|\s+or\s+', part, flags=re.IGNORECASE):
             key = piece.strip().strip('.').strip().lower()
             code = (names.get(key) or names.get(key.split('(', 1)[0].strip())
                     or names.get(key.replace('_', '-').split('-', 1)[0]))

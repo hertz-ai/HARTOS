@@ -16,10 +16,9 @@ import re
 import ast
 # autogen is imported lazily — it drags google.api_core (~7.6s) + flaml +
 # the contrib capabilities chain -> llmlingua -> torch (~4.2s) at import
-# time, but every autogen.* / transform_messages.* / transforms.* use in
-# this module is INSIDE a function (AST-verified: zero module-level uses;
-# used only in create_visual_agent, the agent builders, and
-# _context_limiter_classes, whose two class bases resolve on its first call).
+# time, but every autogen.* / transform_messages.* use in this module is
+# INSIDE a function (AST-verified: zero module-level uses; used only in
+# create_visual_agent and the agent builders).
 # `import helper` is on the backend-boot critical path (create_recipe /
 # reuse_recipe / gather_agentdetails all import it), so deferring autogen
 # here is what actually keeps it out of the boot.  Same proxy + test as
@@ -28,7 +27,7 @@ from core.optional_import import lazy_module
 # The fabrication gate in reuse_recipe keys on this EXACT string to tell a
 # back-filled stand-in from a real tool result — one definition, no drift.
 from core.constants import (
-    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, PERSON_SEATS,
+    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, PERSON_SEATS, TERMINATE_TOKEN,
     empty_search_result, outline_marker)
 from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, ToolRefused,
                                finish_without_marker, refusal_lets_step_finish)
@@ -37,8 +36,6 @@ from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, ToolRefused,
 # nothing here uses the name at import time.
 transform_messages = lazy_module(
     "autogen.agentchat.contrib.capabilities.transform_messages")
-transforms = lazy_module(
-    "autogen.agentchat.contrib.capabilities.transforms")
 import json
 import math
 from flask import current_app
@@ -140,13 +137,6 @@ except Exception as _search_err:
     search = None
 
 
-# The control token autogen agents emit to end a round — the same literal the
-# UserProxyAgents carry as ``default_auto_reply``.  Named here, next to the
-# predicate that consumes it, so the guard below and the check agree by
-# construction instead of by two copies of a string.
-_TERMINATE_TOKEN = "TERMINATE"
-
-
 def _is_terminate_msg(msg: dict) -> bool:
     """Null-safe AutoGen termination check.
 
@@ -157,11 +147,12 @@ def _is_terminate_msg(msg: dict) -> bool:
     Deliberately a SUBSTRING match: autogen's own convention is that a model
     ends its final answer with "… TERMINATE", so the token has to be honoured
     mid-content.  That is exactly why a CONSUMED token must never be merged
-    into unrelated content — see the stale-terminate rule in
-    ``validate_messages``.
+    into unrelated content — see the stale-terminate rule the guard in
+    ``validate_messages`` applies (ContextFit.role_order_runs).  The token is
+    core.constants.TERMINATE_TOKEN, the one that rule reads.
     """
     content = msg.get("content") if isinstance(msg, dict) else None
-    return content is not None and _TERMINATE_TOKEN in content
+    return content is not None and TERMINATE_TOKEN in content
 try:
     redis_client = redis.StrictRedis(
         host=os.environ.get('REDIS_HOST', 'localhost'),
@@ -2281,299 +2272,6 @@ def answered_call_ids(m):
     return ids
 
 
-# ─── Context-window limiters ─────────────────────────────────────────────
-# autogen 0.2.37's MessageHistoryLimiter and MessageTokenLimiter both end the
-# same way (transforms.py:105-106 and :235-236):
-#
-#     if not transforms_util.is_tool_call_valid(truncated_messages):
-#         truncated_messages.pop()
-#
-# is_tool_call_valid() looks only at the FIRST message (role == 'tool',
-# transforms_util.py:117-118), and pop() removes the LAST.  So whenever the
-# window opens on a tool result, the limiter keeps that orphan and throws away
-# the newest message -- usually the instruction the agent is being asked to
-# answer.
-#
-# Live 2026-09-13 11:27:21, CREATE 87400889007 flow 1 action 3: the newest
-# message was ChatInstructor's recipe request.  The StatusVerifier's window
-# opened on two tool results, and the verifier got everything except the
-# request.  09:15-12:35 the same day, 255 of 1,549 ToolMessageHandler inputs
-# opened on a tool result; its own pre-steps explain at most 11 of them.
-#
-# The orphan is not handled here.  ToolMessageHandler comes next in every
-# chain that reaches a model and already converts or drops a leading tool
-# message (and any other orphan).  So the one correction is to put the newest
-# message back; the window is otherwise autogen's own.
-_CONTEXT_LIMITER_CLASSES = None
-
-
-def _context_limiter_classes():
-    """autogen's two limiters with the newest message kept (see above).
-
-    Built on first use, not at module level, so `import helper` still does not
-    import autogen (see the note at the top of this module and
-    tests/unit/test_lazy_autogen_import.py).
-    """
-    global _CONTEXT_LIMITER_CLASSES
-    if _CONTEXT_LIMITER_CLASSES is not None:
-        return _CONTEXT_LIMITER_CLASSES
-
-    def dropped_newest(messages, kept):
-        # autogen pops only when the window's first message is a tool result,
-        # and after the pop that message is still first -- or nothing is left.
-        return (kept is not messages and bool(messages)
-                and (not kept or kept[0].get('role') == 'tool'))
-
-    def note(which, newest):
-        _safe_log('info',
-                  f"[NEWEST-KEPT] autogen {which} opened its window on a tool "
-                  f"result and would have dropped the newest message "
-                  f"(role={newest.get('role')}, name={newest.get('name')}); kept it")
-
-    def same_message(kept_msg, original):
-        # The history limiter keeps the caller's dicts; the token limiter
-        # keeps deep copies whose content it may have cut from the tail
-        # (autogen's cut keeps the head).  So: the same dict, or the same
-        # speaker and call id with the kept content a head of the original.
-        if kept_msg is original:
-            return True
-        if not isinstance(kept_msg, dict) or not isinstance(original, dict):
-            return False
-        if any(kept_msg.get(k) != original.get(k)
-               for k in ('role', 'name', 'tool_call_id')):
-            return False
-        a, b = kept_msg.get('content'), original.get('content')
-        if isinstance(a, str) and isinstance(b, str):
-            return b.startswith(a[:200])
-        return a == b
-
-    def restore_protected(which, messages, kept, bound=None):
-        # Put back every message of the ONE protected set
-        # (core.llm_outbound_logger.protected_messages, which the wire trim
-        # never drops either) that autogen's window left out.  Live
-        # 2026-09-27, REUSE probe liveprobe_reuse_1: 99 of 113
-        # ToolMessageHandler inputs held no message from User -- the token
-        # limiter keeps the newest ~2500 tokens and the task turn is the
-        # oldest message -- so the user's words reached 4 of 77 LLM calls.
-        # Each goes back in its place (before the first kept message that is
-        # newer), cut by ``bound`` like any other message.
-        from core.llm_outbound_logger import protected_messages
-        if kept is messages:
-            return kept
-        missing = [p for p in protected_messages(messages)
-                   if not any(same_message(k, p) for k in kept)]
-        if not missing:
-            return kept
-        kept = list(kept)
-
-        def original_index(k):
-            return next((i for i in range(len(messages) - 1, -1, -1)
-                         if same_message(k, messages[i])), len(messages))
-
-        for p in sorted(missing, key=lambda m: next(
-                i for i, x in enumerate(messages) if x is m)):
-            p_idx = next(i for i, x in enumerate(messages) if x is p)
-            at = next((j for j, k in enumerate(kept)
-                       if original_index(k) > p_idx), len(kept))
-            kept.insert(at, bound(p) if bound else p)
-            _safe_log('info',
-                      f"[PROTECTED-KEPT] autogen {which} dropped a protected "
-                      f"message (role={p.get('role')}, name={p.get('name')}); "
-                      f"put it back at {at}")
-        return kept
-
-    class HistoryLimiter(transforms.MessageHistoryLimiter):
-        def apply_transform(self, messages):
-            kept = super().apply_transform(messages)
-            newest = messages[-1] if messages else None
-            if dropped_newest(messages, kept) and all(m is not newest for m in kept):
-                # The window holds the caller's own dicts, and with room for
-                # two or more messages the newest is the last one autogen put
-                # in -- so the message it popped is exactly this one.
-                kept.append(newest)
-                note('MessageHistoryLimiter', newest)
-            return restore_protected('MessageHistoryLimiter', messages, kept)
-
-    class TokenLimiter(transforms.MessageTokenLimiter):
-        #: Set by token_limiter(turn_window=True): the task turn gets the
-        #: served window's message room (_turn_room), see _widen_turns.
-        #: False: the configured caps only, as autogen's.
-        _turn_window = False
-
-        def apply_transform(self, messages):
-            # autogen's per-message cut (_truncate_tokens below) is handed
-            # the text alone, never the role.  The texts of user turns --
-            # the only turns that keep their head (must_keep_head) -- are
-            # noted here so the cut can tell them apart.  Review of
-            # e1a1aa233: an assistant or tool message holding the separator
-            # kept its head too (~6,000 tokens against 2,500).
-            self._user_texts = {
-                m['content'] for m in messages
-                if isinstance(m, dict) and m.get('role') == 'user'
-                and isinstance(m.get('content'), str)}
-            self._room = self._turn_room()
-            kept = super().apply_transform(messages)
-            if dropped_newest(messages, kept):
-                # autogen cuts the newest message first, with nothing yet
-                # counted against the budget: to max_tokens_per_message, or to
-                # max_tokens when that is smaller.  Give it the same cut.
-                newest = self._bound_message(messages[-1])
-                kept.append(newest)
-                note('MessageTokenLimiter', newest)
-            kept = restore_protected('MessageTokenLimiter', messages, kept,
-                                     bound=self._bound_message)
-            kept = self._widen_turns(messages, kept)
-            return [self._bound_tool_responses(m) for m in kept]
-
-        def _turn_room(self):
-            # The tokens one message of THIS turn's model may hold
-            # (core.llm_outbound_logger.turn_message_room, the wire's message
-            # floor of the live window; None for a hosted model), read per
-            # call: a session keeps its agents across turns and models
-            # (bind_agents_to_turn_model) and llama-server respawns on a tier
-            # change.  The turn's model is get_llm_config's, the list every
-            # seat is bound to.  None, the configured caps, when this limiter
-            # is not in turn-window mode or the room cannot be read.
-            if not self._turn_window:
-                return None
-            try:
-                from core.llm_outbound_logger import turn_message_room
-                room = turn_message_room(get_llm_config()['config_list'])
-            except Exception as e:
-                _safe_log('warning', f"[TURN-WINDOW] message room unreadable, "
-                                     f"configured caps kept: {e}")
-                return None
-            return room if room and room > self._max_tokens_per_message else None
-
-        def _widen_turns(self, messages, kept):
-            # The task turn (core.llm_outbound_logger._task_turn, one of the
-            # protected messages: the newest turn from a person's seat)
-            # carries the first step and the goal's or the person's words;
-            # it keeps up to the turn window's room instead of the
-            # per-message cap.  Only that one: autogen's loop above counted
-            # it at the configured cap, so the history it keeps is unchanged,
-            # and the wire trim is still the last bound.  Live 2026-11-21
-            # (c461aaacc's measure): a CREATE step carried the coding goal's
-            # prompt cut to its first 1,000 tokens, which ends inside
-            # workflow step 5, so steps 6-11 never reached a step.
-            if not self._room:
-                return kept
-            from core.llm_outbound_logger import _task_turn
-            task = _task_turn(messages)
-            if task is None or not isinstance(task.get('content'), str):
-                return kept
-            kept = list(kept)
-            for j, k in enumerate(kept):
-                if not same_message(k, task) or k.get('content') == task['content']:
-                    continue
-                wide = self._truncate_str_to_tokens(task['content'], self._room)
-                if len(wide) > len(k.get('content') or ''):
-                    kept[j] = {**k, 'content': wide}
-            return kept
-
-        def _truncate_tokens(self, text, n_tokens):
-            # autogen keeps a message's first n tokens.  A REUSE dispatch
-            # turn keeps its marker and the user's words whole instead and
-            # loses only steps -- the rule the wire trim applies
-            # (core.llm_outbound_logger.ContextFit.must_keep_head).  Review of
-            # f97b6bed8: words over the 1,000-token per-message cap were cut
-            # here first, the "follow these steps:" boundary with them.
-            from core.llm_outbound_logger import ContextFit
-            from core.constants import WIRE_TRIM_MARKER
-            role = ('user' if text in getattr(self, '_user_texts', ())
-                    else None)
-            keep = ContextFit.must_keep_head(text, role)
-            if not keep:
-                return super()._truncate_tokens(text, n_tokens)
-            util = transforms.transforms_util
-            if util.count_text_tokens(text) <= n_tokens:
-                return text
-            room = (n_tokens - util.count_text_tokens(text[:keep])
-                    - util.count_text_tokens(WIRE_TRIM_MARKER))
-            rest = text[keep:]
-            tail = ''
-            if room > 0 and rest:
-                tail = rest[-max(1, int(len(rest) * room
-                                        / max(1, util.count_text_tokens(rest))
-                                        * 0.9)):]
-            return ContextFit.keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
-
-        def _bound_message(self, msg):
-            # The per-message cut autogen gives every message it keeps (head
-            # kept), for a message put back by restore_protected.  A copy:
-            # the original is the group chat's own.
-            msg = dict(msg)
-            util = transforms.transforms_util
-            if (util.is_content_right_type(msg.get('content'))
-                    and util.should_transform_message(
-                        msg, self._filter_dict, self._exclude_filter)):
-                msg['content'] = self._truncate_str_to_tokens(
-                    msg['content'],
-                    min(self._max_tokens, self._max_tokens_per_message))
-            return msg
-
-        def _bound_tool_responses(self, msg):
-            # autogen cuts a message's 'content' and never reads
-            # 'tool_responses'. A bundled tool reply carries every call's
-            # result there too, and ToolMessageHandler's split (#89) rebuilds
-            # one tool message per call from that list, so each cut above was
-            # undone before the request left. Live 2026-09-14 (#104),
-            # Guardian Convergence action 9: two search_long_term_memory
-            # results, 3,386,616 chars together, passed a 1000-token limit and
-            # every call to the hosted model was a bare 400. The bundle is one
-            # message, so its calls share that message's allowance, and only
-            # when they do not fit (ContextFit.cap_texts). New dicts only:
-            # the list may be the group chat's own.
-            from core.llm_outbound_logger import ContextFit
-            responses = msg.get('tool_responses') if isinstance(msg, dict) else None
-            if not isinstance(responses, list) or not responses:
-                return msg
-            slots = [i for i, r in enumerate(responses)
-                     if isinstance(r, dict) and isinstance(r.get('content'), str)]
-            if not slots:
-                return msg
-            fitted = ContextFit.cap_texts(
-                [responses[i]['content'] for i in slots],
-                min(self._max_tokens, self._max_tokens_per_message))
-            bounded, cut = list(responses), False
-            for i, text in zip(slots, fitted):
-                if text != responses[i]['content']:
-                    bounded[i] = {**responses[i], 'content': text}
-                    cut = True
-            return {**msg, 'tool_responses': bounded} if cut else msg
-
-    _CONTEXT_LIMITER_CLASSES = (HistoryLimiter, TokenLimiter)
-    return _CONTEXT_LIMITER_CLASSES
-
-
-def history_limiter(max_messages, keep_first_message=False):
-    """autogen's MessageHistoryLimiter, minus its newest-message pop (above)."""
-    return _context_limiter_classes()[0](
-        max_messages=max_messages, keep_first_message=keep_first_message)
-
-
-def token_limiter(max_tokens, max_tokens_per_message, min_tokens=0, *,
-                  turn_window=False):
-    """autogen's MessageTokenLimiter, minus its newest-message pop (above).
-
-    ``turn_window``: the seats' context limiter (create_recipe's and
-    reuse_recipe's context_handling).  Its task turn (the person's words
-    and the first step; a goal turn's whole prompt) keeps up to the message
-    room of the model the turn is served by
-    (core.llm_outbound_logger.turn_message_room: 3,072 at a 12,288 window)
-    rather than ``max_tokens_per_message``; every other message, and the
-    budget autogen's loop spends, keep the configured caps.
-    Owner 2026-11-21: "make the agent harness context window aware of the
-    model being served".  Off for every other limiter (the speaker-selection
-    transforms, the tests that hold this class to autogen's own), which keep
-    the fixed caps."""
-    limiter = _context_limiter_classes()[1](
-        max_tokens=max_tokens, max_tokens_per_message=max_tokens_per_message,
-        min_tokens=min_tokens)
-    limiter._turn_window = bool(turn_window)
-    return limiter
-
-
 class ToolMessageHandler:
     """Handles tool messages in the conversation history to prevent tool_call_id errors.
 
@@ -2708,18 +2406,25 @@ class ToolMessageHandler:
         # Fix:
         #   1. Drop empty-content assistant messages that have no tool_calls
         #      / function_call (they're autogen placeholders, not real
-        #      replies).
+        #      replies), the empty user turns that are the same placeholder
+        #      seen from the other side, and a consumed bare TERMINATE.
         #   2. Coalesce consecutive same-role messages by joining their
         #      content with two newlines, so a {Assistant, Assistant} pair
         #      becomes a single Assistant with merged text.  Tool-call /
         #      function-call carrying messages are preserved as-is so
         #      they don't get silently dropped.
         #
+        # The rules, and the measured reason for each, live in
+        # ContextFit.role_order_runs and ContextFit.role_order_join: one plan
+        # with two callers, this guard and the seats' bound
+        # (ContextFit.fit_seat_history), which judges the turns this guard
+        # will make (review rv_d6b2 F1).
+        #
         # This is purely defensive — if the upstream loop emits clean
         # alternating messages, this is a no-op.  Surfaces dropped /
         # merged events at INFO so future diagnoses are visible.
+        from core.llm_outbound_logger import ContextFit
         try:
-            cleaned: List[Dict] = []
             # Accumulate and log ONCE per invocation instead of once per
             # message.  The intent above ("surface dropped/merged events at
             # INFO so future diagnoses are visible") is right and is kept —
@@ -2737,126 +2442,22 @@ class ToolMessageHandler:
             # Demoting to DEBUG was the obvious alternative and is worse: it
             # would silence the signal precisely when a livelock makes it
             # loudest, which is when you need it.
-            _dropped: List[str] = []
-            _dropped_user: List[str] = []
-            _coalesced: List[str] = []
-            # id(merged message) -> the seats its parts were posted from.
-            _merged_from: Dict[int, set] = {}
-            _stale_terms: List[str] = []
-            _last_idx = len(messages) - 1
-            for i, msg in enumerate(messages):
-                role = (msg.get('role') or '').lower()
-                content = msg.get('content')
-                has_calls = bool(msg.get('tool_calls') or msg.get('function_call'))
-                _empty = content is None or (isinstance(content, str) and content.strip() == '')
-                # Drop empty assistant placeholders (no content + no tool calls)
-                if role == 'assistant' and not has_calls and _empty:
-                    _dropped.append(f"{i}({msg.get('name','unknown')})")
-                    continue
-                # Drop an empty USER message too: the same placeholder seen
-                # from the other side.  In a group chat another agent's turn
-                # reaches the speaker as role=user, so an agent that said
-                # nothing arrives as {"role": "user", "content": ""}.  The
-                # hosted Qwen endpoint answers any request holding one with a
-                # bare 400 "invalid request".  Measured on central 2026-09-13:
-                # a recipe request opening with Message[0] user/Assistant ""
-                # failed, and the same conversation passed once that message
-                # had text or was removed, with or without its name field.
-                if role == 'user' and not has_calls and _empty:
-                    _dropped_user.append(f"{i}({msg.get('name','unknown')})")
-                    continue
-                # Drop a CONSUMED bare TERMINATE — same class of artifact as the
-                # empty placeholder above: a control token, already acted on,
-                # carrying no content for the turn being built.
-                #
-                # It matters because the coalescing below CONCATENATES contents.
-                # A stale token merged into a later message makes
-                # _is_terminate_msg (a substring match, by design) fire on that
-                # message, and autogen applies this transform BEFORE any reply
-                # function (conversable_agent.py:2059) — so
-                # check_termination_and_human_reply returns (True, None),
-                # generate_reply returns None, and run_chat breaks
-                # (groupchat.py:1190) without ever calling the model.
-                #
-                # Measured live 2026-09-05, agent 88601674818 action 3: three
-                # attempts in 137 ms, llama-server /slots byte-identical across
-                # the turn, retry budget spent, HITL question repeating forever.
-                #
-                # Only a token that is NOT the last message qualifies.  A live
-                # TERMINATE still terminates — dropping that would loop the
-                # group chat forever, the opposite failure.
-                #
-                # role='tool' is excluded here for the same reason it is
-                # excluded from the coalescing below: a tool message is an
-                # answer slot keyed by tool_call_id, so dropping one always
-                # orphans its call and mints a placeholder over the real
-                # output.  A result that happens to read TERMINATE is a
-                # RESULT, never a control token.  Unlike the coalescing case
-                # this one has not been observed in production — it is the
-                # same invariant applied at the sibling site, pinned by test.
-                if (not has_calls and i < _last_idx
-                        and role != 'tool'
-                        and isinstance(content, str)
-                        and content.strip() == _TERMINATE_TOKEN):
-                    _stale_terms.append(f"{i}({msg.get('name','unknown')})")
-                    continue
-                # Coalesce consecutive same-role messages.
-                #
-                # NOT role='tool'.  A tool message is an ANSWER SLOT addressed
-                # by tool_call_id, not prose: merging two of them keeps only
-                # the first id, so every other call is left unanswered and
-                # :1889 stamps HISTORICAL_TOOL_PLACEHOLDER over output that
-                # really was produced.  The guard already refuses to merge a
-                # message that CARRIES tool_calls for exactly this reason
-                # ("would silently drop the call") — that protected the
-                # question and never the answer, because a tool message has
-                # no 'tool_calls' key and so has_calls is False here.
-                #
-                # Measured live 2026-09-07 on the installed build: 104
-                # occurrences across two log rotations, e.g. 03:47:27 merged
-                # indices 10..16 — seven results into one message, six answers
-                # destroyed in a single call.
-                #
-                # Nothing is lost by excluding them.  The 400 this guard
-                # exists to prevent is the user/assistant alternation rule;
-                # consecutive tool messages are REQUIRED by that same API,
-                # one per tool_call in a parallel-call assistant message.
-                if cleaned:
-                    prev = cleaned[-1]
-                    prev_role = (prev.get('role') or '').lower()
-                    prev_has_calls = bool(prev.get('tool_calls') or prev.get('function_call'))
-                    if (prev_role == role
-                            and role != 'tool'
-                            and not prev_has_calls
-                            and not has_calls
-                            and isinstance(prev.get('content'), str)
-                            and isinstance(content, str)):
-                        merged = prev['content']
-                        if content.strip():
-                            merged = (merged + '\n\n' + content
-                                      if merged.strip() else content)
-                        prev['content'] = merged
-                        _merged_from.setdefault(
-                            id(prev), {str(prev.get('name') or '')}).add(
-                                str(msg.get('name') or ''))
-                        _coalesced.append(f"{i-1}+{i}({role})")
-                        continue
-                cleaned.append(msg)
+            runs, dropped = ContextFit.role_order_runs(messages)
+
+            def _at(i):
+                return f"{i}({messages[i].get('name','unknown')})"
+            _dropped: List[str] = [_at(i) for i, why in dropped if why == 'assistant']
+            _dropped_user: List[str] = [_at(i) for i, why in dropped if why == 'user']
+            _stale_terms: List[str] = [_at(i) for i, why in dropped if why == 'terminate']
+            _coalesced: List[str] = [f"{i-1}+{i}({(messages[i].get('role') or '').lower()})"
+                                     for run in runs for i in run[1:]]
+            cleaned: List[Dict] = []
+            for run in runs:
+                kept = messages[run[0]]
+                if len(run) > 1:
+                    kept['content'] = ContextFit.role_order_join(messages, run)
+                cleaned.append(kept)
             messages = cleaned
-            # A merged turn keeps its first part's name, so a person's reply
-            # merged after a verifier verdict leaves no person seat on the
-            # wire, and the trim's task turn (core.llm_outbound_logger.
-            # _task_turn) could not protect it: live 2026-11-21 12:46:45, the
-            # reply "I am the child" was trimmed from the next step's
-            # request.  The seats it came from are recorded out of band;
-            # renaming it would put the verdict under the person's name.
-            if _merged_from:
-                from core.constants import PERSON_SEATS
-                from core.llm_outbound_logger import note_merged_seats
-                for _m in cleaned:
-                    _seats = _merged_from.get(id(_m))
-                    if _seats and _seats & PERSON_SEATS:
-                        note_merged_seats(_m.get('content'), _seats)
 
             # One line per invocation, only when the guard actually acted.
             # Indices are capped so a pathological turn cannot reintroduce the
@@ -2900,7 +2501,6 @@ class ToolMessageHandler:
         # applies the same rule but only sees local llama-server traffic, so
         # this last step of the agent path applies it too.  Dropping empty
         # user messages above can itself be what leaves none.
-        from core.llm_outbound_logger import ContextFit
         if ContextFit.ensure_user_turn(messages):
             current_app.logger.info(
                 "[ROLE-ORDER-GUARD] no user turn left; seeded one "
@@ -5931,14 +5531,18 @@ def create_visual_agent(user_id,prompt_id):
     # The window every other leg keeps (core.constants AUTOGEN_*); the
     # visual leg kept 3500 tokens, the value the 2026-05-20 change lowered
     # to 2500 in four other sites and missed here.
+    # On a turn the local llama-server alone serves, the wire fits the
+    # history instead (ContextFit.seat_window, read from this turn's list).
     from core.constants import (AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                 AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
+    from core.llm_outbound_logger import ContextFit
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
-                          max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-                          min_tokens=0),
+            *ContextFit.seat_window(
+                max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True,
+                max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+                min_tokens=0, config_list=lambda: get_llm_config()['config_list']),
             ToolMessageHandler(),
         ]
     )

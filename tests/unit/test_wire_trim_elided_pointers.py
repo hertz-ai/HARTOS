@@ -351,3 +351,96 @@ def test_the_store_is_bounded_by_count_and_by_bytes(store, monkeypatch):
     lol._evict_elided()
     left2 = sorted(p.name for p in store.glob('elided_*_agent_data.json'))
     assert left2 == left[-2:], left2
+
+
+def test_an_unchanged_item_is_touched_not_written_again(store, monkeypatch):
+    """Every call of a session elides the same old results again: 54 items
+    per call at 526 messages, 81 ms of atomic writes (rv_d6b2 p3_cost).  An
+    item this process wrote, whose file is still that write, is not written
+    again; its mtime is refreshed, which is what the sweep orders by
+    (_evict_elided), and its text still reads back.  Another kind, a file
+    changed on disk, or a file gone is written as before."""
+    import os
+    import core.cache_loaders as cl
+    writes = []
+    real = cl.save_agent_data
+
+    def saving(prompt_id, data):
+        writes.append(prompt_id)
+        return real(prompt_id, data)
+    monkeypatch.setattr(cl, 'save_agent_data', saving)
+    text = 'RESULT ' + 'row ' * 500
+    pid = lol._elided_id(text)
+    scope = lol.elision_scope(user_id='u1')
+    path = store / ('%s_agent_data.json' % lol._elided_item(scope, pid))
+
+    def save(kind='a tool result', request_id='r1'):
+        return lol._save_elided({pid: {'text': text, 'kind': kind, 'at': 1.0,
+                                       'request_id': request_id}}, scope)
+
+    assert save() and len(writes) == 1
+    first = path.stat().st_mtime_ns
+    other = pid[:-1] + ('0' if pid[-1] != '0' else '1')
+    lol._save_elided({other: {'text': 'x', 'kind': 'a tool result', 'at': 1.0,
+                              'request_id': 'r1'}}, scope)
+    later = (store / ('%s_agent_data.json' % lol._elided_item(scope, other))
+             ).stat().st_mtime_ns
+    assert len(writes) == 2
+
+    assert save(request_id='r2')
+    assert len(writes) == 2, 'an unchanged item was written again'
+    assert path.stat().st_mtime_ns >= max(first, later)
+    assert lol.read_elided(pid, scope) == text
+
+    assert save(kind='a user turn') and len(writes) == 3
+    assert save(kind='a user turn') and len(writes) == 3
+    raw = path.read_bytes()
+    path.write_bytes(raw + b' ')   # another writer changed the file
+    assert save(kind='a user turn') and len(writes) == 4
+    assert lol.read_elided(pid, scope) == text
+    os.remove(path)
+    assert save(kind='a user turn') and len(writes) == 5
+    assert lol.read_elided(pid, scope) == text
+
+
+def test_an_item_written_under_another_data_key_is_written_again(store, monkeypatch):
+    """The touch above trusts a file this process wrote, and the file is
+    encrypted with the HEVOLVE_DATA_KEY of its write.  Touched after the key
+    changed, it stayed under the old key, and read_elided, which decrypts
+    with the new one, found nothing; touched after a key was first set, it
+    stayed plaintext.  What _keep_elided remembers holds the key's
+    fingerprint (security.crypto.data_key_fingerprint), so after either
+    change the item is written again, under the key now set."""
+    import core.cache_loaders as cl
+    from cryptography.fernet import Fernet
+    from security.crypto import _FERNET_PREFIX
+    monkeypatch.setattr('security.secrets_manager.get_secret',
+                        lambda name, default='': '')
+    monkeypatch.delenv('HEVOLVE_DATA_KEY', raising=False)
+    writes = []
+    real = cl.save_agent_data
+
+    def saving(prompt_id, data):
+        writes.append(prompt_id)
+        return real(prompt_id, data)
+    monkeypatch.setattr(cl, 'save_agent_data', saving)
+    text = 'RESULT ' + 'row ' * 500
+    pid = lol._elided_id(text)
+    scope = lol.elision_scope(user_id='u1')
+    path = store / ('%s_agent_data.json' % lol._elided_item(scope, pid))
+
+    def save():
+        return lol._save_elided({pid: {'text': text, 'kind': 'a tool result',
+                                       'at': 1.0, 'request_id': 'r1'}}, scope)
+
+    assert save() and save() and len(writes) == 1, 'premise: unchanged, touched'
+    assert not path.read_bytes().startswith(_FERNET_PREFIX)
+
+    monkeypatch.setenv('HEVOLVE_DATA_KEY', Fernet.generate_key().decode())
+    assert save() and len(writes) == 2, 'a plaintext item was touched under a key'
+    assert path.read_bytes().startswith(_FERNET_PREFIX)
+    assert save() and len(writes) == 2, 'premise: unchanged under one key, touched'
+
+    monkeypatch.setenv('HEVOLVE_DATA_KEY', Fernet.generate_key().decode())
+    assert save() and len(writes) == 3, 'an item under the old key was touched'
+    assert lol.read_elided(pid, scope) == text

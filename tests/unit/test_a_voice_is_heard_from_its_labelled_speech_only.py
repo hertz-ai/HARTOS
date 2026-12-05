@@ -217,7 +217,8 @@ class TestThePhoneRoute:
             w.setframerate(RATE)
             w.writeframes(_audio(1.5, VOICE))
         clip.seek(0)
-        monkeypatch.setattr(wt, 'whisper_transcribe', lambda path, lang: json.dumps({'text': 'ball'}))
+        monkeypatch.setattr(wt, 'whisper_transcribe',
+                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=PERSON), _Db()))
         phonetic_tool.want_phones(PERSON, False, AGENT)

@@ -77,5 +77,8 @@ def test_browser_post_maps_non_success_status(monkeypatch):
     _inject_fake_loop(monkeypatch, captured, status='max_iterations')
     from integrations.marketing.browser_poster import post_to_platform_via_browser
     res = post_to_platform_via_browser('twitter', body='hi')
-    assert res['ok'] is False and res['status'] == 'max_iterations'
+    # Not published is a refusal (#370 item 12): its status takes the
+    # 'status' key, so the loop's own word is under 'browser_status'.
+    assert res['ok'] is False and res['browser_status'] == 'max_iterations'
+    assert (res['status'], res['refused']) == ('refused', 'not_published')
     assert 'message' in captured  # it DID attempt (loop ran), just didn't finish

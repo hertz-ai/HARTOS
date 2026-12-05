@@ -1273,8 +1273,8 @@ def undelivered_summary(data: Dict, limit: int = UNDELIVERED_LIST_LIMIT) -> Dict
 
     The two go to different places in a tool's result.  The counts go at
     its HEAD: a long tool result meets two cuts, and both keep the head --
-    the seats' token_limiter (hartos.helper, AUTOGEN_MESSAGE_TOKENS_PER_
-    MESSAGE) keeps only the head, and the wire trim keeps the head and the
+    the seats' window on a turn with a hosted model (ContextFit.seat_window,
+    AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE) keeps only the head, and the wire trim keeps the head and the
     tail.  The rows stay where they were.  Review of fe99feac3: counts
     moved to the tail survived the wire trim but reached the model less
     often than before through the seats' cut, which comes first."""

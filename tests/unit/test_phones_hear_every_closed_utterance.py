@@ -239,11 +239,12 @@ class TestThePhoneRouteReadsTheSameCheck:
         with app.test_client() as c:
             yield c
 
-    def _post(self, client, monkeypatch, text, wanted, error=None):
+    def _post(self, client, monkeypatch, text, wanted, error=None, token='t', decoded_for=None):
         from integrations.service_tools import whisper_tool, phonetic_tool
         from integrations.social import auth
         from core.resonance_identifier import ResonanceIdentifier
         closed, heard = [], []
+        decoded_for = [] if decoded_for is None else decoded_for
 
         class _Db:
             def close(self):
@@ -251,8 +252,11 @@ class TestThePhoneRouteReadsTheSameCheck:
         body = {'text': text}
         if error:
             body['error'] = error
-        monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang: json.dumps(body))
+
+        def _transcribe(path, lang, person=None):
+            decoded_for.append(person)
+            return json.dumps(body)
+        monkeypatch.setattr(whisper_tool, 'whisper_transcribe', _transcribe)
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=42), _Db()))
         monkeypatch.setattr(phonetic_tool, 'phones_wanted', lambda uid: wanted)
@@ -260,8 +264,27 @@ class TestThePhoneRouteReadsTheSameCheck:
                             lambda self, uid, path, words: heard.append((uid, words)))
         resp = client.post('/api/voice/transcribe', data={
             'audio': (io.BytesIO(b'RIFF....WAVE'), 'clip.wav')},
-            content_type='multipart/form-data', headers={'Authorization': 'Bearer t'})
+            content_type='multipart/form-data',
+            headers={'Authorization': 'Bearer ' + token} if token else {})
         return resp, heard, closed
+
+    def test_the_clip_is_decoded_for_the_person_who_sent_it(self, client, monkeypatch):
+        # Owner 2026-12-05: the child speaks on the phone, Tamil and English.
+        # The phone's clip is decoded for its signed-in person, so an unsure
+        # clip is heard in their languages (whisper_transcribe's person), as
+        # their own mic's stream is; the token is read before the decode.
+        decoded_for = []
+        resp, heard, closed = self._post(client, monkeypatch, 'ball', wanted=False,
+                                         decoded_for=decoded_for)
+        assert resp.status_code == 200
+        assert decoded_for == ['42'] and closed == [True]
+
+    def test_a_clip_with_no_token_is_decoded_as_before(self, client, monkeypatch):
+        decoded_for = []
+        resp, heard, closed = self._post(client, monkeypatch, 'ball', wanted=False,
+                                         token=None, decoded_for=decoded_for)
+        assert resp.status_code == 200
+        assert decoded_for == [None] and heard == [] and closed == []
 
     def test_a_clip_with_no_words_is_heard_for_a_speech_agent(self, client, monkeypatch):
         resp, heard, closed = self._post(client, monkeypatch, '', wanted=True)
@@ -281,3 +304,62 @@ class TestThePhoneRouteReadsTheSameCheck:
         _, heard, _ = self._post(client, monkeypatch, '', wanted=True,
                                  error='the speech worker crashed')
         assert heard == []
+
+
+# -- the phone's clip is decoded in its person's languages -------------------
+class TestAnUploadIsDecodedInItsPersonsLanguages:
+    """whisper_transcribe hands the worker the same language set the person's
+    own mic stream is decoded in (_narrowing_languages): their agent's saved
+    languages, their preferred language and English.  The worker's decode
+    reads 'languages' for an upload as for a stream's final."""
+
+    @pytest.fixture
+    def sent(self, monkeypatch):
+        from integrations.service_tools import whisper_tool, phonetic_tool
+        import core.user_lang as user_lang
+        requests, asked = [], []
+
+        def _stt_call(req):
+            requests.append(req)
+            return {'raw_json': json.dumps({'text': 'pandhu', 'language': 'ta'})}
+
+        def _stt_languages(person, agent=None):
+            asked.append((person, agent))
+            return ('ta', 'en')
+        monkeypatch.setattr(whisper_tool, '_stt_call', _stt_call)
+        monkeypatch.setattr(whisper_tool, '_audit_transcript', lambda *a: None)
+        monkeypatch.setattr(user_lang, 'stt_languages', _stt_languages)
+        monkeypatch.setattr(phonetic_tool, 'current_agent', lambda person: '9301')
+        return SimpleNamespace(requests=requests, asked=asked)
+
+    def test_a_persons_clip_is_decoded_in_their_languages(self, sent):
+        from integrations.service_tools import whisper_tool
+        out = json.loads(whisper_tool.whisper_transcribe('clip.wav', None, person='42'))
+        assert out['text'] == 'pandhu'
+        (req,) = sent.requests
+        assert req['languages'] == ['ta', 'en'] and req['closed'] == 'upload'
+        assert sent.asked == [('42', '9301')]
+
+    def test_a_clip_with_no_person_is_decoded_as_before(self, sent):
+        from integrations.service_tools import whisper_tool
+        whisper_tool.whisper_transcribe('clip.wav', None)
+        (req,) = sent.requests
+        assert req['languages'] is None and sent.asked == []
+
+    def test_a_forced_language_decides_alone(self, sent):
+        from integrations.service_tools import whisper_tool
+        whisper_tool.whisper_transcribe('clip.wav', 'ta', person='42')
+        (req,) = sent.requests
+        assert req['languages'] is None and req['language'] == 'ta'
+        assert sent.asked == []
+
+    def test_a_store_that_cannot_be_read_decodes_as_before(self, sent, monkeypatch):
+        import core.user_lang as user_lang
+        from integrations.service_tools import whisper_tool
+
+        def _broken(person, agent=None):
+            raise OSError('the store is locked')
+        monkeypatch.setattr(user_lang, 'stt_languages', _broken)
+        out = json.loads(whisper_tool.whisper_transcribe('clip.wav', None, person='42'))
+        (req,) = sent.requests
+        assert req['languages'] is None and out['text'] == 'pandhu'

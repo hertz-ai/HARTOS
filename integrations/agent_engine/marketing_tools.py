@@ -16,7 +16,6 @@ from types import MappingProxyType
 from typing import Annotated, Optional
 
 from core.intelligence_preference import IntelligencePreference
-from core.tool_refusal import ToolRefused
 
 logger = logging.getLogger('hevolve_social')
 
@@ -58,22 +57,29 @@ def _external_post_allowed(user_id: str) -> bool:
         return False
 
 
-def _consent_required_result(channel: str) -> str:
-    """Canonical 'blocked — needs operator consent' result for external posts."""
+def _consent_required_result(channel: str, tool: str) -> str:
+    """Canonical 'blocked — needs operator consent' result for external
+    posts: a refusal of ``tool`` (core.tool_refusal.refusal_fields), which
+    the tool raises where it hands it on (raise_if_refused, D2; #370).
+    Only the operator grants the consent, so no call of the tool fixes it
+    (_retry_when_no_call_can_fix)."""
+    from core.tool_refusal import refusal_fields
+    problem = (f"External posting to {channel} requires standing operator "
+               f"consent ('{_EXTERNAL_POST_CONSENT}').")
+    fix = (f"The operator enables it: "
+           f"HEVOLVE_AUTONOMOUS_MARKETING=1 for the system identities, or "
+           f"POST /api/social/consent "
+           f"{{'consent_type':'{_EXTERNAL_POST_CONSENT}','scope':'*'}} for "
+           f"their own. Until then, post on-platform with create_social_post "
+           f"and note the gap.")
     return json.dumps({
         'success': False,
         'ok': False,
         'consent_required': _EXTERNAL_POST_CONSENT,
         'channel': channel,
-        'error': (
-            f"External posting to {channel} requires standing operator consent "
-            f"('{_EXTERNAL_POST_CONSENT}'). The operator enables it: "
-            f"HEVOLVE_AUTONOMOUS_MARKETING=1 for the system identities, or "
-            f"POST /api/social/consent "
-            f"{{'consent_type':'{_EXTERNAL_POST_CONSENT}','scope':'*'}} for "
-            f"their own. Until then, post on-platform with create_social_post "
-            f"and note the gap."
-        ),
+        'error': f"{problem} {fix}",
+        **refusal_fields(tool, 'consent_required', problem, fix,
+                         retry=_retry_when_no_call_can_fix()),
     })
 
 
@@ -194,7 +200,8 @@ def _channel_turned_off(channel: str, meta: dict) -> Optional[str]:
               f"back on."))
 
 
-def _connect_or_ask(channel: str, meta: dict, adapter=None, known=None) -> str:
+def _connect_or_ask(channel: str, meta: dict, adapter=None, known=None,
+                    tool: str = 'post_to_channel') -> str:
     """``channel`` is not running here: connect it from what the owner
     entered, or ask the owner for it.  ``adapter`` is the channel's adapter
     in the live registry, if any.  ``known``: the settings already known
@@ -237,6 +244,15 @@ def _connect_or_ask(channel: str, meta: dict, adapter=None, known=None) -> str:
     with no owner connects nothing: there is nobody to connect it for.
     post_to_channel's own connects of a channel run one at a time
     (_connect_lock); other connect paths do not take that lock.
+
+    An answer that says the post cannot be done (nothing the owner types
+    would start the channel, no owner, connected another way, not
+    startable here) carries ``tool``'s refusal fields
+    (core.tool_refusal.refusal_fields), so ``tool`` raises it
+    (raise_if_refused, D2; #370 item 12).  A pending answer (still
+    connecting, the owner asked) and the owner's "no" are answers.  It
+    RETURNS every answer: outreach_crm_tools._connect_goal_mailbox reads
+    its keys.
     """
     account = None
     if known:
@@ -244,12 +260,14 @@ def _connect_or_ask(channel: str, meta: dict, adapter=None, known=None) -> str:
             FlaskChannelIntegration)
         account = FlaskChannelIntegration.channel_account(channel, known)
     with _connect_lock(channel, account):
-        return _connect_or_ask_locked(channel, meta, adapter, known, account)
+        return _connect_or_ask_locked(channel, meta, adapter, known, account,
+                                      tool)
 
 
 def _connect_or_ask_locked(channel: str, meta: dict, adapter, known=None,
-                           account=None) -> str:
+                           account=None, tool: str = 'post_to_channel') -> str:
     """_connect_or_ask, under the channel's (account's) connect lock."""
+    from core.tool_refusal import refusal_fields
     from integrations.channels.agent_tools import (
         LINKED_FROM_PHONE, SERVER_SETTINGS, SEVERAL_CREDENTIALS, START_FAILED,
         build_channel_tool_closures, chat_connect_blocker,
@@ -300,23 +318,27 @@ def _connect_or_ask_locked(channel: str, meta: dict, adapter, known=None,
                                       f"those cannot be connected from here")}
                .get(kind) or (f"this server cannot run {display} until the "
                               f"operator sets {', '.join(detail or [])}"))
+        error = f"{display} is not connected, so nothing was posted: {why}."
+        fix = (f"Nothing asked: an answer would not start {display}. For a "
+               f"site the owner is signed in to on the desktop, "
+               f"post_to_channel_via_browser posts through their browser.")
         return _not_posted(
-            channel, f"{display} is not connected, so nothing was posted: {why}.",
-            needs_owner=False, cannot_connect_here=True,
-            next=(f"Nothing asked: an answer would not start {display}. For a "
-                  f"site the owner is signed in to on the desktop, "
-                  f"post_to_channel_via_browser posts through their browser."))
+            channel, error, needs_owner=False, cannot_connect_here=True,
+            next=fix, **refusal_fields(tool, 'cannot_connect_here', error, fix,
+                                       retry=_retry_when_no_call_can_fix()))
 
     from hartos.ai_key_vault import get_ai_key_vault, request_credential
     from integrations.agent_engine.capability_setup import setup_owner
     owner = setup_owner()
     if not owner:
+        error = (f"{display} is not connected, and this node has no owner "
+                 f"to connect it for or to ask (HEVOLVE_OWNER_USER_ID is "
+                 f"not set), so nothing was posted.")
+        fix = f"Nothing was asked. Do not report a post on {display}."
         return _not_posted(
-            channel, (f"{display} is not connected, and this node has no owner "
-                      f"to connect it for or to ask (HEVOLVE_OWNER_USER_ID is "
-                      f"not set), so nothing was posted."),
-            needs_owner=True,
-            next=f"Nothing was asked. Do not report a post on {display}.")
+            channel, error, needs_owner=True, next=fix,
+            **refusal_fields(tool, 'no_owner', error, fix,
+                             retry=_retry_when_no_call_can_fix()))
     if several:
         return _ask_for_several(channel, meta, display, owner)
     labels = {f.get('key'): f.get('label') or f.get('key')
@@ -377,16 +399,19 @@ def _connect_or_ask_locked(channel: str, meta: dict, adapter, known=None,
                 # 1feb76f14).  That start's own watcher told the owner how
                 # it went.  An owner value changed since, by any path, is
                 # theirs and is tried (owner_changed; review of b6dcae15e).
+                error = (f"{display} is not running, and it was last "
+                         f"connected with a different {label} than the "
+                         f"one the owner entered here, so nothing was "
+                         f"posted.")
+                fix = (f"Nothing asked and nothing reconnected: {display} "
+                       f"was last connected another way, and that connect "
+                       f"tells the owner how it went. Do not report a post "
+                       f"on {display}.")
                 return _not_posted(
-                    channel, (f"{display} is not running, and it was last "
-                              f"connected with a different {label} than the "
-                              f"one the owner entered here, so nothing was "
-                              f"posted."),
-                    needs_owner=False, connected_elsewhere=True,
-                    next=(f"Nothing asked and nothing reconnected: {display} "
-                          f"was last connected another way, and that connect "
-                          f"tells the owner how it went. Do not report a post "
-                          f"on {display}."))
+                    channel, error, needs_owner=False, connected_elsewhere=True,
+                    next=fix, **refusal_fields(
+                        tool, 'connected_elsewhere', error, fix,
+                        retry=_retry_when_no_call_can_fix()))
             if latest['state'] == START_FAILED:
                 # This very value's start failed, and the owner has entered
                 # nothing since: ask for another.
@@ -420,13 +445,15 @@ def _connect_or_ask_locked(channel: str, meta: dict, adapter, known=None,
             # the owner types would change that, so nothing is asked.  A
             # start of another value landing meanwhile is not taken as
             # ours (review of 1feb76f14).  The agent never sees the value.
+            error = (f"{display} could not be started here, so nothing "
+                     f"was posted: {started}")
+            fix = (f"Nothing asked: a value from the owner would not "
+                   f"start {display}. Do not report a post on {display}.")
             return _not_posted(
-                channel, (f"{display} could not be started here, so nothing "
-                          f"was posted: {started}"),
-                needs_owner=False, cannot_connect_here=True,
-                register_channel=started,
-                next=(f"Nothing asked: a value from the owner would not "
-                      f"start {display}. Do not report a post on {display}."))
+                channel, error, needs_owner=False, cannot_connect_here=True,
+                register_channel=started, next=fix,
+                **refusal_fields(tool, 'cannot_connect_here', error, fix,
+                                 retry=_retry_when_no_call_can_fix()))
         return _not_posted(
             channel, f"{display} was not connected, so nothing was posted yet.",
             connecting=True, register_channel=started,
@@ -550,16 +577,21 @@ def _ask_where_to_post(channel: str, meta: dict) -> Optional[str]:
     writer of announce_chat_id, which refuses what the broadcaster would.
     A refused answer is named in the next question, so the owner knows why
     they are asked again."""
+    from core.tool_refusal import refusal_fields
     from integrations.agent_engine import person_ask
     from integrations.agent_engine.capability_setup import setup_owner
     display = meta.get('display_name') or channel
     owner = setup_owner()
     if not owner:
+        error = (f"{display} has no announcement destination and this "
+                 f"node has no owner to ask (HEVOLVE_OWNER_USER_ID is not "
+                 f"set), so nothing was posted.")
         return _not_posted(
-            channel, (f"{display} has no announcement destination and this "
-                      f"node has no owner to ask (HEVOLVE_OWNER_USER_ID is not "
-                      f"set), so nothing was posted."),
-            needs_owner=True)
+            channel, error, needs_owner=True,
+            **refusal_fields('post_to_channel', 'no_owner', error,
+                             f"Nothing was asked. Do not report a post on "
+                             f"{display}",
+                             retry=_retry_when_no_call_can_fix()))
     with _DESTINATION_LOCK:
         ask_id = _DESTINATION_ASKS.get(channel)
     if ask_id:
@@ -591,10 +623,15 @@ def _ask_where_to_post(channel: str, meta: dict) -> Optional[str]:
         'submit_label': 'Save',
     })
     if not out.get('ok'):
+        error = (f"{display} has no announcement destination, and the "
+                 f"owner could not be asked ({out.get('refused')}), so "
+                 f"nothing was posted.")
         return _not_posted(
-            channel, (f"{display} has no announcement destination, and the "
-                      f"owner could not be asked ({out.get('refused')}), so "
-                      f"nothing was posted."), needs_owner=True)
+            channel, error, needs_owner=True,
+            **refusal_fields('post_to_channel', 'owner_not_asked', error,
+                             f"Nothing was asked. Do not report a post on "
+                             f"{display}",
+                             retry=_retry_when_no_call_can_fix()))
     new_ask = out['ask_id']
     with _DESTINATION_LOCK:
         first = _DESTINATION_ASKS.get(channel) != new_ask
@@ -648,17 +685,23 @@ def _post_to_channel(channel, content, media_url=None) -> str:
     "do not post it again", never as not sent (a retry posted it twice).
     """
     import concurrent.futures
+    from core.tool_refusal import RETRY_AFTER_FIX, refusal_fields
     from integrations.channels.flask_integration import (
         CHANNEL_SEND_WAIT_S, get_channel_integration)
     from integrations.channels.metadata import get_channel_metadata, list_all_channels
     channel = str(channel or '').strip().lower()
     meta = get_channel_metadata(channel)
     if not meta:
-        return _not_posted(channel, (
-            f"There is no {channel} channel to post through, so nothing was "
-            f"posted. Channels: {', '.join(sorted(list_all_channels()))}. "
-            f"For a site the owner is signed in to on the desktop, "
-            f"post_to_channel_via_browser posts through their browser."))
+        error = (f"There is no {channel} channel to post through, so nothing "
+                 f"was posted. Channels: "
+                 f"{', '.join(sorted(list_all_channels()))}. For a site the "
+                 f"owner is signed in to on the desktop, "
+                 f"post_to_channel_via_browser posts through their browser.")
+        return _not_posted(channel, error, **refusal_fields(
+            'post_to_channel', 'no_such_channel', error,
+            "Call post_to_channel with one of the channels named, or "
+            "post_to_channel_via_browser for a site the owner is signed in to",
+            retry=RETRY_AFTER_FIX))
     turned_off = _channel_turned_off(channel, meta)
     if turned_off:
         return turned_off
@@ -670,13 +713,15 @@ def _post_to_channel(channel, content, media_url=None) -> str:
         # is connected and nothing is asked (review of f8fdb9c64: every
         # answer was refused and asked again on every post).
         display = meta.get('display_name') or channel
+        error = (f"{display} has no announcement destination, and on "
+                 f"{display} announcements go only to a destination that "
+                 f"subscribed to them, so nothing was posted.")
+        fix = (f"Nothing asked: no answer would let {display} post. Post on "
+               f"a channel with groups or channels people joined.")
         return _not_posted(
-            channel, (f"{display} has no announcement destination, and on "
-                      f"{display} announcements go only to a destination that "
-                      f"subscribed to them, so nothing was posted."),
-            needs_owner=False, cannot_post_here=True,
-            next=(f"Nothing asked: no answer would let {display} post. Post on "
-                  f"a channel with groups or channels people joined."))
+            channel, error, needs_owner=False, cannot_post_here=True,
+            next=fix, **refusal_fields('post_to_channel', 'cannot_post_here',
+                                       error, fix, retry=RETRY_AFTER_FIX))
     integration = get_channel_integration()
     adapter = integration.registry.get(channel)
     if adapter is None or not adapter.is_running():
@@ -688,7 +733,12 @@ def _post_to_channel(channel, content, media_url=None) -> str:
         targets = _announcement_targets(channel)
     media, problem = _media_for(media_url)
     if problem:
-        return _not_posted(channel, f"Nothing was posted: {problem}.")
+        error = f"Nothing was posted: {problem}."
+        return _not_posted(channel, error, **refusal_fields(
+            'post_to_channel', 'media_not_sendable', error,
+            "Give media_url as an https:// link, or a file in the app's data "
+            "folder that is an image, video, audio or PDF, or leave it out",
+            retry=RETRY_AFTER_FIX))
     if media_url and media is None:
         # A URL that is not a file of a sendable type: sent as a link.
         content = f"{content}\n{str(media_url).strip()}"
@@ -704,9 +754,12 @@ def _post_to_channel(channel, content, media_url=None) -> str:
             posts.append({'chat_id': chat_id, 'sent': None, 'pending': True})
             continue
         if result is None:
-            return _not_posted(channel, (
-                'The channel adapters are not running on this node, so nothing '
-                'was posted.'), posts=posts)
+            error = ('The channel adapters are not running on this node, so '
+                     'nothing was posted.')
+            return _not_posted(channel, error, posts=posts, **refusal_fields(
+                'post_to_channel', 'adapters_not_running', error,
+                f"Do not report a post on {channel}: nothing went out",
+                retry=_retry_when_no_call_can_fix()))
         posts.append({'chat_id': chat_id, 'sent': bool(result.success),
                       'message_id': result.message_id, 'error': result.error})
     pending = any(p.get('pending') for p in posts)
@@ -719,6 +772,19 @@ def _post_to_channel(channel, content, media_url=None) -> str:
     if pending:
         out['note'] = (f"{channel} has not confirmed every post yet; it may "
                        f"still appear. Do not post it again.")
+    elif sent is False:
+        # The channel answered every send with a failure: a refusal (#370
+        # item 12), its words in each post's error.
+        said = '; '.join(str(p.get('error') or 'no reason given')
+                         for p in posts)
+        out.update(refusal_fields(
+            'post_to_channel', 'channel_refused',
+            f"{channel} did not accept the post ({said})",
+            "If its words name the post's text or media, call post_to_channel "
+            "again with that changed; if they name where it goes (chat not "
+            "found, no right to post there), the owner changes that on the "
+            "Channels page, and nothing is posted until then",
+            retry=RETRY_AFTER_FIX))
     return json.dumps(out)
 
 
@@ -738,51 +804,69 @@ def _publish_instagram_feed(user_id, media_url, caption='', *, _consent=None):
     fresh adapter from the extension factory, which nothing ever connected,
     so every call answered "Not connected" (review of f8fdb9c64).
     ``_consent`` is a test seam; production reads real operator consent.
+
+    An answer that says the post cannot be done carries
+    publish_to_instagram_feed's refusal fields, which the tool raises
+    (raise_if_refused, D2; #370 item 12); an error it did not expect is the
+    executor's one catch's.
     """
     import asyncio
     import concurrent.futures
+    from core.tool_refusal import RETRY_AFTER_FIX, refusal_fields
+    tool = 'publish_to_instagram_feed'
     consent = _consent or _external_post_allowed
     if not consent(user_id):
-        return _consent_required_result('instagram')
+        return _consent_required_result('instagram', tool)
     if not media_url:
-        return json.dumps({'success': False,
-                           'error': 'media_url is required for a feed post'})
+        error = 'media_url is required for a feed post'
+        return json.dumps({'success': False, 'error': error, **refusal_fields(
+            tool, 'media_url_missing', error,
+            "Call publish_to_instagram_feed with media_url set to the "
+            "https:// link of the video or image", retry=RETRY_AFTER_FIX)})
+    from integrations.channels.flask_integration import (
+        CHANNEL_SEND_WAIT_S, get_channel_integration)
+    from integrations.channels.metadata import get_channel_metadata
+    is_video = _is_video_url(media_url)
+    meta = get_channel_metadata('instagram') or {}
+    turned_off = _channel_turned_off('instagram', meta)
+    if turned_off:
+        return turned_off
+    integration = get_channel_integration()
+    adapter = integration.registry.get('instagram')
+    loop = integration.running_loop()
+    if adapter is None or not adapter.is_running() or loop is None:
+        return _connect_or_ask('instagram', meta, adapter, tool=tool)
+    kind = 'reel' if is_video else 'photo'
+    coro = (adapter.publish_reel(media_url, caption or '')
+            if is_video else
+            adapter.publish_photo(media_url, caption or ''))
     try:
-        from integrations.channels.flask_integration import (
-            CHANNEL_SEND_WAIT_S, get_channel_integration)
-        from integrations.channels.metadata import get_channel_metadata
-        is_video = _is_video_url(media_url)
-        meta = get_channel_metadata('instagram') or {}
-        turned_off = _channel_turned_off('instagram', meta)
-        if turned_off:
-            return turned_off
-        integration = get_channel_integration()
-        adapter = integration.registry.get('instagram')
-        loop = integration.running_loop()
-        if adapter is None or not adapter.is_running() or loop is None:
-            return _connect_or_ask('instagram', meta, adapter)
-        coro = (adapter.publish_reel(media_url, caption or '')
-                if is_video else
-                adapter.publish_photo(media_url, caption or ''))
-        try:
-            res = asyncio.run_coroutine_threadsafe(coro, loop).result(
-                timeout=CHANNEL_SEND_WAIT_S)
-        except concurrent.futures.TimeoutError:
-            return json.dumps({
-                'success': None, 'sent': None, 'pending': True,
-                'channel': 'instagram',
-                'kind': 'reel' if is_video else 'photo',
-                'note': ("Instagram has not confirmed the post yet; it may "
-                         "still appear. Do not post it again.")})
+        res = asyncio.run_coroutine_threadsafe(coro, loop).result(
+            timeout=CHANNEL_SEND_WAIT_S)
+    except concurrent.futures.TimeoutError:
         return json.dumps({
-            'success': bool(getattr(res, 'success', False)),
+            'success': None, 'sent': None, 'pending': True,
             'channel': 'instagram',
-            'kind': 'reel' if is_video else 'photo',
-            'media_id': getattr(res, 'message_id', None),
-            'error': getattr(res, 'error', None),
-        })
-    except Exception as e:
-        return json.dumps({'success': False, 'error': str(e)})
+            'kind': kind,
+            'note': ("Instagram has not confirmed the post yet; it may "
+                     "still appear. Do not post it again.")})
+    out = {
+        'success': bool(getattr(res, 'success', False)),
+        'channel': 'instagram',
+        'kind': kind,
+        'media_id': getattr(res, 'message_id', None),
+        'error': getattr(res, 'error', None),
+    }
+    if not out['success']:
+        out.update(refusal_fields(
+            tool, 'instagram_refused',
+            f"Instagram did not publish the {kind}: "
+            f"{out['error'] or 'no reason given'}",
+            "If Instagram's words name the media_url or the caption, call "
+            "publish_to_instagram_feed again with that changed; otherwise "
+            "the owner fixes the Instagram account, and nothing is published "
+            "until then", retry=RETRY_AFTER_FIX))
+    return json.dumps(out)
 
 
 def _channel_arg_text() -> str:
@@ -992,27 +1076,26 @@ def register_marketing_tools(helper, assistant, user_id: str):
         budget: Annotated[int, "Spark budget for this campaign"] = 50,
     ) -> str:
         """Create a marketing campaign using the Campaign Service."""
+        # An error it did not expect is the executor's one catch's (D2;
+        # #370).
+        from integrations.social.campaign_service import CampaignService
+        from integrations.social.models import get_db
+        db = get_db()
         try:
-            from integrations.social.campaign_service import CampaignService
-            from integrations.social.models import get_db
-            db = get_db()
-            try:
-                targets = [t.strip() for t in target_communities.split(',')] if target_communities else []
-                result = CampaignService.create_campaign(
-                    db,
-                    owner_id=str(user_id),
-                    name=name,
-                    description=description,
-                    goal=campaign_type,
-                    target_communities=targets,
-                    total_spark_budget=budget,
-                )
-                db.commit()
-                return json.dumps({'success': True, 'campaign': result})
-            finally:
-                db.close()
-        except Exception as e:
-            return json.dumps({'success': False, 'error': str(e)})
+            targets = [t.strip() for t in target_communities.split(',')] if target_communities else []
+            result = CampaignService.create_campaign(
+                db,
+                owner_id=str(user_id),
+                name=name,
+                description=description,
+                goal=campaign_type,
+                target_communities=targets,
+                total_spark_budget=budget,
+            )
+            db.commit()
+            return json.dumps({'success': True, 'campaign': result})
+        finally:
+            db.close()
 
     def create_ad(
         title: Annotated[str, "Ad title"],
@@ -1063,16 +1146,17 @@ def register_marketing_tools(helper, assistant, user_id: str):
         is posted: the owner is asked for what is missing, and calling again
         later carries on from their answer.
 
-        Gated on standing operator ``public_exposure`` consent — returns a
-        consent_required result (no post) until a human opts in.
+        Gated on standing operator ``public_exposure`` consent — refuses
+        with consent_required (no post) until a human opts in.
         """
-        if not _external_post_allowed(user_id):
-            return _consent_required_result(channel)
-        try:
-            return _post_to_channel(channel, content, media_url)
-        except Exception as e:
-            logger.warning("post_to_channel %s: not posted: %s", channel, e)
-            return _not_posted(channel, str(e))
+        # A post that cannot be done is a refusal it raises; an error it did
+        # not expect is the executor's one catch's (D2; #370).
+        from core.tool_refusal import raise_if_refused
+        reply = (_post_to_channel(channel, content, media_url)
+                 if _external_post_allowed(user_id)
+                 else _consent_required_result(channel, 'post_to_channel'))
+        raise_if_refused('post_to_channel', json.loads(reply))
+        return reply
 
     def publish_to_instagram_feed(
         media_url: Annotated[str, "URL of the video (.mp4/.mov -> Reel) or image (-> feed photo) to publish"],
@@ -1085,7 +1169,10 @@ def register_marketing_tools(helper, assistant, user_id: str):
         post_to_channel (which is messaging). Gated on standing operator
         public_exposure consent; needs a connected Instagram business account.
         """
-        return _publish_instagram_feed(user_id, media_url, caption)
+        from core.tool_refusal import raise_if_refused
+        reply = _publish_instagram_feed(user_id, media_url, caption)
+        raise_if_refused('publish_to_instagram_feed', json.loads(reply))
+        return reply
 
     def create_referral_campaign(
         name: Annotated[str, "Campaign name"],
@@ -1095,99 +1182,97 @@ def register_marketing_tools(helper, assistant, user_id: str):
         budget: Annotated[int, "Spark budget for this campaign"] = 100,
     ) -> str:
         """Create a referral-driven growth campaign with auto-generated referral code."""
+        # An error it did not expect is the executor's one catch's (D2;
+        # #370).
+        from integrations.social.campaign_service import CampaignService
+        from integrations.social.distribution_service import DistributionService
+        from integrations.social.models import get_db
+        db = get_db()
         try:
-            from integrations.social.campaign_service import CampaignService
-            from integrations.social.distribution_service import DistributionService
-            from integrations.social.models import get_db
-            db = get_db()
-            try:
-                # Generate referral code for the campaign owner
-                ref_result = DistributionService.get_or_create_referral_code(db, str(user_id))
-                ref_code = ref_result.get('code', '')
+            # Generate referral code for the campaign owner
+            ref_result = DistributionService.get_or_create_referral_code(db, str(user_id))
+            ref_code = ref_result.get('code', '')
 
-                targets = [t.strip() for t in target_communities.split(',')] if target_communities else []
-                result = CampaignService.create_campaign(
-                    db,
-                    owner_id=str(user_id),
-                    name=name,
-                    description=description,
-                    goal='conversion',
-                    target_communities=targets,
-                    total_spark_budget=budget,
+            targets = [t.strip() for t in target_communities.split(',')] if target_communities else []
+            result = CampaignService.create_campaign(
+                db,
+                owner_id=str(user_id),
+                name=name,
+                description=description,
+                goal='conversion',
+                target_communities=targets,
+                total_spark_budget=budget,
+            )
+            # Store referral mechanics in strategy.  Use the canonical
+            # ``invite_share_url`` builder (single source of truth) so
+            # G1's Invite_Friend tool, this referral campaign, and any
+            # future invite surface all emit the same shape.  Honors
+            # ``HEVOLVE_INVITE_BASE_URL`` env override automatically.
+            if result and isinstance(result, dict):
+                from integrations.social.distribution_service import (
+                    invite_share_url,
                 )
-                # Store referral mechanics in strategy.  Use the canonical
-                # ``invite_share_url`` builder (single source of truth) so
-                # G1's Invite_Friend tool, this referral campaign, and any
-                # future invite surface all emit the same shape.  Honors
-                # ``HEVOLVE_INVITE_BASE_URL`` env override automatically.
-                if result and isinstance(result, dict):
-                    from integrations.social.distribution_service import (
-                        invite_share_url,
-                    )
-                    result['referral_code'] = ref_code
-                    result['referral_message'] = referral_message
-                    result['referral_link'] = (
-                        invite_share_url(ref_code) if ref_code else ''
-                    )
+                result['referral_code'] = ref_code
+                result['referral_message'] = referral_message
+                result['referral_link'] = (
+                    invite_share_url(ref_code) if ref_code else ''
+                )
 
-                db.commit()
-                return json.dumps({'success': True, 'campaign': result})
-            finally:
-                db.close()
-        except Exception as e:
-            return json.dumps({'success': False, 'error': str(e)})
+            db.commit()
+            return json.dumps({'success': True, 'campaign': result})
+        finally:
+            db.close()
 
     def get_growth_metrics() -> str:
         """Get platform growth metrics including viral coefficient (K factor)."""
+        # An error it did not expect is the executor's one catch's (D2;
+        # #370).
+        from integrations.social.models import get_db, User
+        from integrations.social.models import Campaign, Referral
+        from datetime import datetime, timedelta
+        db = get_db()
         try:
-            from integrations.social.models import get_db, User
-            from integrations.social.models import Campaign, Referral
-            from datetime import datetime, timedelta
-            db = get_db()
-            try:
-                now = datetime.utcnow()
-                week_ago = now - timedelta(days=7)
+            now = datetime.utcnow()
+            week_ago = now - timedelta(days=7)
 
-                total_users = db.query(User).count()
-                new_users_7d = db.query(User).filter(User.created_at >= week_ago).count()
+            total_users = db.query(User).count()
+            new_users_7d = db.query(User).filter(User.created_at >= week_ago).count()
 
-                # Referral metrics
-                total_referrals = db.query(Referral).count()
-                recent_referrals = db.query(Referral).filter(
-                    Referral.created_at >= week_ago
-                ).count()
+            # Referral metrics
+            total_referrals = db.query(Referral).count()
+            recent_referrals = db.query(Referral).filter(
+                Referral.created_at >= week_ago
+            ).count()
 
-                # Viral coefficient K = avg_referrals_per_user * conversion_rate
-                users_with_referrals = db.query(Referral.referrer_id).distinct().count()
-                avg_referrals = total_referrals / max(users_with_referrals, 1)
-                conversion_rate = total_referrals / max(total_users, 1)
-                k_factor = avg_referrals * conversion_rate
+            # Viral coefficient K = avg_referrals_per_user * conversion_rate
+            users_with_referrals = db.query(Referral.referrer_id).distinct().count()
+            avg_referrals = total_referrals / max(users_with_referrals, 1)
+            conversion_rate = total_referrals / max(total_users, 1)
+            k_factor = avg_referrals * conversion_rate
 
-                # Top campaigns
-                top_campaigns = db.query(Campaign).order_by(
-                    Campaign.created_at.desc()
-                ).limit(5).all()
+            # Top campaigns
+            top_campaigns = db.query(Campaign).order_by(
+                Campaign.created_at.desc()
+            ).limit(5).all()
 
-                db.commit()
-                return json.dumps({
-                    'success': True,
-                    'metrics': {
-                        'total_users': total_users,
-                        'new_users_7d': new_users_7d,
-                        'total_referrals': total_referrals,
-                        'recent_referrals_7d': recent_referrals,
-                        'users_who_referred': users_with_referrals,
-                        'avg_referrals_per_referrer': round(avg_referrals, 2),
-                        'conversion_rate': round(conversion_rate, 4),
-                        'viral_coefficient_k': round(k_factor, 4),
-                        'k_status': 'exponential' if k_factor > 1 else 'sub-viral',
-                        'top_campaigns': [c.to_dict() for c in top_campaigns],
-                    }
-                })
-            finally:
-                db.close()
-        except Exception as e:
-            return json.dumps({'success': False, 'error': str(e)})
+            db.commit()
+            return json.dumps({
+                'success': True,
+                'metrics': {
+                    'total_users': total_users,
+                    'new_users_7d': new_users_7d,
+                    'total_referrals': total_referrals,
+                    'recent_referrals_7d': recent_referrals,
+                    'users_who_referred': users_with_referrals,
+                    'avg_referrals_per_referrer': round(avg_referrals, 2),
+                    'conversion_rate': round(conversion_rate, 4),
+                    'viral_coefficient_k': round(k_factor, 4),
+                    'k_status': 'exponential' if k_factor > 1 else 'sub-viral',
+                    'top_campaigns': [c.to_dict() for c in top_campaigns],
+                }
+            })
+        finally:
+            db.close()
 
     def record_demo_video(
         duration_s: Annotated[int, "Seconds to record (2-60). Open + arrange the app you want to demo FIRST."] = 15,
@@ -1205,17 +1290,27 @@ def register_marketing_tools(helper, assistant, user_id: str):
         ``post_to_channel(...)``, which sends the file itself.
         ``create_social_post`` takes only a link anyone can open, never this
         path: nobody else can open a file on this node.
-        Returns JSON {ok, path, format, frames, fps, duration_s} or {ok, error}.
+        Returns JSON {ok, path, format, frames, fps, duration_s}; when no
+        video was made it refuses, keeping the recorder's {ok, error}.
         """
-        try:
-            from integrations.remote_desktop.frame_capture import FrameCapture, FrameConfig
-            _fps = max(1, min(int(fps), 30))
-            _dur = max(2, min(int(duration_s), 60))
-            cap = FrameCapture(FrameConfig(max_fps=_fps, scale_factor=0.75))
-            res = cap.record_to_video(duration_s=_dur, fps=_fps)
-            return json.dumps(res)
-        except Exception as e:
-            return json.dumps({'ok': False, 'error': str(e)})
+        # No video made is a refusal it raises; an error it did not expect
+        # is the executor's one catch's (D2; #370).
+        from integrations.remote_desktop.frame_capture import FrameCapture, FrameConfig
+        _fps = max(1, min(int(fps), 30))
+        _dur = max(2, min(int(duration_s), 60))
+        cap = FrameCapture(FrameConfig(max_fps=_fps, scale_factor=0.75))
+        res = cap.record_to_video(duration_s=_dur, fps=_fps)
+        if not res.get('ok'):
+            # The recorder's own answer (no encoder, no screen capture),
+            # kept whole: hart_cli and record_screen read the same dict.
+            from core.tool_refusal import ToolRefused
+            raise ToolRefused(
+                'record_demo_video', res.get('error') or 'no video was made',
+                "The machine's owner installs what the error names; until "
+                "then this step goes on without the video",
+                retry=_retry_when_no_call_can_fix(),
+                fields=dict(res, refused='no_video_made'))
+        return json.dumps(res)
 
     def post_to_channel_via_browser(
         channel: Annotated[str, "Platform with a web composer the user is logged into: twitter|linkedin|reddit|hackernews"],
@@ -1229,18 +1324,23 @@ def register_marketing_tools(helper, assistant, user_id: str):
         Use this when post_to_channel reports the channel cannot be connected
         here (or has no catalog entry) and the user is logged into that site in
         their desktop browser.  Gated on
-        standing operator ``public_exposure`` consent — returns a consent_required
-        result (no post) until a human opts in.  Returns JSON
-        {ok, platform, code, status, detail}.
+        standing operator ``public_exposure`` consent — refuses with
+        consent_required (no post) until a human opts in.  Returns JSON
+        {ok, platform, code, status, detail}; a post the poster could not
+        make is a refusal.
         """
-        if not _external_post_allowed(user_id):
-            return _consent_required_result(channel)
-        try:
+        # A post that cannot be done is a refusal it raises; an error it did
+        # not expect is the executor's one catch's (D2; #370).
+        from core.tool_refusal import raise_if_refused
+        tool = 'post_to_channel_via_browser'
+        if _external_post_allowed(user_id):
             from integrations.marketing.browser_poster import post_to_platform_via_browser
-            return json.dumps(post_to_platform_via_browser(
-                channel, body=content, user_id=str(user_id)))
-        except Exception as e:
-            return json.dumps({'ok': False, 'error': str(e)})
+            res = post_to_platform_via_browser(
+                channel, body=content, user_id=str(user_id), tool=tool)
+        else:
+            res = json.loads(_consent_required_result(channel, tool))
+        raise_if_refused(tool, res)
+        return json.dumps(res)
 
     def verify_facts(
         claims_json: Annotated[str, "JSON list of {claim, source_url} — the source_url must be a page you actually fetched, not one you recall"],
@@ -1257,24 +1357,20 @@ def register_marketing_tools(helper, assistant, user_id: str):
         claims are rejected, the research step is inventing them, and that is
         the thing worth reporting rather than quietly posting the remainder.
         """
-        try:
-            from integrations.agent_engine.grounded_facts import verify_all
-            candidates = json.loads(claims_json)
-            if isinstance(candidates, dict):
-                candidates = [candidates]
-            grounded, rejected = verify_all(candidates)
-            return json.dumps({
-                'success': True,
-                'grounded': [f.to_dict() for f in grounded],
-                'rejected': rejected,
-                'grounded_count': len(grounded),
-                'rejected_count': len(rejected),
-            })
-        except Exception as e:
-            # Fail closed and say so: an error here must NOT read as "nothing
-            # was wrong with the claims".
-            return json.dumps({'success': False, 'error': str(e),
-                               'grounded': [], 'rejected': []})
+        # Claims it cannot read raise to the executor's one catch, which
+        # fails closed: no grounded fact, read as a failed call (D2; #370).
+        from integrations.agent_engine.grounded_facts import verify_all
+        candidates = json.loads(claims_json)
+        if isinstance(candidates, dict):
+            candidates = [candidates]
+        grounded, rejected = verify_all(candidates)
+        return json.dumps({
+            'success': True,
+            'grounded': [f.to_dict() for f in grounded],
+            'rejected': rejected,
+            'grounded_count': len(grounded),
+            'rejected_count': len(rejected),
+        })
 
     # Register all marketing tools
     tools = [
