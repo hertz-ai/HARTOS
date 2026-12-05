@@ -427,6 +427,39 @@ def _account_words(db, owner_id: str, account: str, known_only=False):
     return '' if known_only else f"account {account}"
 
 
+def _allowed_device_verdict(token: str, owner):
+    """verify_device_jwt's verdict for ``token`` against ``owner``'s grants
+    when it is 'ok'; else None (no token, no owner, or the check failed or
+    refused).  Never files an ask."""
+    if not token or not owner:
+        return None
+    from .models import db_session
+    try:
+        with db_session(commit=False) as db:
+            verdict = verify_device_jwt(db, token, owner)
+    except Exception:
+        logger.warning("device token check failed; it names nobody", exc_info=True)
+        return None
+    return verdict if verdict.get('status') == 'ok' else None
+
+
+def allowed_device_account(token: str):
+    """The account a phone this desktop's owner allowed is signed in as, when
+    ``token`` is that phone's; else None.  Never files an ask (the API gate
+    does, on the phone's first call).
+
+    The gate admits such a phone as exactly this account (verify_device_jwt,
+    #306).  For a route Nunba runs in-process through test_client(): the
+    Authorization header crosses into it, the gate's verdict on flask.g does
+    not (allowed_device_owner), so the route reads the account here.  The
+    phone transcribe route decodes the phone's clip in this account's
+    languages (owner 2026-12-05: the child speaks Tamil and English on the
+    phone; review rv_hear2 F1)."""
+    from integrations.agent_engine.capability_setup import setup_owner
+    verdict = _allowed_device_verdict(token, setup_owner())
+    return device_token_user(verdict.get('payload')) if verdict else None
+
+
 def allowed_device_owner(token: str):
     """This desktop's owner, when ``token`` is from a phone they allowed and
     signed as them; else None.  Never files an ask (the API gate does, on
@@ -449,16 +482,8 @@ def allowed_device_owner(token: str):
     """
     from integrations.agent_engine.capability_setup import setup_owner
     owner = setup_owner()
-    if not token or not owner:
-        return None
-    from .models import db_session
-    try:
-        with db_session(commit=False) as db:
-            verdict = verify_device_jwt(db, token, owner)
-    except Exception:
-        logger.warning("device token check failed; it names nobody", exc_info=True)
-        return None
-    if verdict.get('status') != 'ok':
+    verdict = _allowed_device_verdict(token, owner)
+    if verdict is None:
         return None
     signed_as = str((verdict.get('payload') or {}).get('user_id') or '')
     if signed_as != owner:

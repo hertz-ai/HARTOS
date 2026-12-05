@@ -287,6 +287,36 @@ class TestThePhoneRouteReadsTheSameCheck:
         assert resp.status_code == 200
         assert decoded_for == [None] and heard == [] and closed == [True]
 
+    def _phone(self, client, monkeypatch, verdict):
+        """A phone on this desktop's LAN: its device token names no user for
+        the user lookup, and the gate's own check (verify_device_jwt)
+        answers ``verdict`` against the desktop owner's grants."""
+        from integrations.agent_engine import capability_setup
+        from integrations.social import auth
+        monkeypatch.setattr(capability_setup, 'setup_owner', lambda: 'owner-1')
+        monkeypatch.setattr(auth, 'verify_device_jwt', lambda db, token, owner: verdict)
+        decoded_for = []
+        resp, heard, _ = self._post(client, monkeypatch, 'pandhu', wanted=True,
+                                    user=None, decoded_for=decoded_for)
+        return resp, decoded_for, heard
+
+    def test_a_phone_the_owner_allowed_is_decoded_for_the_account_it_was_allowed_as(
+            self, client, monkeypatch):
+        # Review rv_hear2 F1: on a desktop the phone signs with its own device
+        # key, which the user lookup cannot read, so the clip was decoded for
+        # nobody.  The account the owner allowed the phone as names it.  Its
+        # voice is not heard from that account (the owner's call).
+        resp, decoded_for, heard = self._phone(client, monkeypatch, {
+            'status': 'ok', 'payload': {'user_id': '10202'}, 'public_key': 'ab' * 32})
+        assert resp.status_code == 200
+        assert decoded_for == ['10202'] and heard == []
+
+    def test_a_phone_the_owner_did_not_allow_is_decoded_as_before(self, client, monkeypatch):
+        resp, decoded_for, heard = self._phone(client, monkeypatch, {
+            'status': 'denied', 'reason': 'not_allowed'})
+        assert resp.status_code == 200
+        assert decoded_for == [None] and heard == []
+
     def test_a_clip_with_no_words_is_heard_for_a_speech_agent(self, client, monkeypatch):
         resp, heard, closed = self._post(client, monkeypatch, '', wanted=True)
         assert resp.status_code == 200 and 'speaker' not in resp.get_json()

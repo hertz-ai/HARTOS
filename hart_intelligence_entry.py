@@ -15880,12 +15880,12 @@ def voice_transcribe():
         if not audio_file:
             return jsonify({'error': 'No audio file provided'}), 400
         language = request.form.get('language') or None
-        # Who sent it: the phone sends its Bearer token (DesktopTranscriber).
-        # Read before the decode, so a clip Whisper is unsure of is heard in
-        # that person's languages and English, as their own mic's stream on
-        # the desktop is (owner 2026-12-05: the child speaks on the phone, in
-        # Tamil and English; the therapist on the desktop).  Until then the
-        # token was read only after the decode, for the voice below.
+        # Who sent it, read before the decode, so a clip Whisper is unsure of
+        # is heard in that person's languages and English, as their own
+        # mic's stream on the desktop is (owner 2026-12-05: the child speaks
+        # on the phone, in Tamil and English; the therapist on the desktop).
+        # A token the user lookup reads (a local sign-in, an api token, Kong
+        # on central) names the person: decoded for them and heard below.
         _person = None
         _auth = request.headers.get('Authorization', '')
         if _auth.startswith('Bearer '):
@@ -15903,13 +15903,28 @@ def voice_transcribe():
                 # it as g.db); this route keeps none.
                 if _db is not None:
                     _db.close()
+        # A phone on this desktop's LAN signs with its own device key
+        # (DesktopTranscriber), which no user lookup reads, and Nunba runs
+        # this route in-process, so the gate's verdict never reaches it: the
+        # account the owner allowed the phone as (auth.allowed_device_account,
+        # the gate's own check) is whose languages its clip is decoded in.
+        # Its voice is not heard from that account (review rv_hear2 F1: the
+        # owner decides whether CAM++ and the phones run on phone clips).
+        _decode_for = _person
+        if _decode_for is None and _auth.startswith('Bearer '):
+            try:
+                from integrations.social.auth import allowed_device_account
+                _decode_for = allowed_device_account(_auth[7:].strip())
+            except Exception:
+                app.logger.warning('voice transcribe: the phone was not read',
+                                   exc_info=True)
         # Save to temp file
         suffix = os.path.splitext(audio_file.filename or '')[1] or '.wav'
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             audio_file.save(tmp)
             tmp_path = tmp.name
         try:
-            result = _json.loads(whisper_transcribe(tmp_path, language, person=_person))
+            result = _json.loads(whisper_transcribe(tmp_path, language, person=_decode_for))
             # Which voice said it, for the signed-in person's next turn (owner
             # 2026-11-19: tell the child's voice from the others in the room).
             # With no signed-in person nothing is heard.  A hint only.
