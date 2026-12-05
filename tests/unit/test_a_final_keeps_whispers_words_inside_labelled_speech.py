@@ -122,7 +122,7 @@ def _open_mic_with_a_blip(placed, labels=True):
     blip_end)`` gives, in seconds from the final's first sample (its kept
     words, with their times); an interim hears 'hel' where a voice is.
     Returns the finals sent."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         loud = _loud(data)
         if keep_buffer:

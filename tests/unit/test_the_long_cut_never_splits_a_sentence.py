@@ -59,7 +59,7 @@ def _wordy_model(final_pcms=None, times=True):
     word, named by its place in this buffer; a final empties the buffer it
     was handed, as the real one does, and leaves the kept words with their
     times where the real decode leaves them (_decode_timing)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         if not keep_buffer:
             buf.seek(0)
@@ -307,7 +307,11 @@ class TheRealAnswerPath(unittest.TestCase):
         model = _Reading()
         socket = _Paced([*_frames_of(_speech(layout)), FINAL], path=path)
         heard = []
+        # Language is not this test's subject, and its stand-in model has no
+        # language head: the window is decoded with no language set, as before
+        # language narrowing (rv_L2 T1).
         with mock.patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper')}), \
+                mock.patch.object(wt, '_narrowing_languages', lambda person, language=None: None), \
                 mock.patch.object(wt, '_stt_worker_cannot_start', 'test'), \
                 mock.patch.object(wt, '_stt_worker_size', 'small'), \
                 mock.patch.object(wt, '_decode_on_faster_whisper',

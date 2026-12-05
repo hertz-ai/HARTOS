@@ -125,7 +125,7 @@ class InterimWindowBoundTest(unittest.TestCase):
 
         seen_interim_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             # keep_buffer=True is the interim path; record its byte length.
             if keep_buffer:
                 seen_interim_sizes.append(len(buf.getvalue()))
@@ -160,7 +160,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         final_sizes = []
         interim_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
                 interim_sizes.append(len(buf.getvalue()))
             else:
@@ -192,7 +192,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         ws = _FakeWS(messages)
         seen_langs = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             seen_langs.append(language)
             return ("ok", "hi")
 
@@ -212,7 +212,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         ws = _FakeWS(messages)
         seen_langs = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             seen_langs.append(language)
             return ("ok", "en")
 
@@ -232,7 +232,7 @@ class InterimWindowBoundTest(unittest.TestCase):
 
         final_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if not keep_buffer:
                 final_sizes.append(len(buf.getvalue()))
             return ("flushed", "en")

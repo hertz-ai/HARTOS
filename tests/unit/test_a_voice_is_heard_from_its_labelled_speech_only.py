@@ -88,7 +88,7 @@ def _final_audio(decodes):
 
 def _silent_whisper(decodes):
     """A decode that writes no words for anything (a soft child sound)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         decodes.append(('interim' if keep_buffer else kind, buf.getvalue()))
         if keep_buffer:
             wt._decode_timing.quiet_s = None

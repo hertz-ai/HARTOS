@@ -38,9 +38,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
 
 
-def _segment(text, no_speech_prob, avg_logprob=-0.3):
-    return types.SimpleNamespace(text=text, no_speech_prob=no_speech_prob,
-                                 avg_logprob=avg_logprob, tokens=list(range(12)), seek=0)
+def _segment(text, no_speech_prob, avg_logprob=-0.3, ratio=None):
+    seg = types.SimpleNamespace(text=text, no_speech_prob=no_speech_prob,
+                                avg_logprob=avg_logprob, tokens=list(range(12)), seek=0)
+    if ratio is not None:
+        seg.compression_ratio = ratio   # faster-whisper's own repetition score
+    return seg
 
 
 class _Model:
@@ -51,6 +54,20 @@ class _Model:
     def transcribe(self, source, **kwargs):
         self.calls.append((source, kwargs))
         return iter(self.segments), types.SimpleNamespace(language='en')
+
+
+class _Passes:
+    """A model that answers its first transcribe call with the first pass's
+    segments, its second with the second's, and so on."""
+
+    def __init__(self, *passes):
+        self.passes = list(passes)
+        self.calls = []
+
+    def transcribe(self, source, **kwargs):
+        self.calls.append((source, kwargs))
+        segments = self.passes[min(len(self.calls), len(self.passes)) - 1]
+        return iter(segments), types.SimpleNamespace(language='en', language_probability=0.27)
 
 
 class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
@@ -76,6 +93,7 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
         # made one sign-off up; first pass only = same 44/48, less decode time.
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertEqual(model.calls[0][1].get('temperature'), 0.0)
+        self.assertEqual(len(model.calls), 1)
 
     def test_no_token_cap_is_put_on_the_decode(self):
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
@@ -175,6 +193,235 @@ class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
     def test_a_kept_last_word_is_what_the_quiet_is_timed_from(self):
         out = self._quiet([self._seg(' hello', 1.0, 0.1), self._seg(' there', 5.5, 0.1)], 6.0)
         self.assertEqual(out[wt.QUIET_AFTER_WORDS], 0.5)
+
+
+def _fake_faster_whisper(audio):
+    """sys.modules entries for faster_whisper.audio, whose decode_audio hands
+    back ``audio``: the test venv has no faster-whisper, and the narrowing
+    reads the clip once itself (_narrowed_language)."""
+    audio_mod = types.ModuleType('faster_whisper.audio')
+    audio_mod.decode_audio = lambda path, sampling_rate=16000: audio
+    pkg = types.ModuleType('faster_whisper')
+    pkg.audio = audio_mod
+    return {'faster_whisper': pkg, 'faster_whisper.audio': audio_mod}
+
+
+class _Guessing:
+    """A multilingual model as the narrowing sees it: its language head's
+    guess (top, how sure, every score) and what transcribe was handed."""
+
+    def __init__(self, top, sure, scores,
+                 supported=('en', 'ta', 'nn', 'jw', 'fr', 'zh', 'hi')):
+        self.top, self.sure, self.scores = top, sure, dict(scores)
+        self.supported_languages = list(supported)
+        self.feature_extractor = types.SimpleNamespace(sampling_rate=16000,
+                                                       n_samples=16000 * 30)
+        self.model = types.SimpleNamespace(is_multilingual=True)
+        self.guessed = 0
+        self.calls = []
+
+    def detect_language(self, audio=None, **kwargs):
+        self.guessed += 1
+        return self.top, self.sure, list(self.scores.items())
+
+    def transcribe(self, source, **kwargs):
+        self.calls.append((source, kwargs))
+        return (iter([_segment(' hello', 0.1)]),
+                types.SimpleNamespace(language=kwargs.get('language') or self.top,
+                                      language_probability=1.0))
+
+
+class AnUnsureWindowIsDecodedInThePersonsLanguage(unittest.TestCase):
+    # Owner 2026-12-05 (picked "Language narrowing first"): on build #28 room
+    # sound guessed as Norwegian (0.40) and Javanese (0.20) reached the agent
+    # as "ʔ ʔ ʔ ..." x75 and "ლლლ...".  Whisper's own guess is used when it is
+    # at least 0.65 sure (owner ~10:02: "0.65 is confid3nce threshold"); below
+    # that the window is decoded in whichever of the person's language and
+    # English Whisper scores highest.  RED on e3ebac097: there is no
+    # ``languages``, every window is decoded in Whisper's own guess.
+
+    def _decode(self, model, seconds=6.0, **call):
+        audio = [0.0] * int(16000 * seconds)
+        with mock.patch.dict(sys.modules, _fake_faster_whisper(audio)), \
+                mock.patch.object(wt, '_decode_on_faster_whisper',
+                                  lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
+            out = json.loads(wt._faster_whisper_transcribe('clip.wav', closed='pause', **call))
+        return out, audio
+
+    def test_room_sound_guessed_as_norwegian_is_decoded_in_english(self):
+        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30, 'ta': 0.10, 'jw': 0.05})
+        _, audio = self._decode(model, languages=['ta', 'en'])
+        source, kwargs = model.calls[0]
+        self.assertEqual(kwargs['language'], 'en')
+        self.assertNotIn('multilingual', kwargs)
+        self.assertIs(source, audio, 'the clip is read once and handed on')
+
+    def test_the_persons_language_wins_when_whisper_scores_it_higher(self):
+        # Real Tamil on this mic scored 0.23 to 0.52, two of them topped by
+        # jw; with Tamil in the set it is decoded as Tamil.
+        model = _Guessing('jw', 0.27, {'jw': 0.27, 'ta': 0.25, 'en': 0.10})
+        self._decode(model, languages=['ta', 'en'])
+        self.assertEqual(model.calls[0][1]['language'], 'ta')
+
+    def test_a_learners_unsure_attempt_is_decoded_in_the_language_they_learn(self):
+        # Owner ~14:30: "the language narrower shd not penalise the new
+        # language the user is learning while biased towards the language he
+        # already speaks as well".  An accented first attempt at French is
+        # where Whisper is unsure; French is in the set, so it is not forced
+        # into Tamil or English.
+        model = _Guessing('fr', 0.41, {'fr': 0.41, 'ta': 0.30, 'en': 0.12})
+        self._decode(model, languages=['ta', 'fr', 'en'])
+        self.assertEqual(model.calls[0][1]['language'], 'fr')
+
+    def test_a_sure_guess_is_used_whatever_the_set(self):
+        # The 4th source: a switch nobody announced is still heard.
+        model = _Guessing('fr', 0.91, {'fr': 0.91, 'en': 0.05, 'ta': 0.01})
+        self._decode(model, languages=['ta', 'en'])
+        self.assertEqual(model.calls[0][1]['language'], 'fr')
+
+    def test_a_window_longer_than_whispers_own_segment_keeps_per_segment_detection(self):
+        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30})
+        _, audio = self._decode(model, seconds=45.0, languages=['ta', 'en'])
+        source, kwargs = model.calls[0]
+        self.assertEqual(model.guessed, 0)
+        self.assertIs(source, audio, 'the clip is read once, not again by the decode')
+        self.assertIs(kwargs['multilingual'], True)
+        self.assertNotIn('language', kwargs)
+
+    def test_a_forced_language_is_never_narrowed(self):
+        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30})
+        self._decode(model, language='ta', languages=['en'])
+        self.assertEqual(model.guessed, 0)
+        self.assertEqual(model.calls[0][1]['language'], 'ta')
+
+    def test_no_set_decodes_as_before(self):
+        # A call's speakers, the upload route, the agents' whisper tool.
+        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30})
+        self._decode(model)
+        source, kwargs = model.calls[0]
+        self.assertEqual((model.guessed, source), (0, 'clip.wav'))
+        self.assertIs(kwargs['multilingual'], True)
+
+    def test_a_person_whose_language_whisper_cannot_decode_keeps_whispers_own_guess(self):
+        # rv_L F6: an unknown code raises inside faster-whisper, and a raise
+        # on cuda turns cuda off until restart, so 'kok' is never passed.
+        # rv_L2 P3 + owner ~14:30 ("shd not penalise"): a Konkani speaker's
+        # unsure window is not pushed into English either; it decodes as
+        # before, in Whisper's own guess.
+        for languages in (['kok', 'en'], ['kok']):
+            with self.subTest(languages=languages):
+                model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30})
+                _, audio = self._decode(model, languages=languages)
+                source, kwargs = model.calls[0]
+                self.assertEqual(model.guessed, 0)
+                self.assertNotIn('language', kwargs)
+                self.assertIs(kwargs['multilingual'], True)
+                self.assertIs(source, audio)
+
+    def test_the_choice_is_logged_where_the_live_tools_read_it(self):
+        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30, 'ta': 0.10})
+        with self.assertLogs(wt.logger, 'INFO') as logs:
+            self._decode(model, languages=['ta', 'en'])
+        line = next(m for m in logs.output if 'Detected language' in m)
+        self.assertIn("Detected language 'nn' with probability 0.40; "
+                      "decoded in 'en' (0.30) of ta,en", line)
+
+
+class TheStreamCarriesThePersonsLanguages(unittest.TestCase):
+    # The set is read for the person whose own mic it is, on the decode's
+    # thread, and travels with the window to the worker.
+
+    def test_a_persons_own_mic_reads_their_set_for_their_current_agent(self):
+        from core import user_lang
+        from integrations.service_tools import phonetic_tool
+        with mock.patch.object(phonetic_tool, 'current_agent', lambda person: '95568353503'), \
+                mock.patch.object(user_lang, 'stt_languages',
+                                  lambda person, agent: [f'{person}:{agent}']):
+            self.assertEqual(wt._narrowing_languages('10202'), ['10202:95568353503'])
+
+    def test_a_call_or_a_forced_language_reads_nothing(self):
+        from core import user_lang
+        with mock.patch.object(user_lang, 'stt_languages') as read:
+            self.assertIsNone(wt._narrowing_languages(None))
+            self.assertIsNone(wt._narrowing_languages('10202', language='ta'))
+        read.assert_not_called()
+
+    def test_a_set_that_cannot_be_read_narrows_nothing(self):
+        from core import user_lang
+
+        def broken(person, agent):
+            raise OSError('store unreadable')
+
+        with mock.patch.object(user_lang, 'stt_languages', broken):
+            self.assertIsNone(wt._narrowing_languages('10202'))
+
+    def test_the_final_and_its_caption_send_the_set_to_the_worker(self):
+        import io
+        requests = []
+        with mock.patch.object(wt, '_narrowing_languages',
+                               lambda person, language=None: ['ta', 'en']), \
+                mock.patch.object(wt, '_stt_call',
+                                  lambda req: requests.append(req) or {'text': 'ball',
+                                                                       'language': 'ta'}):
+            wt._transcribe_final(io.BytesIO(b'\x10\x00' * 16000), kind='pause', person='10202')
+            wt._transcribe_with_quiet(io.BytesIO(b'\x10\x00' * 16000), person='10202')
+        self.assertEqual([r['languages'] for r in requests], [['ta', 'en'], ['ta', 'en']])
+
+    def test_the_worker_hands_the_set_to_the_decode(self):
+        seen = {}
+
+        def impl(audio_path, language=None, model_size=None, closed=False, languages=None):
+            seen['languages'] = languages
+            return json.dumps({'text': '', 'language': 'unknown'})
+
+        with mock.patch.object(wt, '_transcribe_impl', impl):
+            wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'clip.wav',
+                                  'languages': ['ta', 'en']})
+        self.assertEqual(seen['languages'], ['ta', 'en'])
+
+
+class ADroppedSegmentSaysWhy(unittest.TestCase):
+    # Owner 2026-12-05: "before i said I'm satish two actual speech were
+    # filtered out and I'm not sure what filtered that out".  The log had only
+    # decoded=0 and decode times of 9.4 s and 5.9 s.  Each segment with text
+    # that the line drops now leaves one line with the scores it was dropped
+    # on, never its words (C1).  RED on e3ebac097: no such line.
+
+    def _decode(self, segments):
+        model = _Passes(segments)
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
+            with self.assertLogs(wt.logger, 'INFO') as logs:
+                out = json.loads(wt._faster_whisper_transcribe('clip.wav', closed='pause'))
+        return out, [m for m in logs.output if 'STT segment dropped' in m]
+
+    def test_a_dropped_segment_is_logged_by_its_scores_not_its_words(self):
+        seg = _segment(' my child is Arjun', 0.85, -0.15, ratio=1.1)
+        seg.temperature, seg.start, seg.end = 0.0, 0.0, 2.5
+        out, lines = self._decode([seg])
+        self.assertEqual(out['text'], '')
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        for part in ('no_speech=0.85', 'logprob=-0.15', 'ratio=1.10', 'temperature=0.00',
+                     'language=en start=', 'characters=17'):
+            self.assertIn(part, line)
+        # rv_L2 P2: no probability, which read (1.00) on every narrowed window.
+        self.assertNotIn('(0.27)', line)
+        self.assertNotIn('Arjun', line)
+        self.assertNotIn('child', line)
+
+    def test_a_kept_segment_is_not_logged_as_dropped(self):
+        seg = _segment(' hello', 0.1, -0.2, ratio=0.7)
+        model = _Passes([seg])
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'), \
+                mock.patch.object(wt.logger, 'info') as info:
+            out = json.loads(wt._faster_whisper_transcribe('clip.wav', closed='pause'))
+        self.assertEqual(out['text'], 'hello')
+        self.assertFalse([c for c in info.call_args_list if 'dropped' in str(c.args[:1])])
 
 
 class NothingDropsTheTextAfterTheDecode(unittest.TestCase):

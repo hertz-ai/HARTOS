@@ -54,7 +54,7 @@ def test_the_engines_are_told_the_utterance_is_closed_and_their_text_is_kept():
 def test_the_worker_passes_closed_from_the_request():
     seen = {}
 
-    def impl(path, language, model_size, closed=False):
+    def impl(path, language, model_size, closed=False, languages=None):
         seen['closed'] = closed
         return json.dumps({'text': '', 'language': 'unknown'})
 
@@ -97,7 +97,7 @@ def test_a_final_carries_how_it_ended_to_the_decode():
     import asyncio
     kinds = []
 
-    def buffer(audio_buffer, keep_buffer=False, language=None, kind='final'):
+    def buffer(audio_buffer, keep_buffer=False, language=None, kind='final', languages=None):
         kinds.append(kind)
         return ('', 'unknown')
 

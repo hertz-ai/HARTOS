@@ -195,7 +195,7 @@ def _final(monkeypatch, wanted, call_id=None, notice=None):
     import integrations.service_tools.whisper_tool as wt
     heard = []
     monkeypatch.setattr(wt, '_transcribe_buffer',
-                        lambda buf, keep_buffer=False, language=None, kind='final': ('', 'unknown'))
+                        lambda buf, keep_buffer=False, language=None, kind='final', languages=None: ('', 'unknown'))
     monkeypatch.setattr(wt, '_phones_wanted', lambda uid: wanted)
     monkeypatch.setattr(wt, '_hear_voice', lambda uid, pcm, words: heard.append((uid, words)))
     monkeypatch.setattr(wt, '_stt_last_notice', notice)

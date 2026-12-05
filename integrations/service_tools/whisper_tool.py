@@ -663,6 +663,15 @@ def _decode_on_faster_whisper(model_size: str, decode):
 # still decoded, only its text is dropped, so it still costs decode time.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
+# Whisper's own language guess is used for a window when it is at least this
+# sure (owner 2026-12-05 ~10:02 IST: "0.65 is confid3nce threshold for this
+# ajto lang detect").  A less sure guess is narrowed to the person's languages
+# (those they speak and those they are learning, as their agent saved them,
+# plus their preferred language) and English (_narrowed_language): on build
+# #28 room sound guessed as
+# Norwegian (0.40) and Javanese (0.20) reached the agent as "ʔ ʔ ʔ ..." x75
+# and "ლლლ..." (2026-12-05 11:57 and 12:01).
+LANGUAGE_CONFIDENT_MIN = 0.65
 
 
 def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
@@ -674,6 +683,39 @@ def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
     return nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
 
 
+def _signal(value) -> str:
+    """A score for a log line: two decimals, or '-' when it is missing."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return '%.2f' % value
+    return '-'
+
+
+def _log_dropped_segment(seg, info) -> None:
+    """One line for a segment with text that Whisper's line dropped: the
+    signals it was dropped on and how many characters it had, never its
+    words (C1).  So a segment the line drops names the check that dropped
+    it (owner 2026-12-05: two lines before "I'm Satish" went missing, and
+    nothing said why).  A window faster-whisper skips by itself, before any
+    segment exists, leaves no line here."""
+    try:
+        logger.info(
+            "STT segment dropped: no_speech=%s logprob=%s ratio=%s temperature=%s "
+            "language=%s start=%s end=%s characters=%d",
+            _signal(getattr(seg, 'no_speech_prob', None)),
+            _signal(getattr(seg, 'avg_logprob', None)),
+            _signal(getattr(seg, 'compression_ratio', None)),
+            _signal(getattr(seg, 'temperature', None)),
+            # No probability here: faster-whisper sets it to 1 whenever it is
+            # given a language, so it read as "sure" on every narrowed window;
+            # Whisper's own guess and score are on the "Detected language"
+            # line before it.
+            getattr(info, 'language', None) or '-',
+            _signal(getattr(seg, 'start', None)), _signal(getattr(seg, 'end', None)),
+            len((getattr(seg, 'text', '') or '').strip()))
+    except Exception:
+        logger.debug('STT: a dropped segment could not be logged', exc_info=True)
+
+
 def _segments_text(texts) -> str:
     """The text of the kept segments, joined: the one join the faster-whisper
     and openai-whisper paths share (each keeps a segment by
@@ -681,9 +723,50 @@ def _segments_text(texts) -> str:
     return " ".join(t.strip() for t in texts if t and t.strip()).strip()
 
 
+def _narrowed_language(model, audio_path, languages):
+    """(audio, code): the window, read once, and the language to decode it
+    in, by the owner's 12-05 rule: Whisper's own guess when it is at least
+    LANGUAGE_CONFIDENT_MIN sure, else whichever of ``languages`` (the
+    person's languages and English, core.user_lang.stt_languages) Whisper
+    scores highest, so a language they are learning is chosen when it scores
+    highest, as the one they speak is.  code None decodes the window as
+    before, from the same array: a window longer than the model's own 30 s
+    segment keeps the per-segment detection multilingual gives it, a model
+    with no language head has nothing to choose, and a person whose own
+    language Whisper cannot decode (Konkani, Odia, ...) keeps Whisper's own
+    guess instead of being pushed into English (owner 2026-12-05: the
+    narrower "shd not penalise" a person's language).
+
+    Costs what the decode it replaces did: one encoder pass for the guess and
+    one for the decode, which no longer guesses (faster-whisper detects
+    whenever no language is passed).  A code Whisper does not know is never
+    passed to it (it raises, and a raise on cuda turns cuda off)."""
+    from faster_whisper.audio import decode_audio
+    extractor = model.feature_extractor
+    audio = decode_audio(audio_path, sampling_rate=extractor.sampling_rate)
+    if len(audio) > extractor.n_samples or not getattr(model.model, 'is_multilingual', False):
+        return audio, None
+    known = set(model.supported_languages)
+    allowed = [code for code in languages if code in known]
+    if len(allowed) < len(languages):
+        return audio, None
+    top, sure, scores = model.detect_language(audio=audio)
+    scores = dict(scores)
+    code = top
+    if sure < LANGUAGE_CONFIDENT_MIN:
+        code = max(allowed, key=lambda c: scores.get(c, 0.0))
+    # faster-whisper says this line itself when it guesses; it does not guess
+    # once given a language, so the line is said here, in its words
+    # (build_28\stt_live_stats.py and the live baselines read it).
+    logger.info("Detected language '%s' with probability %.2f; decoded in '%s' (%.2f) of %s",
+                top, sure, code, scores.get(code, 0.0), ','.join(allowed) or '-')
+    return audio, code
+
+
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
                                model_size: Optional[str] = None,
-                               closed: bool = False) -> Optional[str]:
+                               closed: bool = False,
+                               languages=None) -> Optional[str]:
     """Transcribe using faster-whisper. Returns JSON string or None on failure.
 
     ``model_size`` is the size the parent decided for this worker's life
@@ -718,7 +801,11 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     #     70 sounds + 44 held-out clips those retries found 0 words, made one
     #     sign-off up, and cost ~21% of the noise decode time (most of it one
     #     sound looping through all six passes).  It bounds the passes (6 to
-    #     1), not a pass's length.
+    #     1), not a pass's length.  A retry at the next temperature was benched
+    #     12-05 for the looping first passes #28 let through and dropped: both
+    #     live loops were decoded in a wrong language (nn 0.40, jw 0.20), which
+    #     a retry keeps, and repeated drills paid a second pass, some looping
+    #     to the length limit.  The language is what ``languages`` narrows.
     # Matters most on the realtime streaming path, where a bounded window
     # is re-decoded every 2s and frequently contains gaps/silence.
     kwargs = {
@@ -753,8 +840,20 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # stream final's (KEPT_WORDS).
     kept_words = []
 
+    # The person's languages and English (core.user_lang.stt_languages): a
+    # window Whisper is unsure of is decoded in the one of these it scores
+    # highest (_narrowed_language).  None or empty, and always when a
+    # language is forced: as before.
+    narrow = [] if language else [c for c in (languages or ()) if c]
+
     def _decode(model):
-        segments, info = model.transcribe(source, **kwargs)
+        audio, options = source, kwargs
+        if narrow:
+            audio, code = _narrowed_language(model, source, narrow)
+            if code is not None:
+                options = dict(kwargs, language=code)
+                options.pop('multilingual', None)
+        segments, info = model.transcribe(audio, **options)
         last_word_end = [None]
         kept_words.clear()
 
@@ -767,8 +866,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 # A segment with text that Whisper's own line keeps is a word
                 # said: the pause is timed from the last one, as the text
                 # keeps it.
-                kept = (bool((seg.text or '').strip())
-                        and _segment_is_speech(*seg_signals))
+                said = bool((seg.text or '').strip())
+                kept = said and _segment_is_speech(*seg_signals)
+                if said and not kept:
+                    _log_dropped_segment(seg, info)
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -1640,12 +1741,15 @@ _stt_tool = ToolWorker(
 
 def _run_engine_chain(audio_path: str, language: str = None,
                       model_size: Optional[str] = None,
-                      closed: bool = False) -> str:
+                      closed: bool = False, languages=None) -> str:
     """Try each STT engine in priority order; return the first that answers.
 
     Engine priority: faster-whisper → sherpa-onnx → openai-whisper.
     ``model_size`` is the faster-whisper size the parent decided for this
     worker (see ``_stt_call``); the other engines pick their own.
+    ``languages``: the person's languages and English, which an unsure
+    faster-whisper window is decoded in (_narrowed_language); the other
+    engines decode as before.
 
     Returns JSON string with 'text' and 'language' keys.  Callers go
     through _transcribe_impl, which hands this result on as it is.
@@ -1654,7 +1758,7 @@ def _run_engine_chain(audio_path: str, language: str = None,
     try:
         import faster_whisper  # noqa: F401
         result = _faster_whisper_transcribe(audio_path, language, model_size,
-                                            closed=closed)
+                                            closed=closed, languages=languages)
         if result:
             return result
     except ImportError:
@@ -1762,7 +1866,7 @@ def _run_engine_chain(audio_path: str, language: str = None,
 
 def _transcribe_impl(audio_path: str, language: str = None,
                      model_size: Optional[str] = None,
-                     closed: bool = False) -> str:
+                     closed: bool = False, languages=None) -> str:
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
@@ -1778,7 +1882,8 @@ def _transcribe_impl(audio_path: str, language: str = None,
     # what to respond to").  Until then an "energy gate" emptied it when a
     # voice detector had heard no speech, and a text rule emptied lines that
     # were only a sound tag such as "(applause)".
-    return _run_engine_chain(audio_path, language, model_size, closed=closed)
+    return _run_engine_chain(audio_path, language, model_size, closed=closed,
+                             languages=languages)
 
 
 # The faster-whisper size the live worker was spawned for.  Decided by
@@ -2119,11 +2224,35 @@ STREAM_DRAIN_TIMEOUT_S = 30
 STREAM_LABEL_BIN_SECONDS = 0.05
 
 
-def _transcribe_final(audio_buffer, language=None, kind='final'):
+def _narrowing_languages(person, language=None):
+    """The languages an unsure window of ``person``'s own mic is decoded in
+    (core.user_lang.stt_languages: the languages their agent saved for them,
+    their preferred language and English, owner 2026-12-05), or None: a
+    forced language (the stream's {type:config}) decides alone, and a
+    stream with no person of its own (a call's speakers
+    chose nothing here) decodes as before.  Read on the decode's thread,
+    never the stream's loop: the person's store is a file.  A failure means
+    no narrowing for this window, never a failed decode."""
+    if language or not person:
+        return None
+    try:
+        from core.user_lang import stt_languages
+        from integrations.service_tools.phonetic_tool import current_agent
+        return stt_languages(person, current_agent(person))
+    except Exception:
+        logger.warning('STT: the language set could not be read; this window '
+                       'decodes as before', exc_info=True)
+        return None
+
+
+def _transcribe_final(audio_buffer, language=None, kind='final', person=None):
     """One final decode on this thread: (words, language, the model's kept
-    words with their times, or None when the decode gave none)."""
+    words with their times, or None when the decode gave none).  ``person``:
+    the user whose own mic this is (None for a call), for the languages an
+    unsure window is decoded in (_narrowing_languages)."""
     _decode_timing.kept_words = None
-    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind)
+    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind,
+                                    languages=_narrowing_languages(person, language))
     return text, lang, getattr(_decode_timing, 'kept_words', None)
 
 
@@ -2257,7 +2386,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # worker client queues concurrent calls under its own lock.
     decode_from = time.perf_counter()
     text, lang, kept = await loop.run_in_executor(None, functools.partial(
-        _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
+        _transcribe_final, audio_buffer, language=stt_lang, kind=kind,
+        person=user_id if user_id and not call_id else None))
     decoded_at = time.perf_counter()
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
@@ -3779,7 +3909,8 @@ async def _stt_stream_handler(websocket):
                 interim_task = asyncio.ensure_future(_send_interim(
                     websocket, interim_buf, stt_lang,
                     on_words=functools.partial(_words_shown, shown['utterance']),
-                    on_quiet=functools.partial(_quiet_heard, shown['utterance'])))
+                    on_quiet=functools.partial(_quiet_heard, shown['utterance']),
+                    person=user_id if user_id and not call_id else None))
 
     except Exception as e:
         ended_by = e
@@ -3808,17 +3939,19 @@ async def _stt_stream_handler(websocket):
 
 
 async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
-                        on_quiet=None) -> None:
+                        on_quiet=None, person=None) -> None:
     """Decode one interim window on a thread and send its words, if any.
 
     Runs beside the stream's reader (see _stt_stream_handler), never in it.
     ``on_words``: called once the words are sent, so the handler knows the
-    page was shown words for this utterance."""
+    page was shown words for this utterance.  ``person``: the user whose own
+    mic this is, None for a call (_narrowing_languages)."""
     import asyncio
     import functools
     try:
         text, lang, quiet = await asyncio.get_running_loop().run_in_executor(
-            None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang))
+            None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang,
+                                    person=person))
         # ``on_quiet``: how long the model's words have been stopped; the
         # handler ends the utterance on it (STREAM_PAUSE_SECONDS).
         if (text or '').strip() and quiet is not None and on_quiet is not None:
@@ -3940,21 +4073,26 @@ _stt_last_notice: Optional[str] = None
 _decode_timing = threading.local()
 
 
-def _transcribe_with_quiet(audio_buffer, language=None):
-    """One interim decode: (words, language, quiet seconds after the last word)."""
-    text, lang = _transcribe_buffer(audio_buffer, keep_buffer=True, language=language)
+def _transcribe_with_quiet(audio_buffer, language=None, person=None):
+    """One interim decode: (words, language, quiet seconds after the last word).
+    ``person`` as for _transcribe_final, so a caption and the final it turns
+    into are decoded in the same language."""
+    text, lang = _transcribe_buffer(audio_buffer, keep_buffer=True, language=language,
+                                    languages=_narrowing_languages(person, language))
     return text, lang, getattr(_decode_timing, 'quiet_s', None)
 
 
 def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                        language: Optional[str] = None,
-                       kind: str = 'final') -> tuple:
+                       kind: str = 'final', languages=None) -> tuple:
     """Transcribe accumulated audio buffer on the STT worker (in this
     process only where no worker could be started: _stt_call).
 
     Returns (text, language) tuple.  ``language`` is an optional forced
     language code (from the stream's {type:config} message); None lets
-    faster-whisper auto-detect per utterance.
+    faster-whisper auto-detect per utterance.  ``languages``: the person's
+    languages and English, which a window Whisper is unsure of is decoded in
+    (_narrowed_language, in the worker).
 
     With ``keep_buffer`` False (the final path) the caller's buffer is
     EMPTIED before the decode, so a caller that also needs the utterance's
@@ -4004,6 +4142,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             'op': 'transcribe',
             'audio_path': tmp.name,
             'language': language,
+            'languages': list(languages) if languages else None,
             # A final (keep_buffer False) is a finished utterance, named by
             # how it ended (``kind``); an interim is ghost text a final will
             # replace.
@@ -4400,7 +4539,8 @@ def _synthesize(_model, req: dict) -> dict:
     model_size = req.get('model_size')     # stamped by the parent's _stt_call
     if op == 'transcribe':
         raw = _transcribe_impl(req.get('audio_path'), req.get('language'),
-                               model_size, closed=req.get('closed') or False)
+                               model_size, closed=req.get('closed') or False,
+                               languages=req.get('languages'))
     elif op == 'detect_language':
         raw = _detect_language_impl(req.get('audio_path'), model_size)
     else:
