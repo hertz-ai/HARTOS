@@ -13,10 +13,7 @@ Use when a channel has no API-adapter credentials but the user is logged in to i
 in their desktop browser.  External posts must be operator-consent-gated by the
 CALLER (the marketing goal), exactly like ``marketing_tools.post_to_channel``.
 """
-import logging
 import sys
-
-logger = logging.getLogger('hevolve_social')
 
 
 def _host_os() -> str:
@@ -41,11 +38,12 @@ def post_to_platform_via_browser(platform, body=None, code=None,
     the loop reports success.  ``ok=False`` (with ``error``) for an unknown
     platform or one with no browser composer (e.g. whatsapp → use its adapter).
 
-    A post it cannot make (those two, the loop failing, the loop ending
-    without publishing) also carries ``tool``'s refusal fields
-    (core.tool_refusal.refusal_fields: status 'refused', its code, retry and
-    note), so the tool that hands it on raises it (raise_if_refused, D2;
-    #370 item 12).  The loop's own status is then under 'browser_status'.
+    A post it cannot make (those two, the loop ending without publishing)
+    also carries ``tool``'s refusal fields (core.tool_refusal.refusal_fields:
+    status 'refused', its code, retry and note), so the tool that hands it
+    on raises it (raise_if_refused, D2; #370 item 12).  The loop's own
+    status is then under 'browser_status'.  The loop raising is not a
+    refusal: the exception propagates to the caller.
     """
     from core.tool_refusal import RETRY_AFTER_FIX, RETRY_LATER, refusal_fields
     from integrations.marketing.intents import get_intents
@@ -103,23 +101,10 @@ def post_to_platform_via_browser(platform, body=None, code=None,
         'max_ETA_in_seconds': int(max_eta),
     }
 
-    try:
-        from integrations.vlm.local_loop import run_local_agentic_loop
-        result = run_local_agentic_loop(message, tier=tier) or {}
-    except Exception as e:
-        # A refusal, not the executor's plain-exception answer: the browser
-        # failing may clear with no one acting, so the agent may call again
-        # later (RETRY_LATER), where a plain raise tells it never to repeat.
-        # The exception's type stays in the note and its traceback in this log.
-        logger.warning(f"browser post to {platform} failed: {e}", exc_info=True)
-        return {'ok': False, 'platform': platform, 'code': intent.code,
-                'error': str(e),
-                **refusal_fields(
-                    tool, 'browser_failed',
-                    f"the browser on this machine could not post to "
-                    f"{platform}: {type(e).__name__}: {e}",
-                    "Nothing was posted. Call it again later, once the "
-                    "browser on this machine works", retry=RETRY_LATER)}
+    # A raise from the loop is not caught here: it reaches the tool
+    # executor's one catch (D2; review rv_d2f F1).
+    from integrations.vlm.local_loop import run_local_agentic_loop
+    result = run_local_agentic_loop(message, tier=tier) or {}
 
     status = str(result.get('status', 'unknown')).lower()
     out = {

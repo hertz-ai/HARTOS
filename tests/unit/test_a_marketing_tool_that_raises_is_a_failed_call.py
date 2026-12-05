@@ -438,7 +438,8 @@ def test_a_demo_the_disk_cannot_hold_is_one_failed_call(
 # ---------------------------------------------------------------------------
 # post_to_channel_via_browser: two platforms named in one call.  The
 # poster's own answers (no intent for the platform, no web composer, the
-# browser loop failing) are its {ok: False} replies and are not touched.
+# loop ending without publishing) are refusals, pinned in item 12 below; the
+# browser loop raising is a raise like this one (item 12's loop-raises case).
 # ---------------------------------------------------------------------------
 def test_a_browser_post_naming_two_platforms_is_one_failed_call(
         executor, tool_log, monkeypatch):
@@ -480,7 +481,8 @@ def test_a_browser_post_naming_two_platforms_is_one_failed_call(
 # marketing_tools._retry_when_no_call_can_fix(): RETRY_NEVER on a person's
 # turn, RETRY_FINISH_WITHOUT otherwise; a test runs in no person's turn.
 # What the agent's own arguments fix is RETRY_AFTER_FIX; the browser loop
-# failing may clear without anyone acting, RETRY_LATER.
+# ending without publishing may clear without anyone acting, RETRY_LATER.
+# The loop raising is not a refusal: it is a raise the executor answers.
 # ===========================================================================
 from core.tool_refusal import (  # noqa: E402
     RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT, RETRY_LATER)
@@ -777,19 +779,21 @@ def test_a_browser_post_the_poster_cannot_make_is_refused(
     assert driven == [] and said['ok'] is False and said['platform'] == channel
 
 
-def test_a_browser_post_whose_loop_fails_is_refused(
+def test_a_browser_post_whose_loop_raises_is_one_failed_call(
         executor, tool_log, monkeypatch):
+    # The loop's raise is not caught a second time in the poster (review
+    # rv_d2f F1): it reaches the executor's one catch like any other raise.
     _consent_granted(monkeypatch)
     driven = _browser_loop(monkeypatch,
                            RuntimeError('the browser could not be started'))
-    said = _refusal(_call(executor, 'post_to_channel_via_browser',
-                          channel='twitter', content='hi'),
-                    'post_to_channel_via_browser', 'browser_failed',
-                    RETRY_LATER, tool_log)
-    assert len(driven) == 1 and said['ok'] is False
-    assert said['error'] == 'the browser could not be started'
-    # The exception's type reaches the model, as a plain raise's answer would.
-    assert 'RuntimeError: the browser could not be started' in said['note'], said
+    reply = _call(executor, 'post_to_channel_via_browser',
+                  channel='twitter', content='hi')
+    assert len(driven) == 1                  # the browser was driven once
+    assert reply.startswith(
+        'Error: the post_to_channel_via_browser call could not be done: it '
+        'raised RuntimeError: the browser could not be started'), reply
+    assert tool_reply_failed(reply), reply
+    _one_error_record(tool_log, 'post_to_channel_via_browser')
 
 
 def test_a_browser_post_the_loop_did_not_finish_is_refused(
