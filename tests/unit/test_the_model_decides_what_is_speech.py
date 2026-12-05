@@ -70,6 +70,13 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
         self.assertEqual(len(model.calls), 1)
         self.assertIs(model.calls[0][1].get('vad_filter'), False)
 
+    def test_whisper_answers_on_its_first_pass(self):
+        # Owner 12-05 picked "New build before demo" for Whisper's first pass
+        # only: on the 20 room clips + 70 sounds its retries found 0 words and
+        # made one sign-off up; first pass only = same 44/48, less decode time.
+        model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
+        self.assertEqual(model.calls[0][1].get('temperature'), 0.0)
+
     def test_no_token_cap_is_put_on_the_decode(self):
         model, _ = self._decode([_segment(' Hello! Can you hear me?', 0.2)])
         self.assertNotIn('max_new_tokens', model.calls[0][1])

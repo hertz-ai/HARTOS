@@ -712,10 +712,18 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     #   - condition_on_previous_text=False → don't feed the model its own
     #     prior output back; that feedback is what makes whisper get stuck
     #     repeating a token in an autoregressive loop.
+    #   - temperature=0.0 → Whisper's first answer only (owner 12-05 "New
+    #     build before demo").  faster-whisper's default re-decodes a window
+    #     up to 5 more times when its checks fail; on the 20 room clips +
+    #     70 sounds + 44 held-out clips those retries found 0 words, made one
+    #     sign-off up, and cost ~21% of the noise decode time (most of it one
+    #     sound looping through all six passes).  It bounds the passes (6 to
+    #     1), not a pass's length.
     # Matters most on the realtime streaming path, where a bounded window
     # is re-decoded every 2s and frequently contains gaps/silence.
     kwargs = {
         "beam_size": 5,
+        "temperature": 0.0,
         "vad_filter": False,
         "condition_on_previous_text": False,
         # Word times, so the stream can read a pause off the model's own
