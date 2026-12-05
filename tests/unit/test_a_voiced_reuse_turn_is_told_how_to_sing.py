@@ -117,6 +117,20 @@ class TestASpokenReuseTurnIsToldHowToSing(unittest.TestCase):
             seed = self._seed(_SPOKEN)
         self.assertIn(new, self._head(seed))
 
+    def test_a_sing_line_that_cannot_be_read_is_logged_and_the_seed_is_as_before(self):
+        """hartos-c9 on 4f9f79bff: the except swallowed the failure silently,
+        so a spoken turn could lose its sing line with no trace (owner: no
+        silent exception).  It is a warning with the traceback now; the seed
+        is the text turn's."""
+        warn = reuse_recipe.current_app.logger.warning
+        warn.reset_mock()
+        with mock.patch.dict(sys.modules, {'integrations.channels.media.tts_text_normalizer': None}):
+            seed = self._seed(_SPOKEN)
+        self.assertEqual(seed, self._plain())
+        logged = [c for c in warn.call_args_list if 'sing line' in str(c.args[0])]
+        self.assertEqual(len(logged), 1, warn.call_args_list)
+        self.assertTrue(logged[0].kwargs.get('exc_info'))
+
     def test_a_spoken_turn_keeps_its_camera_window_too(self):
         window = ('<Last_5_Minutes_Visual_Context_Start>, A child waves on '
                   '2026-12-05T12:18:20, <Last_5_Minutes_Visual_Context_End>')

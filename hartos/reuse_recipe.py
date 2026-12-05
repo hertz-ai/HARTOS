@@ -10914,6 +10914,11 @@ def _reuse_seed_message(user_prompt, message):
                     SING_TAG_INSTRUCTION)
                 _sing = f"{_SING_LINE_HEADER}\n{SING_TAG_INSTRUCTION}"
             except Exception:
+                # Never silent (hartos-c9 on 4f9f79bff): the turn goes on
+                # without the line, and the log says why.
+                current_app.logger.warning(
+                    f"[REUSE-SEED] {user_prompt}: the sing line could not be "
+                    f"read; this spoken turn is seeded without it", exc_info=True)
                 _sing = ''
         _seen = '\n\n'.join(w for w in (_camera, _voices, _sing) if w)
         seeded = _build_reuse_action_message(
