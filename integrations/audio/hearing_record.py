@@ -16,21 +16,45 @@ One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
 
   stream.wav              every chunk the STT server got from the page, after
                           the browser's echo cancelling, noise suppression and
-                          auto gain: what the speech-turns model was fed (L0)
-  final-NNN.wav           the bytes Whisper decoded for final NNN (L2)
-  final-NNN-speech.wav    the speech the speech-turns model labelled in it,
-                          which the voiceprint was taken from (L1 -> L3)
+                          auto gain (L0).  On an open (continuous) mic this is
+                          what the speech-turns model was fed; a push-to-talk
+                          stream has no labels.  Its seconds are connection
+                          seconds: while the agent speaks the page sends
+                          nothing, so those gaps are not in it (each index
+                          line's 'at' is the wall time)
+  final-NNN.wav           the bytes Whisper decoded for final NNN (L2).  Less
+                          its 'carried_s' tail, it is the voiceprint's 'whole'
+                          input and, on a final with one voice, what the
+                          phones heard; HevolveAI's learner got it too when
+                          words were sent and consent holds
+  final-NNN-speech.wav    the speech the speech-turns model labelled in it (L1)
   final-NNN-voice-K-T.wav each voice's audio after who-spoke-when, heard by the
                           voiceprint and the phonetic model as voice T (S4)
-  index.jsonl             one line per event, times in stream.wav seconds:
-                          open, config, interim (a caption decode), cut (audio
-                          the labels called silent, cut before Whisper), final,
-                          stop
+  index.jsonl             one line per event, times in stream.wav seconds (a
+                          final or caption that began before the recording
+                          opened has negative ones): open, config, interim (a
+                          caption decode), cut (audio the labels called
+                          silent, cut before the final's decode), final, stop.
+                          A final's 'voiceprint' says what the voice hearing
+                          got (L3): 'voices' (each voice's file), 'whole'
+                          (final-NNN.wav), 'speech' (the speech file) or
+                          'none' (no voiceprint); null when nothing was
+                          heard
 
-A recording never lets the free disk where it is fall below what was free when
-it began times (1 - DISK_SHARE), whoever uses the space; it stops itself then.
-An error in it turns it off for that stream, logged, never raised into the
-stream.  Every call comes from the stream's event loop, one at a time.
+Not kept: the who-spoke-when request (earlier finals and this one, up to
+DIARIZE_MAX_SECONDS).
+
+Only the device's own mic: a stream with a call_id is never recorded, the STT
+server listens on 127.0.0.1 only, and both call producers (discord, livekit)
+always send a call_id.  Nothing else records audio (the audit trail keeps
+words and a sha256, the decode's temp WAV is deleted, Nunba keeps none), so
+this is the one recorder.
+
+Under one switch, recordings never let the free disk where they are fall below
+what was free when the first began times (1 - DISK_SHARE), whoever uses the
+space; they stop themselves then and none starts again until the switch is
+written again.  An error turns it off for that stream, logged, never raised
+into the stream.  Every call comes from the stream's event loop, one at a time.
 """
 import json
 import logging
@@ -47,18 +71,18 @@ logger = logging.getLogger(__name__)
 FOLDER = 'hearing_record'
 #: The switch: a positive number of minutes, counted from the file's last change.
 SWITCH = 'record_minutes'
-#: The share of the free disk, measured when a recording begins, it may come
-#: to take (with everything else written meanwhile) before it stops.
+#: The share of the free disk, measured when a switch's first recording
+#: begins, its recordings may come to take (with everything else written
+#: meanwhile) before they stop.
 DISK_SHARE = 0.5
-#: What a stream's config message may carry into the record: the rest of a
-#: message is not the record's to keep.
-CONFIG_KEYS = ('language', 'continuous', 'mic')
 #: What a page may say about its mic (Nunba sttConfigMessage's ``mic``).
 MIC_SETTINGS = ('autoGainControl', 'echoCancellation', 'noiseSuppression',
                 'sampleRate', 'channelCount')
 
-#: The switch as last read: its mtime and the time a recording runs to.
-_switch = {'mtime': None, 'until': None}
+#: The switch as last read: its (path, mtime), the time a recording runs to,
+#: the free bytes its recordings stop at (set by the first to open), and
+#: whether a disk stop used it up.  A changed switch starts all of them anew.
+_switch = {'mtime': None, 'until': None, 'floor': None, 'spent': False}
 
 
 def root() -> str:
@@ -82,9 +106,9 @@ def recording_until(folder: str) -> Optional[float]:
                 minutes = float(f.read().strip() or 0)
         except (OSError, ValueError):
             minutes = 0.0
-        _switch['mtime'] = (path, mtime)
-        _switch['until'] = (mtime + minutes * 60
-                            if math.isfinite(minutes) and minutes > 0 else None)
+        _switch.update(mtime=(path, mtime), floor=None, spent=False,
+                       until=(mtime + minutes * 60
+                              if math.isfinite(minutes) and minutes > 0 else None))
     return _switch['until']
 
 
@@ -125,21 +149,6 @@ def _kept_config(message: dict) -> dict:
     return kept
 
 
-def _levels(pcm: bytes, width: int) -> dict:
-    """RMS and peak of PCM16 audio in dBFS (-inf for silence)."""
-    import numpy as np
-    if width != 2 or not pcm:
-        return {}
-    x = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype='<i2').astype('float64') / 32768.0
-    if not len(x):
-        return {}
-
-    def db(v):
-        return round(20 * math.log10(v), 1) if v > 0 else None
-
-    return {'rms_dbfs': db(float(np.sqrt(np.mean(x * x)))), 'peak_dbfs': db(float(np.max(np.abs(x))))}
-
-
 class Record:
     """The hearing record of one mic stream.  ``rate`` and ``width``: the
     stream's samples per second and bytes per sample (whisper_tool's
@@ -155,12 +164,10 @@ class Record:
         self._wav = None         # its stream.wav
         self._index = None       # its index.jsonl
         self._first = 0          # the connection byte stream.wav starts at
-        self._floor = 0          # the free bytes it stops at
+        self._floor = 0          # the free bytes it stops at (the switch's)
         self._until = None       # when it ends by the switch
         self._finals = 0         # finals written to it
-        self._voices = []        # voice clips of the final being heard
         self._config = None      # the stream's config, as kept
-        self._spent = None       # the switch end a disk stop used up
         self._dead = False       # an error turned it off for this stream
 
     # ---- the stream's events ------------------------------------------------
@@ -187,7 +194,7 @@ class Record:
 
     def cut(self, start: int, end: int) -> None:
         """Connection bytes [start, end) the labels called silent and cut
-        before Whisper heard them."""
+        before the final's decode (a caption may have decoded them)."""
         try:
             if self.dir is not None and self._on(0):
                 self._line('cut', start=self._s(start), end=self._s(end))
@@ -204,37 +211,26 @@ class Record:
         except Exception:
             self._fail('a caption')
 
-    def voice(self, tag, audio: bytes) -> None:
-        """One voice's audio of the final being heard (who spoke when)."""
-        try:
-            if not audio or self.dir is None or not self._on(len(audio)):
-                return
-            name = 'final-%03d-voice-%d-%s.wav' % (
-                self._finals + 1, len(self._voices) + 1,
-                re.sub(r'[^A-Za-z0-9_-]', '_', str(tag or '_'))[:40])
-            self._clip(name, audio)
-            self._voices.append({'tag': str(tag or '?')[:40], 'file': name})
-        except Exception:
-            self._fail('a voice')
-
     def final(self, audio: bytes, end: Optional[int], kept: int, speech,
-              spans, **counts) -> None:
-        """One final: ``audio`` the bytes Whisper decoded, ending at
-        connection byte ``end``; ``kept`` how many of them stayed in it after a
-        60 s flush cut (the rest went to the next utterance); ``speech`` the
-        labelled speech the voiceprint was given (None: the whole final;
-        b'': nothing); ``spans`` the labels' speech spans in connection
-        seconds; ``counts``: numbers and tags only (decoded, sent, tags, ...)."""
-        voices, self._voices = self._voices, []
+              spans, voices=(), **counts) -> None:
+        """One final, after it was sent: ``audio`` the bytes Whisper decoded,
+        ending at connection byte ``end``; ``kept`` how many of them stayed in
+        it after a 60 s flush cut (the rest went to the next utterance);
+        ``speech`` the speech its labels placed in the kept part (None: no
+        labels; b'': none); ``spans`` those labels' speech spans in
+        connection seconds; ``voices`` (tag, audio) for each voice after who
+        spoke when (S4); ``counts``: numbers and tags only (decoded, sent,
+        voiceprint, ...)."""
         try:
-            if (not audio or self.dir is None
-                    or not self._on(len(audio) + len(speech or b''))):
+            voices = [(tag, clip) for tag, clip in voices if clip]
+            size = len(audio) + len(speech or b'') + sum(len(c) for _, c in voices)
+            if not audio or self.dir is None or not self._on(size):
                 return
             self._finals += 1
             n = self._finals
             name = 'final-%03d.wav' % n
             self._clip(name, audio)
-            line = {'n': n, 'file': name, **_levels(audio, self.width), **counts}
+            line = {'n': n, 'file': name, **counts}
             if end is not None:
                 line['start'] = self._s(end - len(audio))
                 line['end'] = self._s(end)
@@ -247,16 +243,25 @@ class Record:
                 first_s = self._first / float(self.bps)
                 line['speech_spans'] = [[round(s - first_s, 3), round(e - first_s, 3)]
                                         for s, e in spans]
-            if voices:
-                line['voices'] = voices
+            written = []
+            for k, (tag, clip) in enumerate(voices, 1):
+                file = 'final-%03d-voice-%d-%s.wav' % (
+                    n, k, re.sub(r'[^A-Za-z0-9_-]', '_', str(tag or '_'))[:40])
+                self._clip(file, clip)
+                written.append({'tag': str(tag or '?')[:40], 'file': file})
+            if written:
+                line['voices'] = written
             self._line('final', **line)
         except Exception:
             self._fail('a final')
 
     def close(self) -> None:
         """The stream ended."""
-        if self.dir is not None:
-            self._stop('stream ended')
+        try:
+            if self.dir is not None:
+                self._stop('stream ended')
+        except Exception:
+            self._fail('the close')
 
     # ---- inside -------------------------------------------------------------
 
@@ -271,13 +276,15 @@ class Record:
             if self.dir is not None:
                 self._stop('time')
             return False
-        if until == self._spent:
-            # The disk ran short under this switch: no new recording until the
-            # switch is written again.
+        if _switch['spent']:
+            # The disk ran short under this switch: no recording, this
+            # stream's or the next one's, until the switch is written again.
+            if self.dir is not None:
+                self._stop('disk')
             return False
         self._until = until
         if self.dir is not None and self._free() - nbytes < self._floor:
-            self._spent = until
+            _switch['spent'] = True
             self._stop('disk')
             return False
         return True
@@ -292,8 +299,10 @@ class Record:
             k += 1
             path = os.path.join(base, '%s_%s_%d' % (stamp, self.kind, k))
         os.makedirs(path)
-        self.dir, self._first, self._finals, self._voices = path, at, 0, []
-        self._floor = free * (1 - DISK_SHARE)
+        self.dir, self._first, self._finals = path, at, 0
+        if _switch['floor'] is None:
+            _switch['floor'] = free * (1 - DISK_SHARE)
+        self._floor = _switch['floor']
         self._index = open(os.path.join(path, 'index.jsonl'), 'a', encoding='utf-8')
         self._wav = self._writer(os.path.join(path, 'stream.wav'))
         self._line('open', kind=self.kind, first_byte=at, rate=self.rate,

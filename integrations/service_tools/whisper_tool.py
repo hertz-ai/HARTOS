@@ -4014,8 +4014,7 @@ async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
         text, lang, quiet = await asyncio.get_running_loop().run_in_executor(
             None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang,
                                     person=person))
-        if record is not None and end is not None:
-            record.interim(end, interim_buf.getbuffer().nbytes, text, lang)
+        nbytes = interim_buf.getbuffer().nbytes
         # ``on_quiet``: how long the model's words have been stopped; the
         # handler ends the utterance on it (STREAM_PAUSE_SECONDS).
         if (text or '').strip() and quiet is not None and on_quiet is not None:
@@ -4026,6 +4025,8 @@ async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
             }))
             if on_words is not None:
                 on_words()
+        if record is not None and end is not None:
+            record.interim(end, nbytes, text, lang)
     except Exception as e:
         logger.debug(f"STT stream: an interim was not sent: {e}")
 

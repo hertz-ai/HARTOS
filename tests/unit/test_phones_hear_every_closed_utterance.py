@@ -239,7 +239,7 @@ class TestThePhoneRouteReadsTheSameCheck:
         with app.test_client() as c:
             yield c
 
-    def _post(self, client, monkeypatch, text, wanted, error=None, token='t', decoded_for=None):
+    def _post(self, client, monkeypatch, text, wanted, error=None, user=42, decoded_for=None):
         from integrations.service_tools import whisper_tool, phonetic_tool
         from integrations.social import auth
         from core.resonance_identifier import ResonanceIdentifier
@@ -257,15 +257,14 @@ class TestThePhoneRouteReadsTheSameCheck:
             decoded_for.append(person)
             return json.dumps(body)
         monkeypatch.setattr(whisper_tool, 'whisper_transcribe', _transcribe)
-        monkeypatch.setattr(auth, '_get_user_from_token',
-                            lambda token: (SimpleNamespace(id=42), _Db()))
+        monkeypatch.setattr(auth, '_get_user_from_token', lambda token: (
+            SimpleNamespace(id=user) if user is not None else None, _Db()))
         monkeypatch.setattr(phonetic_tool, 'phones_wanted', lambda uid: wanted)
         monkeypatch.setattr(ResonanceIdentifier, 'hear_voice',
                             lambda self, uid, path, words: heard.append((uid, words)))
         resp = client.post('/api/voice/transcribe', data={
             'audio': (io.BytesIO(b'RIFF....WAVE'), 'clip.wav')},
-            content_type='multipart/form-data',
-            headers={'Authorization': 'Bearer ' + token} if token else {})
+            content_type='multipart/form-data', headers={'Authorization': 'Bearer t'})
         return resp, heard, closed
 
     def test_the_clip_is_decoded_for_the_person_who_sent_it(self, client, monkeypatch):
@@ -279,12 +278,14 @@ class TestThePhoneRouteReadsTheSameCheck:
         assert resp.status_code == 200
         assert decoded_for == ['42'] and closed == [True]
 
-    def test_a_clip_with_no_token_is_decoded_as_before(self, client, monkeypatch):
+    def test_a_clip_whose_token_names_nobody_is_decoded_as_before(self, client, monkeypatch):
+        # (A POST with no token at all never reaches the route: the CSRF
+        # check refuses it, 403, as before this change.)
         decoded_for = []
         resp, heard, closed = self._post(client, monkeypatch, 'ball', wanted=False,
-                                         token=None, decoded_for=decoded_for)
+                                         user=None, decoded_for=decoded_for)
         assert resp.status_code == 200
-        assert decoded_for == [None] and heard == [] and closed == []
+        assert decoded_for == [None] and heard == [] and closed == [True]
 
     def test_a_clip_with_no_words_is_heard_for_a_speech_agent(self, client, monkeypatch):
         resp, heard, closed = self._post(client, monkeypatch, '', wanted=True)

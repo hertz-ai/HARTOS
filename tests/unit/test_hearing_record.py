@@ -5,17 +5,21 @@ mic? or some other mic? can you record audio of what the models hear at each
 layer within pipeline and give it?"
 
 Pinned here (integrations/audio/hearing_record.py, and through the real
-whisper_tool stream handler with a scripted socket and a stand-in decoder):
-  * off without the switch file: nothing is written, and the stream's finals
-    are the same with the recorder as without it;
+whisper_tool stream handler with a scripted socket and a stand-in decoder,
+the open-mic and long-cut harnesses of the tests next to this one):
+  * off without the switch file: nothing is written, and the page gets
+    exactly its final and its flush marker (the messages, the log line);
   * on: stream.wav holds exactly the chunks the server got, final-NNN.wav the
-    exact bytes Whisper decoded, the speech file the labelled speech, each
-    voice its own clip; the index has counts and tags, never a word;
+    exact bytes Whisper decoded (a 60 s cut says how much went on), the
+    speech file the labelled speech, each voice its own clip, and the line
+    says what the voiceprint got (voices, speech, or the whole final when
+    the speech is too short); the index has counts and tags, never a word;
   * it stops when the switch's minutes are up, and before the free disk where
-    it writes falls under half of what it was, and then stays off until the
-    switch is written again;
+    it writes falls under half of what it was; then no recording, this
+    stream's or a reconnected one's, until the switch is written again;
   * a call stream (other people's voices) is never recorded;
-  * an error inside it turns it off for the stream, never into the stream;
+  * an error inside it, the close's too, turns it off for the stream, never
+    into the stream;
   * the mic a page says it opened is logged once and kept.
 """
 import array
@@ -35,6 +39,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from integrations.audio import hearing_record as hr  # noqa: E402
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
+from tests.unit.test_each_voice_of_a_final_reaches_the_voice_window import (  # noqa: E402
+    Diarizer, _open_mic, _runs, _two_voices)
+from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
+    CONTINUOUS, ROOM, VOICE, _frames)
+from tests.unit.test_the_long_cut_never_splits_a_sentence import (  # noqa: E402
+    _speak, _wordy_model, _words)
 
 RATE = wt.STREAM_SAMPLE_RATE
 WIDTH = wt.STREAM_BYTES_PER_SAMPLE
@@ -119,12 +129,17 @@ class OffWithoutTheSwitch(_Base):
         self.assertEqual(os.listdir(self.root), [])
 
     def test_a_switch_that_names_no_minutes_is_off(self):
-        for value in ('', 'abc', '0', '-3', 'nan', 'inf'):
+        # Each value in its own folder, so none is answered from the switch
+        # read before it (the read is cached by path and mtime).
+        for i, value in enumerate(('', 'abc', '0', '-3', 'nan', 'inf')):
             with self.subTest(value=value):
-                self.switch(value)
-                rec = self.record()
+                folder = os.path.join(self.root, 'v%d' % i)
+                os.makedirs(folder)
+                with open(os.path.join(folder, hr.SWITCH), 'w', encoding='utf-8') as f:
+                    f.write(value)
+                rec = hr.Record('mic', rate=RATE, width=WIDTH, folder=folder)
                 rec.frames(_audio(0.5), 0)
-                self.assertEqual(self.recordings(), [])
+                self.assertEqual(sorted(os.listdir(folder)), [hr.SWITCH])
 
 
 class OnItKeepsWhatEachModelGot(_Base):
@@ -146,11 +161,10 @@ class OnItKeepsWhatEachModelGot(_Base):
         rec.interim(end, RATE * WIDTH, SAID, 'en')
         rec.cut(at, at + RATE * WIDTH // 2)
         speech = data[RATE * WIDTH:2 * RATE * WIDTH]
-        rec.voice('A', data[:RATE * WIDTH])
-        rec.voice('Child', data[RATE * WIDTH:])
         rec.final(data, end, len(data), speech, [[2.0, 3.0]],
+                  voices=[('A', data[:RATE * WIDTH]), ('Child', data[RATE * WIDTH:])],
                   kind='pause', decoded=5, sent=5, language='en', tags=['A', 'Child'],
-                  undecided=0, judged_out=0, tail=True, person=True)
+                  undecided=0, judged_out=0, tail=True, voiceprint='voices', person=True)
         rec.close()
 
         (folder,) = self.recordings()
@@ -176,6 +190,7 @@ class OnItKeepsWhatEachModelGot(_Base):
         self.assertEqual((final['start'], final['end']), (0.0, 3.0))
         self.assertEqual((final['decoded'], final['sent'], final['tags']), (5, 5, ['A', 'Child']))
         self.assertEqual(final['speech_file'], 'final-001-speech.wav')
+        self.assertEqual(final['voiceprint'], 'voices')
         self.assertEqual([v['tag'] for v in final['voices']], ['A', 'Child'])
         # The labels' spans, from connection seconds to stream.wav seconds.
         self.assertEqual(final['speech_spans'], [[1.0, 2.0]])
@@ -216,9 +231,35 @@ class ItStopsByItself(_Base):
             rec.frames(chunk, len(chunk))        # 10 MB free: kept
             rec.frames(chunk, 2 * len(chunk))    # would end under 5 MB: stops
             rec.frames(chunk, 3 * len(chunk))    # same switch: no new recording
+            again = self.record()                # the page reconnects
+            again.frames(chunk, 0)               # same switch: still none
         (folder,) = self.recordings()
         self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), chunk * 2)
         self.assertEqual(_index(folder)[-1]['why'], 'disk')
+
+    def test_a_switch_written_again_after_a_disk_stop_records_again(self):
+        self.switch('5', age_s=60)
+        rec = self.record()
+        chunk = _audio(0.25)
+        free = iter([10_000_000, 4_000_000, 9_000_000])
+        with mock.patch('core.platform_paths.free_bytes', lambda path: next(free)):
+            rec.frames(chunk, 0)                 # opens (free 10 MB)
+            rec.frames(chunk, len(chunk))        # under 5 MB: stops
+            self.switch('5')                     # the owner writes it again
+            rec.frames(chunk, 2 * len(chunk))    # a new recording (free 9 MB)
+            rec.close()
+        first, second = self.recordings()
+        self.assertEqual(_index(first)[-1]['why'], 'disk')
+        self.assertEqual(_wav_bytes(os.path.join(second, 'stream.wav')), chunk)
+
+    def test_a_close_that_fails_never_reaches_the_stream(self):
+        self.switch('5')
+        rec = self.record()
+        rec.frames(_audio(0.25), 0)
+        rec._index = mock.Mock(write=mock.Mock(side_effect=OSError(28, 'No space left')))
+        with self.assertLogs(hr.logger, 'WARNING') as logs:
+            rec.close()
+        self.assertTrue(any('after the close failed' in m for m in logs.output))
 
     def test_an_error_inside_turns_it_off_and_never_reaches_the_stream(self):
         self.switch('5')
@@ -282,6 +323,14 @@ class ThroughTheStream(_Base):
         return ([json.dumps({'type': 'config', 'mic': mic})] + _chunks(data)
                 + [json.dumps({'control': 'final'})])
 
+    #: What the page gets for this stream, captions aside: its one final, then
+    #: the flush marker (no empty final, no notice).
+    PAGE = [{'text': SAID, 'language': 'en', 'is_final': True}, {'flushed': True}]
+
+    @staticmethod
+    def _page(socket):
+        return [m for m in socket.sent if m.get('is_final') is not False]
+
     def test_the_mic_stream_is_recorded_as_each_model_got_it(self):
         self.switch('5')
         data = _audio(3)
@@ -289,7 +338,9 @@ class ThroughTheStream(_Base):
         socket = _Socket(self._messages(data))
         with self.assertLogs(wt.logger, 'INFO') as logs:
             self._serve(socket, decoded)
-        self.assertEqual(socket.finals(), [SAID])
+        self.assertEqual(self._page(socket), self.PAGE)
+        self.assertTrue(any('STT final (client): ' in m and 'decoded=5 sent=5' in m
+                            for m in logs.output))
         self.assertTrue(any('STT stream mic: Microphone Array' in m and 'agc=on' in m
                             for m in logs.output))
         (folder,) = self.recordings()
@@ -306,17 +357,19 @@ class ThroughTheStream(_Base):
         self.assertEqual(lines[-1]['why'], 'stream ended')
         self.assertNotIn(SAID, _every_file_text(folder))
 
-    def test_off_it_writes_nothing_and_the_stream_is_the_same(self):
+    def test_off_it_writes_nothing_and_the_page_gets_its_final(self):
+        # The path every mic stream runs while nobody records: exactly the
+        # final and the flush marker, and the final's log line.
         data = _audio(3)
-        off, on = [], []
-        socket_off = _Socket(self._messages(data))
-        self._serve(socket_off, off)
+        decoded = []
+        socket = _Socket(self._messages(data))
+        with self.assertLogs(wt.logger, 'INFO') as logs:
+            self._serve(socket, decoded)
         self.assertEqual(self.recordings(), [])
-        self.switch('5')
-        socket_on = _Socket(self._messages(data))
-        self._serve(socket_on, on)
-        self.assertEqual(socket_off.sent, socket_on.sent)
-        self.assertEqual(off, on)
+        self.assertEqual(decoded, [data])
+        self.assertEqual(self._page(socket), self.PAGE)
+        self.assertTrue(any('STT final (client): ' in m and 'decoded=5 sent=5' in m
+                            for m in logs.output))
 
     def test_a_call_is_never_recorded(self):
         self.switch('5')
@@ -325,6 +378,71 @@ class ThroughTheStream(_Base):
         with mock.patch.object(wt, '_maybe_enqueue_call_segment'):
             self._serve(socket, decoded)
         self.assertEqual(self.recordings(), [])
+
+
+class ThroughTheOpenMic(_Base):
+    """The open mic of test_each_voice_of_a_final_reaches_the_voice_window
+    (the real handler, speech labels and voiceprint), recording: the line
+    says what the voiceprint got, and each file holds what that model got."""
+
+    def _open(self, messages):
+        self.switch('5')
+        with mock.patch.object(hr, 'root', lambda: self.root):
+            _s, finals, _i, heard, _l = _open_mic(self, messages, Diarizer())
+        (folder,) = self.recordings()
+        (line,) = [x for x in _index(folder) if x['event'] == 'final']
+        (decoded,) = [d for d in finals if _runs(d)]
+        self.assertEqual(_wav_bytes(os.path.join(folder, line['file'])), decoded)
+        return folder, line, heard
+
+    def test_two_voices_are_kept_as_each_voice_was_heard(self):
+        folder, line, heard = self._open(_two_voices())
+        self.assertEqual(line['voiceprint'], 'voices')
+        self.assertEqual([v['tag'] for v in line['voices']], ['A', 'B'])
+        self.assertEqual([_wav_bytes(os.path.join(folder, v['file'])) for v in line['voices']],
+                         [pcm for _u, pcm, _w in heard])
+        speech = _wav_bytes(os.path.join(folder, line['speech_file']))
+        self.assertEqual({v for _s, _e, v in _runs(speech)}, {0, 1})
+
+    def test_one_voice_is_heard_from_its_labelled_speech(self):
+        folder, line, _h = self._open(
+            [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM)])
+        self.assertEqual(line['voiceprint'], 'speech')
+        self.assertNotIn('voices', line)
+        speech = _wav_bytes(os.path.join(folder, line['speech_file']))
+        self.assertEqual([v for _s, _e, v in _runs(speech)], [0])
+        self.assertAlmostEqual(len(speech) / float(RATE * WIDTH), 1.5, places=1)
+
+    def test_speech_too_short_for_a_voiceprint_is_kept_and_the_whole_final_was_heard(self):
+        # rv_hear F1, the owner's stray one-word sounds: under voiceprint's
+        # MIN_SECONDS the voiceprint got the whole final (C8b), and the short
+        # labelled speech is still kept.
+        folder, line, _h = self._open(
+            [CONTINUOUS, *_frames(2.0, ROOM), *_frames(0.3, VOICE), *_frames(3.0, ROOM)])
+        self.assertEqual(line['voiceprint'], 'whole')
+        speech = _wav_bytes(os.path.join(folder, line['speech_file']))
+        self.assertEqual([v for _s, _e, v in _runs(speech)], [0])
+        self.assertLess(len(speech), wt.STREAM_SAMPLE_RATE * WIDTH // 2)
+
+
+class ThroughALongCut(_Base):
+    """The 60 s ceiling's cut (test_the_long_cut_never_splits_a_sentence's
+    harness), recording."""
+
+    def test_the_first_final_keeps_what_was_decoded_and_says_what_went_on(self):
+        self.switch('5')
+        sizes = []
+        layout = [(0.5, 'room'), *_words(83, 0.5, 0.1), (1.2, 'room'),
+                  *_words(32, 0.5, 0.1), (0.5, 'room')]
+        with mock.patch.object(hr, 'root', lambda: self.root):
+            _speak(layout, _wordy_model(final_pcms=sizes))
+        (folder,) = self.recordings()
+        first, second = [x for x in _index(folder) if x['event'] == 'final']
+        self.assertEqual(first['kind'], 'flush')
+        self.assertEqual(len(_wav_bytes(os.path.join(folder, first['file']))), sizes[0])
+        self.assertGreater(first['carried_s'], 0)
+        # What went on is the front of the next final's audio.
+        self.assertAlmostEqual(second['start'], first['end'] - first['carried_s'], places=2)
 
 
 class TheMicLine(unittest.TestCase):
