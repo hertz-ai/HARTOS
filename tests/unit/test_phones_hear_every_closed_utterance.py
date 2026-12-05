@@ -12,7 +12,10 @@ Design asr_nothing_missed v3, change B (hartos-91's review folded in):
   B2  phones() runs before the speaker part's early returns (speaker model not
       loaded, a clip under MIN_SECONDS, no voiceprint); a voice it cannot
       place is written '?', and hear() still answers None for it;
-  B3  the phone's transcribe route reads the same check;
+  B3  the phone's transcribe route reads the same check; since 2026-12-05 it
+      IS the same check: the route is a door, and the phone's clip goes
+      through the desktop mic's own speech loop (whisper_tool.transcribe_clip,
+      owner: "why did we bypass the phone's path");
   B4  a line with no words never moves a voiceprint (may name a known voice,
       never adds or averages one); the open-mic judge's window (no sounds)
       skips lines with no words and '?' lines, and '?' is never counted as a
@@ -29,6 +32,7 @@ decode at _transcribe_buffer, the token lookup.
 import asyncio
 import io
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -239,43 +243,59 @@ class TestThePhoneRouteReadsTheSameCheck:
         with app.test_client() as c:
             yield c
 
-    def _post(self, client, monkeypatch, text, wanted, error=None, user=42, decoded_for=None):
+    def _post(self, client, monkeypatch, text, wanted, error=None, user=42, decoded_for=None,
+              source=None, clips=None):
+        """The route is the door (owner 2026-12-05 ~22:50 IST: the phone's
+        speech meets the desktop mic's at ONE place).  ``decoded_for`` gets the
+        person each clip is handed to the speech loop as
+        (whisper_tool.transcribe_clip); ``heard`` stays empty unless the
+        route hears a voice by itself, which it no longer does."""
         from integrations.service_tools import whisper_tool, phonetic_tool
         from integrations.social import auth
         from core.resonance_identifier import ResonanceIdentifier
         closed, heard = [], []
         decoded_for = [] if decoded_for is None else decoded_for
+        clips = [] if clips is None else clips
 
         class _Db:
             def close(self):
                 closed.append(True)
-        body = {'text': text}
+        body = {'text': text, 'language': 'ta'}
         if error:
             body['error'] = error
 
-        def _transcribe(path, lang, person=None):
+        def _clip(path, lang, person=None, mic=None):
             decoded_for.append(person)
+            clips.append({'lang': lang, 'mic': mic})
             return json.dumps(body)
-        monkeypatch.setattr(whisper_tool, 'whisper_transcribe', _transcribe)
+
+        def _not_the_door(*a, **k):
+            raise AssertionError('the route decoded the clip outside the speech loop')
+        monkeypatch.setattr(whisper_tool, 'transcribe_clip', _clip)
+        monkeypatch.setattr(whisper_tool, 'whisper_transcribe', _not_the_door)
         monkeypatch.setattr(auth, '_get_user_from_token', lambda token: (
             SimpleNamespace(id=user) if user is not None else None, _Db()))
         monkeypatch.setattr(phonetic_tool, 'phones_wanted', lambda uid: wanted)
         monkeypatch.setattr(ResonanceIdentifier, 'hear_voice',
                             lambda self, uid, path, words: heard.append((uid, words)))
-        resp = client.post('/api/voice/transcribe', data={
-            'audio': (io.BytesIO(b'RIFF....WAVE'), 'clip.wav')},
-            content_type='multipart/form-data', headers={'Authorization': 'Bearer t'})
+        data = {'audio': (io.BytesIO(b'RIFF....WAVE'), 'clip.wav')}
+        if source:
+            data['source'] = source
+        resp = client.post('/api/voice/transcribe', data=data,
+                           content_type='multipart/form-data',
+                           headers={'Authorization': 'Bearer t'})
         return resp, heard, closed
 
     def test_the_clip_is_decoded_for_the_person_who_sent_it(self, client, monkeypatch):
         # Owner 2026-12-05: the child speaks on the phone, Tamil and English.
-        # The phone's clip is decoded for its signed-in person, so an unsure
-        # clip is heard in their languages (whisper_transcribe's person), as
-        # their own mic's stream is; the token is read before the decode.
+        # The phone's clip goes to the speech loop as its signed-in person's
+        # own mic, so an unsure clip is heard in their languages; the token
+        # is read before the clip is heard.
         decoded_for = []
         resp, heard, closed = self._post(client, monkeypatch, 'ball', wanted=False,
                                          decoded_for=decoded_for)
         assert resp.status_code == 200
+        assert resp.get_json() == {'text': 'ball', 'language': 'ta'}
         assert decoded_for == ['42'] and closed == [True]
 
     def test_a_clip_whose_token_names_nobody_is_decoded_as_before(self, client, monkeypatch):
@@ -304,8 +324,10 @@ class TestThePhoneRouteReadsTheSameCheck:
             self, client, monkeypatch):
         # Review rv_hear2 F1: on a desktop the phone signs with its own device
         # key, which the user lookup cannot read, so the clip was decoded for
-        # nobody.  The account the owner allowed the phone as names it.  Its
-        # voice is not heard from that account (the owner's call).
+        # nobody.  The account the owner allowed the phone as names it, and
+        # the speech loop hears the clip as that account's own mic, voice and
+        # sounds included (owner 2026-12-05 ~22:50 IST: "why did we bypass the
+        # phone's path").  The route itself hears nothing.
         resp, decoded_for, heard = self._phone(client, monkeypatch, {
             'status': 'ok', 'payload': {'user_id': '10202'}, 'public_key': 'ab' * 32})
         assert resp.status_code == 200
@@ -317,24 +339,33 @@ class TestThePhoneRouteReadsTheSameCheck:
         assert resp.status_code == 200
         assert decoded_for == [None] and heard == []
 
-    def test_a_clip_with_no_words_is_heard_for_a_speech_agent(self, client, monkeypatch):
+    def test_nothing_said_is_a_200_with_empty_text(self, client, monkeypatch):
+        # The phone sends "nothing said" nowhere else (DesktopTranscriber
+        # reads the text); the sounds of a clip Whisper wrote no words for are
+        # the speech loop's to hear (TestAClipGoesThroughTheSpeechLoop).
         resp, heard, closed = self._post(client, monkeypatch, '', wanted=True)
-        assert resp.status_code == 200 and 'speaker' not in resp.get_json()
-        assert heard == [('42', '')] and closed == [True]
-
-    def test_a_clip_with_no_words_is_not_heard_otherwise(self, client, monkeypatch):
-        resp, heard, closed = self._post(client, monkeypatch, '', wanted=False)
-        assert resp.status_code == 200
+        assert resp.status_code == 200 and resp.get_json()['text'] == ''
+        assert 'speaker' not in resp.get_json()
         assert heard == [] and closed == [True]
 
-    def test_a_clip_with_words_is_heard_as_before(self, client, monkeypatch):
-        _, heard, closed = self._post(client, monkeypatch, 'ball', wanted=False)
-        assert heard == [('42', 'ball')] and closed == [True]
+    def test_the_route_hears_no_voice_by_itself(self, client, monkeypatch):
+        # The voice is heard once, in the speech loop's final, never a second
+        # time here (it was, with the reply's 'speaker' that nothing read).
+        resp, heard, closed = self._post(client, monkeypatch, 'ball', wanted=True)
+        assert heard == [] and 'speaker' not in resp.get_json() and closed == [True]
 
-    def test_a_failed_decode_with_no_words_is_not_heard(self, client, monkeypatch):
-        _, heard, _ = self._post(client, monkeypatch, '', wanted=True,
-                                 error='the speech worker crashed')
-        assert heard == []
+    def test_a_clip_that_was_not_heard_is_a_503(self, client, monkeypatch):
+        # A failure, said as one: the phone falls back as before, instead of
+        # reading "nothing said" and dropping the child's words.
+        resp, heard, _ = self._post(client, monkeypatch, '', wanted=True,
+                                    error='the speech worker crashed')
+        assert resp.status_code == 503
+        assert resp.get_json()['success'] is False and heard == []
+
+    def test_the_device_names_its_mic_for_the_record(self, client, monkeypatch):
+        clips = []
+        self._post(client, monkeypatch, 'ball', wanted=False, source='phone', clips=clips)
+        assert clips == [{'lang': None, 'mic': 'phone'}]
 
 
 # -- the phone's clip is decoded in its person's languages -------------------
@@ -394,3 +425,143 @@ class TestAnUploadIsDecodedInItsPersonsLanguages:
         out = json.loads(whisper_tool.whisper_transcribe('clip.wav', None, person='42'))
         (req,) = sent.requests
         assert req['languages'] is None and out['text'] == 'pandhu'
+
+
+# -- the phone's clip goes through the desktop mic's own speech loop ---------
+def _wav(seconds, rate=16000):
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b'\x10\x00' * int(rate * seconds))
+    return buf.getvalue()
+
+
+@pytest.fixture(scope='module')
+def stream_port():
+    """The speech loop's own server, on a free port of this test process,
+    never the running app's."""
+    import socket
+    from integrations.service_tools import whisper_tool as wt
+    if wt.get_stt_stream_port() is None:
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            free = s.getsockname()[1]
+        assert wt.start_stt_stream_server(free) == free
+    return wt.get_stt_stream_port()
+
+
+@pytest.fixture
+def speech_loop(stream_port, monkeypatch, tmp_path):
+    """The speech loop a phone's clip goes through (transcribe_clip), on
+    this test process's own port, touching nothing outside the test: the
+    person's languages, the learner's post, the audit trail and the hearing
+    record are stood in for.  The decode and the voice are each test's own.
+    Every test that sends a clip through the phone's route uses this, so no
+    test reaches the running app's speech loop or starts one on its port."""
+    from integrations.service_tools import whisper_tool as wt
+    from integrations.audio import hearing_record
+    monkeypatch.setattr(wt, '_narrowing_languages', lambda person, language=None: None)
+    monkeypatch.setattr(wt, '_maybe_ingest_audio_sensor', lambda *a: None)
+    monkeypatch.setattr(wt, '_audit_transcript', lambda *a: None)
+    monkeypatch.setattr(hearing_record, 'root', lambda: str(tmp_path))
+    yield stream_port
+    # The voice and the learner run off the final's path: let them land
+    # while the stand-ins are still in place.
+    time.sleep(0.3)
+
+
+class TestAClipGoesThroughTheSpeechLoop:
+    """Owner 2026-12-05 ~22:50 IST: "the line of code where the two streams
+    from desktop and phone ... shd be the same place where all our
+    enhancements shd be".  transcribe_clip hands the phone's clip to the
+    desktop mic's own stream handler on its own server, so the clip's final
+    is _emit_final's.  Faked: the worker's decode (_stt_call), the voice
+    model (_hear_voice), the learner's post, ffmpeg."""
+
+    @pytest.fixture
+    def loop(self, speech_loop, monkeypatch):
+        from integrations.service_tools import whisper_tool as wt
+        seen = SimpleNamespace(decodes=[], heard=[], learned=[], narrowed=[],
+                               converted=[], answer={'text': 'pandhu', 'language': 'ta'})
+
+        def _stt_call(req):
+            seen.decodes.append(req)
+            if 'error' in seen.answer:
+                return dict(seen.answer)
+            return {'raw_json': json.dumps(seen.answer)}
+
+        def _narrowing(person, language=None):
+            seen.narrowed.append(person)
+            return None
+        monkeypatch.setattr(wt, '_stt_call', _stt_call)
+        monkeypatch.setattr(wt, '_narrowing_languages', _narrowing)
+        monkeypatch.setattr(wt, '_hear_voice', lambda uid, pcm, words, voiced=None:
+                            seen.heard.append((uid, len(pcm), words)))
+        monkeypatch.setattr(wt, '_phones_wanted', lambda uid: True)
+        monkeypatch.setattr(wt, '_maybe_ingest_audio_sensor', lambda *a: seen.learned.append(a[1]))
+        monkeypatch.setattr(wt, '_container_to_pcm',
+                            lambda data: seen.converted.append(len(data)) or b'\x10\x00' * 16000)
+        return seen
+
+    @staticmethod
+    def _clip(tmp_path, data, person='10202', **kw):
+        from integrations.service_tools import whisper_tool as wt
+        path = tmp_path / 'clip.wav'
+        path.write_bytes(data)
+        return json.loads(wt.transcribe_clip(str(path), person=person, **kw))
+
+    @staticmethod
+    def _settle(items, n=1):
+        deadline = time.monotonic() + 5
+        while len(items) < n and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def test_a_phone_clip_is_heard_by_the_desktop_mics_own_final(self, loop, tmp_path):
+        out = self._clip(tmp_path, _wav(2.0))
+        assert out == {'text': 'pandhu', 'language': 'ta'}
+        self._settle(loop.heard)
+        self._settle(loop.learned)
+        assert loop.heard == [('10202', 64000, 'pandhu')]   # its voice, as the person's own mic
+        assert loop.narrowed == ['10202']                    # decoded in the person's languages
+        assert loop.learned == ['10202']                     # the learner, under the person's consent
+        assert loop.converted == []                          # a WAV in the stream's format goes in as it is
+
+    def test_a_clip_is_decoded_once_with_no_live_words(self, loop, tmp_path):
+        # Two seconds start an interim decode on a live stream, and the final
+        # waits behind it (review P1).  A clip says what it is and gets one.
+        self._clip(tmp_path, _wav(2.0))
+        assert [d['closed'] for d in loop.decodes] == ['client']
+
+    def test_a_clip_with_no_words_still_reaches_the_sounds(self, loop, tmp_path):
+        loop.answer = {'text': '', 'language': 'ta'}
+        out = self._clip(tmp_path, _wav(1.5))
+        assert out == {'text': '', 'language': 'unknown'}
+        self._settle(loop.heard)
+        assert loop.heard == [('10202', 48000, '')]
+
+    def test_a_decode_that_failed_says_so(self, loop, tmp_path):
+        loop.answer = {'error': 'the speech worker crashed'}
+        out = self._clip(tmp_path, _wav(1.5))
+        assert out['text'] == '' and out['error'] == 'the speech worker crashed'
+        self._settle(loop.heard)
+
+    def test_a_clip_that_is_not_audio_is_not_heard(self, loop, tmp_path, monkeypatch):
+        from integrations.service_tools import whisper_tool as wt
+        monkeypatch.setattr(wt, '_container_to_pcm', lambda data: None)
+        out = self._clip(tmp_path, b'not audio at all')
+        assert out['error'] == 'the clip could not be read as audio'
+        assert loop.decodes == []
+
+    def test_another_format_goes_through_the_streams_converter(self, loop, tmp_path):
+        out = self._clip(tmp_path, _wav(1.0, rate=44100))
+        assert len(loop.converted) == 1 and out['text'] == 'pandhu'
+        self._settle(loop.heard)
+
+    def test_a_clip_with_no_person_hears_no_voice(self, loop, tmp_path):
+        out = self._clip(tmp_path, _wav(1.5), person=None)
+        assert out['text'] == 'pandhu'
+        self._settle(loop.learned)
+        assert loop.heard == [] and loop.narrowed == [None]

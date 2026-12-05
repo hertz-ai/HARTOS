@@ -452,8 +452,9 @@ def allowed_device_account(token: str):
     #306).  For a route Nunba runs in-process through test_client(): the
     Authorization header crosses into it, the gate's verdict on flask.g does
     not (allowed_device_owner), so the route reads the account here.  The
-    phone transcribe route decodes the phone's clip in this account's
-    languages (owner 2026-12-05: the child speaks Tamil and English on the
+    phone transcribe route hands the phone's clip to the speech loop as this
+    account's own mic: its languages, its voice, the sounds its speech agent
+    wants (owner 2026-12-05: the child speaks Tamil and English on the
     phone; review rv_hear2 F1)."""
     from integrations.agent_engine.capability_setup import setup_owner
     verdict = _allowed_device_verdict(token, setup_owner())

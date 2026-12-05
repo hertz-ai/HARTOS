@@ -15868,11 +15868,18 @@ def voice_transcribe():
     UNC path made it dial out (review of Nunba b07e025f, 2026-10-03).  Same
     rule as /api/voice/speak's voice/output_path (#67).  In-process callers
     use whisper_transcribe(path) directly.
+
+    This route is only the door (owner 2026-12-05: a phone's speech and the
+    desktop mic's meet at ONE place where every enhancement lives).  It reads
+    the upload and who sent it; the clip itself is heard by the desktop mic's
+    own speech loop (whisper_tool.transcribe_clip), the same final with the
+    same layers: the person's languages, their voice, the sounds a speech
+    agent wants, the learner, the hearing record.
     """
     if not (request.content_type and 'multipart' in request.content_type):
         return jsonify({'error': "upload the audio as multipart field 'audio'"}), 400
     try:
-        from integrations.service_tools.whisper_tool import whisper_transcribe
+        from integrations.service_tools.whisper_tool import transcribe_clip
         import tempfile
         import json as _json
 
@@ -15880,12 +15887,11 @@ def voice_transcribe():
         if not audio_file:
             return jsonify({'error': 'No audio file provided'}), 400
         language = request.form.get('language') or None
-        # Who sent it, read before the decode, so a clip Whisper is unsure of
-        # is heard in that person's languages and English, as their own
-        # mic's stream on the desktop is (owner 2026-12-05: the child speaks
-        # on the phone, in Tamil and English; the therapist on the desktop).
+        # Who sent it, read before the clip is heard: the speech loop hears
+        # it as that person's own mic (owner 2026-12-05: the child speaks on
+        # the phone, in Tamil and English; the therapist on the desktop).
         # A token the user lookup reads (a local sign-in, an api token, Kong
-        # on central) names the person: decoded for them and heard below.
+        # on central) names the person.
         _person = None
         _auth = request.headers.get('Authorization', '')
         if _auth.startswith('Bearer '):
@@ -15903,13 +15909,15 @@ def voice_transcribe():
                 # it as g.db); this route keeps none.
                 if _db is not None:
                     _db.close()
-        # A phone on this desktop's LAN signs with its own device key
-        # (DesktopTranscriber), which no user lookup reads, and Nunba runs
-        # this route in-process, so the gate's verdict never reaches it: the
-        # account the owner allowed the phone as (auth.allowed_device_account,
-        # the gate's own check) is whose languages its clip is decoded in.
-        # Its voice is not heard from that account (review rv_hear2 F1: the
-        # owner decides whether CAM++ and the phones run on phone clips).
+        # A phone the owner allowed signs with its own device key
+        # (DesktopTranscriber), whatever carries its call to this desktop,
+        # and no user lookup reads that key; Nunba runs this route
+        # in-process, so the gate's verdict never reaches it: the account the
+        # owner allowed the phone as (auth.allowed_device_account, the gate's
+        # own check) is whose clip it is.  Its voice and sounds are
+        # heard for that account like any own mic's: owner 2026-12-05 ~22:50
+        # IST, "why did we bypass the phone's path", which answers the hold
+        # review rv_hear2 F1 left to the owner.
         _decode_for = _person
         if _decode_for is None and _auth.startswith('Bearer '):
             try:
@@ -15924,32 +15932,11 @@ def voice_transcribe():
             audio_file.save(tmp)
             tmp_path = tmp.name
         try:
-            result = _json.loads(whisper_transcribe(tmp_path, language, person=_decode_for))
-            # Which voice said it, for the signed-in person's next turn (owner
-            # 2026-11-19: tell the child's voice from the others in the room).
-            # With no signed-in person nothing is heard.  A hint only.
-            # A clip Whisper wrote no words for is still heard while the
-            # person's agent works on speech (phonetic_tool.phones_wanted, the
-            # same check the desktop stream reads): its sounds reach the
-            # window on a line with no words (design asr_nothing_missed v3, B3).
-            _speaker = None
-            _spoken = isinstance(result, dict) and bool(str(result.get('text') or '').strip())
-            if _person and isinstance(result, dict) and (_spoken or not result.get('error')):
-                try:
-                    _heard = _person
-                    if not _spoken:
-                        from integrations.service_tools.phonetic_tool import phones_wanted
-                        if not phones_wanted(_person):
-                            _heard = None
-                    if _heard:
-                        from core.resonance_identifier import ResonanceIdentifier
-                        _speaker = ResonanceIdentifier().hear_voice(
-                            _heard, tmp_path, result.get('text') or '')
-                except Exception:
-                    app.logger.warning('voice transcribe: speaker not told apart',
-                                       exc_info=True)
-            if isinstance(result, dict) and _speaker:
-                result['speaker'] = _speaker
+            # The device names itself in the upload ('source', DesktopTranscriber):
+            # the hearing record says which mic the clip came from (#336).
+            result = _json.loads(transcribe_clip(
+                tmp_path, language, person=_decode_for,
+                mic=request.form.get('source') or None))
             if (isinstance(result, dict) and result.get('error')
                     and not str(result.get('text') or '').strip()):
                 # The speech worker crashed, timed out or is held back: a

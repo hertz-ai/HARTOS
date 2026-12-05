@@ -224,20 +224,26 @@ class TestTheTranscribeRouteHearsTheSignedInPerson:
             'audio': (io.BytesIO(b'RIFF....WAVE'), 'call.wav')},
             content_type='multipart/form-data', headers=headers)
 
-    def test_the_speaker_rides_the_reply_and_the_session_is_closed(
+    def test_the_clip_is_heard_as_the_persons_own_mic_and_the_session_is_closed(
             self, client, monkeypatch):
+        # Owner 2026-12-05 ~22:50 IST: the phone's speech meets the desktop
+        # mic's at ONE place.  The route hands the clip to the speech loop as
+        # the signed-in person's own mic (whisper_tool.transcribe_clip), whose
+        # final hears the voice; it no longer hears it a second time itself,
+        # and the reply carries no 'speaker' (nothing read it).
         import json
         from types import SimpleNamespace
         from integrations.service_tools import whisper_tool
         from integrations.social import auth
         from core.resonance_identifier import ResonanceIdentifier
-        closed, heard = [], []
+        closed, heard, handed = [], [], []
 
         class _Db:
             def close(self):
                 closed.append(True)
-        monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
+        monkeypatch.setattr(whisper_tool, 'transcribe_clip',
+                            lambda path, lang, person=None, mic=None:
+                            handed.append(person) or json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=42), _Db()))
         monkeypatch.setattr(ResonanceIdentifier, 'hear_voice',
@@ -245,8 +251,8 @@ class TestTheTranscribeRouteHearsTheSignedInPerson:
                             or {'voice': 'A', 'score': 0.9, 'new': False})
         resp = self._post(client, {'Authorization': 'Bearer t'})
         assert resp.status_code == 200
-        assert resp.get_json()['speaker']['voice'] == 'A'
-        assert heard == [('42', 'ball')]
+        assert 'speaker' not in resp.get_json()
+        assert handed == ['42'] and heard == []
         assert closed == [True], 'the token lookup session was left open'
 
     def test_a_token_that_names_nobody_hears_nothing(self, client, monkeypatch):
@@ -262,15 +268,18 @@ class TestTheTranscribeRouteHearsTheSignedInPerson:
         class _Db:
             def close(self):
                 closed.append(True)
-        monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
+        handed = []
+        monkeypatch.setattr(whisper_tool, 'transcribe_clip',
+                            lambda path, lang, person=None, mic=None:
+                            handed.append(person) or json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (None, _Db()))
+        monkeypatch.setattr(auth, 'allowed_device_account', lambda token: None)
         monkeypatch.setattr(ResonanceIdentifier, 'hear_voice',
                             lambda self, *a: heard.append(a))
         resp = self._post(client, {'Authorization': 'Bearer phone-device-token'})
         assert resp.status_code == 200 and 'speaker' not in resp.get_json()
-        assert heard == [] and closed == [True]
+        assert handed == [None] and heard == [] and closed == [True]
 
 
 class TestTheWindowRidesThePersonsTurn:

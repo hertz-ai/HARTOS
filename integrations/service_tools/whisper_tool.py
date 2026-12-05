@@ -2031,6 +2031,108 @@ def whisper_transcribe(audio_path: str, language: str = None, person=None) -> st
     return raw
 
 
+def _clip_pcm(data: bytes) -> Optional[bytes]:
+    """A clip's bytes as the stream's PCM16 16 kHz mono: a WAV already in
+    that format as it is (a phone records it so), anything else through
+    _container_to_pcm, the stream's own converter.  None when it is not
+    audio."""
+    try:
+        import io
+        import wave
+        with wave.open(io.BytesIO(data), 'rb') as wf:
+            if (wf.getnchannels() == STREAM_CHANNELS
+                    and wf.getsampwidth() == STREAM_BYTES_PER_SAMPLE
+                    and wf.getframerate() == STREAM_SAMPLE_RATE
+                    and wf.getcomptype() == 'NONE'):
+                return wf.readframes(wf.getnframes()) or None
+    except Exception:
+        pass
+    return _container_to_pcm(data) or None
+
+
+def transcribe_clip(audio_path: str, language: str = None, person=None,
+                    mic: Optional[str] = None) -> str:
+    """A finished clip from a person's device (the phone's upload to
+    /api/voice/transcribe), heard by the same speech loop as the desktop
+    mic.  Owner 2026-12-05: "the line of code where the two streams from
+    desktop and phone ... shd be the same place where all our enhancements
+    shd be".
+
+    The clip goes through _stt_stream_handler on the stream server's own
+    loop, the way the call producers send theirs
+    (livekit_transcript_subscriber, discord_voice_recv_sink): one
+    connection for ``person`` (its user_id), {type:config, clip:true} so no
+    interim is decoded for it, the clip's PCM, {control:final}, and the
+    answer at {flushed:true}.  Its final is _emit_final's, every layer
+    included: the decode in the person's languages, the voice heard, the
+    sounds a speech agent wants (a clip Whisper wrote no words for too),
+    the learner under the person's consent, the hearing record (``mic``
+    names the device there) and the log line.  The clip becomes PCM here,
+    on the caller's thread, never in the stream's reader, which also reads
+    the desktop mic.
+
+    Returns JSON as whisper_transcribe does: {'text', 'language'}, 'text'
+    '' when nothing was said, and 'error' when the clip was not heard (not
+    audio, no speech loop, no answer within STREAM_DRAIN_TIMEOUT_S, or a
+    decode that failed).  An uploaded clip's audit line
+    (_audit_transcript) is written as before.
+    """
+    from urllib.parse import urlencode
+    out = {'text': '', 'language': 'unknown'}
+    try:
+        with open(audio_path, 'rb') as f:
+            pcm = _clip_pcm(f.read())
+    except OSError as e:
+        pcm = None
+        logger.warning("STT clip: the upload was not read: %s", e)
+    if not pcm:
+        out['error'] = 'the clip could not be read as audio'
+        return json.dumps(out)
+    port = get_stt_stream_port() or start_stt_stream_server()
+    if not port:
+        out['error'] = 'the speech loop is not running'
+        return json.dumps(out)
+    url = f'ws://127.0.0.1:{port}/'
+    if person:
+        url += '?' + urlencode({'user_id': str(person)})
+    config = {'type': 'config', 'clip': True}
+    if language:
+        config['language'] = language
+    if mic:
+        config['mic'] = {'label': str(mic)}
+    texts = []
+    try:
+        from websockets.sync.client import connect
+        with connect(url, max_size=2 * 1024 * 1024,
+                     open_timeout=STREAM_DRAIN_TIMEOUT_S) as ws:
+            ws.send(json.dumps(config))
+            for at in range(0, len(pcm), STREAM_CHUNK_BYTES):
+                ws.send(pcm[at:at + STREAM_CHUNK_BYTES])
+            ws.send(json.dumps({'control': 'final'}))
+            while True:
+                answer = json.loads(ws.recv(timeout=STREAM_DRAIN_TIMEOUT_S))
+                if answer.get('flushed'):
+                    break
+                if answer.get('error'):
+                    out['error'] = str(answer['error'])
+                elif answer.get('notice'):
+                    out['notice'] = answer['notice']
+                elif answer.get('is_final') and answer.get('text'):
+                    texts.append(answer['text'])
+                    out['language'] = answer.get('language') or out['language']
+    except TimeoutError:
+        out['error'] = ('the speech loop did not answer within %s s'
+                        % STREAM_DRAIN_TIMEOUT_S)
+    except Exception as e:
+        logger.warning("STT clip: not heard through the speech loop", exc_info=True)
+        out['error'] = 'the speech loop failed: %s' % (str(e) or type(e).__name__)
+    out['text'] = ' '.join(texts)
+    if out['text']:
+        out.pop('error', None)
+        _audit_transcript(audio_path, json.dumps(out), language)
+    return json.dumps(out)
+
+
 #: Why no STT worker can start in this build, once a start failed for a
 #: reason that does not pass; None while a worker may still run.
 _stt_worker_cannot_start = None
@@ -2254,13 +2356,16 @@ def _narrowing_languages(person, language=None):
 
 def _transcribe_final(audio_buffer, language=None, kind='final', person=None):
     """One final decode on this thread: (words, language, the model's kept
-    words with their times, or None when the decode gave none).  ``person``:
+    words with their times, or None when the decode gave none, and why the
+    decode failed, or None when it did not: _transcribe_buffer).  ``person``:
     the user whose own mic this is (None for a call), for the languages an
     unsure window is decoded in (_narrowing_languages)."""
     _decode_timing.kept_words = None
+    _decode_timing.failed = None
     text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind,
                                     languages=_narrowing_languages(person, language))
-    return text, lang, getattr(_decode_timing, 'kept_words', None)
+    return (text, lang, getattr(_decode_timing, 'kept_words', None),
+            getattr(_decode_timing, 'failed', None))
 
 
 def _carry_in_front(buf, carried: bytes) -> None:
@@ -2398,7 +2503,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
     decode_from = time.perf_counter()
-    text, lang, kept = await loop.run_in_executor(None, functools.partial(
+    text, lang, kept, failed = await loop.run_in_executor(None, functools.partial(
         _transcribe_final, audio_buffer, language=stt_lang, kind=kind,
         person=user_id if user_id and not call_id else None))
     decoded_at = time.perf_counter()
@@ -2530,9 +2635,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             call_id, user_id, pcm, text, lang)
         # Which voice said it, for the person's voice window (the one place,
         # core.resonance_identifier; a hint for the agent's turn, never a
-        # gate).  The phone's transcribe route already does this; the desktop
-        # mic's stream never did, so nothing it heard reached the window.  A
-        # call stream is not heard here.  An open mic's final with two or
+        # gate).  Every device's speech is heard here, the desktop mic's
+        # stream and a phone's clip alike (transcribe_clip; owner 2026-12-05:
+        # one place where the two meet).  A call stream is not heard here.  An open mic's final with two or
         # more voices was heard voice by voice above (S4); with one voice or
         # no answer it is heard whole, as before, and the stream waits for
         # that line so its end does not cut it off.
@@ -2578,6 +2683,15 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # voice model is still downloading).  Its own message, never a
         # transcript, so no page takes it for speech.
         await websocket.send(json.dumps({'notice': notice}))
+    if failed and not text:
+        # The decode failed (the worker crashed, timed out or was held back),
+        # which is not "nothing was said".  Its own message, never a
+        # transcript: the desktop page's open mic acts on text, a notice and
+        # an empty final, push-to-talk on text alone, and neither reads
+        # 'error', so the desktop mic sees nothing new; a phone's clip
+        # (transcribe_clip) answers it as a failure, so the phone falls back
+        # as before.
+        await websocket.send(json.dumps({'error': failed}))
     # C13: the camera, where an agent already has it on, teaches speech or
     # not about the words NeMo left undecided, kept or dropped: after the
     # send, off the final's path, as the stream's one camera question in
@@ -3639,6 +3753,12 @@ async def _stt_stream_handler(websocket):
     # push-to-talk: nobody releases it, so its utterance ends at a pause, as a
     # call's does.  The stream says so in its {type:config, continuous:true}.
     continuous = False
+    # A connection that carries one finished clip (a phone's upload,
+    # transcribe_clip) says so in its {type:config, clip:true}: nobody watches
+    # live words for it, so no interim is decoded, and its final does not
+    # wait behind one (owner 2026-12-05: the phone's speech meets the desktop
+    # mic's here, at the same final).
+    clip = False
     # The reader never waits on a decode (owner's mic 2026-11-24 14:39: audio
     # arrived in bursts and the socket closed unseen).  Interims run one at a
     # time beside it, a window it could not start is skipped for a newer one;
@@ -3807,6 +3927,8 @@ async def _stt_stream_handler(websocket):
                             stt_lang = _cfg_lang
                         if ctrl.get('continuous') is True:
                             continuous = True
+                        if ctrl.get('clip') is True:
+                            clip = True
                         # Which mic the page opened, as it says (#336): the
                         # device's name and its echo, noise and gain processing.
                         if hearing_record is not None and isinstance(ctrl.get('mic'), dict):
@@ -3957,7 +4079,7 @@ async def _stt_stream_handler(websocket):
             # interim is still decoding, no second one starts: the next starts
             # on the newest window once it is done, so interims never queue up
             # behind the speaker.
-            if (buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
+            if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
                     and not (labels_act and not labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
@@ -4172,12 +4294,17 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
     process) stay alive.  Where no worker could be started the decode is in
     this process and has no such wall.
     Each answer also sets _stt_last_notice (its plain-words notice, or None).
+    A decode that failed (the worker crashed, timed out or was held back, or
+    answered with no transcript) is still ('', 'unknown'), and says why on
+    this thread's _decode_timing.failed, so a final can tell its client it
+    was not heard, which is not the same as nothing said (_emit_final).
     """
     global _stt_last_notice
     import tempfile
 
     _decode_timing.quiet_s = None
     _decode_timing.kept_words = None
+    _decode_timing.failed = None
     buf_bytes = audio_buffer.getvalue()
     # Only an empty buffer is skipped.  Until 2026-11-30 anything under one
     # second came back empty with no decode, which lost one-word answers
@@ -4216,6 +4343,7 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
         _stt_last_notice = None
         if 'error' in result and not result.get('raw_json'):
             logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
+            _decode_timing.failed = str(result.get('error') or 'the speech worker failed')
             return ('', 'unknown')
         raw = result.get('raw_json') or json.dumps(result)
         try:
@@ -4225,9 +4353,11 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             _decode_timing.kept_words = parsed.get(KEPT_WORDS)
             return (parsed.get('text', ''), parsed.get('language', 'unknown'))
         except json.JSONDecodeError:
+            _decode_timing.failed = 'the speech worker answered with no transcript'
             return ('', 'unknown')
     except Exception as e:
         logger.warning(f"Streaming STT transcribe failed (returning empty text): {e}", exc_info=True)
+        _decode_timing.failed = str(e) or type(e).__name__
         return ('', 'unknown')
     finally:
         if tmp is not None:

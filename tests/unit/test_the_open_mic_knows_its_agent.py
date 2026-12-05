@@ -19,8 +19,9 @@ as today; a switch counts from the person's next turn.
 Through the real code: a person's turn through reuse_recipe's voice window,
 then an open-mic final through the real stream handler (labels on, a
 scripted speech_in, a stand-in decode), the real ResonanceIdentifier, and
-voiceprint.hear stood in for by a recorder; the phone's route through the
-real Flask route.
+voiceprint.hear stood in for by a recorder; the phone's clip through the
+real Flask route and the speech loop it hands the clip to (transcribe_clip,
+on the test's own port).
 """
 import io
 import json
@@ -30,8 +31,11 @@ import pytest
 
 from integrations.audio import voiceprint
 from integrations.service_tools import phonetic_tool
+from tests.unit.test_a_voice_is_heard_from_its_labelled_speech_only import _wait_for
+from tests.unit.test_phones_hear_every_closed_utterance import (  # noqa: F401 (fixtures)
+    _wav, speech_loop, stream_port)
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (
-    CONTINUOUS, ROOM, SAID, VOICE, _frames)
+    CONTINUOUS, ROOM, SAID, VOICE, _frames, _stand_in)
 from tests.unit.test_the_open_mic_keeps_what_the_labels_call_speech import (
     _labeller, _Mic, _serve_labelled, _transcriber)
 
@@ -126,42 +130,47 @@ class TestTheOpenMic:
 
 
 class TestThePhoneRoute:
-    """The phone's transcribe route hears through the same speaker place and
-    reads the same record."""
+    """The phone's clip is heard by the speech loop the route hands it to
+    (owner 2026-12-05: one place where the phone's speech and the desktop
+    mic's meet), through the same speaker place, reading the same record.
+    The loop hears a clip's voice off the final's path, so each post waits
+    for its own hearing before the next turn changes the agent."""
 
     @pytest.fixture
-    def client(self):
+    def client(self, speech_loop, monkeypatch):
         from hart_intelligence_entry import app
+        from integrations.service_tools import whisper_tool
         if not any(r.rule == '/chat' for r in app.url_map.iter_rules()):
             pytest.skip("Flask app has no routes (partial import)")
+        monkeypatch.setattr(whisper_tool, '_transcribe_buffer', _stand_in(final_text='ball'))
         app.config['TESTING'] = True
         with app.test_client() as c:
             yield c
 
-    def _post(self, client, monkeypatch):
-        from integrations.service_tools import whisper_tool
+    def _post(self, client, monkeypatch, heard):
         from integrations.social import auth
 
         class _Db:
             def close(self):
                 pass
-        monkeypatch.setattr(whisper_tool, 'whisper_transcribe',
-                            lambda path, lang, person=None: json.dumps({'text': 'ball'}))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=PERSON), _Db()))
+        before = len(heard)
         resp = client.post('/api/voice/transcribe', data={
-            'audio': (io.BytesIO(b'RIFF....WAVE'), 'clip.wav')},
+            'audio': (io.BytesIO(_wav(1.5)), 'clip.wav')},
             content_type='multipart/form-data', headers={'Authorization': 'Bearer t'})
         assert resp.status_code == 200
+        assert resp.get_json() == {'text': 'ball', 'language': 'en'}
+        _wait_for(lambda: len(heard) > before, seconds=5.0)
 
     def test_the_phone_route_reads_the_same_agent(self, client, heard, monkeypatch):
         """RED on 00cc9f622: the route's hear carried no agent."""
         _turn(AGENT_A)
-        self._post(client, monkeypatch)
+        self._post(client, monkeypatch, heard)
         _turn(AGENT_B)
-        self._post(client, monkeypatch)
+        self._post(client, monkeypatch, heard)
         assert heard == [(PERSON, AGENT_A), (PERSON, AGENT_B)]
 
     def test_with_no_turn_yet_the_phone_route_hears_no_agent(self, client, heard, monkeypatch):
-        self._post(client, monkeypatch)
+        self._post(client, monkeypatch, heard)
         assert heard == [(PERSON, None)]

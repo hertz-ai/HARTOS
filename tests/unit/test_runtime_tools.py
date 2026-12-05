@@ -652,7 +652,10 @@ PHONE = {'Authorization': 'Bearer phone-device-token'}
 
 
 class TestVoiceTranscription:
-    """Tests for /api/voice/transcribe endpoint."""
+    """Tests for /api/voice/transcribe endpoint, the door: since 2026-12-05 the
+    clip is heard by the desktop mic's own speech loop
+    (whisper_tool.transcribe_clip; owner: one place where the phone's and the
+    desktop's speech meet), so these fake that call."""
 
     @pytest.fixture
     def client(self):
@@ -670,7 +673,7 @@ class TestVoiceTranscription:
                           json={})
         assert resp.status_code == 400
 
-    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_a_path_in_the_body_is_never_read(self, mock_transcribe, client):
         """A caller names no file on the node: a JSON audio_path read any file
         the node could open (review of Nunba b07e025f; same rule as #67)."""
@@ -684,7 +687,7 @@ class TestVoiceTranscription:
         assert resp.status_code == 400
         mock_transcribe.assert_not_called()
 
-    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_an_upload_is_transcribed_with_its_language(self, mock_transcribe, client):
         """What the phone (DesktopTranscriber) and hart_cli send: multipart."""
         import io
@@ -705,7 +708,7 @@ class TestVoiceTranscription:
             'audio': (io.BytesIO(b'RIFF....WAVE'), 'call.wav'),
         }, content_type='multipart/form-data', headers=PHONE)
 
-    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_a_worker_failure_is_answered_as_a_failure(self, mock_transcribe, client):
         """A 200 with an error body read as "heard nothing" on the watch."""
         mock_transcribe.return_value = json.dumps({
@@ -718,7 +721,7 @@ class TestVoiceTranscription:
         assert body['error'].startswith('whisper worker error')
         assert body['cause'] == 'timeout'
 
-    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_nothing_said_is_still_a_200_with_empty_text(self, mock_transcribe, client):
         """The phone reads "" as heard-nothing and sends the audio nowhere
         else; a non-200 here would send empty speech to its cloud fallback."""
@@ -726,7 +729,7 @@ class TestVoiceTranscription:
         resp = self._upload(client)
         assert resp.status_code == 200 and resp.get_json()['text'] == ''
 
-    @patch('integrations.service_tools.whisper_tool.whisper_transcribe')
+    @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_words_heard_beside_a_warning_are_kept(self, mock_transcribe, client):
         mock_transcribe.return_value = json.dumps({'text': 'say ball', 'error': 'audit line not written'})
         resp = self._upload(client)
@@ -757,7 +760,7 @@ class TestVoiceTranscription:
             return resp
 
         with patch('requests.adapters.HTTPAdapter.send', replay), \
-                patch('integrations.service_tools.whisper_tool.whisper_transcribe',
+                patch('integrations.service_tools.whisper_tool.transcribe_clip',
                       return_value=json.dumps(transcribe_returns)) as heard:
             run = CliRunner().invoke(hart, ['--server', 'http://127.0.0.1:9',
                                             'voice', 'transcribe', str(wav)])
