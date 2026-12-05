@@ -2036,17 +2036,17 @@ def _clip_pcm(data: bytes) -> Optional[bytes]:
     that format as it is (a phone records it so), anything else through
     _container_to_pcm, the stream's own converter.  None when it is not
     audio."""
+    import io
+    import wave
     try:
-        import io
-        import wave
         with wave.open(io.BytesIO(data), 'rb') as wf:
             if (wf.getnchannels() == STREAM_CHANNELS
                     and wf.getsampwidth() == STREAM_BYTES_PER_SAMPLE
                     and wf.getframerate() == STREAM_SAMPLE_RATE
                     and wf.getcomptype() == 'NONE'):
                 return wf.readframes(wf.getnframes()) or None
-    except Exception:
-        pass
+    except (wave.Error, EOFError) as e:
+        logger.debug("STT clip: not a plain WAV (%s); the stream's converter reads it", e)
     return _container_to_pcm(data) or None
 
 
@@ -3053,8 +3053,12 @@ def _maybe_ingest_audio_sensor(
         WS ``user_id`` param when the client sends one, else the boot-declared
         owner (HEVOLVE_OWNER_USER_ID). That fallback is bounded: the STT server
         binds 127.0.0.1 only (start_stt_stream_server), so an identity-less
-        connection is a process on the owner's own machine, the same trust
-        source hive_guardrails uses for daemon goals. With no owner declared
+        connection is a process on this machine, the same trust source
+        hive_guardrails uses for daemon goals.  Since 5f610cb00 that includes
+        transcribe_clip relaying an uploaded clip whose sender the route
+        could not name: on the desktop only a local caller can send one; on
+        central, a caller whose token names no user.  Such a clip is taken
+        as the owner's like any identity-less stream. With no owner declared
         it skips rather than guesses. The reading records where the identity
         came from (``identity_source``, also folded into ``sensor_id``) so an
         owner-attributed segment stays identifiable later.
@@ -4341,8 +4345,17 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             'closed': False if keep_buffer else kind,
         })
         _stt_last_notice = None
-        if 'error' in result and not result.get('raw_json'):
-            logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
+        # The producer's own rule (whisper_transcribe): an error with no
+        # words is a failed decode, whatever its shape.  The engine chain's
+        # "No STT engine available" comes back through _synthesize as
+        # {'raw_json': raw, **parsed}, which the old test (no raw_json)
+        # passed as "nothing said": a phone's clip got a 200 with no words
+        # and no fallback (rv_5f61 F1).  A notice ("the voice model is still
+        # downloading") carries no error and stays a notice.  An interim's
+        # failure is not logged: its final's is, once per utterance.
+        if result.get('error') and not result.get('text'):
+            if not keep_buffer:
+                logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
             _decode_timing.failed = str(result.get('error') or 'the speech worker failed')
             return ('', 'unknown')
         raw = result.get('raw_json') or json.dumps(result)
@@ -4367,6 +4380,10 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                 logger.exception("_transcribe_buffer: swallowed Exception")
 
 
+#: One start of the stream server at a time (start_stt_stream_server).
+_stt_ws_start_lock = threading.Lock()
+
+
 def start_stt_stream_server(port: int = 0) -> Optional[int]:
     """Start the streaming STT WebSocket server in a daemon thread.
 
@@ -4377,11 +4394,24 @@ def start_stt_stream_server(port: int = 0) -> Optional[int]:
 
     Returns:
         Actual port number, or None if failed.
-    """
-    global _stt_ws_server, _stt_ws_port
 
+    One start at a time (_stt_ws_start_lock): transcribe_clip starts the
+    server from request threads on a node where nothing else did, and two
+    starts at once raced for the one port; the start that lost the bind
+    cleared the winner's port, so every later clip found no server
+    (rv_5f61 P1, 4 of 8 trials).
+    """
     if _stt_ws_port is not None:
         return _stt_ws_port  # already running
+    with _stt_ws_start_lock:
+        if _stt_ws_port is not None:
+            return _stt_ws_port
+        return _start_stt_stream_server(port)
+
+
+def _start_stt_stream_server(port: int) -> Optional[int]:
+    """start_stt_stream_server's start, under _stt_ws_start_lock."""
+    global _stt_ws_server, _stt_ws_port
 
     if port == 0:
         try:
@@ -4420,6 +4450,7 @@ def start_stt_stream_server(port: int = 0) -> Optional[int]:
         global _stt_ws_server, _stt_ws_port
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        bound = []      # this thread's own port, once its server bound
 
         try:
             import websockets
@@ -4435,13 +4466,19 @@ def start_stt_stream_server(port: int = 0) -> Optional[int]:
                     actual_port = server.sockets[0].getsockname()[1]
                 _stt_ws_server = server
                 _stt_ws_port = actual_port
+                bound.append(actual_port)
                 logger.info(f"Streaming STT WebSocket server on ws://127.0.0.1:{actual_port}")
                 await asyncio.Future()  # run forever
 
             loop.run_until_complete(_serve())
         except Exception as e:
             logger.error(f"STT stream server failed: {e}")
-            _stt_ws_port = None
+            # Only a server that bound here clears the port.  A start that
+            # lost the bind (one that outlived its 3 s wait, beside a later
+            # start) never set it, and must not clear the winner's
+            # (rv_5f61 P1).
+            if bound:
+                _stt_ws_port = None
 
     thread = threading.Thread(target=_run_server, daemon=True, name='stt-stream-ws')
     thread.start()

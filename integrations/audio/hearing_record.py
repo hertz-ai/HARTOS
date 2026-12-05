@@ -8,8 +8,10 @@ layer within pipeline and give it?"
 Off unless ``<data dir>/hearing_record/record_minutes`` holds a positive number
 of minutes.  A recording runs from that file's last change for that many
 minutes; writing the file again sets a new end.  Nothing in the app writes it.
-Only the device's own mic streams are recorded, never a call (a call carries
-other people's voices).  No words are written anywhere, only counts and tags
+A person's own mic is recorded: the device's mic streams, and a phone's clip,
+which the stream hears as that person's own mic (whisper_tool.transcribe_clip,
+labelled by the phone's 'source').  Never a call (a call carries other
+people's voices).  No words are written anywhere, only counts and tags
 (C1): the audio is what the owner listens to.
 
 One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
@@ -44,9 +46,11 @@ One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
 Not kept: the who-spoke-when request (earlier finals and this one, up to
 DIARIZE_MAX_SECONDS).
 
-Only the device's own mic: a stream with a call_id is never recorded, the STT
+Only a person's own mic: a stream with a call_id is never recorded, the STT
 server listens on 127.0.0.1 only, and both call producers (discord, livekit)
-always send a call_id.  Nothing else records audio (the audit trail keeps
+always send a call_id.  A phone's uploaded clip comes in as its person's own
+mic (transcribe_clip), with the phone's 'source' as its mic label, so the
+record says which device it came from.  Nothing else records audio (the audit trail keeps
 words and a sha256, the decode's temp WAV is deleted, Nunba keeps none), so
 this is the one recorder.
 

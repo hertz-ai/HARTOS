@@ -711,15 +711,16 @@ class TestVoiceTranscription:
     @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_a_worker_failure_is_answered_as_a_failure(self, mock_transcribe, client):
         """A 200 with an error body read as "heard nothing" on the watch."""
+        # transcribe_clip's own shape: {'text', 'language', 'error'}
+        # (rv_5f61 N4: it never carries the worker's transient/cause).
         mock_transcribe.return_value = json.dumps({
-            'error': 'whisper worker error: timed out', 'transient': True,
-            'cause': 'timeout'})
+            'text': '', 'language': 'unknown',
+            'error': 'whisper worker error: timed out'})
         resp = self._upload(client)
         assert resp.status_code == 503
         body = resp.get_json()
-        assert body['success'] is False and body['transient'] is True
+        assert body['success'] is False
         assert body['error'].startswith('whisper worker error')
-        assert body['cause'] == 'timeout'
 
     @patch('integrations.service_tools.whisper_tool.transcribe_clip')
     def test_nothing_said_is_still_a_200_with_empty_text(self, mock_transcribe, client):

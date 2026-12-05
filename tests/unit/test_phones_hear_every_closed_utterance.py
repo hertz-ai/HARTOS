@@ -488,10 +488,11 @@ class TestAClipGoesThroughTheSpeechLoop:
                                converted=[], answer={'text': 'pandhu', 'language': 'ta'})
 
         def _stt_call(req):
+            # _synthesize's real shape for every answer, a failure's too
+            # ({'raw_json': raw, **parsed}).  The old stub left raw_json off
+            # a failure and so hid rv_5f61 F1.
             seen.decodes.append(req)
-            if 'error' in seen.answer:
-                return dict(seen.answer)
-            return {'raw_json': json.dumps(seen.answer)}
+            return {'raw_json': json.dumps(seen.answer), **seen.answer}
 
         def _narrowing(person, language=None):
             seen.narrowed.append(person)
@@ -543,10 +544,42 @@ class TestAClipGoesThroughTheSpeechLoop:
         assert loop.heard == [('10202', 48000, '')]
 
     def test_a_decode_that_failed_says_so(self, loop, tmp_path):
+        """RED on 5f610cb00 (rv_5f61 F1): an engine's error comes back
+        through _synthesize with raw_json, and was taken as nothing said."""
         loop.answer = {'error': 'the speech worker crashed'}
         out = self._clip(tmp_path, _wav(1.5))
         assert out['text'] == '' and out['error'] == 'the speech worker crashed'
         self._settle(loop.heard)
+
+    def test_a_node_with_no_speech_engine_says_so(self, loop, tmp_path, monkeypatch):
+        """rv_5f61 F1 through the producer itself: the engine chain's
+        no-engine answer, wrapped by the real _synthesize, is a failure, so
+        the phone's route answers 503 and the phone falls back."""
+        from integrations.service_tools import whisper_tool as wt
+        no_engine = json.dumps({"error": "No STT engine available (install faster-whisper)"})
+        monkeypatch.setattr(wt, '_transcribe_impl', lambda *a, **k: no_engine)
+        monkeypatch.setattr(wt, '_stt_call', lambda req: wt._synthesize(None, req))
+        out = self._clip(tmp_path, _wav(1.5))
+        assert out['text'] == ''
+        assert out['error'].startswith('No STT engine available')
+
+    def test_a_worker_that_failed_says_so(self, loop, tmp_path, monkeypatch):
+        """The worker client's own failure (a crash or a timeout before an
+        engine answered) carries no raw_json: a failure too."""
+        from integrations.service_tools import whisper_tool as wt
+        monkeypatch.setattr(wt, '_stt_call',
+                            lambda req: {'error': 'whisper worker error: timed out'})
+        out = self._clip(tmp_path, _wav(1.5))
+        assert out['text'] == '' and out['error'] == 'whisper worker error: timed out'
+
+    def test_a_notice_is_not_a_failure(self, loop, tmp_path):
+        """A notice (the voice model is still downloading) carries no error:
+        it comes back as a notice, never as a failure."""
+        loop.answer = {'text': '', 'language': 'unknown',
+                       'notice': 'the voice model is downloading'}
+        out = self._clip(tmp_path, _wav(1.5))
+        assert 'error' not in out
+        assert out.get('notice') == 'the voice model is downloading'
 
     def test_a_clip_that_is_not_audio_is_not_heard(self, loop, tmp_path, monkeypatch):
         from integrations.service_tools import whisper_tool as wt
@@ -565,3 +598,72 @@ class TestAClipGoesThroughTheSpeechLoop:
         assert out['text'] == 'pandhu'
         self._settle(loop.learned)
         assert loop.heard == [] and loop.narrowed == [None]
+
+
+# -- the stream server starts once (rv_5f61 P1) ---------------------------------
+class TestTheStreamServerStartsOnce:
+    """transcribe_clip starts the speech loop's server from request threads
+    on a node where nothing else did.  Two starts at once raced for the one
+    port, and the start that lost the bind set _stt_ws_port to None, wiping
+    the winner's: every later clip found no server (rv_5f61 P1, 4 of 8
+    trials).  No real port is bound here: websockets.serve is stood in for."""
+
+    @pytest.fixture
+    def no_server(self, monkeypatch):
+        from integrations.service_tools import whisper_tool as wt
+        monkeypatch.setattr(wt, '_stt_ws_port', None)
+        monkeypatch.setattr(wt, '_stt_ws_server', None)
+        return wt
+
+    def test_a_start_that_lost_the_bind_never_clears_the_winners_port(self, no_server, monkeypatch):
+        """RED on 5f610cb00: the losing start cleared the port the winner set."""
+        import threading
+        import websockets
+        wt = no_server
+        entered, release, logged = threading.Event(), threading.Event(), threading.Event()
+
+        async def _lost_the_bind(*a, **k):
+            entered.set()
+            release.wait(5)
+            raise OSError(10048, 'only one usage of each socket address')
+        monkeypatch.setattr(websockets, 'serve', _lost_the_bind)
+        real_error = wt.logger.error
+        monkeypatch.setattr(wt.logger, 'error',
+                            lambda *a, **k: (real_error(*a, **k), logged.set()))
+        got = []
+        caller = threading.Thread(target=lambda: got.append(wt.start_stt_stream_server(54321)))
+        caller.start()
+        assert entered.wait(5)
+        wt._stt_ws_port = 54999          # the winning start's server bound meanwhile
+        caller.join(5)
+        release.set()
+        assert logged.wait(5)
+        time.sleep(0.2)                  # the failed start's except runs on past its log line
+        assert got == [54999]
+        assert wt._stt_ws_port == 54999
+
+    def test_two_starts_at_once_bind_once(self, no_server, monkeypatch):
+        """RED on 5f610cb00: both starts saw no port and each bound a server."""
+        import threading
+        import websockets
+        wt = no_server
+        binds = []
+
+        async def _bind(handler, host, port, **k):
+            binds.append(port)
+            await asyncio.sleep(0.3)     # a bind takes a moment
+            return SimpleNamespace(sockets=[])
+        monkeypatch.setattr(websockets, 'serve', _bind)
+        got = []
+        go = threading.Barrier(2)
+
+        def _start():
+            go.wait()
+            got.append(wt.start_stt_stream_server(54322))
+        starts = [threading.Thread(target=_start) for _ in range(2)]
+        for t in starts:
+            t.start()
+        for t in starts:
+            t.join(10)
+        assert binds == [54322]
+        assert got == [54322, 54322]
