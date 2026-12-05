@@ -8485,6 +8485,9 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         _sing_line = (SING_TAG_INSTRUCTION
                       if thread_local_data.get_turn_voice() else '')
     except Exception:
+        # Never silent (rv_d087): the turn goes on without the line.
+        app.logger.warning("the sing line could not be read; this turn's "
+                           "prompt is built without it", exc_info=True)
         _sing_line = ''
 
     prefix = f"""{_fast_identity}

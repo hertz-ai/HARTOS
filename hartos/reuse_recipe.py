@@ -2597,6 +2597,11 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
         from integrations.channels.media.tts_text_normalizer import (
             SING_TAG_INSTRUCTION as _sing_line)
     except Exception:
+        # Never silent (rv_d087): the agent is built without the line, and the
+        # log says why.
+        current_app.logger.warning(
+            f"[REUSE] {user_prompt}: the sing line could not be read; this "
+            f"agent's prompt is built without it", exc_info=True)
         _sing_line = ''
     agent_prompt = f'''{_date_ctx}
 

@@ -1243,6 +1243,9 @@ class SpeculativeDispatcher:
             if thread_local_data.get_turn_voice():
                 sing_block = SING_TAG_INSTRUCTION + "\n\n"
         except Exception:
+            # Never silent (rv_d087): the draft goes on without the line.
+            logger.warning("draft: the sing line could not be read; this "
+                           "turn's draft prompt is built without it", exc_info=True)
             sing_block = ''
 
         return (
