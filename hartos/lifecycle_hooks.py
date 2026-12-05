@@ -751,8 +751,9 @@ def record_user_answer(user_prompt: str, action_id: int, answer: str,
     durable resume and for a block the ledger never held alike:
     block_for_user_input refuses a task that is not in progress, the reply
     then releases the gate with no resume (live 2026-10-10, agent 54), and
-    without this record the next `completed` + `no` asked the same question
-    again.  Tagged with the flow because action_id restarts per flow while
+    without this record the step's question stays open (step_open_question
+    reads the record) and the next verdict holds it again.  Tagged with the
+    flow because action_id restarts per flow while
     the flow boundary keeps the ledger (create_action_with_ledger's reuse
     branch; add_actions_to_ledger skips a task id it already holds), so a
     later flow's action_N is the same task.  False when there is no ledger or
@@ -5055,9 +5056,9 @@ def verdict_the_tool_settles(user_prompt: str, action_id: int, verdict):
     open with no step to take its answer (review of a0c9ee91).
 
     And the other way, for a 'completed' (or 'success') verdict: a step whose
-    words name no tool but send_message_to_user, and whose ask to its person
-    is still open (step_open_ask), is 'pending' (_verdict_the_question_holds,
-    owner 2026-12-04)."""
+    ask to its person is still open (step_open_ask), whatever tools its
+    words name, is 'pending' (_verdict_the_question_holds, owner
+    2026-12-04)."""
     if not isinstance(verdict, dict):
         return verdict
     status = str(verdict.get('status') or '').strip().lower()
@@ -5093,12 +5094,12 @@ def verdict_the_tool_settles(user_prompt: str, action_id: int, verdict):
 
 def _verdict_the_question_holds(user_prompt: str, action_id: int, verdict):
     """verdict_the_tool_settles' completed case: ``verdict`` itself, or a copy
-    whose status is 'pending' when the step's words name no tool but
-    send_message_to_user and its ask to its person is still open
-    (step_open_ask: a send that asked and has no answer yet, or a consent
-    card still open).  Both of CREATE's verdict readers then take it as
-    pending: state_transition holds the step for the answer on the person's
-    turn (_should_block_on_user_input), and the completion owner's pending
+    whose status is 'pending' when the step's ask to its person is still
+    open (step_open_ask: a send that asked and has no answer yet, or a
+    consent card still open), whatever tools the step's words name.  Both
+    of CREATE's verdict readers then take it as pending: state_transition
+    holds the step for the answer on the person's turn
+    (_should_block_on_user_input), and the completion owner's pending
     branch marks it waiting.
 
     Owner 2026-12-04: "with the flag gone the framework shd use !(can this
@@ -5114,14 +5115,19 @@ def _verdict_the_question_holds(user_prompt: str, action_id: int, verdict):
     cards with no answer, then a note "Waiting for your reply ..." and
     completed + yes; the step waits for the parent.
 
-    A step naming another tool is settled by that tool's receipt, as before.
+    A step that names another tool waits too.  rv_a3f3's probe P2 on
+    a3f3acd2d, which held only a step naming no tool but the send:
+    "google_search: find speech games ..., then send_message_to_user: ask
+    the parent which one to try" completed on its search with her choice
+    still open, a step the gate before it held on her turn.  Once she
+    answers, the ask no longer holds it and the completion owner still
+    needs that tool's receipt: her answer alone is no receipt while a tool
+    the step names is owed (tools_owed_after_reply).
     A finished step waits for nobody (create_recipe._should_block_on_user_input,
     the 2026-09-07 stall), so its verdict stands and goes to the completion
     owner as before.  The judge's dict is never changed; a check that fails
     leaves the verdict as it is."""
     try:
-        if set(_tools_this_action_names(user_prompt, action_id)[1] or ()) - {SEND_TOOL}:
-            return verdict
         if is_terminal_state(get_action_state(user_prompt, action_id)):
             return verdict
         ask = step_open_ask(user_prompt, action_id)

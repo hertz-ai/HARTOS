@@ -233,15 +233,19 @@ def test_a_step_with_no_question_out_is_unchanged(selector):
     assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
 
-def test_a_step_that_names_another_tool_is_unchanged(selector):
-    """That tool's receipt decides such a step (_work_results); a question it
-    also sent does not turn its verdict."""
+def test_a_step_that_names_another_tool_waits_for_its_question_too(selector):
+    """The question it sent holds it as any step's ask does (rv_a3f3 F2 on
+    a3f3acd2d, where this test said such a verdict stood); once answered,
+    that tool's receipt still decides it
+    (test_a_create_step_that_asked_waits_for_its_answer.py)."""
     s = selector
     s.ledger.tasks['action_1'].description = (
         'google_search: find speech games for a two year old, then '
         'send_message_to_user: ask the parent which one to try')
     verdict = json.loads(_verdict()['content'])
-    assert s.lh.verdict_the_tool_settles(s.up, 1, verdict) is verdict
+    before = json.dumps(verdict, sort_keys=True)
+    assert s.lh.verdict_the_tool_settles(s.up, 1, verdict).get('status') == 'pending'
+    assert json.dumps(verdict, sort_keys=True) == before, "the judge's dict was changed"
 
 
 def test_a_verdict_is_held_whatever_its_old_flag_says(selector):

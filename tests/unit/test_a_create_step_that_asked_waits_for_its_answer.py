@@ -193,6 +193,143 @@ def test_a_pending_step_that_asked_nothing_goes_back_to_the_agent(selector, turn
     assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
 
+# ── a step that names another tool and asked: its ask holds it too ──
+#
+# rv_a3f3 F2 on a3f3acd2d: only a step naming no tool but the send was held,
+# so "google_search ..., then send_message_to_user: ask ..." completed on its
+# search with the parent's choice still open, while the parent commit
+# (424dcb26c) held it on her turn when the verifier said 'no'.  The step's
+# ask holds it now, whatever else its words name.  Once she answers, its
+# search's receipt completes it; her answer alone does not, because the
+# search is still owed (tools_owed_after_reply).
+
+from types import SimpleNamespace  # noqa: E402
+
+from tests.unit.test_completion_needs_real_work import _call, _result  # noqa: E402
+from tests.unit.test_create_gate_stops_the_chat import _ledger_for  # noqa: E402
+
+MIXED_STEP = ('google_search: find speech games for a two year old, then '
+              'send_message_to_user: ask the parent which one to try')
+CHOICE = ('Which game shall we try first: animal sounds, bubble words or '
+          'peekaboo naming?')
+ANSWER = 'Bubble words'
+ASKED_IN = 'msg_ask1'          # the request _send('ask1', ...) went out in
+ANSWERED_IN = 'msg_parent_answers'
+
+
+def _mixed_window(searched=True, answered=False):
+    """MIXED_STEP's group log: its dispatch, its search (when ``searched``),
+    its send asking CHOICE declared expects_reply true, and the parent's
+    ANSWER line (when ``answered``)."""
+    log = [{'role': 'user', 'name': 'ChatInstructor',
+            'content': f'Execute Action 1: {MIXED_STEP} ,Latest User message: '}]
+    if searched:
+        log += [_call('gs1', 'google_search', json.dumps({'query': 'speech games'})),
+                _result('gs1', '1. Animal sounds game 2. Bubble words 3. Peekaboo naming')]
+    log += _send('ask1', CHOICE, expects_reply=True)
+    if answered:
+        log.append({'role': 'user', 'name': 'UserProxy', 'content': ANSWER})
+    return log
+
+
+def _mixed_verdict(cited, gate=None):
+    """The verifier's completed on MIXED_STEP, citing message ``cited``
+    (rv_a3f3's probe P2 had 'no' as its retired field)."""
+    verdict = {'status': 'completed', 'action': MIXED_STEP, 'action_id': 1,
+               'message': 'Found games and asked the parent.',
+               'evidence': {'message_index': cited, 'kind': 'tool_receipt'}}
+    if gate is not None:
+        verdict['can_perform_without_user_input'] = gate
+    return verdict
+
+
+def _mixed_owner(s, tmp_path, monkeypatch, window, cited, answered_in=None):
+    """MIXED_STEP on a real ledger with ``window`` as its group log, and the
+    verifier's completed citing ``cited`` handed to the completion owner
+    from STATUS_VERIFICATION_REQUESTED.  ``answered_in``: the request whose
+    turn brought the parent's ANSWER, recorded by the one writer
+    (record_user_answer) against the ask recorded in ASKED_IN, as the create
+    loop records it when the held step resumes.  Returns (state, result,
+    the step's open ask afterwards, the reply receipt her answer makes)."""
+    monkeypatch.setattr(s.lh.retry_tracker, 'pending_counts', {})
+    with _ledger_for(s.up, tmp_path, in_progress=True) as led:
+        led.tasks['action_1'].description = MIXED_STEP
+        monkeypatch.setattr(s.lh, 'get_registered_ledger', lambda _up: led)
+        s.group.messages[:] = window
+        if answered_in:
+            assert s.lh.record_ask_delivered(s.up, 1, ASKED_IN, None, 0,
+                                             via='send', question=CHOICE)
+            assert s.lh.record_user_answer(s.up, 1, ANSWER, 0,
+                                           request_id=answered_in)
+        reply = s.lh.recorded_reply_evidence(s.up, 1, s.group, 0)
+        s.lh.force_state_through_valid_path(
+            s.up, 1, s.lh.ActionState.STATUS_VERIFICATION_REQUESTED, 'test')
+        result = s.lh.lifecycle_hook_process_verifier_response(
+            s.up, _mixed_verdict(cited), SimpleNamespace(current_action=1), flow=0)
+        return (s.lh.get_action_state(s.up, 1), result,
+                s.lh.step_open_ask(s.up, 1), reply)
+
+
+@pytest.mark.parametrize('gate', ['no', None])
+def test_a_step_naming_another_tool_that_asked_is_held_on_the_persons_turn(
+        selector, turn, gate):
+    """RED at a3f3acd2d (rv_a3f3 probe P2): the verdict went on to the
+    completion owner with the parent's choice still open."""
+    s = selector
+    s.ledger.tasks['action_1'].description = MIXED_STEP
+    s.group.messages[:] = _mixed_window()
+    verdict = _mixed_verdict(cited=2, gate=gate)
+    turn(ASKED_IN)
+    settled = s.lh.verdict_the_tool_settles(s.up, 1, dict(verdict))
+    assert settled.get('status') == 'pending', (
+        f"the step's ask is open but its completed verdict stood: {settled!r}")
+    s.group.messages.append({'role': 'user', 'name': 'StatusVerifier',
+                             'content': json.dumps(verdict)})
+    chosen = s.select(s.verify, s.group)
+    assert chosen is None, (
+        'the step asked the parent and nobody answered, but the verdict went '
+        f'on as if it were done; got {_who(chosen)!r}')
+    assert s.task._needs_user_input_action_id == 1, 'the step was not held for her'
+    assert s.lh.step_open_question(s.up, 1) is not None
+
+
+def test_the_completion_owner_does_not_complete_a_step_naming_another_tool_that_asked(
+        selector, turn, tmp_path, monkeypatch):
+    """RED at a3f3acd2d (rv_a3f3 probe P2): COMPLETED on its search's
+    receipt, the parent's choice still open."""
+    turn(ASKED_IN)
+    state, result, still_open, _reply = _mixed_owner(
+        selector, tmp_path, monkeypatch, _mixed_window(), cited=2)
+    assert state == selector.lh.ActionState.PENDING, (state, result)
+    assert still_open is not None and still_open[1] == CHOICE, still_open
+
+
+@pytest.mark.parametrize('searched', [True, False])
+def test_once_answered_a_step_naming_another_tool_still_needs_that_tools_receipt(
+        selector, turn, tmp_path, monkeypatch, searched):
+    """After her answer the ask no longer holds the step, and the verdict
+    cites the asking send, which is no receipt.  With the search's result in
+    the step's window the step completes on it: the search that led to the
+    question is not owed again, as REUSE keeps the calls made before the ask
+    (calls_before_ask).  Without it her answer stands as the reply receipt,
+    yet the step is not done: google_search is still owed
+    (tools_owed_after_reply)."""
+    turn(ANSWERED_IN)
+    window = _mixed_window(searched=searched, answered=True)
+    asking_send = len(window) - 2
+    state, result, still_open, reply = _mixed_owner(
+        selector, tmp_path, monkeypatch, window, cited=asking_send,
+        answered_in=ANSWERED_IN)
+    assert still_open is None, f'her recorded answer left the ask open: {still_open!r}'
+    completed = selector.lh.ActionState.COMPLETED
+    if searched:
+        assert state == completed, (state, result)
+    else:
+        assert reply is not None and reply.get('reply') == ANSWER, reply
+        assert state != completed, (
+            f'her answer alone completed a step whose search never ran: {result!r}')
+
+
 # ── the real create loop: waiting never wears the step out ──
 #
 # hartos-84's question on this change: a completed verdict on a step whose

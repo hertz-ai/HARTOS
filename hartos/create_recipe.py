@@ -2941,9 +2941,10 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                     # result: a pending or error verdict goes to the
                     # completion owner as completed, never to PENDING/ERROR
                     # below (live 2026-11-20, 09bbc67a action 13, create_ad).
-                    # A completed verdict on a send step whose ask to its
-                    # person is still open is pending: the step waits for
-                    # the answer (owner 2026-12-04; live 2026-11-26,
+                    # A completed verdict on a step whose ask to its person
+                    # is still open is pending, whatever tools its words
+                    # name: the step waits for the answer (owner
+                    # 2026-12-04; live 2026-11-26,
                     # 95568353503 flow 7 action 4, banked before the parent
                     # answered).
                     json_obj = verdict_the_tool_settles(
@@ -3680,8 +3681,7 @@ def instantiate_assistant_agent(list_of_persona, user_prompt, personality=None, 
     # A freed run's line is REUSE's: it does the step with what it knows and
     # asks the person only for what only they can tell (owner 2026-12-04: a
     # step that cannot finish without the person asks, and waits).  Imported
-    # here: reuse_recipe imports this module, so a module-level import would
-    # be a cycle (as _run_time_group imports it).
+    # here, the same lazy import _run_time_group makes.
     from hartos.reuse_recipe import _REUSE_AUTONOMY_NUDGE
     # create_scheduled_jobs is NOT registered on this leg -- see the note on
     # MAIN_LEG_CORE_TOOLS.  execute_windows_or_android_command is, via
