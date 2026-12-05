@@ -10715,6 +10715,10 @@ def _reuse_held_step_gate(user_prompt, request_id, resume=True):
 
 _CAMERA_WINDOW_HEADER = ("What this person's camera showed in the last 5 minutes "
                          "(captions of the camera, not their words):")
+# The lead of the sing line a spoken turn's seed carries (_reuse_seed_message),
+# for the same reason as the camera's: it sits after "Their words:", and the
+# 4B has read that region as the person's own (reuse_recipe ~4891-4905).
+_SING_LINE_HEADER = "How to answer a song on this spoken turn (from the app, not their words):"
 
 
 def _reuse_camera_window(user_prompt, request_id):
@@ -10897,7 +10901,21 @@ def _reuse_seed_message(user_prompt, message):
         # Which voice said what on this person's device (voiceprint), the
         # same rule as the camera: this person's own turn only.
         _voices = _reuse_voice_window(user_prompt, _rid)
-        _seen = '\n\n'.join(w for w in (_camera, _voices) if w)
+        # A turn the person hears is told how to sing next to their words, by
+        # the fast path's rule (hart_intelligence_entry.py _sing_line:
+        # thread_local_data.get_turn_voice()) and its one text.  The system
+        # prompt carries it too, but the seeded action wins: live 12-05 17:48
+        # (build #29, request 1796473110) Rumi, asked to sing, followed "2-3
+        # short ... Tamil sentences" and sang nothing.  A text turn: as before.
+        _sing = ''
+        if thread_local_data.get_turn_voice():
+            try:
+                from integrations.channels.media.tts_text_normalizer import (
+                    SING_TAG_INSTRUCTION)
+                _sing = f"{_SING_LINE_HEADER}\n{SING_TAG_INSTRUCTION}"
+            except Exception:
+                _sing = ''
+        _seen = '\n\n'.join(w for w in (_camera, _voices, _sing) if w)
         seeded = _build_reuse_action_message(
             user_prompt, current_action_id,
             user_words=f"{words}\n\n{_seen}" if _seen else words)
