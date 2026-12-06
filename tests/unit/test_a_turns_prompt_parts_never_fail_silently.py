@@ -1,0 +1,184 @@
+"""A turn's prompt parts never fail silently.
+
+Owner rule (07-15): "all errors shd be propagated and thrown and seen in logs"
+and "no exceptions shd be gulped silently".  A catch may stay so the turn goes
+on, but it says why.  2489f3529 did this for the sing line; its review
+(rv_2489) listed six more catches in the same three prompt builders that still
+swallowed a failure with no trace:
+
+- the draft's regional tone line
+  (speculative_dispatcher._build_draft_classifier_prompt);
+- REUSE's experience hints, the agent's personality block and the person's
+  resonance profile (reuse_recipe.create_agents_for_user);
+- the chat turn's agent settings and its learning hook
+  (hart_intelligence_entry.get_ans).
+
+Each case breaks one part and checks that the turn is still built without it
+and that a warning carrying the traceback says why.  The resonance profile is
+optional tuning: its absence logs at debug, as CREATE does.
+
+Real: the three builders.  Faked: the part that fails; for get_ans also the
+memory, tools, LLM and agent construction, and the agent run, which stops the
+turn.
+
+    python -m pytest tests/unit/test_a_turns_prompt_parts_never_fail_silently.py -q
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from unittest.mock import MagicMock, Mock
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import pytest  # noqa: E402
+
+# Fixtures reused from the files that already drive each builder.
+from tests.unit.test_a_reuse_turn_never_tells_the_agent_it_is_the_person import (  # noqa: E402,F401
+    KEPT, SELF_LINE, reuse_turn)
+from tests.unit.test_an_agent_sings_with_sing_tags import dispatcher  # noqa: E402,F401
+from tests.unit.test_create_loop_end_to_end import create_env  # noqa: E402,F401
+from tests.unit.test_system_agent_persona_survives import _Stop, hie  # noqa: E402,F401
+
+
+def _warned_with_traceback(records, words):
+    """The one warning naming ``words`` carries the traceback."""
+    said = [r for r in records if words in r.getMessage()]
+    assert said, [r.getMessage() for r in records][-10:]
+    assert said[0].levelno == logging.WARNING
+    assert said[0].exc_info
+
+
+def _warning_calls(mock, words):
+    return [c for c in mock.call_args_list if words in str(c.args[0] if c.args else '')]
+
+
+# 1. The draft ---------------------------------------------------------------
+
+def test_a_draft_whose_tone_line_cannot_be_built_goes_on_and_says_why(
+        dispatcher, monkeypatch, caplog):
+    from core import agent_personality
+    monkeypatch.setattr(agent_personality, 'get_regional_tone_prompt',
+                        Mock(side_effect=RuntimeError('tone table unreadable')))
+    with caplog.at_level(logging.WARNING):
+        prompt = dispatcher._build_draft_classifier_prompt('vanakkam', preferred_lang='ta')
+    assert 'respond as quickly as possible in' in prompt
+    _warned_with_traceback(caplog.records, 'tone line could not be built')
+
+
+# 2. REUSE -------------------------------------------------------------------
+
+def test_a_reuse_turn_whose_experience_hints_cannot_be_built_goes_on_and_says_why(
+        reuse_turn, monkeypatch, caplog):
+    from hartos import recipe_experience
+    monkeypatch.setattr(recipe_experience, 'build_experience_hints',
+                        Mock(side_effect=RuntimeError('experience unreadable')))
+    with caplog.at_level(logging.WARNING):
+        msg, kept = reuse_turn('executor_only')
+    assert SELF_LINE in msg, msg[:400]
+    assert len(kept) == KEPT['executor_only']
+    assert 'No prior experience recorded.' in msg
+    _warned_with_traceback(caplog.records, 'experience hints could not be built')
+
+
+def test_a_reuse_turn_whose_personality_cannot_be_built_goes_on_and_says_why(
+        reuse_turn, monkeypatch, caplog):
+    from core import agent_personality
+    monkeypatch.setattr(agent_personality, 'load_personality',
+                        Mock(side_effect=RuntimeError('personality unreadable')))
+    with caplog.at_level(logging.WARNING):
+        msg, kept = reuse_turn('executor_only')
+    assert SELF_LINE in msg, msg[:400]
+    assert len(kept) == KEPT['executor_only']
+    _warned_with_traceback(caplog.records, 'personality could not be built')
+
+
+def test_a_reuse_turn_without_the_resonance_module_keeps_the_personality_and_says_so(
+        reuse_turn, monkeypatch):
+    """REUSE caught ImportError around the person's resonance profile with a
+    bare pass; any other error was already logged (hartos-16, 11-09).  Both
+    now reach the same debug line; the personality stays."""
+    from core import agent_personality as ap
+    import hartos.reuse_recipe as rr
+    saved = ap.AgentPersonality(agent_name='speech.local.coach', role=ap.AGENT_ROLE,
+                                persona_name='Coach', primary_traits=[], tone='warm-casual',
+                                greeting_style='Hi!', self_awareness_prompt='')
+    monkeypatch.setattr(ap, 'load_personality', lambda *a, **k: saved)
+    monkeypatch.setitem(sys.modules, 'core.resonance_profile', None)
+    # 'agent_logger' does not propagate once the CREATE module is imported.
+    debug = Mock()
+    monkeypatch.setattr(rr.tool_logger, 'debug', debug)
+    msg, kept = reuse_turn('executor_only')
+    assert 'You are Coach, an assistant who embodies these cultural traditions:' in msg, msg[:600]
+    assert len(kept) == KEPT['executor_only']
+    assert _warning_calls(debug, 'Resonance profile loading skipped'), debug.call_args_list[-10:]
+
+
+# 3. The chat turn (get_ans) -------------------------------------------------
+
+class _Ran(BaseException):
+    """Raised by the stubbed agent run: the turn got that far.  Not an
+    Exception, so get_ans's failure feedback (a real bridge call) is skipped."""
+
+
+def _stub_the_turns_heavy_parts(hie, monkeypatch, identity):
+    from core import resonance_profile
+    monkeypatch.setattr(hie, 'build_identity_prompt', identity)
+    monkeypatch.setattr(hie, 'get_memory', lambda *a, **k: MagicMock())
+    monkeypatch.setattr(hie, 'get_tools', lambda *a, **k: [])
+    monkeypatch.setattr(hie, 'CustomGPT', MagicMock())
+    monkeypatch.setattr(hie, 'publish_chat_stage', lambda *a, **k: None)
+    # The person's resonance profile is read and written on disk; not this test's part.
+    monkeypatch.setattr(resonance_profile, 'get_or_create_profile',
+                        Mock(side_effect=RuntimeError('not in this test')))
+    warning = Mock()
+    monkeypatch.setattr(hie.app.logger, 'warning', warning)
+    return warning
+
+
+def test_a_chat_turn_whose_agent_settings_cannot_be_read_goes_on_and_says_why(
+        hie, monkeypatch):
+    seen = {}
+
+    def stop_at_identity(agent_config=None, *_a, **_k):
+        seen['config'] = agent_config
+        raise _Stop()
+
+    warning = _stub_the_turns_heavy_parts(hie, monkeypatch, stop_at_identity)
+    from core import cache_loaders
+    monkeypatch.setattr(cache_loaders, 'load_agent_config',
+                        Mock(side_effect=RuntimeError('settings unreadable')))
+    with pytest.raises(_Stop):
+        hie.get_ans(True, None, user_id='quiet_u1', query='hi', custom_prompt='',
+                    preferred_lang='en')
+    assert 'config' in seen and seen['config'] is None
+    said = _warning_calls(warning, 'settings could not be read')
+    assert said, warning.call_args_list
+    assert said[0].kwargs.get('exc_info') is True
+
+
+def test_a_chat_turn_whose_learning_hook_cannot_be_made_runs_without_it_and_says_why(
+        hie, monkeypatch):
+    warning = _stub_the_turns_heavy_parts(
+        hie, monkeypatch, lambda *a, **k: 'You are a test agent.')
+    executor = MagicMock()
+    executor.return_value.run.side_effect = _Ran()
+    for name in ('ConversationalChatAgent', 'LLMChain', 'CustomConvoOutputParser'):
+        monkeypatch.setattr(hie, name, MagicMock())
+    monkeypatch.setattr(hie, 'CustomAgentExecutor', executor)
+    monkeypatch.setattr(hie, 'AgentInteractionIngestor',
+                        Mock(side_effect=RuntimeError('hook unreadable')))
+    monkeypatch.setattr(hie.get_ans, '_g10_callbacks_unsupported', False, raising=False)
+    with pytest.raises(_Ran):
+        hie.get_ans(True, None, user_id='quiet_u1', query='hi', custom_prompt='',
+                    preferred_lang='en')
+    run = executor.return_value.run
+    assert run.call_count == 1
+    assert run.call_args.args == ({'input': 'hi'},)
+    assert 'callbacks' not in run.call_args.kwargs
+    said = _warning_calls(warning, 'learning hook could not be made')
+    assert said, warning.call_args_list
+    assert said[0].kwargs.get('exc_info') is True

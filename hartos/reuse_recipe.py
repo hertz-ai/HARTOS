@@ -2524,6 +2524,10 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
         from hartos.recipe_experience import build_experience_hints
         experience_hints = build_experience_hints(individual_recipe)
     except Exception:
+        # Never silent (rv_2489): the turn goes on without the hints.
+        current_app.logger.warning(f"[REUSE] {user_prompt}: the experience hints could "
+                                   "not be built; this agent's prompt says none are "
+                                   "recorded", exc_info=True)
         experience_hints = 'No prior experience recorded.'
 
     # Load saved personality for this agent (generated in CREATE mode)
@@ -2544,8 +2548,6 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
             try:
                 from core.resonance_profile import get_or_create_profile
                 _resonance_profile = get_or_create_profile(str(user_id))
-            except ImportError:
-                pass
             except Exception as e:
                 # A profile that cannot be read leaves the turn untuned, never
                 # without the agent's personality; CREATE does the same
@@ -2566,7 +2568,11 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
                 _saved_personality, resonance_profile=_resonance_profile,
                 execution_mode=True)
     except Exception:
-        pass
+        # Never silent (rv_2489): the turn goes on without the personality.
+        current_app.logger.warning(f"[REUSE] {user_prompt}: the agent's personality "
+                                   "could not be built; this agent's prompt is built "
+                                   "without it", exc_info=True)
+        _personality_block = ""
 
     response_format = response_format_template()
     # Who the agent is comes from the agent, never from the person this turn

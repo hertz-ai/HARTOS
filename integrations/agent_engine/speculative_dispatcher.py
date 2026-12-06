@@ -1186,7 +1186,11 @@ class SpeculativeDispatcher:
                 from core.agent_personality import get_regional_tone_prompt
                 _tone = get_regional_tone_prompt(preferred_lang)
             except Exception:
-                pass
+                # Never silent (rv_2489): the draft goes on without the line.
+                logger.warning("draft: the regional tone line could not be built; "
+                               "this turn's draft prompt is built without it",
+                               exc_info=True)
+                _tone = ''
             lang_block = (
                 f"Answer questions accurately and respond as quickly as possible in {lang_name}. "
                 f"Keep responses under 200 words. Be colloquial and natural.\n"

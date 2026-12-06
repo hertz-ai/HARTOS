@@ -8430,6 +8430,10 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         from core.cache_loaders import load_agent_config as _load_agent_config
         _fast_agent_config = _load_agent_config(thread_local_data.get_prompt_id())
     except Exception:
+        # Never silent (rv_2489); an agent with no saved file is None from
+        # the loader itself, so this is a real failure.
+        app.logger.warning("the agent's settings could not be read; this turn's "
+                           "identity is built without them", exc_info=True)
         _fast_agent_config = None
     _fast_identity = build_identity_prompt(_fast_agent_config, '', user_details)
 
@@ -8639,6 +8643,9 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
                 prompt_id=prom_id,
             )]
         except Exception:
+            # Never silent (rv_2489): the turn runs, its steps are not learned.
+            app.logger.warning("the learning hook could not be made; this turn "
+                               "runs without it", exc_info=True)
             _ingestor_callbacks = None
     try:
         try:
