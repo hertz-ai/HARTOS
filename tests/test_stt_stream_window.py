@@ -355,7 +355,11 @@ class DeviceSelectionFallbackTest(unittest.TestCase):
         self.assertIsNotNone(model)
         self.assertEqual(captured["model_size"], "medium")
         self.assertEqual(captured["device"], "cuda")
-        self.assertEqual(captured["compute_type"], "float16")
+        # The fake card offers int8_float16, which _gpu_compute_type takes
+        # first since 3115ba479 (same words, 603 MiB against float16's 859).
+        # A card with no int8_float16 still gets float16: that fallback is
+        # pinned in tests/unit/test_stt_cuda_runtime_fallback.py.
+        self.assertEqual(captured["compute_type"], "int8_float16")
 
     def test_cuda_load_failure_falls_back_to_the_cpu_size_once(self):
         """A CUDA load that raises (OOM, missing cuBLAS) must not kill STT:

@@ -15,8 +15,10 @@ Pins the contracts shipped in this batch:
   T3   Alias identity: build_core_tool_closures(ctx) returns the
        SAME closure object under both name + alias for the pairs we
        aliased in Phase 1.1 + 4.1 + 4.2 (`get_data_by_key` ↔
-       `get_data_from_memory`, `text_2_image` ↔ `txt2img`,
-       `get_text_from_image` ↔ `img2txt`).
+       `get_data_from_memory`, `get_text_from_image` ↔ `img2txt`).
+       `txt2img` has had a closure of its own since a0c5c3394 (it
+       refuses in its own name); it is pinned by what it does: the same
+       work as `text_2_image`, each refusal in the name called.
   T4   register_dual `name=` override matches `func.__name__` for the
        `connect_time_main` rename in Phase 2.1.
   T5   send_message_to_roles: _send_message_to_roles_impl asks the agent of
@@ -181,7 +183,6 @@ def test_persona_caches_are_identical_objects_across_imports():
 
 @pytest.mark.parametrize('canonical,alias', [
     ('get_data_by_key',       'get_data_from_memory'),
-    ('text_2_image',          'txt2img'),
     ('get_text_from_image',   'img2txt'),
 ])
 def test_alias_points_to_same_closure(canonical, alias):
@@ -198,6 +199,29 @@ def test_alias_points_to_same_closure(canonical, alias):
     assert by_name[canonical] is by_name[alias], (
         f"alias `{alias}` does NOT share closure identity with "
         f"`{canonical}` — parallel path would let them drift.")
+
+
+def test_txt2img_does_text_2_images_work_and_refuses_in_its_own_name():
+    """a0c5c3394 gave txt2img a closure of its own on purpose.  Both names
+    still do one piece of work (core.agent_tools._make_image over
+    helper_fun.txt2img), so they cannot drift; each refuses in the name it
+    was called by, because the gates take a refusal as a step's receipt only
+    from the called tool (core.tool_refusal.refusal_lets_step_finish)."""
+    from core.agent_tools import build_core_tool_closures
+    from core.tool_refusal import refusal_lets_step_finish
+    ctx = _make_mock_ctx()
+    by_name = {n: f for n, _, f in build_core_tool_closures(ctx)}
+    image = ctx['helper_fun'].txt2img
+    image.return_value = 'http://img.example/1.png'
+    for name in ('text_2_image', 'txt2img'):
+        image.reset_mock()
+        assert by_name[name]('a red kite') == 'http://img.example/1.png'
+        image.assert_called_once_with('a red kite')
+    image.return_value = ''            # the image service delivered nothing
+    for name, other in (('text_2_image', 'txt2img'), ('txt2img', 'text_2_image')):
+        reply = reply_of(by_name[name], 'a red kite')
+        assert refusal_lets_step_finish(reply, name), reply
+        assert not refusal_lets_step_finish(reply, other), reply
 
 
 # ─── T4: register_dual name matches func.__name__ (Phase 2.1) ───────
