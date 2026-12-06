@@ -1039,8 +1039,8 @@ class AuditTrail:
                     if seg[:10] >= cutoff and seg not in present:
                         missing.append(seg)
         except FileNotFoundError:
-            # A fresh trail has none yet.
-            logger.debug('audit_trail: no manifest yet, so no closed day to check')
+            # A fresh trail has none yet; a deleted one looks the same here.
+            logger.debug('audit_trail: no manifest, so missing days were not checked')
         except OSError as exc:
             # There but unreadable: no closed day was checked for being missing.
             unreadable = type(exc).__name__
