@@ -444,3 +444,28 @@ def test_an_item_written_under_another_data_key_is_written_again(store, monkeypa
     monkeypatch.setenv('HEVOLVE_DATA_KEY', Fernet.generate_key().decode())
     assert save() and len(writes) == 3, 'an item under the old key was touched'
     assert lol.read_elided(pid, scope) == text
+
+
+def test_an_unreadable_key_fingerprint_is_warned_once_and_items_still_written(
+        store, monkeypatch, caplog):
+    """When security.crypto cannot be imported, _keep_elided remembers each
+    item as written under no key, and the items are still written and read
+    back, as before.  That is said as a warning with its traceback, once for
+    the many items a call elides (core.failure_log_pace), never silently
+    (owner 2026-07-15)."""
+    import sys
+    from core import failure_log_pace
+    monkeypatch.setattr(failure_log_pace, '_failing', {})
+    monkeypatch.setitem(sys.modules, 'security.crypto', None)
+    scope = lol.elision_scope(user_id='u1')
+    records = {lol._elided_id(t): {'text': t, 'kind': 'a tool result',
+                                   'at': 1.0, 'request_id': 'r1'}
+               for t in ('RESULT ' + 'row ' * 50, 'OTHER ' + 'col ' * 50)}
+    with caplog.at_level('WARNING', logger=lol.logger.name):
+        assert lol._save_elided(records, scope)
+    for pid, rec in records.items():
+        assert lol.read_elided(pid, scope) == rec['text']
+    warned = [r for r in caplog.records
+              if r.name == lol.logger.name and r.levelname == 'WARNING']
+    assert len(warned) == 1, [r.getMessage() for r in warned]
+    assert 'security.crypto' in warned[0].getMessage() and warned[0].exc_info
