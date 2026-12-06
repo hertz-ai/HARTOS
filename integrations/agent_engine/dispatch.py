@@ -536,9 +536,11 @@ def _user_chat_marker_age() -> Optional[float]:
     this process's own reads as None).  The writer need not be alive: the chat
     is a fact about the person, and a backend restart does not send them away.
     The one read of the ``user-chat`` marker, shared by is_user_recently_active
-    and seconds_since_user_chat.  A marker that cannot be read answers None
-    (no recent chat), and the failure is logged with its traceback (owner
-    2026-07-15: no exception is gulped silently)."""
+    and seconds_since_user_chat.  A read that raises (in practice,
+    core.foreground cannot be imported) answers None (no recent chat), and the
+    failure is logged with its traceback (owner 2026-07-15: no exception is
+    gulped silently).  A marker folder that cannot be scanned is answered None
+    inside marker_age_s itself, which does not log it."""
     try:
         from core.foreground import marker_age_s, USER_CHAT_MARKER
         return marker_age_s(USER_CHAT_MARKER, _USER_CHAT_COOLDOWN,
@@ -1035,8 +1037,8 @@ def seconds_since_user_chat() -> Optional[float]:
     else another process's ``user-chat`` marker; None when no chat lies within _USER_CHAT_COOLDOWN.
     Read-only.  For a background job that needs a quiet period shorter than the cooldown (the idle
     face clip, avatarforcing_idle.IDLE_QUIET_S) without a second activity tracker.  A marker
-    that cannot be read answers None, as before, and the failure is logged with its traceback
-    (_user_chat_marker_age)."""
+    read that raises answers None, as before, and is logged with its traceback
+    (_user_chat_marker_age says which failures that covers)."""
     if _last_user_chat_at > 0.0:
         return max(0.0, _time.time() - _last_user_chat_at)
     return _user_chat_marker_age()
