@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from hartos import reuse_recipe  # noqa: E402
 from hartos.threadlocal import thread_local_data  # noqa: E402
 from integrations.channels.media import tts_text_normalizer  # noqa: E402
+from tests.unit.module_swap import swap_modules  # noqa: E402
 
 _UP = 'child-1_4242'
 _PERSON_RID = '1762822187123'      # the Nunba adapter's timestamp id for a person's turn
@@ -124,7 +125,9 @@ class TestASpokenReuseTurnIsToldHowToSing(unittest.TestCase):
         is the text turn's."""
         warn = reuse_recipe.current_app.logger.warning
         warn.reset_mock()
-        with mock.patch.dict(sys.modules, {'integrations.channels.media.tts_text_normalizer': None}):
+        # swap_modules restores only this entry; patch.dict on sys.modules
+        # evicts every module first imported inside it (module_swap.py).
+        with swap_modules({'integrations.channels.media.tts_text_normalizer': None}):
             seed = self._seed(_SPOKEN)
         self.assertEqual(seed, self._plain())
         logged = [c for c in warn.call_args_list if 'sing line' in str(c.args[0])]

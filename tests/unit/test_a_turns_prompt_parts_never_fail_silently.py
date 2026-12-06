@@ -43,7 +43,8 @@ import pytest  # noqa: E402
 # Fixtures reused from the files that already drive each builder.
 from tests.unit.test_a_reuse_turn_never_tells_the_agent_it_is_the_person import (  # noqa: E402,F401
     KEPT, SELF_LINE, reuse_turn)
-from tests.unit.test_an_agent_sings_with_sing_tags import dispatcher  # noqa: E402,F401
+from tests.unit.test_an_agent_sings_with_sing_tags import (  # noqa: E402,F401
+    SING_TAG_INSTRUCTION, TURN, dispatcher, turn_voice)
 from tests.unit.test_create_loop_end_to_end import create_env  # noqa: E402,F401
 from tests.unit.test_system_agent_persona_survives import _Stop, hie  # noqa: E402,F401
 
@@ -206,6 +207,40 @@ def test_a_chat_turn_whose_learning_hook_cannot_be_made_runs_without_it_and_says
     said = _warning_calls(warning, 'learning hook could not be made')
     assert said, warning.call_args_list
     assert said[0].kwargs.get('exc_info') is True
+
+
+@pytest.mark.parametrize('heard, readable, told, warned', [
+    (True, True, True, 0),
+    (False, True, False, 0),
+    (True, False, False, 1),
+    (False, False, False, 1),
+])
+def test_a_chat_turn_is_told_how_to_sing_when_heard_and_says_why_when_it_cannot(
+        hie, monkeypatch, turn_voice, heard, readable, told, warned):
+    """The sing line in get_ans's prompt: a heard turn has it, a text turn
+    does not, and an import that fails leaves it out with a warning that
+    carries the traceback (rv_2489, 12-06: its only test was a source guard)."""
+    seen = {}
+
+    def record(tools, system_message=None, **_k):
+        seen['prefix'] = system_message
+        raise _Ran()
+
+    warning = _stub_the_turns_heavy_parts(hie, monkeypatch, lambda *a, **k: 'IDENTITY')
+    agent = MagicMock()
+    agent.create_prompt.side_effect = record
+    monkeypatch.setattr(hie, 'ConversationalChatAgent', agent)
+    if not readable:
+        monkeypatch.setitem(sys.modules, 'integrations.channels.media.tts_text_normalizer', None)
+    turn_voice({'turn': TURN, 'avatar_id': None, 'media_mode': 'audio', 'language': 'en'}
+               if heard else None)
+    with pytest.raises(_Ran):
+        hie.get_ans(True, None, user_id='sing_u1', query='sing me a rhyme',
+                    custom_prompt='ctx', preferred_lang='en')
+    assert (SING_TAG_INSTRUCTION in seen['prefix']) is told
+    said = _warning_calls(warning, 'sing line could not be read')
+    assert len(said) == warned, warning.call_args_list
+    assert all(c.kwargs.get('exc_info') is True for c in said)
 
 
 # 4. CREATE ------------------------------------------------------------------
