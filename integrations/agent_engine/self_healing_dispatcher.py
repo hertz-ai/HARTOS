@@ -250,7 +250,8 @@ class SelfHealingDispatcher:
         205 of this writer's 207 repeat goals filed while an earlier one for
         the same pattern was paused.  A completed or archived goal is closed,
         so a recurrence after it is new work and still gets a goal.
-        core.error_advice keeps the same check, keyed on the fingerprint."""
+        core.error_advice keeps the same check, keyed on the fingerprint,
+        or on the same category, exception type and context 'backend'."""
         try:
             from integrations.social.models import AgentGoal
         except ImportError:

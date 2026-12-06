@@ -128,8 +128,30 @@ def _try_agent_remediation(
         # occurrence_count / sample_traceback — otherwise the
         # coding agent gets blank fields in its prompt.
         tb_obj = getattr(exc, '__traceback__', None)
+        # The exception with its causes ("The above exception was the direct
+        # cause"), not only its own frames: a worker's start failure carries
+        # the real error (a missing module) as its cause.  A self-heal goal
+        # has no owner, so goal_files refuses it the .err sidecar that held
+        # the causes, and its agent asked the owner to pick the file (owner
+        # 12-06: "agent heal piper is asking to choose files why").  Only an
+        # explicit cause (raise ... from): the implicit context is whatever
+        # was being handled, e.g. the first voice's failure under the
+        # fallback voice's (tts_engine's fallback runs inside its except),
+        # which would file one voice's error in another's goal (review 12-06).
+        # Each link is formatted with chain=False: a cause raised inside
+        # another except carries that one as its own __context__, which
+        # chain=True would print too (review 12-06).  Kept to the last 4000
+        # characters.
+        links, seen, link = [], set(), exc
+        while link is not None and id(link) not in seen:
+            seen.add(id(link))
+            links.insert(0, ''.join(traceback.format_exception(
+                type(link), link, link.__traceback__, chain=False)))
+            link = link.__cause__
         sample_tb = (
-            ''.join(traceback.format_tb(tb_obj)[-20:]) if tb_obj else ''
+            '\nThe above exception was the direct cause of the following '
+            'exception:\n\n'.join(links)[-4000:]
+            if tb_obj or exc.__cause__ else ''
         )
         # Pull source module/function from the deepest frame for
         # deterministic identification of the failing site.
@@ -155,15 +177,40 @@ def _try_agent_remediation(
             # failing, and while only active goals were checked each repeat
             # filed a new goal (measured 2026-11-04: all 22 repeats since this
             # check landed came while an earlier goal was paused).  Best-effort.
+            #
+            # One failing part can fail in many words (a voice's "startup
+            # timeout (30.0s)", then its "No module named 'soundfile'"): an
+            # open goal with the same category whose context names the same
+            # 'backend' is that part's goal too.  Measured 12-06: two active
+            # tts.probe goals for one voice, 92 s apart, whose agents asked the
+            # owner 8 times ("lots of heal TTS cards for same engine why").
+            _backend = str((context or {}).get('backend') or '')
+            _language = str((context or {}).get('language') or '')
             try:
                 from integrations.social.models import AgentGoal
                 for _g in db.query(AgentGoal).filter(
                         AgentGoal.status.in_(('active', 'paused')),
                         AgentGoal.goal_type == 'self_heal').all():
-                    if (_g.config_json or {}).get('fingerprint') == _fp:
+                    _cfg = _g.config_json or {}
+                    _ctx = _cfg.get('context') or {}
+                    _goal_language = str(_ctx.get('language') or '')
+                    # Same exception type too, the dispatcher's key (type x
+                    # part, self_healing_dispatcher._is_already_being_fixed):
+                    # a paused RuntimeError goal must not swallow the same
+                    # backend's CapabilityNotInstalled (capability_setup,
+                    # gpu_worker), the owner's setup path (review 12-06).
+                    # And the language, by the rule report_recovery closes
+                    # by (_open_goals_for): a goal naming a language is that
+                    # language's; one naming none is the voice's.
+                    if _cfg.get('fingerprint') == _fp or (
+                            _backend and _cfg.get('category') == category
+                            and _cfg.get('exc_type') == type(exc).__name__
+                            and str(_ctx.get('backend') or '') == _backend
+                            and (not _goal_language or _goal_language == _language)):
                         logger.debug(
                             f"[error_advice/{category}] open self_heal goal "
-                            f"already targets {_fp[:12]} — skipping duplicate")
+                            f"already targets {_fp[:12]} / {_backend or '-'} "
+                            f"— skipping duplicate")
                         return
             except Exception:
                 pass  # dedup is best-effort; fall through to create on any error
@@ -176,7 +223,7 @@ def _try_agent_remediation(
                     f"deterministic recovery loop.  Investigate and remediate.\n\n"
                     f"Error: {type(exc).__name__}: {exc}\n\n"
                     f"Context: {context}\n\n"
-                    f"Last 20 frames:\n{sample_tb}"
+                    f"Traceback, causes included:\n{sample_tb}"
                 ),
                 config={
                     # Keys read by _build_self_heal_prompt — DO NOT rename
@@ -210,6 +257,105 @@ def _try_agent_remediation(
             f"[error_advice/{category}] agent remediation goal creation "
             f"failed: {type(e).__name__}: {e}"
         )
+
+
+# Reported recoveries: (category prefix, backend, language) -> monotonic time
+# of the last sweep, so a part that works on every line sweeps the goals once
+# per window (the same TTL as the failure throttle).
+_RECOVERY_LOCK = threading.Lock()
+_RECOVERED: dict[tuple[str, str, str], float] = {}
+
+#: Why a goal closed itself (config['archived_reason']).
+RECOVERED_REASON = ("the part this goal was about worked again after the goal "
+                    "was made; a new failure files a new goal")
+
+
+def _open_goals_for(db, category_prefix: str, backend: str,
+                    language: Optional[str] = None) -> list:
+    """The open (active or paused) self_heal goals error_advice filed for
+    ``backend`` under a category starting with ``category_prefix``.  A goal
+    whose context names a language is ``language``'s only: a Tamil line
+    proves nothing about a Japanese failure of the same voice (review 12-06:
+    mms_tts held open goals for jpn and kor).  A goal naming no language
+    (filed before goals carried one) is the voice's, whatever the language."""
+    from integrations.social.models import AgentGoal
+    found = []
+    for goal in db.query(AgentGoal).filter(
+            AgentGoal.status.in_(('active', 'paused')),
+            AgentGoal.goal_type == 'self_heal',
+            AgentGoal.created_by == 'error_advice').all():
+        config = goal.config_json or {}
+        context = config.get('context') or {}
+        goal_language = str(context.get('language') or '')
+        if (str(config.get('category') or '').startswith(category_prefix)
+                and str(context.get('backend') or '') == backend
+                and (not goal_language or goal_language == (language or ''))):
+            found.append(goal)
+    return found
+
+
+def report_recovery(category_prefix: str, *, backend: str,
+                    language: Optional[str] = None,
+                    background: bool = False) -> int:
+    """The part named ``backend`` worked again (a voice spoke a line, in
+    ``language``): the open self_heal goals filed for it under a category
+    starting with ``category_prefix`` are archived (_open_goals_for), through
+    GoalManager, the one writer of goal status, with config['archived_reason']
+    = RECOVERED_REASON (as self_healing_dispatcher._archive_engine_outage_goals
+    archives).
+
+    The counterpart of handle_exception.  Owner 2026-12-06 on duplicate heal
+    goals: "Who will archive in our user's systems? find a solution which
+    works at scale as a product roadmap feature".  The daemon never resumes
+    a paused self_heal goal, and one open goal stands for its part (the
+    dedup above), so before this nothing but a person closed one.
+
+    Once per (prefix, backend, language) per window: a caller may report on
+    every line.  ``background``: the database sweep runs on a daemon thread
+    and 0 is returned at once (a speaking line must not wait on it);
+    otherwise returns how many were archived.  Never raises: a recovery must
+    not break the line that proved it."""
+    if not backend:
+        return 0
+    import time
+    key = (category_prefix, backend, language or '')
+    now = time.monotonic()
+    with _RECOVERY_LOCK:
+        last = _RECOVERED.get(key)
+        if last is not None and now - last < _THROTTLE_TTL_SEC:
+            return 0
+        _RECOVERED[key] = now
+    if background:
+        threading.Thread(
+            target=_archive_recovered, args=(category_prefix, backend, language),
+            name=f'recovered-{backend}', daemon=True).start()
+        return 0
+    return _archive_recovered(category_prefix, backend, language)
+
+
+def _archive_recovered(category_prefix: str, backend: str,
+                       language: Optional[str]) -> int:
+    """report_recovery's sweep: archive what _open_goals_for finds."""
+    try:
+        from integrations.social.models import db_session
+        from integrations.agent_engine.goal_manager import GoalManager
+        archived = 0
+        with db_session() as db:
+            for goal in _open_goals_for(db, category_prefix, backend, language):
+                config = dict(goal.config_json or {})
+                config['archived_reason'] = RECOVERED_REASON
+                GoalManager.update_goal(db, goal.id, config_json=config)
+                GoalManager.update_goal_status(db, goal.id, 'archived')
+                archived += 1
+        if archived:
+            logger.info(f"[error_advice/{category_prefix}*] {backend} worked "
+                        f"again: archived {archived} open self-heal goal(s)")
+        return archived
+    except Exception as e:
+        logger.warning(f"[error_advice/{category_prefix}*] {backend} worked "
+                       f"again, but its open goals could not be closed: "
+                       f"{type(e).__name__}: {e}", exc_info=True)
+        return 0
 
 
 def handle_exception(
