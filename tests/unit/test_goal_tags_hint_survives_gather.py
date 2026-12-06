@@ -109,7 +109,7 @@ def chat(hie, tmp_path, monkeypatch):
     user = 'phone-user-%s' % pid[-6:]
     client = hie.app.test_client()
 
-    def turn(text, goal_tags=None, create_agent=True):
+    def turn(text, goal_tags=None, create_agent=True, headers=None):
         body = {'prompt': text, 'user_id': user, 'prompt_id': int(pid),
                 'request_id': 'rid-%s' % uuid.uuid4().hex[:12],
                 'casual_conv': False, 'probe': False, 'intermediate': False,
@@ -119,7 +119,7 @@ def chat(hie, tmp_path, monkeypatch):
                 'agentic_execute': False, 'device_id': 'phone-1'}
         if goal_tags is not None:
             body['goal_tags'] = goal_tags
-        r = client.post('/chat', json=body)
+        r = client.post('/chat', json=body, headers=headers or {})
         assert r.status_code == 200, r.get_data(as_text=True)
         return r.get_json()
 
@@ -255,11 +255,17 @@ def test_a_commerce_lane_goal_is_saved_and_synced_as_before(chat):
 
 
 def test_on_central_the_hint_stamps_nothing(chat, monkeypatch):
+    from integrations.social.auth import generate_jwt
     from security import key_delegation
     monkeypatch.setattr(key_delegation, 'get_node_tier', lambda: 'central')
+    # A node its key proves central asks /chat for a login (2da7e6c59: whether
+    # a node is central is one rule, for the gate and the store), so her
+    # turns carry a token for her own account.
+    bearer = {'Authorization': 'Bearer ' + generate_jwt(user_id=chat.user,
+                                                        username=chat.user)}
     chat.answers += [REVIEW, _completed('Help my salon', ['Edit the clips'])]
-    chat.turn('help my salon', goal_tags=HER_TAGS)
-    chat.turn('yes', goal_tags=HER_TAGS)
+    chat.turn('help my salon', goal_tags=HER_TAGS, headers=bearer)
+    chat.turn('yes', goal_tags=HER_TAGS, headers=bearer)
     assert 'goal_tags' not in chat.saved()
     assert len(chat.cloud_syncs()) == 1, (
         'central skipped the cloud prompt-list sync for a reel hint')
@@ -338,5 +344,8 @@ def test_her_approved_plan_is_finished_autonomously_after_a_restart(chat, monkey
     runs = _her_plan_approved(chat, monkeypatch)
     chat.restart()
     done = chat.turn('make my reel', goal_tags=HER_TAGS, create_agent=False)
-    assert runs == [{'autonomous': True}], (runs, done)
+    # The build runs on the agent's own goal, never on her words: no step
+    # asked her (the 11-10 protection; 49eee800d, folded into
+    # _build_turn_input by 091e56422).
+    assert runs == [{'autonomous': True, 'text_is_the_persons': False}], (runs, done)
     assert done['Agent_status'] == 'completed', done
