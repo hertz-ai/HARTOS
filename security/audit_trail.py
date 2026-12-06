@@ -203,21 +203,28 @@ def _redact_extra(extra: dict) -> dict:
     hidden by the value rule (secret_redactor.redact_secrets), nested dicts
     and lists included.  The trail is hash-chained, so anything kept raw is
     kept for good: when redaction fails the fields are withheld, never
-    written as they came."""
+    written as they came.
+
+    The value rule walks the strings through the one payload walker
+    (security.edge_privacy.map_content) with every_leaf: the trail routes
+    nothing, so a value shaped like a protocol label is checked like any
+    other string."""
     try:
+        from security.edge_privacy import map_content
         from security.immutable_audit_log import _redact_sensitive
         from security.secret_redactor import redact_secrets
 
-        def walk(value):
-            if isinstance(value, str):
-                return redact_secrets(value)[0]
+        def withhold_keys(value):
+            # The key rule reads one dict level and withholds a value of any
+            # type under a secret-named key: applied here at every depth.
             if isinstance(value, dict):
                 safe = json.loads(_redact_sensitive({str(k): v for k, v in value.items()}))
-                return {k: walk(v) for k, v in safe.items()}
+                return {k: withhold_keys(v) for k, v in safe.items()}
             if isinstance(value, (list, tuple)):
-                return [walk(v) for v in value]
+                return [withhold_keys(v) for v in value]
             return value
-        return walk(_cut_deep(extra))
+        return map_content(withhold_keys(_cut_deep(extra)),
+                           lambda text: redact_secrets(text)[0], every_leaf=True)
     except Exception:
         logger.warning('audit_trail: extra fields could not be redacted; withheld',
                        exc_info=True)
@@ -553,7 +560,9 @@ class AuditTrail:
                         try:
                             os.fsync(self._file.fileno())
                         except OSError:
-                            pass
+                            # flushed to the OS already; only the force to disk failed
+                            logger.debug('audit_trail: fsync of %s failed', self._file_name,
+                                         exc_info=True)
                         self._last_fsync = now
         except OSError:
             # The file itself failed (a full disk, a removed folder).  A disk
@@ -814,7 +823,8 @@ class AuditTrail:
         try:
             os.fsync(self._file.fileno())
         except OSError:
-            pass
+            logger.debug('audit_trail: fsync of %s failed at close', self._file_name,
+                         exc_info=True)
         self._file.close()
         self._file = None
         self._manifest(self._file_name, self._lines, self._prev)
@@ -857,7 +867,7 @@ class AuditTrail:
                         if f.read(1) != b'\n':
                             text = '\n' + text
             except FileNotFoundError:
-                pass
+                logger.debug('audit_trail: no manifest yet; starting %s', path)
             with open(path, 'a', encoding='utf-8') as f:
                 f.write(text)
         except OSError:
@@ -905,7 +915,8 @@ class AuditTrail:
             try:
                 total += os.path.getsize(os.path.join(self.root, name))
             except OSError:
-                pass
+                # gone since the listing (compressed or past retention)
+                logger.debug('audit_trail: %s not measured', name, exc_info=True)
         return total
 
     def _check_storage(self, now: float) -> None:
@@ -993,7 +1004,10 @@ class AuditTrail:
     def verify(self) -> dict:
         """Recompute every line's hash and check the manifest.
 
-        {'ok': bool, 'segments': [{segment, lines, ok, reason}], 'missing': [...]}"""
+        {'ok': bool, 'segments': [{segment, lines, ok, reason}], 'missing': [...]},
+        plus 'manifest_unreadable': <error type name> when the manifest exists
+        but cannot be read: no closed day was checked for being missing, so
+        'ok' is False."""
         if self._thread is None:
             self.drain()
         elif self._file is not None:
@@ -1011,6 +1025,7 @@ class AuditTrail:
                 prev = row['hash']
             report.append({'segment': name, 'lines': count, 'ok': ok, 'reason': reason})
         missing = []
+        unreadable = ''
         cutoff = (datetime.fromtimestamp(self._clock(), tz=timezone.utc)
                   - timedelta(days=self.retention_days)).strftime('%Y-%m-%d')
         try:
@@ -1023,10 +1038,19 @@ class AuditTrail:
                     seg = row.get('segment') or ''
                     if seg[:10] >= cutoff and seg not in present:
                         missing.append(seg)
-        except OSError:
-            pass
-        return {'ok': all(r['ok'] for r in report) and not missing,
-                'segments': report, 'missing': missing}
+        except FileNotFoundError:
+            # A fresh trail has none yet.
+            logger.debug('audit_trail: no manifest yet, so no closed day to check')
+        except OSError as exc:
+            # There but unreadable: no closed day was checked for being missing.
+            unreadable = type(exc).__name__
+            logger.warning('audit_trail: the manifest could not be read (%s); '
+                           'missing days not checked', unreadable, exc_info=True)
+        result = {'ok': all(r['ok'] for r in report) and not missing and not unreadable,
+                  'segments': report, 'missing': missing}
+        if unreadable:
+            result['manifest_unreadable'] = unreadable
+        return result
 
 
 #: Conversation rows that are not something a person said or an agent wrote:
