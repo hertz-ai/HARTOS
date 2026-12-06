@@ -14555,11 +14555,13 @@ def get_prompts():
     # chat teacher_image_url.  The page's own call keeps its same-origin path and every row.
     if getattr(g, 'auth_source', None) == 'device':
         from integrations.mobile_adapter.aliases import cloud_url_for
-        from integrations.social.sync_engine import central_prompt_id
-        # The phone reads prompt_id as a 32-bit int, and one desktop id (11-13 digits) fails
-        # its whole list: it gets the agents whose id is central's, a desktop-made agent as
-        # the central-numbered copy sync lists (review of 07a6d6307, F1).
-        prompts = [_p for _p in prompts if central_prompt_id(_p.get('prompt_id')) is not None]
+        from integrations.social.sync_engine import agents_for_phone
+        # A phone whose signed HELLO said it reads 64-bit ids gets each agent once, under this
+        # node's own id (#346).  Any other phone reads prompt_id as a 32-bit int, and one
+        # desktop id (11-13 digits) fails its whole list: it gets the agents whose id is
+        # central's, a desktop-made agent as the central-numbered copy sync lists (review of
+        # 07a6d6307, F1).  The phone is the one the gate verified (g.device_public_key).
+        prompts = agents_for_phone(prompts, getattr(g, 'device_public_key', None))
         for _agent in _face_agents:
             for _field in ('image_url', 'teacher_image_url'):
                 _url = _agent.get(_field) or ''
@@ -14569,6 +14571,11 @@ def get_prompts():
             # teacher_image_url is the stock face); with none, the chat keeps what it had.
             if _agent.get('image_url'):
                 _agent['teacher_image_url'] = _agent['image_url']
+    else:
+        # The page reads big ids: each agent once, under this node's own id, not also as the
+        # row central numbered for it (sync_engine.one_card_per_agent, #346).
+        from integrations.social.sync_engine import one_card_per_agent
+        prompts = one_card_per_agent(prompts)
 
     return jsonify(prompts)
 
@@ -14614,7 +14621,9 @@ def get_public_prompts():
         _merge_prompts_with_cloud(
             prompts, f'{CENTRAL_DB_URL}/getprompt_all/')
 
-    return jsonify(prompts)
+    # Each agent once: an agent made here is not listed again as its central row (#346).
+    from integrations.social.sync_engine import one_card_per_agent
+    return jsonify(one_card_per_agent(prompts))
 
 
 @app.route('/api/admin/agent-data/<int:prompt_id>/info', methods=['GET'])
