@@ -1160,13 +1160,25 @@ def stage_for_move(prospect: Dict, crm_stage: str) -> str:
 
 
 def retry_due(planned: Dict, now: datetime) -> bool:
-    """May a planned email that was refused before be tried again now?"""
+    """May a planned email that was refused before be tried again now?
+
+    A retry time it cannot read (not ISO, or zoned against the checker's
+    naive UTC clock) is no wait: the email is tried now, and that is logged
+    once per value with its traceback, paced by core.failure_log_pace, since
+    the sales prompt reads the same value again on every goal turn
+    (journey_engine._build_sales_prompt -> next_followup)."""
     after = planned.get('retry_after')
     if not after:
         return True
     try:
         return now >= datetime.fromisoformat(after)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as e:
+        from core.failure_log_pace import log_repeated_failure
+        shown = str(after)[:40]
+        log_repeated_failure(
+            logger, ('outreach_retry_after', shown), e,
+            f'Outreach retry_after {shown!r} could not be read as a retry time',
+            'the email is tried again now')
         return True
 
 
