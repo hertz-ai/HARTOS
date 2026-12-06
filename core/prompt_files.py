@@ -196,7 +196,7 @@ def _agent_record(prompts_dir, prompt_id):
     except (OSError, ValueError) as e:
         log_repeated_failure(logger, ('agent_record', path), e,
                              f'Agent record {path} could not be read',
-                             'it is read as if this node held no record of it')
+                             'it is read as no record, so as an agent that is not private')
         return None
     failure_cleared(('agent_record', path))
     return record

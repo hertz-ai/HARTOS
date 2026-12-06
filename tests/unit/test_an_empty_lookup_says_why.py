@@ -16,7 +16,8 @@ found these silent:
   hive (Chrome registers under one only): debug, naming the hive.  The
   winreg module missing on Windows, which leaves only the install folders:
   a warning, paced, since find_chrome runs on every look for an agent's
-  Chrome (every 0.25 s while one starts).
+  Chrome (every 0.25 s while a Chrome on the profile has not yet bound its
+  debug port).
 - driver.agent_browser_state: no Chrome answering on the port, the answer
   the waits poll for: debug, naming the port and the reason.
 - core.prompt_files._agent_record: no record of the agent on this node:
@@ -193,7 +194,7 @@ def test_an_unreadable_agent_record_warns_once_with_its_traceback_and_reads_as_n
     assert len(said) == 1, _messages(caplog)
     line = said[0].getMessage()
     assert str(record) in line and 'JSONDecodeError' in line, line
-    assert 'no record of it' in line, line
+    assert 'so as an agent that is not private' in line, line
     assert said[0].exc_info
 
 
