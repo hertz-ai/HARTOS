@@ -384,7 +384,11 @@ def _send(tools, pid):
 def _reply(frm, to, subject, body):
     msg = email.mime.text.MIMEText(body)
     msg['From'], msg['To'], msg['Subject'] = frm, to, subject
-    msg['Message-ID'] = email.utils.make_msgid()
+    # A domain of its own: make_msgid() takes the machine's name, and a CI
+    # runner's (runnervm...cloudapp.net) made a Message-ID long enough that
+    # as_bytes() folded it already, so the folded-id test could not fold it
+    # itself (CI run 47514582920).
+    msg['Message-ID'] = email.utils.make_msgid(domain='x.example')
     return msg.as_bytes()
 
 

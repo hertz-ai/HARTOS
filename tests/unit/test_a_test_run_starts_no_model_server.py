@@ -186,7 +186,14 @@ OTHER_PROGRAMS = [
     ['taskkill', '/F', '/IM', 'llama-server.exe'],
     ['nvidia-smi', '--query-gpu=memory.free', '--format=csv'],
     ['git', '-C', os.path.join(_BIN, 'llama-server'), 'status'],
-    'tasklist | findstr llama-server',
+    # One string with no shell is a Windows command line: CreateProcess
+    # starts its first word, tasklist.  On POSIX, Popen takes the whole
+    # string as the name of one program, a name holding llama-server, and
+    # the hook refuses it (CI run 47514582920).
+    pytest.param('tasklist | findstr llama-server', marks=pytest.mark.skipif(
+        sys.platform != 'win32',
+        reason='on POSIX, Popen with no shell reads the string as one '
+               'program named by all of it, not as a pipeline')),
     ['mock-llama-server', '--port', '8082'],
     [os.path.join(_BIN, 'fake-llama-server.exe'), '--port', '8082'],
     ['llama-server-bench.exe'],
