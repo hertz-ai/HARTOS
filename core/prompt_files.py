@@ -21,6 +21,8 @@ import logging
 import os
 import re
 
+from core.failure_log_pace import failure_cleared, log_repeated_failure
+
 logger = logging.getLogger(__name__)
 
 PROPOSED_PLAN_MARKER = '.proposed'
@@ -178,15 +180,26 @@ def agent_hidden_from(prompts_dir, prompt_id, person_id):
 
 def _agent_record(prompts_dir, prompt_id):
     """Agent ``prompt_id``'s record in ``prompts_dir``, or None: no id, no such file, or one that
-    cannot be read."""
+    cannot be read.  No such file is a debug line.  One that cannot be read is a warning with its
+    traceback, paced per file (core.failure_log_pace): every listing and send of the agent reads it
+    again, and it then reads as no record, so as an agent that is not private.  After a good read
+    its next failure is warned in full again."""
     if prompt_id in (None, ''):
         return None
+    path = os.path.join(prompts_dir, f'{prompt_id}.json')
     try:
-        with open(os.path.join(prompts_dir, f'{prompt_id}.json'),
-                  'r', encoding='utf-8') as f:
-            return json.load(f)
-    except (OSError, ValueError):
+        with open(path, 'r', encoding='utf-8') as f:
+            record = json.load(f)
+    except FileNotFoundError:
+        logger.debug('No record of agent %s on this node (%s)', prompt_id, path)
         return None
+    except (OSError, ValueError) as e:
+        log_repeated_failure(logger, ('agent_record', path), e,
+                             f'Agent record {path} could not be read',
+                             'it is read as if this node held no record of it')
+        return None
+    failure_cleared(('agent_record', path))
+    return record
 
 
 def agent_face(prompts_dir, prompt_id):
