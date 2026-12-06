@@ -619,19 +619,40 @@ _PROSPECT_FILE = os.path.join(
 
 
 def _load_prospects() -> Dict:
-    """Load prospect data from local JSON store. Thread-safe."""
+    """Load prospect data from local JSON store. Thread-safe.
+
+    No store yet reads as the empty store (said at debug).  A store that
+    cannot be read reads as empty too, so the next save writes over it:
+    that is a warning with its traceback, paced by core.failure_log_pace,
+    since every outreach tool call, follow-up check and journey tick loads
+    the store; after a good read its next failure is logged in full again."""
+    from core.failure_log_pace import failure_cleared, log_repeated_failure
+    pace = ('outreach_prospects', 'unreadable')
     with _prospect_lock:
         try:
             with open(_PROSPECT_FILE, 'r') as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {'prospects': {}, 'sequences': {}, 'sent_log': []}
+                data = json.load(f)
+        except FileNotFoundError:
+            logger.debug('No prospect store yet at %s; it reads as empty',
+                         _PROSPECT_FILE)
+        except json.JSONDecodeError as e:
+            log_repeated_failure(
+                logger, pace, e,
+                f'The prospect store {_PROSPECT_FILE} could not be read',
+                'it is read as empty, so the next save writes over it')
+        else:
+            failure_cleared(pace)
+            return data
+        return {'prospects': {}, 'sequences': {}, 'sent_log': []}
 
 
 def _save_prospects(data: Dict):
     """Save prospect data to local JSON store. Thread-safe.
 
-    Safety: refuses to overwrite non-empty data with empty data.
+    Safety: refuses to overwrite non-empty data with empty data.  Before an
+    empty save, no store yet is said at debug; a store that cannot be read
+    is written over by the empty store, which is a warning with its
+    traceback, not paced: each one is a store written over.
     """
     with _prospect_lock:
         prospects = data.get('prospects', {})
@@ -644,8 +665,14 @@ def _save_prospects(data: Dict):
                     logger.warning('_save_prospects: refusing to overwrite %d prospects with empty data',
                                    len(existing['prospects']))
                     return
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
+            except FileNotFoundError:
+                logger.debug('No prospect store yet at %s; nothing to keep '
+                             'before the empty save', _PROSPECT_FILE)
+            except json.JSONDecodeError as e:
+                logger.warning('The prospect store %s could not be read before '
+                               'an empty save (%s: %s); the empty store is '
+                               'written over it', _PROSPECT_FILE,
+                               type(e).__name__, e, exc_info=True)
         os.makedirs(os.path.dirname(_PROSPECT_FILE), exist_ok=True)
         with open(_PROSPECT_FILE, 'w') as f:
             json.dump(data, f, indent=2, default=str)

@@ -305,12 +305,26 @@ class JourneyEngine:
                 try:
                     last = datetime.fromisoformat(last_activity.replace('Z', '+00:00').replace('+00:00', ''))
                     days_stale = (datetime.utcnow() - last).days
+                except (ValueError, TypeError) as e:
+                    # Every writer of these times (this module and
+                    # outreach_crm_tools) stores a naive UTC ISO time, so one
+                    # the tick cannot read (not ISO, or zoned against the naive
+                    # clock) came from elsewhere.  One paced line for the whole
+                    # walk, never cleared: every tick walks every prospect, so
+                    # a line per prospect, or one cleared by the next readable
+                    # prospect, would repeat in full.
+                    from core.failure_log_pace import log_repeated_failure
+                    shown = str(last_activity)[:40]
+                    log_repeated_failure(
+                        logger, ('journey_last_activity',), e,
+                        f"Journey: the last activity {shown!r} of prospect "
+                        f"{prospect.get('company', '?')!r} could not be read as a time",
+                        'the stale check skips it; this line is paced across all prospects')
+                else:
                     if days_stale > 21 and stage in ('nurture', 'contacted'):
                         # Try alternate channel
                         self._try_alternate_channel(prospect)
                         summary['actions'] += 1
-                except (ValueError, TypeError):
-                    pass
 
         return summary
 
