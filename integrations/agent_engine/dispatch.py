@@ -867,11 +867,15 @@ def machine_is_idle() -> bool:
     """The ONE idle detector's answer: ResourceGovernor.get_mode() == MODE_IDLE
     (no input past IDLE_THRESHOLD_SECONDS and no external load).  Fail-CLOSED:
     a governor that cannot be consulted is not idle, the rule
-    agent_daemon._idle_only_blocked has always applied."""
+    agent_daemon._idle_only_blocked has always applied.  The failure is
+    logged with its traceback (owner 2026-07-15: no exception is gulped
+    silently)."""
     try:
         from core.resource_governor import MODE_IDLE, get_governor
         return get_governor().get_mode() == MODE_IDLE
     except Exception:
+        logger.warning("Could not read whether the machine is idle; "
+                       "treating it as not idle", exc_info=True)
         return False
 
 
@@ -932,12 +936,16 @@ def gate_closed_for_the_person() -> bool:
     person_using_the_machine, which is what pauses a running turn: it is True
     whenever that one names a person, so a turn the override admits is not
     paused by its first step.  Fail-closed like the override: an unreadable
-    foreground or governor means the machine is not free."""
+    foreground or governor means the machine is not free, and the failure
+    is logged with its traceback."""
     try:
         from core.foreground import foreground_active
         if foreground_active() or get_last_yield_reason() == 'foreground_request':
             return True
     except Exception:
+        logger.warning("Could not tell whether a person's request is in "
+                       "flight; treating the machine as not free",
+                       exc_info=True)
         return True
     return not machine_is_idle()
 
@@ -1014,13 +1022,16 @@ def seconds_since_user_chat() -> Optional[float]:
     is_user_recently_active uses: this process's ``_last_user_chat_at`` when it has ever been set,
     else another process's ``user-chat`` marker; None when no chat lies within _USER_CHAT_COOLDOWN.
     Read-only.  For a background job that needs a quiet period shorter than the cooldown (the idle
-    face clip, avatarforcing_idle.IDLE_QUIET_S) without a second activity tracker."""
+    face clip, avatarforcing_idle.IDLE_QUIET_S) without a second activity tracker.  A marker
+    that cannot be read answers None, as before, and the failure is logged with its traceback."""
     if _last_user_chat_at > 0.0:
         return max(0.0, _time.time() - _last_user_chat_at)
     try:
         from core.foreground import marker_age_s, USER_CHAT_MARKER
         return marker_age_s(USER_CHAT_MARKER, _USER_CHAT_COOLDOWN, require_live=False)
     except Exception:
+        logger.warning("Could not read when the person last chatted; "
+                       "treating it as no recent chat", exc_info=True)
         return None
 
 
