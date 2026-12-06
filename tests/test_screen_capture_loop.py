@@ -113,6 +113,7 @@ def _capture_lines(caplog):
 
 def test_a_failing_tick_is_logged_in_full_once_then_summarised(monkeypatch, caplog):
     import integrations.vision.vision_service as vsmod
+    from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
     pace = _a_fresh_failure_pace(monkeypatch)
     caplog.set_level(logging.WARNING, logger=vsmod.logger.name)
     calls = {'n': 0}
@@ -120,7 +121,7 @@ def test_a_failing_tick_is_logged_in_full_once_then_summarised(monkeypatch, capl
     def consent_ok():
         calls['n'] += 1
         if calls['n'] == 5:    # five minutes after the first failure
-            pace.now += vsmod.REPEATED_FAILURE_SUMMARY_S
+            pace.now += REPEATED_FAILURE_SUMMARY_S
         raise RuntimeError('consent table locked')
 
     puts = []

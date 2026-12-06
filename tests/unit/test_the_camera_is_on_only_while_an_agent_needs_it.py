@@ -468,8 +468,7 @@ def _entry_functions(monkeypatch):
                  wanted_names | {'WATCHER_TTL_MAX_MINUTES', '_watcher_caption_pattern',
                                  '_WATCHER_COOLDOWN_S', '_evaluate_audio_watchers',
                                  'WATCHERS_MAX_PER_PERSON', '_watchers_read_caption',
-                                 '_watcher_caption_read',
-                                 '_WATCHER_MATCH_FAILURE_SUMMARY_S'}, ns)
+                                 '_watcher_caption_read'}, ns)
     _a_fresh_failure_pace(monkeypatch)
     assert wanted_names <= found
     # Called as the model reads it: a refusal the tool raises is its text.
@@ -1500,6 +1499,7 @@ class TestAFailedMatchIsOnTheLog:
                 if 'watcher eval failed' in r.getMessage() and r.levelno >= logging.WARNING]
 
     def test_the_reason_is_a_warning_once_then_a_summary(self, watchers, monkeypatch, caplog):
+        from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
         pace = _a_fresh_failure_pace(monkeypatch)
 
         def down(**kw):
@@ -1514,11 +1514,14 @@ class TestAFailedMatchIsOnTheLog:
         assert len(logged) == 1, [r.getMessage() for r in logged]
         assert 'ConnectionError: model server refused the connection' in logged[0].getMessage()
         assert 'Visual' in logged[0].getMessage() and '1 watcher' in logged[0].getMessage()
-        pace.now += watchers.ns['_WATCHER_MATCH_FAILURE_SUMMARY_S']
+        pace.now += REPEATED_FAILURE_SUMMARY_S
         _caption(watchers, USER, 'a man holds another mug')
         logged = self._warnings(caplog)
         assert len(logged) == 2 and 'failed 4 more times' in logged[1].getMessage(), (
             [r.getMessage() for r in logged])
+        # The first line carries its traceback (owner 2026-07-15), the
+        # summary does not.
+        assert [r.exc_info is not None for r in logged] == [True, False]
 
     def test_after_a_match_that_worked_the_next_failure_is_logged_again(
             self, watchers, monkeypatch, caplog):
@@ -1554,6 +1557,7 @@ class TestAFailingAskIsSummarised:
             self, svc, monkeypatch, caplog):
         import core.agent_tools as tools
         import integrations.vision.vision_service as vsmod
+        from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
         pace = _a_fresh_failure_pace(monkeypatch)
         assert pace is not None, 'no pace for a failure that repeats'
 
@@ -1565,7 +1569,7 @@ class TestAFailingAskIsSummarised:
         caplog.set_level(logging.WARNING, logger=vsmod.logger.name)
 
         def five_minutes_pass():
-            pace.now += vsmod.REPEATED_FAILURE_SUMMARY_S
+            pace.now += REPEATED_FAILURE_SUMMARY_S
 
         page = _Page([USER, 'video_start'] + [_jpeg() for _ in range(7)],
                      between={8: five_minutes_pass})
@@ -1611,3 +1615,31 @@ class TestTheFailureLogPace:
         failure_cleared('other')
         import core.failure_log_pace as mod
         assert mod._failing == {}, 'a key that works again is kept'
+
+    def test_the_one_logger_writes_the_first_in_full_then_a_count_until_it_works(
+            self, monkeypatch, caplog):
+        """log_repeated_failure: the lines vision, the watcher matcher and
+        the LiveKit peer-video hand-off write for a step that keeps failing."""
+        pace = _a_fresh_failure_pace(monkeypatch)
+        assert pace is not None, 'no pace for a failure that repeats'
+        from core.failure_log_pace import (
+            REPEATED_FAILURE_SUMMARY_S, failure_cleared, log_repeated_failure)
+        log = logging.getLogger('a step that repeats')
+        caplog.set_level(logging.WARNING, logger=log.name)
+
+        def fail(times, error):
+            for _ in range(times):
+                log_repeated_failure(log, ('step',), error, 'The step failed',
+                                     'it is skipped')
+
+        fail(3, RuntimeError('the first'))
+        pace.now += REPEATED_FAILURE_SUMMARY_S
+        fail(1, TimeoutError('the last'))
+        failure_cleared(('step',))
+        fail(1, OSError('after it worked'))
+        assert [(r.getMessage(), r.exc_info is not None) for r in caplog.records] == [
+            ('The step failed (RuntimeError: the first); it is skipped', True),
+            ('The step failed 3 more times, last with TimeoutError: the last; '
+             'it is skipped', False),
+            ('The step failed (OSError: after it worked); it is skipped', True),
+        ]

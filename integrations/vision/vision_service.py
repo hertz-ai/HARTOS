@@ -23,7 +23,7 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 import requests
-from core.failure_log_pace import failure_cleared, repeated_failure
+from core.failure_log_pace import failure_cleared, log_repeated_failure
 from core.http_pool import pooled_get, pooled_post
 
 from .frame_store import FrameStore, compute_frame_difference, decode_jpeg
@@ -36,12 +36,6 @@ logger = logging.getLogger('hevolve_vision')
 #: owner dropped is not kept alive here.
 _LIVE = weakref.WeakSet()
 _LIVE_LOCK = threading.Lock()
-
-#: While one of this file's repeating steps keeps failing (the camera ask for
-#: a person, a screen capture tick, a caption's side steps), one summary line
-#: is logged this often, after the traceback of the first failure
-#: (_log_repeated_failure).
-REPEATED_FAILURE_SUMMARY_S = 300.0
 
 #: A page socket asks core.agent_tools.camera_wanted at most this often: the
 #: answer is needed on every camera frame (up to 5 a second), and a need that
@@ -112,27 +106,6 @@ def restore_feed_answers() -> None:
                         feed, 'No' if said_no else 'open')
 
 
-def _log_repeated_failure(key, error: Exception, failed: str, instead: str) -> None:
-    """Log one failure of a step that repeats (a check every few seconds, a
-    side step of every caption), from inside its except block: the first
-    failure with its traceback, then one summary line every
-    REPEATED_FAILURE_SUMMARY_S saying how many more there were, while it
-    keeps failing (core.failure_log_pace).  The caller calls
-    failure_cleared(key) when the step works, so its next failure is logged
-    in full again.  ``failed`` names what failed ("Screen capture failed"),
-    ``instead`` what happens instead ("the tick is skipped").
-
-    Why a helper, not the pace written inline: the camera ask and the screen
-    tick each wrote this three-way branch out, and the caption's four side
-    steps would have made six copies of one rule."""
-    more = repeated_failure(key, REPEATED_FAILURE_SUMMARY_S)
-    if more == 0:
-        logger.warning(f"{failed}; {instead}", exc_info=True)
-    elif more:
-        logger.warning(f"{failed} {more} more times, last with "
-                       f"{type(error).__name__}: {error}; {instead}")
-
-
 def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
     """Feed the local desktop's screen into the frame store (#701).
 
@@ -155,8 +128,8 @@ def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
     Failure semantics: any raising callback abandons the tick; the
     next tick starts clean.  The first failure is logged with its
     traceback, then one summary line every REPEATED_FAILURE_SUMMARY_S
-    while ticks keep failing (_log_repeated_failure); a tick that completes
-    makes the next failure a first one again.
+    while ticks keep failing (core.failure_log_pace.log_repeated_failure);
+    a tick that completes makes the next failure a first one again.
     """
     while not stop():
         try:
@@ -166,8 +139,9 @@ def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
                     put(frame)
             failure_cleared(('screen_capture',))
         except Exception as e:
-            _log_repeated_failure(('screen_capture',), e, "Screen capture failed",
-                                  "the tick is skipped and the next one tries again")
+            log_repeated_failure(logger, ('screen_capture',), e,
+                                 "Screen capture failed",
+                                 "the tick is skipped and the next one tries again")
         sleep()
 
 
@@ -951,8 +925,9 @@ class VisionService:
                     # until an ask succeeds: one line at each failed ask was
                     # still about 1,800 lines an hour per socket (review of
                     # 2f0c28a14).
-                    _log_repeated_failure(
-                        ('camera_wanted', user_id), e, "camera_wanted failed",
+                    log_repeated_failure(
+                        logger, ('camera_wanted', user_id), e,
+                        "camera_wanted failed",
                         f"the camera of user {user_id} is kept as wanted")
                     wanted = True
                 asked_at = now
@@ -1204,9 +1179,9 @@ class VisionService:
             )
             failure_cleared(('caption_post',))
         except requests.RequestException as e:
-            _log_repeated_failure(('caption_post',), e,
-                                  "Posting the caption row to the database failed",
-                                  "the row is not saved")
+            log_repeated_failure(logger, ('caption_post',), e,
+                                 "Posting the caption row to the database failed",
+                                 "the row is not saved")
 
     @staticmethod
     def _caption_source(channel: str, sent_by: Optional[str]) -> str:
@@ -1256,9 +1231,9 @@ class VisionService:
                 )
             failure_cleared(('world_model_record',))
         except Exception as e:
-            _log_repeated_failure(('world_model_record',), e,
-                                  "Recording the caption with the world model failed",
-                                  "the caption is not recorded")
+            log_repeated_failure(logger, ('world_model_record',), e,
+                                 "Recording the caption with the world model failed",
+                                 "neither the caption nor its frame reaches the world model")
 
     def _flush_executor_submit(self, fn, *args):
         """Submit work to a background thread (reuse VisionService's thread pool).
@@ -1271,9 +1246,9 @@ class VisionService:
             self._frame_forward_executor.submit(fn, *args)
             failure_cleared(('frame_forward',))
         except Exception as e:
-            _log_repeated_failure(('frame_forward',), e,
-                                  "Handing the frame to the world model failed",
-                                  "the frame is not sent")
+            log_repeated_failure(logger, ('frame_forward',), e,
+                                 "Handing the frame to the world model failed",
+                                 "the frame is not sent")
 
     # ─── Temporal Perception ───
 
@@ -1321,9 +1296,9 @@ class VisionService:
             })
             failure_cleared(('perception_event',))
         except Exception as e:
-            _log_repeated_failure(('perception_event',), e,
-                                  "Announcing the caption on the event bus failed",
-                                  "no perception event is sent for it")
+            log_repeated_failure(logger, ('perception_event',), e,
+                                 "Announcing the caption on the event bus failed",
+                                 "no perception event is sent for it")
 
     # ─── Config ───
 

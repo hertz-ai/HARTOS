@@ -3107,10 +3107,6 @@ _WATCHER_COOLDOWN_S = 5
 #: answer is 200 tokens at most.
 WATCHERS_MAX_PER_PERSON = 5
 
-#: While the matcher's model keeps failing, one summary line this often
-#: (core.failure_log_pace), after the first failure's own line.
-_WATCHER_MATCH_FAILURE_SUMMARY_S = 300
-
 #: user_id -> the camera caption event that person's watchers last read.
 _watcher_caption_read = {}
 
@@ -3304,9 +3300,10 @@ def _evaluate_audio_watchers(user_id, transcript, modality='audio', only=None):
     evaluation as before.
 
     A model that cannot be asked, or an answer that cannot be read, is
-    logged as a warning with its reason, then as one summary line every
-    _WATCHER_MATCH_FAILURE_SUMMARY_S while it keeps failing: it was a debug
-    line, so a watcher that never fired left nothing on the log (review of
+    logged as a warning with its reason and traceback, then as one summary
+    line every REPEATED_FAILURE_SUMMARY_S while it keeps failing
+    (core.failure_log_pace.log_repeated_failure): it was a debug line, so a
+    watcher that never fired left nothing on the log (review of
     2f0c28a14)."""
     import time as _time
     watchers = [w for w in _active_watchers.get(user_id, [])
@@ -3343,17 +3340,11 @@ def _evaluate_audio_watchers(user_id, transcript, modality='audio', only=None):
         from core.failure_log_pace import failure_cleared
         failure_cleared(('watcher_match', modality))
     except Exception as e:
-        from core.failure_log_pace import repeated_failure
-        more = repeated_failure(('watcher_match', modality),
-                                _WATCHER_MATCH_FAILURE_SUMMARY_S)
-        if more == 0:
-            app.logger.warning(
-                f"{modality.capitalize()} watcher eval failed, {len(watchers)} "
-                f"watcher(s) not matched: {type(e).__name__}: {e}")
-        elif more:
-            app.logger.warning(
-                f"{modality.capitalize()} watcher eval failed {more} more "
-                f"times, last with {type(e).__name__}: {e}")
+        from core.failure_log_pace import log_repeated_failure
+        log_repeated_failure(
+            app.logger, ('watcher_match', modality), e,
+            f"{modality.capitalize()} watcher eval failed",
+            f"{len(watchers)} watcher(s) not matched")
 
 
 def _push_workflow_flowchart(user_id, prompt_id, request_id=None):

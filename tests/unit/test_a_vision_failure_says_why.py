@@ -11,7 +11,7 @@ traceback and keeps its fallback:
 - the hardware tier read that picks the mode (falls back to 'full');
 - the embodied AI config read (falls back to no config).
 
-Once per caption, each now logs at the file's pace (core.failure_log_pace):
+Once per caption, each now logs at the one pace (core.failure_log_pace):
 the first failure with its traceback, then one summary line every
 REPEATED_FAILURE_SUMMARY_S while it keeps failing, until one works:
 - posting the caption row to the database;
@@ -266,13 +266,14 @@ def per_caption(request):
 
 def test_a_caption_side_step_that_keeps_failing_is_logged_once_then_summarised(
         monkeypatch, caplog, per_caption):
+    from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
     call, words, reason = per_caption
     pace = _a_fresh_failure_pace(monkeypatch)
     vs = _service()
 
     for _ in range(4):
         call(monkeypatch, vs, broken=True)
-    pace.now += vsmod.REPEATED_FAILURE_SUMMARY_S
+    pace.now += REPEATED_FAILURE_SUMMARY_S
     call(monkeypatch, vs, broken=True)
 
     logged = [r for r in _warnings(caplog) if words in r.getMessage()]
@@ -296,6 +297,23 @@ def test_after_a_caption_side_step_that_worked_the_next_failure_is_logged_in_ful
     logged = [r for r in _warnings(caplog) if words in r.getMessage()]
     assert [r.exc_info is not None for r in logged] == [True, True], (
         [r.getMessage() for r in _warnings(caplog)])
+
+
+def test_a_caption_the_world_model_cannot_record_says_its_frame_is_lost_too(
+        monkeypatch, caplog):
+    """The frame is handed off after the caption is recorded, in the same
+    step, so a failed record loses both (review of 6fc2272a9, finding 1)."""
+    _a_fresh_failure_pace(monkeypatch)
+    from integrations.agent_engine import world_model_bridge
+    monkeypatch.setattr(world_model_bridge, 'get_world_model_bridge', _broken)
+    vs = _service()
+    vs._frame_forward_executor = _Executor(broken=False)
+
+    vs._record_to_world_model('10202', 'a red ball', 'camera', b'jpeg')
+
+    assert vs._frame_forward_executor.submitted == []
+    said = [r.getMessage() for r in _warnings(caplog)]
+    assert len(said) == 1 and 'frame' in said[0], said
 
 
 def test_the_side_steps_that_work_do_their_work(monkeypatch, caplog):
