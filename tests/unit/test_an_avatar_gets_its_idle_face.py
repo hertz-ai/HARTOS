@@ -1,11 +1,13 @@
 """An avatar's idle face: 60 s of quiet breathing spoken by its portrait, by the live face's own model
 (owner 27 Nov: "60 seconds of idle video using the same no volume audio that is used in central";
 12-02: "replace the silent audio that gets sent" with "some sighs and feeble audio")."""
+import contextlib
 import importlib
 import itertools
 import json
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -948,3 +950,141 @@ def test_the_gate_registration_is_read_through_its_public_accessor(monkeypatch):
     assert foreground.yield_gate_registered() is False
     monkeypatch.setattr(foreground, '_yield_gate', lambda: False)
     assert foreground.yield_gate_registered() is True
+
+
+# An idle clip holds the face model in use while it is made (#170) --------------------------------
+
+class _Lifecycle:
+    """The lifecycle manager an idle clip reaches: its in-use hold, recorded."""
+
+    def __init__(self, events):
+        self.events = events
+
+    @contextlib.contextmanager
+    def inference_guard(self, tool, counts_as_use=True):
+        self.events.append(('held', tool, counts_as_use))
+        try:
+            yield
+        finally:
+            self.events.append(('let go', tool))
+
+
+def _lifecycle(monkeypatch, events):
+    from integrations.service_tools import model_lifecycle
+    monkeypatch.setattr(model_lifecycle, 'get_model_lifecycle_manager', lambda: _Lifecycle(events))
+
+
+def _recorded_read(monkeypatch, out, events, complete=True, sid='abcdef012345'):
+    """The sidecar of _sidecar, with each read of its stream recorded among the hold's events."""
+    _sidecar(monkeypatch, out, complete, sid)
+
+    class _Read(_Stream):
+        def iter_content(self, n):
+            events.append(('read', None))
+            yield from super().iter_content(n)
+    import requests
+    monkeypatch.setattr(requests, 'get', lambda url, **k: _Read(out, sid, complete))
+
+
+def test_an_idle_clip_holds_the_face_model_while_it_is_made(out, portrait, monkeypatch):
+    """Live 6 Dec 23:24:39 (#170): a reply had last used the face model at 23:14, so at its 600 s
+    idle timeout the sweep unloaded it in the middle of avatar 1000000065's idle clip
+    ('ChunkedEncodingError ... forcibly closed'), and the clips still waiting, a new agent's among
+    them, were not made.  A clip being made holds the lifecycle's in-use count, as a reply's face
+    does (avatarforcing_tool._hold_while_streaming), and lets it go once the clip is kept.  The hold
+    is not a use (counts_as_use=False): idle work never keeps the model loaded for itself (the
+    module's rule from review hartos-17; review of #170)."""
+    events = []
+    _lifecycle(monkeypatch, events)
+    _recorded_read(monkeypatch, out, events)
+    assert idle.make_clip(7, 4321) is not None
+    assert events == [('held', 'avatarforcing', False), ('read', None), ('let go', 'avatarforcing')]
+
+
+def test_an_unfinished_clip_lets_the_hold_go(out, portrait, monkeypatch):
+    events = []
+    _lifecycle(monkeypatch, events)
+    _recorded_read(monkeypatch, out, events, complete=False)
+    assert idle.make_clip(7, 4321) is None
+    assert events == [('held', 'avatarforcing', False), ('read', None), ('let go', 'avatarforcing')]
+
+
+def test_a_warm_session_takes_no_hold(out, portrait, monkeypatch):
+    """A warm session is not kept loaded on its account (warm_session): no hold is taken for it."""
+    events = []
+    _lifecycle(monkeypatch, events)
+    _recorded_read(monkeypatch, out, events)
+    _warm_ready(monkeypatch)
+    assert idle.warm_session(7, 4321) is True
+    assert events == [('read', None)]
+
+
+def _unreadable(*_a, **_k):
+    raise RuntimeError('the state could not be read')
+
+
+def _one_warning_with_traceback(warning, words):
+    said = [c for c in warning.call_args_list
+            if words in str(c.args[0] if c.args else '').lower()]
+    assert len(said) == 1, warning.call_args_list
+    assert said[0].kwargs.get('exc_info') is True, said[0]
+
+
+@pytest.fixture
+def warning(monkeypatch):
+    """The module logger's warning, recorded."""
+    w = Mock()
+    monkeypatch.setattr(idle.logger, 'warning', w)
+    return w
+
+
+def test_a_lifecycle_out_of_reach_makes_the_clip_without_the_hold_and_says_so(out, portrait,
+                                                                               monkeypatch, warning):
+    from integrations.service_tools import model_lifecycle
+    monkeypatch.setattr(model_lifecycle, 'get_model_lifecycle_manager', _unreadable)
+    _sidecar(monkeypatch, out)
+    assert idle.make_clip(7, 4321) is not None
+    _one_warning_with_traceback(warning, 'in-use hold')
+
+
+# An idle read that fails says why (hartos-c9's 12-06 10:38Z note; owner 07-15: no exception is
+# gulped silently).  Each fallback stays; the failure leaves one warning with its traceback. -------
+
+def test_a_turn_that_cannot_be_read_is_taken_as_served_and_says_so(warning, monkeypatch):
+    from core import foreground
+    monkeypatch.setattr(foreground, 'yield_gate_registered', _unreadable)
+    assert idle._turn_in_flight() is True
+    _one_warning_with_traceback(warning, 'turn is being served')
+
+
+def test_a_last_chat_that_cannot_be_read_is_taken_as_just_now_and_says_so(warning, monkeypatch):
+    from integrations.agent_engine import dispatch
+    monkeypatch.setattr(dispatch, 'seconds_since_user_chat', _unreadable)
+    assert idle._seconds_since_user_chat() == 0.0
+    _one_warning_with_traceback(warning, 'last chatted')
+
+
+def test_a_person_who_cannot_be_read_is_taken_as_there_and_says_so(warning, monkeypatch):
+    from integrations.agent_engine import dispatch
+    monkeypatch.setattr(dispatch, 'person_using_the_machine', _unreadable)
+    assert idle._person_at_the_machine() is True
+    _one_warning_with_traceback(warning, 'person is at the computer')
+
+
+def test_a_reply_face_that_cannot_be_read_holds_the_idle_clip_and_says_so(warning, monkeypatch):
+    monkeypatch.setattr(idle, '_turn_in_flight', lambda: False)
+    monkeypatch.setattr(idle, '_person_at_the_machine', lambda: False)
+    monkeypatch.setattr(idle, '_seconds_since_user_chat', lambda: None)
+    monkeypatch.setattr(af, 'live_face_open', _unreadable)
+    assert idle._quiet_enough() is False
+    _one_warning_with_traceback(warning, "reply's face is being made")
+
+
+def test_a_reply_face_that_cannot_be_read_skips_the_warm_and_says_so(warning, out, portrait,
+                                                                     monkeypatch):
+    monkeypatch.setattr('core.http_pool.pooled_post_once',
+                        lambda *a, **k: pytest.fail('no warm session when the face cannot be read'))
+    monkeypatch.setattr(idle, '_turn_in_flight', lambda: False)
+    monkeypatch.setattr(af, 'live_face_open', _unreadable)
+    assert idle.warm_session(7, 4321) is False
+    _one_warning_with_traceback(warning, "reply's face is open")
