@@ -529,19 +529,31 @@ def mark_user_chat_activity():
         logger.debug('user-chat marker touch failed', exc_info=True)
 
 
-def _user_chat_marker_recent() -> bool:
-    """Another process on this machine recorded a genuine user chat within
-    the cooldown window (core.foreground.marker_age_s: the youngest foreign
-    marker; a stale one or this process's own reads as no).  The writer need
-    not be alive: the chat is a fact about the person, and a backend restart
-    does not send them away.  Fail-open False, like the gate's other
-    best-effort reads."""
+def _user_chat_marker_age() -> Optional[float]:
+    """Seconds since another process on this machine recorded a genuine user
+    chat, or None when none lies within the cooldown window
+    (core.foreground.marker_age_s: the youngest foreign marker; a stale one or
+    this process's own reads as None).  The writer need not be alive: the chat
+    is a fact about the person, and a backend restart does not send them away.
+    The one read of the ``user-chat`` marker, shared by is_user_recently_active
+    and seconds_since_user_chat.  A marker that cannot be read answers None
+    (no recent chat), and the failure is logged with its traceback (owner
+    2026-07-15: no exception is gulped silently)."""
     try:
         from core.foreground import marker_age_s, USER_CHAT_MARKER
         return marker_age_s(USER_CHAT_MARKER, _USER_CHAT_COOLDOWN,
-                            require_live=False) is not None
+                            require_live=False)
     except Exception:
-        return False
+        logger.warning("Could not read when the person last chatted; "
+                       "treating it as no recent chat", exc_info=True)
+        return None
+
+
+def _user_chat_marker_recent() -> bool:
+    """Another process on this machine recorded a genuine user chat within
+    the cooldown window (_user_chat_marker_age).  Fail-open False, like the
+    gate's other best-effort reads."""
+    return _user_chat_marker_age() is not None
 
 
 # Owner policy 2026-10-12: Claude is used only where it drives revenue, and it
@@ -1023,16 +1035,11 @@ def seconds_since_user_chat() -> Optional[float]:
     else another process's ``user-chat`` marker; None when no chat lies within _USER_CHAT_COOLDOWN.
     Read-only.  For a background job that needs a quiet period shorter than the cooldown (the idle
     face clip, avatarforcing_idle.IDLE_QUIET_S) without a second activity tracker.  A marker
-    that cannot be read answers None, as before, and the failure is logged with its traceback."""
+    that cannot be read answers None, as before, and the failure is logged with its traceback
+    (_user_chat_marker_age)."""
     if _last_user_chat_at > 0.0:
         return max(0.0, _time.time() - _last_user_chat_at)
-    try:
-        from core.foreground import marker_age_s, USER_CHAT_MARKER
-        return marker_age_s(USER_CHAT_MARKER, _USER_CHAT_COOLDOWN, require_live=False)
-    except Exception:
-        logger.warning("Could not read when the person last chatted; "
-                       "treating it as no recent chat", exc_info=True)
-        return None
+    return _user_chat_marker_age()
 
 
 def is_transient_deferral(goal_id=None) -> bool:

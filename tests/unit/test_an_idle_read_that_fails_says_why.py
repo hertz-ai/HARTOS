@@ -1,16 +1,19 @@
 """An idle read that fails says why.
 
-Three readers in integrations.agent_engine.dispatch tell background work
+Four readers in integrations.agent_engine.dispatch tell background work
 whether the machine is free:
 - machine_is_idle: the one idle detector's answer.
 - gate_closed_for_the_person: the starvation override's check.
 - seconds_since_user_chat: the idle face clip's quiet-period read.
+- is_user_recently_active: the yield gate's chat read, which in a process
+  that never served a chat reads the same cross-process marker.
 
 When the read under them failed, each returned its fallback with no log
-line (named out of scope in 8e9ffcbcd).  That breaks the owner's rule
-(2026-07-15) that no exception is gulped silently.  Each fallback stays.
-The failure now leaves one warning with its traceback, and a readable
-state still logs nothing.
+line.  8e9ffcbcd named the first two out of scope; the review of eab78f934
+named the fourth.  That breaks the owner's rule (2026-07-15) that no
+exception is gulped silently.  Each fallback stays.  The failure now
+leaves one warning with its traceback, and a readable state still logs
+nothing.
 
     python -m pytest tests/unit/test_an_idle_read_that_fails_says_why.py -q
 """
@@ -126,4 +129,33 @@ def test_a_readable_chat_marker_logs_nothing(dispatch, monkeypatch, age):
     monkeypatch.setattr(foreground, 'marker_age_s', lambda *a, **k: age)
 
     assert dispatch.seconds_since_user_chat() == age
+    assert not dispatch.warning.called, dispatch.warning.call_args_list
+
+
+# 4. is_user_recently_active ---------------------------------------------------
+
+def _no_chat_or_create_in_this_process(dispatch, monkeypatch):
+    # The agent daemon's own process: it never served a chat and runs no
+    # CREATE, so only the cross-process marker can answer.
+    monkeypatch.setattr(dispatch._module, '_last_user_chat_at', 0.0)
+    monkeypatch.setattr(dispatch._module, '_active_create_sessions', 0)
+
+
+def test_a_chat_marker_that_cannot_be_read_is_no_recent_chat_and_says_why(dispatch, monkeypatch):
+    from core import foreground
+    _no_chat_or_create_in_this_process(dispatch, monkeypatch)
+    monkeypatch.setattr(foreground, 'marker_age_s', _unreadable)
+
+    assert dispatch.is_user_recently_active() is False
+    _one_warning_with_traceback(dispatch.warning, 'chatted')
+
+
+@pytest.mark.parametrize('age, active', [(None, False), (42.0, True)])
+def test_a_readable_chat_marker_answers_the_gate_and_logs_nothing(
+        dispatch, monkeypatch, age, active):
+    from core import foreground
+    _no_chat_or_create_in_this_process(dispatch, monkeypatch)
+    monkeypatch.setattr(foreground, 'marker_age_s', lambda *a, **k: age)
+
+    assert dispatch.is_user_recently_active() is active
     assert not dispatch.warning.called, dispatch.warning.call_args_list
