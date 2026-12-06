@@ -2668,11 +2668,17 @@ class LiquidUIService:
         try:
             path = os.path.join(os.path.expanduser('~'), *self._NUNBA_OWNER_FILE_PARTS)
             with open(path, encoding='utf-8') as fh:
-                uid = (json.load(fh) or {}).get('user_id')
+                record = json.load(fh)
+            # A record that is not a JSON object names nobody, like one with
+            # no user_id: the guest id stands in.
+            uid = record.get('user_id') if isinstance(record, dict) else None
             if uid:
                 return str(uid)
-        except Exception:
-            pass
+        except (OSError, ValueError) as e:
+            # Absent or unreadable (OSError) or not JSON (ValueError, which
+            # covers JSONDecodeError and UnicodeDecodeError): nobody signed in.
+            logger.debug("shell chat: no owner read from Nunba's user_data.json, "
+                         "trying its guest id: %s", e, exc_info=True)
         cached = getattr(self, '_nunba_guest_id', None)
         if cached:
             return cached
