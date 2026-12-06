@@ -2683,8 +2683,8 @@ class LiquidUIService:
             # JSON (ValueError covers JSONDecodeError and UnicodeDecodeError): a
             # signed-in owner would be served as the guest, so it is a WARNING
             # (HART OS keeps INFO and above, so a DEBUG line went unseen).
-            logger.warning("shell chat: Nunba's user_data.json could not be read, so the "
-                           "guest id stands in for the owner: %s", e, exc_info=True)
+            logger.warning("shell chat: Nunba's user_data.json could not be read, so a signed-in "
+                           "owner cannot be seen; trying Nunba's guest id: %s", e, exc_info=True)
         cached = getattr(self, '_nunba_guest_id', None)
         if cached:
             return cached
