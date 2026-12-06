@@ -843,7 +843,9 @@ def is_current_request_autonomous(request_id=None) -> bool:
     without it, autonomous goals were told they "may ask the user clarifying
     questions", asked, and stalled forever waiting for an answer that never came
     (the live 2026-06-04 :8080 capture showed a daemon goal in INTERACTIVE mode).
-    Degrades safe — any error / missing request_id returns False (interactive).
+    Degrades safe — any error / missing request_id returns False (interactive);
+    an error is logged with its traceback (owner 2026-07-15: no exception is
+    gulped silently).
     """
     try:
         from hartos.threadlocal import thread_local_data
@@ -855,6 +857,9 @@ def is_current_request_autonomous(request_id=None) -> bool:
         # (the agent stops asking clarifying questions it should ask).
         return bool(rid) and not is_genuine_user_request(rid)
     except Exception:
+        logger.warning("Could not tell whose turn this is (a person's or a "
+                       "background run's); treating it as a person's turn",
+                       exc_info=True)
         return False
 
 

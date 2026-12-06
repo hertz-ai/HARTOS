@@ -1366,13 +1366,7 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     # needs a person is retried, then handed to the owner through
     # _ask_for_help with the attempts as its reason.  Where an ask goes is
     # still is_current_request_autonomous's call.
-    _autonomous_run = bool(autonomous)
-    if not _autonomous_run:
-        try:
-            from integrations.agent_engine.dispatch import is_current_request_autonomous
-            _autonomous_run = is_current_request_autonomous()
-        except Exception:
-            _autonomous_run = False
+    _autonomous_run = bool(autonomous) or not _a_persons_turn()
     assistant = instantiate_assistant_agent(
         list_of_persona, user_prompt, personality=_agent_personality,
         resonance_profile=_resonance_profile, autonomous=_autonomous_run)
@@ -4747,12 +4741,15 @@ def _a_persons_turn() -> bool:
     """Whether the turn in flight is a person's (someone can answer the
     step's question): not a daemon or flywheel dispatch, by the one request
     discriminator (dispatch.is_current_request_autonomous).  An unreadable
-    request kind degrades to the person's side, the interactive one.  Read
-    by _should_block_on_user_input."""
+    request kind degrades to the person's side, the interactive one, and
+    the log says why.  Read by _should_block_on_user_input and by
+    create_agents for the assistant's prompt."""
     try:
         from integrations.agent_engine.dispatch import is_current_request_autonomous
         return not is_current_request_autonomous()
     except Exception:
+        tool_logger.warning("Could not tell whose turn this is; treating it "
+                            "as a person's turn (interactive)", exc_info=True)
         return True
 
 
