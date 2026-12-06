@@ -1565,7 +1565,7 @@ class TestAFailingAskIsSummarised:
         caplog.set_level(logging.WARNING, logger=vsmod.logger.name)
 
         def five_minutes_pass():
-            pace.now += vsmod.CAMERA_ASK_FAILURE_SUMMARY_S
+            pace.now += vsmod.REPEATED_FAILURE_SUMMARY_S
 
         page = _Page([USER, 'video_start'] + [_jpeg() for _ in range(7)],
                      between={8: five_minutes_pass})

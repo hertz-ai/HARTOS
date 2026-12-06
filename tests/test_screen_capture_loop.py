@@ -102,7 +102,7 @@ def test_raising_consent_check_survives_to_next_tick():
 # ── A failing tick is on the log (owner 2026-07-15: no exception is gulped
 # silently).  The loop ticks every 10 s, so like the camera ask it logs the
 # first failure with its traceback, then one summary line every
-# SCREEN_CAPTURE_FAILURE_SUMMARY_S (core.failure_log_pace).
+# REPEATED_FAILURE_SUMMARY_S (core.failure_log_pace).
 
 
 def _capture_lines(caplog):
@@ -120,7 +120,7 @@ def test_a_failing_tick_is_logged_in_full_once_then_summarised(monkeypatch, capl
     def consent_ok():
         calls['n'] += 1
         if calls['n'] == 5:    # five minutes after the first failure
-            pace.now += vsmod.SCREEN_CAPTURE_FAILURE_SUMMARY_S
+            pace.now += vsmod.REPEATED_FAILURE_SUMMARY_S
         raise RuntimeError('consent table locked')
 
     puts = []

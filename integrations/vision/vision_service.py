@@ -37,14 +37,11 @@ logger = logging.getLogger('hevolve_vision')
 _LIVE = weakref.WeakSet()
 _LIVE_LOCK = threading.Lock()
 
-#: While core.agent_tools.camera_wanted keeps failing for a person, one
-#: summary line is logged this often (core.failure_log_pace), after the
-#: traceback of the first failure.
-CAMERA_ASK_FAILURE_SUMMARY_S = 300.0
-
-#: While the screen capture loop's ticks keep failing, the same pace: one
-#: summary line this often, after the traceback of the first failure.
-SCREEN_CAPTURE_FAILURE_SUMMARY_S = CAMERA_ASK_FAILURE_SUMMARY_S
+#: While one of this file's repeating steps keeps failing (the camera ask for
+#: a person, a screen capture tick, a caption's side steps), one summary line
+#: is logged this often, after the traceback of the first failure
+#: (_log_repeated_failure).
+REPEATED_FAILURE_SUMMARY_S = 300.0
 
 #: A page socket asks core.agent_tools.camera_wanted at most this often: the
 #: answer is needed on every camera frame (up to 5 a second), and a need that
@@ -115,6 +112,27 @@ def restore_feed_answers() -> None:
                         feed, 'No' if said_no else 'open')
 
 
+def _log_repeated_failure(key, error: Exception, failed: str, instead: str) -> None:
+    """Log one failure of a step that repeats (a check every few seconds, a
+    side step of every caption), from inside its except block: the first
+    failure with its traceback, then one summary line every
+    REPEATED_FAILURE_SUMMARY_S saying how many more there were, while it
+    keeps failing (core.failure_log_pace).  The caller calls
+    failure_cleared(key) when the step works, so its next failure is logged
+    in full again.  ``failed`` names what failed ("Screen capture failed"),
+    ``instead`` what happens instead ("the tick is skipped").
+
+    Why a helper, not the pace written inline: the camera ask and the screen
+    tick each wrote this three-way branch out, and the caption's four side
+    steps would have made six copies of one rule."""
+    more = repeated_failure(key, REPEATED_FAILURE_SUMMARY_S)
+    if more == 0:
+        logger.warning(f"{failed}; {instead}", exc_info=True)
+    elif more:
+        logger.warning(f"{failed} {more} more times, last with "
+                       f"{type(error).__name__}: {error}; {instead}")
+
+
 def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
     """Feed the local desktop's screen into the frame store (#701).
 
@@ -136,8 +154,8 @@ def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
 
     Failure semantics: any raising callback abandons the tick; the
     next tick starts clean.  The first failure is logged with its
-    traceback, then one summary line every SCREEN_CAPTURE_FAILURE_SUMMARY_S
-    while ticks keep failing (core.failure_log_pace); a tick that completes
+    traceback, then one summary line every REPEATED_FAILURE_SUMMARY_S
+    while ticks keep failing (_log_repeated_failure); a tick that completes
     makes the next failure a first one again.
     """
     while not stop():
@@ -148,15 +166,8 @@ def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
                     put(frame)
             failure_cleared(('screen_capture',))
         except Exception as e:
-            more = repeated_failure(('screen_capture',),
-                                    SCREEN_CAPTURE_FAILURE_SUMMARY_S)
-            if more == 0:
-                logger.warning("Screen capture tick failed; skipped, the "
-                               "next tick tries again", exc_info=True)
-            elif more:
-                logger.warning(f"Screen capture failed {more} more times, "
-                               f"last with {type(e).__name__}: {e}; each "
-                               f"tick skipped")
+            _log_repeated_failure(('screen_capture',), e, "Screen capture failed",
+                                  "the tick is skipped and the next one tries again")
         sleep()
 
 
@@ -352,7 +363,9 @@ class VisionService:
                 'vlm', model_name_for_catalog, device=device,
             )
         except Exception:
-            pass
+            logger.warning("The model catalog could not be told that the vision "
+                           "model loaded; vision runs without the catalog "
+                           "knowing", exc_info=True)
 
     def _start_screen_capture(self, interval: Optional[float] = None):
         """#701: the desktop's own screen is the missing producer for
@@ -448,6 +461,8 @@ class VisionService:
             else:
                 return 'full'
         except Exception:
+            logger.warning("The hardware tier could not be read; vision starts "
+                           "in full mode", exc_info=True)
             return 'full'
 
     def _cleanup_subprocess(self):
@@ -483,7 +498,9 @@ class VisionService:
             from integrations.service_tools.model_orchestrator import get_orchestrator
             get_orchestrator().notify_unloaded('vlm', 'MiniCPM-V-2')
         except Exception:
-            pass
+            logger.warning("The model catalog could not be told that the vision "
+                           "model stopped; the catalog is not updated",
+                           exc_info=True)
         logger.info(
             f"VisionService stopped (described={self._frames_described}, "
             f"skipped={self._frames_skipped})"
@@ -930,21 +947,13 @@ class VisionService:
                     # rule: raised out of here, it ended the page's socket
                     # with no word (review of 1fef56008).  The traceback is
                     # logged at the first failure, then one summary line
-                    # every CAMERA_ASK_FAILURE_SUMMARY_S for the person,
+                    # every REPEATED_FAILURE_SUMMARY_S for the person,
                     # until an ask succeeds: one line at each failed ask was
                     # still about 1,800 lines an hour per socket (review of
                     # 2f0c28a14).
-                    more = repeated_failure(('camera_wanted', user_id),
-                                            CAMERA_ASK_FAILURE_SUMMARY_S)
-                    if more == 0:
-                        logger.exception(
-                            f"camera_wanted failed for user {user_id}; the "
-                            f"camera is kept as wanted")
-                    elif more:
-                        logger.warning(
-                            f"camera_wanted failed {more} more times for user "
-                            f"{user_id}, last with {type(e).__name__}: {e}; "
-                            f"the camera is kept as wanted")
+                    _log_repeated_failure(
+                        ('camera_wanted', user_id), e, "camera_wanted failed",
+                        f"the camera of user {user_id} is kept as wanted")
                     wanted = True
                 asked_at = now
             return not wanted
@@ -1193,8 +1202,11 @@ class VisionService:
             pooled_post(
                 f'{self._callback_url}/create_action', json=row, timeout=5,
             )
-        except requests.RequestException:
-            pass
+            failure_cleared(('caption_post',))
+        except requests.RequestException as e:
+            _log_repeated_failure(('caption_post',), e,
+                                  "Posting the caption row to the database failed",
+                                  "the row is not saved")
 
     @staticmethod
     def _caption_source(channel: str, sent_by: Optional[str]) -> str:
@@ -1242,19 +1254,26 @@ class VisionService:
                     user_id, frame_bytes, channel,
                     1.0 if channel == 'camera' else 0.0,
                 )
-        except Exception:
-            pass
+            failure_cleared(('world_model_record',))
+        except Exception as e:
+            _log_repeated_failure(('world_model_record',), e,
+                                  "Recording the caption with the world model failed",
+                                  "the caption is not recorded")
 
     def _flush_executor_submit(self, fn, *args):
-        """Submit work to a background thread (reuse VisionService's thread pool)."""
+        """Submit work to a background thread (reuse VisionService's thread pool).
+        Its one caller hands the world model a frame (_record_to_world_model)."""
         try:
             import concurrent.futures
             if not hasattr(self, '_frame_forward_executor'):
                 self._frame_forward_executor = concurrent.futures.ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix='frame_fwd')
             self._frame_forward_executor.submit(fn, *args)
-        except Exception:
-            pass
+            failure_cleared(('frame_forward',))
+        except Exception as e:
+            _log_repeated_failure(('frame_forward',), e,
+                                  "Handing the frame to the world model failed",
+                                  "the frame is not sent")
 
     # ─── Temporal Perception ───
 
@@ -1300,28 +1319,27 @@ class VisionService:
                 'user_id': user_id, 'channel': channel,
                 'content': description, 'timestamp': time.time(),
             })
-        except Exception:
-            pass
+            failure_cleared(('perception_event',))
+        except Exception as e:
+            _log_repeated_failure(('perception_event',), e,
+                                  "Announcing the caption on the event bus failed",
+                                  "no perception event is sent for it")
 
     # ─── Config ───
 
     def _load_config(self, config_path: Optional[str]) -> Dict:
-        """Load embodied AI config if available."""
-        if config_path and os.path.isfile(config_path):
-            try:
-                with open(config_path) as f:
-                    return json.load(f)
-            except Exception:
-                pass
-
+        """Load embodied AI config if available: the given file, else
+        ~/.hevolve/embodied_ai_config.json, else none.  A file that is there
+        but cannot be read is logged and the next one is tried."""
         default = os.path.join(
             os.path.expanduser('~'), '.hevolve', 'embodied_ai_config.json'
         )
-        if os.path.isfile(default):
-            try:
-                with open(default) as f:
-                    return json.load(f)
-            except Exception:
-                pass
-
+        for path in (config_path, default):
+            if path and os.path.isfile(path):
+                try:
+                    with open(path) as f:
+                        return json.load(f)
+                except Exception:
+                    logger.warning(f"The embodied AI config {path} could not be "
+                                   f"read; it is ignored", exc_info=True)
         return {}
