@@ -23,6 +23,7 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 import requests
+from core.failure_log_pace import failure_cleared, repeated_failure
 from core.http_pool import pooled_get, pooled_post
 
 from .frame_store import FrameStore, compute_frame_difference, decode_jpeg
@@ -40,6 +41,10 @@ _LIVE_LOCK = threading.Lock()
 #: summary line is logged this often (core.failure_log_pace), after the
 #: traceback of the first failure.
 CAMERA_ASK_FAILURE_SUMMARY_S = 300.0
+
+#: While the screen capture loop's ticks keep failing, the same pace: one
+#: summary line this often, after the traceback of the first failure.
+SCREEN_CAPTURE_FAILURE_SUMMARY_S = CAMERA_ASK_FAILURE_SUMMARY_S
 
 #: A page socket asks core.agent_tools.camera_wanted at most this often: the
 #: answer is needed on every camera frame (up to 5 a second), and a need that
@@ -130,7 +135,10 @@ def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
     testable shape as the supervisor's poller loops.
 
     Failure semantics: any raising callback abandons the tick; the
-    next tick starts clean.
+    next tick starts clean.  The first failure is logged with its
+    traceback, then one summary line every SCREEN_CAPTURE_FAILURE_SUMMARY_S
+    while ticks keep failing (core.failure_log_pace); a tick that completes
+    makes the next failure a first one again.
     """
     while not stop():
         try:
@@ -138,8 +146,17 @@ def run_screen_capture_loop(consent_ok, grab, put, yielding, sleep, stop):
                 frame = grab()
                 if frame:
                     put(frame)
-        except Exception:
-            pass
+            failure_cleared(('screen_capture',))
+        except Exception as e:
+            more = repeated_failure(('screen_capture',),
+                                    SCREEN_CAPTURE_FAILURE_SUMMARY_S)
+            if more == 0:
+                logger.warning("Screen capture tick failed; skipped, the "
+                               "next tick tries again", exc_info=True)
+            elif more:
+                logger.warning(f"Screen capture failed {more} more times, "
+                               f"last with {type(e).__name__}: {e}; each "
+                               f"tick skipped")
         sleep()
 
 
@@ -905,7 +922,6 @@ class VisionService:
             now = time.monotonic()
             if asked_at is None or now - asked_at >= CAMERA_WANTED_RECHECK_S:
                 from core.agent_tools import camera_wanted
-                from core.failure_log_pace import failure_cleared, repeated_failure
                 try:
                     wanted = camera_wanted(user_id)
                     failure_cleared(('camera_wanted', user_id))
