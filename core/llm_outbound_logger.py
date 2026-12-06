@@ -917,7 +917,10 @@ def _not_a_completion(response, status) -> Optional[str]:
             said = said[:_RESP_ERROR_CAP] + '...[cut]'
         return said
     except Exception:
-        # A hook that cannot read the reply returns it as it came.
+        # A hook that cannot read the reply returns it as it came.  Every
+        # expected miss returned above, so this one is unexpected: say why.
+        logger.warning("a 2xx reply could not be read for its completion; "
+                       "it goes on as it came", exc_info=True)
         return None
 
 
