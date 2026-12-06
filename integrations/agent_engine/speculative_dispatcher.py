@@ -1161,7 +1161,7 @@ class SpeculativeDispatcher:
         # Same constant is imported by Nunba's _fallback_chat in
         # routes/hartos_backend_adapter.py so the two paths can never
         # drift on brand wording.
-        from core.constants import NUNBA_BRAND_IDENTITY
+        from core.constants import NUNBA_BRAND_IDENTITY, SUPPORTED_LANG_DICT
         persona_block = f"{NUNBA_BRAND_IDENTITY}\n\n"
         if agent_persona:
             # Cap the persona at ~800 chars so a long system prompt doesn't
@@ -1175,11 +1175,7 @@ class SpeculativeDispatcher:
             )
         lang_block = ''
         if preferred_lang and not preferred_lang.startswith('en'):
-            try:
-                from core.constants import SUPPORTED_LANG_DICT
-                lang_name = SUPPORTED_LANG_DICT.get(preferred_lang[:2], preferred_lang)
-            except ImportError:
-                lang_name = preferred_lang
+            lang_name = SUPPORTED_LANG_DICT.get(preferred_lang[:2], preferred_lang)
             # Same language + tone prompt the 4B path uses (with examples, code-mixing rules)
             _tone = ''
             try:

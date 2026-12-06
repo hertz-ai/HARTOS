@@ -1336,8 +1336,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     try:
         from core.resonance_profile import get_or_create_profile
         _resonance_profile = get_or_create_profile(str(user_id))
-    except ImportError:
-        pass
     except Exception as e:
         tool_logger.debug(f"Resonance profile loading skipped: {e}")
 

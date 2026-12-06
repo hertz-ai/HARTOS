@@ -13,11 +13,15 @@ swallowed a failure with no trace:
 - the chat turn's agent settings and its learning hook
   (hart_intelligence_entry.get_ans).
 
+Its review (rv_4bf1) found one more in REUSE, the StatusVerifier's date line,
+and CREATE's copy of the resonance catch (create_recipe.create_agents), which
+still passed over a missing module.
+
 Each case breaks one part and checks that the turn is still built without it
 and that a warning carrying the traceback says why.  The resonance profile is
-optional tuning: its absence logs at debug, as CREATE does.
+optional tuning: its absence logs at debug, in CREATE and REUSE alike.
 
-Real: the three builders.  Faked: the part that fails; for get_ans also the
+Real: the four builders.  Faked: the part that fails; for get_ans also the
 memory, tools, LLM and agent construction, and the agent run, which stops the
 turn.
 
@@ -65,7 +69,7 @@ def test_a_draft_whose_tone_line_cannot_be_built_goes_on_and_says_why(
                         Mock(side_effect=RuntimeError('tone table unreadable')))
     with caplog.at_level(logging.WARNING):
         prompt = dispatcher._build_draft_classifier_prompt('vanakkam', preferred_lang='ta')
-    assert 'respond as quickly as possible in' in prompt
+    assert 'respond as quickly as possible in Tamil.' in prompt
     _warned_with_traceback(caplog.records, 'tone line could not be built')
 
 
@@ -115,6 +119,26 @@ def test_a_reuse_turn_without_the_resonance_module_keeps_the_personality_and_say
     assert 'You are Coach, an assistant who embodies these cultural traditions:' in msg, msg[:600]
     assert len(kept) == KEPT['executor_only']
     assert _warning_calls(debug, 'Resonance profile loading skipped'), debug.call_args_list[-10:]
+
+
+def test_a_reuse_turn_whose_verifier_date_line_cannot_be_added_goes_on_and_says_why(
+        reuse_turn, monkeypatch, caplog):
+    import autogen
+    real = autogen.ConversableAgent.update_system_message
+
+    def refuse_the_date_line(self, system_message):
+        # Only the date line: the verifier's judge view is written the same
+        # way a few lines later, and is not this test's part.
+        if self.name == 'StatusVerifier' and system_message.startswith('CURRENT DATE:'):
+            raise RuntimeError('verifier message unwritable')
+        return real(self, system_message)
+    monkeypatch.setattr(autogen.ConversableAgent, 'update_system_message',
+                        refuse_the_date_line)
+    with caplog.at_level(logging.WARNING):
+        msg, kept = reuse_turn('executor_only')
+    assert SELF_LINE in msg, msg[:400]
+    assert len(kept) == KEPT['executor_only']
+    _warned_with_traceback(caplog.records, "verifier's date line could not be added")
 
 
 # 3. The chat turn (get_ans) -------------------------------------------------
@@ -182,3 +206,25 @@ def test_a_chat_turn_whose_learning_hook_cannot_be_made_runs_without_it_and_says
     said = _warning_calls(warning, 'learning hook could not be made')
     assert said, warning.call_args_list
     assert said[0].kwargs.get('exc_info') is True
+
+
+# 4. CREATE ------------------------------------------------------------------
+
+def test_a_create_turn_without_the_resonance_module_builds_its_agents_and_says_so(
+        create_env, monkeypatch):
+    """CREATE caught ImportError around the person's resonance profile with a
+    bare pass ahead of its debug line (rv_4bf1 N1); now both reach it."""
+    from hartos.helper import Action
+    from tests.unit.test_create_loop_end_to_end import ACTIONS, PROMPT_ID, UP, USER_ID
+    cr = create_env.cr
+    # The flow's actions, as recipe() hands them to create_agents.
+    cr.user_tasks[UP] = Action(list(ACTIONS))
+    monkeypatch.setitem(sys.modules, 'core.resonance_profile', None)
+    # 'agent_logger' does not propagate once the CREATE module is imported.
+    debug = Mock()
+    monkeypatch.setattr(cr.tool_logger, 'debug', debug)
+    with create_env.app.app_context():
+        out = cr.create_agents(USER_ID, 'Summarise three sources on local AI costs',
+                               PROMPT_ID)
+    assert out[6]['assistant'] is not None
+    assert _warning_calls(debug, 'Resonance profile loading skipped'), debug.call_args_list[-10:]

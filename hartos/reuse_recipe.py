@@ -2812,7 +2812,10 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
     try:
         verify.update_system_message(_date_ctx + "\n\n" + verify.system_message)
     except Exception:
-        pass
+        # Never silent (rv_4bf1): the verifier judges without the date line.
+        current_app.logger.warning(f"[REUSE] {user_prompt}: the verifier's date line "
+                                   "could not be added; it judges this turn without "
+                                   "today's date", exc_info=True)
 
     chat_instructor = autogen.UserProxyAgent(
         name="ChatInstructor",
