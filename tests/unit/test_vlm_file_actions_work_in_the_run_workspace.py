@@ -190,12 +190,16 @@ _HIE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 
 def _lifted_shell_handler(calls):
     """hart_intelligence_entry._handle_shell_command_tool as written (that
-    module does not import on this box), with the REAL thread-local store
-    and run_bounded replaced by a recorder of its argv and keywords."""
+    module does not import on this box), with the gated path it runs the
+    command on (_run_shell_command, where abffee892 moved the body), the
+    REAL thread-local store and run_bounded replaced by a recorder of its
+    argv and keywords.  The audit line (_record_shell_command) is its own
+    subject and is a no-op here; the constants are core.constants' own."""
+    from core.constants import CODE_EXECUTION_REPLY_PREFIX, SHELL_COMMAND_OUTPUT_CHARS
     from core.subprocess_safe import BoundedResult
     tree = ast.parse(open(_HIE, encoding='utf-8').read())
-    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
-                and n.name == '_handle_shell_command_tool')
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+             and n.name in ('_handle_shell_command_tool', '_run_shell_command')]
 
     def _run(argv, timeout=None, **kw):
         calls.append((list(argv), kw))
@@ -203,9 +207,12 @@ def _lifted_shell_handler(calls):
 
     ns = {'sys': sys, 'os': os, 'logging': logging, 'json': json,
           'SHELL_COMMAND_TIMEOUT_S': 30, 'thread_local_data': thread_local_data,
+          'SHELL_COMMAND_OUTPUT_CHARS': SHELL_COMMAND_OUTPUT_CHARS,
+          'CODE_EXECUTION_REPLY_PREFIX': CODE_EXECUTION_REPLY_PREFIX,
+          '_record_shell_command': lambda command, reply: None,
           'app': MagicMock(), 'logger': MagicMock(), 'current_app': MagicMock(),
           'run_bounded': _run}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), _HIE, 'exec'), ns)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), _HIE, 'exec'), ns)
     return ns['_handle_shell_command_tool']
 
 
