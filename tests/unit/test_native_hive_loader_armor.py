@@ -80,6 +80,39 @@ def test_install_uses_raw_key_loader_not_passphrase_install(monkeypatch, tmp_pat
     assert nhl._armor_finder == ('FINDER', str(mods))
 
 
+def test_a_raw_key_that_starts_or_ends_with_a_whitespace_byte_is_used_whole(
+        monkeypatch, tmp_path):
+    """Build #32 (12-06): the producer's random _key.bin began with 0x0d.  The
+    loader stripped the raw bytes to 31, found no usable key, and every armored
+    import failed "Decryption failed" (6 of 6 loads that day), so HevolveAI's
+    RealityDiscriminator never loaded.  Any byte can open or close a random
+    key; only a hex key file has a line ending to strip."""
+    _reset()
+    mods = tmp_path / 'modules'
+    (mods / 'hevolveai').mkdir(parents=True)
+    (mods / 'hevolveai' / '__init__.enc').write_bytes(b'\x00')
+    key = b'\r' + b'K' * 30 + b' '
+    keyf = tmp_path / '_key.bin'
+    keyf.write_bytes(key)
+    monkeypatch.setenv('HEVOLVE_ARMORED_DIR', str(mods))
+    monkeypatch.setenv('HEVOLVE_ARMOR_KEY_FILE', str(keyf))
+    monkeypatch.delenv('HEVOLVE_ARMOR_PASSPHRASE', raising=False)
+    install_calls, uninstall_calls = [], []
+    _fake_hevolvearmor(monkeypatch, install_calls, uninstall_calls)
+
+    ok, msg = nhl._try_install_hevolvearmor()
+    assert ok, msg
+    assert [k for _d, k, _n in install_calls] == [key]
+
+    # A hex key file keeps working, its line ending stripped.
+    _reset()
+    install_calls.clear()
+    keyf.write_bytes(key.hex().encode('ascii') + b'\r\n')
+    ok, msg = nhl._try_install_hevolvearmor()
+    assert ok, msg
+    assert [k for _d, k, _n in install_calls] == [key]
+
+
 def test_uninstall_armor_removes_hook(monkeypatch):
     """The fallback safety net drops the installed finder so a bad .enc can't
     wedge imports onto the broken hook."""
