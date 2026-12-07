@@ -130,18 +130,28 @@ def _safe_filename(fname: str) -> bool:
 
 
 def _load_push_cache() -> dict:
-    """Read the per-prompt last-pushed-checksum cache.  Returns {}
-    on missing/corrupt - cache is purely an optimization."""
+    """Read the per-prompt push cache: each agent's last pushed checksum
+    and, since #346, the id central knows it by (recorded_central_ids, which
+    the agent lists read to show each agent once).  Returns {} on missing or
+    corrupt.  No cache yet is expected (DEBUG); one that cannot be read
+    loses every recorded central id, so those agents show twice, and is a
+    WARNING (rv_346 F3)."""
     try:
         with open(_PUSH_CACHE_FILE, 'r', encoding='utf-8') as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except FileNotFoundError:
+        logger.debug('recipe_sync: no push cache yet at %s', _PUSH_CACHE_FILE)
+        return {}
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning('recipe_sync: push cache %s not read: %s', _PUSH_CACHE_FILE, e)
         return {}
 
 
 def _store_push_cache(cache: dict) -> None:
-    """Write the cache atomically (temp + os.replace).  Best-effort -
-    a write failure just means the next push won't be skipped."""
+    """Write the cache atomically (temp + os.replace).  A write that fails
+    loses the next push's skip and the central id just recorded (the agent
+    lists show that agent twice until it is pushed again), so it is a
+    WARNING (rv_346 F3)."""
     try:
         os.makedirs(os.path.dirname(_PUSH_CACHE_FILE), exist_ok=True)
         tmp = _PUSH_CACHE_FILE + '.tmp'
@@ -149,7 +159,7 @@ def _store_push_cache(cache: dict) -> None:
             json.dump(cache, f)
         os.replace(tmp, _PUSH_CACHE_FILE)
     except (IOError, OSError) as e:
-        logger.debug(f'recipe_sync: push-cache write failed: {e}')
+        logger.warning(f'recipe_sync: push-cache write failed: {e}')
 
 
 def belongs_to_prompt(fname: str, prompt_id) -> bool:
