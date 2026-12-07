@@ -153,7 +153,10 @@ def test_a_store_that_cannot_be_read_is_left_alone(stores, caplog):
         user_lang.set_preferred_lang('ta', user_id='u1', prompt_id='p1')
     with open(store, 'rb') as f:
         assert f.read() == b'\x00 half-written, not a store'
-    assert [r for r in caplog.records if r.levelno >= logging.WARNING]
+    # The store's own writer says it (cache_loaders.set_agent_data_key), not any warning
+    # from elsewhere in the switch (review of #348, N1).
+    assert [r for r in caplog.records
+            if r.levelno >= logging.WARNING and r.name == cache_loaders.logger.name]
 
 
 def test_every_supported_language_saved_for_the_person_is_read(stores):
@@ -176,7 +179,9 @@ _ENTRY = os.path.join(os.path.dirname(__file__), '..', '..', 'hart_intelligence_
 # A system agent (is_system_agent, a persona such as 'Spider-Man'): /chat keeps its id in
 # _system_agent_pid and sets prompt_id to None, so its turns reach the draft.  An agent with
 # recipes (the speech agent 95568353503) keeps its prompt_id and never reaches the draft
-# switch; its person's language is what the agent saved, which the read below takes first.
+# switch.  /chat's read below takes its person's saved language first, but that agent's
+# turns run REUSE, which takes no language from /chat (review of #348, N2; owner
+# question O2).
 SYSTEM_AGENT = '1794540972299'
 
 
