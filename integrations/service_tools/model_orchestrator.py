@@ -1064,6 +1064,13 @@ class ModelOrchestrator:
                 # 5ecf725e8).  A row that names none keeps the default.
                 # A (re)start is not recovery: the crash record stays (review rv_58b).
                 carry_crash_state(_was, mlm._models[offload_name])
+                # Nor does it end a use: the in-use mark (inference_guard) stays,
+                # and one taken before the model was tracked is applied.
+                mlm._models[offload_name].active_inference_count = (
+                    (_was.active_inference_count if _was is not None else 0)
+                    + int(_staged.pop('active_inference_count', 0) or 0))
+                if not _staged:
+                    mlm._persisted_hints.pop(offload_name, None)
                 _idle_s = getattr(entry, 'idle_timeout_s', None)
                 if _idle_s is not None:
                     mlm._models[offload_name].idle_timeout_s = float(_idle_s)

@@ -682,6 +682,10 @@ class ModelLifecycleManager:
                 ram_gb=ram_gb,
             )
             carry_crash_state(previous, state)
+            # A (re)start does not end a use: the mark (inference_guard) stays
+            # until its holder leaves, as an open mic's does when it closes.
+            if previous is not None:
+                state.active_inference_count = previous.active_inference_count
             # Apply persisted-from-previous-boot hints so warm-start
             # preference survives restart.  This is the J211 fix for
             # the cold-load penalty after Nunba is killed + relaunched.
@@ -709,6 +713,11 @@ class ModelLifecycleManager:
                     if 'pressure_evict_only' in hint:
                         state.pressure_evict_only = bool(
                             hint['pressure_evict_only'])
+                    # A mark taken before the model was tracked
+                    # (inference_guard): an open mic that holds Whisper
+                    # from boot, before its worker's first start.
+                    state.active_inference_count += int(
+                        hint.get('active_inference_count', 0) or 0)
                 except Exception:
                     logger.exception("_on_tool_started: swallowed Exception")
             self._models[tool_name] = state
@@ -731,7 +740,8 @@ class ModelLifecycleManager:
                 state.priority = ModelPriority.IDLE
                 state.vram_gb = 0.0
                 state.ram_gb = 0.0
-                state.active_inference_count = 0
+                # The in-use mark stays: its holder releases it in its own
+                # finally (an open mic, when it closes), not the tool's stop.
 
         # Persist the release — even if we crash immediately after,
         # the next boot has a fresh snapshot of which models were in use.
@@ -860,7 +870,13 @@ class ModelLifecycleManager:
         ``counts_as_use`` False holds the model without stamping it used: work a model does for
         itself (avatarforcing_idle's idle clip) is never evicted from under it while it runs, and
         leaves the idle timer where the last real use put it, so that work never keeps the model
-        loaded on its own account (review of #170, 2026-12-07)."""
+        loaded on its own account (review of #170, 2026-12-07).
+
+        A model not tracked yet still counts: the mark is staged in its hint, as
+        set_pressure_evict_only stages a pin, and the record built for it later takes
+        it (_on_tool_started; the orchestrator's _register_lifecycle).  The desktop mic
+        opens at boot, before the STT worker's first start, and holds Whisper for as
+        long as it is open (owner 12-07).  A staged mark is never written to disk."""
         with self._lock:
             state = self._models.get(tool_name)
             if state:
@@ -869,6 +885,10 @@ class ModelLifecycleManager:
                     state.last_access_time = time.time()
                     state.access_count += 1
                     state.access_count_session += 1
+            else:
+                staged = self._persisted_hints.setdefault(tool_name, {})
+                staged['active_inference_count'] = int(
+                    staged.get('active_inference_count', 0) or 0) + 1
         try:
             yield
         finally:
@@ -877,6 +897,14 @@ class ModelLifecycleManager:
                 if state:
                     state.active_inference_count = max(
                         0, state.active_inference_count - 1)
+                else:
+                    staged = self._persisted_hints.get(tool_name)
+                    if staged is not None:
+                        left = int(staged.pop('active_inference_count', 0) or 0) - 1
+                        if left > 0:
+                            staged['active_inference_count'] = left
+                        elif not staged:
+                            self._persisted_hints.pop(tool_name, None)
 
     def notify_access(self, tool_name: str, proves_health: bool = True):
         """Lightweight access notification. Updates timestamps + counters.
@@ -1697,7 +1725,8 @@ class ModelLifecycleManager:
             state.last_exit_code = exit_code
             state.vram_gb = 0.0
             state.ram_gb = 0.0
-            state.active_inference_count = 0
+            # The in-use mark stays: its holder (an open mic) still uses the
+            # model, and the restart below serves it; the holder releases it.
 
             # Exponential backoff: 5s, 10s, 20s, 40s... capped at 300s
             state.restart_backoff_s = min(
@@ -3062,13 +3091,19 @@ class ModelLifecycleManager:
         voice the VRAM-pressure phase had let go was kept under that
         pressure by its worker's timer.
 
+        A model in use (inference_guard held: an open mic holds Whisper) is kept
+        whatever the pressure, as every eviction path skips it; a mark taken before
+        the model was tracked counts too.  The STT worker's timer stopped Whisper
+        under an open, quiet mic (12-07 16:24:59), and the next words were decoded
+        on the CPU.
+
         For a loader that stops its own idle model (gpu_worker.ToolWorker's
         idle timer); the passive sweep here reads the same rule.
         """
         with self._lock:
             state = self._models.get(model_name)
             if state is not None:
-                if state.pinned:
+                if state.pinned or state.active_inference_count > 0:
                     return True
                 if not _kept_through_idle(state):
                     return False
@@ -3078,6 +3113,8 @@ class ModelLifecycleManager:
                     on_gpu = on_cpu = True
             else:
                 staged = self._persisted_hints.get(model_name) or {}
+                if staged.get('active_inference_count'):
+                    return True
                 if not staged.get('pressure_evict_only'):
                     return False
                 on_gpu = on_cpu = True

@@ -3851,6 +3851,28 @@ async def _stt_stream_handler(websocket):
         hearing_record = None
         logger.warning("STT stream: no hearing record for this stream", exc_info=True)
 
+    # A stream nobody releases (a call, a continuous mic) holds Whisper in use
+    # for as long as it is open (owner 12-07: "I want a robust Speech to text").
+    # The STT worker's idle timer asks holds() (ToolWorker._held_by_its_pin), and
+    # every eviction path skips a model in use.  On 12-07 at 16:24:59 the timer
+    # stopped Whisper under an open, quiet mic, and the next words were decoded on
+    # the CPU.  Push-to-talk holds nothing: its worker's timer runs as before.
+    mic_hold = None
+
+    def _hold_whisper():
+        nonlocal mic_hold
+        if mic_hold is not None:
+            return
+        try:
+            from .model_lifecycle import get_model_lifecycle_manager
+            hold = get_model_lifecycle_manager().inference_guard(
+                _stt_tool._lifecycle_name(), counts_as_use=False)
+            hold.__enter__()
+            mic_hold = hold
+        except Exception:
+            logger.warning("STT stream: Whisper is not held for this open mic",
+                           exc_info=True)
+
     def _words_shown(utterance):
         shown['words_for'] = utterance
 
@@ -3949,6 +3971,8 @@ async def _stt_stream_handler(websocket):
 
     logger.info("STT stream opened (%s)", 'call' if call_id else 'mic')
     try:
+        if call_id:
+            _hold_whisper()
         async for message in websocket:
             # Control messages (JSON)
             if isinstance(message, str):
@@ -3979,6 +4003,7 @@ async def _stt_stream_handler(websocket):
                             stt_lang = _cfg_lang
                         if ctrl.get('continuous') is True:
                             continuous = True
+                            _hold_whisper()
                         if ctrl.get('clip') is True:
                             clip = True
                         # Which mic the page opened, as it says (#336): the
@@ -4147,6 +4172,10 @@ async def _stt_stream_handler(websocket):
     except Exception as e:
         ended_by = e
     finally:
+        # Released before any await, so a cancelled stream cannot leave it held.
+        if mic_hold is not None:
+            mic_hold.__exit__(None, None, None)
+            mic_hold = None
         pending = [t for t in (interim_task, final_task) if t is not None]
         if pending:
             try:
