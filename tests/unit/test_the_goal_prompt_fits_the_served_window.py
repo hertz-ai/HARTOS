@@ -28,7 +28,9 @@ boundary (_get_budget_per_slot, the turn's config list):
   2. on a large window (200,000) or a hosted model the full identity and hive
      text are in the prompt;
   3. a CREATE step on a 12,288 window receives the whole workflow, steps 0 to
-     11 in order and the done rule; other messages keep the configured cap;
+     11 in order and the done rule; on [hosted, local] other messages keep
+     the configured cap (on the local llama-server alone the history fits
+     the slot and passes whole);
   4. on a large window or a hosted model every goal type's prompt is its
      builder's own text, byte for byte.
 """
@@ -64,8 +66,9 @@ def served(monkeypatch):
     """``served(window)`` serves this node's goal turns on the local
     llama-server with ``window`` tokens per slot; ``served(None)`` on a
     hosted model.  Both readers see it: build_prompt (the node's own list,
-    core.autogen_config.get_autogen_config_list) and the seats' limiter (the
-    turn's list, hartos.helper.get_llm_config)."""
+    core.autogen_config.get_autogen_config_list) and hartos.helper's list;
+    the seat view (_seat_view) is handed the list it returns, as
+    create_recipe hands its seats get_llm_config."""
     for key in _ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     import core.autogen_config as autogen_config
@@ -174,15 +177,17 @@ def test_a_large_window_carries_the_full_identity_and_hive_text(served, window):
 
 # ── 3. a CREATE step receives the whole workflow ─────────────────────────
 
-def _seat_view(messages):
-    """What a CREATE seat's context limiter keeps, built as create_recipe's
-    context_handling builds it."""
-    from core.constants import (AUTOGEN_MESSAGE_TOKEN_BUDGET,
+def _seat_view(messages, config_list):
+    """What a CREATE seat's context limiter keeps on a turn served by
+    ``config_list``, built as create_recipe's context_handling builds it."""
+    from core.constants import (AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                 AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-    from hartos.helper import token_limiter
-    return token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
-                         max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-                         min_tokens=0, turn_window=True).apply_transform(messages)
+    from core.llm_outbound_logger import ContextFit
+    return ContextFit.seat_window(
+        max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True,
+        max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0,
+        turn_window=True, config_list=lambda: config_list)[1].apply_transform(messages)
 
 
 def _create_step(prompt):
@@ -191,8 +196,13 @@ def _create_step(prompt):
         1, 'save_data_in_memory: the numbered acceptance criteria', prompt)}
 
 
-def test_a_create_step_on_the_4b_window_receives_the_whole_workflow(served):
-    served(SMALL)
+@pytest.mark.parametrize('mixed', [False, True], ids=['local', 'hosted+local'])
+def test_a_create_step_on_the_4b_window_receives_the_whole_workflow(served, mixed):
+    """On the local llama-server alone the history fits the slot and passes
+    whole (ContextFit.seat_window: the wire fits it).  On [hosted, local]
+    the configured window holds, with the task turn widened to the served
+    window's message room."""
+    local = served(SMALL)
     from integrations.agent_engine.goal_manager import CODING_DONE_RULE
     prompt = _prompt(_coding_goal_at_caps())
     step = _create_step(prompt)
@@ -202,11 +212,13 @@ def test_a_create_step_on_the_4b_window_receives_the_whole_workflow(served):
     kept = _seat_view([step, {'role': 'assistant', 'content': None,
                               'tool_calls': [{'id': 'c1', 'type': 'function',
                                               'function': {'name': 'x', 'arguments': '{}'}}]},
-                       tool_result, verdict])
+                       tool_result, verdict], _HOSTED + local if mixed else local)
     seen = next(m['content'] for m in kept if m.get('name') == 'UserProxy')
     at = [seen.find(s) for s in STEPS]
     assert -1 not in at and at == sorted(at), list(zip(STEPS, at))
     assert CODING_DONE_RULE in seen
+    if not mixed:
+        return
     # Every other message keeps the configured cap, the newest user turn
     # from another seat included: only the task turn is widened.
     from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
@@ -219,10 +231,10 @@ def test_a_create_step_on_the_4b_window_receives_the_whole_workflow(served):
 def test_a_hosted_turn_keeps_the_configured_cut(served):
     """No window is read for a hosted model: its seats keep the configured
     caps, as before (a free hosted model may have a small window)."""
-    served(None)
+    hosted = served(None)
     from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
     from core.token_utils import count_tokens_for_text
-    kept = _seat_view([_create_step(_prompt(_coding_goal_at_caps()))])
+    kept = _seat_view([_create_step(_prompt(_coding_goal_at_caps()))], hosted)
     assert count_tokens_for_text(kept[-1]['content']) <= AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE + 8
 
 

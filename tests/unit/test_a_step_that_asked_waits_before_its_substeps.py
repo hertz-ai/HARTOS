@@ -143,7 +143,7 @@ def test_the_reply_turn_takes_the_answer_and_never_asks_again(speech):
     run = _asked(speech)
     before = len(run.state['steers'])
     run.turn('ba', 'request-2', kind='reply')
-    assert run.L.ledger_user_answered(run.key, 1, 0) is True
+    assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
     assert run.state['sends'] == [ASK_LINE], 'the person must not hear the question again'
     assert run.L.ledger_open_ask(run.key, 1, 0) is None
     # The work that waited for the answer runs on the turn that brought it.
@@ -170,7 +170,7 @@ def test_a_step_split_on_the_reply_turn_works_its_substeps_with_the_answer(speec
     before = len(run.state['steers'])
     run.turn('ba', 'request-2', kind='reply')
     assert run.state.get('broke'), 'the verifier never split the step'
-    assert run.L.ledger_user_answered(run.key, 1, 0) is True
+    assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
     assert run.state['sends'] == [ASK_LINE], 'the person must not hear the question again'
     assert run.L.person_waits_on(run.key, 1, 0) is False, 'the answer came; nothing waits'
     assert _substep_steers(run, before) or run.rr.user_tasks[run.key].current_action > 1
@@ -292,7 +292,7 @@ def test_a_question_only_written_before_the_split_does_not_end_the_turn(speech, 
     assert ask.get('question') == ASK_LINE, ask
     assert run.L.person_waits_on(run.key, 1, 0) is True
     run.turn('ba', 'request-2', kind='reply')
-    assert run.L.ledger_user_answered(run.key, 1, 0) is True
+    assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
     assert _answers(run) == ['ba'], _answers(run)
     from agent_ledger.core import TaskStatus
     assert _task(run, 'action_1').status != TaskStatus.FAILED

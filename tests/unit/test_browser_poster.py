@@ -72,10 +72,31 @@ def test_browser_post_whatsapp_routes_to_adapter_not_browser(monkeypatch):
     assert 'message' not in captured
 
 
+def test_browser_post_lets_the_loop_raise_reach_its_caller(monkeypatch):
+    """The loop raising is not caught here a second time (D2: a failed call
+    raises once and is caught once, by the tool executor; review rv_d2f F1)."""
+    import pytest
+    captured = {}
+    _inject_fake_loop(monkeypatch, captured)
+
+    def _broken(message, tier='inprocess', max_iterations=None):
+        captured['message'] = message
+        raise RuntimeError('the browser could not be started')
+    monkeypatch.setattr(sys.modules['integrations.vlm.local_loop'],
+                        'run_local_agentic_loop', _broken)
+    from integrations.marketing.browser_poster import post_to_platform_via_browser
+    with pytest.raises(RuntimeError, match='the browser could not be started'):
+        post_to_platform_via_browser('twitter', body='hi')
+    assert 'message' in captured  # the loop was driven once
+
+
 def test_browser_post_maps_non_success_status(monkeypatch):
     captured = {}
     _inject_fake_loop(monkeypatch, captured, status='max_iterations')
     from integrations.marketing.browser_poster import post_to_platform_via_browser
     res = post_to_platform_via_browser('twitter', body='hi')
-    assert res['ok'] is False and res['status'] == 'max_iterations'
+    # Not published is a refusal (#370 item 12): its status takes the
+    # 'status' key, so the loop's own word is under 'browser_status'.
+    assert res['ok'] is False and res['browser_status'] == 'max_iterations'
+    assert (res['status'], res['refused']) == ('refused', 'not_published')
     assert 'message' in captured  # it DID attempt (loop ran), just didn't finish

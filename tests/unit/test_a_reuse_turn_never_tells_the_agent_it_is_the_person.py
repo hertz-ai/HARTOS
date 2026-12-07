@@ -182,6 +182,24 @@ def test_a_turn_builds_when_the_personality_module_cannot_load(reuse_turn, monke
     assert len(kept) == KEPT['executor_only']
 
 
+def test_a_turn_builds_without_the_sing_line_and_says_why_when_it_cannot_be_read(
+        reuse_turn, monkeypatch, caplog):
+    """rv_d087 / rv_sing_excepts (12-06): create_agents_for_user's import of
+    SING_TAG_INSTRUCTION swallowed a failure with no trace (owner: no silent
+    exception).  The agent is still built, without the line, and a warning
+    with the traceback says why."""
+    import logging
+    monkeypatch.setitem(sys.modules, 'integrations.channels.media.tts_text_normalizer', None)
+    with caplog.at_level(logging.WARNING):
+        msg, kept = reuse_turn('executor_only')
+    assert SELF_LINE in msg, msg[:400]
+    assert len(kept) == KEPT['executor_only']
+    assert '<sing>' not in msg
+    said = [r for r in caplog.records if 'sing line could not be read' in r.getMessage()]
+    assert said, [r.getMessage() for r in caplog.records][-10:]
+    assert said[0].exc_info
+
+
 def test_an_unreadable_profile_keeps_the_agents_personality(reuse_turn, monkeypatch):
     """REUSE caught only ImportError around the person's resonance profile;
     any other error fell to the outer guard and the turn lost the agent's

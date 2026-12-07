@@ -920,6 +920,13 @@ class PeerLink:
         self.peer_ed25519_public = peer_ed25519
         self.peer_x25519_public = hello_data.get('x25519_public', '')
         self.capabilities = hello_data.get('capabilities', {})
+        # A phone that reads agent ids as 64-bit numbers says so in its HELLO
+        # with a flat, signed top-level field (the phone signs flat JSON only,
+        # PeerLinkWireFormat.buildHello), kept here with the rest of what the
+        # peer said it can do.  Exactly 64 counts; the agent list reads it
+        # (sync_engine.phone_reads_big_ids, #346).
+        if hello_data.get('prompt_id_bits') == 64 and isinstance(self.capabilities, dict):
+            self.capabilities = {**self.capabilities, 'prompt_id_bits': 64}
 
         # A phone's HELLO carries its device_token (HARTOS #111): the same
         # credential its HTTP calls bear, verified by the same verifier the

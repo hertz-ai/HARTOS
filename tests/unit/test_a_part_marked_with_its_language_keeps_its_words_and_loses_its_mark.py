@@ -288,9 +288,11 @@ def test_the_agent_path_remembers_the_words_and_returns_the_marks(monkeypatch):
      '<lang es><sing>la la</sing></lang>'),
     ('<sing><lang es>la la</lang></sing>', None,
      '<sing><lang es>la la</lang></sing>'),
-    # the words inside a marked part are still made sayable
+    # the words inside a marked part are still made sayable: the amount in
+    # words, by num2words (requirements.txt), as test_tts_text_normalizer's
+    # test_dollar_amount_en reads it
     ('It costs <lang es>$5 hoy</lang>', None,
-     'It costs <lang es>5 dollars hoy</lang>'),
+     'It costs <lang es>five dollars hoy</lang>'),
     # open and stray marks go on as written: the segmenter closes or drops them
     ('Now: <lang ta>vanakkam nanba', None, 'Now: <lang ta>vanakkam nanba'),
     ('Hello </lang> world', None, 'Hello </lang> world'),

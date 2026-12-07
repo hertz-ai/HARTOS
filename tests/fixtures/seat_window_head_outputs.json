@@ -1,0 +1,1055 @@
+{
+ "dispatch_turn": {
+  "hosted": [
+   {
+    "content": "Perform this action -> Action #1: Fetch the feed\n\nRead BBC World and send me the top story (msg#0).\n follow these steps: \n...[truncated middle]...\nwl the page'}, {'step 215': 'crawl the page'}, {'step 216': 'crawl the page'}, {'step 217': 'crawl the page'}, {'step 218': 'crawl the page'}, {'step 219': 'crawl the page'}, {'step 220': 'crawl the page'}, {'step 221': 'crawl the page'}, {'step 222': 'crawl the page'}, {'step 223': 'crawl the page'}, {'step 224': 'crawl the page'}, {'step 225': 'crawl the page'}, {'step 226': 'crawl the page'}, {'step 227': 'crawl the page'}, {'step 228': 'crawl the page'}, {'step 229': 'crawl the page'}, {'step 230': 'crawl the page'}, {'step 231': 'crawl the page'}, {'step 232': 'crawl the page'}, {'step 233': 'crawl the page'}, {'step 234': 'crawl the page'}, {'step 235': 'crawl the page'}, {'step 236': 'crawl the page'}, {'step 237': 'crawl the page'}, {'step 238': 'crawl the page'}, {'step 239': 'crawl the page'}, {'step 240': 'crawl the page'}, {'step 241': 'crawl the page'}, {'step 242': 'crawl the page'}, {'step 243': 'crawl the page'}, {'step 244': 'crawl the page'}, {'step 245': 'crawl the page'}, {'step 246': 'crawl the page'}, {'step 247': 'crawl the page'}, {'step 248': 'crawl the page'}, {'step 249': 'crawl the page'}, {'step 250': 'crawl the page'}, {'step 251': 'crawl the page'}, {'step 252': 'crawl the page'}, {'step 253': 'crawl the page'}, {'step 254': 'crawl the page'}, {'step 255': 'crawl the page'}, {'step 256': 'crawl the page'}, {'step 257': 'crawl the page'}, {'step 258': 'crawl the page'}, {'step 259': 'crawl the page'}, {'step 260': 'crawl the page'}, {'step 261': 'crawl the page'}, {'step 262': 'crawl the page'}, {'step 263': 'crawl the page'}, {'step 264': 'crawl the page'}, {'step 265': 'crawl the page'}, {'step 266': 'crawl the page'}, {'step 267': 'crawl the page'}, {'step 268': 'crawl the page'}, {'step 269': 'crawl the page'}, {'step 270': 'crawl the page'}, {'step 271': 'crawl the page'}, {'step 272': 'crawl the page'}, {'step 273': 'crawl the page'}, {'step 274': 'crawl the page'}, {'step 275': 'crawl the page'}, {'step 276': 'crawl the page'}, {'step 277': 'crawl the page'}, {'step 278': 'crawl the page'}, {'step 279': 'crawl the page'}, {'step 280': 'crawl the page'}, {'step 281': 'crawl the page'}, {'step 282': 'crawl the page'}, {'step 283': 'crawl the page'}, {'step 284': 'crawl the page'}, {'step 285': 'crawl the page'}, {'step 286': 'crawl the page'}, {'step 287': 'crawl the page'}, {'step 288': 'crawl the page'}, {'step 289': 'crawl the page'}, {'step 290': 'crawl the page'}, {'step 291': 'crawl the page'}, {'step 292': 'crawl the page'}, {'step 293': 'crawl the page'}, {'step 294': 'crawl the page'}, {'step 295': 'crawl the page'}, {'step 296': 'crawl the page'}, {'step 297': 'crawl the page'}, {'step 298': 'crawl the page'}, {'step 299': 'crawl the page'}]",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#27 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#28 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#29 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#30 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "{\"status\": \"completed\", \"action\": \"Fetch feed 1\", \"action_id\": 1, \"message\": \"Top headlines: feed1 story 0 https://example.com/1/0 | feed1 story 1 https://example.com/1/1 | feed1 story 2 https://example.com/1/2 | feed1 story 3 https://example.com/1/3 | feed1 story 4 https://example.com/1/4 | feed1 story 5 https://example.com/1/5 | feed1 story 6 https://example.com/1/6 | feed1 story 7 https://example.com/1/7 | feed1 story 8 https://example.com/1/8 | feed1 story 9 https://example.com/1/9 | feed1 story 10 https://example.com/1/10 | feed1 story 11 https://example.com/1/11\"}\n\nPerform this action -> Action #2: Fetch the feed\n\nRead the Verge. (msg#31)\n follow these steps: [{'step 1': 'read the page and keep every row'}]",
+    "name": "ChatInstructor",
+    "role": "user"
+   },
+   {
+    "content": "msg#32 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#33 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#34 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#35 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#36 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#37 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#38 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ],
+  "mixed": [
+   {
+    "content": "Perform this action -> Action #1: Fetch the feed\n\nRead BBC World and send me the top story (msg#0).\n follow these steps: \n...[truncated middle]...\nwl the page'}, {'step 215': 'crawl the page'}, {'step 216': 'crawl the page'}, {'step 217': 'crawl the page'}, {'step 218': 'crawl the page'}, {'step 219': 'crawl the page'}, {'step 220': 'crawl the page'}, {'step 221': 'crawl the page'}, {'step 222': 'crawl the page'}, {'step 223': 'crawl the page'}, {'step 224': 'crawl the page'}, {'step 225': 'crawl the page'}, {'step 226': 'crawl the page'}, {'step 227': 'crawl the page'}, {'step 228': 'crawl the page'}, {'step 229': 'crawl the page'}, {'step 230': 'crawl the page'}, {'step 231': 'crawl the page'}, {'step 232': 'crawl the page'}, {'step 233': 'crawl the page'}, {'step 234': 'crawl the page'}, {'step 235': 'crawl the page'}, {'step 236': 'crawl the page'}, {'step 237': 'crawl the page'}, {'step 238': 'crawl the page'}, {'step 239': 'crawl the page'}, {'step 240': 'crawl the page'}, {'step 241': 'crawl the page'}, {'step 242': 'crawl the page'}, {'step 243': 'crawl the page'}, {'step 244': 'crawl the page'}, {'step 245': 'crawl the page'}, {'step 246': 'crawl the page'}, {'step 247': 'crawl the page'}, {'step 248': 'crawl the page'}, {'step 249': 'crawl the page'}, {'step 250': 'crawl the page'}, {'step 251': 'crawl the page'}, {'step 252': 'crawl the page'}, {'step 253': 'crawl the page'}, {'step 254': 'crawl the page'}, {'step 255': 'crawl the page'}, {'step 256': 'crawl the page'}, {'step 257': 'crawl the page'}, {'step 258': 'crawl the page'}, {'step 259': 'crawl the page'}, {'step 260': 'crawl the page'}, {'step 261': 'crawl the page'}, {'step 262': 'crawl the page'}, {'step 263': 'crawl the page'}, {'step 264': 'crawl the page'}, {'step 265': 'crawl the page'}, {'step 266': 'crawl the page'}, {'step 267': 'crawl the page'}, {'step 268': 'crawl the page'}, {'step 269': 'crawl the page'}, {'step 270': 'crawl the page'}, {'step 271': 'crawl the page'}, {'step 272': 'crawl the page'}, {'step 273': 'crawl the page'}, {'step 274': 'crawl the page'}, {'step 275': 'crawl the page'}, {'step 276': 'crawl the page'}, {'step 277': 'crawl the page'}, {'step 278': 'crawl the page'}, {'step 279': 'crawl the page'}, {'step 280': 'crawl the page'}, {'step 281': 'crawl the page'}, {'step 282': 'crawl the page'}, {'step 283': 'crawl the page'}, {'step 284': 'crawl the page'}, {'step 285': 'crawl the page'}, {'step 286': 'crawl the page'}, {'step 287': 'crawl the page'}, {'step 288': 'crawl the page'}, {'step 289': 'crawl the page'}, {'step 290': 'crawl the page'}, {'step 291': 'crawl the page'}, {'step 292': 'crawl the page'}, {'step 293': 'crawl the page'}, {'step 294': 'crawl the page'}, {'step 295': 'crawl the page'}, {'step 296': 'crawl the page'}, {'step 297': 'crawl the page'}, {'step 298': 'crawl the page'}, {'step 299': 'crawl the page'}]",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#27 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#28 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#29 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#30 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "{\"status\": \"completed\", \"action\": \"Fetch feed 1\", \"action_id\": 1, \"message\": \"Top headlines: feed1 story 0 https://example.com/1/0 | feed1 story 1 https://example.com/1/1 | feed1 story 2 https://example.com/1/2 | feed1 story 3 https://example.com/1/3 | feed1 story 4 https://example.com/1/4 | feed1 story 5 https://example.com/1/5 | feed1 story 6 https://example.com/1/6 | feed1 story 7 https://example.com/1/7 | feed1 story 8 https://example.com/1/8 | feed1 story 9 https://example.com/1/9 | feed1 story 10 https://example.com/1/10 | feed1 story 11 https://example.com/1/11\"}\n\nPerform this action -> Action #2: Fetch the feed\n\nRead the Verge. (msg#31)\n follow these steps: [{'step 1': 'read the page and keep every row'}]",
+    "name": "ChatInstructor",
+    "role": "user"
+   },
+   {
+    "content": "msg#32 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#33 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#34 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#35 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#36 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#37 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#38 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ],
+  "role_view": [
+   {
+    "content": "Perform this action -> Action #1: Fetch the feed\n\nRead BBC World and send me the top story (msg#0).\n follow these steps: \n...[truncated middle]...\n{'step 259': 'crawl the page'}, {'step 260': 'crawl the page'}, {'step 261': 'crawl the page'}, {'step 262': 'crawl the page'}, {'step 263': 'crawl the page'}, {'step 264': 'crawl the page'}, {'step 265': 'crawl the page'}, {'step 266': 'crawl the page'}, {'step 267': 'crawl the page'}, {'step 268': 'crawl the page'}, {'step 269': 'crawl the page'}, {'step 270': 'crawl the page'}, {'step 271': 'crawl the page'}, {'step 272': 'crawl the page'}, {'step 273': 'crawl the page'}, {'step 274': 'crawl the page'}, {'step 275': 'crawl the page'}, {'step 276': 'crawl the page'}, {'step 277': 'crawl the page'}, {'step 278': 'crawl the page'}, {'step 279': 'crawl the page'}, {'step 280': 'crawl the page'}, {'step 281': 'crawl the page'}, {'step 282': 'crawl the page'}, {'step 283': 'crawl the page'}, {'step 284': 'crawl the page'}, {'step 285': 'crawl the page'}, {'step 286': 'crawl the page'}, {'step 287': 'crawl the page'}, {'step 288': 'crawl the page'}, {'step 289': 'crawl the page'}, {'step 290': 'crawl the page'}, {'step 291': 'crawl the page'}, {'step 292': 'crawl the page'}, {'step 293': 'crawl the page'}, {'step 294': 'crawl the page'}, {'step 295': 'crawl the page'}, {'step 296': 'crawl the page'}, {'step 297': 'crawl the page'}, {'step 298': 'crawl the page'}, {'step 299': 'crawl the page'}]",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "Perform this action -> Action #1: Fetch the feed\n\nRead BBC World and send me the top story (msg#0).\n follow these steps: \n...[truncated middle]...\n{'step 259': 'crawl the page'}, {'step 260': 'crawl the page'}, {'step 261': 'crawl the page'}, {'step 262': 'crawl the page'}, {'step 263': 'crawl the page'}, {'step 264': 'crawl the page'}, {'step 265': 'crawl the page'}, {'step 266': 'crawl the page'}, {'step 267': 'crawl the page'}, {'step 268': 'crawl the page'}, {'step 269': 'crawl the page'}, {'step 270': 'crawl the page'}, {'step 271': 'crawl the page'}, {'step 272': 'crawl the page'}, {'step 273': 'crawl the page'}, {'step 274': 'crawl the page'}, {'step 275': 'crawl the page'}, {'step 276': 'crawl the page'}, {'step 277': 'crawl the page'}, {'step 278': 'crawl the page'}, {'step 279': 'crawl the page'}, {'step 280': 'crawl the page'}, {'step 281': 'crawl the page'}, {'step 282': 'crawl the page'}, {'step 283': 'crawl the page'}, {'step 284': 'crawl the page'}, {'step 285': 'crawl the page'}, {'step 286': 'crawl the page'}, {'step 287': 'crawl the page'}, {'step 288': 'crawl the page'}, {'step 289': 'crawl the page'}, {'step 290': 'crawl the page'}, {'step 291': 'crawl the page'}, {'step 292': 'crawl the page'}, {'step 293': 'crawl the page'}, {'step 294': 'crawl the page'}, {'step 295': 'crawl the page'}, {'step 296': 'crawl the page'}, {'step 297': 'crawl the page'}, {'step 298': 'crawl the page'}, {'step 299': 'crawl the page'}]",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "{\"status\": \"completed\", \"action\": \"Fetch feed 1\", \"action_id\": 1, \"message\": \"Top headlines: feed1 story 0 https://example.com/1/0 | feed1 story 1 https://example.com/1/1 | feed1 story 2 https://example.com/1/2 | feed1 story 3 https://example.com/1/3 | feed1 story 4 https://example.com/1/4 | feed1 story 5 https://example.com/1/5 | feed1 story 6 https://example.com/1/6 | feed1 story 7 https://example.com/1/7 | feed1 story 8 https://example.com/1/8 | feed1 story 9 https://example.com/1/9 | feed1 story 10 https://example.com/1/10 | feed1 story 11 https://example.com/1/11\"}\n\nPerform this action -> Action #2: Fetch the feed\n\nRead the Verge. (msg#31)\n follow these steps: [{'step 1': 'read the page and keep every row'}]",
+    "name": "ChatInstructor",
+    "role": "user"
+   },
+   {
+    "content": "msg#36 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#35 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#37 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#38 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ],
+  "view": [
+   {
+    "content": "Perform this action -> Action #1: Fetch the feed\n\nRead BBC World and send me the top story (msg#0).\n follow these steps: \n...[truncated middle]...\nwl the page'}, {'step 215': 'crawl the page'}, {'step 216': 'crawl the page'}, {'step 217': 'crawl the page'}, {'step 218': 'crawl the page'}, {'step 219': 'crawl the page'}, {'step 220': 'crawl the page'}, {'step 221': 'crawl the page'}, {'step 222': 'crawl the page'}, {'step 223': 'crawl the page'}, {'step 224': 'crawl the page'}, {'step 225': 'crawl the page'}, {'step 226': 'crawl the page'}, {'step 227': 'crawl the page'}, {'step 228': 'crawl the page'}, {'step 229': 'crawl the page'}, {'step 230': 'crawl the page'}, {'step 231': 'crawl the page'}, {'step 232': 'crawl the page'}, {'step 233': 'crawl the page'}, {'step 234': 'crawl the page'}, {'step 235': 'crawl the page'}, {'step 236': 'crawl the page'}, {'step 237': 'crawl the page'}, {'step 238': 'crawl the page'}, {'step 239': 'crawl the page'}, {'step 240': 'crawl the page'}, {'step 241': 'crawl the page'}, {'step 242': 'crawl the page'}, {'step 243': 'crawl the page'}, {'step 244': 'crawl the page'}, {'step 245': 'crawl the page'}, {'step 246': 'crawl the page'}, {'step 247': 'crawl the page'}, {'step 248': 'crawl the page'}, {'step 249': 'crawl the page'}, {'step 250': 'crawl the page'}, {'step 251': 'crawl the page'}, {'step 252': 'crawl the page'}, {'step 253': 'crawl the page'}, {'step 254': 'crawl the page'}, {'step 255': 'crawl the page'}, {'step 256': 'crawl the page'}, {'step 257': 'crawl the page'}, {'step 258': 'crawl the page'}, {'step 259': 'crawl the page'}, {'step 260': 'crawl the page'}, {'step 261': 'crawl the page'}, {'step 262': 'crawl the page'}, {'step 263': 'crawl the page'}, {'step 264': 'crawl the page'}, {'step 265': 'crawl the page'}, {'step 266': 'crawl the page'}, {'step 267': 'crawl the page'}, {'step 268': 'crawl the page'}, {'step 269': 'crawl the page'}, {'step 270': 'crawl the page'}, {'step 271': 'crawl the page'}, {'step 272': 'crawl the page'}, {'step 273': 'crawl the page'}, {'step 274': 'crawl the page'}, {'step 275': 'crawl the page'}, {'step 276': 'crawl the page'}, {'step 277': 'crawl the page'}, {'step 278': 'crawl the page'}, {'step 279': 'crawl the page'}, {'step 280': 'crawl the page'}, {'step 281': 'crawl the page'}, {'step 282': 'crawl the page'}, {'step 283': 'crawl the page'}, {'step 284': 'crawl the page'}, {'step 285': 'crawl the page'}, {'step 286': 'crawl the page'}, {'step 287': 'crawl the page'}, {'step 288': 'crawl the page'}, {'step 289': 'crawl the page'}, {'step 290': 'crawl the page'}, {'step 291': 'crawl the page'}, {'step 292': 'crawl the page'}, {'step 293': 'crawl the page'}, {'step 294': 'crawl the page'}, {'step 295': 'crawl the page'}, {'step 296': 'crawl the page'}, {'step 297': 'crawl the page'}, {'step 298': 'crawl the page'}, {'step 299': 'crawl the page'}]",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#27 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#28 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#29 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#30 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "{\"status\": \"completed\", \"action\": \"Fetch feed 1\", \"action_id\": 1, \"message\": \"Top headlines: feed1 story 0 https://example.com/1/0 | feed1 story 1 https://example.com/1/1 | feed1 story 2 https://example.com/1/2 | feed1 story 3 https://example.com/1/3 | feed1 story 4 https://example.com/1/4 | feed1 story 5 https://example.com/1/5 | feed1 story 6 https://example.com/1/6 | feed1 story 7 https://example.com/1/7 | feed1 story 8 https://example.com/1/8 | feed1 story 9 https://example.com/1/9 | feed1 story 10 https://example.com/1/10 | feed1 story 11 https://example.com/1/11\"}\n\nPerform this action -> Action #2: Fetch the feed\n\nRead the Verge. (msg#31)\n follow these steps: [{'step 1': 'read the page and keep every row'}]",
+    "name": "ChatInstructor",
+    "role": "user"
+   },
+   {
+    "content": "msg#32 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#33 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#34 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#35 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#36 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#37 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#38 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ]
+ },
+ "long_chat": {
+  "hosted": [
+   {
+    "content": "msg#0 Goal: step 0 do the work step 1 do the work step 2 do the work step 3 do the work step 4 do the work step 5 do the work step 6 do the work step 7 do the work step 8 do the work step 9 do the work step 10 do the work step 11 do the work step 12 do the work step 13 do the work step 14 do the work step 15 do the work step 16 do the work step 17 do the work step 18 do the work step 19 do the work step 20 do the work step 21 do the work step 22 do the work step 23 do the work step 24 do the work step 25 do the work step 26 do the work step 27 do the work step 28 do the work step 29 do the work step 30 do the work step 31 do the work step 32 do the work step 33 do the work step 34 do the work step 35 do the work step 36 do the work step 37 do the work step 38 do the work step 39 do the work step 40 do the work step 41 do the work step 42 do the work step 43 do the work step 44 do the work step 45 do the work step 46 do the work step 47 do the work step 48 do the work step 49 do the work step 50 do the work step 51 do the work step 52 do the work step 53 do the work step 54 do the work step 55 do the work step 56 do the work step 57 do the work step 58 do the work step 59 do the work step 60 do the work step 61 do the work step 62 do the work step 63 do the work step 64 do the work step 65 do the work step 66 do the work step 67 do the work step 68 do the work step 69 do the work step 70 do the work step 71 do the work step 72 do the work step 73 do the work step 74 do the work step 75 do the work step 76 do the work step 77 do the work step 78 do the work step 79 do the work step 80 do the work step 81 do the work step 82 do the work step 83 do the work step 84 do the work step 85 do the work step 86 do the work step 87 do the work step 88 do the work step 89 do the work step 90 do the work step 91 do the work step 92 do the work step 93 do the work step 94 do the work step 95 do the work step 96 do the work step 97 do the work step 98 do the work step 99 do the work step 100 do the work step 101 do the work step 102 do the work step 103 do the work step 104 do the work step 105 do the work step 106 do the work step 107 do the work step 108 do the work step 109 do the work step 110 do the work step 111 do the work step 112 do the work step 113 do the work step 114 do the work step 115 do the work step 116 do the work step 117 do the work step 118 do the work step 119 do the work step 120 do the work step 121 do the work step 122 do the work step 123 do the work step 124 do the work step 125 do the work step 126 do the work step 127 do the work step 128 do the work step 129 do the work step 130 do the work step 131 do the work step 132 do the work step 133 do the work step 134 do the work step 135 do the work step 136 do the work step 137 do the work step 138 do the work step 139 do the work step 140 do the work step 141 do the work step 142 do the work step 143 do the work step 144 do the work step 145 do the work step 146 do the work step 147 do the work step 148 do the work step 149 do the work step 150 do the work step 151 do the work step 152 do the work step 153 do the work step 154 do the work step 155 do the work step 156 do the work step 157 do the work step 158 do the work step 159 do the work step 160 do the work step 161 do the work step 162 do the work step 163 do the work step 164 do the work step 165 do the",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#67 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#68 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#69 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#70 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_b",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_a"
+     },
+     {
+      "content": "call_b result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_b"
+     }
+    ]
+   },
+   {
+    "content": "msg#71 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#72 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#73 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ],
+  "mixed": [
+   {
+    "content": "msg#0 Goal: step 0 do the work step 1 do the work step 2 do the work step 3 do the work step 4 do the work step 5 do the work step 6 do the work step 7 do the work step 8 do the work step 9 do the work step 10 do the work step 11 do the work step 12 do the work step 13 do the work step 14 do the work step 15 do the work step 16 do the work step 17 do the work step 18 do the work step 19 do the work step 20 do the work step 21 do the work step 22 do the work step 23 do the work step 24 do the work step 25 do the work step 26 do the work step 27 do the work step 28 do the work step 29 do the work step 30 do the work step 31 do the work step 32 do the work step 33 do the work step 34 do the work step 35 do the work step 36 do the work step 37 do the work step 38 do the work step 39 do the work step 40 do the work step 41 do the work step 42 do the work step 43 do the work step 44 do the work step 45 do the work step 46 do the work step 47 do the work step 48 do the work step 49 do the work step 50 do the work step 51 do the work step 52 do the work step 53 do the work step 54 do the work step 55 do the work step 56 do the work step 57 do the work step 58 do the work step 59 do the work step 60 do the work step 61 do the work step 62 do the work step 63 do the work step 64 do the work step 65 do the work step 66 do the work step 67 do the work step 68 do the work step 69 do the work step 70 do the work step 71 do the work step 72 do the work step 73 do the work step 74 do the work step 75 do the work step 76 do the work step 77 do the work step 78 do the work step 79 do the work step 80 do the work step 81 do the work step 82 do the work step 83 do the work step 84 do the work step 85 do the work step 86 do the work step 87 do the work step 88 do the work step 89 do the work step 90 do the work step 91 do the work step 92 do the work step 93 do the work step 94 do the work step 95 do the work step 96 do the work step 97 do the work step 98 do the work step 99 do the work step 100 do the work step 101 do the work step 102 do the work step 103 do the work step 104 do the work step 105 do the work step 106 do the work step 107 do the work step 108 do the work step 109 do the work step 110 do the work step 111 do the work step 112 do the work step 113 do the work step 114 do the work step 115 do the work step 116 do the work step 117 do the work step 118 do the work step 119 do the work step 120 do the work step 121 do the work step 122 do the work step 123 do the work step 124 do the work step 125 do the work step 126 do the work step 127 do the work step 128 do the work step 129 do the work step 130 do the work step 131 do the work step 132 do the work step 133 do the work step 134 do the work step 135 do the work step 136 do the work step 137 do the work step 138 do the work step 139 do the work step 140 do the work step 141 do the work step 142 do the work step 143 do the work step 144 do the work step 145 do the work step 146 do the work step 147 do the work step 148 do the work step 149 do the work step 150 do the work step 151 do the work step 152 do the work step 153 do the work step 154 do the work step 155 do the work step 156 do the work step 157 do the work step 158 do the work step 159 do the work step 160 do the work step 161 do the work step 162 do the work step 163 do the work step 164 do the work step 165 do the work step 166 do the work step 167 do the work step 168 do the work step 169 do the work step 170 do the work step 171 do the work step 172 do the work step 173 do the work step 174 do the work step 175 do the work step 176 do the work step 177 do the work step 178 do the work step 179 do the work step 180 do the work step 181 do the work step 182 do the work step 183 do the work step 184 do the work step 185 do the work step 186 do the work step 187 do the work step 188 do the work step 189 do the work step 190 do the work step 191 do the work step 192 do the work step 193 do the work step 194 do the work step 195 do the work step 196 do the work step 197 do the work step 198 do the work step 199 do the work step 200 do the work step 201 do the work step 202 do the work step 203 do the work step 204 do the work step 205 do the work step 206 do the work step 207 do the work step 208 do the work step 209 do the work step 210 do the work step 211 do the work step 212 do the work step 213 do the work step 214 do the work step 215 do the work step 216 do the work step 217 do the work step 218 do the work step 219 do the work step 220 do the work step 221 do the work step 222 do the work step 223 do the work step 224 do the work step 225 do the work step 226 do the work step 227 do the work step 228 do the work step 229 do the work step 230 do the work step 231 do the work step 232 do the work step 233 do the work step 234 do the work step 235 do the work step 236 do the work step 237 do the work step 238 do the work step 239 do the work step 240 do the work step 241 do the work step 242 do the work step 243 do the work step 244 do the work step 245 do the work step 246 do the work step 247 do the work step 248 do the work step 249 do the work step 250 do the work step 251 do the work step 252 do the work step 253 do the work step 254 do the work step 255 do the work step 256 do the work step 257 do the work step 258 do the work step 259 do the work step 260 do the work step 261 do the work step 262 do the work step 263 do the work step 264 do the work step 265 do the work step 266 do the work step 267 do the work step 268 do the work step 269 do the work step 270 do the work step 271 do the work step 272 do the work step 273 do the work step 274 do the work step 275 do the work step 276 do the work step 277 do the work step 278 do the work step 279 do the work step 280 do the work step 281 do the work step 282 do the work step 283 do the work step 284 do the work step 285 do the work step 286 do the work step 287 do the work step 288 do the work step 289 do the work step 290 do the work step 291 do the work step 292 do the work step 293 do the work step 294 do the work step 295 do the work step 296 do the work step 297 do the work step 298 do the work step 299 do the work step 300 do the work step 301 do the work step 302 do the work step 303 do the work step 304 do the work step 305 do the work step 306 do the work step 307 do the work step 308 do the work step 309 do the work step 310 do the work step 311 do the work step 312 do the work step 313 do the work step 314 do the work step 315 do the work step 316 do the work step 317 do the work step 318 do the work step 319 do the work step 320 do the work step 321 do the work step 322 do the work step 323 do the work step 324 do the work step 325 do the work step 326 do the work step 327 do the work step 328 do the work step 329 do the work step 330 do the work step 331 do the work step 332 do the work step 333 do the work step 334 do the work step 335 do the work step 336 do the work step 337 do the work step 338 do the work step 339 do the work step 340",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#67 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#68 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#69 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#70 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_b",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_a"
+     },
+     {
+      "content": "call_b result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_b"
+     }
+    ]
+   },
+   {
+    "content": "msg#71 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#72 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#73 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ],
+  "role_view": [
+   {
+    "content": "msg#0 Goal: step 0 do the work step 1 do the work step 2 do the work step 3 do the work step 4 do the work step 5 do the work step 6 do the work step 7 do the work step 8 do the work step 9 do the work step 10 do the work step 11 do the work step 12 do the work step 13 do the work step 14 do the work step 15 do the work step 16 do the work step 17 do the work step 18 do the work step 19 do the work step 20 do the work step 21 do the work step 22 do the work step 23 do the work step 24 do the work step 25 do the work step 26 do the work step 27 do the work step 28 do the work step 29 do the work step 30 do the work step 31 do the work step 32 do the work step 33 do the work step 34 do the work step 35 do the work step 36 do the work step 37 do the work step 38 do the work step 39 do the work step 40 do the work step 41 do the work step 42 do the work step 43 do the work step 44 do the work step 45 do the work step 46 do the work step 47 do the work step 48 do the work step 49 do the work step 50 do the work step 51 do the work step 52 do the work step 53 do the work step 54 do the work step 55 do the work step 56 do the work step 57 do the work step 58 do the work step 59 do the work step 60 do the work step 61 do the work step 62 do the work step 63 do the work step 64 do the work step 65 do the work step 66 do the work step 67 do the work step 68 do the work step 69 do the work step 70 do the work step 71 do the work step 72 do the work step 73 do the work step 74 do the work step 75 do the work step 76 do the work step 77 do the work step 78 do the work step 79 do the work step 80 do the work step 81 do the work step 82",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_a"
+     },
+     {
+      "content": "call_b result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_b"
+     }
+    ]
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_b",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "msg#71 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#72 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#73 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ],
+  "view": [
+   {
+    "content": "msg#0 Goal: step 0 do the work step 1 do the work step 2 do the work step 3 do the work step 4 do the work step 5 do the work step 6 do the work step 7 do the work step 8 do the work step 9 do the work step 10 do the work step 11 do the work step 12 do the work step 13 do the work step 14 do the work step 15 do the work step 16 do the work step 17 do the work step 18 do the work step 19 do the work step 20 do the work step 21 do the work step 22 do the work step 23 do the work step 24 do the work step 25 do the work step 26 do the work step 27 do the work step 28 do the work step 29 do the work step 30 do the work step 31 do the work step 32 do the work step 33 do the work step 34 do the work step 35 do the work step 36 do the work step 37 do the work step 38 do the work step 39 do the work step 40 do the work step 41 do the work step 42 do the work step 43 do the work step 44 do the work step 45 do the work step 46 do the work step 47 do the work step 48 do the work step 49 do the work step 50 do the work step 51 do the work step 52 do the work step 53 do the work step 54 do the work step 55 do the work step 56 do the work step 57 do the work step 58 do the work step 59 do the work step 60 do the work step 61 do the work step 62 do the work step 63 do the work step 64 do the work step 65 do the work step 66 do the work step 67 do the work step 68 do the work step 69 do the work step 70 do the work step 71 do the work step 72 do the work step 73 do the work step 74 do the work step 75 do the work step 76 do the work step 77 do the work step 78 do the work step 79 do the work step 80 do the work step 81 do the work step 82 do the work step 83 do the work step 84 do the work step 85 do the work step 86 do the work step 87 do the work step 88 do the work step 89 do the work step 90 do the work step 91 do the work step 92 do the work step 93 do the work step 94 do the work step 95 do the work step 96 do the work step 97 do the work step 98 do the work step 99 do the work step 100 do the work step 101 do the work step 102 do the work step 103 do the work step 104 do the work step 105 do the work step 106 do the work step 107 do the work step 108 do the work step 109 do the work step 110 do the work step 111 do the work step 112 do the work step 113 do the work step 114 do the work step 115 do the work step 116 do the work step 117 do the work step 118 do the work step 119 do the work step 120 do the work step 121 do the work step 122 do the work step 123 do the work step 124 do the work step 125 do the work step 126 do the work step 127 do the work step 128 do the work step 129 do the work step 130 do the work step 131 do the work step 132 do the work step 133 do the work step 134 do the work step 135 do the work step 136 do the work step 137 do the work step 138 do the work step 139 do the work step 140 do the work step 141 do the work step 142 do the work step 143 do the work step 144 do the work step 145 do the work step 146 do the work step 147 do the work step 148 do the work step 149 do the work step 150 do the work step 151 do the work step 152 do the work step 153 do the work step 154 do the work step 155 do the work step 156 do the work step 157 do the work step 158 do the work step 159 do the work step 160 do the work step 161 do the work step 162 do the work step 163 do the work step 164 do the work step 165 do the",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#67 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#68 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#69 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#70 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_a",
+      "type": "function"
+     },
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_b",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_a result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_a"
+     },
+     {
+      "content": "call_b result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row",
+      "role": "tool",
+      "tool_call_id": "call_b"
+     }
+    ]
+   },
+   {
+    "content": "msg#71 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#72 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#73 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   }
+  ]
+ },
+ "opens_on_tool": {
+  "hosted": [
+   {
+    "content": "msg#0 Summarise the two pages for me.",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#40 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#41 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#42 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#43 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#44 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#45 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#46 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#47 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#48 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#49 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#50 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#51 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#52 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#53 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#54 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#55 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#56 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#57 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#58 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#59 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#60 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_c",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+      "role": "tool",
+      "tool_call_id": "call_c"
+     }
+    ]
+   }
+  ],
+  "mixed": [
+   {
+    "content": "msg#0 Summarise the two pages for me.",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#40 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#41 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#42 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#43 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#44 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#45 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#46 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#47 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#48 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#49 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#50 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#51 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#52 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#53 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#54 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#55 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#56 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#57 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#58 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#59 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#60 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_c",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+      "role": "tool",
+      "tool_call_id": "call_c"
+     }
+    ]
+   }
+  ],
+  "role_view": [
+   {
+    "content": "msg#0 Summarise the two pages for me.",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#59 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#58 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#60 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_c",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+      "role": "tool",
+      "tool_call_id": "call_c"
+     }
+    ]
+   }
+  ],
+  "view": [
+   {
+    "content": "msg#0 Summarise the two pages for me.",
+    "name": "User",
+    "role": "user"
+   },
+   {
+    "content": "msg#39 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#40 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#41 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#42 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#43 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#44 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#45 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#46 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#47 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#48 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#49 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#50 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#51 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#52 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#53 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#54 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#55 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#56 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#57 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#58 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": "msg#59 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "Assistant",
+    "role": "assistant"
+   },
+   {
+    "content": "msg#60 alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha ",
+    "name": "StatusVerifier",
+    "role": "user"
+   },
+   {
+    "content": null,
+    "name": "Assistant",
+    "role": "assistant",
+    "tool_calls": [
+     {
+      "function": {
+       "arguments": "{}",
+       "name": "search_long_term_memory"
+      },
+      "id": "call_c",
+      "type": "function"
+     }
+    ]
+   },
+   {
+    "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+    "name": "Assistant",
+    "role": "tool",
+    "tool_responses": [
+     {
+      "content": "call_c result row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha ",
+      "role": "tool",
+      "tool_call_id": "call_c"
+     }
+    ]
+   }
+  ]
+ }
+}

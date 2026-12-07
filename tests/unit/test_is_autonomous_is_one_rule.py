@@ -1,17 +1,19 @@
-""""Is this action autonomous?" has ONE rule: core.constants.action_is_autonomous.
-
-(Re-exported by hartos.lifecycle_hooks, where its opposite, autonomy_needs_user,
-also lives by re-export.)
+""""Is this action autonomous?" is read from no flag.
 
 Owner 2026-12-02 (D3): whether a step runs without the person and whether it
 asks are two sides of one coin, so a SAVED recipe's
-``can_perform_without_user_input`` decides nothing any more (REUSE, the timers,
-the A2A card, CREATE's continuation).  The rules remain for the StatusVerifier's
-per-run copy of the field in CREATE.  Behaviour is pinned for every value the
-banked recipes hold (census 2026-09-26: 'yes', missing, 'no', None,
-'no - requires specific dish constraints...').
+``can_perform_without_user_input`` decides nothing (REUSE, the timers, the A2A
+card, CREATE's continuation).  Owner 2026-12-04: "with the flag gone the
+framework shd use !(can this action be completed autonomously)", so the
+StatusVerifier's per-run copy decides nothing either, and the two rules that
+read it (core.constants.action_is_autonomous, autonomy_needs_user) are gone.
+A step cannot complete alone while its own ask to its person is open
+(hartos.lifecycle_hooks.step_open_ask).  The census of banked values
+(2026-09-26: 'yes', missing, 'no', None, 'no - requires specific dish
+constraints...') is pinned below as ignored by CREATE's continuation.
 
-The source guard at the bottom fails CI on a new private copy.
+The source guard at the bottom fails CI on any code that reads the field as a
+verdict again.
 """
 import ast
 import os
@@ -25,57 +27,10 @@ if _ROOT not in sys.path:
 
 _MISSING = object()
 
-# (stored value, today's answer).  Every shape in the census above.
-CENSUS = [
-    ('yes', True),
-    ('no', False),
-    (_MISSING, False),
-    (None, False),
-    ('no - requires specific dish constraints, which the user must give', False),
-]
+# Every stored shape in the census above.
+CENSUS = ['yes', 'no', _MISSING, None,
+          'no - requires specific dish constraints, which the user must give']
 _IDS = ['yes', 'no', 'missing', 'None', 'no-with-reason']
-
-
-def _action(value):
-    a = {'action_id': 1, 'action': 'do the thing', 'recipe': []}
-    if value is not _MISSING:
-        a['can_perform_without_user_input'] = value
-    return a
-
-
-# ── the rule itself ─────────────────────────────────────────────────────
-
-@pytest.mark.parametrize('value,autonomous', CENSUS, ids=_IDS)
-def test_the_rule_answers_every_census_value_as_today(value, autonomous):
-    from core.constants import action_is_autonomous
-    assert action_is_autonomous(
-        _action(value).get('can_perform_without_user_input')) is autonomous
-
-
-@pytest.mark.parametrize('value', [' Yes ', 'YES', 'yes\n'])
-def test_the_rule_reads_yes_as_the_session_reader_always_did(value):
-    """REUSE's session reader already stripped and lower-cased before its
-    compare; the rule keeps that, so no reader got stricter.  (No banked
-    recipe holds such a value today; the raw-compare sites would have said
-    False for it.)"""
-    from hartos.lifecycle_hooks import action_is_autonomous
-    assert action_is_autonomous(value) is True
-
-
-@pytest.mark.parametrize('value,autonomous', CENSUS, ids=_IDS)
-def test_autonomous_and_needs_user_never_both_hold(value, autonomous):
-    from hartos.lifecycle_hooks import action_is_autonomous, autonomy_needs_user
-    v = _action(value).get('can_perform_without_user_input')
-    assert not (action_is_autonomous(v) and autonomy_needs_user(v))
-
-
-def test_lifecycle_hooks_reexports_the_same_two_rules():
-    """One definition, two import paths: callers that import from
-    hartos.lifecycle_hooks get the core.constants objects, not copies."""
-    import core.constants as cc
-    import hartos.lifecycle_hooks as lh
-    assert lh.action_is_autonomous is cc.action_is_autonomous
-    assert lh.autonomy_needs_user is cc.autonomy_needs_user
 
 
 # ── CREATE should_continue_autonomously (review of cc1393825) ──────────
@@ -86,13 +41,12 @@ def _lift_should_continue(user_tasks):
     exec'd with its collaborators injected, as the create tests do."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
-    from core.constants import autonomy_needs_user
     path = os.path.join(_ROOT, 'hartos', 'create_recipe.py')
     src = open(path, encoding='utf-8').read()
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef)
               and n.name == 'should_continue_autonomously')
-    ns = {'user_tasks': user_tasks, 'autonomy_needs_user': autonomy_needs_user,
+    ns = {'user_tasks': user_tasks,
           'TaskStatus': SimpleNamespace(IN_PROGRESS='in_progress'),
           'current_app': SimpleNamespace(logger=MagicMock())}
     exec(ast.get_source_segment(src, fn), ns)
@@ -112,7 +66,7 @@ def _ledger_with_next(context, blocked_reason=None):
 # Owner 2026-12-02 (D3): a saved "can run without the user" flag on the next
 # task no longer decides whether CREATE carries on; only this run's own block
 # for the person's answer (input_required) does.
-@pytest.mark.parametrize('value', [v for v, _ in CENSUS], ids=_IDS)
+@pytest.mark.parametrize('value', CENSUS, ids=_IDS)
 def test_create_continuation_ignores_the_saved_flag(value):
     ctx = {} if value is _MISSING else {'can_perform_without_user_input': value}
     should_continue = _lift_should_continue(_ledger_with_next(ctx))
@@ -125,15 +79,14 @@ def test_create_continuation_still_stops_on_input_required():
     assert should_continue('u_1') is False
 
 
-# ── source guard: no private copy of either answer ─────────────────────
+# ── source guard: nothing reads the field as a verdict ─────────────────
 
 _VOCAB = ('can_perform_without_user_input', 'autonom')
 _SKIP_DIRS = {'venv', '.venv', 'venv311', 'node_modules', '.git', 'tests',
               'build', 'dist', '__pycache__', '.claude', 'python-embed',
               'site-packages', '.cache'}
-# The two rules themselves, and nothing else.
-_OWNERS = {('core/constants.py', 'action_is_autonomous'),
-           ('core/constants.py', 'autonomy_needs_user')}
+# No owner: the field decides nothing (owner 2026-12-04).
+_OWNERS = set()
 _FIELD = 'can_perform_without_user_input'
 
 
@@ -273,9 +226,9 @@ def _repo_checks():
 def test_source_guard_is_autonomous_has_one_rule():
     offenders = _repo_checks()
     assert offenders == [], (
-        "a private answer to can_perform_without_user_input; ask "
-        "core.constants.action_is_autonomous (may it run alone?) or "
-        "autonomy_needs_user (must it stop for the user?) instead:\n  "
+        "can_perform_without_user_input read as a verdict; the field decides "
+        "nothing (owner 2026-12-04): a step waits while its own ask to its "
+        "person is open (hartos.lifecycle_hooks.step_open_ask):\n  "
         + '\n  '.join(offenders))
 
 

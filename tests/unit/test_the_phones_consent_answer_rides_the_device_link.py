@@ -138,7 +138,12 @@ def test_the_three_consent_calls_resolve_to_the_desktops_own_route():
         assert aliases.resolve(method, url) is None, (method, url)
 
 
-def test_the_handshake_names_the_consent_rows(desktop):
+def test_the_handshake_names_the_consent_rows(desktop, monkeypatch):
+    # HARTOS's own app is this one (no /prompts): the agent-list row, which
+    # b49be9ffd judges on HARTOS's app and keeps while none is loaded, is not
+    # claimed here.
+    monkeypatch.setitem(sys.modules, 'hart_intelligence',
+                        types.SimpleNamespace(app=desktop.app))
     with _installed(desktop):
         assert adapter.install(desktop.app)
         paths = PeerLink._get_local_capabilities()['mobile_paths']
@@ -151,9 +156,14 @@ def test_the_rows_that_were_there_are_still_there():
     for row in (f'POST {CLOUD} /chat/teachme2 150', f'POST {CLOUD} /chat/custom_gpt 150',
                 f'POST {CLOUD} /api/agent/approval 15', f'POST {CLOUD} /api/vision/frame 5',
                 # 6a1f8c006: PersonAsk.read, the ask a tapped Firebase banner names
-                f'GET {CLOUD} /api/agent/approval 15'):
+                f'GET {CLOUD} /api/agent/approval 15',
+                # a7f85e29e: an agent's photo; 07a6d6307: the agent list (on
+                # HARTOS's own app since b49be9ffd) and its portraits
+                f'POST {CLOUD} /makeit/upload_image/ 15',
+                f'GET {aliases.MAILER} /getprompt_userid/ 15',
+                f'GET {CLOUD} /uploads/ 15'):
         assert row in served
-    assert len(served) == 8
+    assert len(served) == 11   # the eight above and the three consent ROWS
 
 
 def test_a_desktop_without_the_consent_route_claims_none_of_them():

@@ -486,7 +486,11 @@ def computer_control_block(agent_id, *, wait=True,
         from integrations.agent_engine.dispatch import (
             is_current_request_autonomous)
         background = is_current_request_autonomous()
-    except Exception:  # noqa: BLE001 -- unknown is a watched turn: it waits
+    except Exception:  # noqa: BLE001 -- unknown is a watched turn
+        # Whether it then waits is the caller's wait flag; the closing log
+        # line says which.
+        logger.warning('computer control: could not tell whose turn this is; '
+                       'treating it as a watched turn', exc_info=True)
         background = False
     waits = bool(wait) and not background
     started = time.monotonic()

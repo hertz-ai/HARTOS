@@ -380,11 +380,15 @@ def _try_install_hevolvearmor() -> Tuple[bool, str]:
     if key_file and os.path.isfile(key_file):
         try:
             with open(key_file, 'rb') as f:
-                raw = f.read().strip()
+                raw = f.read()
+            # The producer writes the raw 32-byte key, which can open or close
+            # with any byte; only a hex key file has a line ending to strip.
+            # Stripping raw bytes cut build #32's key (first byte 0x0d) to 31
+            # and no armored import decrypted (12-06).
             if len(raw) == 32:
                 key = raw
-            elif len(raw) == 64:
-                key = bytes.fromhex(raw.decode('ascii'))
+            elif len(raw.strip()) == 64:
+                key = bytes.fromhex(raw.strip().decode('ascii'))
         except Exception as e:
             logger.debug(f"[armor] key file read failed: {e}")
 

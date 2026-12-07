@@ -193,6 +193,27 @@ def test_the_probe_retries_one_goal_per_interval(session_factory):
     assert ad._RESUME_RETRY_INTERVAL_S >= 1800
 
 
+def test_the_first_probe_after_boot_is_due_at_once(session_factory, monkeypatch):
+    """CI 2026-12-04 (run 47418097849, Python tests shard 0/8): the two probe
+    tests above read [] where a goal was due, and the third call fired only
+    once the stored time was moved back one interval, so that runner's
+    time.monotonic() read under _RESUME_RETRY_INTERVAL_S.  monotonic() counts
+    from the machine's boot, and the module's never-probed 0.0 was read as a
+    probe at boot: a node up for less than the interval waited out its own
+    uptime before its first probe.  Pinned on any box: the clock reads as a
+    node six minutes after boot (the daemon's 300 s boot grace, then its
+    first tick)."""
+    clock = [360.0]
+    monkeypatch.setattr(ad.time, 'monotonic', lambda: clock[0])
+    db = session_factory()
+    _goal(db, 'g-first', _daemon_paused(T0))
+    _goal(db, 'g-next', _daemon_paused(T0 + timedelta(hours=1)))
+    assert _resume_goals_paused_for_a_cleared_cause(db, cause_cleared=False) == ['g-first']
+    assert _resume_goals_paused_for_a_cleared_cause(db, cause_cleared=False) == []
+    clock[0] += ad._RESUME_RETRY_INTERVAL_S
+    assert _resume_goals_paused_for_a_cleared_cause(db, cause_cleared=False) == ['g-next']
+
+
 def test_a_refused_write_leaves_the_goal_as_it_was(session_factory):
     db = session_factory()
     _goal(db, 'g-x', _daemon_paused(T0))

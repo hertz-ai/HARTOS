@@ -19,8 +19,8 @@ WHAT WENT WRONG (central, 2026-11-20, goal 74416785, rice)
 THE RULE (goal and peer turns: core.agent_tools.recall_runs_on_a_background_turn,
 the one rule free_text_recall reads too)
   - the reader, asked strictly, raises when it read nothing, the way
-    search_long_term_memory's stores raise: the tool answers
-    core.tool_refusal.recall_failed;
+    search_long_term_memory's stores raise: the tool raises
+    core.tool_refusal.recall_failed (design d2; read here as its text);
   - read and nothing matched: core.tool_refusal.nothing_recalled, the answer
     the recall tools give, naming the dates only when dates were asked;
   - a person's turn and a run with no id keep their exact old strings;
@@ -99,9 +99,12 @@ def sml(monkeypatch):
 
 
 def _tool():
-    """get_chat_history over the REAL hartos.helper reader."""
+    """get_chat_history over the REAL hartos.helper reader, read as the model
+    reads it: the recall_failed refusal it raises is its text (design d2,
+    tests/unit/tool_reply)."""
     from core.agent_tools import build_core_tool_closures
     from hartos import helper
+    from tests.unit.tool_reply import as_the_model_reads
     ctx = {k: None for k in (
         'user_id', 'prompt_id', 'agent_data', 'helper_fun', 'user_prompt',
         'request_id_list', 'recent_file_id', 'scheduler',
@@ -113,7 +116,8 @@ def _tool():
                recent_file_id={}, memory_graph=None, simplemem_store=None,
                helper_fun=helper, send_message_to_user1=mock.Mock(),
                retrieve_json=lambda v: v)
-    return {n: f for n, _, f in build_core_tool_closures(ctx)}['get_chat_history']
+    tool = {n: f for n, _, f in build_core_tool_closures(ctx)}['get_chat_history']
+    return as_the_model_reads(tool)
 
 
 def _run(turn, dates, langchain=False):

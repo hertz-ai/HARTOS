@@ -39,7 +39,7 @@ def _whisper():
     """A decode that writes one word per sound, with its times: 'Okay' for
     the room's word, 'Ball.' for the person's answer.  An interim says 'hel'
     where a sound is, and how long ago the last one ended."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         x = np.abs(np.frombuffer(data[:len(data) - len(data) % 2], dtype='<i2').astype(np.int32))
         loud = (x >= LINE).astype(np.int8)

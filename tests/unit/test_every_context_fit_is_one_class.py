@@ -259,14 +259,19 @@ def test_the_system_prompt_cut_keeps_its_pointer_and_the_note_comes_after(
     assert after <= budget
 
 
-def test_the_visual_leg_keeps_the_one_message_window():
+def test_the_visual_leg_keeps_the_one_message_window(monkeypatch):
     """X9: the visual leg's token limiter keeps at most the window every
     other leg keeps (AUTOGEN_MESSAGE_TOKEN_BUDGET), not 3500.  autogen keeps
     whole messages while a whole per-message cap still fits, then one cut
     message: 40 messages of about 152 tokens kept 2,754 tokens with 3500
-    (measured on the old code, 2026-12-03) and 1,683 with 2500."""
+    (measured on the old code, 2026-12-03) and 1,683 with 2500.  On a turn
+    with a hosted model: on an all-local turn the wire fits the history
+    instead (ContextFit.seat_window; test_one_dropper_keeps_the_prompt_start)."""
     pytest.importorskip('autogen')
     import hartos.helper as helper
+    monkeypatch.setattr(helper, 'config_list', [
+        {'model': 'gpt-4o', 'base_url': 'https://api.example.com/v1',
+         'api_key': 'none'}])
     from autogen.agentchat.contrib.capabilities.transforms_util import count_text_tokens
     from core.constants import AUTOGEN_MESSAGE_TOKEN_BUDGET
     seat = helper.create_visual_agent('u-x9', 'p-x9')[0]

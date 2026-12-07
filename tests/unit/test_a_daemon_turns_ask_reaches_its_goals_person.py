@@ -53,8 +53,11 @@ def _goal(gid, owner_id=None, created_by='system_bootstrap'):
 
 def _ask_tool(user_id, request_ids, user_prompt=None):
     """The ask_person tool of one session, as the create and reuse loops
-    build it (core.agent_tools.build_core_tool_closures)."""
+    build it (core.agent_tools.build_core_tool_closures), answering what the
+    model reads: a refused ask raises core.tool_refusal.ToolRefused with its
+    reply word for word (design d2; tests/unit/tool_reply)."""
     from core.agent_tools import build_core_tool_closures
+    from tests.unit.tool_reply import as_the_model_reads
     user_prompt = user_prompt or f'{user_id}_342'
     ctx = {'user_id': user_id, 'prompt_id': '342', 'agent_data': {},
            'helper_fun': MagicMock(), 'user_prompt': user_prompt,
@@ -62,7 +65,8 @@ def _ask_tool(user_id, request_ids, user_prompt=None):
            'scheduler': None, 'send_message_to_user1': lambda *a, **k: None,
            'retrieve_json': json.loads, 'strip_json_values': lambda d: d,
            'save_conversation_db': lambda *a, **k: None}
-    return {t[0]: t[2] for t in build_core_tool_closures(ctx)}['ask_person']
+    return as_the_model_reads(
+        {t[0]: t[2] for t in build_core_tool_closures(ctx)}['ask_person'])
 
 
 def _asked(node, reply):

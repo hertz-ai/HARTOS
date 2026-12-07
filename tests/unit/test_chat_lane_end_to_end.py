@@ -57,7 +57,7 @@ def lanes():
         lol._request_lanes.clear()
 
 
-def _chat(hie, monkeypatch, body, headers):
+def _chat(hie, monkeypatch, body, headers, in_turn=None):
     """POST ``body`` to the real /chat.  Returns 'registered' when the turn
     got past the lane registration, else the HTTP status it was refused with.
 
@@ -66,8 +66,17 @@ def _chat(hie, monkeypatch, body, headers):
     (the metered self-POST since the review of e0abe7c34 sends prompt_id
     None and draft_first False) reaches get_ans instead.  Without the second
     stop that turn ran to the end of /chat and published to the desktop's
-    bus from a unit test."""
+    bus from a unit test.
+
+    ``in_turn``, when given, gets ``rid_lane``: the (request id, lane) the
+    turn itself reads at the stop point, where its model call goes out.  It
+    is read there and not after the POST because the request's teardown
+    clears the thread's request id on purpose (0516f3981, the stale-id fix
+    of the review of efd223acf, finding 5)."""
     def stop(*_a, **_k):
+        if in_turn is not None and 'rid_lane' not in in_turn:
+            in_turn['rid_lane'] = (hie.thread_local_data.get_request_id(),
+                                   lol.current_lane())
         raise _Stop()
     monkeypatch.setitem(hie.app.config, 'PROPAGATE_EXCEPTIONS', True)
     monkeypatch.setattr(hie, '_persist_language', lambda *a, **k: None)
@@ -215,12 +224,12 @@ def test_the_nodes_own_daemon_turn_keeps_the_lane_dispatch_goal_gave_it(
     assert _chat(hie, monkeypatch, body, headers) == 'registered'
     assert lanes.lane_for_request('daemon_goal-rev-1') == 'revenue'
     # A plain goal's turn: nothing registered; the id's prefix rule says
-    # daemon, which is what the wire stamps right after this turn.
+    # daemon, which is what the wire stamps on the turn's model call.
     body['request_id'] = 'daemon_goal-plain-1'
-    assert _chat(hie, monkeypatch, body, headers) == 'registered'
+    in_turn = {}
+    assert _chat(hie, monkeypatch, body, headers, in_turn) == 'registered'
     assert lanes.lane_for_request('daemon_goal-plain-1') == ''
-    assert hie.thread_local_data.get_request_id() == 'daemon_goal-plain-1'
-    assert lanes.current_lane() == 'daemon'
+    assert in_turn['rid_lane'] == ('daemon_goal-plain-1', 'daemon')
 
 
 @pytest.mark.parametrize('mode', ['keyed', 'keyless'])
@@ -244,11 +253,11 @@ def test_the_experts_inner_chat_call_keeps_the_revenue_turns_lane(hie, lanes, mo
              'model_config': [{'model': 'claude-sonnet-4-5', 'api_key': 'k',
                                'base_url': 'http://172.17.0.1:8100/llm/v1'}],
              'request_id': 'msg_c1_expert'}
-    assert _chat(hie, monkeypatch, inner, headers) == 'registered'
+    in_turn = {}
+    assert _chat(hie, monkeypatch, inner, headers, in_turn) == 'registered'
     assert lanes.lane_for_request('msg_c1_expert') == 'revenue'
-    # What the wire would stamp on the Claude call right after this turn.
-    assert hie.thread_local_data.get_request_id() == 'msg_c1_expert'
-    assert lanes.current_lane() == 'revenue'
+    # What the wire stamps on the Claude call this turn makes.
+    assert in_turn['rid_lane'] == ('msg_c1_expert', 'revenue')
 
 
 def test_a_stranger_naming_a_goals_request_id_does_not_inherit_its_lane(

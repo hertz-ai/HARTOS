@@ -47,8 +47,10 @@ _DEFAULT_MESSAGE = {
 
 
 def _vlm_json(status="IN_PROGRESS", action="left_click", reasoning="doing stuff",
-               coordinate=None, value=None):
-    """Build a VLM-style JSON response string."""
+               coordinate=None, value=None, previous_met=None):
+    """Build a VLM-style JSON response string.  ``previous_met``: the
+    model's judgement of the step that ran before ("Previous met"), left
+    out when None."""
     obj = {
         "Reasoning": reasoning,
         "Next Action": action if status != "DONE" else "None",
@@ -57,6 +59,8 @@ def _vlm_json(status="IN_PROGRESS", action="left_click", reasoning="doing stuff"
     }
     if value:
         obj["value"] = value
+    if previous_met is not None:
+        obj["Previous met"] = previous_met
     return json.dumps(obj)
 
 
@@ -167,10 +171,17 @@ class TestLoop3Iterations:
 
 class TestLoopMaxIterationsCap:
     def test_loop_max_iterations_cap(self):
-        """VLM always returns IN_PROGRESS -- loop must stop at max_iterations=5."""
+        """VLM always returns IN_PROGRESS -- loop must stop at max_iterations=5.
+
+        Every capture here is the same image, so each click leaves the screen
+        as it was.  Since 5c29a2808 / 164d3b782 (owner 11-21) three such
+        steps in a row end the run as 'no_progress', unless the model judges
+        the step before met ("Previous met": true resets the count).  Each
+        reply here says met, so only the cap can end the run."""
         # All responses are IN_PROGRESS; loop should run exactly 5 times then stop
         always_in_progress = _make_llm_responses(
-            *[{"status": "IN_PROGRESS", "action": "left_click", "reasoning": "iter %d" % i}
+            *[{"status": "IN_PROGRESS", "action": "left_click", "reasoning": "iter %d" % i,
+               "previous_met": True}
               for i in range(20)]
         )
 
@@ -182,6 +193,7 @@ class TestLoopMaxIterationsCap:
              patch(_PATCH_LLM, side_effect=always_in_progress):
             result = run_local_agentic_loop(_DEFAULT_MESSAGE, tier="inprocess", max_iterations=5)
 
+        assert result["exit_reason"] == "max_iterations", result["exit_reason"]
         responses = result["extracted_responses"]
         assert len(responses) == 5
         # All should be action type (no completion since DONE was never returned)
