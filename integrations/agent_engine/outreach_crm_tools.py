@@ -622,10 +622,11 @@ def _load_prospects() -> Dict:
     """Load prospect data from local JSON store. Thread-safe.
 
     No store yet reads as the empty store (said at debug).  A store that
-    cannot be read reads as empty too, so the next save writes over it:
-    that is a warning with its traceback, paced by core.failure_log_pace,
-    since every outreach tool call, follow-up check and journey tick loads
-    the store; after a good read its next failure is logged in full again."""
+    cannot be read reads as empty too, and the next save sets it aside and
+    never writes over it (_save_prospects): that is a warning with its
+    traceback, paced by core.failure_log_pace, since every outreach tool
+    call, follow-up check and journey tick loads the store; after a good
+    read its next failure is logged in full again."""
     from core.failure_log_pace import failure_cleared, log_repeated_failure
     pace = ('outreach_prospects', 'unreadable')
     with _prospect_lock:
@@ -639,7 +640,8 @@ def _load_prospects() -> Dict:
             log_repeated_failure(
                 logger, pace, e,
                 f'The prospect store {_PROSPECT_FILE} could not be read',
-                'it is read as empty, so the next save writes over it')
+                'it is read as empty; the next save sets it aside and never '
+                'writes over it')
         else:
             failure_cleared(pace)
             return data
@@ -656,31 +658,52 @@ def _save_prospects(data: Dict):
     hidden temp file beside it.  The in-place write it replaces left a
     cut-off store, which reads as empty (#384a).
 
-    Safety: refuses to overwrite non-empty data with empty data.  Before an
-    empty save, no store yet is said at debug; a store that cannot be read
-    is written over by the empty store, which is a warning with its
-    traceback, not paced: each one is a store written over.
+    Every save reads the store first (#384b).  No store yet is said at
+    debug, and the save makes it.  A store that cannot be read is never
+    written over: core.file_cache.set_aside_unreadable moves it beside
+    itself as outreach_prospects.corrupt.<hex8>.json, a warning with its
+    traceback says where, and the save writes the new store.  When it
+    cannot be moved the save raises and the store stays as it is; that
+    warning is paced by core.failure_log_pace, since every later save
+    would say it again, and a save that gets past the read clears it.
+    Any other error on the read raises.
+
+    Safety: refuses to overwrite non-empty data with empty data.
     """
+    from core.failure_log_pace import failure_cleared, log_repeated_failure
+    from core.file_cache import atomic_json_write, set_aside_unreadable
+    pace = ('outreach_prospects', 'not set aside')
     with _prospect_lock:
-        prospects = data.get('prospects', {})
-        # Guard: never overwrite existing data with empty
-        if not prospects:
+        try:
+            with open(_PROSPECT_FILE, 'r') as f:
+                existing = json.load(f)
+        except FileNotFoundError:
+            existing = None
+            logger.debug('No prospect store yet at %s; this save makes it',
+                         _PROSPECT_FILE)
+        except json.JSONDecodeError as e:
+            existing = None
             try:
-                with open(_PROSPECT_FILE, 'r') as f:
-                    existing = json.load(f)
-                if existing.get('prospects'):
-                    logger.warning('_save_prospects: refusing to overwrite %d prospects with empty data',
-                                   len(existing['prospects']))
-                    return
-            except FileNotFoundError:
-                logger.debug('No prospect store yet at %s; nothing to keep '
-                             'before the empty save', _PROSPECT_FILE)
-            except json.JSONDecodeError as e:
-                logger.warning('The prospect store %s could not be read before '
-                               'an empty save (%s: %s); the empty store is '
-                               'written over it', _PROSPECT_FILE,
-                               type(e).__name__, e, exc_info=True)
-        from core.file_cache import atomic_json_write
+                aside = set_aside_unreadable(_PROSPECT_FILE)
+            except OSError as moved:
+                log_repeated_failure(
+                    logger, pace, moved,
+                    f'The prospect store {_PROSPECT_FILE} could not be read '
+                    f'({type(e).__name__}: {e}) nor set aside',
+                    'the save is refused and the store stays as it is')
+                raise
+            logger.warning('The prospect store %s could not be read before a '
+                           'save (%s: %s); it is kept as %s, never written '
+                           'over, and this save starts a new store',
+                           _PROSPECT_FILE, type(e).__name__, e, aside,
+                           exc_info=True)
+        failure_cleared(pace)
+        # Guard: never overwrite existing data with empty
+        if (not data.get('prospects') and existing
+                and existing.get('prospects')):
+            logger.warning('_save_prospects: refusing to overwrite %d prospects with empty data',
+                           len(existing['prospects']))
+            return
         atomic_json_write(_PROSPECT_FILE, data, indent=2)
 
 

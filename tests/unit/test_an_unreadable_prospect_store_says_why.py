@@ -13,12 +13,17 @@ these silent since March 2026:
 - outreach_crm_tools._load_prospects: no store yet, the state of every node
   before its first prospect: debug.  A store that cannot be read: a warning,
   paced, since every outreach tool call, follow-up check and journey tick
-  loads the store.  It is read as empty, so the next save writes over it;
-  after a good read its next failure is logged in full again.
-- outreach_crm_tools._save_prospects, the check before an empty save: no
-  store yet: debug.  A store that cannot be read: a warning, not paced,
-  since the empty store is then written over it, so each one is a store
-  written over.
+  loads the store.  It is read as empty, and the next save sets it aside
+  and never writes over it; after a good read its next failure is logged in
+  full again.
+- outreach_crm_tools._save_prospects, the read before every save (#384b; it
+  was the check before an empty save, and a store that could not be read
+  was written over): no store yet: debug.  A store that cannot be read is
+  set aside beside itself as outreach_prospects.corrupt.<hex8>.json, never
+  written over: a warning with its traceback names where it went, and the
+  save writes the new store.  When it cannot be set aside the save raises
+  and the store stays as it is: a warning, paced, since every later save
+  would say it again.
 - journey_engine.JourneyEngine.tick, the stale check: a last activity it
   cannot read as a time.  Every writer stores a naive UTC ISO time, so one
   that cannot be read came from elsewhere: a warning, paced under one key
@@ -26,8 +31,9 @@ these silent since March 2026:
 
 Each fallback stays as it was; the tests check that too.
 
-Real: each function.  Faked: the store's file (the test's own folder) and
-the pacing state (reset per test).
+Real: each function, and core.file_cache's writer and set-aside move.
+Faked: the store's file (the test's own folder), the pacing state (reset
+per test) and, in one test, os.replace refusing the set-aside move.
 
     python -m pytest tests/unit/test_an_unreadable_prospect_store_says_why.py -q
 """
@@ -36,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -48,6 +55,14 @@ if ROOT not in sys.path:
 EMPTY = {'prospects': {}, 'sequences': {}, 'sent_log': []}
 CUT_OFF = '{"prospects": {"p1": {"company": "Clinic", '   # a write cut off midway
 QUIET = {'actions': 0, 'transitions': 0, 'followups_sent': 0}
+ASIDE = re.compile(r'outreach_prospects\.corrupt\.[0-9a-f]{8}\.json')
+
+
+def _kept_aside(store):
+    """The one file beside the store that an unreadable store was set aside as."""
+    kept = [n for n in os.listdir(store.parent) if ASIDE.fullmatch(n)]
+    assert len(kept) == 1, os.listdir(store.parent)
+    return store.parent / kept[0]
 
 
 def _said(caplog, logger_name, level):
@@ -98,7 +113,7 @@ def test_an_unreadable_prospect_store_warns_once_with_its_traceback_and_reads_as
     assert len(said) == 1, _messages(caplog)
     line = said[0].getMessage()
     assert str(store) in line and 'JSONDecodeError' in line, line
-    assert 'the next save writes over it' in line, line
+    assert 'the next save sets it aside and never writes over it' in line, line
     assert said[0].exc_info
 
 
@@ -131,19 +146,64 @@ def test_an_empty_save_with_no_store_yet_is_said_at_debug_and_written(store, cap
     assert _said(caplog, crm.logger.name, logging.WARNING) == []
 
 
-def test_an_empty_save_over_an_unreadable_store_says_with_its_traceback_that_it_writes_over_it(
-        store, caplog):
+def test_an_empty_save_over_an_unreadable_store_sets_it_aside_and_says_where_with_its_traceback(
+        store, caplog, fresh_pace):
     from integrations.agent_engine import outreach_crm_tools as crm
     store.write_text(CUT_OFF, encoding='utf-8')
     with caplog.at_level(logging.WARNING, logger=crm.logger.name):
         crm._save_prospects(dict(EMPTY))
-    # As before, and as the line says: the empty store is written over it.
+    # The unreadable store is kept beside the new one, byte for byte.
+    aside = _kept_aside(store)
+    assert aside.read_text(encoding='utf-8') == CUT_OFF
     assert json.loads(store.read_text(encoding='utf-8')) == EMPTY
     said = _said(caplog, crm.logger.name, logging.WARNING)
     assert len(said) == 1, _messages(caplog)
     line = said[0].getMessage()
     assert str(store) in line and 'JSONDecodeError' in line, line
-    assert 'the empty store is written over it' in line, line
+    assert str(aside) in line and 'never written over' in line, line
+    assert said[0].exc_info
+
+
+def test_a_save_with_prospects_over_an_unreadable_store_sets_it_aside_and_saves(
+        store, caplog, fresh_pace):
+    """Before #384b a save with prospects read nothing first, so it wrote
+    over an unreadable store without a word."""
+    from integrations.agent_engine import outreach_crm_tools as crm
+    new = dict(EMPTY, prospects={'p2': {'company': 'Salon'}})
+    store.write_text(CUT_OFF, encoding='utf-8')
+    with caplog.at_level(logging.WARNING, logger=crm.logger.name):
+        crm._save_prospects(new)
+        assert crm._load_prospects() == new
+    assert _kept_aside(store).read_text(encoding='utf-8') == CUT_OFF
+    said = _said(caplog, crm.logger.name, logging.WARNING)
+    assert len(said) == 1, _messages(caplog)
+    assert said[0].exc_info
+
+
+def test_an_unreadable_store_that_cannot_be_set_aside_stops_the_save_and_stays(
+        store, caplog, fresh_pace, monkeypatch):
+    from integrations.agent_engine import outreach_crm_tools as crm
+    real_replace = os.replace
+
+    def held(src, dst):
+        if os.path.basename(src) == store.name:      # the set-aside move
+            raise PermissionError(13, 'held open by another handle', src)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', held)
+    store.write_text(CUT_OFF, encoding='utf-8')
+    new = dict(EMPTY, prospects={'p2': {'company': 'Salon'}})
+    with caplog.at_level(logging.WARNING, logger=crm.logger.name):
+        for _ in range(2):
+            with pytest.raises(PermissionError):
+                crm._save_prospects(new)
+    assert store.read_text(encoding='utf-8') == CUT_OFF
+    assert os.listdir(store.parent) == [store.name]
+    said = _said(caplog, crm.logger.name, logging.WARNING)
+    assert len(said) == 1, _messages(caplog)    # paced: the second save adds no line
+    line = said[0].getMessage()
+    assert str(store) in line and 'JSONDecodeError' in line, line
+    assert 'PermissionError' in line and 'the save is refused' in line, line
     assert said[0].exc_info
 
 
