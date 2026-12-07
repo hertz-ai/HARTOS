@@ -16,10 +16,9 @@ import re
 import ast
 # autogen is imported lazily — it drags google.api_core (~7.6s) + flaml +
 # the contrib capabilities chain -> llmlingua -> torch (~4.2s) at import
-# time, but every autogen.* / transform_messages.* / transforms.* use in
-# this module is INSIDE a function (AST-verified: zero module-level uses;
-# used only in create_visual_agent, the agent builders, and
-# _context_limiter_classes, whose two class bases resolve on its first call).
+# time, but every autogen.* / transform_messages.* use in this module is
+# INSIDE a function (AST-verified: zero module-level uses; used only in
+# create_visual_agent and the agent builders).
 # `import helper` is on the backend-boot critical path (create_recipe /
 # reuse_recipe / gather_agentdetails all import it), so deferring autogen
 # here is what actually keeps it out of the boot.  Same proxy + test as
@@ -28,17 +27,15 @@ from core.optional_import import lazy_module
 # The fabrication gate in reuse_recipe keys on this EXACT string to tell a
 # back-filled stand-in from a real tool result — one definition, no drift.
 from core.constants import (
-    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, empty_search_result,
-    outline_marker)
-from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, finish_without_marker,
-                               refusal_lets_step_finish)
-# This module's own ``autogen`` proxy is bound below on_autogen_import, its
-# hook (the gate on every seat's code blocks); nothing here uses the name at
-# import time.
+    EMPTY_SEARCH_RESULT, HISTORICAL_TOOL_PLACEHOLDER, PERSON_SEATS, TERMINATE_TOKEN,
+    empty_search_result, outline_marker)
+from core.tool_refusal import (FINISH_WITHOUT_JUDGE_RULE, ToolRefused,
+                               finish_without_marker, refusal_lets_step_finish)
+# This module's own ``autogen`` proxy is bound below
+# force_apply_autogen_json_fix, which its hook (on_autogen_import) installs;
+# nothing here uses the name at import time.
 transform_messages = lazy_module(
     "autogen.agentchat.contrib.capabilities.transform_messages")
-transforms = lazy_module(
-    "autogen.agentchat.contrib.capabilities.transforms")
 import json
 import math
 from flask import current_app
@@ -140,13 +137,6 @@ except Exception as _search_err:
     search = None
 
 
-# The control token autogen agents emit to end a round — the same literal the
-# UserProxyAgents carry as ``default_auto_reply``.  Named here, next to the
-# predicate that consumes it, so the guard below and the check agree by
-# construction instead of by two copies of a string.
-_TERMINATE_TOKEN = "TERMINATE"
-
-
 def _is_terminate_msg(msg: dict) -> bool:
     """Null-safe AutoGen termination check.
 
@@ -157,11 +147,12 @@ def _is_terminate_msg(msg: dict) -> bool:
     Deliberately a SUBSTRING match: autogen's own convention is that a model
     ends its final answer with "… TERMINATE", so the token has to be honoured
     mid-content.  That is exactly why a CONSUMED token must never be merged
-    into unrelated content — see the stale-terminate rule in
-    ``validate_messages``.
+    into unrelated content — see the stale-terminate rule the guard in
+    ``validate_messages`` applies (ContextFit.role_order_runs).  The token is
+    core.constants.TERMINATE_TOKEN, the one that rule reads.
     """
     content = msg.get("content") if isinstance(msg, dict) else None
-    return content is not None and _TERMINATE_TOKEN in content
+    return content is not None and TERMINATE_TOKEN in content
 try:
     redis_client = redis.StrictRedis(
         host=os.environ.get('REDIS_HOST', 'localhost'),
@@ -893,8 +884,8 @@ def _google_search_failure(error):
             "GOOGLE_CSE_ID")
 
 
-def google_search_refusal(error, keyless_tried=True) -> str:
-    """What google_search answers when no search gave a result and the Google
+def google_search_refusal(error, keyless_tried=True) -> ToolRefused:
+    """What google_search raises when no search gave a result and the Google
     call raised: a core.tool_refusal refusal that says what was wrong and how
     to fix it, never the error's own text (it carries the key).
 
@@ -907,15 +898,14 @@ def google_search_refusal(error, keyless_tried=True) -> str:
     search the same way, so that refusal says not to call google_search
     again (review of a59caf223, F2: it said "Search again with different
     words", and every retry got the same 401)."""
-    from core.tool_refusal import RETRY_LATER, refuse
+    from core.tool_refusal import RETRY_LATER
     what, owner_fix = _google_search_failure(error)
     if not keyless_tried and not _google_search_may_answer_again(error):
-        return refuse(
+        return ToolRefused(
             'google_search',
             f"{what}, so no result came back",
             "Google answers every search from this chat the same way until "
-            "the machine's owner fixes it, so tell the person plainly that "
-            "the web search is not working; do not make up a link or cite a "
+            "the machine's owner fixes it; do not make up a link or cite a "
             f"source.  The machine's owner can fix it: {owner_fix} (this "
             "chat's search asks Google only), or set SEARXNG_URL to a "
             "SearXNG server so the agents' search needs no Google key",
@@ -924,7 +914,7 @@ def google_search_refusal(error, keyless_tried=True) -> str:
              if keyless_tried else '')
     keyless_fix = (", or set SEARXNG_URL to a SearXNG server for the keyless "
                    "search" if keyless_tried else '')
-    return refuse(
+    return ToolRefused(
         'google_search',
         f"{first}{what}, so no result came back",
         "Search again with different words, or tell the person plainly that "
@@ -989,11 +979,12 @@ def top5_results(query):
             current_app.logger.warning(
                 "top5_results: keyless search found nothing and no Google key "
                 f"is set, for: {query}")
-            # What each engine really answered goes with it: an engine that
-            # refused (a captcha, a bot check) is not one that found nothing,
-            # and the agent is told which and what to do.
-            said, refused = keyless_search_report()
-            return empty_search_result(said, refused)
+            # What each engine really answered goes with it, in the one
+            # search refusal (owner 2026-12-01, D1: an empty search counts
+            # as a failure): the agent is told which engine said what, not
+            # to search again now, and the owner's fix.
+            said, _refused = keyless_search_report()
+            raise empty_search_result(said)
         try:
             top_2_search_res = search.results(query, 2) or []
         except Exception as e:
@@ -1006,7 +997,9 @@ def top5_results(query):
                 current_app.logger.warning(
                     f"top5_results: keyless search found nothing and {what}, "
                     f"for: {query}")
-                return google_search_refusal(e)
+                # ``from None``: the error (its url carries the key) is not
+                # chained to the refusal any reader might print.
+                raise google_search_refusal(e) from None
             # No connection, a timeout, a 5xx, a 429 that names no quota:
             # ask once more and return that call's rows, as top5_results did
             # before a59caf223 (results(query, 2), then results(query, 4)).
@@ -1021,7 +1014,7 @@ def top5_results(query):
                 current_app.logger.warning(
                     f"top5_results: keyless search found nothing and, asked "
                     f"twice, {what}, for: {query}")
-                return google_search_refusal(again)
+                raise google_search_refusal(again) from None
         # langchain answers an empty search with [{'Result': 'No good Google
         # Search Result was found'}], a row with no 'link'.
         top_2_search_res_link = [res['link'] for res in top_2_search_res
@@ -1076,6 +1069,10 @@ def top5_results(query):
             current_app.logger.warning("Crawl4AI API service unavailable, using fallback")
             raise Exception("Crawl4AI service unavailable")
 
+    except ToolRefused:
+        # The search's own refusal (no result, a refused key): the caller's
+        # answer, never this fallback's crawl of no links (D2).
+        raise
     except Exception as e:
         current_app.logger.warning(f"Crawl4AI API method failed: {e}, trying fallback")
 
@@ -2275,299 +2272,6 @@ def answered_call_ids(m):
     return ids
 
 
-# ─── Context-window limiters ─────────────────────────────────────────────
-# autogen 0.2.37's MessageHistoryLimiter and MessageTokenLimiter both end the
-# same way (transforms.py:105-106 and :235-236):
-#
-#     if not transforms_util.is_tool_call_valid(truncated_messages):
-#         truncated_messages.pop()
-#
-# is_tool_call_valid() looks only at the FIRST message (role == 'tool',
-# transforms_util.py:117-118), and pop() removes the LAST.  So whenever the
-# window opens on a tool result, the limiter keeps that orphan and throws away
-# the newest message -- usually the instruction the agent is being asked to
-# answer.
-#
-# Live 2026-09-13 11:27:21, CREATE 87400889007 flow 1 action 3: the newest
-# message was ChatInstructor's recipe request.  The StatusVerifier's window
-# opened on two tool results, and the verifier got everything except the
-# request.  09:15-12:35 the same day, 255 of 1,549 ToolMessageHandler inputs
-# opened on a tool result; its own pre-steps explain at most 11 of them.
-#
-# The orphan is not handled here.  ToolMessageHandler comes next in every
-# chain that reaches a model and already converts or drops a leading tool
-# message (and any other orphan).  So the one correction is to put the newest
-# message back; the window is otherwise autogen's own.
-_CONTEXT_LIMITER_CLASSES = None
-
-
-def _context_limiter_classes():
-    """autogen's two limiters with the newest message kept (see above).
-
-    Built on first use, not at module level, so `import helper` still does not
-    import autogen (see the note at the top of this module and
-    tests/unit/test_lazy_autogen_import.py).
-    """
-    global _CONTEXT_LIMITER_CLASSES
-    if _CONTEXT_LIMITER_CLASSES is not None:
-        return _CONTEXT_LIMITER_CLASSES
-
-    def dropped_newest(messages, kept):
-        # autogen pops only when the window's first message is a tool result,
-        # and after the pop that message is still first -- or nothing is left.
-        return (kept is not messages and bool(messages)
-                and (not kept or kept[0].get('role') == 'tool'))
-
-    def note(which, newest):
-        _safe_log('info',
-                  f"[NEWEST-KEPT] autogen {which} opened its window on a tool "
-                  f"result and would have dropped the newest message "
-                  f"(role={newest.get('role')}, name={newest.get('name')}); kept it")
-
-    def same_message(kept_msg, original):
-        # The history limiter keeps the caller's dicts; the token limiter
-        # keeps deep copies whose content it may have cut from the tail
-        # (autogen's cut keeps the head).  So: the same dict, or the same
-        # speaker and call id with the kept content a head of the original.
-        if kept_msg is original:
-            return True
-        if not isinstance(kept_msg, dict) or not isinstance(original, dict):
-            return False
-        if any(kept_msg.get(k) != original.get(k)
-               for k in ('role', 'name', 'tool_call_id')):
-            return False
-        a, b = kept_msg.get('content'), original.get('content')
-        if isinstance(a, str) and isinstance(b, str):
-            return b.startswith(a[:200])
-        return a == b
-
-    def restore_protected(which, messages, kept, bound=None):
-        # Put back every message of the ONE protected set
-        # (core.llm_outbound_logger.protected_messages, which the wire trim
-        # never drops either) that autogen's window left out.  Live
-        # 2026-09-27, REUSE probe liveprobe_reuse_1: 99 of 113
-        # ToolMessageHandler inputs held no message from User -- the token
-        # limiter keeps the newest ~2500 tokens and the task turn is the
-        # oldest message -- so the user's words reached 4 of 77 LLM calls.
-        # Each goes back in its place (before the first kept message that is
-        # newer), cut by ``bound`` like any other message.
-        from core.llm_outbound_logger import protected_messages
-        if kept is messages:
-            return kept
-        missing = [p for p in protected_messages(messages)
-                   if not any(same_message(k, p) for k in kept)]
-        if not missing:
-            return kept
-        kept = list(kept)
-
-        def original_index(k):
-            return next((i for i in range(len(messages) - 1, -1, -1)
-                         if same_message(k, messages[i])), len(messages))
-
-        for p in sorted(missing, key=lambda m: next(
-                i for i, x in enumerate(messages) if x is m)):
-            p_idx = next(i for i, x in enumerate(messages) if x is p)
-            at = next((j for j, k in enumerate(kept)
-                       if original_index(k) > p_idx), len(kept))
-            kept.insert(at, bound(p) if bound else p)
-            _safe_log('info',
-                      f"[PROTECTED-KEPT] autogen {which} dropped a protected "
-                      f"message (role={p.get('role')}, name={p.get('name')}); "
-                      f"put it back at {at}")
-        return kept
-
-    class HistoryLimiter(transforms.MessageHistoryLimiter):
-        def apply_transform(self, messages):
-            kept = super().apply_transform(messages)
-            newest = messages[-1] if messages else None
-            if dropped_newest(messages, kept) and all(m is not newest for m in kept):
-                # The window holds the caller's own dicts, and with room for
-                # two or more messages the newest is the last one autogen put
-                # in -- so the message it popped is exactly this one.
-                kept.append(newest)
-                note('MessageHistoryLimiter', newest)
-            return restore_protected('MessageHistoryLimiter', messages, kept)
-
-    class TokenLimiter(transforms.MessageTokenLimiter):
-        #: Set by token_limiter(turn_window=True): the task turn gets the
-        #: served window's message room (_turn_room), see _widen_turns.
-        #: False: the configured caps only, as autogen's.
-        _turn_window = False
-
-        def apply_transform(self, messages):
-            # autogen's per-message cut (_truncate_tokens below) is handed
-            # the text alone, never the role.  The texts of user turns --
-            # the only turns that keep their head (must_keep_head) -- are
-            # noted here so the cut can tell them apart.  Review of
-            # e1a1aa233: an assistant or tool message holding the separator
-            # kept its head too (~6,000 tokens against 2,500).
-            self._user_texts = {
-                m['content'] for m in messages
-                if isinstance(m, dict) and m.get('role') == 'user'
-                and isinstance(m.get('content'), str)}
-            self._room = self._turn_room()
-            kept = super().apply_transform(messages)
-            if dropped_newest(messages, kept):
-                # autogen cuts the newest message first, with nothing yet
-                # counted against the budget: to max_tokens_per_message, or to
-                # max_tokens when that is smaller.  Give it the same cut.
-                newest = self._bound_message(messages[-1])
-                kept.append(newest)
-                note('MessageTokenLimiter', newest)
-            kept = restore_protected('MessageTokenLimiter', messages, kept,
-                                     bound=self._bound_message)
-            kept = self._widen_turns(messages, kept)
-            return [self._bound_tool_responses(m) for m in kept]
-
-        def _turn_room(self):
-            # The tokens one message of THIS turn's model may hold
-            # (core.llm_outbound_logger.turn_message_room, the wire's message
-            # floor of the live window; None for a hosted model), read per
-            # call: a session keeps its agents across turns and models
-            # (bind_agents_to_turn_model) and llama-server respawns on a tier
-            # change.  The turn's model is get_llm_config's, the list every
-            # seat is bound to.  None, the configured caps, when this limiter
-            # is not in turn-window mode or the room cannot be read.
-            if not self._turn_window:
-                return None
-            try:
-                from core.llm_outbound_logger import turn_message_room
-                room = turn_message_room(get_llm_config()['config_list'])
-            except Exception as e:
-                _safe_log('warning', f"[TURN-WINDOW] message room unreadable, "
-                                     f"configured caps kept: {e}")
-                return None
-            return room if room and room > self._max_tokens_per_message else None
-
-        def _widen_turns(self, messages, kept):
-            # The task turn (core.llm_outbound_logger._task_turn, one of the
-            # protected messages: the newest turn from a person's seat)
-            # carries the first step and the goal's or the person's words;
-            # it keeps up to the turn window's room instead of the
-            # per-message cap.  Only that one: autogen's loop above counted
-            # it at the configured cap, so the history it keeps is unchanged,
-            # and the wire trim is still the last bound.  Live 2026-11-21
-            # (c461aaacc's measure): a CREATE step carried the coding goal's
-            # prompt cut to its first 1,000 tokens, which ends inside
-            # workflow step 5, so steps 6-11 never reached a step.
-            if not self._room:
-                return kept
-            from core.llm_outbound_logger import _task_turn
-            task = _task_turn(messages)
-            if task is None or not isinstance(task.get('content'), str):
-                return kept
-            kept = list(kept)
-            for j, k in enumerate(kept):
-                if not same_message(k, task) or k.get('content') == task['content']:
-                    continue
-                wide = self._truncate_str_to_tokens(task['content'], self._room)
-                if len(wide) > len(k.get('content') or ''):
-                    kept[j] = {**k, 'content': wide}
-            return kept
-
-        def _truncate_tokens(self, text, n_tokens):
-            # autogen keeps a message's first n tokens.  A REUSE dispatch
-            # turn keeps its marker and the user's words whole instead and
-            # loses only steps -- the rule the wire trim applies
-            # (core.llm_outbound_logger.must_keep_head).  Review of
-            # f97b6bed8: words over the 1,000-token per-message cap were cut
-            # here first, the "follow these steps:" boundary with them.
-            from core.llm_outbound_logger import keep_head_cut, must_keep_head
-            from core.constants import WIRE_TRIM_MARKER
-            role = ('user' if text in getattr(self, '_user_texts', ())
-                    else None)
-            keep = must_keep_head(text, role)
-            if not keep:
-                return super()._truncate_tokens(text, n_tokens)
-            util = transforms.transforms_util
-            if util.count_text_tokens(text) <= n_tokens:
-                return text
-            room = (n_tokens - util.count_text_tokens(text[:keep])
-                    - util.count_text_tokens(WIRE_TRIM_MARKER))
-            rest = text[keep:]
-            tail = ''
-            if room > 0 and rest:
-                tail = rest[-max(1, int(len(rest) * room
-                                        / max(1, util.count_text_tokens(rest))
-                                        * 0.9)):]
-            return keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
-
-        def _bound_message(self, msg):
-            # The per-message cut autogen gives every message it keeps (head
-            # kept), for a message put back by restore_protected.  A copy:
-            # the original is the group chat's own.
-            msg = dict(msg)
-            util = transforms.transforms_util
-            if (util.is_content_right_type(msg.get('content'))
-                    and util.should_transform_message(
-                        msg, self._filter_dict, self._exclude_filter)):
-                msg['content'] = self._truncate_str_to_tokens(
-                    msg['content'],
-                    min(self._max_tokens, self._max_tokens_per_message))
-            return msg
-
-        def _bound_tool_responses(self, msg):
-            # autogen cuts a message's 'content' and never reads
-            # 'tool_responses'. A bundled tool reply carries every call's
-            # result there too, and ToolMessageHandler's split (#89) rebuilds
-            # one tool message per call from that list, so each cut above was
-            # undone before the request left. Live 2026-09-14 (#104),
-            # Guardian Convergence action 9: two search_long_term_memory
-            # results, 3,386,616 chars together, passed a 1000-token limit and
-            # every call to the hosted model was a bare 400. The bundle is one
-            # message, so its calls share that message's allowance, and only
-            # when they do not fit (fit_texts_to_token_budget). New dicts only:
-            # the list may be the group chat's own.
-            from core.token_utils import fit_texts_to_token_budget
-            responses = msg.get('tool_responses') if isinstance(msg, dict) else None
-            if not isinstance(responses, list) or not responses:
-                return msg
-            slots = [i for i, r in enumerate(responses)
-                     if isinstance(r, dict) and isinstance(r.get('content'), str)]
-            if not slots:
-                return msg
-            fitted = fit_texts_to_token_budget(
-                [responses[i]['content'] for i in slots],
-                min(self._max_tokens, self._max_tokens_per_message))
-            bounded, cut = list(responses), False
-            for i, text in zip(slots, fitted):
-                if text != responses[i]['content']:
-                    bounded[i] = {**responses[i], 'content': text}
-                    cut = True
-            return {**msg, 'tool_responses': bounded} if cut else msg
-
-    _CONTEXT_LIMITER_CLASSES = (HistoryLimiter, TokenLimiter)
-    return _CONTEXT_LIMITER_CLASSES
-
-
-def history_limiter(max_messages, keep_first_message=False):
-    """autogen's MessageHistoryLimiter, minus its newest-message pop (above)."""
-    return _context_limiter_classes()[0](
-        max_messages=max_messages, keep_first_message=keep_first_message)
-
-
-def token_limiter(max_tokens, max_tokens_per_message, min_tokens=0, *,
-                  turn_window=False):
-    """autogen's MessageTokenLimiter, minus its newest-message pop (above).
-
-    ``turn_window``: the seats' context limiter (create_recipe's and
-    reuse_recipe's context_handling).  Its task turn (the person's words
-    and the first step; a goal turn's whole prompt) keeps up to the message
-    room of the model the turn is served by
-    (core.llm_outbound_logger.turn_message_room: 3,072 at a 12,288 window)
-    rather than ``max_tokens_per_message``; every other message, and the
-    budget autogen's loop spends, keep the configured caps.
-    Owner 2026-11-21: "make the agent harness context window aware of the
-    model being served".  Off for every other limiter (the speaker-selection
-    transforms, the tests that hold this class to autogen's own), which keep
-    the fixed caps."""
-    limiter = _context_limiter_classes()[1](
-        max_tokens=max_tokens, max_tokens_per_message=max_tokens_per_message,
-        min_tokens=min_tokens)
-    limiter._turn_window = bool(turn_window)
-    return limiter
-
-
 class ToolMessageHandler:
     """Handles tool messages in the conversation history to prevent tool_call_id errors.
 
@@ -2702,18 +2406,25 @@ class ToolMessageHandler:
         # Fix:
         #   1. Drop empty-content assistant messages that have no tool_calls
         #      / function_call (they're autogen placeholders, not real
-        #      replies).
+        #      replies), the empty user turns that are the same placeholder
+        #      seen from the other side, and a consumed bare TERMINATE.
         #   2. Coalesce consecutive same-role messages by joining their
         #      content with two newlines, so a {Assistant, Assistant} pair
         #      becomes a single Assistant with merged text.  Tool-call /
         #      function-call carrying messages are preserved as-is so
         #      they don't get silently dropped.
         #
+        # The rules, and the measured reason for each, live in
+        # ContextFit.role_order_runs and ContextFit.role_order_join: one plan
+        # with two callers, this guard and the seats' bound
+        # (ContextFit.fit_seat_history), which judges the turns this guard
+        # will make (review rv_d6b2 F1).
+        #
         # This is purely defensive — if the upstream loop emits clean
         # alternating messages, this is a no-op.  Surfaces dropped /
         # merged events at INFO so future diagnoses are visible.
+        from core.llm_outbound_logger import ContextFit
         try:
-            cleaned: List[Dict] = []
             # Accumulate and log ONCE per invocation instead of once per
             # message.  The intent above ("surface dropped/merged events at
             # INFO so future diagnoses are visible") is right and is kept —
@@ -2731,126 +2442,22 @@ class ToolMessageHandler:
             # Demoting to DEBUG was the obvious alternative and is worse: it
             # would silence the signal precisely when a livelock makes it
             # loudest, which is when you need it.
-            _dropped: List[str] = []
-            _dropped_user: List[str] = []
-            _coalesced: List[str] = []
-            # id(merged message) -> the seats its parts were posted from.
-            _merged_from: Dict[int, set] = {}
-            _stale_terms: List[str] = []
-            _last_idx = len(messages) - 1
-            for i, msg in enumerate(messages):
-                role = (msg.get('role') or '').lower()
-                content = msg.get('content')
-                has_calls = bool(msg.get('tool_calls') or msg.get('function_call'))
-                _empty = content is None or (isinstance(content, str) and content.strip() == '')
-                # Drop empty assistant placeholders (no content + no tool calls)
-                if role == 'assistant' and not has_calls and _empty:
-                    _dropped.append(f"{i}({msg.get('name','unknown')})")
-                    continue
-                # Drop an empty USER message too: the same placeholder seen
-                # from the other side.  In a group chat another agent's turn
-                # reaches the speaker as role=user, so an agent that said
-                # nothing arrives as {"role": "user", "content": ""}.  The
-                # hosted Qwen endpoint answers any request holding one with a
-                # bare 400 "invalid request".  Measured on central 2026-09-13:
-                # a recipe request opening with Message[0] user/Assistant ""
-                # failed, and the same conversation passed once that message
-                # had text or was removed, with or without its name field.
-                if role == 'user' and not has_calls and _empty:
-                    _dropped_user.append(f"{i}({msg.get('name','unknown')})")
-                    continue
-                # Drop a CONSUMED bare TERMINATE — same class of artifact as the
-                # empty placeholder above: a control token, already acted on,
-                # carrying no content for the turn being built.
-                #
-                # It matters because the coalescing below CONCATENATES contents.
-                # A stale token merged into a later message makes
-                # _is_terminate_msg (a substring match, by design) fire on that
-                # message, and autogen applies this transform BEFORE any reply
-                # function (conversable_agent.py:2059) — so
-                # check_termination_and_human_reply returns (True, None),
-                # generate_reply returns None, and run_chat breaks
-                # (groupchat.py:1190) without ever calling the model.
-                #
-                # Measured live 2026-09-05, agent 88601674818 action 3: three
-                # attempts in 137 ms, llama-server /slots byte-identical across
-                # the turn, retry budget spent, HITL question repeating forever.
-                #
-                # Only a token that is NOT the last message qualifies.  A live
-                # TERMINATE still terminates — dropping that would loop the
-                # group chat forever, the opposite failure.
-                #
-                # role='tool' is excluded here for the same reason it is
-                # excluded from the coalescing below: a tool message is an
-                # answer slot keyed by tool_call_id, so dropping one always
-                # orphans its call and mints a placeholder over the real
-                # output.  A result that happens to read TERMINATE is a
-                # RESULT, never a control token.  Unlike the coalescing case
-                # this one has not been observed in production — it is the
-                # same invariant applied at the sibling site, pinned by test.
-                if (not has_calls and i < _last_idx
-                        and role != 'tool'
-                        and isinstance(content, str)
-                        and content.strip() == _TERMINATE_TOKEN):
-                    _stale_terms.append(f"{i}({msg.get('name','unknown')})")
-                    continue
-                # Coalesce consecutive same-role messages.
-                #
-                # NOT role='tool'.  A tool message is an ANSWER SLOT addressed
-                # by tool_call_id, not prose: merging two of them keeps only
-                # the first id, so every other call is left unanswered and
-                # :1889 stamps HISTORICAL_TOOL_PLACEHOLDER over output that
-                # really was produced.  The guard already refuses to merge a
-                # message that CARRIES tool_calls for exactly this reason
-                # ("would silently drop the call") — that protected the
-                # question and never the answer, because a tool message has
-                # no 'tool_calls' key and so has_calls is False here.
-                #
-                # Measured live 2026-09-07 on the installed build: 104
-                # occurrences across two log rotations, e.g. 03:47:27 merged
-                # indices 10..16 — seven results into one message, six answers
-                # destroyed in a single call.
-                #
-                # Nothing is lost by excluding them.  The 400 this guard
-                # exists to prevent is the user/assistant alternation rule;
-                # consecutive tool messages are REQUIRED by that same API,
-                # one per tool_call in a parallel-call assistant message.
-                if cleaned:
-                    prev = cleaned[-1]
-                    prev_role = (prev.get('role') or '').lower()
-                    prev_has_calls = bool(prev.get('tool_calls') or prev.get('function_call'))
-                    if (prev_role == role
-                            and role != 'tool'
-                            and not prev_has_calls
-                            and not has_calls
-                            and isinstance(prev.get('content'), str)
-                            and isinstance(content, str)):
-                        merged = prev['content']
-                        if content.strip():
-                            merged = (merged + '\n\n' + content
-                                      if merged.strip() else content)
-                        prev['content'] = merged
-                        _merged_from.setdefault(
-                            id(prev), {str(prev.get('name') or '')}).add(
-                                str(msg.get('name') or ''))
-                        _coalesced.append(f"{i-1}+{i}({role})")
-                        continue
-                cleaned.append(msg)
+            runs, dropped = ContextFit.role_order_runs(messages)
+
+            def _at(i):
+                return f"{i}({messages[i].get('name','unknown')})"
+            _dropped: List[str] = [_at(i) for i, why in dropped if why == 'assistant']
+            _dropped_user: List[str] = [_at(i) for i, why in dropped if why == 'user']
+            _stale_terms: List[str] = [_at(i) for i, why in dropped if why == 'terminate']
+            _coalesced: List[str] = [f"{i-1}+{i}({(messages[i].get('role') or '').lower()})"
+                                     for run in runs for i in run[1:]]
+            cleaned: List[Dict] = []
+            for run in runs:
+                kept = messages[run[0]]
+                if len(run) > 1:
+                    kept['content'] = ContextFit.role_order_join(messages, run)
+                cleaned.append(kept)
             messages = cleaned
-            # A merged turn keeps its first part's name, so a person's reply
-            # merged after a verifier verdict leaves no person seat on the
-            # wire, and the trim's task turn (core.llm_outbound_logger.
-            # _task_turn) could not protect it: live 2026-11-21 12:46:45, the
-            # reply "I am the child" was trimmed from the next step's
-            # request.  The seats it came from are recorded out of band;
-            # renaming it would put the verdict under the person's name.
-            if _merged_from:
-                from core.constants import PERSON_SEATS
-                from core.llm_outbound_logger import note_merged_seats
-                for _m in cleaned:
-                    _seats = _merged_from.get(id(_m))
-                    if _seats and _seats & PERSON_SEATS:
-                        note_merged_seats(_m.get('content'), _seats)
 
             # One line per invocation, only when the guard actually acted.
             # Indices are capped so a pathological turn cannot reintroduce the
@@ -2894,8 +2501,7 @@ class ToolMessageHandler:
         # applies the same rule but only sees local llama-server traffic, so
         # this last step of the agent path applies it too.  Dropping empty
         # user messages above can itself be what leaves none.
-        from core.llm_outbound_logger import ensure_user_turn
-        if ensure_user_turn(messages):
+        if ContextFit.ensure_user_turn(messages):
             current_app.logger.info(
                 "[ROLE-ORDER-GUARD] no user turn left; seeded one "
                 "(WIRE_USER_SEED_TEXT)")
@@ -3417,9 +3023,8 @@ class ToolMessageHandler:
                 continue
             if not words or verdict.get('message') == words:
                 continue
-            from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
-            from core.token_utils import fit_texts_to_token_budget
-            words = fit_texts_to_token_budget([words], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+            from core.llm_outbound_logger import ContextFit
+            words = ContextFit.cap_texts([words])[0]
             current_app.logger.info(
                 f"[VERDICT-WORDS] action {aid}: the verdict carries this run's accepted "
                 f"answer ({len(words)} chars), not the verifier's "
@@ -3848,10 +3453,8 @@ class ToolMessageHandler:
                                 # bound it the way the limiter bounds a tool
                                 # result (#104 review: a peer's whole answer
                                 # reached the model uncut).
-                                from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
-                                from core.token_utils import fit_texts_to_token_budget
-                                _real = fit_texts_to_token_budget(
-                                    [_real], AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)[0]
+                                from core.llm_outbound_logger import ContextFit
+                                _real = ContextFit.cap_texts([_real])[0]
                             placeholder = {
                                 'role': 'tool',
                                 'name': function_name or assistant_msg.get('name', 'Assistant'),
@@ -4259,6 +3862,13 @@ def on_autogen_import():
     only two proxies ran it, so the plan writer ran a person's python block
     with no consent, policy or audit until a CREATE or REUSE seat existed.
 
+    It also installs the tool executor, the one catch for a tool call
+    (force_apply_autogen_json_fix: executor_refusal answers a raise with the
+    refusal's own text, masked, and one record).  Review rv_c33e F1: only
+    create_recipe.create_agents installed it, so a REUSE turn first after a
+    restart, the plan writer and the role path ran autogen's own executor,
+    which answers a raise "Error: <its text>" unmasked and writes no record.
+
     Whichever proxy fires first installs; the rest find it in place and do
     nothing (run_code is looked up on the class at each block)."""
     from autogen.agentchat.conversable_agent import ConversableAgent
@@ -4267,12 +3877,11 @@ def on_autogen_import():
     from core.io_guard import install_autogen_iostream
     install_autogen_iostream()
     ConversableAgent.run_code = gated_run_code
-
-
-#: This module's autogen proxy (see the note at the top): bound here, after
-#: its hook, so the hook exists even when autogen is already imported and
-#: lazy_module runs it at once.
-autogen = lazy_module("autogen", on_import=on_autogen_import)
+    if not force_apply_autogen_json_fix():
+        # The function prints why; lazy_module logs a raising hook as a
+        # WARNING naming what is not in place.
+        raise RuntimeError('the tool executor (force_apply_autogen_json_fix) '
+                           'was not installed')
 
 
 class Action:
@@ -4487,7 +4096,7 @@ _CAMERA_FRAME_POLL_S = 0.25
 
 
 def camera_off_for_this_agent(tool=None):
-    """The refusal a camera tool gives when this computer's owner turned the
+    """The refusal (core.tool_refusal.ToolRefused) a camera tool raises when this computer's owner turned the
     camera off for the turn's own agent (consent_service.turned_off_for, the
     one reading), None when they did not.  The camera is shared and stays on
     for the agents still allowed, so every reader of a frame asks for its
@@ -4499,11 +4108,11 @@ def camera_off_for_this_agent(tool=None):
     from hartos.threadlocal import thread_local_data
     if not turned_off_for('camera_capture', thread_local_data.get_prompt_id()):
         return None
-    from core.tool_refusal import RETRY_NEVER, refuse
+    from core.tool_refusal import RETRY_NEVER
     # The real reason and where the owner acts (owner 2026-11-22: "Real
     # failure reasons should be available to the agent so that it can ask
     # correct questions").
-    return refuse(
+    return ToolRefused(
         tool or _CAMERA_TOOL,
         "the owner of this computer turned the camera off for this agent",
         "Do not ask for the camera again; answer without it. "
@@ -4518,10 +4127,10 @@ def _camera_frame_after_now(user_id):
     (hart_intelligence_entry.parse_visual_context).
 
     No frame is read, and the camera is not woken, for an agent the owner
-    turned the camera off for: RuntimeError with the refusal
-    (camera_off_for_this_agent).  Both tools ask that first and answer it
-    in their own way; this is what makes it hold for any reader of the
-    wait.
+    turned the camera off for: the refusal is raised
+    (camera_off_for_this_agent), and the executor gives it as
+    get_user_camera_inp's answer.  The chat's camera tool asks first and answers in its own way;
+    this is what makes it hold for any reader of the wait.
 
     The call is the agent's need for the camera (owner 2026-11-21: the agent
     decides at reuse time): while it waits the camera is held for this person
@@ -4533,7 +4142,7 @@ def _camera_frame_after_now(user_id):
     pipeline writes to Redis) it reads through get_frame as before."""
     refused = camera_off_for_this_agent()
     if refused:
-        raise RuntimeError(refused)
+        raise refused
     from core.safe_hartos_attr import safe_hartos_attr
     get_frame_store = safe_hartos_attr('get_frame_store')
     store = get_frame_store() if get_frame_store is not None else None
@@ -4564,8 +4173,10 @@ def _camera_frame_after_now(user_id):
 def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual context"],user_id:int,request_id:str) -> str:
     """Answer ``inp`` from the user's latest camera frame.
 
-    Raises RuntimeError when there is nothing to answer from: no frame for
-    this user, or a frame no vision model could read.  Both used to RETURN
+    Raises when there is nothing to answer from: the refusal
+    (_no_camera_frame_reason, a core.tool_refusal.ToolRefused) when no frame
+    came for this user, RuntimeError for a frame no vision model could
+    read.  Both used to RETURN
     'failed to get visual context ask user to check if the camera is turned
     on', so core.tool_logging logged TOOL EXECUTION SUCCESS and
     core.constants.tool_reply_failed (CREATE's trace banker, REUSE's
@@ -4573,17 +4184,14 @@ def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual c
     desktop, agent_system.log + .1, 2026-09-22 to 09-29: 732 calls, all 732
     that sentence, all 732 logged as a success, 530 of them from the daemon's
     own account (hevolve_system_agent), which no camera is ever keyed to.
-    Raised, the call reaches the model as the canonical failure envelope.
-    The text names the camera, never the Redis leg of get_frame: naming Redis
+    Raised, the call reaches the model through the executor's one catch
+    (executor_refusal).  The text names the camera, never the Redis leg of get_frame: naming Redis
     sent agents off to start it (tests/unit/test_get_frame_redis_down.py).
     """
     current_app.logger.info('Using Vision to answer question')
-    # The camera is shared and stays on for the agents still allowed, so an
-    # agent the owner turned it off for is refused here, before any frame is
-    # read (owner 2026-11-21; review of HARTOS 59ff12f67).
-    refused = camera_off_for_this_agent(_CAMERA_TOOL)
-    if refused:
-        raise RuntimeError(refused)
+    # An agent the owner turned the camera off for is refused by the wait
+    # itself, before any frame is read, with this tool's refusal (owner
+    # 2026-11-21; decisions.html B:HP-2: no second check here).
     frame = _camera_frame_after_now(user_id)
     if frame is not None:
         image_path = f"output_images/{user_id}_{request_id}_call.jpg"
@@ -4640,13 +4248,13 @@ def get_user_camera_inp(inp: Annotated[str, "The Question to check from visual c
                 "could read it, so this question about the camera was not "
                 "answered.") from e
     else:
-        raise RuntimeError(_no_camera_frame_reason(inp, user_id))
+        raise _no_camera_frame_reason(inp, user_id)
 
 
 _CAMERA_TOOL = 'get_user_camera_inp'
 
 
-def _no_camera_frame_reason(inp, user_id, tool=None) -> str:
+def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
     """Why get_user_camera_inp (or ``tool``, the chat's Visual_Context_Camera)
     had no frame, after asking through the one ask.
 
@@ -4663,14 +4271,15 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> str:
     2026-11-07: the owner's turns called this tool 28 times with no frame,
     and no ask was ever filed (0 camera_capture rows).
 
-    The text is a core.tool_refusal refusal (owner 2026-11-09: every refusal
-    says what was wrong and what to do), so the model stops calling the
-    camera and tells the person instead of retrying it.  It names the camera,
+    It is a core.tool_refusal.ToolRefused, which the caller raises (owner
+    2026-11-09: every refusal says what was wrong and what to do), so the
+    model stops calling the camera and tells the person instead of retrying
+    it.  It names the camera,
     never the Redis leg of get_frame (tests/unit/test_get_frame_redis_down.py).
     """
-    from core.tool_refusal import RETRY_LATER, RETRY_NEVER, refuse
+    from core.tool_refusal import RETRY_LATER, RETRY_NEVER
     tool = tool or _CAMERA_TOOL
-    nothing = refuse(
+    nothing = ToolRefused(
         tool,
         "no camera frame is shared for this user right now, so there is "
         "nothing to look at",
@@ -4693,29 +4302,28 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> str:
         current_app.logger.exception('camera consent ask could not be made')
         return nothing
     if outcome == OWNER_ASKED:
-        return refuse(
+        return ToolRefused(
             tool,
             "no camera frame is shared yet: the owner of this computer has "
             "been asked to allow the camera",
-            "Tell the person the camera can be used once they allow it on the "
-            "card now showing",
+            "The camera can be used once the person allows it on the card now "
+            "showing",
             retry=RETRY_LATER)
     if outcome == OWNER_ALLOWED:
         # Not "open Nunba": the window may be open with its camera paused
         # (it is freed while no agent needs it, and this call asked for it
         # back) or held by another app (review of 1fef56008).
-        return refuse(
+        return ToolRefused(
             tool,
             f"the owner has allowed the camera, but no camera frame came "
             f"within {CAMERA_FRAME_WAIT_S:g} seconds of this question: this "
             f"computer's Nunba window is closed, or its camera is paused and "
             f"did not start again in time, or another app holds it",
-            "Tell the person you could not see through the camera just now; "
-            "asking again starts a paused camera, with Nunba open on this "
+            "Asking again starts a paused camera, with Nunba open on this "
             "computer and the camera free",
             retry=RETRY_LATER)
     if outcome == OWNER_SAID_NO:
-        return refuse(
+        return ToolRefused(
             tool,
             "the owner of this computer said no to camera access",
             "Do not ask for the camera again; answer without it",
@@ -5321,23 +4929,15 @@ def exclusive_turn(user_prompt, group, wait_s):
 # TURN_WAITERS keeps, per key, the ONE person's turn waiting for the
 # conversation to fall free: the requests whose words it will read, in the
 # order sent.  It is that turn's input only: admit_turn writes it, the
-# waiter takes it once when it enters, and then it is gone.  PERSON_TURNS
-# keeps, per key, the threads whose admitted turn is a person's (with their
-# depth): background work is held while one runs or waits.
+# running turn may take its words at a round (joins_kept_words), the turn
+# that reads the rest takes it once when it enters, and then it is gone.
+# No thread waits on it: the turn that leaves the conversation free starts
+# the one that reads it (leave_admitted_turn; D4, owner 2026-12-01: "do not
+# keep a seperate server keep").  PERSON_TURNS keeps, per key, the threads
+# whose admitted turn is a person's (with their depth): background work is
+# held while one runs or waits.
 TURN_WAITERS = {}
 PERSON_TURNS = {}
-#: A waiting turn says in the log, at most this often, that it still waits
-#: and on whom, so a running turn that never ends (and the foreground mark
-#: the waiter holds meanwhile) shows (review of #288 v2, condition a).
-_WAITER_LOG_EVERY_S = 60
-
-
-def conversation_taken(user_prompt, group):
-    """True while a turn of the conversation runs or a person's turn waits
-    for it (admit_turn)."""
-    key = (user_prompt, group)
-    with _TURNS_IN_FLIGHT_LOCK:
-        return bool(TURNS_IN_FLIGHT.get(key)) or key in TURN_WAITERS
 
 
 def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
@@ -5346,28 +4946,31 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
 
     Returns 'run' when this thread now drives the conversation (marked as
     turn_in_flight marks; it leaves through leave_admitted_turn), 'kept'
-    when a person's turn found it busy, or 'held' when background work found
-    a person's turn running or waiting.
+    when a person's turn found it busy, or 'held' when background work
+    found a person's turn running or waiting.
 
     - A thread that already drives the conversation runs again inside its
       own turn (re-entrant, as turn_in_flight is).
     - A person's turn runs when nothing runs and nobody waits.  Otherwise
       ``kept`` (that request: its words and what replays it) joins the ONE
-      waiting turn's input, and the first kept request starts that turn: a
-      plain thread, never a request's, so no request waits and none pins a
-      server thread (Nunba :5000, 2026-11-26 12:14-12:17 IST: 118 held
-      re-sends).  When the conversation falls free it enters it, atomically,
-      and calls ``run_kept(requests, overdue=...)`` with every request kept
-      meanwhile, in order; the caller reads them as ONE turn and delivers its
-      reply.  ``overdue`` is True when a running turn ended without leaving,
-      so its answer never came; ``still_waiting(requests)`` is called once
-      when a live running turn is still going at the age a person's turn is
-      waited on (_run_the_waiting_turn).
+      waiting turn's input, in the order sent, and the request returns at
+      once: no request waits and none pins a server thread (Nunba :5000,
+      2026-11-26 12:14-12:17 IST: 118 held re-sends).  The running turn
+      may read the words at its next round (joins_kept_words); what is left
+      is read once the conversation falls free, by the waiting turn the
+      turn leaving it starts (leave_admitted_turn), which calls
+      ``run_kept(requests)`` with every request kept meanwhile, in order;
+      the caller reads them as ONE turn and delivers its reply.  No thread
+      waits meanwhile (D4; owner 2026-12-01: "do not keep a seperate server
+      keep").  ``still_waiting(requests)`` is called once, by the busy
+      stretch's timer, if the words still wait at the age a person's turn
+      is waited on (_tell_the_wait_goes_on).
     - Background work (a daemon's, the hive's) never waits: while a person's
       turn runs or waits it is held, and its dispatcher retries it.  One
-      already running ends at its next round boundary: the waiter holds the
-      foreground mark (core.foreground.foreground_request), which
-      background_work_must_yield reads."""
+      already running ends at its next round boundary: the kept words hold
+      a foreground count (core.foreground.enter_foreground) from the first
+      keep until they are read, which background_work_must_yield reads."""
+    from core.foreground import enter_foreground
     key = (user_prompt, group)
     me = threading.get_ident()
     asked = _turn_asks_for()
@@ -5385,8 +4988,13 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
                 waiting = TURN_WAITERS.get(key)
                 if waiting is None:
                     waiting = TURN_WAITERS[key] = {'kept': [], 'run_kept': run_kept,
-                                                   'still_waiting': still_waiting,
-                                                   'since': time.monotonic()}
+                                                   'still_waiting': still_waiting}
+                    # Held until the words are read (_run_the_waiting_turn),
+                    # entered before any thread can see the entry, so that
+                    # exit never comes first.  Only the count's 0->1 edge
+                    # does more (it ends background model calls, marks the
+                    # governor); none of it takes this lock.
+                    enter_foreground()
                     start = waiting
                 waiting['kept'].append(kept)
         elif key in TURN_WAITERS or any(t != me for t in persons):
@@ -5398,28 +5006,35 @@ def admit_turn(user_prompt, group, *, person, kept=None, run_kept=None,
             if person or me in persons:
                 PERSON_TURNS.setdefault(key, {})[me] = persons.get(me, 0) + 1
     if start is not None:
+        # The busy stretch's one timer for its "still working" line (review
+        # rv_303 round 2 S1), kept until the owner rules on dropping it.
+        from core.foreground import FOREGROUND_MARKER_MAX_AGE_S
+        timer = threading.Timer(FOREGROUND_MARKER_MAX_AGE_S, _tell_the_wait_goes_on,
+                                args=(user_prompt, group, start))
+        timer.name, timer.daemon = f'kept-wait-line-{user_prompt}', True
+        start['timer'] = timer
         try:
-            threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, start),
-                             name=f'kept-turn-{user_prompt}', daemon=True).start()
+            timer.start()
         except Exception as e:
-            # No waiter, no keeping: a waiting entry nobody reads would keep
-            # every later message of the conversation for an answer that
-            # never comes (review rv_303 MUST-1; "can't start new thread"
-            # at under 1 GB free commit).  This message is held as before.
-            with _TURNS_IN_FLIGHT_LOCK:
-                if TURN_WAITERS.get(key) is start:
-                    TURN_WAITERS.pop(key, None)
-            _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn could '
-                               f'not start ({e}); this message is held, not kept')
-            verdict = 'held'
-    if verdict != 'run':
+            _safe_log('warning', f'[TURN] {user_prompt} {group}: no timer for the '
+                                 f'"still working" line ({e}); the kept words are '
+                                 f'still read when the running turn leaves')
+    if verdict in ('kept', 'held'):
         _safe_log('info', f'[TURN] {user_prompt} {group}: a turn is running or '
                           f'waiting; this {"message is kept for the waiting turn" if verdict == "kept" else "background turn is held"}')
     return verdict
 
 
 def leave_admitted_turn(user_prompt, group):
-    """Undo one level of this thread's admit_turn mark."""
+    """Undo one level of this thread's admit_turn mark.  When that leaves
+    the conversation free and a person's words were kept meanwhile, start
+    the waiting turn that reads them (_run_the_waiting_turn): the turn that
+    held the conversation hands it over as it leaves, so no thread waits
+    for it (D4).  When no thread can start ("can't start new thread",
+    review rv_303 MUST-1), this thread reads them before it returns, so
+    they are still read and nobody is asked to send them again (owner
+    12-02: "just do a simple replay retry"); what this thread was doing
+    waits for that."""
     key = (user_prompt, group)
     me = threading.get_ident()
     with _TURNS_IN_FLIGHT_LOCK:
@@ -5432,107 +5047,201 @@ def leave_admitted_turn(user_prompt, group):
                 if not persons:
                     del PERSON_TURNS[key]
     _leave_turn(key, me)
+    with _TURNS_IN_FLIGHT_LOCK:
+        waiting = TURN_WAITERS.get(key)
+        if waiting is None or TURNS_IN_FLIGHT.get(key) or waiting.get('started'):
+            return
+        waiting['started'] = True
+    try:
+        threading.Thread(target=_run_the_waiting_turn, args=(user_prompt, group, waiting),
+                         name=f'kept-turn-{user_prompt}', daemon=True).start()
+    except Exception as e:
+        _safe_log('error', f'[TURN] {user_prompt} {group}: the turn that reads the kept '
+                           f'messages could not start ({e}); this thread reads them')
+        _run_the_waiting_turn(user_prompt, group, waiting)
+
+
+def take_kept_words(user_prompt):
+    """Take, in the order sent, every request kept (admit_turn) for a
+    conversation of ``user_prompt`` whose running turn is this thread's, as
+    (key, request) pairs.  They leave the waiting turn's input, so that turn
+    then reads no words and runs nothing (_read_kept_messages returns on
+    none) unless they are given back (give_back_kept_words).  Any other
+    thread takes nothing: the words go only to the turn that holds their
+    conversation."""
+    me = threading.get_ident()
+    taken = []
+    with _TURNS_IN_FLIGHT_LOCK:
+        for key, waiting in TURN_WAITERS.items():
+            if key[0] == user_prompt and me in (TURNS_IN_FLIGHT.get(key) or {}):
+                taken.extend((key, one) for one in waiting['kept'])
+                waiting['kept'].clear()
+    return taken
+
+
+def give_back_kept_words(taken):
+    """Put requests take_kept_words took back into the waiting turn they
+    came from, ahead of anything kept since, so it reads them all in the
+    order sent.  The waiting entry outlives the running turn (it leaves
+    TURN_WAITERS only when the waiting turn enters), and the running turn is
+    the thread giving them back, so it is still there; were it gone, the
+    error names how many requests were not given back."""
+    by_key = {}
+    for key, one in taken:
+        by_key.setdefault(key, []).append(one)
+    with _TURNS_IN_FLIGHT_LOCK:
+        for key, requests in by_key.items():
+            waiting = TURN_WAITERS.get(key)
+            if waiting is None:
+                _safe_log('error', f'[TURN] {key[0]} {key[1]}: {len(requests)} kept '
+                                   f'message(s) could not go back; their waiting '
+                                   f'turn is gone')
+                continue
+            waiting['kept'][0:0] = requests
+
+
+def joins_kept_words(select, user_prompt, manager_of, on_join=None):
+    """The speaker selection ``select`` of a turn's main group chat, which
+    at each round boundary first appends to the running turn, as the
+    person's new message, what they sent while it ran.  Owner 2026-12-01: a
+    message sent while busy is added "part of its next request to LLM while
+    still processing previous message ... this is just a check before if
+    there is a response for last request and append as new user message".
+
+    While the group's last message carries a pending tool call nothing is
+    taken (its result must directly follow it): ``select`` chooses as
+    before.  Otherwise the words this thread's turn holds (take_kept_words),
+    a resend once (create_recipe._same_message), are recorded as ONE message
+    of the person seat (core.constants.PERSON_SEATS) the way autogen's
+    run_chat records a speaker's: the seat sends it to the manager, the
+    group appends it, and the manager sends it to every other seat.  Then
+    ``select(seat, groupchat)`` chooses who answers them, seeing the person
+    spoke last, as it does for any message of theirs (CREATE records it as
+    the person's in the history and both route it to the Assistant).  When
+    that selection ends the chat (None) or raises, nobody in this turn
+    answers them, so they go back to the waiting turn (give_back_kept_words),
+    which reads them as before: nothing a person sent is lost.  A group with
+    no person seat takes nothing.  ``manager_of()`` returns the group's
+    manager, which is built after the group.
+
+    ``on_join(groupchat)``, when given, runs just before the words are
+    appended, while the line they come after is still the newest: no
+    selection sees that line once the words follow it, so a turn that keeps
+    each round's line (CREATE's conversation history, its state_transition
+    records the newest) records it there (review rv_4c0b F1)."""
+    def selection(last_speaker, groupchat):
+        messages = groupchat.messages
+        if has_pending_tool_calls(messages):
+            return select(last_speaker, groupchat)
+        seat = next((a for a in groupchat.agents
+                     if getattr(a, 'name', None) in PERSON_SEATS), None)
+        if seat is None:
+            return select(last_speaker, groupchat)
+        taken = take_kept_words(user_prompt)
+        if not taken:
+            return select(last_speaker, groupchat)
+        from hartos.create_recipe import _same_message
+        words, sent = [], 0
+        for _key, one in taken:
+            said = str((one or {}).get('words') or '')
+            if not said.strip():
+                continue
+            sent += 1
+            if not any(_same_message(said, w) for w in words):
+                words.append(said)
+        if not words:
+            give_back_kept_words(taken)
+            return select(last_speaker, groupchat)
+        try:
+            if on_join is not None:
+                on_join(groupchat)
+            manager = manager_of()
+            seat.send('\n'.join(words), manager, request_reply=False, silent=True)
+            message = manager.last_message(seat)
+            groupchat.append(message, seat)
+            for agent in groupchat.agents:
+                if agent != seat:
+                    manager.send(message, agent, request_reply=False, silent=True)
+            _safe_log('info', f'[TURN] {user_prompt}: {sent} message(s) sent while '
+                              f'busy joined the running turn')
+            chosen = select(seat, groupchat)
+        except BaseException:
+            give_back_kept_words(taken)
+            raise
+        if chosen is None:
+            give_back_kept_words(taken)
+            _safe_log('info', f'[TURN] {user_prompt}: the round ended on the '
+                              f'{sent} message(s) sent while busy; they go back to '
+                              f'the waiting turn')
+        return chosen
+    return selection
+
+
+def _tell_the_wait_goes_on(user_prompt, group, waiting):
+    """The busy stretch's one "still working" line (review rv_303 round 2
+    S1; owner 2026-11-28: the person must not be left "in search of what is
+    happening"), called by the stretch's timer (admit_turn) at the age a
+    person's turn is waited on (core.foreground.FOREGROUND_MARKER_MAX_AGE_S,
+    from the first kept message).  It goes, through ``still_waiting``, only
+    while the kept words still wait for a running turn: once the turn that
+    reads them has started there is nothing to say.  Never raises."""
+    key = (user_prompt, group)
+    with _TURNS_IN_FLIGHT_LOCK:
+        if TURN_WAITERS.get(key) is not waiting or waiting.get('started'):
+            return
+        requests = list(waiting['kept'])
+        running = len(TURNS_IN_FLIGHT.get(key) or ())
+    still_waiting = waiting.get('still_waiting')
+    _safe_log('warning', f'[TURN] {user_prompt} {group}: {len(requests)} kept '
+                         f'message(s) still wait for {running} running turn(s)')
+    if still_waiting is None:
+        return
+    try:
+        still_waiting(requests)
+    except Exception as e:
+        _safe_log('warning', f'[TURN] {user_prompt} {group}: the person was not told '
+                             f'the wait goes on: {e}')
 
 
 def _run_the_waiting_turn(user_prompt, group, waiting):
-    """The one waiting turn of a conversation (admit_turn): it waits, under
-    the foreground mark, for the conversation to fall free, enters it in the
-    same step under the registry's lock (nothing slips in between), takes
-    every request kept meanwhile and runs them as one turn.  Never raises.
-
-    A turn that still runs is never pushed aside: two turns on one group
-    chat is the defect #303 exists to end.  At every wake (a turn ending, or
-    each _WAITER_LOG_EVERY_S) two things are checked (review rv_303 round 2
-    S1; owner 2026-11-28: the person must not be left "in search of what is
-    happening"):
-    - a running thread that no longer exists (threading.enumerate) ended
-      without leaving: its marks are dropped, an error names it, and once
-      no live turn is left the kept messages run with ``overdue=True``, so
-      the person hears first that the earlier answer did not finish;
-    - a turn still alive past the age a person's turn is waited on
-      (core.foreground.FOREGROUND_MARKER_MAX_AGE_S, from the first kept
-      message) gets the person told once, in plain words, that the agent is
-      still on the earlier message (``still_waiting(requests)``); its marks
-      stay and the wait goes on.
-    A thread id another live thread took over reads as alive: the safe
-    side, the wait goes on."""
-    from core.foreground import FOREGROUND_MARKER_MAX_AGE_S, foreground_request
+    """The one waiting turn of a conversation (admit_turn), started by the
+    turn that left the conversation free (leave_admitted_turn), so it enters
+    at once, under the registry's lock: nothing slips in between, since a
+    person's message meanwhile is kept and background work is held while
+    the waiting entry stands.  It takes every request kept meanwhile, runs
+    them as one turn and leaves; then the foreground count the kept words
+    held (admit_turn) is given back.  Never raises."""
+    from core.foreground import exit_foreground
     key = (user_prompt, group)
     me = threading.get_ident()
-    said_at = time.monotonic()
-    tell_at = waiting['since'] + FOREGROUND_MARKER_MAX_AGE_S
-    told = False
-    overdue = False
     try:
-        with foreground_request():
-            with _TURN_ENDED:
-                while TURNS_IN_FLIGHT.get(key):
-                    running = TURNS_IN_FLIGHT[key]
-                    live = {t.ident for t in threading.enumerate()} - {me}
-                    dead = [t for t in running if t not in live]
-                    if dead:
-                        overdue = True
-                        for t in dead:
-                            running.pop(t, None)
-                            TURN_MODELS.get(key, {}).pop(t, None)
-                            PERSON_TURNS.get(key, {}).pop(t, None)
-                        for registry in (TURNS_IN_FLIGHT, TURN_MODELS, PERSON_TURNS):
-                            if not registry.get(key, True):
-                                del registry[key]
-                        _safe_log('error', f'[TURN] {user_prompt} {group}: running '
-                                           f'turn thread(s) {sorted(dead)} ended without '
-                                           f'leaving the conversation; their marks are '
-                                           f'dropped')
-                        continue
-                    if not told and time.monotonic() >= tell_at:
-                        told = True
-                        still_waiting = waiting.get('still_waiting')
-                        if still_waiting is not None:
-                            requests = list(waiting['kept'])
-                            # The registry lock is not held across the
-                            # telling (it publishes): admissions go on.
-                            _TURN_ENDED.release()
-                            try:
-                                still_waiting(requests)
-                            except Exception as e:
-                                _safe_log('warning', f'[TURN] {user_prompt} {group}: '
-                                                     f'the person was not told the '
-                                                     f'wait goes on: {e}')
-                            finally:
-                                _TURN_ENDED.acquire()
-                        continue
-                    _TURN_ENDED.wait(_WAITER_LOG_EVERY_S if told else
-                                     max(0.0, min(_WAITER_LOG_EVERY_S,
-                                                  tell_at - time.monotonic())))
-                    if (TURNS_IN_FLIGHT.get(key)
-                            and time.monotonic() - said_at >= _WAITER_LOG_EVERY_S):
-                        said_at = time.monotonic()
-                        _safe_log('warning', f'[TURN] {user_prompt} {group}: '
-                                             f'{len(waiting["kept"])} kept message(s) '
-                                             f'still wait, '
-                                             f'{int(said_at - waiting["since"])}s, '
-                                             f'for {len(TURNS_IN_FLIGHT[key])} running '
-                                             f'turn(s)')
-                TURN_WAITERS.pop(key, None)
-                _enter_turn(key, me, None)
-                PERSON_TURNS.setdefault(key, {})[me] = 1
+        timer = waiting.get('timer')
+        if timer is not None:
+            timer.cancel()
+        with _TURNS_IN_FLIGHT_LOCK:
+            if TURN_WAITERS.get(key) is waiting:
+                del TURN_WAITERS[key]
+            _enter_turn(key, me, None)
+            PERSON_TURNS.setdefault(key, {})[me] = 1
             kept = list(waiting['kept'])
-            try:
-                _safe_log('info', f'[TURN] {user_prompt} {group}: the conversation '
-                                  f'is free; {len(kept)} kept message(s) read as one '
-                                  f'turn')
-                waiting['run_kept'](kept, overdue=overdue)
-            except Exception as e:
-                _safe_log('error', f'[TURN] {user_prompt} {group}: the kept '
-                                   f'messages\' turn failed: {e}')
-            finally:
-                leave_admitted_turn(user_prompt, group)
+        try:
+            _safe_log('info', f'[TURN] {user_prompt} {group}: the conversation '
+                              f'is free; {len(kept)} kept message(s) read as one '
+                              f'turn')
+            waiting['run_kept'](kept)
+        except Exception as e:
+            _safe_log('error', f'[TURN] {user_prompt} {group}: the kept '
+                               f'messages\' turn failed: {e}')
+        finally:
+            leave_admitted_turn(user_prompt, group)
     except Exception as e:
         with _TURNS_IN_FLIGHT_LOCK:
             if TURN_WAITERS.get(key) is waiting:
                 TURN_WAITERS.pop(key, None)
         _safe_log('error', f'[TURN] {user_prompt} {group}: the waiting turn '
                            f'could not run: {e}')
+    finally:
+        exit_foreground()
 
 
 def another_turn_in_flight(user_prompt, group):
@@ -5819,10 +5528,21 @@ def create_visual_agent(user_id,prompt_id):
         is_termination_msg=_is_terminate_msg,
     )
 
+    # The window every other leg keeps (core.constants AUTOGEN_*); the
+    # visual leg kept 3500 tokens, the value the 2026-05-20 change lowered
+    # to 2500 in four other sites and missed here.
+    # On a turn the local llama-server alone serves, the wire fits the
+    # history instead (ContextFit.seat_window, read from this turn's list).
+    from core.constants import (AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                                AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
+    from core.llm_outbound_logger import ContextFit
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=50, keep_first_message=True),
-            token_limiter(max_tokens=3500, max_tokens_per_message=1000, min_tokens=0),
+            *ContextFit.seat_window(
+                max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True,
+                max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+                max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+                min_tokens=0, config_list=lambda: get_llm_config()['config_list']),
             ToolMessageHandler(),
         ]
     )
@@ -6204,8 +5924,10 @@ def safe_function_call(func, arguments):
         return result
 
     except TypeError as e:
-        logger.error(f"    TypeError: {e}")
-        logger.error(f"   TypeError traceback:\n{traceback.format_exc()}")
+        # Debug only: a TypeError that is not remapped below is re-raised to
+        # the executor, whose one record (executor_refusal) masks it (D2, G4).
+        logger.debug(f"    TypeError: {e}")
+        logger.debug(f"   TypeError traceback:\n{traceback.format_exc()}")
 
         # A positional list that did not bind: try the sentinel-free list
         # named after the signature (a list headed by a dict already WAS a
@@ -6222,18 +5944,20 @@ def safe_function_call(func, arguments):
                     logger.info("    Success with intelligent mapping")
                     return result
 
+            except ToolRefused:
+                # The tool ran with the remapped arguments and refused: that
+                # is its answer, not a failed remap.
+                raise
             except Exception as mapping_error:
-                logger.error(f"    Enhanced list handling failed: {mapping_error}")
-                logger.error(f"   Mapping traceback:\n{traceback.format_exc()}")
+                logger.debug(f"    Enhanced list handling failed: {mapping_error}")
+                logger.debug(f"   Mapping traceback:\n{traceback.format_exc()}")
 
         # Re-raise if we can't handle it
-        logger.error("    Cannot handle - re-raising original TypeError")
+        logger.debug("    Cannot handle - re-raising original TypeError")
         raise e
-
-    except Exception as e:
-        logger.error(f"    Unexpected error: {e}")
-        logger.error(f"   Unexpected error traceback:\n{traceback.format_exc()}")
-        raise e
+    # Any other exception goes on to the executor's one catch
+    # (executor_refusal), which writes the call's one masked record; this
+    # function used to log it, unmasked, and re-raise (D2, G4).
 
 
 def _is_numeric_annotation(annotation):
@@ -6365,9 +6089,13 @@ def executor_refusal(func_name, function_map, raised=None) -> str:
       exists nowhere).  The reply lists this agent's own tool names (already
       in the schemas it was sent), so the next call can use one; no guess is
       made at which one.
-    * ``raised`` an exception: a tool not wrapped by core.tool_logging
-      raised while it ran.  It was "Error: <exception text>", with no word on
-      whether calling again could help.
+    * ``raised`` an exception: the tool raised while it ran -- a
+      core.tool_refusal.ToolRefused (a call that cannot be done) or any
+      other exception (an API error).  THE one catch for autogen's path (D2,
+      commit B): the reply is core.tool_logging.refusal_for's (a refusal's
+      own text; an API error as refuse(raised=True), with the sentence
+      telling the person), masked by the credential vault, and the call's
+      one record is written (core.tool_logging.log_refused_call).
 
     The unknown-tool reply ends with RETRY_OTHER_TOOL, not "call it again
     with that changed" (review of 2ddf102da, F3: that told the model to call
@@ -6380,10 +6108,10 @@ def executor_refusal(func_name, function_map, raised=None) -> str:
     from core.tool_refusal import (RETRY_NEVER, RETRY_OTHER_TOOL, refuse)
     name = str(func_name or '').strip() or 'unnamed'
     if raised is not None:
-        return refuse(name, f"it raised {type(raised).__name__}: {raised}",
-                      "If that names one of your arguments or its value, fix it; "
-                      "otherwise do not repeat the call and tell the person "
-                      "what could not be done")
+        from core.tool_logging import log_refused_call, refusal_for
+        reply = refusal_for(name, raised)
+        log_refused_call(name, reply, raised=raised)
+        return reply
     names = sorted(str(n) for n in (function_map or {}))
     problem = f"no tool named {name} is registered with this agent"
     if not names:
@@ -6827,14 +6555,7 @@ def force_apply_autogen_json_fix():
                     print(f" EXECUTED: Successfully executed {func_name}")
                 except Exception as e:
                     content = executor_refusal(func_name, self._function_map, raised=e)
-                    print(f" EXECUTION FAILED: {func_name}: {e}")
-                if is_exec_success:
-                    # A plain callable's refusal that says nothing the model
-                    # can fix is counted here (a wrapped tool counted its
-                    # own).  Outside the try: the count can never turn a
-                    # tool that ran into a failed call.
-                    from core.tool_logging import note_executor_reply
-                    note_executor_reply(func, func_name, content)
+                    print(f" EXECUTION FAILED: {func_name} (its record: executor_refusal)")
         else:
             content = executor_refusal(func_name, self._function_map)
 
@@ -6891,10 +6612,7 @@ def force_apply_autogen_json_fix():
                     print(f" EXECUTED ASYNC: Successfully executed {func_name}")
                 except Exception as e:
                     content = executor_refusal(func_name, self._function_map, raised=e)
-                    print(f" EXECUTION ASYNC FAILED: {func_name}: {e}")
-                if is_exec_success:
-                    from core.tool_logging import note_executor_reply
-                    note_executor_reply(func, func_name, content)
+                    print(f" EXECUTION ASYNC FAILED: {func_name} (its record: executor_refusal)")
         else:
             content = executor_refusal(func_name, self._function_map)
 
@@ -6960,12 +6678,11 @@ def force_apply_autogen_json_fix():
         return False
 
 
-
-# Also provide a manual trigger function for Flask startup
-def apply_autogen_fix_on_startup():
-    """Manual function to call during Flask app startup if automatic patch fails."""
-    print("[INIT] Manually applying autogen JSON fix...")
-    return force_apply_autogen_json_fix()
+#: This module's autogen proxy (see the note at the top): bound here, after
+#: its hook and the executor the hook installs, so both exist when autogen
+#: is already imported and lazy_module runs the hook at once (it is, when
+#: hart_intelligence_entry imported it before this module).
+autogen = lazy_module("autogen", on_import=on_autogen_import)
 
 # ========================================================================================
 # END AUTOGEN JSON HANDLING ENHANCEMENT

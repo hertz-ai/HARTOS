@@ -172,11 +172,23 @@ def _drive(tmp_path, gather_reply, *, turn_before=0, first_turn_cloud=None,
         '_tts_synthesize_and_publish': lambda *a, **k: None,
         'get_memory': lambda user_id=None: memory,
         '_get_or_create_graph': lambda *a, **k: graph,
+        # The door of a /chat turn (one turn at a time per conversation,
+        # cb148f8ea) is its own subject, driven for real in
+        # test_a_message_sent_while_the_agent_is_busy_is_read; here every
+        # turn is let in, as a conversation with nothing running is.
+        '_admit_chat_turn': lambda *a, **k: None,
     }
     ns.update(extra_ns or {})
     exec(compile(_lift({'chat', '_chat_reply', '_config_is_buildable',
                         '_EMPTY_BUILD_REPLY'},
-                       optional={'_decode_config_lists', '_decoded_config',
+                       # chat() is a wrapper of _chat_view since cb148f8ea;
+                       # it releases the turn's admission mark on the way out.
+                       # A saved config carries the creator's face and
+                       # public/private choice (e9babc01a, e2ac6facc).
+                       optional={'_chat_view', '_leave_the_admitted_chat_turn',
+                                 '_ADMITTED_CHAT_TURN', '_CHAT_TURN_GROUP',
+                                 '_stamp_agent_face', '_stamp_agent_public',
+                                 '_decode_config_lists', '_decoded_config',
                                  '_parse_plan_reply',
                                  '_CONFIG_LIST_FIELDS', '_read_gather_config',
                                  '_BUILDABLE_REASK', '_WRAP_UP_PROMPT',

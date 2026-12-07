@@ -1,30 +1,21 @@
-""""Is this action autonomous?" has ONE rule: core.constants.action_is_autonomous.
+""""Is this action autonomous?" is read from no flag.
 
-(Re-exported by hartos.lifecycle_hooks, where its opposite, autonomy_needs_user,
-also lives by re-export.  Both moved to core.constants in review of
-cc1393825 so the A2A card reads them without importing hartos.helper.)
+Owner 2026-12-02 (D3): whether a step runs without the person and whether it
+asks are two sides of one coin, so a SAVED recipe's
+``can_perform_without_user_input`` decides nothing (REUSE, the timers, the A2A
+card, CREATE's continuation).  Owner 2026-12-04: "with the flag gone the
+framework shd use !(can this action be completed autonomously)", so the
+StatusVerifier's per-run copy decides nothing either, and the two rules that
+read it (core.constants.action_is_autonomous, autonomy_needs_user) are gone.
+A step cannot complete alone while its own ask to its person is open
+(hartos.lifecycle_hooks.step_open_ask).  The census of banked values
+(2026-09-26: 'yes', missing, 'no', None, 'no - requires specific dish
+constraints...') is pinned below as ignored by CREATE's continuation.
 
-The question is asked of the recipe field ``can_perform_without_user_input``
-and was answered with a private ``== 'yes'`` at every reader, each with its
-own normalisation: a raw subscript compare in REUSE's state_transition and
-timer state_transition1 and in CREATE's time_based_execution and timer
-state_transition1, a strip().lower() compare in REUSE's session reader
-(_reuse_action_is_autonomous), and five raw attribute compares on the A2A
-TrainedAgent.  The opposite question already had one rule beside which this
-one now lives: lifecycle_hooks.autonomy_needs_user (a leading 'no').
-
-Behaviour is pinned for every value the banked recipes hold.  Census
-2026-09-26 of ~/Documents/Nunba/data/prompts (1830 recipe files, action and
-flow dicts): 'yes' 2991, missing 191, 'no' 162, None 12,
-'no - requires specific dish constraints...' 3.  The review's census of the
-same question (1994 'yes', 148 'no', 52 missing, 2 'no - ...') holds the same
-four shapes.  For all of them the raw compare and the canonical rule agree,
-so no reader changes its answer on data that exists.
-
-The source guard at the bottom fails CI on a new private copy.
+The source guard at the bottom fails CI on any code that reads the field as a
+verdict again.
 """
 import ast
-import json
 import os
 import sys
 
@@ -36,95 +27,10 @@ if _ROOT not in sys.path:
 
 _MISSING = object()
 
-# (stored value, today's answer).  Every shape in the census above.
-CENSUS = [
-    ('yes', True),
-    ('no', False),
-    (_MISSING, False),
-    (None, False),
-    ('no - requires specific dish constraints, which the user must give', False),
-]
+# Every stored shape in the census above.
+CENSUS = ['yes', 'no', _MISSING, None,
+          'no - requires specific dish constraints, which the user must give']
 _IDS = ['yes', 'no', 'missing', 'None', 'no-with-reason']
-
-
-def _action(value):
-    a = {'action_id': 1, 'action': 'do the thing', 'recipe': []}
-    if value is not _MISSING:
-        a['can_perform_without_user_input'] = value
-    return a
-
-
-# ── the rule itself ─────────────────────────────────────────────────────
-
-@pytest.mark.parametrize('value,autonomous', CENSUS, ids=_IDS)
-def test_the_rule_answers_every_census_value_as_today(value, autonomous):
-    from core.constants import action_is_autonomous
-    assert action_is_autonomous(
-        _action(value).get('can_perform_without_user_input')) is autonomous
-
-
-@pytest.mark.parametrize('value', [' Yes ', 'YES', 'yes\n'])
-def test_the_rule_reads_yes_as_the_session_reader_always_did(value):
-    """REUSE's session reader already stripped and lower-cased before its
-    compare; the rule keeps that, so no reader got stricter.  (No banked
-    recipe holds such a value today; the raw-compare sites would have said
-    False for it.)"""
-    from hartos.lifecycle_hooks import action_is_autonomous
-    assert action_is_autonomous(value) is True
-
-
-@pytest.mark.parametrize('value,autonomous', CENSUS, ids=_IDS)
-def test_autonomous_and_needs_user_never_both_hold(value, autonomous):
-    from hartos.lifecycle_hooks import action_is_autonomous, autonomy_needs_user
-    v = _action(value).get('can_perform_without_user_input')
-    assert not (action_is_autonomous(v) and autonomy_needs_user(v))
-
-
-# ── REUSE's session reader ──────────────────────────────────────────────
-
-@pytest.mark.parametrize('value,autonomous', CENSUS, ids=_IDS)
-def test_reuse_session_reader_answers_every_census_value_as_today(
-        monkeypatch, value, autonomous):
-    pytest.importorskip('autogen', reason='autogen not installed')
-    from hartos import reuse_recipe as rr
-    monkeypatch.setattr(rr, 'user_tasks', {'u_1': rr.Action([_action(value)])})
-    assert rr._reuse_action_is_autonomous('u_1', 1) is autonomous
-
-
-# ── the A2A registry (five readers of the flow-level field) ────────────
-
-@pytest.mark.parametrize('value,autonomous', CENSUS, ids=_IDS)
-def test_a2a_agent_card_answers_every_census_value_as_today(
-        tmp_path, monkeypatch, value, autonomous):
-    from integrations.google_a2a.dynamic_agent_registry import (
-        DynamicAgentDiscovery)
-    recipe = {'persona': 'clerk', 'action': 'file it', 'recipe': [],
-              'status': 'done'}
-    if value is not _MISSING:
-        recipe['can_perform_without_user_input'] = value
-    (tmp_path / '71_0_recipe.json').write_text(json.dumps(recipe),
-                                               encoding='utf-8')
-    disc = DynamicAgentDiscovery(prompts_dir=str(tmp_path))
-    assert disc.discover_all_agents() == 1
-    agent = disc.get_agent_by_id('71_0')
-
-    assert disc.get_agent_skills(agent)[0]['metadata']['autonomous'] is autonomous
-    assert ('Can operate autonomously.'
-            in disc.get_agent_description(agent)) is autonomous
-
-    from integrations.google_a2a import register_dynamic_agents as reg
-    monkeypatch.setattr(reg, 'get_dynamic_discovery', lambda: disc)
-    info = reg.get_registered_agent_info()
-    assert (info['autonomous_agents'] == ['71_0']) is autonomous
-
-
-def test_lifecycle_hooks_reexports_the_same_two_rules():
-    """One definition, two import paths: callers that import from
-    hartos.lifecycle_hooks get the core.constants objects, not copies."""
-    import core.constants as cc
-    import hartos.lifecycle_hooks as lh
-    assert lh.action_is_autonomous is cc.action_is_autonomous
-    assert lh.autonomy_needs_user is cc.autonomy_needs_user
 
 
 # ── CREATE should_continue_autonomously (review of cc1393825) ──────────
@@ -135,13 +41,12 @@ def _lift_should_continue(user_tasks):
     exec'd with its collaborators injected, as the create tests do."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
-    from core.constants import autonomy_needs_user
     path = os.path.join(_ROOT, 'hartos', 'create_recipe.py')
     src = open(path, encoding='utf-8').read()
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef)
               and n.name == 'should_continue_autonomously')
-    ns = {'user_tasks': user_tasks, 'autonomy_needs_user': autonomy_needs_user,
+    ns = {'user_tasks': user_tasks,
           'TaskStatus': SimpleNamespace(IN_PROGRESS='in_progress'),
           'current_app': SimpleNamespace(logger=MagicMock())}
     exec(ast.get_source_segment(src, fn), ns)
@@ -158,64 +63,30 @@ def _ledger_with_next(context, blocked_reason=None):
     return {'u_1': SimpleNamespace(ledger=ledger)}
 
 
-# This reader asks the OTHER question: does the value say the action needs
-# the user?  Only a leading 'no' does.  A missing value never blocks a
-# continuation (it did not before, and must not start to).  The string 'no'
-# used to be truthy here, so it did NOT block; that was the defect.
-_CONTINUE = [
-    ('yes', True),
-    ('no', False),
-    (_MISSING, True),
-    (None, True),
-    ('no - requires specific dish constraints, which the user must give', False),
-]
-
-
-@pytest.mark.parametrize('value,continues', _CONTINUE, ids=_IDS)
-def test_create_continuation_asks_the_needs_user_rule(value, continues):
+# Owner 2026-12-02 (D3): a saved "can run without the user" flag on the next
+# task no longer decides whether CREATE carries on; only this run's own block
+# for the person's answer (input_required) does.
+@pytest.mark.parametrize('value', CENSUS, ids=_IDS)
+def test_create_continuation_ignores_the_saved_flag(value):
     ctx = {} if value is _MISSING else {'can_perform_without_user_input': value}
     should_continue = _lift_should_continue(_ledger_with_next(ctx))
-    assert should_continue('u_1') is continues
+    assert should_continue('u_1') is True
 
 
 def test_create_continuation_still_stops_on_input_required():
     should_continue = _lift_should_continue(
-        _ledger_with_next({'can_perform_without_user_input': 'yes'},
-                          blocked_reason='input_required'))
+        _ledger_with_next({}, blocked_reason='input_required'))
     assert should_continue('u_1') is False
 
 
-# ── the A2A card reads the rule without importing the pipeline ──────────
-
-def test_a2a_card_reads_autonomy_without_importing_hartos_helper():
-    """Review of cc1393825: TrainedAgent.is_autonomous imported
-    hartos.lifecycle_hooks, which pulls hartos.helper (autogen, langchain):
-    7.35 s cold on the first card read.  Measured in a fresh interpreter."""
-    import subprocess
-    code = (
-        "import sys, time\n"
-        "from integrations.google_a2a.dynamic_agent_registry import TrainedAgent\n"
-        "a = TrainedAgent('71_0', 71, 0, 'p', 'a', [], 'done', 'yes', '', {}, 'f')\n"
-        "t = time.perf_counter(); v = a.is_autonomous\n"
-        "dt = time.perf_counter() - t\n"
-        "print(v, 'hartos.helper' in sys.modules,\n"
-        "      'hartos.lifecycle_hooks' in sys.modules, round(dt, 3))\n")
-    out = subprocess.run([sys.executable, '-c', code], cwd=_ROOT,
-                         capture_output=True, text=True, timeout=300)
-    last = out.stdout.strip().splitlines()[-1].split()
-    assert last[:3] == ['True', 'False', 'False'], (out.stdout, out.stderr)
-    assert float(last[3]) < 0.5, last
-
-
-# ── source guard: no private copy of either answer ─────────────────────
+# ── source guard: nothing reads the field as a verdict ─────────────────
 
 _VOCAB = ('can_perform_without_user_input', 'autonom')
 _SKIP_DIRS = {'venv', '.venv', 'venv311', 'node_modules', '.git', 'tests',
               'build', 'dist', '__pycache__', '.claude', 'python-embed',
               'site-packages', '.cache'}
-# The two rules themselves, and nothing else.
-_OWNERS = {('core/constants.py', 'action_is_autonomous'),
-           ('core/constants.py', 'autonomy_needs_user')}
+# No owner: the field decides nothing (owner 2026-12-04).
+_OWNERS = set()
 _FIELD = 'can_perform_without_user_input'
 
 
@@ -355,9 +226,9 @@ def _repo_checks():
 def test_source_guard_is_autonomous_has_one_rule():
     offenders = _repo_checks()
     assert offenders == [], (
-        "a private answer to can_perform_without_user_input; ask "
-        "core.constants.action_is_autonomous (may it run alone?) or "
-        "autonomy_needs_user (must it stop for the user?) instead:\n  "
+        "can_perform_without_user_input read as a verdict; the field decides "
+        "nothing (owner 2026-12-04): a step waits while its own ask to its "
+        "person is open (hartos.lifecycle_hooks.step_open_ask):\n  "
         + '\n  '.join(offenders))
 
 

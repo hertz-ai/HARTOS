@@ -363,7 +363,8 @@ def _copilot_consent(db, goal, esc):
     if copilot_enabled():
         ensure_claude_code_registered()
         return None
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from .capability_setup import setup_owner
+    owner = setup_owner()
     # Each reason is the real one and says where the copilot is turned back
     # on, so whoever reads the escalation can ask the right question (owner
     # 2026-11-22: "Real failure reasons should be available to the agent").
@@ -490,6 +491,11 @@ _RESUME_BATCH = 3
 #: With nothing succeeding, one paused goal is re-tried per this interval as a
 #: probe of whether the cause has gone.
 _RESUME_RETRY_INTERVAL_S = 1800
+#: When the last probe resumed a goal, on time.monotonic(); 0.0 = never in this
+#: process, so the first probe is due at once.  monotonic() counts from the
+#: machine's boot, so reading 0.0 as a probe at boot made a node up under the
+#: interval wait out its own uptime first (CI 2026-12-04: runners up minutes
+#: read [] where a goal was due).
 _last_probe_resume_at = 0.0
 
 
@@ -794,7 +800,11 @@ def _resume_goals_paused_for_a_cleared_cause(db, cause_cleared, now=None,
         if cause_cleared:
             budget = _RESUME_BATCH
         else:
-            if time.monotonic() - _last_probe_resume_at < _RESUME_RETRY_INTERVAL_S:
+            # 0.0 is "never probed in this process": due at once, not one
+            # interval after the machine booted.
+            if (_last_probe_resume_at
+                    and time.monotonic() - _last_probe_resume_at
+                    < _RESUME_RETRY_INTERVAL_S):
                 return []
             active_ids = {str(row[0]) for row in db.query(AgentGoal.id).filter(
                 AgentGoal.status == 'active').all()}

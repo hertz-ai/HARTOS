@@ -114,8 +114,9 @@ class TestTheRule:
         later", and what the turn is."""
         from core.agent_tools import camera_refusal
         from core.constants import tool_reply_failed
-        from core.tool_refusal import refusal_has_hint
-        text = _in_a_turn(rid, camera_refusal, 'search_visual_history')
+        from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
+        # The ToolRefused the tool raises; the model reads its text.
+        text = str(_in_a_turn(rid, camera_refusal, 'search_visual_history'))
         assert tool_reply_failed(text), "a refused look must never credit a step"
         assert refusal_has_hint(text), text
         assert says in text and "person's own" in text, text

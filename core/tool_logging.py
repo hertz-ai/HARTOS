@@ -13,9 +13,14 @@ Behavior preserved verbatim from the original:
   - Coerces non-string returns to str (autogen contract).
   - Sync wrapper: if the underlying func accidentally returns a
     coroutine, drives it to completion via get_event_loop().
-  - On exception: logs error + traceback, returns a structured JSON
-    error envelope as a string ("Tool execution failed: {...}") so the
-    LLM sees the failure as a normal tool message.
+  - On exception (D2, commit B: one failure contract): a tool that cannot
+    do its call raises core.tool_refusal.ToolRefused, any other exception
+    is an API error.  On autogen's path the wrapper lets it through to the
+    executor's one catch (hartos.helper.executor_refusal); on LangChain's
+    (plain_errors=True) it answers itself.  Both answer with refusal_for
+    below and write one record per failed call (log_refused_call).  It
+    used to answer "Tool execution failed: {json}" (LangChain: the first
+    200 characters of the error), a second shape beside the executor's.
 
 #509 extension: emits a per-tool UI status
 (`publish_chat_stage('tool_call', text=<TOOL_LABELS[name] or fallback>)`)
@@ -31,9 +36,9 @@ re-exports `log_tool_execution` for backward compatibility with the
 existing 40+ decorator sites.  LangChain's `_with_tool_logging` in
 `hart_intelligence_entry.py` (#114) now DELEGATES here via the
 `name=` parameter (a LangChain `Tool` carries a `.name` distinct from
-`func.__name__`) and `plain_errors=True` (its agent_executor wants a
-plain string, not the JSON envelope) — one tool-log impl, no parallel
-path.
+`func.__name__`) and `plain_errors=True` (its agent_executor runs no
+catch of ours, so the wrapper answers a failure itself) — one tool-log
+impl, no parallel path.
 """
 from __future__ import annotations
 
@@ -41,13 +46,10 @@ import asyncio
 import time
 from contextlib import contextmanager
 import inspect
-import json
 import logging
 import traceback
 from functools import partial, wraps
 from typing import get_type_hints
-
-from core.constants import TOOL_EXECUTION_FAILED_PREFIX
 
 # Module-level tool_logger named "agent_logger" — matches the legacy
 # logger create_recipe.py:284 configured with a RotatingFileHandler.
@@ -154,25 +156,40 @@ def _action_in_progress():
     return None
 
 
-def log_refused_call(tool_name: str, reason: str) -> None:
-    """One WARNING for a model's call that was refused before the tool ran.
+def log_refused_call(tool_name: str, reason: str, raised=None,
+                     took: str = '') -> None:
+    """The ONE record for a failed tool call (D2, G4: one per call).
 
-    Called where the executor refuses arguments that do not fit the tool
-    (hartos/helper.py, tool_argument_error), the path every group's tool
-    call takes; the refusal never reaches `log_tool_execution`.  It names
-    the session and step so an omission is counted per day, e.g.
-    send_message_to_user without expects_reply after the hot-swap
-    (hartos-00's ruling on 7043d635e, finding 4).  ``reason`` is the
-    refusal the model reads, logged raw as a LOCAL record: it names the
-    tool's declared parameters, but any key the model wrote that is
-    unknown, invented, written twice, or read after a JSON repair is echoed
-    as written, and after a repair such a key can be a fragment of the
-    model's own text (the 2026-09-22 split turned "Consulting:" inside a
-    message into a key).  Local logs may hold raw values, as the wrapper's
+    * A refusal -- arguments that do not fit the tool (hartos/helper.py,
+      tool_argument_error, before the tool runs) or a ToolRefused the tool
+      raised -- is one WARNING ``[TOOL-CALL-REFUSED] <tool>: <reason>``,
+      naming the session and step so an omission is counted per day, e.g.
+      send_message_to_user without expects_reply after the hot-swap
+      (hartos-00's ruling on 7043d635e, finding 4).
+    * Any other exception (``raised``) is an API error: one ERROR
+      ``TOOL EXECUTION ERROR: <tool> - <message>`` with its traceback in
+      the same record, both masked by the credential vault (the exception
+      was raised with the resolved arguments in hand).
+      scripts/agent_tool_harness.py reads the tool's name from that line.
+
+    ``reason`` is the reply the model reads (refusal_for masks a raised
+    one), logged as a LOCAL record: an argument refusal names the tool's
+    declared parameters, but any key the model wrote that is unknown,
+    invented, written twice, or read after a JSON repair is echoed as
+    written, and after a repair such a key can be a fragment of the model's
+    own text (the 2026-09-22 split turned "Consulting:" inside a message
+    into a key).  Local logs may hold raw values, as the wrapper's
     "Arguments:" line already does; only egress is scrubbed.
     """
+    from core.tool_refusal import ToolRefused
+    if raised is not None and not isinstance(raised, ToolRefused):
+        tool_logger.error(
+            f"TOOL EXECUTION ERROR: {tool_name} - {_mask(str(raised))}{took}"
+            f"{_session_suffix()}\n" + _mask(''.join(traceback.format_exception(
+                type(raised), raised, raised.__traceback__))))
+        return
     tool_logger.warning(
-        f"[TOOL-CALL-REFUSED] {tool_name}: {reason} "
+        f"[TOOL-CALL-REFUSED] {tool_name}: {reason}{took} "
         f"action={_action_in_progress()}{_session_suffix()}")
 
 
@@ -200,41 +217,30 @@ def _mask(text: str) -> str:
     return vault.mask_secrets(text) if vault is not None else text
 
 
-def note_unhinted_refusal(tool_name: str, result) -> bool:
-    """Count a failed reply that tells the model nothing it can fix.
+def refusal_for(tool_name: str, exc: BaseException) -> str:
+    """THE reply the model reads for a tool call that raised, masked by the
+    credential vault.  The executor's catch (hartos.helper.executor_refusal)
+    and LangChain's wrapper (log_tool_execution, plain_errors=True) both
+    answer with it, so one failure reads the same on either path.
 
-    The enforcement half of core.tool_refusal (owner 2026-11-09: "enforce a
-    framework for tool call so that validation errors are semantically
-    understood by LLM so that retry can correct them").  Called on the
-    return of every tool wrapped by log_tool_execution, and by the autogen
-    executor (note_executor_reply) for every tool registered as a plain
-    callable, which never returns through a wrapper (review of 2ddf102da,
-    probe: 0 lines for a plain tool, 1 once wrapped).  A reply that failed
-    (core.constants.tool_reply_failed) but carries no hint (core.tool_refusal.refusal_has_hint: not built by
-    refuse(), or refused JSON without a note) is logged once per call as
-    ``[TOOL-REFUSAL-NO-HINT] <tool>``, with the session, so each lane can
-    count and move its own.  Returns whether it logged.  Never raises: it
-    sits on every tool's return path."""
-    try:
-        from core.constants import tool_reply_failed
-        from core.tool_refusal import refusal_has_hint
-        body = '' if result is None else str(result)
-        if not tool_reply_failed(body) or refusal_has_hint(body):
-            return False
-        tool_logger.warning(
-            f"[TOOL-REFUSAL-NO-HINT] {tool_name}: {_mask(body[:160])!r}"
-            f"{_session_suffix()}")
-        return True
-    except Exception:
-        _emit_logger.debug("[tool_logging] refusal hint check failed",
-                           exc_info=True)
-        return False
+    A ToolRefused is its own text (refuse()'s, or the tool's JSON reply).
+    Any other exception is an API error: refuse(raised=True) naming its
+    class and message, with the sentence telling the person, since whether
+    the agent can fix it is not known (core.tool_refusal.TELL_THE_PERSON).
+    The message is whole: LangChain's answer used to cut it at 200
+    characters.  A LangChain body bound for the node's own llama-server is
+    fitted to its window where every such body is
+    (core.llm_outbound_logger.ContextFit.fit_for_url, W10)."""
+    from core.tool_refusal import ToolRefused, refuse
+    name = str(tool_name or '').strip() or 'unnamed'
+    if isinstance(exc, ToolRefused):
+        text = str(exc)
+    else:
+        text = refuse(name, f"it raised {type(exc).__name__}: {exc}",
+                      "If that names one of your arguments or its value, fix "
+                      "it; otherwise do not repeat the call", raised=True)
+    return _mask(text)
 
-
-# Set on every wrapper log_tool_execution returns: that tool counts its own
-# replies.  functools.wraps copies a function's __dict__, so the mark survives
-# autogen's own wrapping (ConversableAgent._wrap_function) into _function_map.
-_COUNTS_ITS_OWN_REPLIES = '_hart_counts_own_refusals'
 
 #: A tool sets this attribute on its function to the names of the parameters
 #: that carry a person's private details (a payer's phone or email, a child's
@@ -259,48 +265,6 @@ def _arguments_line(func, args, kwargs) -> str:
                                 for k, v in bound.items()})
 
 
-def note_executor_reply(func, tool_name: str, result) -> bool:
-    """The executor's half of the [TOOL-REFUSAL-NO-HINT] count.
-
-    hartos.helper's patched execute_function / a_execute_function, which
-    every autogen tool reply passes, call this with the function they ran.
-    A tool wrapped by log_tool_execution counted its reply on its own return
-    and is skipped; a plain callable (reel studio, news, finance, commerce,
-    remote desktop, media, ...) is counted here, by the same rule
-    (note_unhinted_refusal).  Review of 2ddf102da, F2: those families were
-    never counted.  Returns whether it logged; never raises."""
-    if getattr(func, _COUNTS_ITS_OWN_REPLIES, False):
-        return False
-    return note_unhinted_refusal(tool_name, result)
-
-
-def _error_envelope(func_name: str, exc: BaseException) -> str:
-    """Structured JSON error returned to the LLM on tool failure.
-
-    Preserves the legacy contract from create_recipe.py:344-359 so the
-    40+ existing tools using `@log_tool_execution` see identical output.
-    """
-    # The suggestion is read by the MODEL, which cannot read logs.  "Check logs
-    # for detailed traceback information" told it nothing it could act on
-    # (owner 2026-11-09: a refusal must say what was wrong so a retry can
-    # correct it), so it says what the failure means for the next call.
-    payload = {
-        "status": "error",
-        "tool_function": func_name,
-        "error_type": type(exc).__name__,
-        "error_message": str(exc),
-        "suggestion": (
-            f"{func_name} failed while it ran, after its arguments were "
-            f"accepted. If error_message names one of your arguments or its "
-            f"value, call {func_name} again with that fixed. Otherwise the "
-            f"same call will fail the same way: do not repeat it; tell the "
-            f"person what could not be done."),
-    }
-    # The prefix lives in core.constants so tool_reply_failed, which CREATE's
-    # trace banker and REUSE's fabrication gate both read, cannot drift from it.
-    return f"{TOOL_EXECUTION_FAILED_PREFIX} {json.dumps(payload)}"
-
-
 def log_tool_execution(func=None, *, name=None, plain_errors=False):
     """Decorator wrapping a tool function with logging + UI emit.
 
@@ -312,10 +276,12 @@ def log_tool_execution(func=None, *, name=None, plain_errors=False):
             carries a ``.name`` distinct from ``func.__name__`` (often a generic
             closure name), so the LangChain wrapper passes it for the correct UI
             label.  Defaults to ``func.__name__``.
-        plain_errors: on failure return a plain
-            ``"Tool 'X' encountered an error: …"`` string instead of the JSON
-            error envelope.  LangChain's agent_executor wants a plain string;
-            autogen wants the envelope.  Default False (the envelope).
+        plain_errors: True on LangChain's path, whose agent_executor runs no
+            catch of ours: a failure is answered here, with refusal_for, and
+            logged once.  False (the default, autogen's path): the exception
+            goes on to the executor's one catch
+            (hartos.helper.executor_refusal), which answers and logs it, so
+            nothing is logged here for it.
 
     See module docstring for the full behavior contract.
     """
@@ -376,22 +342,12 @@ def log_tool_execution(func=None, *, name=None, plain_errors=False):
         _resolved_hints = None
 
     def _on_error(e, _t0=None):
+        """LangChain's path: the one reply (refusal_for, masked) and the one
+        record (log_refused_call) for a failed call."""
         _took = '' if _t0 is None else f" latency_ms={round((time.perf_counter() - _t0) * 1000, 1)}"
-        # The exception was raised with the resolved arguments in hand, so
-        # its text and traceback can carry a credential: mask both before
-        # anything is written, and mask BEFORE cutting to 200 characters (a
-        # value straddling the cut leaves a prefix no exact-value mask finds).
-        message = _mask(str(e))
-        tool_logger.error(
-            f"TOOL EXECUTION ERROR: {tool_name} - {message}{_took}"
-            f"{_session_suffix()}")
-        tool_logger.error("Exception details:\n%s", _mask(''.join(
-            traceback.format_exception(type(e), e, e.__traceback__))))
-        if plain_errors:
-            return f"Tool '{tool_name}' encountered an error: {message[:200]}"
-        envelope = _mask(_error_envelope(tool_name, e))
-        tool_logger.info(f"Returning error response: {envelope}")
-        return envelope
+        reply = refusal_for(tool_name, e)
+        log_refused_call(tool_name, reply, raised=e, took=_took)
+        return reply
 
     if inspect.iscoroutinefunction(func):
 
@@ -422,14 +378,14 @@ def log_tool_execution(func=None, *, name=None, plain_errors=False):
                     f"Result: {result[:100]}..."
                     if len(result) > 100 else f"Result: {result}"
                 )
-                note_unhinted_refusal(tool_name, result)
                 return result
             except Exception as e:
+                if not plain_errors:
+                    raise
                 return _on_error(e, _t0)
 
         if _resolved_hints:
             async_wrapper.__annotations__ = _resolved_hints
-        setattr(async_wrapper, _COUNTS_ITS_OWN_REPLIES, True)
         return async_wrapper
 
     @wraps(func)
@@ -468,14 +424,14 @@ def log_tool_execution(func=None, *, name=None, plain_errors=False):
                 f"Result: {result[:100]}..."
                 if len(result) > 100 else f"Result: {result}"
             )
-            note_unhinted_refusal(tool_name, result)
             return result
         except Exception as e:
+            if not plain_errors:
+                raise
             return _on_error(e, _t0)
 
     if _resolved_hints:
         sync_wrapper.__annotations__ = _resolved_hints
-    setattr(sync_wrapper, _COUNTS_ITS_OWN_REPLIES, True)
     return sync_wrapper
 
 
@@ -529,5 +485,5 @@ def timed_stage(name: str, logger=None, warn_over_ms: float | None = None,
             _log.info(_line)
 
 
-__all__ = ['credential_vault', 'log_tool_execution', 'timed_stage', 'tool_logger',
-           'PRIVATE_ARGUMENTS_ATTR']
+__all__ = ['credential_vault', 'log_refused_call', 'log_tool_execution',
+           'refusal_for', 'timed_stage', 'tool_logger', 'PRIVATE_ARGUMENTS_ATTR']

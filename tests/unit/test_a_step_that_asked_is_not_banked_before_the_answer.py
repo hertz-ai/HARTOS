@@ -20,11 +20,15 @@ The parent answered at 12:27:16, after the flow had moved on.
 
 The rule now (hartos.lifecycle_hooks.verdict_the_tool_settles, read by
 state_transition and by the completion owner): a completed verdict on a step
-whose words name no tool but send_message_to_user, while the question it put
-to the person is still out (step_open_question), waits on the person: it
-reads "no", so the existing #158 path holds the step and the loop says the
-step waits for the reply.  Once the answer is recorded the same verdict
-completes the step.
+whose words name no tool but send_message_to_user, while its ask to the
+person is still open (step_open_ask: a send that asked, or a consent card),
+reads pending, so the gate holds the step and the loop says the step waits
+for the reply.  Once the answer is recorded the same verdict completes the
+step.  Owner 2026-12-04: "with the flag gone the framework shd use !(can
+this action be completed autonomously)"; whether a send asked is its own
+agent's declaration, and the verifier's yes no longer releases it
+(test_only_the_steps_open_ask_holds_its_verdict.py).  The live 11-26 step
+had asked and had three cards open, so it is held.
 
 An answer given on one of the step's cards is an answer too (hartos-17's
 MUST, owner 12:45 IST: the person is never asked again for what they
@@ -160,9 +164,21 @@ def selector(test_user_id, test_prompt_id, mock_flask_app, sample_config_json,
         yield built
 
 
-def test_the_live_verdict_holds_the_step_for_the_persons_answer(selector):
+def _the_live_cards(s, monkeypatch):
+    """The three cards the live step opened (12:07-12:21), none answered: still
+    open in the ask store.  They sit before the 12:20:40 note, as live."""
+    _the_card_says(monkeypatch, {'status': 'open', 'answer': None})
+    cards = []
+    for n in (1, 2, 3):
+        cards += _card(f'live{n}', f'L{n}', 'waiting_for_person')
+    s.group.messages[3:3] = cards
+
+
+def test_the_live_verdict_holds_the_step_for_the_persons_answer(selector,
+                                                                monkeypatch):
     s = selector
-    s.group.messages.append(_verdict())
+    _the_live_cards(s, monkeypatch)
+    s.group.messages.append(_verdict(index=len(s.group.messages) - 1))
     chosen = s.select(s.verify, s.group)
     assert chosen is None, (
         'a step whose question is still out went to the completion owner on '
@@ -173,14 +189,16 @@ def test_the_live_verdict_holds_the_step_for_the_persons_answer(selector):
         'the step has asked already; the loop must say it waits for the reply')
 
 
-def test_the_verdict_the_pipeline_acts_on_says_the_step_waits(selector):
+def test_the_verdict_the_pipeline_acts_on_says_the_step_waits(selector,
+                                                              monkeypatch):
     s = selector
-    verdict = json.loads(_verdict()['content'])
+    _the_live_cards(s, monkeypatch)
+    verdict = json.loads(_verdict(index=len(s.group.messages) - 1)['content'])
     before = json.dumps(verdict, sort_keys=True)
     settled = s.lh.verdict_the_tool_settles(s.up, 1, verdict)
-    assert str(settled.get('can_perform_without_user_input')).lower().startswith('no'), (
+    assert settled.get('status') == 'pending', (
         f'the open question did not hold the verdict: {settled!r}')
-    assert settled.get('status') == 'completed' and settled.get('action_id') == 1
+    assert settled.get('action_id') == 1
     assert json.dumps(verdict, sort_keys=True) == before, "the judge's dict was changed"
 
 
@@ -215,21 +233,25 @@ def test_a_step_with_no_question_out_is_unchanged(selector):
     assert getattr(s.task, '_needs_user_input_action_id', None) is None
 
 
-def test_a_step_that_names_another_tool_is_unchanged(selector):
-    """That tool's receipt decides such a step (_work_results); a question it
-    also sent does not turn its verdict."""
+def test_a_step_that_names_another_tool_waits_for_its_question_too(selector):
+    """The question it sent holds it as any step's ask does (rv_a3f3 F2 on
+    a3f3acd2d, where this test said such a verdict stood); once answered,
+    that tool's receipt still decides it
+    (test_a_create_step_that_asked_waits_for_its_answer.py)."""
     s = selector
     s.ledger.tasks['action_1'].description = (
         'google_search: find speech games for a two year old, then '
         'send_message_to_user: ask the parent which one to try')
     verdict = json.loads(_verdict()['content'])
-    assert s.lh.verdict_the_tool_settles(s.up, 1, verdict) is verdict
+    before = json.dumps(verdict, sort_keys=True)
+    assert s.lh.verdict_the_tool_settles(s.up, 1, verdict).get('status') == 'pending'
+    assert json.dumps(verdict, sort_keys=True) == before, "the judge's dict was changed"
 
 
-def test_a_verdict_that_already_says_no_is_left_as_it_is(selector):
+def test_a_verdict_is_held_whatever_its_old_flag_says(selector):
     s = selector
     verdict = json.loads(_verdict(gate='no - the parent answers this step')['content'])
-    assert s.lh.verdict_the_tool_settles(s.up, 1, verdict) is verdict
+    assert s.lh.verdict_the_tool_settles(s.up, 1, verdict).get('status') == 'pending'
 
 
 # ── the card leg: an answer given on the step's card ─────────────────────
@@ -309,9 +331,14 @@ def test_a_card_not_answered_closes_nothing(selector, tmp_path, monkeypatch, sta
     with _ledger_for(s.up, tmp_path, in_progress=True):
         chosen = s.select(s.verify, s.group)
         recorded = _recorded(s)
+        question = s.lh.step_open_question(s.up, 1)
     assert recorded == [], recorded
+    assert question is not None, (
+        f'a card that is {state} is no answer; the chat question stays open')
+    # The question asked in the chat is still open, so the step waits for
+    # its answer (owner 2026-12-04), whatever became of the card.
     assert chosen is None and s.task._needs_user_input_action_id == 1, (
-        f'a card that is {state} is no answer; the step must wait')
+        'the step\'s question is still open; the step must wait')
 
 
 def test_an_answered_card_with_nothing_in_it_closes_nothing(selector, monkeypatch):
@@ -321,6 +348,10 @@ def test_an_answered_card_with_nothing_in_it_closes_nothing(selector, monkeypatc
     s.group.messages += _card('card4', 'A4', 'answered', {'child_day': ''})
     s.group.messages += _send('note2', NOTE, expects_reply=False)
     s.group.messages.append(_verdict(index=len(s.group.messages) - 1))
+    assert s.lh.step_open_question(s.up, 1) is not None, (
+        'an empty answer closed the question')
+    # The card is closed; the question asked in the chat is still open, so
+    # the step waits for its answer (owner 2026-12-04).
     assert s.select(s.verify, s.group) is None
     assert s.task._needs_user_input_action_id == 1
 
@@ -333,6 +364,10 @@ def test_a_card_answered_before_a_later_question_leaves_that_question_open(selec
                               expects_reply=True)
     s.group.messages += _send('note2', NOTE, expects_reply=False)
     s.group.messages.append(_verdict(index=len(s.group.messages) - 1))
+    assert s.lh.step_open_question(s.up, 1) is not None, (
+        'the earlier card answer closed the later question')
+    # The later question is open, so the step waits for its answer (owner
+    # 2026-12-04).
     assert s.select(s.verify, s.group) is None
     assert s.task._needs_user_input_action_id == 1
 

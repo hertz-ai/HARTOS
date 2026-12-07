@@ -20,10 +20,15 @@ conversation now, so the question goes in the agent's own chat message
 (send_message_to_user, expects_reply true), the step's own send.  Owner
 2026-11-09: a refusal says what was wrong and what to do.
 
-Since #295 a typed question on a REUSE own turn (the cafe turn above) never
-becomes a card at all (test_an_own_reuse_turn_asks_in_the_chat.py), so the
-own-turn cards here are asked in a build (person_ask.create_run), where they
-still go out and this limit still meets them.
+Since #295, and in a build too since owner 2026-12-01 12:10 IST ("all
+questions shd be part of conversation itself"), a question asked IN the
+person's own running turn never becomes a card at all
+(test_an_own_reuse_turn_asks_in_the_chat.py).  So the cards here are asked on
+a background turn (a daemon goal's) running in a session whose latest /chat id
+is the person's: the card still goes out, this limit still meets it, and the
+note is worded from that latest id.  (Until 2026-12-01 these asks were wrapped
+in a build marker that had done nothing since 291cad361 read the running
+turn's id: no turn was bound, so they were never the person's own turn.)
 
     python -m pytest tests/unit/test_an_own_turn_ask_past_the_card_limit_asks_in_the_chat.py -q
 """
@@ -87,27 +92,31 @@ def cards(monkeypatch):
 
 
 def _own_turn_tool(agent):
-    """The agent's ask_person on the person's own turn (a request id that is
-    not a daemon's), in the agent's build (the create_run marker), where an
-    own-turn card still goes out."""
+    """The agent's ask_person in the person's session (its latest /chat id is
+    hers, not a daemon's, so the note is worded for her own turn), run from a
+    background goal's turn (core.llm_outbound_logger.request_id_context), where
+    a card still goes out.  A question asked in her own running turn would go
+    in the chat instead and never meet this limit."""
+    from core.llm_outbound_logger import request_id_context
     from integrations.agent_engine import person_ask
     func = person_ask.ask_person_tool(PERSON, agent,
                                       request_id=lambda: f'req-own-{agent}')[2]
 
-    def in_its_build(*args, **kwargs):
-        token = person_ask._create_run_of.set((str(agent), PERSON))
-        try:
-            return func(*args, **kwargs)
-        finally:
-            person_ask._create_run_of.reset(token)
-    return in_its_build
+    def on_a_background_turn(*args, **kwargs):
+        # What the model reads: a refused ask raises ToolRefused with its
+        # reply word for word (design d2; tests/unit/tool_reply).
+        from tests.unit.tool_reply import reply_of
+        with request_id_context(f'daemon_goal-{agent}'):
+            return reply_of(func, *args, **kwargs)
+    return on_a_background_turn
 
 
 def _background_tool(agent):
     """The same tool on a background turn (a daemon goal's request id)."""
     from integrations.agent_engine import person_ask
-    return person_ask.ask_person_tool(PERSON, agent,
-                                      request_id=lambda: 'daemon_goal-1')[2]
+    from tests.unit.tool_reply import as_the_model_reads
+    return as_the_model_reads(person_ask.ask_person_tool(
+        PERSON, agent, request_id=lambda: 'daemon_goal-1')[2])
 
 
 def _fill(tool):

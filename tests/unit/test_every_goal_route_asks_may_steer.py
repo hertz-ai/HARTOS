@@ -22,8 +22,8 @@ refused with the SAME answer as an unknown id, the owner is admitted.  A new
 goal route without the rule fails here.
 
 Behavioural: real blueprints, real dashboard_service / GoalManager, SQLite.
-Patched boundaries: get_db, the token store, the audit log, /chat's HTTP
-call, the memory graph's disk.
+Patched boundaries: get_db, the token store, the audit log, the audit
+trail's store, /chat's HTTP call, the memory graph's disk.
 """
 import os
 import uuid
@@ -87,6 +87,12 @@ ROUTES = {
         lambda gid, pid: ('get', f'/api/social/audit/agents/{gid}/conversations', None),
     ('GET', '/api/social/audit/agents/<agent_id>/thinking'):
         lambda gid, pid: ('get', f'/api/social/audit/agents/{gid}/thinking', None),
+    # The agent page's trail and its JSONL export (a67486cf3): both ask
+    # _agent_read_refused, as the three readings above do.
+    ('GET', '/api/social/audit/agents/<agent_id>/trail'):
+        lambda gid, pid: ('get', f'/api/social/audit/agents/{gid}/trail', None),
+    ('GET', '/api/social/audit/agents/<agent_id>/trail/export'):
+        lambda gid, pid: ('get', f'/api/social/audit/agents/{gid}/trail/export', None),
     ('POST', '/api/social/tracker/dual-context'):
         lambda gid, pid: ('post', '/api/social/tracker/dual-context',
                           {'post_id': pid, 'contexts': [{'label': 'a'}, {'label': 'b'}]}),
@@ -194,6 +200,14 @@ def app(sf, monkeypatch, tmp_path):
     coordinator.submit_goal.return_value = 'dist-new'
     coordinator.get_goal_progress.side_effect = lambda gid: {
         'goal_id': gid, 'context': {}, 'tasks': [SECRET]}
+    # The audit trail's store (security.audit_trail.get_trail): the agent
+    # page's trail and its export read through it, and answer SECRET; nothing
+    # is written to it.
+    trail = SimpleNamespace(
+        read=lambda **filters: [{'kind': 'message', 'ts': '2026-12-01T00:00:00',
+                                 'text': SECRET, 'source': 'trail'}],
+        record=lambda *a, **k: None, bind=lambda *a, **k: None,
+        bound=lambda *a, **k: {})
     with patch('integrations.social.models.get_db', side_effect=lambda: sf()), \
          patch.object(GoalManager, 'get_goal', staticmethod(
              lambda db, gid: {'success': True, 'goal': {'title': SECRET}})), \
@@ -211,12 +225,14 @@ def app(sf, monkeypatch, tmp_path):
                return_value=str(tmp_path)), \
          patch('integrations.coding_agent.api._IS_CENTRAL', True), \
          patch('security.immutable_audit_log.get_audit_log'), \
+         patch('security.audit_trail.get_trail', return_value=trail), \
          patch('core.http_pool.pooled_post', return_value=chat) as posted, \
          patch('integrations.channels.memory.memory_graph.MemoryGraph') as graph, \
          patch('core.platform_paths.get_memory_graph_dir', return_value=str(tmp_path)), \
          patch('integrations.social.realtime.publish_event'):
         graph.return_value.register.return_value = 'm1'
-        # The audit routes read a goal's memories: they answer SECRET too.
+        # The audit routes read a goal's memories (and its trail, above):
+        # they answer SECRET too.
         graph.return_value.get_session_memories.return_value = [
             SimpleNamespace(to_dict=lambda: {'content': SECRET,
                                              'memory_type': 'conversation'}),

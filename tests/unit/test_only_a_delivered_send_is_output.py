@@ -159,9 +159,7 @@ class TestReuseAsksOnlyWhatReachedThePerson(_BothProjectors):
                      json.dumps({'text': 'Which topic today?', 'expects_reply': True})),
                _result('a1', _NOT_DELIVERED[0])]
         log = [_dispatch(), *ask]
-        self.assertIsNone(rr._reuse_ask_index(self.gc, log, 0, written_counts=False,
-                                              step_waits=True))
+        self.assertIsNone(rr._reuse_ask_index(self.gc, log, 0, written_counts=False))
         log = [_dispatch(), ask[0], _result('a1', _SENT)]
-        self.assertEqual(rr._reuse_ask_index(self.gc, log, 0, written_counts=False,
-                                             step_waits=True),
+        self.assertEqual(rr._reuse_ask_index(self.gc, log, 0, written_counts=False),
                          (2, 'send', 'Which topic today?'))

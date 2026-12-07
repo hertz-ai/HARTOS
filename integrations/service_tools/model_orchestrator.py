@@ -332,6 +332,18 @@ class ModelOrchestrator:
             except Exception:
                 logger.exception("load: swallowed Exception")
 
+        # A row that wants the GPU is fitted by a reading taken now, the same forced read
+        # _attempt_swap takes after a swap.  The saved reading is read again only when the
+        # bookings change, and a process that takes GPU memory without a booking leaves it high:
+        # live 12-04 09:02 (msg_1796355120657_ydt6ng) the face was fitted 'gpu' by a 1.23 GB
+        # reading taken just before mms_tts spawned, with 0.87 GB free, so the step down that
+        # makes its room never ran and its start was refused.
+        if entry.supports_gpu and entry.vram_gb > 0:
+            try:
+                from integrations.service_tools.vram_manager import vram_manager
+                vram_manager.refresh_gpu_info(force=True)
+            except Exception:
+                logger.exception("load: swallowed Exception")
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
@@ -466,10 +478,13 @@ class ModelOrchestrator:
             logger.exception(f"undo of the swap for {entry.id} failed")
 
     @staticmethod
-    def _tell_rerouted(entry: ModelEntry, moved: List[ModelEntry]) -> None:
+    def _tell_rerouted(entry: Optional[ModelEntry], moved: List[ModelEntry],
+                       message: Optional[str] = None) -> None:
         """Tell the person the GPU was rerouted, once it was (owner 11-29: "informing the user
         saying rerouting compute from this to whatever"), through the in-process agent-UI push
-        (liquid_ui_service.push_agent_ui; review rv_face5 M3).  Never raises."""
+        (liquid_ui_service.push_agent_ui; review rv_face5 M3).  ``message``: the words, when the
+        rerouting was not a pause (the chat model's step down or up, model_lifecycle
+        step_chat_model_down).  Never raises."""
         for other in moved:
             logger.info(f"Swapped {other.id} out for {entry.id} ({entry.model_type}): it fits the "
                         f"GPU only without it, and it gives the GPU up to that type; it comes "
@@ -488,16 +503,19 @@ class ModelOrchestrator:
                        if thread_local_data.get_request_id() else None)
             except Exception:
                 uid = None
-            names = ', '.join(o.name or o.id for o in moved)
+            if message is None:
+                names = ', '.join(o.name or o.id for o in moved)
+                message = (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
+                           f'It comes back once that has been idle for a while.')
             push_agent_ui('system', {
                 'type': 'notification',
                 'title': 'Rerouting compute',
-                'message': (f'{names} is paused so {entry.name or entry.id} can use the GPU. '
-                            f'It comes back once that has been idle for a while.'),
+                'message': message,
                 'severity': 'info',
             }, user_id=str(uid) if uid else None)
         except Exception:
-            logger.exception(f"the rerouting notice for {entry.id} was not shown")
+            logger.exception(f"the rerouting notice for "
+                             f"{entry.id if entry is not None else 'the chat model'} was not shown")
 
     #: Where a loaded row holds GPU memory (ModelEntry.device).
     _ON_GPU = ('gpu', 'cpu_offload')
@@ -756,13 +774,24 @@ class ModelOrchestrator:
         self._unload_generic(entry)
         return None
 
+    @staticmethod
+    def _runtime_tool_name(entry: ModelEntry) -> Optional[str]:
+        """The RuntimeToolManager tool a row with no loader names: its id minus '<model_type>-',
+        when that is one of the manager's tools (TOOL_CONFIGS), else None.  The one rule the
+        generic load, the generic unload and the downloaded scan read (review rv_f8e0).  Not
+        TOOL_CONFIGS[...]['catalog_id']: that differs on vlm-minicpm-v2 and would let a node with no
+        Nunba start its multi-GB download unasked (an owner decision, not this rule's)."""
+        from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+        tool_name = entry.id.replace(f'{entry.model_type}-', '')
+        return tool_name if tool_name in TOOL_CONFIGS else None
+
     def _unload_generic(self, entry: ModelEntry) -> None:
-        """The mirror of _load_generic: stop the RuntimeToolManager sidecar the row names (the same
-        name rule), only when it is one of that manager's tools."""
+        """The mirror of _load_generic: stop the RuntimeToolManager sidecar the row names
+        (_runtime_tool_name), only when it is one of that manager's tools."""
         try:
-            from integrations.service_tools.runtime_manager import TOOL_CONFIGS, runtime_tool_manager
-            tool_name = entry.id.replace(f'{entry.model_type}-', '')
-            if tool_name in TOOL_CONFIGS:
+            from integrations.service_tools.runtime_manager import runtime_tool_manager
+            tool_name = self._runtime_tool_name(entry)
+            if tool_name:
                 runtime_tool_manager.stop_tool(tool_name)
         except Exception as e:
             logger.warning(f"Generic unload failed for {entry.id}: {e}")
@@ -780,8 +809,14 @@ class ModelOrchestrator:
         """Fallback: try RuntimeToolManager for sidecar-based tools."""
         try:
             from integrations.service_tools.runtime_manager import runtime_tool_manager
-            tool_name = entry.id.replace(f'{entry.model_type}-', '')
-            result = runtime_tool_manager.setup_tool(tool_name)
+            tool_name = self._runtime_tool_name(entry)
+            if not tool_name:
+                return False
+            # Through the per-tool Future (setup_tool_async), so a setup already running for
+            # this tool (POST /api/tools/<name>/setup, another load) is joined, not raced: a
+            # plain setup_tool beside one spawned a second sidecar that RTM never tracked
+            # (rv_36c0 on 383d1afd1: a face reply + the setup route = 2 face servers).
+            result = runtime_tool_manager.setup_tool_async(tool_name).result()
             return result.get('running', False)
         except Exception as e:
             logger.warning(f"Generic load failed for {entry.id}: {e}")
@@ -1109,7 +1144,17 @@ class ModelOrchestrator:
                       evict_target: Optional[ModelEntry] = None) -> bool:
         """Try to free GPU VRAM by evicting a lower-priority model, or ``evict_target`` (a row
         that gives the GPU up to ``needed``'s type).  Either way the evicted model is queued
-        for restoration when ``needed`` idles (ModelLifecycleManager.request_swap)."""
+        for restoration when ``needed`` idles (ModelLifecycleManager.request_swap).
+
+        Step 1, before anything is evicted (projector_offload.md D4 rev 3; owner 12-02 ~11:00
+        IST: "The face's swap moves the 4B projector to the CPU at 1024 px first"): the chat
+        model, the one ACTIVE MODE_LADDER model, steps down one mode when that frees enough
+        (_step_chat_model_down); then the load goes on.  Live 12-02 10:47 the face's swap found
+        "no evictable GPU model" beside a 4B holding 4,785 MiB and the turn was heard, not seen.
+        A named ``evict_target`` is the owner's own give-way rule (gpu_yields_to) and goes as
+        named."""
+        if evict_target is None and self._step_chat_model_down(needed):
+            return True
         try:
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
@@ -1134,11 +1179,39 @@ class ModelOrchestrator:
             logger.debug("_attempt_swap: swallowed ImportError")
         return False
 
+    def _step_chat_model_down(self, needed: ModelEntry) -> bool:
+        """Step 1 of the swap for ``needed``: ask the lifecycle to step the chat model down one
+        mode, leaving what ``needed`` needs on the GPU: its measured mode row for a MODE_LADDER
+        model (mode_need_gb 'gpu', the face's), else its booking floor (can_fit's min_vram), and
+        never less than its row's vram_gb (the fit load() checks again)."""
+        try:
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            from integrations.service_tools.vram_manager import MODE_LADDER, vram_manager
+            key = self._vram_key(needed)
+            if key in MODE_LADDER:
+                need = vram_manager.mode_need_gb(key, 'gpu')
+            else:
+                need = (vram_manager.get_effective_budget(key) or (0.0, 0.0))[0]
+            need = max(float(need or 0.0), float(needed.vram_gb or 0.0))
+            return get_model_lifecycle_manager().step_chat_model_down(
+                for_id=needed.id, for_names=(self._lifecycle_name(needed), key),
+                for_label=needed.name or needed.id, need_gb=need)
+        except Exception:
+            logger.exception(f"the chat model's step down for {needed.id} was not asked")
+            return False
+
     # ── External sync — for bypass paths that load outside orchestrator ──
 
     def notify_loaded(self, model_type: str, model_name: str,
                       device: str = 'gpu', vram_gb: float = 0) -> None:
-        """Called by subsystems that loaded a model outside the orchestrator."""
+        """Called by subsystems that loaded a model outside the orchestrator.
+
+        ``device`` may be torch's word, as a voice's reply names it ('cuda',
+        'cuda:0': gpu_worker, Nunba's read-aloud route).  It is read here,
+        once, as 'gpu', the word the catalog row, the VRAM book and the
+        lifecycle record each read."""
+        if isinstance(device, str) and device.startswith('cuda'):
+            device = 'gpu'
         entry = self._find_entry_by_name(model_type, model_name)
         if not entry:
             return
@@ -1233,6 +1306,39 @@ class ModelOrchestrator:
                     import importlib.util
                     entry.downloaded = importlib.util.find_spec(
                         pkg.replace('-', '_')) is not None
+            else:
+                # A row no loader owns but RuntimeToolManager runs (the name rule of
+                # _load_generic / _unload_generic): its tool's download, the check
+                # start_tool and setup_tool gate on.  Nothing set this before, so every
+                # audio_gen row read not downloaded and no agent could sing (#30).
+                self._scan_runtime_tool_download(entry)
+
+    @staticmethod
+    def _scan_runtime_tool_download(entry: ModelEntry) -> None:
+        """Set ``entry.downloaded`` from model_storage when the row names one of
+        RuntimeToolManager's tools (the same name rule as _load_generic); leave any
+        other row as it is.  A download with a receipt counts only while its bytes
+        are all there (hf_download_is_complete): LTX2 here held 5.15 of 26.45 GB,
+        and "any file" called it installed, so a video request answered "installed
+        but cannot run right now" and the setup that would repair it was never
+        offered (hevolve-66e6, 12-04).  Asked the way setup_tool's step 1 asks: a Hugging
+        Face download under the tool's own hf_allow_patterns (the filter its
+        receipt records); a git or other download, and one placed by another path
+        with no receipt (AvatarForcing here), by its files (is_downloaded), so a
+        git checkout's tree is never sized at boot (review ad12b914)."""
+        try:
+            from integrations.service_tools.model_storage import model_storage
+            from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+            tool_name = ModelOrchestrator._runtime_tool_name(entry)
+            if tool_name:
+                cfg = TOOL_CONFIGS[tool_name]
+                receipt = (model_storage.get_manifest() or {}).get('tools', {}).get(tool_name)
+                entry.downloaded = bool(
+                    model_storage.hf_download_is_complete(tool_name, cfg.get('hf_allow_patterns'))
+                    if receipt and cfg.get('download_type') == 'hf'
+                    else model_storage.is_downloaded(tool_name))
+        except Exception:
+            logger.exception("_scan_runtime_tool_download: swallowed Exception")
 
     # ── Dashboard ─────────────────────────────────────────────────
 
@@ -1349,6 +1455,7 @@ HARTOS_LOADERS = {
     'speaker': ('integrations.audio.voiceprint', 'SpeakerLoader'),
     'phonetic': ('integrations.service_tools.phonetic_tool', 'PhoneticLoader'),
     'speaker_turns': ('integrations.audio.speaker_turns', 'SpeakerTurnsLoader'),
+    'bg_remove': ('integrations.vision.bg_remove', 'BgRemoveLoader'),
 }
 
 

@@ -1161,7 +1161,7 @@ class SpeculativeDispatcher:
         # Same constant is imported by Nunba's _fallback_chat in
         # routes/hartos_backend_adapter.py so the two paths can never
         # drift on brand wording.
-        from core.constants import NUNBA_BRAND_IDENTITY
+        from core.constants import NUNBA_BRAND_IDENTITY, SUPPORTED_LANG_DICT
         persona_block = f"{NUNBA_BRAND_IDENTITY}\n\n"
         if agent_persona:
             # Cap the persona at ~800 chars so a long system prompt doesn't
@@ -1175,18 +1175,18 @@ class SpeculativeDispatcher:
             )
         lang_block = ''
         if preferred_lang and not preferred_lang.startswith('en'):
-            try:
-                from core.constants import SUPPORTED_LANG_DICT
-                lang_name = SUPPORTED_LANG_DICT.get(preferred_lang[:2], preferred_lang)
-            except ImportError:
-                lang_name = preferred_lang
+            lang_name = SUPPORTED_LANG_DICT.get(preferred_lang[:2], preferred_lang)
             # Same language + tone prompt the 4B path uses (with examples, code-mixing rules)
             _tone = ''
             try:
                 from core.agent_personality import get_regional_tone_prompt
                 _tone = get_regional_tone_prompt(preferred_lang)
             except Exception:
-                pass
+                # Never silent (rv_2489): the draft goes on without the line.
+                logger.warning("draft: the regional tone line could not be built; "
+                               "this turn's draft prompt is built without it",
+                               exc_info=True)
+                _tone = ''
             lang_block = (
                 f"Answer questions accurately and respond as quickly as possible in {lang_name}. "
                 f"Keep responses under 200 words. Be colloquial and natural.\n"
@@ -1243,6 +1243,9 @@ class SpeculativeDispatcher:
             if thread_local_data.get_turn_voice():
                 sing_block = SING_TAG_INSTRUCTION + "\n\n"
         except Exception:
+            # Never silent (rv_d087): the draft goes on without the line.
+            logger.warning("draft: the sing line could not be read; this "
+                           "turn's draft prompt is built without it", exc_info=True)
             sing_block = ''
 
         return (

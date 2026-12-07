@@ -42,7 +42,7 @@ IMAGE_URL = 'https://images.example.invalid/shopper_kitchen.png'
 
 
 def _txt2img_refusal():
-    return image_not_made('txt2img', 'it is unreachable or busy')
+    return str(image_not_made('txt2img', 'it is unreachable or busy'))
 
 
 def _f(**_kw):

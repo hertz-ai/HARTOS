@@ -15,14 +15,24 @@ held more than one (sub B's check of design_1125 A, v4 M1).
 THE RULE (person_ask.ask_person_tool): on the person's own turn, read from
 the RUNNING turn's own id (core.agent_tools.is_a_persons_request of
 core.llm_outbound_logger.turn_request_id, the camera tools' rule; a
-scheduled run or a camera poll runs in no person's turn), outside a build
-(the create_run marker), an ask
-that is not a file_request is refused 'ask_in_the_chat' before any card,
-row or push exists, with the note the card limit already gives on the
-person's own turn: ask in your own chat message, with send_message_to_user
-and expects_reply true.  A file request keeps its card, a secret still goes
-to the vault, a build and background work ask as before, and reading an
-earlier ask by its id is unchanged.
+scheduled run or a camera poll runs in no person's turn), an ask that is
+not a file_request is refused 'ask_in_the_chat' before any card, row or
+push exists, with the note the card limit already gives on the person's
+own turn: ask in your own chat message, with send_message_to_user and
+expects_reply true.  A file request keeps its card, a secret still goes to
+the vault, background work asks as before, and reading an earlier ask by
+its id is unchanged.
+
+CREATE and REUSE alike (owner 2026-12-01 12:05 IST "but voice conversation
+blocking card", 12:10 IST "all questions shd be part of conversation
+itself").  Until then a build (the create_run marker) kept its cards.  Live
+11:37:08 IST: Einstein had banked no recipe, so every turn was a CREATE run,
+and on the person's own video turn (msg_1796105208233_kd96uk) a flow step
+put a blocking form card ("What concept would you like explained?") over the
+conversation.  create_run wraps only recipe()'s plan steps and
+_review_job_run; the design interview runs outside it, so an ask inside a
+build is always a flow step's or a timed review's, and close_create_run_asks
+still closes what a build left open.
 
 THE ASSUMPTION (hartos-17's condition on this rule, 2026-11-26): it refuses
 on the turn's kind alone because an own-turn ask can only reach the
@@ -68,6 +78,10 @@ PHOTO = {'type': 'file_request', 'purpose': 'chat_attachment',
 SECRET = {'type': 'form', 'description': 'To post for you I need your login.',
           'fields': [{'name': 'password', 'type': 'password',
                       'label': 'Your Instagram password?'}]}
+#: The live 11:37 card's shape (Einstein, a CREATE run on the person's turn).
+EINSTEIN = {'type': 'form', 'description': 'Ask the person which concept they want explained.',
+            'fields': [{'name': 'concept', 'type': 'text',
+                        'label': 'What concept would you like explained?'}]}
 
 
 def _people():
@@ -113,8 +127,11 @@ def _tool(request_id='msg_1795692632118_6tuxrs'):
     func = person_ask.ask_person_tool(PERSON, AGENT, request_id=lambda: request_id)[2]
 
     def in_the_turn(*args, **kwargs):
+        # What the model reads: a refused ask raises ToolRefused with its
+        # reply word for word (design d2; tests/unit/tool_reply).
+        from tests.unit.tool_reply import reply_of
         with request_id_context(request_id):
-            return func(*args, **kwargs)
+            return reply_of(func, *args, **kwargs)
     return in_the_turn
 
 
@@ -176,8 +193,23 @@ def test_a_secret_is_still_sent_to_the_vault(cards):
     assert cards == []
 
 
-def test_a_builds_question_still_gets_its_card(cards):
-    reply = json.loads(_in_a_build(_tool(), json.dumps(QUIZ), 0))
+@pytest.mark.parametrize('component', [EINSTEIN, QUIZ, POST])
+def test_a_builds_question_on_the_persons_own_turn_goes_in_the_chat(cards, component):
+    """Owner 12:10: no build exemption.  The 11:37 shape is the first."""
+    reply = json.loads(_in_a_build(_tool(), json.dumps(component), 0))
+    assert reply.get('refused') == 'ask_in_the_chat', reply
+    assert cards == [], 'no card reached any device'
+    assert _open_asks() == []
+
+
+def test_a_builds_file_request_still_gets_its_card(cards):
+    reply = json.loads(_in_a_build(_tool(), json.dumps(PHOTO), 0))
+    assert reply['status'] == 'waiting_for_person', reply
+    assert len(cards) == 1 and cards[0][1]['type'] == 'file_request', cards
+
+
+def test_a_builds_question_on_a_background_turn_still_gets_its_card(cards):
+    reply = json.loads(_in_a_build(_tool('daemon_goal-1'), json.dumps(EINSTEIN), 0))
     assert reply['status'] == 'waiting_for_person', reply
     assert len(cards) == 1, cards
 
@@ -196,9 +228,10 @@ def test_reading_an_earlier_ask_by_its_id_is_unchanged(cards):
 def test_an_own_turn_ask_reaches_only_the_sessions_own_person(env, legs):
     """THE ASSUMPTION, on the real path.  The child's chat has the parent
     joined (the persona registry a role= ask would read).  On the child's
-    own turn, in a build so that a card still goes out, the child's agent
-    asks: the card reaches the child and no one else, and the tool takes no
-    argument that could name the parent.  Green with and without the rule.
+    own turn the child's agent asks for a file (the one own-turn ask that
+    still makes a card): the card reaches the child and no one else, and the
+    tool takes no argument that could name the parent.  Green with and
+    without the rule.
     The day an own-turn ask can reach another member of the chat this
     fails, and the rule must then refuse only an ask of the session's own
     person (person_to_ask)."""
@@ -214,9 +247,9 @@ def test_an_own_turn_ask_reaches_only_the_sessions_own_person(env, legs):
     token = person_ask._create_run_of.set((str(P), CHILD))
     try:
         with request_id_context(f'req-{CHILD}-own'):
-            mine = json.loads(func(json.dumps(QUIZ), 0))
+            mine = json.loads(func(json.dumps(PHOTO), 0))
             try:
-                theirs = func(json.dumps(POST), 0, role='Parent')
+                theirs = func(json.dumps(PHOTO), 0, role='Parent')
             except TypeError:
                 theirs = None          # no argument names anyone else today
     finally:
@@ -264,3 +297,84 @@ def test_a_reuse_turn_on_autogen_s_real_chain_asks_in_the_chat(chain):
     replies = chat_agent(PERSON, 'ba', AGENT, None, 'msg_1795692632118_6tuxrs')
     assert replies and all(r.get('refused') == 'ask_in_the_chat' for r in replies), replies
     assert chain['seen'] == [], 'ask() ran: a card was made'
+
+
+def test_a_create_turn_on_autogen_s_real_chain_asks_in_the_chat(chain):
+    """Einstein, live 11:37:08 IST, on CREATE's own path: a function
+    decorated as create_recipe.recipe is (with_llm_context('autogen.create')
+    over person_ask.create_run) runs autogen's real group chat, and a flow
+    step asks the 11:37 form on the person's own turn.  The build marker is
+    set (proved below), and the question is still refused into the chat
+    before ask(): no card, row or push."""
+    from core.llm_outbound_logger import with_llm_context
+    from integrations.agent_engine import person_ask
+    seen_run = []
+
+    @with_llm_context('autogen.create')
+    @person_ask.create_run
+    def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
+               text_is_the_persons=True):
+        seen_run.append(person_ask._create_run_of.get())
+        executor, manager, gc = _build_chat(user_id, prompt_id, '', component=EINSTEIN)
+        executor.initiate_chat(manager, message=text, clear_history=False)
+        return [json.loads(m['content']) for m in gc.messages
+                if (m.get('role') == 'tool' or m.get('tool_responses'))
+                and str(m.get('content') or '').startswith('{')]
+
+    replies = recipe(PERSON, 'explain gravity to me', AGENT, None,
+                     'msg_1796105208233_kd96uk')
+    assert seen_run == [(AGENT, PERSON)], f'not inside a build: {seen_run}'
+    assert replies and all(r.get('refused') == 'ask_in_the_chat' for r in replies), replies
+    assert chain['seen'] == [], 'ask() ran: a card was made'
+    assert _open_asks() == []
+
+
+#: The live 07:23:44 card (12-03, speech agent 95568353503, turn
+#: msg_1796262763851_0c92sg), as the 4B wrote it: its type under "component".
+LIVE_FILE_ASK = {'component': 'file_request',
+                 'description': "I need to access your child's information to play with them",
+                 'purpose': 'chat_attachment'}
+
+
+def _waits(monkeypatch):
+    """The timeout of each wait_for_answer call the tool makes, recorded;
+    nothing blocks and no answer comes."""
+    from integrations.agent_engine import person_ask
+    got = []
+    monkeypatch.setattr(person_ask, 'wait_for_answer',
+                        lambda ask_id, timeout_s: got.append(timeout_s))
+    return got
+
+
+def test_a_card_on_the_persons_own_turn_does_not_hold_the_turn(cards, monkeypatch):
+    """Live 12-03 07:23:44-07:24:26: on the person's own turn a file_request
+    passed the own-turn rule (a file keeps its picker), then the tool waited
+    DEFAULT_WAIT_S (20 s) for an answer inside that turn; the model sent the
+    same card again, ask() reused the open ask, and the tool waited 20 s
+    more: 40.4 s of the person's turn spent waiting.  Owner 12-01: once the
+    agent has sent to the person, its turn ends and waits for their answer.
+    On the person's own turn the in-turn wait is 0: the card stays in the
+    chat with its picker, the tool says 'waiting_for_person' at once, and the
+    person's next words answer the held step (close_asked_in)."""
+    waits = _waits(monkeypatch)
+    ask = _tool()
+    first = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    second = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    assert waits == [0, 0], f'the person waited {waits} s inside their own turn'
+    assert first['status'] == second['status'] == 'waiting_for_person', (first, second)
+    assert first['ask_id'] == second['ask_id'], 'the same card, reused'
+    assert len(cards) == 1 and cards[0][1]['type'] == 'file_request', cards
+    assert [a.ask_id for a in _open_asks()] == [first['ask_id']], 'the card stays open'
+
+
+def test_a_card_on_a_background_turn_still_waits_its_default(cards, monkeypatch):
+    """The control: a daemon turn's ask of the same card waits
+    DEFAULT_WAIT_S, as before."""
+    from integrations.agent_engine import person_ask
+    waits = _waits(monkeypatch)
+    ask = _tool('daemon_goal-1')
+    first = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    second = json.loads(ask(json.dumps(LIVE_FILE_ASK)))
+    assert waits == [person_ask.DEFAULT_WAIT_S] * 2 == [20, 20], waits
+    assert first['status'] == second['status'] == 'waiting_for_person', (first, second)
+    assert len(cards) == 1 and cards[0][1]['type'] == 'file_request', cards

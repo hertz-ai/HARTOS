@@ -5,19 +5,19 @@ Live root cause (2026-09-03 03:40:07, source autogen.reuse): a reuse
 group-chat reply view reached the wire as ``[system, assistant, tool,
 assistant]`` — no user turn.  llama-server's Qwen3 chat template raises a
 hard 500 ``No user query found in messages.`` on exactly that shape.  The
-body was small (4 short messages), so ``_trim_to_budget`` returned it via
+body was small (4 short messages), so ``ContextFit.trim_to_budget`` returned it via
 the ``est_before <= budget`` early-return UNTOUCHED, and the per-agent
 ``ToolMessageHandler`` transform was bypassed on this reply path.  The wire
 is the single chokepoint every outbound body crosses, so the seed lives
 there now.
 
-RED before the fix: ``_trim_to_budget`` on a user-less under-budget body
+RED before the fix: ``ContextFit.trim_to_budget`` on a user-less under-budget body
 returned it with no user turn (the exact 500 precondition).  GREEN after:
 it seeds one role='user' turn after the system message.
 """
 import pytest
 
-from core.llm_outbound_logger import _trim_to_budget
+from core.llm_outbound_logger import ContextFit
 
 
 def _roles(body):
@@ -41,7 +41,7 @@ def test_userless_under_budget_body_gets_a_user_turn_seeded():
              'content': 'It looks like there are no trending items.'},
         ],
     }
-    new_body, n_dropped, n_trunc, *_ = _trim_to_budget(body)
+    new_body, n_dropped, n_trunc, *_ = ContextFit.trim_to_budget(body)
     assert 'user' in _roles(new_body), (
         "wire must guarantee a role='user' turn — else llama-server's Qwen3 "
         "template 500s with 'No user query found in messages' (the live bug)")
@@ -60,7 +60,7 @@ def test_body_with_existing_user_is_untouched():
             {'role': 'assistant', 'content': 'on it'},
         ],
     }
-    new_body, *_ = _trim_to_budget(body)
+    new_body, *_ = ContextFit.trim_to_budget(body)
     # Exactly one user turn — strict no-op, no extra seed.
     assert sum(1 for r in _roles(new_body) if r == 'user') == 1
     assert _roles(new_body) == ['system', 'user', 'assistant']
@@ -75,7 +75,7 @@ def test_userless_no_system_seeds_at_front():
             {'role': 'tool', 'content': '{}'},
         ],
     }
-    new_body, *_ = _trim_to_budget(body)
+    new_body, *_ = ContextFit.trim_to_budget(body)
     assert _roles(new_body)[0] == 'user'
 
 

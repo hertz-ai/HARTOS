@@ -56,12 +56,30 @@ def get_data_dir() -> str:
     return guarded
 
 
-def _platform_default_data_dir() -> str:
-    """The data root a person's own install uses, ignoring overrides and cache."""
+def default_models_root() -> str:
+    """Where model storage keeps model weights when no models folder was chosen:
+    ~/.hevolve/models.
+
+    model_storage.DEFAULT_BASE_DIR is built from it, and Nunba's
+    desktop/models_location.py names it as the earlier root when the person
+    moves their models folder (#149).  Older stores still spell this path
+    themselves (speaker_turns, voiceprint, hf_model_resolver, model_onboarding,
+    the luxtts / neutts / pocket_tts tools, gpu_worker's default); they do not
+    follow a chosen folder yet.  This module imports nothing heavy.
+    """
+    return os.path.join(os.path.expanduser('~'), '.hevolve', 'models')
+
+
+def _platform_default_data_dir(home=None) -> str:
+    """The data root a person's own install uses, ignoring overrides and cache.
+
+    ``home``: the home folder it sits in, by default this process's.  A test
+    run's home is a private folder, and its identity tripwire
+    (tests/real_state_guard.py) names the person's own here."""
     # Embedded HARTOS OS (systemd service, no home dir)
     if _IS_LINUX and os.path.isfile('/etc/hartos-release'):
         return '/var/lib/hartos'
-    home = os.path.expanduser('~')
+    home = home or os.path.expanduser('~')
     if _IS_WINDOWS:
         return os.path.join(home, 'Documents', 'Nunba')
     if _IS_MACOS:

@@ -29,6 +29,7 @@ from json_repair import repair_json
 
 from core.http_pool import pooled_get, pooled_post
 from core.tool_traits import reads_persisted_state
+from core.tool_refusal import ToolRefused
 from integrations.service_tools.model_catalog import ModelType
 
 tool_logger = logging.getLogger('tool_execution')
@@ -277,33 +278,23 @@ def held_for_another_turn_reply(kept=False) -> str:
     held turn read nothing, and its message is in no history (review of
     0ad43fef4).  Written here, beside the predicate that recognises it.
 
-    ``kept``: the person's message was kept for the conversation's next turn
-    (hartos.helper.admit_turn), which reads it once the running turn ends and
-    sends its answer as a new message, so the sentence says that and asks for
-    nothing.  Owner 2026-11-26 on "Please send the same message again": "it
+    ``kept``: the person's message was kept (hartos.helper.admit_turn).  The
+    running turn reads it at its next round (hartos.helper.joins_kept_words)
+    and answers it in its own reply, or, when that turn cannot take it, the
+    conversation's next turn reads it once the running one ends.  So the
+    sentence promises an answer along with that one or right after it, not a
+    separate message (review rv_4c0b F3), and asks for nothing.  Owner 2026-11-26 on "Please send the same message again": "it
     shd be automatically associated and understood in n context".  Same
     marker either way, so every reader of a hold reads this one as held."""
     from core.constants import (HELD_FOR_ANOTHER_TURN_REASON,
                                 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX)
     if kept:
         return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}. "
-                f"I have this message too; my answer to it comes as a new message "
-                f"once that one is done.")
+                f"I have this message too and will answer it along with that one, "
+                f"or right after it.")
     return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
             f"so this message was not read. Please send the same message again "
             f"once that answer arrives.")
-
-
-def kept_messages_read_after_an_unfinished_turn_reply() -> str:
-    """What the person is told, before anything else, when the messages they
-    sent while the agent was answering are read after that answer's turn
-    ended without finishing (hartos.helper._run_the_waiting_turn found its
-    thread gone; review rv_303 round 2 S1).  Owner 2026-11-28: the agent
-    says what it is going to do before doing it, "rather than leaving the
-    user at search of what is happening".  Not a held line: the kept
-    messages are being read."""
-    return ("Sorry, I could not finish my answer to your earlier message. "
-            "Here is my answer to what you said since.")
 
 
 #: Why messages kept while the agent was answering could not be read when
@@ -342,7 +333,7 @@ def kept_messages_not_read_reply(status, reason=None):
 def still_answering_an_earlier_message_reply() -> str:
     """What the person is told, once, when the turn their newer messages
     wait for is still working at the age a person's turn is waited on
-    (hartos.helper._run_the_waiting_turn; review rv_303 round 2 S1).  It
+    (hartos.helper._tell_the_wait_goes_on; review rv_303 round 2 S1).  It
     promises no "now": that turn is still running, and its answer comes
     first."""
     return ("I'm still working on your earlier message. I'll get to what you "
@@ -550,17 +541,17 @@ def nothing_recalled_on_this_turn(query) -> str:
     return f"{answer} {hint}" if hint else answer
 
 
-def camera_refusal(tool_name: str, turn_id=None) -> str:
-    """What a camera or screen tool answers on a turn that is not the
-    person's own: a core.tool_refusal refusal (the reply gates read it as a
-    failed call, so no step is credited with it) naming what the turn is and
-    what to do.  A person's own turn is never refused, so it is never told it
+def camera_refusal(tool_name: str, turn_id=None) -> ToolRefused:
+    """What a camera or screen tool raises on a turn that is not the
+    person's own: a core.tool_refusal.ToolRefused (the reply gates read its
+    text as a failed call, so no step is credited with it) naming what the
+    turn is and what to do.  A person's own turn is never refused, so it is never told it
     is a background one (review of efd223acf, finding 4).
 
     ``turn_id``: the turn's id when the caller read it somewhere other than
     the bound turn context (camera_refusal_on_a_background_turn, for the
     LangChain chat path); left out, the bound id is named as before."""
-    from core.tool_refusal import RETRY_LATER, refuse
+    from core.tool_refusal import RETRY_LATER
     rid = str(turn_id or '') or camera_turn_id()
     if not rid:
         what = ("this run answers no person's message (a scheduled run, or "
@@ -571,16 +562,16 @@ def camera_refusal(tool_name: str, turn_id=None) -> str:
         what = "this turn works on a goal in the background"
     else:
         what = "this turn could not be confirmed as the person's own message"
-    return refuse(tool_name,
-                  f"{what}, and only the person's own turn may look at what "
-                  f"their camera or screen shows",
-                  "Do this step without what the camera or screen shows",
-                  retry=RETRY_LATER)
+    return ToolRefused(tool_name,
+                       f"{what}, and only the person's own turn may look at "
+                       f"what their camera or screen shows",
+                       "Do this step without what the camera or screen shows",
+                       retry=RETRY_LATER)
 
 
 def camera_refusal_on_a_background_turn(tool_name: str):
-    """The refusal a chat-path camera tool gives on a goal or peer turn, None
-    on every other turn: Visual_Context_Camera (hart_intelligence_entry
+    """The refusal (ToolRefused) a chat-path camera tool raises on a goal or
+    peer turn, None on every other turn: Visual_Context_Camera (hart_intelligence_entry
     .parse_visual_context) and the watcher tool (_handle_visual_watcher_tool,
     which REUSE's register_visual_watcher calls too).
 
@@ -992,7 +983,7 @@ def memory_view(agent_data, prompt_id, user_prompt):
                     own if isinstance(own, dict) else {})
 
 
-def _saved_text_refusal(key, keys, store, value) -> Optional[str]:
+def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
     """The refusal of a save that would replace the text saved at ``keys`` in
     ``store`` with a flag, with an object that only wraps that same text, or
     with an object (or a list of objects) that holds the key's own name beside
@@ -1074,8 +1065,7 @@ def _saved_text_refusal(key, keys, store, value) -> Optional[str]:
         fix = ('. '.join(parts) if parts else
                "It holds no new value, only blanks or what is saved already: "
                "save nothing here")
-    from core.tool_refusal import refuse
-    return refuse('save_data_in_memory', problem, fix)
+    return ToolRefused('save_data_in_memory', problem, fix)
 
 
 def unfilled_key_placeholder(key) -> Optional[str]:
@@ -2051,27 +2041,25 @@ def _ask_hint_blank_in(body: str) -> Optional[str]:
     return None
 
 
-def _placeholder_text_refusal(tool, placeholder) -> str:
-    """The failed-call reply for a message unfilled_text_placeholder found
-    a mark in; nothing is sent.  Built by core.tool_refusal.refuse, so it
-    reads as a failed call and says what to change before calling again."""
-    from core.tool_refusal import refuse
-    return refuse(tool, f"the text still holds {placeholder}, which the "
-                        f"person would read as it is",
-                  "Put the real value in its place, or leave that part out "
-                  "when it is not known, then send the text")
+def _placeholder_text_refusal(tool, placeholder) -> ToolRefused:
+    """The refusal the tool raises for a message unfilled_text_placeholder
+    found a mark in; nothing is sent.  A core.tool_refusal.ToolRefused, so
+    it reads as a failed call and says what to change before calling again."""
+    return ToolRefused(tool, f"the text still holds {placeholder}, which the "
+                             f"person would read as it is",
+                       "Put the real value in its place, or leave that part "
+                       "out when it is not known, then send the text")
 
 
-def _placeholder_key_refusal(tool, key, placeholder) -> str:
-    """The failed-call reply for a key ``unfilled_key_placeholder`` found,
-    built by core.tool_refusal.refuse: it starts with "Error:", so
-    core.constants.tool_reply_failed reads it as a failed call and the
+def _placeholder_key_refusal(tool, key, placeholder) -> ToolRefused:
+    """The refusal the tool raises for a key ``unfilled_key_placeholder``
+    found: a core.tool_refusal.ToolRefused, whose text starts with "Error:",
+    so core.constants.tool_reply_failed reads it as a failed call and the
     fabrication gate re-steers instead of crediting it, and it says what to
     change before calling again."""
-    from core.tool_refusal import refuse
-    return refuse(tool, f"the key {key} still holds the placeholder {placeholder}",
-                  "Look up the real value and put it in the placeholder's place "
-                  "(for example, a user id comes from get_user_id)")
+    return ToolRefused(tool, f"the key {key} still holds the placeholder {placeholder}",
+                       "Look up the real value and put it in the placeholder's "
+                       "place (for example, a user id comes from get_user_id)")
 
 
 def key_not_found_reply(own, key) -> str:
@@ -2223,7 +2211,7 @@ def build_core_tool_closures(ctx):
         # the step's receipt only from the called tool itself
         # (core.tool_refusal.refusal_lets_step_finish).
         from core.tool_refusal import image_not_made
-        return image_not_made(called_as, 'it is unreachable or busy')
+        raise image_not_made(called_as, 'it is unreachable or busy')
 
     @log_tool_execution
     def text_2_image(text: Annotated[str, "Text to create image"]) -> str:
@@ -2263,7 +2251,7 @@ def build_core_tool_closures(ctx):
         if not turn_may_see_the_camera():
             tool_logger.warning(f"get_user_camera_inp refused on turn {_rid!r}: "
                                 f"not the person's own")
-            return camera_refusal('get_user_camera_inp')
+            raise camera_refusal('get_user_camera_inp')
         return helper_fun.get_user_camera_inp(inp, user_id, _rid)
 
     # The schema says what the tool does.  It read "Get user's visual
@@ -2295,10 +2283,10 @@ def build_core_tool_closures(ctx):
     # never watch the owner's mouse and keyboard, or read what they did.
     def _demonstration_refusal(tool_name):
         """None when this turn may start or read a demonstration, else the
-        refusal that says what is wrong and what to do."""
-        from core.tool_refusal import RETRY_LATER, RETRY_NEVER, refuse
+        refusal (ToolRefused) that says what is wrong and what to do."""
+        from core.tool_refusal import RETRY_LATER, RETRY_NEVER
         if not is_a_persons_request(camera_turn_id()):
-            return refuse(
+            return ToolRefused(
                 tool_name,
                 "this turn is not the person's own message (it is a goal running "
                 "in the background, another agent's request, or a scheduled "
@@ -2310,14 +2298,17 @@ def build_core_tool_closures(ctx):
         from integrations.agent_engine.capability_setup import setup_owner
         owner = setup_owner()
         if not owner:
-            return refuse(
+            # Never "then try again" beside the sentence that forbids it
+            # (rv_4b62 F2): the fix says what lets a recording start.
+            return ToolRefused(
                 tool_name,
                 "no one is signed in as this computer's owner, so there is "
                 "nobody whose mouse and keyboard may be recorded",
-                "Ask the person to sign in to the desktop app, then try again",
+                "A recording can start once the owner signs in to the desktop "
+                "app",
                 retry=RETRY_LATER)
         if str(user_id) != str(owner):
-            return refuse(
+            return ToolRefused(
                 tool_name,
                 "a recording would capture the desktop owner's mouse and "
                 "keyboard, and the person asking is not the owner",
@@ -2332,14 +2323,11 @@ def build_core_tool_closures(ctx):
     ) -> str:
         refusal = _demonstration_refusal('start_demonstration')
         if refusal:
-            return refusal
-        from core.tool_refusal import RETRY_LATER, refuse
+            raise refusal
         from integrations.vlm import demo_session
-        try:
-            session = demo_session.begin(user_id, prompt_id)
-        except demo_session.DemoRefused as refused:
-            return refuse('start_demonstration', refused.problem, refused.fix,
-                          retry=RETRY_LATER)
+        # A recording that cannot start raises DemoRefused, a ToolRefused of
+        # this tool: the executor's one catch answers it (D2).
+        session = demo_session.begin(user_id, prompt_id)
         return (f"Recording started. The person's screen shows the red "
                 f"recording ribbon, and it ends by itself after "
                 f"{int(session.max_seconds // 60)} minutes or when they press "
@@ -2366,8 +2354,8 @@ def build_core_tool_closures(ctx):
     def stop_demonstration() -> str:
         refusal = _demonstration_refusal('stop_demonstration')
         if refusal:
-            return refusal
-        from core.tool_refusal import RETRY_AFTER_FIX, refuse
+            raise refusal
+        from core.tool_refusal import RETRY_AFTER_FIX
         from integrations.vlm import demo_session
         session = demo_session.active_session()
         if session is not None:
@@ -2378,7 +2366,7 @@ def build_core_tool_closures(ctx):
             # recording before this call: what they showed was kept for it.
             result = demo_session.take_finished(user_id)
             if result is None:
-                return refuse(
+                raise ToolRefused(
                     'stop_demonstration', "no demonstration is being recorded right now",
                     "Call start_demonstration first, and only when the person says "
                     "they will show you how", retry=RETRY_AFTER_FIX)
@@ -2424,7 +2412,7 @@ def build_core_tool_closures(ctx):
         if _placeholder:
             tool_logger.warning(f"save_data_in_memory refused: key {key!r} holds "
                                 f"the placeholder {_placeholder!r}")
-            return _placeholder_key_refusal('save_data_in_memory', key, _placeholder)
+            raise _placeholder_key_refusal('save_data_in_memory', key, _placeholder)
         # An outline's mark ("<saved_str>") stands where a saved value is; it
         # is never the value.  rv_88d7's review of 88d7e3aac: a copied
         # '<saved_str>' was saved over the email's body, "Saved", and the
@@ -2439,12 +2427,11 @@ def build_core_tool_closures(ctx):
         if _marker:
             tool_logger.warning(f"save_data_in_memory refused: the value for {key!r} "
                                 f"holds the outline mark {_marker.group(0)!r}")
-            from core.tool_refusal import refuse
-            return refuse('save_data_in_memory',
-                          f"the value holds {_marker.group(0)}, the outline's mark "
-                          f"for a value saved there, not the value itself",
-                          f"Read the saved value with get_data_by_key('{key}') "
-                          f"first, then save the real value")
+            raise ToolRefused('save_data_in_memory',
+                              f"the value holds {_marker.group(0)}, the outline's "
+                              f"mark for a value saved there, not the value itself",
+                              f"Read the saved value with get_data_by_key('{key}') "
+                              f"first, then save the real value")
         try:
             if isinstance(value, str) and (value.startswith('{') or value.startswith('[')):
                 value = _retrieve_json(value)
@@ -2478,7 +2465,7 @@ def build_core_tool_closures(ctx):
             if _kept:
                 tool_logger.warning(f"save_data_in_memory refused: {key!r} holds "
                                     f"text, and the value would replace its kind")
-                return _kept
+                raise _kept
             for k in keys[:-1]:
                 d = d.setdefault(k, {})
             d[keys[-1]] = validated_value
@@ -2508,11 +2495,14 @@ def build_core_tool_closures(ctx):
                 # The value as stored, not the tool's page of it.
                 stored_value = _read_saved(key)
                 tool_logger.info(f"VERIFICATION - READ BACK VALUE: {stored_value}")
-                if stored_value == _KEY_NOT_FOUND:
-                    tool_logger.error(f"VERIFICATION FAILED: Data not properly stored at key {key}")
-                    return f"Error: {key} was written but could not be read back"
             except Exception as e:
                 tool_logger.error(f"VERIFICATION ERROR: {str(e)}")
+                stored_value = None
+            if stored_value == _KEY_NOT_FOUND:
+                # A store that did not keep the write: an API error, raised
+                # outside the read-back's own except (D2).
+                tool_logger.error(f"VERIFICATION FAILED: Data not properly stored at key {key}")
+                raise RuntimeError(f"{key} was written but could not be read back")
 
             # Report the save, not the store. This returned the whole
             # agent_data store on every call, so each save put all of it in
@@ -2529,17 +2519,20 @@ def build_core_tool_closures(ctx):
                 f'Saved at {key}{where}: {json.dumps(validated_value)}',
                 'the whole value was saved')
         except json.JSONDecodeError as je:
-            error_msg = f"Invalid JSON structure in value: {str(je)}"
-            tool_logger.error(error_msg)
-            return f"Error: {error_msg} - Data not saved"
+            raise ToolRefused('save_data_in_memory',
+                              f"the value is not valid JSON ({je}), so nothing "
+                              f"was saved",
+                              "Send value as an int, a float, a bool, a JSON "
+                              "array or a JSON object") from je
         except TypeError as te:
-            error_msg = f"Type error in value: {str(te)}"
-            tool_logger.error(error_msg)
-            return f"Error: {error_msg} - Data not saved"
-        except Exception as e:
-            error_msg = f"Unexpected error saving data: {str(e)}"
-            tool_logger.error(error_msg)
-            return f"Error: {error_msg} - Data not saved"
+            raise ToolRefused('save_data_in_memory',
+                              f"the value cannot be kept as JSON ({te}), so "
+                              f"nothing was saved",
+                              "Send value as an int, a float, a bool, a JSON "
+                              "array or a JSON object") from te
+        # Any other exception is an API error: the executor's one catch
+        # answers and logs it (D2; this answered "Error: Unexpected error
+        # saving data").
 
     # ------------------------------------------------------------------
     # bind_game_sound — a game's sounds, composed once and kept
@@ -3318,7 +3311,7 @@ def build_core_tool_closures(ctx):
             if _placeholder:
                 tool_logger.warning(f"get_data_by_key refused: key {key!r} holds "
                                     f"the placeholder {_placeholder!r}")
-                return _placeholder_key_refusal('get_data_by_key', key, _placeholder)
+                raise _placeholder_key_refusal('get_data_by_key', key, _placeholder)
             value = _read_saved(key)
             if value == _KEY_NOT_FOUND:
                 return key_not_found_reply(
@@ -3648,7 +3641,9 @@ def build_core_tool_closures(ctx):
         data['solid_color'] = "false"
         data['inpainting'] = "false"
         data['prompt'] = ""
-        data['gender'] = 'male'
+        # The avatar's face as the image model read it after the upload (#128);
+        # 'male' when the avatar has none, as every video was before.
+        data['gender'] = avatar.get('gender') or 'male'
 
         timeout = 60
         if not realtime:
@@ -3719,7 +3714,7 @@ def build_core_tool_closures(ctx):
             got = read_goal_file('get_user_uploaded_file', name)
             if got is not None:
                 if got.refusal is not None:
-                    return got.refusal
+                    raise got.refusal
                 return _one_page(got.text, offset,
                                  f'get_user_uploaded_file with name={str(name).strip()!r} and ')
         # .get(), not [] — recent_file_id is a TTLCache written only when a
@@ -3792,14 +3787,14 @@ def build_core_tool_closures(ctx):
             from integrations.agent_engine.goal_files import goal_folder_listing
             listing = goal_folder_listing('get_user_uploaded_file')
             if listing is not None:
-                return listing
-            from core.tool_refusal import RETRY_FINISH_WITHOUT, refuse
-            return refuse('get_user_uploaded_file',
-                          'no file was uploaded, and no person can upload one '
-                          'on a background turn',
-                          "Carry on with the goal's own text instead of an "
-                          "uploaded file",
-                          retry=RETRY_FINISH_WITHOUT)
+                raise listing
+            from core.tool_refusal import RETRY_FINISH_WITHOUT
+            raise ToolRefused('get_user_uploaded_file',
+                              'no file was uploaded, and no person can upload '
+                              'one on a background turn',
+                              "Carry on with the goal's own text instead of an "
+                              "uploaded file",
+                              retry=RETRY_FINISH_WITHOUT)
         return 'No file uploaded from user'
 
     tools.append((
@@ -3824,10 +3819,9 @@ def build_core_tool_closures(ctx):
             image_url = validate_url(image_url)
         except (ImportError, ValueError) as e:
             tool_logger.warning(f"Image URL blocked by SSRF filter: {image_url} — {e}")
-            from core.tool_refusal import refuse
-            return refuse('get_text_from_image',
-                          f"image_url was refused by the security filter ({e})",
-                          "Pass a public http or https link to the image itself")
+            raise ToolRefused('get_text_from_image',
+                              f"image_url was refused by the security filter ({e})",
+                              "Pass a public http or https link to the image itself")
         # Try local Qwen Vision first (bundled mode), fall back to cloud
         from core.config_cache import get_vision_api, is_bundled
         url = get_vision_api()
@@ -3849,17 +3843,19 @@ def build_core_tool_closures(ctx):
         # core.constants.tool_reply_failed, so a step could be credited with
         # it, and it did not say whether the link or the service was at fault
         # (owner 2026-11-09: every refusal says what was wrong).
-        from core.tool_refusal import RETRY_LATER, refuse
+        from core.tool_refusal import RETRY_LATER
         code = response.status_code
         if 400 <= code < 500:
-            return refuse('get_text_from_image',
-                          f"the image service could not read image_url (HTTP {code})",
-                          "Check that image_url is a direct link to an image file "
-                          "that opens without signing in")
-        return refuse('get_text_from_image',
-                      f"the image service is failing (HTTP {code})",
-                      "Carry on without this image's details, or tell the person "
-                      "the image could not be read", retry=RETRY_LATER)
+            raise ToolRefused('get_text_from_image',
+                              f"the image service could not read image_url (HTTP {code})",
+                              "Check that image_url is a direct link to an image "
+                              "file that opens without signing in")
+        # RETRY_LATER carries the sentence telling the person (F3: it is
+        # said once).
+        raise ToolRefused('get_text_from_image',
+                          f"the image service is failing (HTTP {code})",
+                          "Carry on without this image's details",
+                          retry=RETRY_LATER)
 
     tools.append((
         "get_text_from_image",
@@ -3897,9 +3893,9 @@ def build_core_tool_closures(ctx):
     # ------------------------------------------------------------------
     # Guard absorbed from reuse_recipe's inline twin (#743 migration):
     # group-chat models sometimes route "@helper ..." steering text into
-    # this tool — that internal chatter must never reach the user.
-    _AGENT_MENTIONS = ("@statusverifier", "@status verifier", "@verification",
-                      "@helper", "@executor")
+    # this tool — that internal chatter must never reach the user.  The
+    # agents it names are core.constants.AGENT_MENTIONS, the list the
+    # completion gate reads (decisions.html B:AT-2: no copy here).
 
     # expects_reply is REQUIRED and has no default: a message that asks the
     # person something and one that only tells them something are different
@@ -3912,7 +3908,7 @@ def build_core_tool_closures(ctx):
     # nothing, so an omission is a visible failed call, never a silent ask
     # or a silent completion.  What it means is EXPECTS_REPLY_RULE's one
     # definition, shared with the tool description and REUSE's rule 11.ii.
-    from core.constants import EXPECTS_REPLY_RULE
+    from core.constants import AGENT_MENTIONS, EXPECTS_REPLY_RULE
 
     @log_tool_execution
     def send_message_to_user(
@@ -3922,7 +3918,7 @@ def build_core_tool_closures(ctx):
         response_type: Annotated[Optional[str], "Response mode: 'Realistic' (slower, better quality) or 'Realtime' (faster, lower quality)"] = 'Realtime',
     ) -> str:
         low = text.lower()
-        mention = next((m for m in _AGENT_MENTIONS if m in low), None)
+        mention = next((m for m in AGENT_MENTIONS if m in low), None)
         if mention is not None:
             tool_logger.info(
                 f'Message directed to agent ({mention}), not sending to user: {text[:50]}...')
@@ -3931,7 +3927,7 @@ def build_core_tool_closures(ctx):
         if _placeholder:
             tool_logger.warning(f'send_message_to_user refused: the text holds '
                                 f'the placeholder {_placeholder!r}')
-            return _placeholder_text_refusal('send_message_to_user', _placeholder)
+            raise _placeholder_text_refusal('send_message_to_user', _placeholder)
         tool_logger.info('INSIDE send_message_to_user')
         # One line per send with what decides the step: which act it was,
         # the turn it ran in and the action it ran for, so the share of sends
@@ -4013,7 +4009,7 @@ def build_core_tool_closures(ctx):
         if _placeholder:
             tool_logger.warning(f'send_message_in_seconds refused: the text '
                                 f'holds the placeholder {_placeholder!r}')
-            return _placeholder_text_refusal('send_message_in_seconds', _placeholder)
+            raise _placeholder_text_refusal('send_message_in_seconds', _placeholder)
         run_time = datetime.fromtimestamp(time.time() + delay)
         scheduler.add_job(send_message_to_user1, 'date', run_date=run_time, args=[user_id, text, '', prompt_id])
         return 'Message scheduled successfully'
@@ -4052,7 +4048,7 @@ def build_core_tool_closures(ctx):
                 text, f'user_{user_id}', start, end, strict=True)
         except Exception as e:
             tool_logger.info(f'get_chat_history: history not read: {e}')
-            return recall_failed('get_chat_history', 'chat history', e)
+            raise recall_failed('get_chat_history', 'chat history', e)
         try:
             found = json.loads(history).get('res_in_filter')
         except (TypeError, ValueError, AttributeError):
@@ -4085,7 +4081,7 @@ def build_core_tool_closures(ctx):
         if not turn_may_see_the_camera():
             tool_logger.warning(f"search_visual_history refused on turn {_rid!r}: "
                                 f"not the person's own")
-            return camera_refusal('search_visual_history')
+            raise camera_refusal('search_visual_history')
         results = helper_fun.search_visual_history(user_id, query, mins=minutes_back, channel=channel)
         if results:
             return '\n'.join(results)
@@ -4152,7 +4148,7 @@ def build_core_tool_closures(ctx):
                     return text or nothing_recalled_on_this_turn(query)
                 except Exception as e:
                     tool_logger.info(f"SimpleMem search error: {e}")
-                    return recall_failed('search_long_term_memory', 'SimpleMem', e)
+                    raise recall_failed('search_long_term_memory', 'SimpleMem', e)
             # MemoryGraph leg — same contract, local store, no API key.
             try:
                 # Fetch past the 5 shown: rows _bounded_recall skips as
@@ -4166,7 +4162,7 @@ def build_core_tool_closures(ctx):
                 return text or nothing_recalled_on_this_turn(query)
             except Exception as e:
                 tool_logger.info(f"MemoryGraph search error: {e}")
-                return recall_failed('search_long_term_memory', 'MemoryGraph', e)
+                raise recall_failed('search_long_term_memory', 'MemoryGraph', e)
 
         tools.append((
             "search_long_term_memory",
@@ -4748,6 +4744,10 @@ def build_core_tool_closures(ctx):
                 tool='YouTube_Transcript', user_id=str(user_id),
                 url=url, language=language,
             )
+            # A refused call (consent missing, an address not allowed) is
+            # raised; any other result is this tool's answer.
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('YouTube_Transcript', result)
             return json.dumps(result, ensure_ascii=False)
 
         tools.append((
@@ -4794,6 +4794,10 @@ def build_core_tool_closures(ctx):
                 tool='Search_Platform', user_id=str(user_id),
                 platform=platform, query=query, handle=handle,
             )
+            # A refused call (consent missing, an address not allowed) is
+            # raised; any other result is this tool's answer.
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('Search_Platform', result)
             return json.dumps(result, ensure_ascii=False)
 
         tools.append((
@@ -4818,6 +4822,10 @@ def build_core_tool_closures(ctx):
                 tool='Read_Timeline', user_id=str(user_id),
                 platform=platform, target_handle=target_handle, handle=handle,
             )
+            # A refused call (consent missing, an address not allowed) is
+            # raised; any other result is this tool's answer.
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('Read_Timeline', result)
             return json.dumps(result, ensure_ascii=False)
 
         tools.append((
@@ -4854,6 +4862,10 @@ def build_core_tool_closures(ctx):
                 tool='Post_As_User', user_id=str(user_id),
                 platform=platform, content=content, handle=handle, dry_run=dry_run,
             )
+            # A refused call (consent missing, an address not allowed) is
+            # raised; any other result is this tool's answer.
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('Post_As_User', result)
             return json.dumps(result, ensure_ascii=False)
 
         tools.append((
@@ -4898,11 +4910,11 @@ def build_core_tool_closures(ctx):
                            "Open the window with action 'window' and ask the "
                            "owner to enter it there"),
             'no_control': ('control_not_allowed', RETRY_NEVER,
-                           "Tell the person this step needs their permission "
-                           "for agents to control this computer"),
+                           "This step needs the person's permission for "
+                           "agents to control this computer"),
             'browser_unavailable': ('browser_unavailable', RETRY_LATER,
-                                    "Tell the person the browser could not "
-                                    "start, or do this step another way"),
+                                    "The browser could not start; do this "
+                                    "step another way"),
             'page_error': ('page_did_not_answer', RETRY_LATER,
                            "The page did not answer; do this step another way "
                            "or try it later"),
@@ -4914,11 +4926,16 @@ def build_core_tool_closures(ctx):
                                 "what was wrong with this one"),
         }
 
-        def _browser_refusal(code, problem, fix, retry=RETRY_AFTER_FIX):
-            from core.tool_refusal import refusal_fields
-            return json.dumps(dict(refusal_fields('Agent_Browser', code, problem, fix,
-                                                  retry=retry),
-                                   success=False), ensure_ascii=False)
+        def _browser_refusal(code, problem, fix, retry=RETRY_AFTER_FIX, reply=None):
+            """The refusal Agent_Browser raises: ``reply`` (the dispatcher's
+            result, else nothing) with its own refusal code, success False,
+            and the refusal's sentence naming Agent_Browser, the tool the
+            model called (a dispatcher's note names its route)."""
+            from core.tool_refusal import NOTE_KEY
+            own = {k: v for k, v in (reply or {}).items()
+                   if k not in (NOTE_KEY, 'status', 'retry', 'refused')}
+            return ToolRefused('Agent_Browser', problem, fix, retry=retry,
+                               fields=dict(own, refused=code, success=False))
 
         @log_tool_execution
         def Agent_Browser(
@@ -4937,23 +4954,23 @@ def build_core_tool_closures(ctx):
             act = _BROWSER_ALIASES.get(act, act)
             tool = _BROWSER_ROUTES.get(act)
             if tool is None:
-                return _browser_refusal(
+                raise _browser_refusal(
                     'unknown_action', f"action {action!r} is not a browser step",
                     "Give action as one of: open, read, click, type, window")
             needs = {'open': ('url', url), 'click': ('target', target),
                      'type': ('target', target)}.get(act)
             if needs and not needs[1]:
-                return _browser_refusal(
+                raise _browser_refusal(
                     'missing_' + needs[0], f"action {act!r} needs {needs[0]}",
                     f"Give {needs[0]}" + (" (the http or https address)" if act == 'open'
                                           else " (the words shown on the page)"))
             if act == 'type' and text is None:
-                return _browser_refusal('missing_text', "action 'type' needs text",
+                raise _browser_refusal('missing_text', "action 'type' needs text",
                                         "Give text: what to type into the field")
             from integrations.agent_engine.outreach_crm_tools import browser_mailbox
             address, why = browser_mailbox(user_id, mailbox)
             if address is None:
-                return _browser_refusal(*why)
+                raise _browser_refusal(*why)
             kwargs = {'mailbox': address}
             if act in ('open', 'window') and url:
                 kwargs['url'] = url
@@ -4963,16 +4980,21 @@ def build_core_tool_closures(ctx):
                 kwargs.update(field=target, text=text, submit=bool(submit),
                               agent_id=prompt_id)
             result = br_tools_module.dispatch(tool=tool, user_id=str(user_id), **kwargs)
-            if not result.get('success') and not result.get('note'):
-                from core.tool_refusal import refusal_fields
+            # A step not done is refused by its kind; the dispatcher's own
+            # refusal of the address (reason not_web_address, with a note
+            # naming its route) is refused the same way, in this tool's name.
+            if not result.get('success') and (
+                    not result.get('note')
+                    or result.get('reason') in _BROWSER_STEP_FAILURES):
                 code, retry, fix = _BROWSER_STEP_FAILURES.get(
                     result.get('reason'),
                     ('step_not_done', RETRY_AFTER_FIX,
                      "Do what that says, then make the next call"))
-                result = dict(result, **refusal_fields(
-                    'Agent_Browser', code,
-                    str(result.get('error') or 'the browser step was not done'),
-                    fix, retry=retry))
+                raise _browser_refusal(
+                    code, str(result.get('error') or 'the browser step was not done'),
+                    fix, retry=retry, reply=result)
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('Agent_Browser', result)
             return json.dumps(result, ensure_ascii=False)
 
         tools.append((
@@ -5124,9 +5146,10 @@ def build_core_tool_closures(ctx):
                     "command safety list. Try again in a moment.")
         root = resolve_task_workspace(prompt_id=prompt_id,
                                       explicit=_coding_workdir(working_dir))
-        # The whole reply fits one seat message: every seat keeps
-        # AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens of a message and cuts the
-        # end, where stderr's exception is (review of 2982773f7).
+        # The whole reply fits one seat message: a seat on a turn with a
+        # hosted model keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens of a
+        # message and cuts the end, where stderr's exception is (review of
+        # 2982773f7); on an all-local turn the reply reaches the wire whole.
         return handler(command, timeout_s=CODING_COMMAND_TIMEOUT_S,
                        output_chars=CODING_COMMAND_OUTPUT_CHARS, cwd=root,
                        reply_tokens=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)

@@ -335,6 +335,44 @@ def test_autocomplete_kind_agent_returns_agents_only(app_client, monkeypatch):
     assert all(d['agent_kind'] == 'agent' for d in data)
 
 
+def test_autocomplete_does_not_list_another_persons_private_agent(
+        app_client, monkeypatch, tmp_path):
+    """FAILS BEFORE THE FIX.  Owner 12-01: "a private agent is simply not even
+    listed".  An agent's User row names its prompt (User.agent_id ->
+    dynamic_agent_registry.prompt_id_of); its record on this node says who
+    made it private (core.prompt_files, the one rule ask_agent uses).  The
+    caller's own private agent and a shared one stay listed, and so does an
+    agent with no record here."""
+    import json
+    import core.platform_paths
+    from integrations.social.models import User
+    client, db = app_client
+    a, _, b = _seed_users(db)
+    prompts = tmp_path / 'prompts'
+    prompts.mkdir()
+    monkeypatch.setattr(core.platform_paths, 'get_recipe_prompts_dir',
+                        lambda: str(prompts))
+    for username, agent_id, prompt_id, record in (
+            ('solar-mine', '61', '61', {'creator_user_id': a.id, 'is_public': False}),
+            ('solar-theirs', '62_0', '62', {'creator_user_id': b.id, 'is_public': False}),
+            ('solar-shared', '63', '63', {'creator_user_id': b.id})):
+        (prompts / f'{prompt_id}.json').write_text(json.dumps(record))
+        u = User(id=str(uuid.uuid4()), username=username, display_name=username,
+                 email=f'{username}@x.test', password_hash='x:y',
+                 user_type='agent', agent_id=agent_id)
+        u.owner_id = b.id if 'mine' not in username else a.id
+        db.add(u)
+    db.commit()
+    from integrations.social import auth
+    tok = auth.generate_jwt(a.id, a.username, 'flat')
+    monkeypatch.setenv('HEVOLVE_FLAG_MENTIONS_AUTOCOMPLETE', 'true')
+    r = client.get('/api/social/users/autocomplete?q=solar',
+                   headers={'Authorization': f'Bearer {tok}'})
+    assert r.status_code == 200
+    listed = {d['username'] for d in r.get_json()['data']}
+    assert listed == {'solar-architect', 'solar-mine', 'solar-shared'}
+
+
 # ── Regression — existing /users endpoint unchanged ──────────────
 
 def test_existing_list_users_endpoint_regression(app_client, monkeypatch):

@@ -10,13 +10,9 @@ adaptive based on voice activity and energy", "it should all be natural and
 intuitive for user".
 
 Pinned here, through the real stream handler with a scripted socket and a
-stand-in for the Whisper worker:
-  * the pause gate hears the room: speech at 1.5x or 2x a room of 300 or 800
-    ends an utterance; a stream that opens on a fan finalizes no fan; a fan
-    louder than the old line no longer holds every utterance open; the line
-    drops back to 400 the moment the fan stops; a click is forgotten; speech
-    in the first second is judged once the room is heard; under 400 is
-    silence for the gate and the file gate alike;
+stand-in for the Whisper worker (the loudness pause gate those days built
+went on 2026-11-30 and its code on 2026-12-01: the pause is the model's
+words stopping, and the gate's own tests went with it):
   * a mic that stays open ({type:config, continuous:true}) ends an utterance
     at a pause, and a long quiet spell before it cannot get it cut in two by
     the 30 s flush, while anything louder than the room stays for the final;
@@ -67,12 +63,6 @@ def _frames(seconds, level):
     return [data[i:i + step] for i in range(0, len(data), step)]
 
 
-def _feed(gate, seconds, level):
-    """Feed a gate ``seconds`` of one level, frame by frame; did it fire?"""
-    return any([gate.update(level, FRAME_MS)
-                for _ in range(int(round(seconds * 1000 / FRAME_MS)))])
-
-
 class _Socket:
     """The page's socket: yields to the loop between frames, as a real one
     does, counts what the server has read, and records what it sent."""
@@ -115,7 +105,7 @@ def _serve(socket):
 
 
 def _stand_in(final_text=SAID, interim_text='hel', final_sizes=None):
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         if keep_buffer:
             return (interim_text, 'en')
         if final_sizes is not None:
@@ -129,7 +119,7 @@ def _hearing_model(calls=None):
     holds a voice (any sample at or over 200, so a quiet voice at 300 counts
     and the room at 30 does not), none elsewhere, and how long ago its last
     word ended.  It knows nothing of loudness lines."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         pcm = array.array('h')
         data = buf.getvalue()
         pcm.frombytes(data[:len(data) - (len(data) % 2)])
@@ -161,150 +151,6 @@ class _PacedSocket(_Socket):
 
 CONTINUOUS = json.dumps({'type': 'config', 'continuous': True})
 FINAL = json.dumps({'control': 'final'})
-
-
-class TheRoomSetsTheSpeechLine(unittest.TestCase):
-
-    def test_before_the_room_is_heard_the_line_is_the_old_one(self):
-        self.assertEqual(wt._StreamVadGate().speech_line(), wt.STREAM_VAD_RMS_THRESHOLD)
-
-    def test_speech_one_and_a_half_or_twice_the_room_ends_an_utterance(self):
-        # rv_4594: the floor rose on every chunk, speech included, so speech
-        # at 2x counted for one frame and 1.5x never; no final came at all.
-        for room in (300, 800):
-            for times in (1.5, 2.0):
-                with self.subTest(room=room, times=times):
-                    g = wt._StreamVadGate()
-                    self.assertFalse(_feed(g, 2.0, room), 'the room alone ended an utterance')
-                    self.assertFalse(_feed(g, 12.0, int(room * times)),
-                                     'unbroken speech was cut: it lifted the line over itself')
-                    self.assertTrue(_feed(g, 1.2, room), 'the pause after speech never ended it')
-
-    def test_opening_on_a_fan_finalizes_no_fan(self):
-        # rv_4594: in a room above 400 the fan counted as speech while the
-        # floor climbed, and a final of pure fan came out at ~5 s.
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, 10.0, FAN), 'a final of nothing but the fan')
-        self.assertGreater(g.speech_line(), FAN, 'the fan never became the floor')
-
-    def test_a_fan_louder_than_the_old_line_does_not_hold_every_utterance_open(self):
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, 6.0, FAN))
-        self.assertFalse(_feed(g, 1.0, VOICE))
-        self.assertTrue(_feed(g, 1.2, FAN), 'the pause after speech, over the fan, never ended it')
-
-    def test_a_voice_is_heard_the_moment_the_fan_stops(self):
-        g = wt._StreamVadGate()
-        _feed(g, 6.0, FAN)
-        _feed(g, 1.0, ROOM)
-        self.assertEqual(g.speech_line(), wt.STREAM_VAD_RMS_THRESHOLD)
-        self.assertFalse(_feed(g, 1.0, SOFT))
-        self.assertTrue(_feed(g, 1.2, ROOM))
-
-    def test_a_click_shorter_than_a_page_frame_does_not_hold_the_stream_in_speech(self):
-        # rv_4594: a click set "speech heard" without ever reaching an
-        # utterance, so the quiet trim stayed off and the 30 s split was back.
-        # A click shorter than any page frame (a container chunk) is forgotten.
-        g = wt._StreamVadGate()
-        _feed(g, 2.0, ROOM)
-        self.assertFalse(g.update(VOICE, 100))
-        self.assertTrue(g.heard_speech)
-        self.assertFalse(_feed(g, 1.0, ROOM), 'a click is not an utterance')
-        self.assertFalse(g.heard_speech, 'the click was never forgotten')
-
-    def test_a_knock_in_one_page_frame_now_ends_an_utterance(self):
-        # CHANGED by 987c37194, named here (rv_987c): with the minimum at
-        # 250 ms, one 256 ms page frame is a word, and so is a knock that
-        # lands in a frame's last 100 ms (the gate reads only that tail).
-        # On 1c1792a2f (300 ms) it was forgotten like a click.  What the
-        # person gets from it is the transcriber's: an empty or non-speech
-        # final sends nothing (AMicThatStaysOpen pins that).
-        g = wt._StreamVadGate()
-        _feed(g, 2.0, ROOM)
-        self.assertFalse(g.update(VOICE, FRAME_MS))
-        self.assertTrue(_feed(g, 1.2, ROOM), 'a one-frame knock now ends an utterance')
-
-    def test_a_one_frame_word_ends_an_utterance(self):
-        # rv_1c17 on 1c1792a2f: one 256 ms page frame was under the 300 ms
-        # minimum, so a child's "yes" or one drill syllable was forgotten like
-        # a click and waited for the 30 s flush.
-        g = wt._StreamVadGate()
-        _feed(g, 2.0, ROOM)
-        self.assertFalse(g.update(VOICE, FRAME_MS))
-        self.assertTrue(_feed(g, 1.2, ROOM), 'a one-frame word got no final')
-
-    def test_speech_from_the_moment_the_mic_opens_ends_an_utterance(self):
-        # rv_1c17: a first second that was all speech became the floor (line
-        # ~4200 for speech at 3000), so "hello" said as the mic opened was
-        # never speech and waited for the 30 s flush: the owner's own
-        # "hello do you hear me".
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, 1.5, VOICE))
-        self.assertTrue(_feed(g, 1.2, ROOM), 'speech from the first moment got no final')
-
-    def test_speech_over_a_fan_from_the_first_moment_is_judged_against_the_fan(self):
-        # Both loud from the moment the mic opens: the warm-up runs to its
-        # end with the fan as the floor, and the speech in it is then judged
-        # against that floor and ends at the pause (hartos-17 on forward-2).
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, 1.5, VOICE))
-        self.assertTrue(_feed(g, wt.STREAM_VAD_WARMUP_MAX_MS / 1000, FAN),
-                        'speech over a fan from the first moment got no final')
-
-    def test_unbroken_speech_past_the_warm_up_from_mic_open_gets_no_pause_final(self):
-        # ACCEPTED, pinned (hartos-17 asked for a decision): speech that
-        # starts as the mic opens and runs unbroken past the longest warm-up
-        # is taken for the room, so it gets no pause final of its own.  At the
-        # handler it rides into the NEXT utterance's final (one long final, two
-        # utterances in one chat turn; rv_987c), as on the parent.  The page
-        # opens its mic when it loads, so a drill
-        # normally starts long after the room was heard; and natural speech
-        # has quiet frames (the gate reads each frame's last 100 ms) that end
-        # the warm-up sooner.  Changing this needs re-judging after the
-        # warm-up, which this forward does not do.
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, wt.STREAM_VAD_WARMUP_MAX_MS / 1000 + 2, VOICE))
-        self.assertFalse(_feed(g, 1.2, ROOM))
-
-    def test_a_loud_room_still_becomes_the_floor_when_it_never_goes_quiet(self):
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, wt.STREAM_VAD_WARMUP_MAX_MS / 1000 + 1, FAN),
-                         'a fan from the first moment was finalized')
-        self.assertGreater(g.speech_line(), FAN)
-
-    def test_the_gate_and_the_file_gate_share_one_silence_line(self):
-        # rv_4594: the gate went down to 120 while _audio_is_silent still
-        # dropped anything under 400, so what the gate heard the worker threw
-        # away.  One line now: under it is silence for both, over it is not.
-        import tempfile
-        import wave
-
-        def _wav(level):
-            path = os.path.join(tempfile.mkdtemp(), 'a.wav')
-            with wave.open(path, 'wb') as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(RATE)
-                w.writeframes(_audio(2.0, level))
-            return path
-
-        under, over = wt.STREAM_VAD_RMS_THRESHOLD - 100, wt.STREAM_VAD_RMS_THRESHOLD + 100
-        for level, silent in ((under, True), (over, False)):
-            with self.subTest(level=level):
-                self.assertIs(wt._audio_is_silent(_wav(level)), silent)
-                g = wt._StreamVadGate()
-                _feed(g, 2.0, ROOM)
-                _feed(g, 1.0, level)
-                self.assertEqual(g.heard_speech, not silent)
-
-    def test_speech_in_the_first_second_is_judged_once_the_room_is_heard(self):
-        # The warm-up ended only on a chunk landing exactly on 1000 ms; the
-        # page's 256 ms frames never do, so what was said as the mic opened
-        # was never counted and a short "hello" there got no final.
-        g = wt._StreamVadGate()
-        self.assertFalse(_feed(g, FRAME_MS / 1000, ROOM))
-        self.assertFalse(_feed(g, 3 * FRAME_MS / 1000, VOICE))
-        self.assertTrue(_feed(g, 1.2, ROOM), 'speech said as the mic opened was lost')
 
 
 class AMicThatStaysOpen(unittest.TestCase):
@@ -377,7 +223,7 @@ class AMicThatStaysOpen(unittest.TestCase):
         socket = self._speak(CONTINUOUS, *_frames(20.0, ROOM), FINAL,
                              transcribe=_stand_in(final_text='', interim_text='Thank you.',
                                                   final_sizes=sizes))
-        self.assertIn('Thank you.', [m['text'] for m in socket.sent if not m.get('is_final')])
+        self.assertIn('Thank you.', [m.get('text') for m in socket.sent if not m.get('is_final')])
         self.assertGreaterEqual(sizes[0], len(_audio(20.0, ROOM)), 'room audio was trimmed')
         self.assertEqual(socket.finals(), [])
         self.assertEqual(len(socket.ends()), 1)
@@ -385,14 +231,15 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_a_push_to_talk_release_with_no_words_ends_what_it_showed(self):
         socket = self._speak(*_frames(3.0, VOICE), FINAL,
                              transcribe=_stand_in(final_text='', interim_text='hel'))
-        self.assertIn('hel', [m['text'] for m in socket.sent if not m.get('is_final')])
+        self.assertIn('hel', [m.get('text') for m in socket.sent if not m.get('is_final')])
         self.assertEqual(socket.finals(), [])
         self.assertEqual(len(socket.ends()), 1)
 
     def test_an_utterance_that_showed_nothing_sends_no_end(self):
         socket = self._speak(*_frames(3.0, VOICE), FINAL,
                              transcribe=_stand_in(final_text='', interim_text=''))
-        self.assertEqual(socket.sent, [])
+        # Only the end of the page's flush (S-flush): no words, no empty end.
+        self.assertEqual(socket.sent, [{'flushed': True}])
 
     def test_a_push_to_talk_mic_still_never_finalizes_on_a_pause(self):
         socket = self._speak(*_frames(1.0, ROOM), *_frames(1.5, VOICE), *_frames(1.2, ROOM))
@@ -470,11 +317,10 @@ class AMicThatStaysOpen(unittest.TestCase):
         self.assertEqual(len(sizes), 1)
 
     def test_a_syllable_early_in_a_frame_is_not_taken_for_the_room(self):
-        # hartos-17 on 0c7673852: a held chunk's level was its last 100 ms
-        # (_pcm_rms), so a word in the first ~156 ms of a 256 ms page frame,
-        # the rest of it quiet, read as the room, and the end dropped it.
-        # Every 100 ms window of the chunk counts now (_pcm_peak_rms, the
-        # silence gate's own measure).
+        # hartos-17 on 0c7673852: a held chunk's level was its last 100 ms,
+        # so a word in the first ~156 ms of a 256 ms page frame, the rest of
+        # it quiet, read as the room, and the end dropped it.  No chunk's
+        # level is kept or read now (2026-12-01): the end decodes it all.
         head = int(RATE * 0.15)
         syllable = _audio(head / RATE, VOICE) + _audio((FRAME - head) / RATE, ROOM)
         sizes = []
@@ -523,7 +369,7 @@ class AMicThatStaysOpen(unittest.TestCase):
         read_when_done = []
         socket_box = []
 
-        def _slow(buf, keep_buffer=False, language=None, kind='final'):
+        def _slow(buf, keep_buffer=False, language=None, kind='final', languages=None):
             time.sleep(0.4)
             read_when_done.append(socket_box[0].consumed)
             return ('hel', 'en')
@@ -540,7 +386,7 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_finals_leave_in_the_order_they_were_spoken(self):
         lock, calls = threading.Lock(), []
 
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
                 return ('', 'en')
             with lock:
@@ -557,14 +403,15 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_a_final_never_lands_before_the_interim_still_decoding(self):
         # rv_4594: a slow interim sent after its final put stale words back
         # on the page under the finished sentence.
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
                 time.sleep(0.4)
                 return ('hel', 'en')
             return (SAID, 'en')
 
         socket = self._speak(*_frames(2.0, VOICE), FINAL, transcribe=_transcribe)
-        kinds = [m.get('is_final') for m in socket.sent]
+        # The page's flush ends with {flushed: true} after its final (S-flush).
+        kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
         self.assertIn(False, kinds, 'no interim ran')
         self.assertEqual(kinds[-1], True, socket.sent)
 
@@ -612,7 +459,7 @@ class TheDesktopMicReachesTheVoiceWindow(unittest.TestCase):
     def test_the_voice_reader_takes_live_mic_bytes_without_a_file(self):
         from integrations.audio import voiceprint
         pcm = array.array('h', [16384, -16384, 0]).tobytes() + b'\x01'
-        self.assertEqual(list(voiceprint._read_audio(pcm)), [0.5, -0.5, 0.0])
+        self.assertEqual(list(voiceprint.read_audio(pcm)), [0.5, -0.5, 0.0])
 
 
 if __name__ == '__main__':

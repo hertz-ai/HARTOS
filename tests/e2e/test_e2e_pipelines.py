@@ -1157,7 +1157,9 @@ class TestVLMFrameStoreLifecycle:
 
     def test_bounded_buffer(self):
         from integrations.vision.frame_store import FrameStore
-        store = FrameStore(max_frames=2)
+        # Camera frames are kept by age (frame_ttl; C11, identity design
+        # 12-03); a store with no age limit keeps them by count, as before.
+        store = FrameStore(max_frames=2, frame_ttl=0)
         store.put_frame('u', b'f1')
         store.put_frame('u', b'f2')
         store.put_frame('u', b'f3')

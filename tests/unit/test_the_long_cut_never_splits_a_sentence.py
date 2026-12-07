@@ -59,7 +59,7 @@ def _wordy_model(final_pcms=None, times=True):
     word, named by its place in this buffer; a final empties the buffer it
     was handed, as the real one does, and leaves the kept words with their
     times where the real decode leaves them (_decode_timing)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         if not keep_buffer:
             buf.seek(0)
@@ -232,23 +232,30 @@ class TheDecodeGivesItsKeptWords(unittest.TestCase):
         seg.end = words[-1][1]
         return seg
 
-    def test_only_words_of_segments_the_model_kept(self):
+    def test_the_words_of_every_segment_whispers_own_line_keeps(self):
+        # Whisper's own line is back (owner 12-04): a segment it scored at
+        # no_speech 0.9 is not a word said, so its words are not kept.
         out = self._decode([self._seg(' hello there', [(0.2, 0.6, ' hello'), (0.7, 1.0, ' there')], 0.1),
                             self._seg(' Thank you.', [(4.0, 4.5, ' Thank'), (4.5, 5.0, ' you.')],
-                                      0.9, avg_logprob=-1.4)], 6.0)
+                                      0.9)], 6.0)
         self.assertEqual(out[wt.KEPT_WORDS], [[0.2, 0.6, ' hello'], [0.7, 1.0, ' there']])
 
-    def test_only_the_streams_ceiling_final_gets_them(self):
+    def test_every_stream_final_gets_them_and_nothing_else_does(self):
         # rv_85b8 N2: every answer with text carried them, so the agents'
         # whisper tool handed them to the model (147 -> 654 bytes for 25
-        # words).  The agreed design: the stream's ceiling final only.
+        # words).  An interim and the upload route still get none; every
+        # stream final does since 12-02, for the speech labels to keep its
+        # words (whisper_tool _HeardSpeech).
         seg = self._seg(' hello there', [(0.2, 0.6, ' hello'), (0.7, 1.0, ' there')], 0.1)
-        for closed in (False, 'upload', 'pause', 'client'):
+        for closed in (False, 'upload'):
             self.assertNotIn(wt.KEPT_WORDS, self._decode([seg], 6.0, closed=closed), closed)
+        for closed in ('pause', 'client', 'flush'):
+            self.assertIn(wt.KEPT_WORDS, self._decode([seg], 6.0, closed=closed), closed)
 
     def test_no_kept_words_means_no_word_list(self):
-        out = self._decode([self._seg(' Thank you.', [(4.0, 4.5, ' Thank')], 0.9,
-                                      avg_logprob=-1.4)], 6.0)
+        seg = self._seg(' Thank you.', [(4.0, 4.5, ' Thank')], 0.1)
+        seg.words = []          # the decode gave no word times
+        out = self._decode([seg], 6.0)
         self.assertNotIn(wt.KEPT_WORDS, out)
 
 
@@ -300,7 +307,11 @@ class TheRealAnswerPath(unittest.TestCase):
         model = _Reading()
         socket = _Paced([*_frames_of(_speech(layout)), FINAL], path=path)
         heard = []
+        # Language is not this test's subject, and its stand-in model has no
+        # language head: the window is decoded with no language set, as before
+        # language narrowing (rv_L2 T1).
         with mock.patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper')}), \
+                mock.patch.object(wt, '_narrowing_languages', lambda person, language=None: None), \
                 mock.patch.object(wt, '_stt_worker_cannot_start', 'test'), \
                 mock.patch.object(wt, '_stt_worker_size', 'small'), \
                 mock.patch.object(wt, '_decode_on_faster_whisper',

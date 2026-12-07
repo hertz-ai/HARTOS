@@ -383,6 +383,50 @@ def language_marked_on_every_word(text: Optional[str]) -> Optional[str]:
     return None
 
 
+def speech_runs(text: Optional[str]) -> list:
+    """``text`` as the runs a sentence splitter is fed, so a reply can be
+    spoken one sentence at a time (Nunba tts.tts_engine.SentencePipeline
+    ends a sentence after a run whose words end in '.', '!' or '?').
+
+    A run is a word and the space after it.  A part inside a media tag or a
+    language mark is one run, from its open tag to its close, so a sentence
+    never ends inside a part that is sung, played or said in another
+    language: the segmenter gets that part whole and says it as it said it
+    in the whole reply.  A mark left open runs to the end of the text, as
+    the segmenter reads it.  A sentence of one word goes with the run after
+    it, and a last one with the run before it: the splitter drops a sentence
+    too short to say ('No', 'OK'), and no word of the reply may be lost.
+    ''.join(runs) is ``text`` without its leading space."""
+    runs, word, depth = [], '', 0
+    for i, part in enumerate(_MEDIA_TAG.split((text or '').lstrip())):
+        if i % 2:
+            depth = max(0, depth + (-1 if part.startswith('</') else 1))
+        if i % 2 or depth:
+            word += part
+            continue
+        for piece in re.findall(r'\s+|\S+', part):
+            word += piece
+            if piece.isspace():
+                runs.append(word)
+                word = ''
+    if word:
+        runs.append(word)
+
+    def _ends(run):
+        return run.rstrip().endswith(('.', '!', '?'))
+
+    fed = []
+    for run in runs:
+        if fed and _ends(fed[-1]) and (len(fed) == 1 or _ends(fed[-2])):
+            fed[-1] += run    # a sentence of one word: with the run after it
+        else:
+            fed.append(run)
+    if len(fed) > 1 and _ends(fed[-2]) and len(fed[-1].split()) == 1:
+        last = fed.pop()
+        fed[-1] += last  # a last sentence of one word: with the one before
+    return fed
+
+
 def nothing_to_say(text: Optional[str]) -> bool:
     """True when ``text`` holds no letter and no digit: '.', '...', '** **',
     a lone emoji.  Every engine answers such text with no audio.  By

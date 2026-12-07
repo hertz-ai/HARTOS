@@ -1327,15 +1327,33 @@ class TestProcessVerifierResponse:
         assert result["action"] == "force_completion"
 
     def test_pending_user_input_blocks_before_pending_state(self):
-        from hartos.lifecycle_hooks import lifecycle_hook_process_verifier_response
+        """A pending verdict waits for the person while the step's own ask
+        is open (step_open_ask): here its send that asked.  Owner
+        2026-12-04: the step's open ask says so, not a verdict flag."""
+        from hartos.lifecycle_hooks import (
+            lifecycle_hook_process_verifier_response,
+            register_groupchat_for_session,
+        )
         set_action_state(UP, 1, ActionState.IN_PROGRESS)
         set_action_state(UP, 1, ActionState.STATUS_VERIFICATION_REQUESTED)
+        sent = 'Message sent successfully to user with request_id: msg_s1-intermediate'
+        register_groupchat_for_session(UP, _make_group_chat([
+            {"role": "user", "name": "ChatInstructor",
+             "content": "Execute Action 1: pick the account"},
+            {"role": "assistant", "name": "Assistant", "content": "",
+             "tool_calls": [{"id": "s1", "type": "function", "function": {
+                 "name": "send_message_to_user",
+                 "arguments": '{"text": "Which account should I use?", '
+                              '"expects_reply": true}'}}]},
+            {"role": "tool", "name": "Assistant", "content": sent,
+             "tool_responses": [{"tool_call_id": "s1", "role": "tool",
+                                 "content": sent}]},
+        ]))
         action = _make_action_obj(current_action=1)
         with patch('hartos.lifecycle_hooks.mark_action_waiting_for_user', return_value=True) as wait:
             result = lifecycle_hook_process_verifier_response(
                 UP,
-                {"status": "pending", "can_perform_without_user_input": "no",
-                 "message": "Choose an account"},
+                {"status": "pending", "message": "Choose an account"},
                 action,
             )
         wait.assert_called_once_with(UP, 1, 'Choose an account')

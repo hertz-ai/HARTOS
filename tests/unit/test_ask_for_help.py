@@ -77,6 +77,18 @@ def _functions(names):
     ns.setdefault('logger', logging.getLogger('test_ask_for_help'))
     if hand_off:
         exec(compile(ast.Module(body=hand_off, type_ignores=[]), _HOOKS_PATH, 'exec'), ns)
+    # The step's window as the shipping code finds it: its latest dispatch
+    # marker (lifecycle_hooks.latest_dispatch_index, the one parser).
+    import re
+    import typing
+    window = [n for n in hooks.body
+              if (isinstance(n, ast.FunctionDef)
+                  and n.name in ('dispatch_action_id', 'latest_dispatch_index'))
+              or (isinstance(n, ast.Assign)
+                  and any(getattr(t, 'id', None) == '_DISPATCH_MARKER' for t in n.targets))]
+    ns.setdefault('re', re)
+    ns.setdefault('Optional', typing.Optional)
+    exec(compile(ast.Module(body=window, type_ignores=[]), _HOOKS_PATH, 'exec'), ns)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), _SRC_PATH, 'exec'), ns)
     return ns
 
@@ -90,7 +102,7 @@ def _names(state=IN_PROGRESS, task=None, tasks=None):
         HELP_EXPERT_REPLY_PREFIX, HELP_PAUSED_REPLY_PREFIX,
         USER_INPUT_GATE_AWAITING_REPLY, USER_INPUT_GATE_HUMAN_REQUIRED,
         USER_INPUT_GATE_RECOVERABLE_STALL)
-    states, holds, hold_replies = [], [], []
+    states, holds, hold_replies, asks_recorded = [], [], [], []
     ledgers = {'7_1': types.SimpleNamespace(tasks={'action_2': task})} if task else {}
     return states, {
         # The reply to a step that asked and waits (lifecycle_hooks
@@ -137,7 +149,36 @@ def _names(state=IN_PROGRESS, task=None, tasks=None):
         'get_registered_groupchat': lambda up: None,
         'window_question': lambda messages, action_id, answers=(): None,
         'recorded_answers': lambda up, aid, flow=None: [],
+        # A background step's question is recorded as asked through its
+        # goal's card (B2b, lifecycle_hooks.record_ask_delivered), recorded.
+        'asks_recorded': asks_recorded,
+        'record_ask_delivered': (
+            lambda up, aid, rid, index, flow, via=None, question=None:
+            asks_recorded.append((up, aid, rid, index, flow, via, question)) or True),
     }
+
+
+_REUSE_PATH = os.path.join(ROOT, 'hartos/reuse_recipe.py')
+
+
+def _verdict_readers():
+    """reuse_recipe's verdict readers as they ship (_reuse_latest_verdict,
+    _reuse_parsed_verdict and its tail bound), lifted like the hand-off:
+    importing reuse_recipe pulls in the whole pipeline.  retrieve_json stands
+    in as json.loads: the verdicts here are plain JSON, and retrieve_json's
+    repairs are its own concern."""
+    import json
+    tree = ast.parse(open(_REUSE_PATH, encoding='utf-8').read())
+    nodes = [n for n in tree.body
+             if (isinstance(n, ast.FunctionDef)
+                 and n.name in ('_reuse_latest_verdict', '_reuse_parsed_verdict'))
+             or (isinstance(n, ast.Assign)
+                 and any(getattr(t, 'id', None) == '_REUSE_VERDICT_TAIL_SCAN'
+                         for t in n.targets))]
+    ns = {'retrieve_json': json.loads}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), _REUSE_PATH, 'exec'), ns)
+    return types.SimpleNamespace(_reuse_latest_verdict=ns['_reuse_latest_verdict'],
+                                 _reuse_parsed_verdict=ns['_reuse_parsed_verdict'])
 
 
 def _modules(autonomous, request_id='daemon_goal-7', escalate=None):
@@ -145,6 +186,7 @@ def _modules(autonomous, request_id='daemon_goal-7', escalate=None):
     def _session(commit=False):
         yield 'db'
     return {
+        'hartos.reuse_recipe': _verdict_readers(),
         'integrations.agent_engine.dispatch': types.SimpleNamespace(
             is_current_request_autonomous=lambda: autonomous),
         'hartos.threadlocal': types.SimpleNamespace(
@@ -331,8 +373,131 @@ def test_a_step_whose_window_asked_hands_the_question_to_the_goals_person():
             escalate=lambda db, g, e: asks.append(e) or {'success': True})):
         ns['_ask_for_help']('7_1', 1, 2, 'Ask the learner the topic', 'it asked')
     assert [e.get('ask') for e in asks] == ['Which topic next?']
+    # Recorded as asked through the goal's card, in the goal's turn (B2b).
+    assert names['asks_recorded'] == [
+        ('7_1', 2, 'daemon_goal-7', 0, 0, 'escalation', 'Which topic next?')]
     assert {k for k in asks[0]} == {'action_id', 'action', 'reason', 'tried',
                                     'user_prompt', 'prompt_id', 'flow', 'ask'}
+
+
+_DISPATCH_2 = 'Execute Action 2: Collect the sources'   # this step's order, as dispatched
+
+
+def _hand_off_reason(window, reason):
+    """The reason an autonomous run's hand-off writes into the goal's record,
+    which escalate_goal puts in the "Needs help: ..." notice to its person."""
+    task = types.SimpleNamespace(blocked_reason=None)
+    task.set_blocked_reason = lambda r: setattr(task, 'blocked_reason', r)
+    states, names = _names(task=task)
+    names['get_registered_groupchat'] = lambda up: types.SimpleNamespace(messages=window)
+    ns = _functions(names)
+    asks = []
+    with mock.patch.dict(sys.modules, _modules(
+            autonomous=True,
+            escalate=lambda db, g, e: asks.append(e) or {'success': True})):
+        ns['_ask_for_help']('7_1', 1, 2, 'Collect the sources', reason)
+    assert len(asks) == 1, asks
+    return asks[0]['reason']
+
+
+def test_a_hand_off_carries_what_the_verifier_says_is_missing():
+    """B2 (owner 2026-12-01, D2: "owner receives the questions always in
+    plain words but agents shd propose a way to fix it").  The goal's person
+    read only the internal cause: on this desktop, "Needs help: action 1
+    (...) could not be done autonomously: it did not complete after 3
+    attempts" (6 rows since 7 Nov).  The StatusVerifier's pending verdict
+    states "the missing evidence or user input", and the step's window still
+    holds it, after the nudge that followed it."""
+    import json
+    verdict = {'status': 'pending', 'action_id': 2,
+               'message': 'The search refused the key: a working search API key is needed.'}
+    window = [{'content': _DISPATCH_2},
+              {'content': 'Searching now.'},
+              {'content': json.dumps(verdict)},
+              {'content': 'You should continue with the action.'}]
+    assert _hand_off_reason(window, 'it did not complete after 3 attempts') == (
+        'it did not complete after 3 attempts. The agent says: The search '
+        'refused the key: a working search API key is needed.')
+
+
+def test_a_hand_off_after_a_completed_verdict_carries_its_fallback():
+    """A completed verdict the gate did not accept carries the verifier's
+    proposed recovery in fallback_action ("NEVER leave empty"), not in its
+    message, which says the step is done."""
+    import json
+    verdict = {'status': 'completed', 'action_id': 2, 'message': 'Sources collected.',
+               'fallback_action': 'Search again with the official site as the source.'}
+    window = [{'content': _DISPATCH_2}, {'content': json.dumps(verdict)}]
+    assert _hand_off_reason(window, 'the step made no progress') == (
+        'the step made no progress. The agent says: Search again with the '
+        'official site as the source.')
+
+
+def test_a_hand_off_with_no_verdict_in_the_window_says_the_cause_as_before():
+    window = [{'content': _DISPATCH_2}, {'content': 'Searching now.'}]
+    assert _hand_off_reason(window, 'it looped') == 'it looped'
+
+
+def test_the_step_befores_verdict_is_never_this_steps_words():
+    """Review rv_8e57 F1: after [ADVANCE] the step before's verdict stays
+    last in the log (measured on central 2026-09-13, #101).  A step that
+    wrote no verdict of its own must not hand its person the step before's
+    proposal as if it were its own; only this step's window counts, from its
+    latest dispatch on.  With no dispatch of this step at all, nothing is
+    added either."""
+    import json
+    before = {'status': 'completed', 'action_id': 1, 'message': 'Step 1 done.',
+              'fallback_action': 'Retry the web search for step 1.'}
+    window = [{'content': 'Execute Action 1: Search the web'},
+              {'content': json.dumps(before)},
+              {'content': _DISPATCH_2},
+              {'content': 'Searching now.'}]
+    assert _hand_off_reason(window, 'it looped') == 'it looped'
+    assert _hand_off_reason(window[:2], 'it looped') == 'it looped'
+
+
+def _persons_reply(window, reason='it did not complete after 3 attempts'):
+    """What _ask_for_help answers on the person's own turn, for a step the
+    gate already holds for her, whose window is ``window``."""
+    from core.constants import USER_INPUT_GATE_HUMAN_REQUIRED
+    from tests.unit.module_swap import swap_modules
+    task = types.SimpleNamespace(_needs_user_input_action_id=2,
+                                 _needs_user_input_kind=USER_INPUT_GATE_HUMAN_REQUIRED)
+    states, names = _names(tasks={'7_1': task})
+    names['get_registered_groupchat'] = lambda up: types.SimpleNamespace(messages=window)
+    ns = _functions(names)
+    with swap_modules(_modules(autonomous=False)):
+        reply = ns['_ask_for_help']('7_1', 1, 2, 'Collect the sources', reason)
+    assert states == [], 'her turn leaves the action as it was'
+    return ns, reply
+
+
+def test_a_live_users_step_keeps_the_plain_line_not_the_verifiers_words():
+    """On her own turn the person reads the build's plain line, never the
+    StatusVerifier's verdict.  Its message is written for the pipeline:
+    rv_4b62 (F1) counted this desktop's verdicts of 12-03..12-04, and 4 of
+    the 39 pending or error messages were plain words, 27 carried tool names
+    or machine words and 15 said "the user".  4b62af71f quoted it to her
+    ("could not be finished. The agent says: ..."); the owner's rule is
+    plain words (D2, 2026-12-01).  A background goal's person still gets
+    the verdict through the hand-off (B2,
+    test_a_hand_off_carries_what_the_verifier_says_is_missing above)."""
+    import json
+    verdict = {'status': 'error', 'action_id': 2,
+               'message': ("Action failed. The tool 'google_search' returned "
+                           "the action's own description instead of data.")}
+    window = [{'content': _DISPATCH_2},
+              {'content': 'Searching now.'},
+              {'content': json.dumps(verdict)},
+              {'content': 'You should continue with the action.'}]
+    ns, reply = _persons_reply(window)
+    assert reply == ns['_needs_input_reply'](2, 'Collect the sources'), reply
+    assert reply == (
+        'I need your input to finish building this agent. Step 2 ("Collect the '
+        "sources\") isn't coming together from what I have so far. Tell me more "
+        "about how this step should work, and I'll continue building from "
+        'there.'), reply
+    assert verdict['message'] not in reply and 'The agent says' not in reply
 
 
 def test_a_node_with_an_expert_hands_the_step_to_it():

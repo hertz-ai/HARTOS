@@ -61,9 +61,9 @@ class _Task:
     """The pipeline's per-session task: an action list and a pointer."""
 
     def __init__(self, current_action, n_actions=4, autonomous=True):
-        # autonomy is DECLARED, as the recipe author writes it: absent reads as
-        # "not autonomous" (_reuse_action_is_autonomous), which is a different
-        # scenario -- an action allowed to stop and ask the user.
+        # The saved can_perform_without_user_input, as old recipes carry it.
+        # Nothing reads it now (owner 2026-12-02, D3): a step waits only when
+        # this run asked; the cases below show the value changes nothing.
         self.current_action = current_action
         # autonomous=None: the field is ABSENT, as on 52 of 1062 banked actions.
         self.actions = [dict({'action': 'step %d' % i},
@@ -197,22 +197,26 @@ class TestAnUnfinishedActionIsNotTheWholeAnswer:
 
 class TestAPauseForTheUserIsNotAFailure:
     """Review of 784a8143c, measured with a probe on both commits: a REUSE turn
-    may END mid-recipe on purpose -- the REUSE-NODRIVER break stops the turn at
-    an action with can_perform_without_user_input='no', and the pointer carries
-    over to the user's next /chat turn.  That turn's tail is the agent's
-    question to the user; reporting it as "action 1 did not finish" replaces
-    the question with a failure report.  Same for the states that mean
-    "waiting for the user" (lifecycle_hooks.ACTION_STATES_AWAITING_USER)."""
+    may END mid-recipe on purpose -- the step's question went out, the exit
+    hold puts it in a waiting state, and the pointer carries over to the
+    user's next /chat turn.  That turn's tail is the agent's question to the
+    user; reporting it as "action 1 did not finish" replaces the question
+    with a failure report.  The states that mean "waiting for the user"
+    (lifecycle_hooks.ACTION_STATES_AWAITING_USER) are that pause; a saved
+    can_perform_without_user_input is not (owner 2026-12-02, D3)."""
 
-    def test_a_non_autonomous_action_asking_the_user_keeps_its_question(
+    def test_a_step_saved_no_that_asked_nobody_is_unfinished(
             self, rr, lh, monkeypatch):
-        posted, chat, rec = _run(rr, lh, monkeypatch,
-                                 _Task(1, autonomous=False),
-                                 lh.ActionState.IN_PROGRESS)
-        assert rec.messages == [] and posted is False, (
-            'a turn paused for the user was steered into a failure report: '
-            f'{rec.messages!r}')
-        assert chat.messages[-1].get('content') == PROMISE
+        """The saved 'no' no longer makes a stop a pause.  The step wrote a
+        line and sent nothing, so nobody was asked and nothing waits: the
+        turn stopped mid-recipe and the person is told so.  Before D3 the
+        written line went out as if it were the step's question."""
+        _posted, chat, rec = _run(rr, lh, monkeypatch,
+                                  _Task(1, autonomous=False),
+                                  lh.ActionState.IN_PROGRESS)
+        assert rec.messages and 'action 1 did not finish' in rec.messages[0], (
+            rec.messages)
+        assert (chat.messages[-1].get('content') or '') != PROMISE
 
     @pytest.mark.parametrize('state', ['PENDING', 'FALLBACK_REQUESTED',
                                        'PREVIEW_PENDING'])
@@ -242,28 +246,6 @@ class TestAPauseForTheUserIsNotAFailure:
         assert rec.messages, 'a stop with no declared pause was not reported'
         assert 'action 2 did not finish' in rec.messages[0]
         assert 'actions 3 to 4 were not reached' in rec.messages[0]
-
-    def test_a_no_with_its_reason_is_still_a_declared_pause(
-            self, rr, lh, monkeypatch):
-        """Review of 8439cd049, measured on a banked recipe: the CREATE prompt
-        asks for 'no' WITH a reason, and one of the 15 explicit values is
-        'no - requires specific dish constraints, ...'.  Equality with 'no'
-        reported that pause as unfinished; the lifecycle hook reads a
-        leading 'no'.  One rule, lifecycle_hooks.autonomy_needs_user."""
-        task = _Task(1)
-        for a in task.actions:
-            a['can_perform_without_user_input'] = (
-                'no - requires specific dish constraints, dietary restrictions')
-        posted, chat, rec = _run(rr, lh, monkeypatch, task,
-                                 lh.ActionState.IN_PROGRESS)
-        assert rec.messages == [] and posted is False, rec.messages
-        assert chat.messages[-1].get('content') == PROMISE
-
-    @pytest.mark.parametrize('value,needs', [
-        ('no', True), ('No - I need the likes of the user', True),
-        (' no', True), ('yes', False), ('', False), (None, False)])
-    def test_the_shared_rule(self, lh, value, needs):
-        assert lh.autonomy_needs_user(value) is needs
 
     def test_the_waiting_states_are_exactly_the_three_the_enum_names(self, lh):
         assert lh.ACTION_STATES_AWAITING_USER == frozenset({

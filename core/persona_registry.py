@@ -498,9 +498,12 @@ def _role_notes(target_user_id: Any, prompt_id: Any) -> Optional[str]:
     credential-named key withheld whole whatever its type, a text that names
     a password or a credential withheld whole, a secret inside any other
     text replaced), the person's own entries first, cut at
-    ROLE_NOTES_MAX_CHARS.  '' when nothing is saved.  Read only: nothing is
-    loaded into a session's cache and nothing is written.  Raises when the
-    secrets cannot be taken out, so the notes are withheld, never sent raw."""
+    ROLE_NOTES_MAX_CHARS; then, in what the notes leave of it, the newest
+    of what was said in their chat with the agent (_role_talk; owner
+    2026-12-04, "whatever agent consumes shd be in its memory").  '' when
+    nothing is saved or said.  Read only: nothing is loaded into a session's
+    cache and nothing is written.  Raises when the secrets cannot be taken
+    out, so the notes are withheld, never sent raw."""
     import json
     from core.agent_tools import memory_view, person_store_for
     from core.cache_loaders import load_agent_data
@@ -510,16 +513,68 @@ def _role_notes(target_user_id: Any, prompt_id: Any) -> Optional[str]:
     own = load_agent_data(own_key)
     stores = {prompt_id: load_agent_data(prompt_id) or {}, own_key: own or {}}
     view = memory_view(stores, prompt_id, user_prompt)
-    if not view:
+    text = ''
+    if view:
+        view, _withheld = redact_secret_leaves(view, credentials=True)
+        mine = [k for k in view if isinstance(own, dict) and k in own]
+        ordered = mine + [k for k in view if k not in mine]
+        text = '\n'.join(json.dumps({k: view[k]}, ensure_ascii=False, default=str)
+                         for k in ordered)
+        if len(text) > ROLE_NOTES_MAX_CHARS:
+            text = text[:ROLE_NOTES_MAX_CHARS] + '\n[the rest of the notes is not shown]'
+    talk = _role_talk(user_prompt, ROLE_NOTES_MAX_CHARS - len(text))
+    return '\n'.join(t for t in (text, talk) if t)
+
+
+def _role_talk(user_prompt: str, room: int) -> str:
+    """The newest of what was said in ``user_prompt``'s chat with the agent,
+    within ``room`` chars: the conversation rows of that person's own
+    MemoryGraph for the agent (shared_history.graph_conversation_sink keeps
+    their words there, with the camera captions that rode with them, and
+    the agent's replies), read by memory_graph.newest_memories, so nothing
+    is made on disk for a person who has none and no access is counted.
+    One JSON line per row, oldest first, saying when ('at') and who spoke
+    ('person' or 'agent'), secrets out as the notes' are (redact_secret_
+    leaves with credentials).  Rows are taken newest first while they fit,
+    each line with the line break before it; the newest is cut to the room
+    when it alone does not fit.  '' when there is no room, no graph, or the
+    graph cannot be read.  Raises only when the secrets cannot be taken out."""
+    import json
+    from contextlib import closing
+    from datetime import datetime
+    from core.platform_paths import get_memory_graph_dir
+    from core.token_utils import bound_text
+    from integrations.channels.memory.memory_graph import newest_memories
+    from security.edge_privacy import redact_secret_leaves
+    picked = []
+    try:
+        rows = newest_memories(get_memory_graph_dir(user_prompt), 'conversation')
+    except Exception:
+        logger.warning("send_message_to_roles: %s's chat with the agent could not "
+                       "be found; the notes alone", user_prompt, exc_info=True)
         return ''
-    view, _withheld = redact_secret_leaves(view, credentials=True)
-    mine = [k for k in view if isinstance(own, dict) and k in own]
-    ordered = mine + [k for k in view if k not in mine]
-    text = '\n'.join(json.dumps({k: view[k]}, ensure_ascii=False, default=str)
-                     for k in ordered)
-    if len(text) > ROLE_NOTES_MAX_CHARS:
-        text = text[:ROLE_NOTES_MAX_CHARS] + '\n[the rest of the notes is not shown]'
-    return text
+    with closing(rows):
+        while room > 1:
+            try:
+                node = next(rows, None)
+            except Exception:
+                logger.warning("send_message_to_roles: %s's chat with the agent could "
+                               "not be read; the notes alone", user_prompt, exc_info=True)
+                break
+            if node is None:
+                break
+            said, _withheld = redact_secret_leaves(
+                {'at': datetime.fromtimestamp(node.created_at).isoformat(timespec='seconds'),
+                 'person' if str(node.source_agent).lower() == 'user' else 'agent': node.content},
+                credentials=True)
+            line = json.dumps(said, ensure_ascii=False, default=str)
+            room -= 1 + len(line)
+            if room < 0:
+                if not picked:
+                    picked.append(bound_text(line, room + len(line)))
+                break
+            picked.append(line)
+    return '\n'.join(reversed(picked))
 
 
 def _answer_from_role_notes(target_user_id: Any, prompt_id: Any, role: str,
@@ -624,22 +679,23 @@ def _send_message_to_roles_impl(
     step-holding group on the sender's words.  ``publish_fn`` is still
     accepted, so both tool registrations call as before, and is not used.
 
-    Returns the tool's reply (autogen tool contract): the answer, or a
-    refusal that says what was wrong and what to do (core.tool_refusal)."""
-    from core.tool_refusal import RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT, refuse
+    Returns the tool's reply (autogen tool contract): the answer.  A call
+    that cannot be done raises a core.tool_refusal.ToolRefused saying what
+    was wrong and what to do."""
+    from core.tool_refusal import RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT, ToolRefused
     key = f"{user_id}_{prompt_id}"
 
     def refused(reason, problem, fix, target=None, caller_role=None,
                 retry=RETRY_FINISH_WITHOUT):
         _audit_role_ask(prompt_id, user_id, caller_role, target, role, message,
                         f'refused: {reason}')
-        return refuse(ROLE_TOOL, problem, fix, retry=retry)
+        return ToolRefused(ROLE_TOOL, problem, fix, retry=retry)
 
     if not role:
         logger.warning(
             "send_message_to_roles: empty role arg for %s_%s",
             user_id, prompt_id)
-        return refused('empty role', "Cannot broadcast: role argument is empty",
+        raise refused('empty role', "Cannot broadcast: role argument is empty",
                        "Set role to the persona of the person to ask about",
                        retry=RETRY_AFTER_FIX)
     try:
@@ -661,7 +717,7 @@ def _send_message_to_roles_impl(
         if wanted in {r.strip().lower() for r in turned_off}:
             logger.warning("send_message_to_roles: role=%r in session %s was let "
                            "in by a join that is turned off", role, key)
-            return refused(
+            raise refused(
                 'join turned off',
                 f"No persona with role={role!r} in session: their join to this "
                 f"chat was turned off",
@@ -669,7 +725,7 @@ def _send_message_to_roles_impl(
                 + (f"; the roles that can be asked about now are: {', '.join(names)}"
                    if names else ''), caller_role=caller_role)
         if caller_role and wanted == str(caller_role).strip().lower():
-            return refused(
+            raise refused(
                 'own role',
                 f"role={role!r} is the person you are serving, not another person "
                 f"in this chat",
@@ -677,7 +733,7 @@ def _send_message_to_roles_impl(
                 + (f", or set role to one of: {', '.join(names)}" if names else ''),
                 caller_role=caller_role)
         if wanted in {r.strip().lower() for r in held}:
-            return refused(
+            raise refused(
                 'not the chat joined',
                 f"No persona with role={role!r} can be asked about from here: only "
                 f"a person who joined can ask about the person whose chat they "
@@ -686,7 +742,7 @@ def _send_message_to_roles_impl(
                  if names else "No one can be asked about from this chat"),
                 caller_role=caller_role)
         if not names and away:
-            return refused(
+            raise refused(
                 'other computer',
                 f"No persona with role={role!r} in session on this computer: user "
                 f"{away[0]}, whose chat with this agent is shared, is not on this "
@@ -697,7 +753,7 @@ def _send_message_to_roles_impl(
             logger.warning(
                 "send_message_to_roles: no agent_session for %s; "
                 "personas not initialized yet?", key)
-            return refused(
+            raise refused(
                 'no session',
                 f"No personas registered for session {key}",
                 "Run gather-requirements first; another person can be asked about "
@@ -706,18 +762,18 @@ def _send_message_to_roles_impl(
             "send_message_to_roles: no persona with role=%r in session %s "
             "(available roles=%s)", role, key, names)
         if not names:
-            return refused(
+            raise refused(
                 'no such role',
                 f"No persona with role={role!r} in session: no other person has "
                 f"joined this chat",
                 "Another person can be asked about once they have joined this chat",
                 caller_role=caller_role)
-        return refused(
+        raise refused(
             'no such role', f"No persona with role={role!r} in session",
             f"Set role to one of the roles in this chat: {', '.join(names)}",
             caller_role=caller_role, retry=RETRY_AFTER_FIX)
     if not _kept_on_this_computer(target, prompt_id):
-        return refused(
+        raise refused(
             'other computer',
             f"{role} (user {target}) is not on this computer: this agent has "
             f"nothing of theirs here to answer from",
@@ -751,7 +807,7 @@ def _send_message_to_roles_impl(
     }.get(outcome, (f"{role}'s agent did not answer: the model gave no reply "
                     f"within {ROLE_ANSWER_TIMEOUT_S:.0f} s of being asked, and it "
                     f"was asked once"))
-    return refused(outcome.replace('_', ' '), problem,
+    raise refused(outcome.replace('_', ' '), problem,
                    f"Carry on without it and say that {role}'s agent could not "
                    f"be asked. {nothing_kept}", target=target, caller_role=caller_role)
 

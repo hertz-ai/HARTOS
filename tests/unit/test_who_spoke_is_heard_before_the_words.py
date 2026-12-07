@@ -58,7 +58,10 @@ class EveryWindowIsDecoded(unittest.TestCase):
             w.setsampwidth(2)
             w.setframerate(16000)
             w.writeframes(b'\x10\x00' * 16000)
-        with mock.patch.object(speaker_turns, 'turns_in', _nobody), \
+        # The speaker model's two entries in the app (speech_in, diarize;
+        # turns_in is deleted, rv_c3 F3): neither is asked on a decode.
+        with mock.patch.object(speaker_turns, 'speech_in', _nobody), \
+                mock.patch.object(speaker_turns, 'diarize', _nobody), \
                 mock.patch.object(wt, '_run_engine_chain', _chain):
             out = json.loads(wt._transcribe_impl(clip))
         self.assertEqual(len(decodes), 1, 'a window was refused before the recogniser')
@@ -119,7 +122,13 @@ class TheAppFetchesAndTheWorkerOpens(unittest.TestCase):
         asked = []
         orch = mock.Mock()
         orch.ensure_loaded_async = lambda kind, **k: asked.append(kind)
-        with mock.patch.object(speaker_turns, '_fetched', False), \
+        # On a platform with a pinned runtime (the Windows build here): since
+        # f99df51ef ready() asks nothing where none is pinned (runtime_asset
+        # None, as on Linux: test_a_platform_with_no_pinned_archive_has_no_runtime).
+        pinned = 'nemo-speech-0.3.0-windows-x86_64-cpu.zip'
+        with mock.patch.object(speaker_turns, 'runtime_asset',
+                               lambda mode='cpu': pinned), \
+                mock.patch.object(speaker_turns, '_fetched', False), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, 'is_downloaded',
                                   lambda self, entry: False), \
                 mock.patch('integrations.service_tools.model_orchestrator.get_orchestrator',
@@ -130,11 +139,11 @@ class TheAppFetchesAndTheWorkerOpens(unittest.TestCase):
     def test_a_worker_without_the_files_fetches_nothing(self):
         fetched = []
         with mock.patch.object(speaker_turns, '_model', None), \
-                mock.patch.object(speaker_turns, '_library_path', lambda: None), \
+                mock.patch.object(speaker_turns, '_library_path', lambda *a: None), \
                 mock.patch.object(speaker_turns, '_fetch', lambda *a: fetched.append(a)), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, 'download',
                                   lambda self, entry: fetched.append(1) or False):
-            self.assertIsNone(speaker_turns.turns_in(b'\x00\x00' * 16000))
+            self.assertFalse(speaker_turns._open_native())
         self.assertEqual(fetched, [])
 
 

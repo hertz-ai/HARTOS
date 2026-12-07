@@ -106,6 +106,14 @@ def test_a_phone_paired_as_the_owner_still_answers_for_the_owner():
     assert auth.allowed_device_owner(_paired(OWNER).token()) == OWNER
 
 
+def test_a_route_reads_the_account_the_phone_was_allowed_as():
+    # The phone transcribe route decodes a phone's clip for this account
+    # (review rv_hear2 F1): the paired account, never one the phone mints.
+    assert auth.allowed_device_account(_paired().token()) == PAIRED_AS
+    assert auth.allowed_device_account(_paired(OWNER).token()) == OWNER
+    assert auth.allowed_device_account(_as(_paired(), OTHER).token()) is None
+
+
 def test_the_gate_admits_the_paired_account_and_no_other(desktop):
     phone = _paired()
     mine = desktop.post('/chat', environ_base=LAN, headers=_bearer(phone.token()),

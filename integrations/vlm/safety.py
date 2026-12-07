@@ -466,7 +466,8 @@ def computer_control_block(agent_id, *, wait=True,
     user_consents can hold per-agent grants: its UNIQUE constraint rejects a
     per-agent grant once a per-agent ask exists.  A check that fails is a no.
     """
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner:
         logger.warning('computer control refused: no owner identity '
                        '(HEVOLVE_OWNER_USER_ID is not set)')
@@ -485,7 +486,11 @@ def computer_control_block(agent_id, *, wait=True,
         from integrations.agent_engine.dispatch import (
             is_current_request_autonomous)
         background = is_current_request_autonomous()
-    except Exception:  # noqa: BLE001 -- unknown is a watched turn: it waits
+    except Exception:  # noqa: BLE001 -- unknown is a watched turn
+        # Whether it then waits is the caller's wait flag; the closing log
+        # line says which.
+        logger.warning('computer control: could not tell whose turn this is; '
+                       'treating it as a watched turn', exc_info=True)
         background = False
     waits = bool(wait) and not background
     started = time.monotonic()

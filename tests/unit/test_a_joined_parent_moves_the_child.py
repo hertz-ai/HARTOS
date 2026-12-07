@@ -196,8 +196,10 @@ def test_a_revoked_join_stays_ended_while_the_store_cannot_be_read(pr, monkeypat
     import security.audit_trail as trail
     monkeypatch.setattr(trail, 'record', lambda *_a, **_k: None)
     topics = []
-    out = pr._send_message_to_roles_impl(
-        CHILD, P, 'Parent', 'Arjun cried at 4 pm',
+    # Its refusal is a raise (design d2), read as the model reads it.
+    from tests.unit.tool_reply import reply_of
+    out = reply_of(
+        pr._send_message_to_roles_impl, CHILD, P, 'Parent', 'Arjun cried at 4 pm',
         publish_fn=lambda topic, *_a, **_k: topics.append(topic))
     assert topics == [] and 'No persona' in out
 
@@ -364,6 +366,9 @@ def rr(pr, monkeypatch, tmp_path):
     prompt.write_text(json.dumps({'personas': [{'name': n} for n in PERSONAS],
                                   'flows': FLOWS}), encoding='utf-8')
     monkeypatch.setattr(rr.helper_fun, 'safe_prompt_path', lambda *_a, **_k: str(prompt))
+    import core.cache_loaders as cl     # where agent_personas reads the personas
+    monkeypatch.setattr(cl, 'PROMPTS_DIR', str(tmp_path))
+    cl._agent_config_cache.pop(str(P), None)
     with Flask('move-test').app_context():
         yield rr
 

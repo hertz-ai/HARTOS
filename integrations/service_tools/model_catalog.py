@@ -79,6 +79,7 @@ class ModelType(str, Enum):
     SPEAKER   = 'speaker'    # speaker voiceprints (integrations/audio/voiceprint.py)
     PHONETIC  = 'phonetic'   # sounds as IPA (integrations/service_tools/phonetic_tool.py)
     SPEAKER_TURNS = 'speaker_turns'  # who spoke when (integrations/audio/speaker_turns.py)
+    BG_REMOVE = 'bg_remove'  # a photo's background cut away (integrations/vision/bg_remove.py)
 
     @property
     def label(self) -> str:
@@ -101,6 +102,7 @@ _MODEL_TYPE_LABELS = {
     ModelType.SPEAKER:   'Speaker Voiceprint',
     ModelType.PHONETIC:  'Phonetic Transcription (IPA)',
     ModelType.SPEAKER_TURNS: 'Speaker Turns (who spoke when)',
+    ModelType.BG_REMOVE: 'Photo Background Removal',
 }
 
 # Backwards-compatible dict for code that iterates MODEL_TYPES
@@ -243,6 +245,48 @@ MODEL_WEIGHT_BYTES = {
         (204_987_232, 'measured 2026-10-15 (~/.nunba/models; the 2026-10-14 '
                       'download of the repo\'s mmproj-F16.gguf was the same '
                       'size, sha256 equal)'),
+    # The main models' projectors, for the same reason: the room check before
+    # a main model's download sums the weights AND the projector, and a file
+    # with no size here is refused without asking the person ("its size is
+    # not in the model catalog").  Each file was stat'd through any link to
+    # the file itself and found whole: its GGUF tensor table ends at its last
+    # byte, the check that also gives the 0.8B projector's row above exactly.
+    # The other main models' projectors (9B, 27B, both 35B-A3Bs and the
+    # non-MTP Tiel-Coder) were not on this machine.
+    'mmproj-Qwen3.5-4B-F16.gguf':
+        (672_423_616, 'measured 2026-12-02 (~/.trueflow/models; whole by its '
+                      'GGUF tensor table)'),
+    'mmproj-Qwen3.5-2B-F16.gguf':
+        (668_227_264, 'measured 2026-12-02 (~/.trueflow/models; whole by its '
+                      'GGUF tensor table)'),
+    'mmproj-Qwen3-VL-2B-F16.gguf':
+        (819_395_232, 'measured 2026-12-02 (~/.trueflow/models, stored under '
+                      'the repo\'s own name mmproj-F16.gguf; its GGUF header '
+                      'names Qwen3-Vl-2B-Instruct, projector qwen3vl_merger; '
+                      'whole by its GGUF tensor table)'),
+    'mmproj-Tiel-Coder-35B-A3B-MTP-BF16.gguf':
+        (902_822_016, 'measured 2026-12-02 through the symlink in '
+                      '~/.nunba/models (the link itself is 0 bytes) to '
+                      'F:/hevolve/models; whole by its GGUF tensor table)'),
+
+    # ── Qwen4-35B-A3B UD-Q3_K_XL (owner 2026-12-04, a fixed Nunba preset).
+    # unsloth ships the quant as two shards in its UD-Q3_K_XL/ folder: the
+    # weights, and the engram n-gram table (per_layer_token_embd, IQ4_NL),
+    # which model setup stores under its own local name beside the weights,
+    # as a projector is stored; and the projector at the repo root.  The
+    # byte counts are the HF API's, 12-04; none of the three files was on
+    # this machine, so each is an estimate until a download is stat'd.
+    'Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf':
+        (19_360_743_520, 'estimate: the HF API byte count 12-04 (bytes, not a '
+                         'MB/MiB literal), not measured on disk'),
+    'engram-Qwen4-35B-A3B-IQ4_NL.gguf':
+        (11_520_258_240, 'estimate: the HF API byte count 12-04 of the repo\'s '
+                         'UD-Q3_K_XL/...-00002-of-00002.gguf (bytes, not a '
+                         'MB/MiB literal), not measured on disk'),
+    'mmproj-Qwen4-35B-A3B-F16.gguf':
+        (899_283_200, 'estimate: the HF API byte count 12-04 of the repo\'s '
+                      'mmproj-F16.gguf (bytes, not a MB/MiB literal), not '
+                      'measured on disk'),
 }
 
 
@@ -403,6 +447,19 @@ def read_gguf_facts(path: str) -> dict:
         facts['mtp_layers'] = nextn
     elif arch:
         facts['mtp'] = False
+
+    # A vision projector's image grid: the pixels along one side of the square one image token
+    # covers, its patch size times its spatial merge (mmproj-Qwen3.5-4B-F16.gguf: 16 x 2).  Read so
+    # an image-token cap can be stated in pixels (Nunba llama_config._mode_flags: the owner's
+    # 1024 px for a projector on the CPU).
+    patch = kv.get('clip.vision.patch_size')
+    if patch:
+        try:
+            facts['image_token_px'] = int(patch) * int(
+                kv.get('clip.vision.spatial_merge_size') or 1)
+        except (TypeError, ValueError):
+            logger.warning("read_gguf_facts(%s): image patch %r is not an integer; leaving "
+                           "the image grid unknown", path, patch)
     return facts
 
 
@@ -544,42 +601,98 @@ def moe_offload_args(gguf_path: str, free_vram_gb: float) -> List[str]:
     return ['--cpu-moe']
 
 
+def experts_in_ram(placement_args) -> bool:
+    """Whether a spawn's placement flags put a mixture of experts' experts in
+    system RAM: moe_offload_args' answer, read back.
+
+    The one reader of that answer, so a spawn asks this rather than spelling
+    the flag.  Two decisions follow it: MTP is off (mtp_spec_args, owner
+    12-04) and the context size is measured against what the GPU holds
+    (non_expert_bytes).
+    """
+    return '--cpu-moe' in (placement_args or ())
+
+
+def non_expert_bytes(gguf_path: str) -> Optional[int]:
+    """The bytes of a mixture of experts the GPU holds while its experts are
+    in system RAM: its non-expert tensors (attention, embeddings, norms), as
+    read_gguf_facts measured them from the file's tensor table.
+
+    What a context size is measured against for such a spawn
+    (core.llama_geometry.derive_ctx_size).  Against the whole file a 19 GiB
+    MoE on a card with 5 GiB free has negative headroom and gets the
+    smallest tier, 4096, under the ~8K tool schema (found by reading for the
+    owner's Qwen4 ask, 12-04; it applies to the 35B presets too).
+
+    None when the file states no measured split -- not a MoE, unreadable, or
+    a tensor table that could not be read (expert_bytes 0, the guard
+    mark_downloaded keeps) -- and the caller keeps the whole file: an
+    unknown share is never read as a free model.
+    """
+    facts = read_gguf_facts(gguf_path)
+    if facts.get('moe') and facts.get('expert_bytes'):
+        return facts.get('non_expert_bytes')
+    return None
+
+
 #: Draft depth for multi-token prediction when nothing overrides it.  The
 #: value the MTP launch block documented (``--spec-draft-n-max 3``); the
 #: live tokens/s + acceptance measurement on a model that fits is what
 #: should tune it.
 _MTP_DRAFT_N_DEFAULT = 3
 
-#: (abspath, mtime_ns, size) -> whether that llama-server accepts draft-mtp.
-#: Keyed on the file's identity so a rebuilt binary is probed again.
-_spec_type_cache: Dict[tuple, bool] = {}
+#: (abspath, mtime_ns, size) -> what that llama-server printed for --help
+#: ('' when it could not answer).  Keyed on the file's identity so a rebuilt
+#: binary is asked again.  One probe per binary answers every flag question
+#: below (MTP, the engram's --ple).
+_server_help_cache: Dict[tuple, str] = {}
+
+#: The llama.cpp build engram_args names when a binary lacks --ple: b12969
+#: (PR #33626, 2026-12-03) is the first build that loads Qwen4, whose engram
+#: n-gram table --ple carries (--ple itself came with PR #31185, 11-09).
+#: Nunba's preset gate keeps its own copy, MIN_LLAMACPP_BUILD_QWEN4, because
+#: its llama_installer does not import this module at import time.
+ENGRAM_MIN_LLAMACPP_BUILD = 12969
 
 
-def _server_accepts_draft_mtp(server_binary: str) -> bool:
-    """Whether THIS llama-server binary accepts ``--spec-type draft-mtp``.
+def _server_help(server_binary: str) -> str:
+    """What THIS llama-server binary prints for ``--help``, asked once.
 
-    Asked of the serving binary, once, because an unknown --spec-type makes
-    llama-server exit at startup: an MTP model on an older build would go
-    from working to dark.  This box carries builds 7909 and 8200 without it
-    beside the serving 10330 (hartos-3a, 2026-09-23).  Anything that cannot
-    answer -- missing binary, probe timeout -- is "no".
+    Asked of the serving binary because an unknown flag makes llama-server
+    exit at startup: an MTP model, or a model whose engram needs --ple, on
+    an older build would go from working to dark.  This box carries builds
+    7909 and 8200 beside the serving one (hartos-3a, 2026-09-23).  Anything
+    that cannot answer -- missing binary, probe timeout -- is '' (it lists no
+    flag at all).
     """
     try:
         st = os.stat(server_binary)
     except (OSError, TypeError):
-        return False
+        return ''
     key = (os.path.abspath(server_binary), st.st_mtime_ns, st.st_size)
-    if key in _spec_type_cache:
-        return _spec_type_cache[key]
-    from core.subprocess_safe import run_probe
-    res = run_probe([server_binary, '--help'], timeout=20.0)
-    ok = bool(res) and 'draft-mtp' in (
-        (getattr(res, 'stdout', '') or '') + (getattr(res, 'stderr', '') or ''))
-    _spec_type_cache[key] = ok
-    return ok
+    if key not in _server_help_cache:
+        from core.subprocess_safe import run_probe
+        res = run_probe([server_binary, '--help'], timeout=20.0)
+        _server_help_cache[key] = (
+            (getattr(res, 'stdout', '') or '') + (getattr(res, 'stderr', '') or '')
+            if res else '')
+    return _server_help_cache[key]
 
 
-def mtp_spec_args(gguf_path: str, server_binary: str) -> List[str]:
+def _server_accepts_draft_mtp(server_binary: str) -> bool:
+    """Whether THIS llama-server binary accepts ``--spec-type draft-mtp``."""
+    return 'draft-mtp' in _server_help(server_binary)
+
+
+def _server_accepts_ple(server_binary: str) -> bool:
+    """Whether THIS llama-server binary accepts ``--ple`` (extra GGUF shards
+    loaded from any path, llama.cpp PR #31185)."""
+    return any(tok.rstrip(',') == '--ple'
+               for tok in _server_help(server_binary).split())
+
+
+def mtp_spec_args(gguf_path: str, server_binary: str, *,
+                  experts_in_ram: bool) -> List[str]:
     """llama.cpp flags turning on multi-token prediction, or [].
 
     THE one answer to "should this spawn use MTP", beside moe_offload_args
@@ -595,8 +708,21 @@ def mtp_spec_args(gguf_path: str, server_binary: str) -> List[str]:
     Live proof (hartos-3a): with MTP inactive llama-server logs "model has
     unused tensor blk.N.nextn.* -- ignoring"; active, that line is gone and
     draft acceptance is reported.
+
+    ``experts_in_ram``: whether this spawn puts a mixture of experts' experts
+    in system RAM (experts_in_ram() of its placement flags).  Required, so
+    every spawn says it: MTP is OFF then (owner, 2026-12-04, closing #116 on
+    the 09-25 measurement: 6.5 tok/s with MTP against 12.6-15.2 without), and
+    HEVOLVE_LLAMA_MTP_N cannot turn it back on.  It stays on when the whole
+    model is on the GPU.
     """
     if not read_gguf_facts(gguf_path).get('mtp'):
+        return []
+    if experts_in_ram:
+        logger.info("%s carries an MTP head; MTP stays off while its experts "
+                    "are in system RAM (--cpu-moe): measured 09-25 at 6.5 "
+                    "tok/s with it against 12.6-15.2 without (owner, 12-04)",
+                    os.path.basename(gguf_path))
         return []
     depth = _MTP_DRAFT_N_DEFAULT
     raw = os.environ.get('HEVOLVE_LLAMA_MTP_N')
@@ -619,6 +745,47 @@ def mtp_spec_args(gguf_path: str, server_binary: str) -> List[str]:
     logger.info("%s: MTP on (--spec-type draft-mtp, draft depth %d)",
                 os.path.basename(gguf_path), depth)
     return ['--spec-type', 'draft-mtp', '--spec-draft-n-max', str(depth)]
+
+
+def engram_args(engram_path: Optional[str], server_binary: str) -> List[str]:
+    """llama.cpp flags loading a model's engram n-gram table, or [].
+
+    THE one answer to "how does this spawn load the engram", beside
+    moe_offload_args and mtp_spec_args and asked at the spawn sites that
+    find a model's projector.  The engram (Qwen4-35B-A3B's
+    per_layer_token_embd, 11.5 GB at IQ4_NL, the second shard of unsloth's
+    UD-Q3_K_XL) is a companion file on the model's row, as its vision
+    projector is (owner, 12-04: "engram added to framework similar to mtp and
+    vison projector in model management"): the row names it, model setup
+    downloads it beside the weights, and the spawn passes it here:
+
+      --ple FILE                    load it as an extra GGUF shard from
+                                    wherever it sits (llama.cpp PR #31185);
+      -ot per_layer_token_embd=CPU  keep the table out of VRAM (the
+                                    placement unsloth's guide runs).
+
+    No --lazy-mode: llama.cpp's default (auto) already reads a tensor over
+    4 GiB from disk on demand.
+
+    Only on a binary whose --help lists --ple (_server_help, the probe MTP
+    is asked through): an unknown flag makes llama-server exit at startup.
+    [] when there is no engram or the binary is too old, and the log says
+    which.
+    """
+    if not engram_path:
+        logger.info("No engram n-gram table for this spawn; --ple not passed")
+        return []
+    name = os.path.basename(str(engram_path))
+    if not _server_accepts_ple(server_binary):
+        logger.warning(
+            "%s is not loaded: %s does not accept --ple (llama.cpp b%d or "
+            "newer has it); a model whose second shard it is will not load "
+            "until llama.cpp is updated", name, server_binary,
+            ENGRAM_MIN_LLAMACPP_BUILD)
+        return []
+    logger.info("%s: engram n-gram table loaded with --ple, kept off the GPU "
+                "(-ot per_layer_token_embd=CPU)", name)
+    return ['--ple', str(engram_path), '-ot', 'per_layer_token_embd=CPU']
 
 
 def model_weight_bytes(file_name: str) -> Optional[int]:
@@ -1088,6 +1255,32 @@ class ModelCatalog:
     def get(self, model_id: str) -> Optional[ModelEntry]:
         """Get a model by ID."""
         return self._entries.get(model_id)
+
+    def update_seeded(self, model_id: str, **definition) -> bool:
+        """Bring a saved row a populator owns up to the definition its code
+        gives today, and claim it for this populate run (already_registered).
+        False when no row is saved: the caller registers one.
+
+        UPDATE, do not skip: "add if absent" pins the first definition ever
+        written, so a corrected file name, a bumped min_build or a new ranking
+        never reached a box that had saved the old row (the STT rows stayed at
+        priority 50 and build #20 decoded with medium).  What the owner set
+        (enabled / pinned / auto_load, an admin-UI idle_timeout_s) and runtime
+        state (downloaded / loaded) are not in a definition, so they stay.
+
+        What this machine measured is carried: the residency record lives in
+        capabilities, which a definition replaces whole, so every boot erased
+        it (#110, measured).  residency() refuses a record taken against a
+        different weight file, so a re-pointed row cannot use a stale number.
+        The LLM seed and the STT populator both update through here (rv_stt2
+        F2: the STT populator had copied this branch)."""
+        if not self.already_registered(model_id):
+            return False
+        kept = (self._entries[model_id].capabilities or {}).get('residency')
+        if kept:
+            definition['capabilities'] = {
+                **(definition.get('capabilities') or {}), 'residency': kept}
+        return self.override(model_id, persist=False, **definition)
 
     def already_registered(self, model_id: str, placement_tags=()) -> bool:
         """Whether ``model_id`` is in the catalogue -- the question a
@@ -1643,6 +1836,7 @@ class ModelCatalog:
             added += self._populate_speaker_models()
             added += self._populate_phonetic_models()
             added += self._populate_speaker_turns_models()
+            added += self._populate_bg_remove_models()
             claimed = self._claimed_this_run
         finally:
             # Claims never outlive the run that made them, or an entry
@@ -1934,26 +2128,10 @@ class ModelCatalog:
                 purposes=list(purposes),
                 tags=['local', 'chat', 'qwen'] + (['vision'] if mmproj else []),
             )
-            if mid in self._entries:
-                # UPDATE, do not skip. A seeded row is owned by this method, so a
-                # corrected definition (a wrong file name, a missing mmproj, a
-                # bumped min_build) has to reach boxes that already persisted the
-                # old one -- "add if absent" silently pins the first version ever
-                # written and makes the catalog uncorrectable. User-owned flags
-                # (enabled / pinned / auto_load) and runtime state (downloaded /
-                # loaded) are NOT in _definition, so they survive untouched.
-                #
-                # Nor does what this machine MEASURED: the residency record
-                # lives in capabilities, which the seed replaces whole, so
-                # every boot erased it (#110, measured). It is carried
-                # forward; residency() already refuses a record taken
-                # against a different weight file, so a re-pointed seed
-                # cannot put a stale number into use.
-                kept = (self._entries[mid].capabilities or {}).get('residency')
-                if kept:
-                    _definition['capabilities'] = {
-                        **_definition['capabilities'], 'residency': kept}
-                self.override(mid, persist=False, **_definition)
+            # A seeded row is owned by this method: a saved one is brought up
+            # to this definition, keeping what the owner set and what the
+            # machine measured (update_seeded).
+            if self.update_seeded(mid, **_definition):
                 continue
             self.register(ModelEntry(id=mid, **_definition), persist=False)
             added += 1
@@ -2144,6 +2322,30 @@ class ModelCatalog:
         ), persist=False)
         return 1
 
+    def _populate_bg_remove_models(self) -> int:
+        """The photo background-removal row (owner 2026-12-03: an avatar upload loses its
+        background with "the same model that is used in makeittalk", "packaged within our code
+        and model management of hartos").  Model setup fetches it on need through the
+        orchestrator's 'bg_remove' loader (integrations/vision/bg_remove.py, BgRemoveLoader);
+        nothing bundled.  U^2-Net human seg (Apache-2.0), 176 MB, CPU only: it runs once per
+        upload, so it never takes GPU memory from the main model, and is evicted when idle."""
+        from integrations.vision.bg_remove import (
+            BG_FILE, BG_LICENSE, BG_MODEL_ID, BG_REPO)
+        if self.already_registered(BG_MODEL_ID):
+            return 0
+        self.register(ModelEntry(
+            id=BG_MODEL_ID, name='Photo background remover (U^2-Net human seg)',
+            model_type=ModelType.BG_REMOVE, source='huggingface',
+            repo_id=BG_REPO, files={'model': BG_FILE},
+            vram_gb=0.0, ram_gb=0.8, disk_gb=0.18,
+            backend='torch', supports_gpu=False, supports_cpu=True,
+            idle_timeout_s=300,
+            capabilities={'background_removal': True},
+            quality_score=0.7, speed_score=0.7,
+            tags=['local', 'vision', 'cpu-friendly', f'license:{BG_LICENSE}'],
+        ), persist=False)
+        return 1
+
     def _populate_speaker_turns_models(self) -> int:
         """The speaker-turns row (owner 2026-11-30: "CAM++ is replaced by
         Nemotron-3-Diarization"; CAM++ stays only to name the persona).  It
@@ -2151,8 +2353,13 @@ class ModelCatalog:
         words are written.  Model setup fetches the weights and the runtime
         for this platform on need through the orchestrator's 'speaker_turns'
         loader (integrations/audio/speaker_turns.py, SpeakerTurnsLoader);
-        nothing bundled, nothing fetched by hand.  CPU only: 107 MB of
-        weights, about 155 MB of RAM, no GPU memory (measured 30 Nov)."""
+        nothing bundled, nothing fetched by hand.  107 MB of weights; about
+        155 MB of RAM on the CPU (measured 30 Nov).  Where it runs is the
+        placement ladder's answer (vram_manager.MODE_LADDER: NVIDIA, then the
+        integrated GPU, then the CPU), not this row's: its loader only
+        fetches and verifies files, so its fields decide no device.  Its
+        ram_gb is the declared RAM the ladder reads for a mode not measured
+        yet (VRAMManager._ram_covers)."""
         from integrations.audio.speaker_turns import (
             RUNTIME_LICENSE, RUNTIME_VERSION, TURNS_FILE, TURNS_LICENSE, TURNS_MODEL_ID,
             TURNS_REPO)

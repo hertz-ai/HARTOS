@@ -1,11 +1,14 @@
-"""An avatar's IDLE face: 60 s of silence spoken by its portrait, made by the same AvatarForcing model as
-the live face, so idle and live look like one person.
+"""An avatar's IDLE face: 60 s of quiet breathing spoken by its portrait, made by the same AvatarForcing
+model as the live face, so idle and live look like one person.
 
 Owner 2026-11-27: "60 seconds of idle video using the same no volume audio that is used in central";
 "idle face video link gets created at agent creation time ... set when we get agent list".  Central's
 MakeItTalk idle filler is its Blank.wav (60.0 s, every sample 0) spoken by the portrait (MakeItTalk
-task_c.py:2094), posted as the avatar's filler_type 'idle'.  The engine reads 16 kHz mono, so the same
-silence is written once here (1.9 MB) instead of shipping that 11.5 MB file.
+task_c.py:2094), posted as the avatar's filler_type 'idle'.  Owner 2026-12-02: "we can add some sounds
+so that the agnet need not be fully idle in idle video"; "just create an audio with some sighs and
+feeble audio and replace the silent audio that gets sent".  So the idle clip is spoken over quiet
+breathing with a sigh every few breaths (_idle_sound), written once here at the rate the engine reads,
+and the clip carries that sound.
 
 How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
   * want_clip(avatar) is asked where the agent list is built (an agent with a face that has no clip for
@@ -24,11 +27,12 @@ How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
     -- voice or video -- stops it at once.  A clip a turn interrupted stays wanted, and each retry
     waits twice as long (IDLE_RETRY_S up to IDLE_BACKOFF_MAX_S) until one completes.  It is the
     lowest-priority GPU work.
-  * It is a normal sidecar session: POST /session with the silence and the portrait, then this module
+  * It is a normal sidecar session: POST /session with the idle sound and the portrait, then this module
     reads GET /live.mp4?sid (a viewer is what starts generation) and discards the bytes.  The sidecar's
     save_stream keeps every COMPLETE stream as <sid>.mp4, so when the read ends the file is there; it
-    is renamed (same folder, no copy) to idle_<avatar>_<portrait mtime_ns>.mp4, and that avatar's older
-    clips are removed.
+    is renamed (same folder, no copy) to idle_<avatar>_<portrait mtime_ns>_<IDLE_SOUND>.mp4, and that
+    avatar's older clips are removed.  The sound is in the name, so a clip made over another sound (every
+    clip made over silence before 12-02) is made again, and served until the new one is kept.
   * cancel_idle() stops a clip being made, so a live reply never waits behind it -- also one whose
     session is still being opened (the POST in flight).  Its stream is then incomplete, nothing is
     kept, and the next listing asks again.
@@ -36,7 +40,7 @@ How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
     an absolute ``video_link`` a phone can play and a same-origin ``page_link`` for the page.
 
 A WARM session (warm_session) uses the same session path for a different job: right after a video
-turn's setup brought the face model up, one 2 s silent session for that turn's avatar, so the
+turn's setup brought the face model up, one 2 s session for that turn's avatar, so the
 person's next reply starts warm.  It is not idle work: it skips the quiet period and the presence
 gate (the person just asked for this face) and keeps nothing; it still yields to a turn being
 served or a reply's face, and cancel_idle stops it.  One session at a time goes through this
@@ -55,9 +59,13 @@ logger = logging.getLogger(__name__)
 TOOL = 'avatarforcing'
 #: The owner's length, as central's Blank.wav.
 IDLE_SECONDS = 60
-#: The rate the engine reads (realtime_lowvram SR); zeros at this rate are central's silence after its
-#: resample.
-SILENCE_RATE = 16000
+#: The rate the engine reads (realtime_lowvram SR).
+AUDIO_RATE = 16000
+#: The idle clip's sound (_idle_sound), named in its file and in every clip made over it (clip_name).
+IDLE_SOUND = 'breath'
+#: The loudest the idle sound gets (a sigh), in dBFS: feeble, heard when listened for, never louder than
+#: a whisper.  A resting breath is about 8 dB under it.
+IDLE_PEAK_DBFS = -26.0
 #: While it is not quiet yet, a wanted clip is looked at again this often (a pause between turns is
 #: what a clip needs, so it is not waited out by minutes).
 IDLE_RETRY_S = 15.0
@@ -79,7 +87,7 @@ POST_TIMEOUT_S = 5.0
 #: (_wait_until_kept): saving a 60 s clip is a local file write of ~13 MB.
 SAVE_WAIT_S = 10.0
 IDLE_PREFIX = 'idle_'
-#: A warm session's silence (warm_session): one audio window, the 50 frames at 25 fps the sidecar's
+#: A warm session's audio (warm_session): one audio window, the 50 frames at 25 fps the sidecar's
 #: audio graph is captured for (stream_server: prepare_graphs(audio_frames=50)); shorter audio is
 #: padded to that window (engine.audio_features), so this runs the same kernels a reply does.
 WARM_SECONDS = 2
@@ -106,14 +114,14 @@ def face_output_dir() -> Path:
     return _face_output_dir()
 
 
-def _silence(seconds: int = IDLE_SECONDS) -> Path:
-    """``seconds`` of digital silence at SILENCE_RATE, mono 16-bit, written once beside the output
-    folder (not in it: it is an input, never served or pruned)."""
-    path = face_output_dir().parent / f'idle_silence_{seconds}s.wav'
-    want = seconds * SILENCE_RATE
+def _idle_sound(seconds: int = IDLE_SECONDS) -> Path:
+    """``seconds`` of the idle sound (_breathing) at AUDIO_RATE, mono 16-bit, written once beside the
+    output folder (not in it: it is an input, never served or pruned)."""
+    path = face_output_dir().parent / f'idle_{IDLE_SOUND}_{seconds}s.wav'
+    want = seconds * AUDIO_RATE
     try:
         with wave.open(str(path), 'rb') as w:
-            if w.getnframes() == want and w.getframerate() == SILENCE_RATE:
+            if w.getnframes() == want and w.getframerate() == AUDIO_RATE:
                 return path
     except (OSError, wave.Error, EOFError):
         pass
@@ -122,15 +130,65 @@ def _silence(seconds: int = IDLE_SECONDS) -> Path:
     with wave.open(str(part), 'wb') as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(SILENCE_RATE)
-        w.writeframes(b'\x00\x00' * want)
+        w.setframerate(AUDIO_RATE)
+        w.writeframes(_breathing(seconds, AUDIO_RATE))
     os.replace(part, path)
     return path
 
 
+def _shaped_noise(rng, n: int, rate: int, bands) -> 'np.ndarray':
+    """``n`` samples of noise at unit RMS whose spectrum is the sum of ``bands``: (centre Hz, width in
+    octaves, weight) bumps on a log-frequency axis -- air through the mouth, coloured by its shape."""
+    import numpy as np
+    spec = np.fft.rfft(rng.standard_normal(n))
+    f = np.maximum(np.fft.rfftfreq(n, 1.0 / rate), 1.0)
+    gain = sum(w * np.exp(-0.5 * (np.log2(f / c) / width) ** 2) for c, width, w in bands)
+    x = np.fft.irfft(spec * gain, n)
+    return x / (np.sqrt(np.mean(x ** 2)) or 1.0)
+
+
+#: The colours of one breath (_shaped_noise bands): an inhale is bright and airy, an exhale softer and
+#: lower, and a sigh's exhale an open "haah" (the vowel's first formants).
+_INHALE = ((1400, 1.2, 1.0), (3000, 0.8, 0.5))
+_EXHALE = ((600, 1.3, 1.0), (1500, 1.0, 0.4))
+_SIGH = ((700, 0.35, 1.0), (1150, 0.35, 0.7), (2500, 0.4, 0.3), (500, 1.5, 0.5))
+
+
+def _breathing(seconds: int, rate: int) -> bytes:
+    """Quiet resting breaths, one every 3-6 s, every 2-5 breaths a deeper one let out as a sigh: PCM16
+    mono, the loudest moment at IDLE_PEAK_DBFS.  Breath noise, not a voice, so it fits every agent.
+    The same every time (seeded by the length), and quiet at both ends so the clip loops with no
+    click; a length too short for one breath (a warm session's) is silent."""
+    import numpy as np
+    rng = np.random.default_rng(seconds)
+    out = np.zeros(int(seconds * rate))
+    t, until_sigh = 0.6, int(rng.integers(2, 4))
+    while True:
+        sigh = until_sigh == 0
+        d_in = rng.uniform(1.3, 1.6) if sigh else rng.uniform(0.9, 1.3)
+        d_out = rng.uniform(2.0, 2.6) if sigh else rng.uniform(1.3, 1.8)
+        if t + d_in + d_out > seconds - 0.4:
+            break
+        a_in, a_out = (0.55, 1.0) if sigh else (0.3, 0.4)
+        i0, m_in = int(t * rate), int(d_in * rate)
+        x = np.linspace(0, 1, m_in)
+        out[i0:i0 + m_in] += a_in * np.sin(np.pi * x ** 0.8) ** 1.5 * _shaped_noise(rng, m_in, rate, _INHALE)
+        o0, m_out = i0 + m_in - int(0.08 * rate), int(d_out * rate)  # the exhale follows at once
+        x = np.linspace(0, 1, m_out)
+        env = x ** 0.4 * (1 - x) ** 1.8
+        out[o0:o0 + m_out] += a_out * env / env.max() * _shaped_noise(
+            rng, m_out, rate, _SIGH if sigh else _EXHALE)
+        t = (o0 + m_out) / rate + rng.uniform(0.6, 1.4)
+        until_sigh = int(rng.integers(2, 5)) if sigh else until_sigh - 1
+    peak = np.abs(out).max()
+    if peak:
+        out *= 10 ** (IDLE_PEAK_DBFS / 20) * 32767 / peak
+    return np.round(out).astype('<i2').tobytes()
+
+
 def clip_name(avatar_id, portrait) -> str:
-    """The idle clip's file name for this portrait version."""
-    return f"{IDLE_PREFIX}{int(avatar_id)}_{os.stat(portrait).st_mtime_ns}.mp4"
+    """The idle clip's file name for this portrait version and this idle sound."""
+    return f"{IDLE_PREFIX}{int(avatar_id)}_{os.stat(portrait).st_mtime_ns}_{IDLE_SOUND}.mp4"
 
 
 def stored_clip(avatar_id) -> Optional[Path]:
@@ -294,8 +352,8 @@ def _worker() -> None:
 def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[Path]:
     """Make this avatar's idle clip now through the running sidecar on ``port``; its path, or None.
 
-    ``warm_seconds`` (warm_session): the same session with that much silence, made only to warm
-    the engine for this portrait; nothing is kept -- the sidecar's saved stream is removed and its
+    ``warm_seconds`` (warm_session): the same session over that many seconds of the idle sound, made
+    only to warm the engine for this portrait; nothing is kept -- the sidecar's saved stream is removed and its
     former path returned, so None still means "did not complete".  One session at a time goes
     through this module: a call while another is being opened or read returns None (an idle clip
     then counts as interrupted and stays wanted)."""
@@ -319,7 +377,7 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
     sid, r = None, None
     try:
         r = pooled_post_once(f'http://127.0.0.1:{port}/session', timeout=POST_TIMEOUT_S, json={
-            'audio_url': _silence(warm_seconds or IDLE_SECONDS).resolve().as_uri(),
+            'audio_url': _idle_sound(warm_seconds or IDLE_SECONDS).resolve().as_uri(),
             'image_url': Path(face).resolve().as_uri()})
         sid = (r.json() or {}).get('sid') if r.status_code == 200 else None
     finally:
@@ -381,7 +439,7 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
 
 
 def warm_session(avatar_id, port) -> bool:
-    """One short silent session for this avatar, right after the face model came up for it
+    """One short session for this avatar, right after the face model came up for it
     (avatarforcing_tool._start_setup), so the person's next video reply starts warm: the portrait's
     crop is in the sidecar's REF_CACHE, it is the engine's current reference, and the per-session
     work has run once.  Build #8, 28 Nov: the first reply after a load reached its first frame in

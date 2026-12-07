@@ -38,10 +38,12 @@ get_central_db_url(), Hevolve_Database behind Kong, which has no
 
 The parent serves these from hart_intelligence_entry.py:/prompts/sync,
 for the account its gate verified: a pushed bundle is that account's, kept
-where the parent's /chat reads agents, and read back only by it.  A bundle
-the parent kept before bundles had owners (no owner) is a public agent:
-any signed-in account reads it, unless a push of it would be refused today
-(belongs_to_prompt, claims_system_agent), and then it answers 404.
+where the parent's /chat reads agents, and read back only by it unless its
+agent record says its creator ticked it public (core.prompt_files
+.record_made_public).  A ticked bundle, and one the parent kept before
+bundles had owners (no owner), is a public agent: any signed-in account
+reads it, unless a push of it would be refused today (belongs_to_prompt,
+claims_system_agent), and then it answers 404.
 
 Best-effort: every push/pull is wrapped in try/except so a sync
 failure (offline, central down, schema mismatch) never blocks
@@ -478,6 +480,11 @@ def push_recipe(prompts_dir: str, prompt_id, user_id: str = '',
                 'source_checksum': source_checksum,
                 'pushed_at': envelope['uploaded_at'],
             }
+            # The id the parent knows this agent by (its central row,
+            # sync_agent_to_parent), kept so the agent list can show one
+            # card per agent (recorded_central_ids, #346).
+            if as_prompt_id not in (None, ''):
+                cache[cache_key]['central_id'] = str(as_prompt_id)
             _store_push_cache(cache)
             return True
         # M1: surface as WARNING - cross-device sync silently broken
@@ -516,6 +523,17 @@ def note_settled(prompt_id) -> None:
         _store_push_cache(cache)
 
 
+def recorded_central_ids() -> dict:
+    """{agent id on this node: the id the parent knows it by}, both as text
+    (str(), as the agent list compares ids), for every agent whose last
+    stored push went under another id (push_recipe's ``as_prompt_id``, kept
+    since #346).  An agent pushed before the id was kept has no entry here
+    until it is sent again."""
+    return {str(pid): str(entry['central_id'])
+            for pid, entry in _load_push_cache().items()
+            if isinstance(entry, dict) and entry.get('central_id') not in (None, '')}
+
+
 #: A pull the parent refused DEFINITIVELY (it answered 404, 403 or 410 for
 #: that account and agent), remembered in memory for _REFUSED_FOR seconds,
 #: keyed (user_id, prompt_id, _login_mark(bearer)): a turn that would pull it
@@ -543,8 +561,9 @@ def pull_recipe(prompts_dir: str, prompt_id, user_id: str = '',
                 central_url: str = '', bearer: str = '') -> bool:
     """Pull recipe bundle for *prompt_id* from the parent HARTOS
     ``central_url``, as the person whose login ``bearer`` is (the parent
-    returns a bundle with an owner only to that owner, and one with no owner,
-    a public agent, to any signed-in account), and write it to disk.
+    returns a bundle with an owner only to that owner unless its creator
+    ticked it public, and a public agent - ticked, or with no owner - to any
+    signed-in account), and write it to disk.
 
     Returns True if at least one file was written, False otherwise
     (no parent named, not on the parent, offline, write failed, schema

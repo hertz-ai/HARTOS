@@ -39,7 +39,7 @@ class _Tool:
 def stt(monkeypatch):
     seen = {'worker': [], 'ops': [], 'here': [], 'audit': [], 'answers': []}
 
-    def _here(path, language=None, model_size=None, closed=False):
+    def _here(path, language=None, model_size=None, closed=False, languages=None):
         seen['here'].append((path, language))
         if isinstance(seen.get('here_says'), Exception):
             raise seen['here_says']

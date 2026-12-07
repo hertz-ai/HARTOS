@@ -119,7 +119,7 @@ LLAMA_SLOTS_DEFAULT: int = 1
 # room; the cost is a slightly shorter trimmed history, which autogen tolerates.
 WIRE_TRIM_SAFETY_MARGIN_TOKENS: int = 2816       # 256 base + ~2560 template-render reserve
 # Put where the wire trim elided the MIDDLE of a message (head and tail kept:
-# core.llm_outbound_logger._truncate_msg_content).
+# core.llm_outbound_logger.ContextFit.truncate_msg_content).
 WIRE_TRIM_MARKER: str = '\n...[truncated middle]...\n'
 # Where a REUSE dispatch turn's head (the action marker and the user's words)
 # ends and its recipe steps begin.  Written by
@@ -147,7 +147,7 @@ NO_TOOL_STEP_RECORD: str = 'no-op: action completed without tool execution'
 # same literal as _REUSE_ACTION_MESSAGE_PREFIX (its extract-and-exec tests need
 # its constants literal; tests/unit/test_wire_trim_keeps_the_newest_order.py
 # pins the two equal).  Read by the wire trim to find the NEWEST order in a
-# user turn the ROLE-ORDER-GUARD merged from several (keep_head_cut).
+# user turn the ROLE-ORDER-GUARD merged from several (ContextFit.keep_head_cut).
 ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # The seats a person's words arrive from in a group chat: CREATE's user proxy
 # (create_recipe.create_agents, 'UserProxy') and REUSE's ('User').  In a native
@@ -156,6 +156,26 @@ ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
 # (core.llm_outbound_logger._task_turn) reads it with no hartos import
 # (74668cc85); hartos.lifecycle_hooks reads it from here.
 PERSON_SEATS: frozenset = frozenset({'UserProxy', 'User'})
+# The control token autogen agents emit to end a round: the literal the
+# UserProxyAgents carry as ``default_auto_reply``.  One name for the
+# termination check (hartos.helper._is_terminate_msg) and the
+# ROLE-ORDER-GUARD's rule that drops a consumed one
+# (core.llm_outbound_logger.ContextFit.role_order_runs), so the two agree by
+# construction.  Here, not in hartos, so that rule reads it with no hartos
+# import.
+TERMINATE_TOKEN: str = 'TERMINATE'
+# The group chat's control seats, the same names in CREATE and REUSE: the seat
+# that steers the Assistant (its dispatches, re-steers and the "write the
+# answer now" steer) and the seat that judges it.  What either writes is
+# pipeline text, never the agent's words to the person and never its
+# thinking (2026-12-01, request bf716210: the StatusVerifier wrote the reply
+# JSON and it reached the person as a "Thinking" bubble).  REUSE's reply
+# filter reads the two parts (reuse_recipe._REUSE_STEER_INITIATOR_NAMES,
+# _REUSE_VERIFIER_SEATS); the thinking publisher
+# (create_recipe.publish_agent_thought) reads the whole.
+STEERING_SEATS: tuple = ('ChatInstructor',)
+VERIFIER_SEATS: tuple = ('StatusVerifier',)
+CONTROL_SEATS: frozenset = frozenset(STEERING_SEATS + VERIFIER_SEATS)
 # Seed injected at the wire when an outbound body carries no role='user'
 # turn.  llama-server's Qwen3 chat template raises a hard 500 "No user
 # query found in messages." whenever the messages array reaches it without
@@ -1478,51 +1498,62 @@ def _search_said_line(said) -> str:
     return ('; '.join(said)[:600]).replace('\n', ' ')
 
 
-def search_refused_result(said) -> str:
-    """The refused answer: refuse('google_search', ...) naming what each
-    engine answered (``said``).  SEARXNG_URL is offered to the machine's
+def search_refused_result(said):
+    """The refused answer, a core.tool_refusal.ToolRefused for
+    'google_search' naming what each engine answered (``said``); its text
+    (str) is what the agent reads.  SEARXNG_URL is offered to the machine's
     owner only when it is not set already, and named, never its value."""
-    from core.tool_refusal import RETRY_FINISH_WITHOUT, refuse
+    from core.tool_refusal import RETRY_FINISH_WITHOUT, ToolRefused
     owner_can = "set GOOGLE_API_KEY and GOOGLE_CSE_ID"
     if not (_os.environ.get('SEARXNG_URL') or '').strip():
         owner_can += ", or set SEARXNG_URL to a SearXNG server"
-    return refuse(
+    # What the person is told, and that the fix is theirs or the owner's, is
+    # refuse()'s one sentence (core.tool_refusal.TELL_THE_PERSON).
+    return ToolRefused(
         'google_search',
         f"{SEARCH_REFUSED_PROBLEM}.  {SEARCH_ENGINES_SAID}{_search_said_line(said)}",
-        "Tell the person plainly that the web search is not available right "
-        "now and why; do not make up a link or cite a source, and do not "
-        "answer from memory as if it had been searched.  It may work again "
+        "Do not make up a link or cite a source, and do not answer from "
+        "memory as if it had been searched.  The web search may work again "
         f"later, and the machine's owner can {owner_can}",
         retry=RETRY_FINISH_WITHOUT)
 
 
-def empty_search_result(said=(), refused=False) -> str:
-    """What a web search with no result tells the agent: EMPTY_SEARCH_RESULT
-    (an engine searched and found nothing) with one line under it naming
-    what each engine answered (``said``, the engine's own words: "mojeek: a
-    bot-check page ..."), or, when ``refused`` (no engine gave a usable
-    answer), search_refused_result.  With nothing to name it is
-    EMPTY_SEARCH_RESULT itself, as before."""
+# What the search refusal names when no engine left a word (none was asked,
+# or none answered within its time).
+NO_ENGINE_SAID: str = "no engine reported an answer"
+
+
+def empty_search_result(said=()):
+    """What a web search that gave no usable row raises: the
+    search refusal (search_refused_result) naming what each engine answered
+    (``said``, the engine's own words: "mojeek: a bot-check page ...").
+
+    Owner 2026-12-01 (D1): an empty search counts as a failure.  An engine
+    that searched and found nothing used to get EMPTY_SEARCH_RESULT ("search
+    again with different words"); but ddgs reports a blocked engine (HTTP
+    403/429/202) as "No results found.", so found-nothing cannot be told
+    from refused, and on the desktop (2026-11-29 11:25-11:27) the agent
+    searched three times and then answered without a result, the owner
+    never told the search was blocked.  Now every empty search is the one
+    refusal: do not search again now, tell the person, and the owner's fix."""
     said = [str(s).strip() for s in (said or ()) if str(s).strip()]
-    if not said:
-        return EMPTY_SEARCH_RESULT
-    if refused:
-        return search_refused_result(said)
-    return EMPTY_SEARCH_RESULT + "\n" + SEARCH_ENGINES_SAID + _search_said_line(said) + '.'
+    return search_refused_result(said or [NO_ENGINE_SAID])
 
 
 def is_empty_search_result(body) -> bool:
-    """Is ``body`` a web search's "no result" answer, and nothing more:
-    EMPTY_SEARCH_RESULT alone or with its one line of what the engines
-    answered, or the refused answer (search_refused_result) whole?  The
-    refused answer reads as an empty lookup, as the sentence before it did,
-    so the gates that read one go on as they did."""
+    """Is ``body`` a web search's "no result" answer, and nothing more: the
+    refused answer (search_refused_result) whole, or EMPTY_SEARCH_RESULT
+    alone or with its one line of what the engines answered?  The refused
+    answer reads as an empty lookup, as the sentence before it did, so the
+    gates that read one go on as they did.  EMPTY_SEARCH_RESULT is no longer
+    answered (empty_search_result, D1); it is still read, because old
+    conversations and banked steps carry it."""
     s = str(body if body is not None else '').strip()
     head, _, said = s.partition("\n" + SEARCH_ENGINES_SAID)
     if head.strip() == EMPTY_SEARCH_RESULT.strip() and '\n' not in said:
         return True
     if (SEARCH_REFUSED_PROBLEM not in s or '\n' in s
-            or not s.startswith(search_refused_result(['\0']).split('\0')[0])):
+            or not s.startswith(str(search_refused_result(['\0'])).split('\0')[0])):
         return False
     from core.tool_refusal import refusal_lets_step_finish
     return refusal_lets_step_finish(s, 'google_search')
@@ -1584,15 +1615,22 @@ def tool_result_is_empty(body) -> bool:
 # [FAB-GUARD] unrun=[].  The gate asked "did a result come back", never "did
 # the tool do the work", so the one thing it exists to prevent happened with
 # the gate green.
+#
+# LEGACY READ ONLY (D2, commit B): no tool writes these any more -- a call
+# that cannot be done raises core.tool_refusal.ToolRefused -- and they are
+# still read because old conversations and banked steps carry them, as
+# EMPTY_SEARCH_RESULT is.
 TOOL_FAILURE_RESULTS: tuple = (
     "Not able to perform this action now please try later",
     "I'm unable to perform this action since the Hevolve A I Companion App is "
     "not running in your computer, Open the companion app & try again",
 )
 
-# How core.tool_logging's error envelope opens: a wrapped tool that RAISED
-# answers "Tool execution failed: {json}".  Here, not in tool_logging, so the
-# envelope's writer and tool_reply_failed below read one spelling.
+# How core.tool_logging's error envelope opened: a wrapped tool that RAISED
+# answered "Tool execution failed: {json}".  LEGACY READ ONLY (D2, commit
+# B): a raise is now answered by core.tool_logging.refusal_for ("Error: the
+# <tool> call could not be done: ..."); this is still read because old
+# conversations and banked steps carry it.
 TOOL_EXECUTION_FAILED_PREFIX: str = "Tool execution failed:"
 
 # How long one Shell_Command may run before it is killed
@@ -1612,9 +1650,11 @@ CODING_COMMAND_TIMEOUT_S: int = 300
 # both reach the agent.  The coding goal's prompt quotes the number
 # (goal_manager._coding_tools).
 SHELL_COMMAND_OUTPUT_CHARS: int = 2000
-# The same, for a coding command, whose reply an autogen seat reads: every
-# seat keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE (1,000) tokens of a message
-# and cuts the rest from the end, the summary first.  Two streams of 1,400
+# The same, for a coding command, whose reply an autogen seat reads: a seat
+# on a turn with a hosted model keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
+# (1,000) tokens of a message and cuts the rest from the end, the summary
+# first; on an all-local turn the reply reaches the wire whole
+# (ContextFit.seat_window), so the cap is a safe upper bound.  Two streams of 1,400
 # characters of dense test output are 2 x 480 tokens (measured 2026-11-22,
 # core.token_utils, pytest lines at 2.9 characters a token; 2 x 2,000 were
 # 1,368), so the whole reply fits one message and nothing cuts its tail.
@@ -1640,13 +1680,17 @@ def tool_reply_failed(content) -> bool:
         (reuse_recipe._reuse_fabricated_tools, _reuse_completion_evidence,
         _reuse_own_tool_progress) -- a failed call is not the action's work.
 
-    Two kinds of failure, matched the way their producers write them:
+    The kinds of failure, matched the way their producers write them:
       * TOOL_ERROR_REPLY_PREFIXES open the reply (after leading whitespace).
-        Prefix only: a real result may QUOTE an error mid-text.
-      * TOOL_FAILURE_RESULTS appear anywhere in it: the tool returns one with
-        its reason APPENDED on a new line (execute_windows_or_android_command,
-        CREATE and REUSE), and the REUSE gate has always matched them by
-        substring.
+        Prefix only: a real result may QUOTE an error mid-text.  "Error:"
+        opens every reply the executor or the LangChain wrapper gives for a
+        raised core.tool_refusal.ToolRefused or API error
+        (core.tool_logging.refusal_for).
+      * A JSON refusal: top-level {"status": "refused"} (below).
+      * TOOL_FAILURE_RESULTS appear anywhere in it: tools used to return one
+        with its reason APPENDED on a new line (execute_windows_or_android_
+        command, CREATE and REUSE), and the REUSE gate has always matched
+        them by substring.  Legacy read: nothing writes them now (D2).
 
     Why one rule (review of dd46b4da0): the banker kept its own prefix list
     and never read TOOL_FAILURE_RESULTS, so a desktop call refused for want
@@ -1696,48 +1740,6 @@ def tool_reply_is_step_work(content, tool=None) -> bool:
         return True
     from core.tool_refusal import refusal_lets_step_finish
     return refusal_lets_step_finish(content, tool)
-
-
-# ── A recipe action's can_perform_without_user_input: the TWO questions ──
-# One rule each, here in core.constants so every reader can ask without
-# importing the pipeline (hartos.lifecycle_hooks pulls hartos.helper:
-# autogen + langchain, 7.35 s cold on the A2A card's first read, review of
-# cc1393825).  hartos.lifecycle_hooks re-exports both.  A missing value is
-# NEITHER autonomous NOR a request for the user.  Guarded, with a source
-# guard against private copies, by tests/unit/test_is_autonomous_is_one_rule.py.
-
-def autonomy_needs_user(value) -> bool:
-    """True when a ``can_perform_without_user_input`` value says the action
-    needs the user.  The CREATE prompt asks for "no" WITH a reason ("no-i
-    need user's likes and dislike"), so the rule is a leading 'no', not
-    equality: 1 of the 15 explicit 'no' values in the banked recipes is
-    'no - requires specific dish constraints, ...'.  A missing value is not
-    a 'no'.  One rule for every reader of the question (the verifier hook,
-    REUSE's declared-pause check, CREATE's should_continue_autonomously)."""
-    return str(value or '').strip().lower().startswith('no')
-
-
-def action_is_autonomous(value) -> bool:
-    """True when a ``can_perform_without_user_input`` value lets the action
-    run without the user: an explicit 'yes', ignoring case and surrounding
-    space.  Missing, None, 'no' and 'no - <reason>' are all False, so an
-    action the recipe does not clearly mark is never auto-driven.  Not the
-    negation of autonomy_needs_user: a missing value is neither.
-
-    One rule for every reader (REUSE's session reader and both of its
-    state_transitions, CREATE's timer paths, the A2A agent card).  Those were
-    ten private ``== 'yes'`` compares, raw or strip().lower(); every value in
-    the banked recipes (census 2026-09-26: 'yes', 'no', missing, None,
-    'no - ...') gets the same answer from each."""
-    return str(value or '').strip().lower() == 'yes'
-
-
-#: The one value the trace bank stamps on a banked action the person answered
-#: at creation (#160).  Reads as a pause to both rules above (a leading 'no').
-#: A constant, never the verifier's or the person's words: a recipe bundle
-#: leaves the node (CREATE's push_recipe, peer_reuse's export) and the owner's
-#: rule of 2026-10-17 is that CREATE shares templates, never a person's data.
-USER_ANSWERS_THIS_STEP = 'no - the person answers this step'
 
 
 # ── Where a chat reply came from: the THREE values a client badge reads ──
@@ -1872,11 +1874,11 @@ def tool_name_in(name, names) -> bool:
 # The agents the Assistant hands work to.  A message that tags one of them is
 # addressed to that agent, never to the person: routing, not an answer.
 # Lowercase, to be compared against lowercased text.  Read by the completion
-# gate's written-answer rule (lifecycle_hooks.is_written_answer).  The REUSE
-# loop (hartos.reuse_recipe._REUSE_AGENT_MENTIONS) and send_message_to_user
-# (core.agent_tools) carry the same five literally -- the REUSE module's
-# extract-and-exec tests need its constants literal -- and
-# tests/unit/test_written_answer_in_a_native_group_log.py pins the REUSE copy
+# gate's written-answer rule (lifecycle_hooks.is_written_answer) and by
+# send_message_to_user (core.agent_tools).  The REUSE loop
+# (hartos.reuse_recipe._REUSE_AGENT_MENTIONS) carries the same five literally
+# -- the REUSE module's extract-and-exec tests need its constants literal --
+# and tests/unit/test_written_answer_in_a_native_group_log.py pins that copy
 # equal to this one.
 AGENT_MENTIONS: tuple = ("@statusverifier", "@status verifier", "@verification",
                          "@helper", "@executor")

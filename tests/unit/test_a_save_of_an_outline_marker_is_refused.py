@@ -52,7 +52,11 @@ def tools(tmp_path, monkeypatch):
         'retrieve_json': json.loads, 'strip_json_values': lambda d: d,
         'save_conversation_db': lambda *a, **k: None,
     }
-    return {name: fn for name, _desc, fn in build_core_tool_closures(ctx)}
+    # Each read as the model reads it: a refusal it raises is its text
+    # (design d2, tests/unit/tool_reply).
+    from tests.unit.tool_reply import reply_of
+    return {name: (lambda f: lambda *a, **k: reply_of(f, *a, **k))(fn)
+            for name, _desc, fn in build_core_tool_closures(ctx)}
 
 
 def _refused(reply):

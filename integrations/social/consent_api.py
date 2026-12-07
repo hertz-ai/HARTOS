@@ -64,7 +64,6 @@ Relationship to integrations/social/consent_service.py:
 from __future__ import annotations
 
 import logging
-import os
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -414,7 +413,8 @@ def _store_owner_credential(uid: str, ask: UserConsent, value) -> tuple:
     the vault's save fails, secrets.enc keeps the value until a later save
     succeeds; and the value stays masked in this process's logs."""
     from .consent_service import CREDENTIAL_SCOPE_PREFIX
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner or str(owner) != uid:
         return None, ('only the owner of this computer can enter its credentials', 403)
     scope = ask.scope or ''
@@ -488,11 +488,13 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
     starts nothing.  The values are never logged or returned, and are masked
     out of what register_channel says."""
     import json
-    owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not owner or str(owner) != uid:
         return ('only the owner of this computer can enter its credentials', 403)
     from integrations.channels.agent_tools import (
-        build_channel_tool_closures, setup_fields, start_verdict)
+        build_channel_tool_closures, register_channel_says, setup_fields,
+        start_verdict)
     names = [f['name'] for f in setup_fields(channel)]
     if not isinstance(values, dict) or set(values) != set(names):
         return (f"this ask is answered with exactly these values: "
@@ -508,7 +510,7 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
     register = next(t[2] for t in build_channel_tool_closures(
         {'user_id': owner}) if t[0] == 'register_channel')
     before = start_verdict(channel)
-    said = str(register(channel, json.dumps(clean)))
+    said = str(register_channel_says(register, channel, json.dumps(clean)))
     after = start_verdict(channel)
     if after is None or (before is not None and after['start'] == before['start']):
         for typed in clean.values():

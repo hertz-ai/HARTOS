@@ -14,11 +14,15 @@ tool_receipt and user_visible_result only: nothing could say "the person
 answered after the ask".
 
 The contract (hartos-f9's reviews of 30 and 31 Oct):
-  * an ASK is recorded per step, only for a step whose recipe flag reads
-    'no' (autonomy_needs_user) and whose words name no tool other than
-    send_message_to_user, when its send receipt or its written question sits
-    in that step's dispatch window; at most one ask is open per step and the
-    oldest open one is the one a reply answers;
+  * an ASK is recorded per step, only for a step whose words name no tool
+    other than send_message_to_user, when THIS run asked the person in that
+    step's dispatch window: a send that asks, or its written question on a
+    'pending' verdict, or the text its turn returned when its words name the
+    send tool (D3, owner 2026-12-02: the saved can_perform_without_user_input
+    no longer decides it; rv_d3wa's option A-prime keeps #161's written
+    ask).  The fixtures below still save 'no' on the ask step; nothing reads
+    it.  At most one ask is open per step and the oldest open one is the one
+    a reply answers;
   * the person's reply is captured when the reuse seed is built (text and
     request id); the seed says the question was already delivered and the
     words are the reply to judge, not to ask again; the evidence points at
@@ -287,7 +291,7 @@ class TestTheReplyTurnCompletesTheStep:
         assert run.rr.user_tasks[run.key].current_action == 4
         assert _task(run, 1).status in (TaskStatus.COMPLETED, TaskStatus.TERMINATED)
         assert all(_task(run, a).status != TaskStatus.FAILED for a in (1, 2, 3))
-        assert run.L.ledger_user_answered(run.key, 1, 0) is True
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
         # The reply is evidence for the step, never the agent's own output.
         assert 1 not in [c.args[1] for c in promote.call_args_list]
         assert any(c.args[1] in (2, 3) for c in promote.call_args_list)
@@ -314,7 +318,7 @@ class TestTheReplyTurnCompletesTheStep:
         run.turn('hi, I am ready', 'request-1', kind='reply')
         assert run.rr.user_tasks[run.key].current_action == 1
         assert _task(run, 1).status != TaskStatus.COMPLETED
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
 
     def test_a_daemon_turn_is_not_the_person(self, speech):
         from agent_ledger.core import TaskStatus
@@ -322,7 +326,7 @@ class TestTheReplyTurnCompletesTheStep:
         run.turn('tick', 'daemon_goal_turn', kind='reply')
         assert run.rr.user_tasks[run.key].current_action == 1
         assert _task(run, 1).status != TaskStatus.COMPLETED
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
 
     def test_an_empty_reply_holds(self, speech):
         from agent_ledger.core import TaskStatus
@@ -437,7 +441,7 @@ class TestAProseNoStepThatOnlyWritesOutputCompletesAsBefore:
                     f'turn {n}: {_task(run, 1).status} / {_task(run, 1).blocked_reason}')
                 assert _task(run, 1).result == GREETING
         assert [c.args[1] for c in promote.call_args_list] == [1, 1, 1, 1, 1]
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
         assert not _task(run, 1).context.get(run.L.USER_INPUT_EVIDENCE_KEY)
         assert run.L.ledger_open_ask(run.key, 1, 0) is None
 
@@ -450,7 +454,7 @@ class TestAProseNoStepThatOnlyWritesOutputCompletesAsBefore:
         assert all(_task(run, a).status != TaskStatus.BLOCKED for a in (1, 2, 3))
         run.turn('what is the weather like', 'request-2')
         assert not _task(run, 1).context.get(run.L.USER_INPUT_EVIDENCE_KEY)
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
         assert run.L.ledger_open_ask(run.key, 1, 0) is None
 
     def test_a_written_question_on_a_pending_verdict_still_holds_and_the_reply_closes_it(self, speech):
@@ -548,7 +552,7 @@ class TestAQuestionWrittenInThePromptedFormatIsRecorded:
         ask_turn_steers = list(run.state['steers'])
         run.turn('ba', 'request-2', kind='reply')
         assert run.rr.user_tasks[run.key].current_action == 4
-        assert run.L.ledger_user_answered(run.key, 1, 0) is True
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
         seed = next(s for s in run.state['steers'][len(ask_turn_steers):]
                     if s.startswith(f'{run.rr._REUSE_ACTION_MESSAGE_PREFIX}1:'))
         assert run.rr._REUSE_REPLY_PREFACE in seed
@@ -566,7 +570,7 @@ class TestAQuestionWrittenInThePromptedFormatIsRecorded:
         assert run.L.ledger_open_ask(run.key, 1, 0) is None
         run.turn('what is the weather like', 'request-2')
         assert not _task(run, 1).context.get(run.L.USER_INPUT_EVIDENCE_KEY)
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
 
 
 class TestAHeldStepResumesFirstAndIsNeverRedispatchedInTheBackground:
@@ -612,7 +616,7 @@ class TestAHeldStepResumesFirstAndIsNeverRedispatchedInTheBackground:
         assert run.state['dispatched'] == dispatched
         assert run.state['sends'] == sends
         assert _task(run, 1).status == TaskStatus.BLOCKED
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
 
     def test_the_cold_path_holds_a_held_step_too(self, speech):
         """Item 3: create_agents_for_user started action 1 before the second
@@ -630,7 +634,7 @@ class TestAHeldStepResumesFirstAndIsNeverRedispatchedInTheBackground:
         assert _task(run, 1).status == TaskStatus.BLOCKED
         run.cold_turn('ba', 'request-2', kind='reply')
         assert run.rr.user_tasks[run.key].current_action == 4
-        assert run.L.ledger_user_answered(run.key, 1, 0) is True
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
         assert run.state['sends'] == [ASK_LINE]
 
     def test_the_waiting_reply_is_neither_work_nor_a_strike_for_a_dispatcher(self, monkeypatch):
@@ -702,7 +706,7 @@ class TestAClaimedSendIsNotAnAsk:
             run.turn('what message?', 'request-2', kind='reply')
         assert run.state['sends'] == []
         assert _task(run, 1).status not in (TaskStatus.COMPLETED, TaskStatus.TERMINATED)
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
         assert run.rr.user_tasks[run.key].current_action == 1
         assert 1 not in [c.args[1] for c in promote.call_args_list]
         # The step gave up, so the ask it carried is abandoned and no later
@@ -724,7 +728,7 @@ class TestAClaimedSendIsNotAnAsk:
         run.turn('what message?', 'request-2', kind='reply')
         assert run.state['sends'] == []
         assert _task(run, 1).status == TaskStatus.BLOCKED
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
         assert run.rr.user_tasks[run.key].current_action == 1
 
 
@@ -800,7 +804,7 @@ class TestAReplyJudgedInsufficientKeepsTheOneAsk:
         # ask stays open for the next one (the ask closes with the answer's
         # record, in one sealed save).
         assert asks[0]['answered'] is False
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
         run.turn('ball', 'request-3', kind='reply')
         assert run.rr.user_tasks[run.key].current_action == 4
         assert run.state['sends'] == [ASK_LINE, again]
