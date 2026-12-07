@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from core.node_bin import find_node, find_npm
-from core.platform_paths import free_bytes
+from core.platform_paths import default_models_root, free_bytes
 from core.subprocess_safe import run_bounded
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ class NpmSetupFailed(RuntimeError):
     """An npm project could not be set up; the message says why in words a
     person can be told (Node.js missing, npm install failed, timed out)."""
 
-DEFAULT_BASE_DIR = Path.home() / '.hevolve' / 'models'
+DEFAULT_BASE_DIR = Path(default_models_root())
 
 # Back-compat alias.  Import-time constant, so it does NOT see a
 # HEVOLVE_MODEL_DIR set after this module is imported — call
@@ -79,14 +79,45 @@ def get_base_dir() -> Path:
     return Path(os.path.expanduser(raw))
 
 
+def earlier_base_dirs() -> List[Path]:
+    """The roots models lived in before the person chose the current one, in
+    the order they are looked in: ``HEVOLVE_MODEL_DIR_EARLIER``, a list joined
+    with os.pathsep, which the app sets beside HEVOLVE_MODEL_DIR when it moves
+    the models folder (Nunba desktop/models_location.py).  Unset, nothing is
+    looked for anywhere but the current root, so a run that only points
+    HEVOLVE_MODEL_DIR somewhere (a test, an operator) never reads another."""
+    from core.platform_paths import _off_the_real_root_under_test
+    raw = os.environ.get('HEVOLVE_MODEL_DIR_EARLIER', '')
+    # A test process that inherited the app's variable (a pytest an agent runs
+    # from inside Nunba) is kept off the person's real models folder: the one
+    # under-test guard swaps the real root for a scratch one (review rv_149 M6).
+    return [Path(_off_the_real_root_under_test(
+                os.path.expanduser(p.strip()), default_models_root(), 'earlier_models'))
+            for p in raw.split(os.pathsep) if p.strip()]
+
+
+def _holds_a_file(tool_dir: Path) -> bool:
+    """Whether a tool's directory holds at least one real file (is_downloaded
+    says why an empty directory, or one with only an empty output/, is not a
+    download).  any() stops at the first file, so a 6 GB tree is not walked."""
+    if not tool_dir.exists():
+        return False
+    return any(p.is_file() for p in tool_dir.rglob("*"))
+
+
 class ModelStorageManager:
     """Centralized model storage with manifest tracking."""
 
     def __init__(self, base_dir: Path = None):
-        # Resolved per-instance (not at import) so a HEVOLVE_MODEL_DIR set
-        # by the launching process is honoured by default construction.
-        self.base_dir = Path(base_dir) if base_dir else get_base_dir()
-        self.manifest_file = self.base_dir / 'manifest.json'
+        # A base_dir the caller names is kept as named.  Without one the root
+        # is get_base_dir()'s answer at the moment it is read (the base_dir
+        # property), not at construction: the module singleton below is built
+        # at IMPORT, and the app sets HEVOLVE_MODEL_DIR from the person's
+        # chosen model folder at start (Nunba desktop/models_location.py), so
+        # an import that ran first must not pin the home drive (#149, owner
+        # 2026-12-05: "fix em all so that nothing is a constraint coz of
+        # storage").
+        self._named_base_dir = Path(base_dir) if base_dir else None
         # The directory is created LAZILY, on the first write
         # (_write_manifest, and the per-tool writers that already mkdir with
         # parents=True), never here.  This constructor runs at IMPORT through
@@ -98,6 +129,20 @@ class ModelStorageManager:
         # person's models "disappear" and could re-download them onto C:.
 
     # ── Path helpers ──────────────────────────────────────────────
+
+    @property
+    def base_dir(self) -> Path:
+        """The models root: the one the caller named, else get_base_dir()'s."""
+        return self._named_base_dir or get_base_dir()
+
+    @base_dir.setter
+    def base_dir(self, value) -> None:
+        self._named_base_dir = Path(value) if value else None
+
+    @property
+    def manifest_file(self) -> Path:
+        """The ledger travels with the root it describes."""
+        return self.base_dir / 'manifest.json'
 
     def is_reachable(self) -> bool:
         """Can models be stored here at all -- as opposed to "none are here"?
@@ -123,28 +168,70 @@ class ModelStorageManager:
         return False
 
     def get_tool_dir(self, tool_name: str) -> Path:
-        """Return the storage directory for a given tool."""
-        return self.base_dir / tool_name
+        """Return the storage directory for a given tool.
+
+        A tool already set up under a root the models used to live in
+        (earlier_base_dirs: the folders the app names when the person moved
+        their models folder) stays there: it is found, run, updated and written
+        beside (its output/) where it is, never fetched again (#149: ACE-Step
+        and the face engine took ~16 min each to set up).  The earlier roots
+        are asked FIRST, so a file a writer puts under the current root for
+        such a tool can never turn the answer to an empty folder (review rv_149
+        C1).  Every tool not already there goes to the current root.  A caller
+        that names its own base_dir gets exactly that folder.  An unplugged
+        chosen drive still reads as "not here" (is_reachable): a tool that was
+        never under an earlier root is not fetched onto one.
+        """
+        return self._tool_root(tool_name) / tool_name
+
+    def _tool_root(self, tool_name: str) -> Path:
+        """The models root a tool lives under (get_tool_dir's rule): the first
+        earlier root that already holds it, else the current root.  A name with
+        folders in it ('gguf/<repo>') still answers a root, never a folder in one."""
+        base = self.base_dir
+        if self._named_base_dir is None:
+            for root in earlier_base_dirs():
+                if root != base and _holds_a_file(root / tool_name):
+                    return root
+        return base
+
+    def _manifest_file_for(self, tool_name: str) -> Path:
+        """The ledger a tool's receipt is kept in: the manifest of the root the
+        tool lives in (_tool_root), so a tool set up before the models folder
+        moved keeps its receipt (review rv_149 M5, R2-B2)."""
+        return self._tool_root(tool_name) / 'manifest.json'
 
     # ── Manifest I/O ─────────────────────────────────────────────
 
-    def _read_manifest(self) -> Dict:
-        if self.manifest_file.exists():
+    def _read_manifest(self, manifest_file: Optional[Path] = None) -> Dict:
+        manifest_file = manifest_file or self.manifest_file
+        if manifest_file.exists():
             try:
-                return json.loads(self.manifest_file.read_text())
+                return json.loads(manifest_file.read_text())
             except (json.JSONDecodeError, OSError):
                 logger.warning("Corrupt manifest.json — resetting")
         return {"tools": {}}
 
-    def _write_manifest(self, data: Dict) -> None:
-        # The one writer that goes straight into base_dir, so it makes the
+    def _write_manifest(self, data: Dict, manifest_file: Optional[Path] = None) -> None:
+        # The one writer that goes straight into a root, so it makes the
         # directory; an unreachable one raises here, honestly (see __init__).
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        self.manifest_file.write_text(json.dumps(data, indent=2))
+        manifest_file = manifest_file or self.manifest_file
+        manifest_file.parent.mkdir(parents=True, exist_ok=True)
+        manifest_file.write_text(json.dumps(data, indent=2))
 
     def get_manifest(self) -> Dict:
-        """Return the full manifest."""
-        return self._read_manifest()
+        """Return the full manifest: the current root's, with the receipts of
+        the tools that still live under an earlier root (get_tool_dir) beside
+        it, so a reader asking for a tool's receipt finds it wherever it is."""
+        manifest = self._read_manifest()
+        if self._named_base_dir is None:
+            tools = manifest.setdefault("tools", {})
+            for root in earlier_base_dirs():
+                earlier = self._read_manifest(root / 'manifest.json').get("tools", {})
+                for name, row in earlier.items():
+                    if name not in tools and self._tool_root(name) == root:
+                        tools[name] = row
+        return manifest
 
     # ── Download state ───────────────────────────────────────────
 
@@ -171,10 +258,7 @@ class ModelStorageManager:
         any() short-circuits on the first hit, so this does not walk a 6 GB
         tree.
         """
-        tool_dir = self.get_tool_dir(tool_name)
-        if not tool_dir.exists():
-            return False
-        return any(p.is_file() for p in tool_dir.rglob("*"))
+        return _holds_a_file(self.get_tool_dir(tool_name))
 
     def mark_downloaded(self, tool_name: str, source_url: str,
                         size_bytes: int = 0, patterns=None) -> None:
@@ -189,7 +273,8 @@ class ModelStorageManager:
         instrument check that pulled 4 config files (2,194 bytes) left a
         row that made the real download a no-op.
         """
-        manifest = self._read_manifest()
+        ledger = self._manifest_file_for(tool_name)
+        manifest = self._read_manifest(ledger)
         manifest.setdefault("tools", {})[tool_name] = {
             "source_url": source_url,
             "size_bytes": size_bytes,
@@ -197,7 +282,7 @@ class ModelStorageManager:
             "path": str(self.get_tool_dir(tool_name)),
             "patterns": sorted(patterns) if patterns else None,
         }
-        self._write_manifest(manifest)
+        self._write_manifest(manifest, ledger)
         logger.info(f"Marked {tool_name} as downloaded ({size_bytes / 1e9:.2f} GB)")
 
     # ── Size tracking ────────────────────────────────────────────
@@ -302,7 +387,7 @@ class ModelStorageManager:
         is_downloaded exists for) also re-runs, which is a metadata call
         and no re-transfer.
         """
-        row = self._read_manifest().get("tools", {}).get(tool_name)
+        row = self._read_manifest(self._manifest_file_for(tool_name)).get("tools", {}).get(tool_name)
         if not row:
             return False
         # A receipt covers only the pattern set it was taken under.  A
@@ -424,7 +509,7 @@ class ModelStorageManager:
         and ``node_modules`` exists (or the project names no dependency, for
         which npm makes none).  A partly finished setup leaves no receipt
         (mark_downloaded is its last step)."""
-        row = self._read_manifest().get("tools", {}).get(tool_name)
+        row = self._read_manifest(self._manifest_file_for(tool_name)).get("tools", {}).get(tool_name)
         if not row or not os.path.isdir(project_dir):
             return False
         if row.get("source_url") != 'npm:' + self.npm_project_fingerprint(project_dir):
@@ -644,13 +729,16 @@ class ModelStorageManager:
 
     def remove_tool(self, tool_name: str) -> bool:
         """Remove a tool's models and manifest entry."""
+        # The ledger is the one of the root the tool lives in, asked while the
+        # tool is still there to answer it (review rv_149 R2-B3).
+        ledger = self._manifest_file_for(tool_name)
         tool_dir = self.get_tool_dir(tool_name)
         if tool_dir.exists():
             shutil.rmtree(tool_dir, ignore_errors=True)
 
-        manifest = self._read_manifest()
+        manifest = self._read_manifest(ledger)
         manifest.get("tools", {}).pop(tool_name, None)
-        self._write_manifest(manifest)
+        self._write_manifest(manifest, ledger)
 
         logger.info(f"Removed {tool_name} from model storage")
         return True

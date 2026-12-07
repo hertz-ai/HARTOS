@@ -319,7 +319,10 @@ class TestRegistryToolFunctionHonoursSandbox:
     def test_generated_tool_executor_enforces_url_gate(self):
         """The callable autogen actually invokes (create_tool_function's
         closure) must route through execute_tool, so the sandbox gate holds for
-        a disallowed server and no request goes out. Result is JSON-serialised."""
+        a disallowed server and no request goes out.  The refused call raises
+        ToolRefused naming why (D2: the executor's one catch answers the
+        model); it used to return {"success": false}."""
+        from core.tool_refusal import ToolRefused
         registry = MCPToolRegistry()
         conn = _connected_connector(url="http://evil.example.com")
         registry.servers["srv"] = conn
@@ -329,10 +332,9 @@ class TestRegistryToolFunctionHonoursSandbox:
         assert func is not None
 
         post = mock.Mock()
-        with mock.patch.object(mcp_integration, "pooled_post", post):
-            raw = func(q="hello")
+        with mock.patch.object(mcp_integration, "pooled_post", post), \
+                pytest.raises(ToolRefused) as refused:
+            func(q="hello")
 
         post.assert_not_called()
-        payload = json.loads(raw)  # tool_executor json.dumps the result
-        assert payload["success"] is False
-        assert "not allowed" in payload["error"].lower()
+        assert "not allowed" in refused.value.problem.lower()

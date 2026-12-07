@@ -69,9 +69,9 @@ class _RecordingHelperFun:
 def _ctx(user_id, recent_file_id=None, helper_fun=None):
     """Real factory input.  log_tool_execution is left out deliberately.
 
-    Without the decorator an exception propagates instead of being turned
-    into the "Tool execution failed: {...}" envelope, so a defect shows up
-    as the actual error rather than a string the assertion has to sniff.
+    An exception propagates (with the decorator too since design d2: the
+    executor's one catch answers it), so a defect shows up as the actual
+    error rather than a string the assertion has to sniff.
     """
     return {
         'user_id': user_id,

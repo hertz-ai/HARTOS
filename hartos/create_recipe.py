@@ -65,20 +65,22 @@ import re
 import json
 from flask import current_app
 try:
-    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, apply_autogen_fix_on_startup, load_vlm_agent_files, PROMPTS_DIR, _is_terminate_msg, history_limiter, token_limiter, give_judge_view
+    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, load_vlm_agent_files, PROMPTS_DIR, _is_terminate_msg, give_judge_view
 except Exception:
-    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, apply_autogen_fix_on_startup, load_vlm_agent_files, _is_terminate_msg, history_limiter, token_limiter, give_judge_view
+    from hartos.helper import topological_sort, fix_json, retrieve_json, fix_actions, Action, ToolMessageHandler, strip_json_values, load_vlm_agent_files, _is_terminate_msg, give_judge_view
     PROMPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'prompts'))
 os.makedirs(PROMPTS_DIR, exist_ok=True)
 from hartos import helper as helper_fun
+from core.llm_outbound_logger import ContextFit
 from concurrent.futures import ThreadPoolExecutor
 # transform_messages is an autogen.agentchat.contrib.capabilities submodule —
 # importing it eagerly pulls the SAME heavy chain as autogen (llmlingua ->
 # torch via text_compressors).  It is used only inside the agent-building
 # functions, so proxy it lazily too (same rationale + test as the `autogen`
-# proxy above).  The history/token limiters come from hartos.helper, never
-# from autogen's transforms module: autogen's drop the newest message when
-# the window opens on a tool result (see helper.history_limiter).
+# proxy above).  The history/token limiters come from
+# core.llm_outbound_logger ContextFit.seat_window, never from autogen's
+# transforms module: autogen's drop the newest message when the window opens
+# on a tool result (see ContextFit.seat_window).
 transform_messages = lazy_module(
     "autogen.agentchat.contrib.capabilities.transform_messages")
 from json_repair import repair_json
@@ -325,7 +327,6 @@ from hartos.lifecycle_hooks import (
     debug_lifecycle_status,
     ActionState,
     get_action_state, safe_set_state, force_state_through_valid_path, is_terminal_state,
-    autonomy_needs_user,
     lifecycle_hook_track_status_verification_request,
     lifecycle_hook_track_fallback_request,
     lifecycle_hook_track_recipe_request,
@@ -334,8 +335,8 @@ from hartos.lifecycle_hooks import (
     lifecycle_hook_track_recipe_completion,
     lifecycle_hook_check_all_actions_terminated, StateTransitionError, lifecycle_hook_validate_final_agent_creation,
     mark_action_waiting_for_user, resume_blocked_action, resume_from_user_input,
-    ledger_holds_no_block, ledger_user_answered, record_user_answer,
-    reply_closes_open_question, step_open_question,
+    ledger_holds_no_block, record_user_answer,
+    reply_closes_open_question, step_open_ask,
     person_waits_on, ledger_open_ask,
     record_ask_delivered,         # B2b: a goal step's question, asked via its card
     escalation_answer_for,        # B2b: the answer on that card, for the step
@@ -496,6 +497,7 @@ tool_logger.propagate = False  # Prevent double logging
 # ctx['log_tool_execution'] sourced from THIS module's namespace, so the
 # re-import here preserves their wiring with zero behavior change.
 from core.tool_logging import log_tool_execution  # noqa: E402  (after logger config)
+from core.tool_refusal import ToolRefused  # noqa: E402  (a tool's refusal, D2)
 
 
 from core.session_cache import TTLCache  # early import — needed before first TTLCache usage below
@@ -1234,13 +1236,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     user_prompt = f'{user_id}_{prompt_id}'
     individual_json[user_prompt] = None
 
-    try:
-        tool_logger.info("[INIT] Trying to initialise...")
-
-        apply_autogen_fix_on_startup()
-    except Exception:
-        tool_logger.info("[INFO] Autogen JSON enhancement ready - will be applied when Flask starts")
-
     # Initialize SimpleMem for this session (from gpt4.1)
     simplemem_store = None
     if HAS_SIMPLEMEM:
@@ -1341,8 +1336,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     try:
         from core.resonance_profile import get_or_create_profile
         _resonance_profile = get_or_create_profile(str(user_id))
-    except ImportError:
-        pass
     except Exception as e:
         tool_logger.debug(f"Resonance profile loading skipped: {e}")
 
@@ -1367,19 +1360,13 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     # step 2 asking her questions (owner 2026-11-04: "approved plan shd run
     # autonomously").
     #
-    # A freed run gets the assistant's AUTONOMOUS prompt, the verifier
-    # without the HARD RULE and the gate that hands a pending step back to
-    # the agent.  A daemon run is freed too (owner 2026-11-05, "Retry first,
-    # then ask"): its step that needs a person is retried, then handed to the
-    # owner through _ask_for_help with the attempts as its reason.  Where an
-    # ask goes is still is_current_request_autonomous's call.
-    _autonomous_run = bool(autonomous)
-    if not _autonomous_run:
-        try:
-            from integrations.agent_engine.dispatch import is_current_request_autonomous
-            _autonomous_run = is_current_request_autonomous()
-        except Exception:
-            _autonomous_run = False
+    # A freed run gets the assistant's AUTONOMOUS prompt (REUSE's nudge: it
+    # asks the person only for what only they can tell).  A daemon run is
+    # freed too (owner 2026-11-05, "Retry first, then ask"): its step that
+    # needs a person is retried, then handed to the owner through
+    # _ask_for_help with the attempts as its reason.  Where an ask goes is
+    # still is_current_request_autonomous's call.
+    _autonomous_run = bool(autonomous) or not _a_persons_turn()
     assistant = instantiate_assistant_agent(
         list_of_persona, user_prompt, personality=_agent_personality,
         resonance_profile=_resonance_profile, autonomous=_autonomous_run)
@@ -1398,7 +1385,7 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
             tool_logger.warning(f"Could not apply Agent Lightning: {e}. Continuing with standard agent.")
 
     helper = instantiate_helper_agent()
-    verify = instantiate_status_verifier_agent(user_prompt, autonomous=_autonomous_run)
+    verify = instantiate_status_verifier_agent(user_prompt)
     executor = instantiate_executor_agent()
 
     chat_instructor = autogen.UserProxyAgent(
@@ -1420,8 +1407,8 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
 
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0, turn_window=True),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0,
+                                    turn_window=True, config_list=lambda: get_llm_config()['config_list']),
             ToolMessageHandler(user_tasks=user_tasks, user_prompt=user_prompt),
         ]
     )
@@ -1632,17 +1619,19 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
             # Never dispatch destructive commands or control user's computer without consent
             from integrations.vlm.safety import (
                 destructive_computer_operation, computer_control_block)
-            from core.constants import TOOL_FAILURE_RESULTS
+            from integrations.vlm.response_view import refused_before_start
 
+            # A refused run raises (D2): the executor's one catch answers the
+            # model, and core.constants.tool_reply_failed reads it as failed.
             _op_refusal = destructive_computer_operation(instructions)
             if _op_refusal:
                 tool_logger.warning(f"Computer operation refused: {_op_refusal}")
-                return f"{TOOL_FAILURE_RESULTS[0]}\n{_op_refusal}"
+                raise refused_before_start('destructive_operation', _op_refusal)
 
             _consent_refusal = computer_control_block(prompt_id)
             if _consent_refusal:
                 tool_logger.warning(f"Computer control consent refused: {_consent_refusal}")
-                return f"{TOOL_FAILURE_RESULTS[0]}\n{_consent_refusal}"
+                raise refused_before_start('consent_required', _consent_refusal)
 
             user_prompt = f'{user_id}_{prompt_id}'
             role_number = get_current_flow(user_prompt)
@@ -1849,17 +1838,17 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
 
                     vlm_context = "\n\n".join(vlm_context_parts)
 
-                # Honest failure: if the action was refused or incomplete due to safety/consent,
-                # return TOOL_FAILURE_RESULTS so downstream verifier does not confuse it with success.
+                # Honest failure: an action refused or left incomplete
+                # (safety, consent, a pause, a timeout) raises, so the
+                # verifier and the banker read it as failed (D2).
                 if vlm_status in ('blocked', 'incomplete') or response.get('exit_reason') in ('consent_required', 'destructive_operation'):
-                    from core.constants import TOOL_FAILURE_RESULTS
                     from integrations.vlm import response_view as _rv_fail
                     # How it ended, what to do now (core.tool_refusal, owner
-                    # 11-09) and the steps the refusal names: the one layout
-                    # REUSE's command tool returns (response_view.failure_reply).
-                    return _rv_fail.failure_reply(
-                        TOOL_FAILURE_RESULTS[0], response,
-                        fallback=vlm_context or 'Computer action refused')
+                    # 11-09) and the steps the refusal names: the one refusal
+                    # REUSE's command tool raises too.
+                    _unfinished = _rv_fail.failure_refusal(response)
+                    if _unfinished is not None:
+                        raise _unfinished
 
                 # Create VLM agent file for future reuse if no matching recipe was found
                 if not matching_recipe and vlm_status == 'success':
@@ -2007,33 +1996,20 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
 
     Note: Received response in legacy format. Consider updating the {os_to_control} companion app."""
 
+        except ToolRefused:
+            # The tool's own refusal is its failed call, raised to the
+            # executor (D2) whole.
+            raise
         except Exception as e:
-            error_message = traceback.format_exc()
-            tool_logger.error(f"Error executing command:\n{error_message}")
-
-            # Provide specific error guidance
-            if 'Failed to capture screenshot' in str(e):
-                return f""" COMPANION APP REQUIRED
-
-    OS: {os_to_control}
-    Task: {instructions}
-
-    Nunba - Your Local HART Companion App is not running on your {os_to_control} device.
-
-    STEPS TO RESOLVE:
-    1. Open Nunba - Your Local HART Companion App
-    2. Ensure it's connected and running
-    3. Try the command again
-
-    Error: {str(e)}"""
-            else:
-                return f"""⚠️ SYSTEM ERROR
-
-    OS: {os_to_control}
-    Task: {instructions}
-    Error: {str(e)}
-
-    A system error occurred while communicating with the {os_to_control} agent. Please try again or contact support if the issue persists."""
+            # A screen that could not be captured raises the refusal
+            # response_view.failure_refusal gives for one, as REUSE's does.
+            # Any other error is the executor's one catch's
+            # (executor_refusal: masked, one record), never a reply here
+            # (review rv_c33e F2).
+            if 'Failed to capture screenshot' not in str(e):
+                raise
+            from integrations.vlm.response_view import failure_refusal
+            raise failure_refusal({'message': str(e)}) from e
 
 
 
@@ -2959,8 +2935,10 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                     # result: a pending or error verdict goes to the
                     # completion owner as completed, never to PENDING/ERROR
                     # below (live 2026-11-20, 09bbc67a action 13, create_ad).
-                    # A completed verdict on a send step whose question is
-                    # still out waits for the person (live 2026-11-26,
+                    # A completed verdict on a step whose ask to its person
+                    # is still open is pending, whatever tools its words
+                    # name: the step waits for the answer (owner
+                    # 2026-12-04; live 2026-11-26,
                     # 95568353503 flow 7 action 4, banked before the parent
                     # answered).
                     json_obj = verdict_the_tool_settles(
@@ -2971,104 +2949,70 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                         if json_obj['status'].lower() == 'error' and 'message' in json_obj:
                             safe_set_state(user_prompt, current_action_id, ActionState.ERROR, "verifier error")
                             return author
-                        elif (json_obj['status'].lower() in ('completed', 'success')
-                              and not _completed_verdict_still_waits(
-                                  user_prompt, current_action_id,
-                                  json_obj.get('can_perform_without_user_input'))):
+                        elif json_obj['status'].lower() in ('completed', 'success'):
                             # The main-loop lifecycle hook below is the only
                             # completion owner.  It validates the cited receipt,
                             # persists it, and advances the ledger; doing that
-                            # here used the verifier JSON itself as proof.  A
-                            # `completed` whose `no` still has the person to
-                            # hear from takes the gate below instead (#158,
-                            # _completed_verdict_still_waits).
+                            # here used the verifier JSON itself as proof.
                             return chat_instructor
-                        elif json_obj['status'].lower() in ('pending', 'completed', 'success'):
-                            # #158: `completed` + `can_perform_without_user_input:
-                            # no` on a step the person has not answered yet
-                            # takes this gate like `pending` + `no` does.  By
-                            # the verifier's prompt the `no` describes the
-                            # action (it asks the person to choose, confirm or
-                            # approve); _completed_verdict_still_waits decides
-                            # whether the person has answered.  Live 2026-10-30
-                            # on the installed desktop the StatusVerifier
-                            # answered exactly that for send_message_to_user
-                            # steps whose text asked the child to reply (agent
+                        elif json_obj['status'].lower() == 'pending':
+                            # USER-INPUT GATE (owner 2026-12-04: "with the flag
+                            # gone the framework shd use !(can this action be
+                            # completed autonomously)"): a pending step whose
+                            # ask to its person is still open waits for the
+                            # answer on the person's own turn.  The sticky flag
+                            # on user_tasks lets the OUTER while loop in
+                            # create_recipe_pipeline see "this action is
+                            # blocked on the user" and return control to the
+                            # user.  Without it the OUTER loop's pending-retry
+                            # path re-ran a step that had asked: live
+                            # 2026-11-29 an English Coach re-sent its question
+                            # five times in one turn, and the 2026-05-08
+                            # langchain.log (Action 3 / Confirm sitemap) looped
+                            # 8 iterations before the verifier hallucinated the
+                            # user's confirmation.  Live 2026-10-30 (#158) the
+                            # verifier closed send_message_to_user steps whose
+                            # text asked the child to reply (agent
                             # 1793365817449 actions 3 and 4 at 18:44:09 and
-                            # 18:44:40, "assumption of response"; agent
-                            # 1793371954882 action 1 at 20:23:18); the branch
-                            # above returned before this gate read the flag,
-                            # the step closed with no reply, the model wrote the
-                            # child's answer itself and four agents banked
-                            # flows holding invented exchanges.
-                            # USER-INPUT GATE (code-level enforcement of the
-                            # prompt-level rule above):  if the verifier
-                            # explicitly returned `can_perform_without_user_input:
-                            # no` for this action, set a sticky flag on
-                            # user_tasks so the OUTER while loop in
-                            # create_recipe_pipeline can see "this action is
-                            # blocked on the user" and break out, returning
-                            # control to the user.  Without this flag, the
-                            # OUTER loop's pending-retry path (3 attempts)
-                            # gives the StatusVerifier multiple chances to
-                            # flip the gate to "yes" via prompt drift —
-                            # exactly the autonomous-bypass bug seen in the
-                            # 2026-05-08 langchain.log (Action 3 / Confirm
-                            # sitemap looped 8 iterations before
-                            # hallucinating user confirmation).
+                            # 18:44:40; agent 1793371954882 action 1 at
+                            # 20:23:18), the model wrote the child's answer
+                            # itself and four agents banked flows holding
+                            # invented exchanges; such a send asked, so its
+                            # verdict reads pending here now
+                            # (verdict_the_tool_settles).  A step that asked
+                            # nothing goes back to its agent (owner
+                            # 2026-11-04), and a daemon turn retries first
+                            # (owner 2026-11-05); the attempts bound then ends
+                            # in _ask_for_help.
                             _needs_user_input = False
-                            _gate_kind = USER_INPUT_GATE_HUMAN_REQUIRED
                             try:
-                                _gate_value = (json_obj.get('can_perform_without_user_input') or '').strip().lower()
-                                _verdict_status = json_obj['status'].lower()
-                                # `safe_set_state(..., PENDING)` above is REFUSED on a
-                                # terminal action, so the verdict can arrive for an
-                                # action that is already over.  Flagging that one asks
-                                # the user a question no answer can resolve — see
-                                # _should_block_on_user_input for the 20-minute live
-                                # stall this closes.  A run its creator freed keeps a
-                                # pending step with the agent (owner 2026-11-04).
-                                if _should_block_on_user_input(
-                                        user_prompt, current_action_id, _gate_value,
-                                        status=_verdict_status,
-                                        autonomous=_autonomous_run):
-                                    _needs_user_input = True
-                                    # A `completed` + `no` step has already asked
-                                    # (its send went out); the loop's own line
-                                    # must say it waits, not that the step "isn't
-                                    # coming together" (G8).  Resume treats both
-                                    # kinds as the person's gate.
-                                    _gate_kind = (
-                                        USER_INPUT_GATE_AWAITING_REPLY
-                                        if json_obj['status'].lower() != 'pending'
-                                        else USER_INPUT_GATE_HUMAN_REQUIRED)
-                                    current_app.logger.info(
-                                        f"[USER-INPUT-GATE] Action {current_action_id} flagged "
-                                        f"as blocked on user input "
-                                        f"(can_perform_without_user_input={_gate_value!r}); "
-                                        f"OUTER loop will break and return control to user."
-                                    )
-                                elif autonomy_needs_user(_gate_value):
-                                    current_app.logger.info(
-                                        f"[USER-INPUT-GATE] NOT flagging action {current_action_id}: "
-                                        f"verdict said {_gate_value!r} on {_verdict_status!r}, "
-                                        f"action is "
-                                        f"{get_action_state(user_prompt, current_action_id).value}, "
-                                        f"freed run {_autonomous_run} (a finished action cannot "
-                                        f"wait for the person; a freed run's pending step goes "
-                                        f"back to the agent)"
-                                    )
+                                # `safe_set_state(..., PENDING)` below is REFUSED
+                                # on a terminal action, so the verdict can arrive
+                                # for an action that is already over; flagging
+                                # one asks a question no answer can resolve (see
+                                # _should_block_on_user_input, the 20-minute live
+                                # stall).
+                                _needs_user_input = _should_block_on_user_input(
+                                    user_prompt, current_action_id)
                             except Exception as _gate_err:
                                 current_app.logger.debug(
                                     f"[USER-INPUT-GATE] flag set failed (non-blocking): {_gate_err}"
                                 )
                             if _needs_user_input:
+                                current_app.logger.info(
+                                    f"[USER-INPUT-GATE] Action {current_action_id} flagged "
+                                    f"as blocked on user input (its ask to the person is "
+                                    f"still open); OUTER loop will break and return "
+                                    f"control to user."
+                                )
                                 # The one hold for the person: the gate flag
                                 # and the wait in both lifecycle authorities.
+                                # The step has asked already, so the loop's own
+                                # line says it waits for the reply (G8).
                                 _hold_for_the_person(
                                     user_prompt, current_action_id,
                                     json_obj.get('message') or 'Waiting for user input',
-                                    kind=_gate_kind)
+                                    kind=USER_INPUT_GATE_AWAITING_REPLY)
                                 # END the chat round here, the way the loop-break
                                 # (#485) and the TERMINATE guard do: autogen's
                                 # run_chat breaks on a None speaker, and the OUTER
@@ -3083,13 +3027,6 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                                     f"[USER-INPUT-GATE] ending the chat round: action "
                                     f"{current_action_id} is waiting for the user")
                                 return None
-                            if json_obj['status'].lower() != 'pending':
-                                # #158: `completed` + `no` on an action the gate
-                                # refused to block (already terminal, see
-                                # _should_block_on_user_input): nothing is left
-                                # to ask about, so the completion owner takes it
-                                # exactly as before.
-                                return chat_instructor
                             safe_set_state(user_prompt, current_action_id, ActionState.PENDING, "verifier pending")
                             return assistant
                         elif json_obj['status'].lower() == 'requires_breakdown':
@@ -3417,8 +3354,7 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
     all_agents.extend(custom_agents)
     select_speaker_transforms = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0),
             ToolMessageHandler(user_tasks=user_tasks, user_prompt=user_prompt),
         ]
     )
@@ -3621,17 +3557,7 @@ def instantiate_executor_agent():
     return executor
 
 
-#: f31aff772 (2026-05-08): a verifier "no" sticks until the person replies.
-#: Written for an interactive build whose verifier flipped to "yes" and faked
-#: "Sitemap structure confirmed".  Not given to a run its creator freed (owner
-#: 2026-11-04, "the verifier used to flip to "yes" on its own so that it can
-#: progress autonomously when the creator has given it freedom"); there a step
-#: that asked the person still waits through _completed_verdict_still_waits.
-_USER_INPUT_HARD_RULE = """        USER-INPUT GATE (HARD RULE): If a previous turn for THIS action returned `can_perform_without_user_input: "no"` (explicitly marked as requiring user input — e.g. "Confirm sitemap with user", "Choose payment method", "Approve plan"), you MUST NOT flip it to `"yes"` and you MUST NOT mark `"status": "completed"` until the user has actually replied. The autonomous-mode preference for "completed" does NOT override an explicit user-input requirement. For these actions, return `"status": "pending"` and keep `can_perform_without_user_input: "no"` until a fresh user message arrives in the conversation. Hallucinating a user confirmation ("user confirmed the structure", "sitemap approved") when the user hasn't actually replied is a contract violation — the user's reply must be visibly present in the message history.
-"""
-
-
-def instantiate_status_verifier_agent(user_prompt, autonomous=False):
+def instantiate_status_verifier_agent(user_prompt):
     # This agent AUTHORS every recipe.  state_transition pins recipe-creation
     # requests to it deterministically (is_recipe_creation_request -> return
     # verify), and the authoring prompt orders it verbatim to "put the EXACT
@@ -3669,11 +3595,11 @@ def instantiate_status_verifier_agent(user_prompt, autonomous=False):
         code_execution_config=False,
         system_message=""""You are a Status Verification Agent in a multi-agent system.
         AUTONOMOUS MODE: Use sensible defaults for ordinary preferences, but never treat a plan, a claimed click, a simulated attempt, or a model statement as completion. Mark an action "completed" only when a matching tool receipt or a user-visible result is already present in this conversation. If it is not, return "pending" and state the missing evidence or user input.
-""" + ('' if autonomous else _USER_INPUT_HARD_RULE) + """        Role: Track, validate and verify the status of actions performed by other agents. Respond strictly in JSON:
+        Role: Track, validate and verify the status of actions performed by other agents. Respond strictly in JSON:
         Response formats:
-            1. Action Completed: {"status": "completed","action": "current action","action_id": 1/2/3...,"message": "message here","evidence": {"message_index": 0,"kind": "tool_receipt|user_visible_result"},"can_perform_without_user_input":"yes by default. Only no when absolutely impossible (e.g. payment auth, physical access) OR when the action verbatim asks the user to choose/confirm/approve","persona_name":"persona name","fallback_action": "Context-aware retry strategy. NEVER leave empty."}
+            1. Action Completed: {"status": "completed","action": "current action","action_id": 1/2/3...,"message": "message here","evidence": {"message_index": 0,"kind": "tool_receipt|user_visible_result"},"persona_name":"persona name","fallback_action": "Context-aware retry strategy. NEVER leave empty."}
             2. Action Error: {"status": "error","action": "current action","action_id": 1/2/3...,"message": "error details"}
-            3. Action Pending: {"status": "pending","action": "current action","action_id": 1/2/3...,"message": "what steps are pending","can_perform_without_user_input":"yes/no — must match the prior turn's value if action verbatim asks for user input"}
+            3. Action Pending: {"status": "pending","action": "current action","action_id": 1/2/3...,"message": "what steps are pending"}
             4. Requires Breakdown: {"status": "requires_breakdown","action": "current action","action_id": 1/2/3...,"reason": "why","subtasks": [{"subtask_id": "1.1","description": "subtask desc","depends_on": [],"can_perform_autonomously": true}]}
         Error Detection Rules:
             - HTTP 403/404/500/401, connection timeouts, permission denied = report "error" (not "pending")
@@ -3745,6 +3671,11 @@ def instantiate_helper_agent():
 
 def instantiate_assistant_agent(list_of_persona, user_prompt, personality=None, resonance_profile=None, autonomous=False):
     from core.agent_tools import main_leg_tool_menu, CREATE_ADVERTISED_TOOLS
+    # A freed run's line is REUSE's: it does the step with what it knows and
+    # asks the person only for what only they can tell (owner 2026-12-04: a
+    # step that cannot finish without the person asks, and waits).  Imported
+    # here, the same lazy import _run_time_group makes.
+    from hartos.reuse_recipe import _REUSE_AUTONOMY_NUDGE
     # create_scheduled_jobs is NOT registered on this leg -- see the note on
     # MAIN_LEG_CORE_TOOLS.  execute_windows_or_android_command is, via
     # register_dual(helper, assistant, ...) at :1670.
@@ -3819,7 +3750,7 @@ def instantiate_assistant_agent(list_of_persona, user_prompt, personality=None, 
         name="Assistant",
         llm_config=get_llm_config(),
         code_execution_config={"last_n_messages": 2, "work_dir": get_coding_workspace_dir(), "use_docker": False},
-        system_message=f"""{'AUTONOMOUS MODE: Do NOT ask the user questions. Use sensible defaults. Complete actions immediately without clarification.' if autonomous else 'INTERACTIVE MODE: You may ask the user clarifying questions to understand their vision before proceeding.'}
+        system_message=f"""{('AUTONOMOUS MODE: ' + _REUSE_AUTONOMY_NUDGE) if autonomous else 'INTERACTIVE MODE: You may ask the user clarifying questions to understand their vision before proceeding.'}
         Plain ASCII only in code and output — no emoji or non-ASCII characters.
 {_goal_block}
 
@@ -4086,8 +4017,8 @@ def create_time_agents(user_id, prompt_id,role,goal,actions):
 
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0, turn_window=True),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0,
+                                    turn_window=True, config_list=lambda: get_llm_config()['config_list']),
             ToolMessageHandler(user_tasks=user_tasks, user_prompt=user_prompt),
         ]
     )
@@ -4211,8 +4142,7 @@ def create_time_agents(user_id, prompt_id,role,goal,actions):
 
     select_speaker_transforms = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0),
             ToolMessageHandler(user_tasks=user_tasks, user_prompt=user_prompt),
         ]
     )
@@ -4725,35 +4655,35 @@ def _is_terminate(content):
     return _strip_memory_skeleton(content).upper().startswith('TERMINATE')
 
 
-def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
-                                status='pending', autonomous=False) -> bool:
-    """Should the StatusVerifier's `can_perform_without_user_input` block this action?
+def _should_block_on_user_input(user_prompt, action_id) -> bool:
+    """Should a pending verdict hold this action for its person?
 
-    A freed run (``autonomous``: every CREATE run chat() starts, and a daemon
-    goal, owner 2026-11-05 "Retry first, then ask") is not stopped by a
-    `pending` + `no`: the step goes back to the agent (whose freed prompt
-    tells it not to ask), and a step still unfinished at the attempts bound
-    goes to _ask_for_help, which asks the person and holds the step for her
-    answer, or on a daemon run hands it to the owner.
-    Owner 2026-11-04: "the verifier used to flip to "yes" on its own so that
-    it can progress autonomously when the creator has given it freedom".
-    Measured that day, Reel Studio (agent 342): this gate stopped step 2,
-    which asks the person nothing, at 12:50:36 and 13:00:43.  A `completed` +
-    `no` (the step has asked the person, _completed_verdict_still_waits) is
-    still the gate's on every run.
+    Owner 2026-12-04: "with the flag gone the framework shd use !(can this
+    action be completed autonomously)".  An action cannot be completed
+    autonomously while its ask to its person is still open
+    (lifecycle_hooks.step_open_ask: a send its own agent declared as asking,
+    with no answer yet, or a consent card still open); on the person's own
+    turn it then waits for the answer at its first pending.  The verifier's
+    old can_perform_without_user_input decides nothing.
 
-    The freedom is for a step that asked nothing.  A freed step whose
-    question is already out to the person (step_open_question) on her own
-    turn waits at its first `pending` + `no`, as it would at the attempts
-    bound anyway: handed back, the agent has nothing to do but ask again.
-    Live 2026-11-29 on build #16, an English Coach built on the person's
-    turn: action 3 sent the learner a sentence, the gate logged "NOT
-    flagging action 3 ... freed run True" at 20:50:07, and the learner got
-    "I'm here and ready when you are!" five more times in that turn; Budget
-    Buddy (#326) re-posted its asking step three times over 1191 s.  Owner
-    2026-11-29: creation enforces a step that cannot continue on its own,
-    and a real question keeps waiting.  A daemon turn has nobody to answer
-    (_a_persons_turn) and still retries first.
+    A step that asked nothing goes back to its agent, on every build.  Owner
+    2026-11-04: "the verifier used to flip to "yes" on its own so that it
+    can progress autonomously when the creator has given it freedom";
+    measured that day, Reel Studio (agent 342), the old gate stopped step 2,
+    which asks the person nothing, at 12:50:36 and 13:00:43.  A step still
+    unfinished at the attempts bound goes to _ask_for_help, which asks the
+    person and holds the step for her answer, or on a daemon run hands it to
+    the owner.  A daemon turn has nobody to answer (_a_persons_turn) and
+    retries first (owner 2026-11-05, "Retry first, then ask").
+
+    A step whose ask is open waits at once: handed back, the agent has
+    nothing to do but ask again.  Live 2026-11-29 on build #16, an English
+    Coach built on the person's turn: action 3 sent the learner a sentence,
+    the gate logged "NOT flagging action 3 ... freed run True" at 20:50:07,
+    and the learner got "I'm here and ready when you are!" five more times
+    in that turn; Budget Buddy (#326) re-posted its asking step three times
+    over 1191 s.  Owner 2026-11-29: creation enforces a step that cannot
+    continue on its own, and a real question keeps waiting.
 
     Only an action that still has work left can be waiting on the USER.  A
     TERMINAL action is over — nothing the user types can change its outcome — so
@@ -4786,18 +4716,16 @@ def _should_block_on_user_input(user_prompt, action_id, gate_value, *,
     state to read back as PENDING — would also stop blocking for ASSIGNED and
     IN_PROGRESS (ASSIGNED->PENDING is refused by the same table), changing a
     second behaviour on a hunch.  The gate's real job is untouched: a live action
-    whose verifier says 'no' still blocks, which is what stops the 2026-05-08
-    drift-to-'yes' that hallucinated a user confirmation.
+    whose ask is open still blocks, which is what stops the 2026-05-08 drift
+    that hallucinated a user confirmation.
 
     Terminality is asked of `lifecycle_hooks.is_terminal_state` rather than
     re-listed here — a fourth copy of that tuple is the drift this codebase keeps
     paying for.
     """
-    if not autonomy_needs_user(gate_value):
+    if not _a_persons_turn():
         return False
-    if (autonomous and status == 'pending'
-            and not (_a_persons_turn()
-                     and step_open_question(user_prompt, action_id) is not None)):
+    if step_open_ask(user_prompt, action_id) is None:
         return False
     try:
         if is_terminal_state(get_action_state(user_prompt, action_id)):
@@ -4813,56 +4741,16 @@ def _a_persons_turn() -> bool:
     """Whether the turn in flight is a person's (someone can answer the
     step's question): not a daemon or flywheel dispatch, by the one request
     discriminator (dispatch.is_current_request_autonomous).  An unreadable
-    request kind degrades to the person's side, the interactive one.  Read
-    by _should_block_on_user_input and _completed_verdict_still_waits."""
+    request kind degrades to the person's side, the interactive one, and
+    the log says why.  Read by _should_block_on_user_input and by
+    create_agents for the assistant's prompt."""
     try:
         from integrations.agent_engine.dispatch import is_current_request_autonomous
         return not is_current_request_autonomous()
     except Exception:
+        tool_logger.warning("Could not tell whose turn this is; treating it "
+                            "as a person's turn (interactive)", exc_info=True)
         return True
-
-
-def _completed_verdict_still_waits(user_prompt, action_id, gate_value):
-    """Does a `completed` verdict that says `no` still have the person to hear from?
-
-    The StatusVerifier's prompt (create_agents, Response formats) lets
-    `completed` carry `can_perform_without_user_input: no` when the action
-    verbatim asks the user to choose, confirm or approve: on a completed
-    verdict `no` describes the ACTION, not "still waiting".  Live 2026-10-30
-    on the installed desktop (hartos-f9's count), 16 of 54 completed verdicts
-    on send_message_to_user steps carried `no`: 8 had the reply already, 4
-    were plain sends, 4 were really waiting (agent 1793365817449 actions 3 and
-    4 at 18:44:09 and 18:44:40, "assumption of response"; agent 1793371954882
-    action 1 at 20:23:18).  Before 51c6f6c2d the handler returned on
-    `completed` before reading the flag, so those 4 closed with the child's
-    reply written by the model; 51c6f6c2d gated every `completed` + `no` and
-    asked without bound instead (the flag stays `no` after the reply: a replay
-    asked 7 times in 7 turns and the step never closed).
-
-    So the question is whether the person has answered THIS action in THIS
-    flow, and the ledger task records that (the create loop's resume writes
-    it, lifecycle_hooks.ledger_user_answered reads it): a `no` with no answer
-    yet asks once; a `no` whose task holds the answer closes, unless the step
-    put out a question after that answer (lifecycle_hooks.step_open_question):
-    its answer is still owed, and closing there gave the step up with the new
-    question never put to the person (review of c906283b6, must-fix 1: once
-    the reply to an unheld question was recorded, "umm" and a re-ask ended
-    GAVE_UP; the held gate's own re-ask ended the same way before it).  A
-    daemon turn has nobody to ask, so its `completed` closes as it did before
-    51c6f6c2d (a mislabelled `no` would otherwise park the goal: the parent
-    flow finished 3 of 3, the same flow under the gate paused at action 2 with
-    1 banked); holding such a step for the expert instead is PENDING the
-    owner's ruling,
-    asked 2026-10-30, not decided here.  The terminal case is
-    _should_block_on_user_input's, downstream."""
-    if not autonomy_needs_user(gate_value):
-        return False
-    if not _a_persons_turn():
-        return False
-    if not ledger_user_answered(user_prompt, action_id,
-                                get_current_flow(user_prompt)):
-        return True
-    return step_open_question(user_prompt, action_id) is not None
 
 
 def _needs_input_reply(action_id, action_text):
@@ -5531,14 +5419,13 @@ def _resume_prior_user_input_block(user_prompt, text, failure=False, card=None):
     if is_user:
         # ONE writer of the person's answer, for the durable resume and for
         # the release above alike (the ledger refused the block, so the resume
-        # wrote nothing; without this record the next `completed` + `no` asked
-        # the same question again).  Tagged with the flow: action_id restarts
-        # per flow and the flow boundary keeps the ledger (create_action_with_
-        # ledger's reuse branch; add_actions_to_ledger skips a task id it
-        # already holds), so flow 1's action_1 is flow 0's task.
-        # _completed_verdict_still_waits reads it through lifecycle_hooks.
-        # ledger_user_answered (the one reader).
-        # The same record closes the ask (same save).  An answer that could
+        # wrote nothing; without this record the step's question stays open,
+        # since lifecycle_hooks.step_open_question reads the record, and the
+        # next verdict holds it again).  Tagged with the flow: action_id
+        # restarts per flow and the flow boundary keeps the ledger
+        # (create_action_with_ledger's reuse branch; add_actions_to_ledger
+        # skips a task id it already holds), so flow 1's action_1 is flow 0's
+        # task.  The same record closes the ask (same save).  An answer that could
         # not be recorded durably clears nothing: the gate stays and the
         # answer is KEPT on the task and retried at the person's next turn
         # before their new words (_keep_unsaved_answer above); until it
@@ -6019,8 +5906,8 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                     f"OUTER loop at iteration #{while_loop_iterations}")
 
             # USER-INPUT GATE (code-level enforcement):  if state_transition
-            # has flagged this action as blocked on user input
-            # (`can_perform_without_user_input: no`), break the OUTER loop
+            # has flagged this action as blocked on user input (a pending
+            # step whose ask to the person is open), break the OUTER loop
             # immediately so control returns to the user.  Without this
             # break the OUTER loop would keep re-executing the action and
             # the StatusVerifier would eventually flip to `yes` via
@@ -7836,11 +7723,12 @@ def _bank_action_recipe_from_trace(user_prompt, prompt_id, flow, action_id,
             #  * a tool call, answered by a tool message whose tool_responses
             #    carry the call's id.  A reply that core.constants
             #    .tool_reply_failed reads as a failure means the call did not
-            #    do its work: the executor's "Error: ...", core.tool_logging's
-            #    error envelope, or one of TOOL_FAILURE_RESULTS -- which this
-            #    module's own execute_windows_or_android_command returns when
+            #    do its work: the executor's "Error: ..." -- which answers
+            #    this module's own execute_windows_or_android_command when
             #    it refuses (operator gate, computer-control consent, a VLM
-            #    loop that could not finish).  Banking those made a failed
+            #    loop that could not finish) -- or, in an older chat, one of
+            #    TOOL_FAILURE_RESULTS or core.tool_logging's former error
+            #    envelope.  Banking those made a failed
             #    save_data_in_memory the recipe, and (review of dd46b4da0) a
             #    desktop action refused for want of consent a step REUSE
             #    would replay.  The REUSE fabrication gate reads the same
@@ -8574,11 +8462,11 @@ def recipe(user_id, text, prompt_id, file_id, request_id, autonomous=False,
     """Run one CREATE turn of this agent's plan.  ``autonomous``: the caller
     runs the plan without stopping for the person at each step, so every
     flow's agents are built freed (create_agents): the assistant's AUTONOMOUS
-    prompt, the verifier without the HARD RULE, and the freed gate.  Every
-    caller in chat() passes it: Phase 2 (the plan the person approved, or
-    Phase 1's salvaged config, which she has not seen), the after-restart
-    branch, and the autonomous pipeline (the daemon's own plan).  A step
-    that needs her is still put to her at the attempts bound
+    prompt (REUSE's nudge).  Every caller in chat() passes it: Phase 2 (the
+    plan the person approved, or Phase 1's salvaged config, which she has
+    not seen), the after-restart branch, and the autonomous pipeline (the
+    daemon's own plan).  A step whose ask to her is open waits for her
+    answer; one that cannot finish is put to her at the attempts bound
     (_ask_for_help).  ``text_is_the_persons``: False when ``text`` is not
     what the person sent this turn (an unfinished agent's build resuming on
     its saved input on their turn); the text then answers no step."""

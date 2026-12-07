@@ -28,6 +28,10 @@ The name set now lives at core.agent_tools.MAIN_LEG_CORE_TOOLS, beside the
 factory that builds the closures, and BOTH legs go through
 main_leg_core_tools().  These tests fail if either drifts back.
 
+A coding goal's Tier-2 block registers on the same leg too, through
+command_tools(): the command tools alone, Shell_Command (3a01f8b93, both
+pipelines).  That is bounded as well, so the guard accepts either filter.
+
     python -m pytest tests/unit/test_main_leg_core_tool_filter.py --noconftest -q
 """
 import ast
@@ -37,6 +41,11 @@ import unittest
 from core.agent_tools import MAIN_LEG_CORE_TOOLS, main_leg_core_tools
 
 _HARTOS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# The filters a main-leg registration may go through: main_leg_core_tools
+# (every turn) and command_tools (a coding goal's Tier-2 block, the command
+# tools alone; core.agent_tool_menu, 3a01f8b93).
+_MAIN_LEG_FILTERS = ('main_leg_core_tools', 'command_tools')
 
 
 def _main_leg_calls(path):
@@ -65,7 +74,8 @@ class MainLegCoreToolFilter(unittest.TestCase):
 
     # ---- THE REGRESSION -------------------------------------------------
     def test_both_pipelines_filter_the_main_leg(self):
-        """create AND reuse must pass core tools through main_leg_core_tools."""
+        """create AND reuse must pass core tools through main_leg_core_tools
+        (or, for a coding goal, command_tools)."""
         for rel in ('hartos/create_recipe.py', 'hartos/reuse_recipe.py'):
             path = os.path.join(_HARTOS, rel)
             calls = _main_leg_calls(path)
@@ -77,11 +87,12 @@ class MainLegCoreToolFilter(unittest.TestCase):
                 self.assertTrue(
                     isinstance(first, ast.Call)
                     and getattr(first.func, 'id', getattr(first.func, 'attr', None))
-                    == 'main_leg_core_tools',
+                    in _MAIN_LEG_FILTERS,
                     f'{rel}:{call.lineno} registers UNFILTERED core tools on the '
                     'main leg. That is the 72-tool / 10,544-token schema that '
                     '400s every turn once a flow grows (agent 88601674818, '
-                    '2026-09-05). Wrap it in main_leg_core_tools().')
+                    '2026-09-05). Wrap it in main_leg_core_tools() (or '
+                    'command_tools() for a coding goal\'s command tools).')
 
     def test_no_second_copy_of_the_name_set(self):
         """One source of truth: no local re-declaration of the name set."""
@@ -100,6 +111,17 @@ class MainLegCoreToolFilter(unittest.TestCase):
                  ('execute_coding_task', 'd', lambda: None)]
         kept = {t[0] for t in main_leg_core_tools(tools)}
         self.assertEqual({'google_search', 'get_chat_history'}, kept)
+
+    def test_a_coding_goals_registration_keeps_only_the_command_tools(self):
+        """The coding goal's command_tools(core_tools) on the main leg hands
+        over Shell_Command and nothing else of the closure list."""
+        from core.agent_tool_menu import command_tools
+        f = lambda: None            # noqa: E731 - identity check below
+        tools = [('google_search', 'd', lambda: None),
+                 ('Shell_Command', 'desc', f),
+                 ('request_payment', 'd', lambda: None),
+                 ('execute_coding_task', 'd', lambda: None)]
+        self.assertEqual([('Shell_Command', 'desc', f)], command_tools(tools))
 
     def test_filter_preserves_tuple_shape(self):
         """register_core_tools unpacks (name, desc, func) — keep it intact."""

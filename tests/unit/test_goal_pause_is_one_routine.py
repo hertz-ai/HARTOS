@@ -137,9 +137,11 @@ def test_the_settlement_gates_ledger_pause_stamps_its_cause(db):
         def get_goal_progress(self, goal_id):
             return {'total_tasks': 1, 'completed': 0}
 
+    # The ledger wait is a hive handoff's (985c27dfc): a turn that ran here
+    # is judged by its own spend alone, and this one's 40 spark completes it.
     with patch('integrations.agent_engine.dispatch._get_distributed_coordinator',
                return_value=_Coordinator()):
-        ad._settle_dispatched_goal(db, goal, 'l1')
+        ad._settle_dispatched_goal(db, goal, 'l1', handed_to_hive=True)
     assert goal.status == 'paused'
     assert _record(goal)[:2] == (gm.PAUSE_CAUSE_LEDGER_GROUNDING, 'daemon')
     assert 'awaiting_verification_since' not in goal.config_json

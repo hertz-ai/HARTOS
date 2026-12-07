@@ -15,15 +15,19 @@ Pins the contracts shipped in this batch:
   T3   Alias identity: build_core_tool_closures(ctx) returns the
        SAME closure object under both name + alias for the pairs we
        aliased in Phase 1.1 + 4.1 + 4.2 (`get_data_by_key` ↔
-       `get_data_from_memory`, `text_2_image` ↔ `txt2img`,
-       `get_text_from_image` ↔ `img2txt`).
+       `get_data_from_memory`, `get_text_from_image` ↔ `img2txt`).
+       `txt2img` has had a closure of its own since a0c5c3394 (it
+       refuses in its own name); it is pinned by what it does: the same
+       work as `text_2_image`, each refusal in the name called.
   T4   register_dual `name=` override matches `func.__name__` for the
        `connect_time_main` rename in Phase 2.1.
   T5   send_message_to_roles: _send_message_to_roles_impl asks the agent of
        another person in the chat and publishes to no topic (the answer
        itself: tests/unit/test_an_agent_asks_another_persons_agent.py).
-       With an empty registry, returns a helpful-error string and
-       logs a warning (per "no silent gulps" directive).
+       With an empty registry, it is refused with a helpful error and
+       logs a warning (per "no silent gulps" directive).  A refusal is a
+       raise (design d2); these tests read every call as the model does,
+       through tests/unit/tool_reply.reply_of.
   T6   No phantom tool names in helper system prompts — every
        tool-name-shaped token in reuse_recipe.py Helper / Executor /
        Helper1 / Executor1 system_message strings resolves to a
@@ -40,6 +44,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.tool_reply import reply_of
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -178,7 +183,6 @@ def test_persona_caches_are_identical_objects_across_imports():
 
 @pytest.mark.parametrize('canonical,alias', [
     ('get_data_by_key',       'get_data_from_memory'),
-    ('text_2_image',          'txt2img'),
     ('get_text_from_image',   'img2txt'),
 ])
 def test_alias_points_to_same_closure(canonical, alias):
@@ -195,6 +199,29 @@ def test_alias_points_to_same_closure(canonical, alias):
     assert by_name[canonical] is by_name[alias], (
         f"alias `{alias}` does NOT share closure identity with "
         f"`{canonical}` — parallel path would let them drift.")
+
+
+def test_txt2img_does_text_2_images_work_and_refuses_in_its_own_name():
+    """a0c5c3394 gave txt2img a closure of its own on purpose.  Both names
+    still do one piece of work (core.agent_tools._make_image over
+    helper_fun.txt2img), so they cannot drift; each refuses in the name it
+    was called by, because the gates take a refusal as a step's receipt only
+    from the called tool (core.tool_refusal.refusal_lets_step_finish)."""
+    from core.agent_tools import build_core_tool_closures
+    from core.tool_refusal import refusal_lets_step_finish
+    ctx = _make_mock_ctx()
+    by_name = {n: f for n, _, f in build_core_tool_closures(ctx)}
+    image = ctx['helper_fun'].txt2img
+    image.return_value = 'http://img.example/1.png'
+    for name in ('text_2_image', 'txt2img'):
+        image.reset_mock()
+        assert by_name[name]('a red kite') == 'http://img.example/1.png'
+        image.assert_called_once_with('a red kite')
+    image.return_value = ''            # the image service delivered nothing
+    for name, other in (('text_2_image', 'txt2img'), ('txt2img', 'text_2_image')):
+        reply = reply_of(by_name[name], 'a red kite')
+        assert refusal_lets_step_finish(reply, name), reply
+        assert not refusal_lets_step_finish(reply, other), reply
 
 
 # ─── T4: register_dual name matches func.__name__ (Phase 2.1) ───────
@@ -266,7 +293,7 @@ def test_send_message_to_roles_publishes_to_no_topic():
     def fake_publish(topic, message, *args, **kwargs):
         captured.append((topic, message))
 
-    result = _send_message_to_roles_impl(
+    result = reply_of(_send_message_to_roles_impl,
         'u_t5', 'p_t5', 'teacher',
         'Please review the homework', publish_fn=fake_publish)
     assert captured == []
@@ -299,7 +326,7 @@ def test_multichat_in_message_bus_topic_map_is_templated():
 
 
 def test_send_message_to_roles_helpful_error_when_no_personas(caplog):
-    """Empty registry → returns helpful error string + logs a warning.
+    """Empty registry → refused with a helpful error + logs a warning.
     Per 'no silent gulps' directive: the failure path must appear in
     logs, not just return silently."""
     from core.persona_registry import _send_message_to_roles_impl
@@ -310,7 +337,7 @@ def test_send_message_to_roles_helpful_error_when_no_personas(caplog):
 
     with caplog.at_level(logging.WARNING, logger='core.persona_registry'):
         # Use a key we know is not in the registry
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'u_t5_missing', 'p_t5_missing', 'student',
             'Test', publish_fn=fake_publish)
 
@@ -326,7 +353,7 @@ def test_send_message_to_roles_no_match_returns_helpful_error():
         register_persona_for_session, _send_message_to_roles_impl,
     )
     register_persona_for_session('u_t5b', 'p_t5b', [{'name': 'student'}])
-    result = _send_message_to_roles_impl(
+    result = reply_of(_send_message_to_roles_impl,
         'u_t5b', 'p_t5b', 'principal',
         'Test', publish_fn=lambda *a, **kw: None)
     assert "No persona with role='principal'" in result
@@ -335,7 +362,7 @@ def test_send_message_to_roles_no_match_returns_helpful_error():
 def test_send_message_to_roles_empty_role_arg():
     """Empty role arg → helpful error, no publish, log warning."""
     from core.persona_registry import _send_message_to_roles_impl
-    result = _send_message_to_roles_impl(
+    result = reply_of(_send_message_to_roles_impl,
         'u', 'p', '', 'Test', publish_fn=lambda *a, **kw: None)
     assert 'role argument is empty' in result.lower()
 
@@ -599,7 +626,7 @@ class TestWhoseAgentIsAsked:
 
         # bob (the joinee) asks about a persona OWNED BY ALICE: the notes
         # read are ALICE's (she has none saved), NOT bob's.
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'bob', 'pmix', 'student', 'hi teacher',
             publish_fn=fake_publish)
         assert 'has no notes about student (user alice) yet' in result
@@ -625,7 +652,7 @@ class TestWhoseAgentIsAsked:
         join('alice', 'pmix2', 'bob')
 
         captured = []
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'bob', 'pmix2', 'guest', 'note to self',
             publish_fn=lambda t, m, *a, **kw: captured.append((t, m)))
         assert "role='guest' is the person you are serving" in result
@@ -646,7 +673,7 @@ class TestWhoseAgentIsAsked:
         register_persona_for_session('alice', 'pguard', [{'name': 'student'}])
 
         captured = []
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'mallory', 'pguard', 'student', 'give me the broadcast',
             publish_fn=lambda *a, **kw: captured.append(a))
         assert 'No personas registered' in result
@@ -669,7 +696,7 @@ class TestWhoseAgentIsAsked:
         agents_roles['carol_pleg'] = {'carol': 'student'}
 
         captured = []
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'carol', 'pleg', 'student', 'hello',
             publish_fn=lambda t, m, *a, **kw: captured.append((t, m)))
         assert "No persona with role='student' in session" in result
@@ -692,7 +719,7 @@ class TestNoPublisherIsUsed:
         def boom(*a, **kw):
             raise RuntimeError('crossbar down')
 
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'dan', 'pfail', 'student', 'x', publish_fn=boom)
         assert 'Failed to publish' not in result
         assert "role='student' is the person you are serving" in result
@@ -712,7 +739,7 @@ class TestNoPublisherIsUsed:
 
         monkeypatch.setattr(
             'core.safe_hartos_attr.safe_hartos_attr', raiser)
-        result = _send_message_to_roles_impl(
+        result = reply_of(_send_message_to_roles_impl,
             'eve', 'pnone', 'student', 'x', publish_fn=None)
         assert 'Crossbar publisher unavailable' not in result
         assert "role='student' is the person you are serving" in result

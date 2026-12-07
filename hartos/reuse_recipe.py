@@ -23,7 +23,6 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     HISTORICAL_TOOL_PLACEHOLDER,
     NUNBA_WEB_FETCH_POLICY,
     SCHEDULER_JOB_DEFAULTS,
-    TOOL_FAILURE_RESULTS,
     TOOL_OBSERVATION_MAX_CHARS,
     VERDICT_COMPLETION_STATUSES,
     tool_name_in,
@@ -69,7 +68,8 @@ from PIL import Image
 
 
 from flask import current_app
-from hartos.helper import ToolMessageHandler, strip_json_values, get_time_based_history, retrieve_json, load_vlm_agent_files, _is_terminate_msg, answered_call_ids, history_limiter, token_limiter, give_judge_view, MEDIA_REPLY_KEY
+from hartos.helper import ToolMessageHandler, strip_json_values, get_time_based_history, retrieve_json, load_vlm_agent_files, _is_terminate_msg, answered_call_ids, give_judge_view, MEDIA_REPLY_KEY
+from core.llm_outbound_logger import ContextFit
 
 
 def _normalize_flow_recipe(config):
@@ -301,9 +301,9 @@ os.makedirs(PROMPTS_DIR, exist_ok=True)
 from hartos import helper as helper_fun
 # Lazy — same heavy-chain rationale as the `autogen` proxy above; used
 # only inside the agent-building functions.  The history/token limiters come
-# from hartos.helper, never from autogen's transforms module: autogen's drop
-# the newest message when the window opens on a tool result (see
-# helper.history_limiter).
+# from core.llm_outbound_logger ContextFit.seat_window, never from autogen's
+# transforms module: autogen's drop the newest message when the window opens
+# on a tool result (see ContextFit.seat_window).
 transform_messages = lazy_module(
     "autogen.agentchat.contrib.capabilities.transform_messages")
 import contextlib
@@ -325,6 +325,7 @@ from hartos.threadlocal import thread_local_data
 # so each inner `def` inside create_agents_for_user(...) can decorate
 # with `@log_tool_execution` directly.
 from core.tool_logging import log_tool_execution
+from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 # UI status labels for these inner tools live in the canonical static
 # dict at core/constants.py:TOOL_LABELS — no per-import registration.
 
@@ -2128,8 +2129,8 @@ def create_agents_for_role(user_id: str, prompt_id):
 
         select_speaker_transforms = transform_messages.TransformMessages(
             transforms=[
-                history_limiter(max_messages=5),
-                token_limiter(max_tokens=3000, max_tokens_per_message=500, min_tokens=300),
+                *ContextFit.seat_window(max_messages=5, max_tokens=3000,
+                                        max_tokens_per_message=500, min_tokens=300),
             ]
         )
         group_chat = autogen.GroupChat(
@@ -2523,6 +2524,10 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
         from hartos.recipe_experience import build_experience_hints
         experience_hints = build_experience_hints(individual_recipe)
     except Exception:
+        # Never silent (rv_2489): the turn goes on without the hints.
+        current_app.logger.warning(f"[REUSE] {user_prompt}: the experience hints could "
+                                   "not be built; this agent's prompt says none are "
+                                   "recorded", exc_info=True)
         experience_hints = 'No prior experience recorded.'
 
     # Load saved personality for this agent (generated in CREATE mode)
@@ -2543,8 +2548,6 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
             try:
                 from core.resonance_profile import get_or_create_profile
                 _resonance_profile = get_or_create_profile(str(user_id))
-            except ImportError:
-                pass
             except Exception as e:
                 # A profile that cannot be read leaves the turn untuned, never
                 # without the agent's personality; CREATE does the same
@@ -2565,7 +2568,11 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
                 _saved_personality, resonance_profile=_resonance_profile,
                 execution_mode=True)
     except Exception:
-        pass
+        # Never silent (rv_2489): the turn goes on without the personality.
+        current_app.logger.warning(f"[REUSE] {user_prompt}: the agent's personality "
+                                   "could not be built; this agent's prompt is built "
+                                   "without it", exc_info=True)
+        _personality_block = ""
 
     response_format = response_format_template()
     # Who the agent is comes from the agent, never from the person this turn
@@ -2596,6 +2603,11 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
         from integrations.channels.media.tts_text_normalizer import (
             SING_TAG_INSTRUCTION as _sing_line)
     except Exception:
+        # Never silent (rv_d087): the agent is built without the line, and the
+        # log says why.
+        current_app.logger.warning(
+            f"[REUSE] {user_prompt}: the sing line could not be read; this "
+            f"agent's prompt is built without it", exc_info=True)
         _sing_line = ''
     agent_prompt = f'''{_date_ctx}
 
@@ -2800,7 +2812,10 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
     try:
         verify.update_system_message(_date_ctx + "\n\n" + verify.system_message)
     except Exception:
-        pass
+        # Never silent (rv_4bf1): the verifier judges without the date line.
+        current_app.logger.warning(f"[REUSE] {user_prompt}: the verifier's date line "
+                                   "could not be added; it judges this turn without "
+                                   "today's date", exc_info=True)
 
     chat_instructor = autogen.UserProxyAgent(
         name="ChatInstructor",
@@ -2813,8 +2828,8 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
 
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0, turn_window=True),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0,
+                                    turn_window=True, config_list=lambda: get_llm_config()['config_list']),
             # peer_agents: the seat that RAN a tool is not usually the seat
             # whose next request is being built (tools execute in a pairwise
             # Assistant<->Executor exchange — see the note at :3363).  Handing
@@ -2916,7 +2931,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             current_app.logger.warning(
                 f'register_visual_watcher refused on turn {camera_turn_id()!r}: '
                 f"not the person's own")
-            return camera_refusal('register_visual_watcher')
+            raise camera_refusal('register_visual_watcher')
         # Its own name, for the refusals the handler gives.
         return _handle(input_text, tool='register_visual_watcher')
 
@@ -2959,25 +2974,28 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             current_app.logger.warning(
                 f'create_scheduled_jobs refused for background turn {_rid}: '
                 f'cron {cron_expression!r}')
-            return (f'{TOOL_FAILURE_RESULTS[0]}\nNo job was scheduled: this '
-                    'is a background turn, and only a person can start a '
-                    'recurring job.')
+            # Raised (D2): the executor's one catch answers the model.
+            from core.tool_refusal import RETRY_LATER
+            raise ToolRefused(
+                'create_scheduled_jobs',
+                'this is a background turn, and only a person can start a '
+                'recurring job',
+                'No job was scheduled; the person can ask for it in their own '
+                'chat', retry=RETRY_LATER)
         if not scheduler.running:
             scheduler.start()
 
-        try:
-            # The one crontab reader: from_crontab read cron's 1 (Monday) as
-            # APScheduler's 1 (Tuesday).
-            from integrations.channels.automation.cron import crontab_trigger
-            trigger = crontab_trigger(cron_expression)
-            job_id = f"job_{int(time.time())}"
-            scheduler.add_job(execute_python_file, trigger=trigger, id=job_id,
-                              args=[job_description, user_id, prompt_id, 0])
-            current_app.logger.info('Successfully created scheduler job')
-            return 'Successfully created scheduler job'
-        except Exception as e:
-            current_app.logger.info(f'Error in create_scheduled_jobs: {str(e)}')
-            return f"Error creating scheduled job: {str(e)}"
+        # The one crontab reader: from_crontab read cron's 1 (Monday) as
+        # APScheduler's 1 (Tuesday).  A cron expression it cannot read
+        # raises, and the executor's one catch says so (D2): this tool's
+        # catch-all answered "Error creating scheduled job: ..." itself.
+        from integrations.channels.automation.cron import crontab_trigger
+        trigger = crontab_trigger(cron_expression)
+        job_id = f"job_{int(time.time())}"
+        scheduler.add_job(execute_python_file, trigger=trigger, id=job_id,
+                          args=[job_description, user_id, prompt_id, 0])
+        current_app.logger.info('Successfully created scheduler job')
+        return 'Successfully created scheduler job'
 
     # --- MemoryGraph provenance tools (remember, recall, backtrace) ---
     if memory_graph is not None:
@@ -3024,7 +3042,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             current_app.logger.warning(
                 f'get_user_camera_inp_by_mins refused on turn {_rid!r}: not '
                 f"the person's own")
-            return camera_refusal('get_user_camera_inp_by_mins')
+            raise camera_refusal('get_user_camera_inp_by_mins')
         current_app.logger.info(f'CHECKING FOR VIDEO FOR PAST {minutes} MINS')
         visual_context = helper_fun.get_visual_context(user_id, minutes)
         current_app.logger.info(f'GOT RESPONSE AS {visual_context}')
@@ -3057,17 +3075,19 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # Never dispatch destructive commands or control user's computer without consent
         from integrations.vlm.safety import (
             destructive_computer_operation, computer_control_block)
-        from core.constants import TOOL_FAILURE_RESULTS
+        from integrations.vlm.response_view import refused_before_start
 
+        # A refused run raises (D2): the executor's one catch answers the
+        # model, and core.constants.tool_reply_failed reads it as failed.
         _op_refusal = destructive_computer_operation(instructions)
         if _op_refusal:
             current_app.logger.warning(f"Computer operation refused: {_op_refusal}")
-            return f"{TOOL_FAILURE_RESULTS[0]}\n{_op_refusal}"
+            raise refused_before_start('destructive_operation', _op_refusal)
 
         _consent_refusal = computer_control_block(prompt_id)
         if _consent_refusal:
             current_app.logger.warning(f"Computer control consent refused: {_consent_refusal}")
-            return f"{TOOL_FAILURE_RESULTS[0]}\n{_consent_refusal}"
+            raise refused_before_start('consent_required', _consent_refusal)
 
         # Generate a unique key for this command
         command_key = f"windows_command_{user_id}_{prompt_id}"
@@ -3432,10 +3452,11 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 #
                 # Same helper and same source (`response`) as the other
                 # return, so the two cannot describe one run differently.
-                # If a summary ever carried a TOOL_FAILURE_RESULTS string
-                # the fabrication gate would read the action as not-run --
-                # that direction is the safe one: it under-reports and
-                # re-steers rather than faking a completion.
+                # If a summary ever carried a failure reply (an "Error:"
+                # opening, a TOOL_FAILURE_RESULTS string) the fabrication
+                # gate would read the action as not-run -- that direction
+                # is the safe one: it under-reports and re-steers rather
+                # than faking a completion.
                 _observed = _rv.observation_text(response)
                 if _observed:
                     return (
@@ -3444,15 +3465,6 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                         + _observed)
                 return 'Successfully ran the command in user\'s computer.'
             else:
-                # Returned from core.constants, not restated here: the
-                # fabrication gate keys on these exact strings to tell "the
-                # tool ran and refused" from "the tool did the work".  A
-                # literal at this end could drift from the reader's copy and
-                # a failed action would silently count as completed again.
-                if 'message' in response and 'Failed to capture screenshot' in response['message']:
-                    _failure = TOOL_FAILURE_RESULTS[1]
-                else:
-                    _failure = TOOL_FAILURE_RESULTS[0]
                 # The loop accumulates every command it fired and its
                 # reasoning on EVERY exit — done, max_iterations, timeout,
                 # stopped, action_error — and publishes exit_reason so a
@@ -3463,22 +3475,20 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                 # model is about to decide whether to retry, adapt, or tell
                 # the user it could not.
                 #
-                # APPENDED, never substituted.  The fabrication gate matches
-                # by substring (core.constants.tool_reply_failed), so the
-                # constant still reads as a
-                # refusal and a failed action still cannot count as
-                # completed.  Verified by
-                # test_the_failure_contract_is_untouched.
-                # How it ended, what to do now (core.tool_refusal, so a
-                # paused or stuck run is not read as "start the step over",
-                # owner 11-09) and the steps: the one layout CREATE's command
-                # tool returns (response_view.failure_reply).
-                return _rv.failure_reply(_failure, response)
-        except Exception as e:
-            error_message = traceback.format_exc()  # Capture full traceback
-            current_app.logger.error(f"Error executing command:\n{error_message}")
-            return {"error": e}
+                # Raised, never returned (D2): the executor's one catch
+                # answers the model with its "Error:" text, which the
+                # fabrication gate (core.constants.tool_reply_failed) reads
+                # as a refusal, so a failed action cannot count as
+                # completed.  How it ended, what to do now
+                # (core.tool_refusal, so a paused or stuck run is not read as
+                # "start the step over", owner 11-09) and the steps: the one
+                # refusal CREATE's command tool raises too; a screen that
+                # could not be captured says the companion app is not
+                # running (response_view.failure_refusal).
+                raise _rv.failure_refusal(response)
         finally:
+            # An error it did not expect raises to the executor's one catch
+            # (executor_refusal: masked, one record; review rv_c33e F2).
             # Mark the command as complete
             with _active_tools_lock:
                 if command_key in _active_tools:
@@ -3627,8 +3637,8 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
 
     context_handling = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0, turn_window=True),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0,
+                                    turn_window=True, config_list=lambda: get_llm_config()['config_list']),
             # Same peer wiring as the recipe path above (see rationale there).
             ToolMessageHandler(user_tasks=user_tasks, user_prompt=user_prompt,
                                peer_agents=[time_agent, helper1, executor1,
@@ -4641,8 +4651,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
 
     select_speaker_transforms = transform_messages.TransformMessages(
         transforms=[
-            history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True),
-            token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0),
+            *ContextFit.seat_window(max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET, max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0),
             ToolMessageHandler(user_tasks=user_tasks, user_prompt=user_prompt),
         ]
     )
@@ -10720,6 +10729,10 @@ def _reuse_held_step_gate(user_prompt, request_id, resume=True):
 
 _CAMERA_WINDOW_HEADER = ("What this person's camera showed in the last 5 minutes "
                          "(captions of the camera, not their words):")
+# The lead of the sing line a spoken turn's seed carries (_reuse_seed_message),
+# for the same reason as the camera's: it sits after "Their words:", and the
+# 4B has read that region as the person's own (reuse_recipe ~4891-4905).
+_SING_LINE_HEADER = "How to answer a song on this spoken turn (from the app, not their words):"
 
 
 def _reuse_camera_window(user_prompt, request_id):
@@ -10849,9 +10862,11 @@ def _reuse_seed_message(user_prompt, message):
     # canonical receipt" lines across 14 sessions, all action 1, 0 advances.
     # Same shape as CREATE's [EXECUTE-PENDING] dispatch (marker, then text).
     # The user's words go BETWEEN the marker line and the steps, not after
-    # the whole dispatch: every reuse context chain runs helper.token_limiter
-    # at AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, and autogen keeps the HEAD of a
-    # message, so text placed after the steps is what the cap cuts.  Measured
+    # the whole dispatch: on a turn with a hosted model the reuse seats' window
+    # (ContextFit.seat_window) keeps each message's HEAD,
+    # AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens, so text placed after the
+    # steps is what the cap cuts; on an all-local turn the message reaches
+    # the wire whole and its cut keeps the head too.  Measured
     # on the banked recipes (review of 9adccbcaf): action 1's steps alone run
     # to 1547 tokens, and dispatch-first cut the user's request off the wire.
     # The steps are the redundant part (the recipe is also in the system
@@ -10900,7 +10915,26 @@ def _reuse_seed_message(user_prompt, message):
         # Which voice said what on this person's device (voiceprint), the
         # same rule as the camera: this person's own turn only.
         _voices = _reuse_voice_window(user_prompt, _rid)
-        _seen = '\n\n'.join(w for w in (_camera, _voices) if w)
+        # A turn the person hears is told how to sing next to their words, by
+        # the fast path's rule (hart_intelligence_entry.py _sing_line:
+        # thread_local_data.get_turn_voice()) and its one text.  The system
+        # prompt carries it too, but the seeded action wins: live 12-05 17:48
+        # (build #29, request 1796473110) Rumi, asked to sing, followed "2-3
+        # short ... Tamil sentences" and sang nothing.  A text turn: as before.
+        _sing = ''
+        if thread_local_data.get_turn_voice():
+            try:
+                from integrations.channels.media.tts_text_normalizer import (
+                    SING_TAG_INSTRUCTION)
+                _sing = f"{_SING_LINE_HEADER}\n{SING_TAG_INSTRUCTION}"
+            except Exception:
+                # Never silent (hartos-c9 on 4f9f79bff): the turn goes on
+                # without the line, and the log says why.
+                current_app.logger.warning(
+                    f"[REUSE-SEED] {user_prompt}: the sing line could not be "
+                    f"read; this spoken turn is seeded without it", exc_info=True)
+                _sing = ''
+        _seen = '\n\n'.join(w for w in (_camera, _voices, _sing) if w)
         seeded = _build_reuse_action_message(
             user_prompt, current_action_id,
             user_words=f"{words}\n\n{_seen}" if _seen else words)

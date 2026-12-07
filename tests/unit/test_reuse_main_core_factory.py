@@ -59,6 +59,17 @@ class ReuseMainCoreFactory(unittest.TestCase):
         return {n.name for n in ast.walk(tree)
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
+    @staticmethod
+    def _scheduler_body():
+        """REUSE's inline create_scheduled_jobs, whole (read through the
+        AST: a fixed 1500-character window stopped short of its add_job
+        once D2's raised refusal went in above it)."""
+        src = _REUSE.read_text(encoding='utf-8')
+        fn = next(n for n in ast.walk(ast.parse(src))
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name == 'create_scheduled_jobs')
+        return ast.get_source_segment(src, fn)
+
     def test_no_inline_twins_of_factory_tools(self):
         inline = self._defs_in_create_agents() & MIGRATED
         self.assertFalse(
@@ -300,10 +311,7 @@ class ReuseMainCoreFactory(unittest.TestCase):
         create_agents_for_user, whose construction needs live autogen
         agents — behavioral coverage is the live-turn gate, this pins
         the body until then."""
-        src = _REUSE.read_text(encoding='utf-8')
-        i = src.index('def create_scheduled_jobs')
-        body = src[i:i + 1500]
-        self.assertIn('scheduler.add_job', body)
+        self.assertIn('scheduler.add_job', self._scheduler_body())
 
     def test_source_guard_no_cron_is_read_but_through_crontab_trigger(self):
         """A source guard, the DRY one only (#290 commit 6): no
@@ -313,8 +321,7 @@ class ReuseMainCoreFactory(unittest.TestCase):
         the weekday as cron writes it.  What the reader does is
         test_a_cron_weekday_is_read_as_cron_writes_it's."""
         src = _REUSE.read_text(encoding='utf-8')
-        body = src[src.index('def create_scheduled_jobs'):][:1500]
-        self.assertIn('crontab_trigger(', body)
+        self.assertIn('crontab_trigger(', self._scheduler_body())
         create = (_REUSE.parent / 'create_recipe.py').read_text(encoding='utf-8')
         for text in (src, create):
             self.assertNotIn('from_crontab(', text)
@@ -418,9 +425,13 @@ class DaemonTurnStartsNoRecurringJob(unittest.TestCase):
                   request_id_list={user_prompt: request_id})
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(_REUSE),
                      'exec'), ns)
+        # Its reply as the model reads it: a refused call raises
+        # core.tool_refusal.ToolRefused (design d2), read here as its text.
+        from tests.unit.tool_reply import reply_of
         with flask.Flask(__name__).app_context():
-            out = ns['create_scheduled_jobs'](cron_expression='* * * * *',
-                                              job_description=self.TASK)
+            out = reply_of(ns['create_scheduled_jobs'],
+                           cron_expression='* * * * *',
+                           job_description=self.TASK)
         return out, scheduler
 
     def test_a_daemon_turn_adds_no_job(self):

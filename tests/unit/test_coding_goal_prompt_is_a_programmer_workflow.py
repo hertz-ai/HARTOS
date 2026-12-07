@@ -140,9 +140,9 @@ def test_the_default_prompt_carries_the_steps_in_order_and_the_done_rule():
 
 
 def test_the_goal_comes_before_the_workflow_and_the_identity_comes_last():
-    """A CREATE step keeps only the head of this prompt (hartos.helper's
-    TokenLimiter, AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE): the identity used to
-    come first and filled it."""
+    """A CREATE step on a turn with a hosted model keeps only the head of
+    this prompt (ContextFit.seat_window, AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE):
+    the identity used to come first and filled it."""
     prompt = _prompt(_goal(repo_url='owner/repo'))
     goal_at = prompt.index('Goal: Fix the login timeout bug')
     assert goal_at < prompt.index('0. Scope and safety') < prompt.index('WHO WE ARE')

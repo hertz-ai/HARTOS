@@ -125,8 +125,9 @@ class ReuseSeedOpensActionOneWindow(unittest.TestCase):
 class ReuseSeedSurvivesThePerMessageTokenCap(unittest.TestCase):
     """What reaches the MODEL, not what sits in group_chat.messages.
 
-    Review of 9adccbcaf (measured on the banked recipes): every reuse context
-    chain runs helper.token_limiter with AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+    Review of 9adccbcaf (measured on the banked recipes): on a turn with a
+    hosted model every reuse context chain keeps AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
+    of a message (ContextFit.seat_window, built here with no model list),
     and autogen's truncation keeps the HEAD of a message.  Dispatch-first put
     the steps (up to 1547 tokens for action 1 in the banked recipes) ahead of
     the user's words, so the cap cut the user's request off the wire.  The
@@ -159,11 +160,11 @@ class ReuseSeedSurvivesThePerMessageTokenCap(unittest.TestCase):
     def _on_the_wire(self):
         from core.constants import (AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                     AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-        from hartos import helper
-        limiter = helper.token_limiter(
-            max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        from core.llm_outbound_logger import ContextFit
+        limiter = ContextFit.seat_window(
+            max_messages=1, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
             max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-            min_tokens=0)
+            min_tokens=0)[1]
         out = limiter.apply_transform(
             [{'role': 'user', 'name': 'UserProxy', 'content': self.seed}])
         return out[0]['content']

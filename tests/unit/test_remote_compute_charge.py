@@ -756,7 +756,14 @@ class TestMeshCallersNameTheRequester:
         """hart_intelligence_entry cannot be imported from source here, so the
         real function is compiled out of the file and run with its module
         globals stubbed (the pattern of test_liquid_ui_entry_emitters_reach_
-        service).  Local VLM tiers are down, so the turn reaches the mesh."""
+        service).  Local VLM tiers are down, so the turn reaches the mesh.
+
+        The frame comes through the one camera wait both camera tools read
+        (hartos.helper._camera_frame_after_now, 47f2252e5), stood in for here,
+        as is the off-for-this-agent check (camera_off_for_this_agent,
+        66a480f18): the real wait reads helper.get_frame, which needs a Flask
+        app context.  Re-pointed 2026-12-06 from a module-level get_frame stub
+        the function no longer reads."""
         import ast
         import logging
         import numpy as np
@@ -772,6 +779,11 @@ class TestMeshCallersNameTheRequester:
         monkeypatch.setattr(
             'integrations.agent_engine.compute_mesh_service.get_compute_mesh',
             lambda: mesh)
+        monkeypatch.setattr(
+            'hartos.helper._camera_frame_after_now',
+            lambda uid: np.zeros((4, 4, 3), dtype=np.uint8))
+        monkeypatch.setattr('hartos.helper.camera_off_for_this_agent',
+                            lambda tool=None: None)
         tl = MagicMock()
         tl.get_user_id.return_value = 'u-vision'
         tl.get_request_id.return_value = 'r1'
@@ -780,8 +792,7 @@ class TestMeshCallersNameTheRequester:
         ns = {'thread_local_data': tl, 'app': MagicMock(), 'os': os,
               'Image': Image, 'requests': down, 'logging': logging,
               'GPT_API': 'http://127.0.0.1:1/v1/chat/completions',
-              'LLM_MODEL_NAME': 'm', 'LLM_AUTH_HEADERS': {},
-              'get_frame': lambda uid: np.zeros((4, 4, 3), dtype=np.uint8)}
+              'LLM_MODEL_NAME': 'm', 'LLM_AUTH_HEADERS': {}}
         exec(compile(ast.Module(body=fn, type_ignores=[]), str(entry), 'exec'), ns)
         monkeypatch.chdir(tmp_path)
         assert ns['parse_visual_context']('what is on my desk?') == 'a desk'

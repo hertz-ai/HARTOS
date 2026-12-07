@@ -260,8 +260,10 @@ def test_an_idle_face_is_never_pruned(models):
     assert idle_clip.exists() and not face.exists()
 
 
-def test_the_cap_reads_the_disk_the_models_root_is_on(models):
+def test_the_cap_reads_the_disk_the_models_root_is_on(models, home):
+    """The models root's disk, and the home's: once the models folder moved, kept media can sit on
+    more than one drive and the fullest one sets the cap (#149 review rv_149 R2-B1)."""
     asked = []
     models.mkdir(parents=True, exist_ok=True)
     sm.prune_spoken_media(free_bytes=lambda p: asked.append(p) or 10 ** 12)
-    assert asked == [str(models)]
+    assert asked[0] == str(models) and set(asked) == {str(models), str(home)}

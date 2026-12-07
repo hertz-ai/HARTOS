@@ -56,6 +56,20 @@ def get_data_dir() -> str:
     return guarded
 
 
+def default_models_root() -> str:
+    """Where model storage keeps model weights when no models folder was chosen:
+    ~/.hevolve/models.
+
+    model_storage.DEFAULT_BASE_DIR is built from it, and Nunba's
+    desktop/models_location.py names it as the earlier root when the person
+    moves their models folder (#149).  Older stores still spell this path
+    themselves (speaker_turns, voiceprint, hf_model_resolver, model_onboarding,
+    the luxtts / neutts / pocket_tts tools, gpu_worker's default); they do not
+    follow a chosen folder yet.  This module imports nothing heavy.
+    """
+    return os.path.join(os.path.expanduser('~'), '.hevolve', 'models')
+
+
 def _platform_default_data_dir(home=None) -> str:
     """The data root a person's own install uses, ignoring overrides and cache.
 

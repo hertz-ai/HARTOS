@@ -56,6 +56,11 @@ whole instead of being cut at its 200-character cap.  Owner, 22 Nov: "Real
 failure reasons should be available to the agent so that it can ask
 correct questions".
 
+D2, 4 Dec 2026: register_channel raises what it could not do instead of
+answering "Error registering channel: ...", and post_to_channel's connect
+says that error itself (agent_tools.register_channel_says), so a connect
+that raises still reaches the agent with its reason, not the setup form.
+
 Real: the outreach send tools, _goal_mailbox, _connect_or_ask,
 register_channel, the channel registry and FlaskChannelIntegration on a
 running loop, the EmailAdapter, imaplib and smtplib (on loopback servers),
@@ -367,6 +372,30 @@ def test_a_strangers_refused_connect_never_marks_the_owners_password_failed(node
     assert 'is connecting now' in json.dumps(first)
     rig._mailbox(node.channels, MCGROCE)
     assert _asks(asked) == []
+
+
+def test_a_connect_that_raises_tells_the_agent_why_not_the_setup_form(node, web, asked, monkeypatch):
+    """register_channel raises what it could not do (D2) where it used to
+    answer "Error registering channel: ...": here the channel settings cannot
+    be saved, the disk is full.  The send still says why (owner, 22 Nov: real
+    failure reasons reach the agent) and does not send the agent to the setup
+    form, which would not help; the owner is not asked again."""
+    def _full_disk(self):
+        raise OSError(28, 'No space left on device')
+    monkeypatch.setattr(rig._FakeAdminApi, '_save_config', _full_disk)
+    goal = web.goal(_owner(web, monkeypatch), 'Rice buyers', MCGROCE)
+    _entered(PASSWORDS[MCGROCE])
+
+    out = rig._send_in(goal, rig._tools(monkeypatch, node.store), to='buyer@mill.example')
+
+    said = json.dumps(out)
+    assert out['success'] is False
+    assert 'could not be connected with the password the owner entered' in said
+    assert 'Error registering channel: [Errno 28] No space left on device' in said
+    assert 'setup form' not in said
+    assert _asks(asked) == []
+    assert node.mail.sent == [] and node.mailer == []
+    assert PASSWORDS[MCGROCE] not in said
 
 
 # ── a refusal is the server's no to the login, nothing else ───────────

@@ -97,7 +97,11 @@ def _tool(monkeypatch, recent_file_id=None):
                memory_graph=None, simplemem_store=None,
                helper_fun=mock.Mock(), send_message_to_user1=mock.Mock(),
                retrieve_json=lambda v: v)
-    return {n: f for n, _, f in agent_tools.build_core_tool_closures(ctx)}[TOOL]
+    tool = {n: f for n, _, f in agent_tools.build_core_tool_closures(ctx)}[TOOL]
+    # As the model reads it: a refused read raises core.tool_refusal.ToolRefused
+    # (design d2), read here as its text.
+    from tests.unit.tool_reply import reply_of
+    return lambda **kw: reply_of(tool, **kw)
 
 
 def _own_turn(goal_id, fn, **kw):

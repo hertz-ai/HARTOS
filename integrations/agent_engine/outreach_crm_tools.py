@@ -502,7 +502,7 @@ def refuse_other_goals_prospect(tool: str, prospect: Dict) -> Optional[Dict]:
         # own: say what the person can do instead (owner rule 2026-11-09).
         fields = refusal_fields(
             tool, 'another_goals_prospect', problem,
-            f"Tell the person: to reach or change this prospect, steer goal "
+            f"To reach or change this prospect, steer goal "
             f"'{_title(owner_goal)}' (ask it, from its page or with "
             f"steer_goal, to write to them); that goal's next turn does it "
             f"from its own mailbox, and its follow-ups continue meanwhile",
@@ -1273,8 +1273,8 @@ def undelivered_summary(data: Dict, limit: int = UNDELIVERED_LIST_LIMIT) -> Dict
 
     The two go to different places in a tool's result.  The counts go at
     its HEAD: a long tool result meets two cuts, and both keep the head --
-    the seats' token_limiter (hartos.helper, AUTOGEN_MESSAGE_TOKENS_PER_
-    MESSAGE) keeps only the head, and the wire trim keeps the head and the
+    the seats' window on a turn with a hosted model (ContextFit.seat_window,
+    AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE) keeps only the head, and the wire trim keeps the head and the
     tail.  The rows stay where they were.  Review of fe99feac3: counts
     moved to the tail survived the wire trim but reached the model less
     often than before through the seats' cut, which comes first."""
@@ -1871,7 +1871,9 @@ def register_outreach_tools(helper, assistant, user_id: str):
             return json.dumps({'success': False, 'error': f'Prospect {prospect_id} not found'})
         refused = refuse_other_goals_prospect('send_outreach_email', prospect)
         if refused is not None:
-            return json.dumps(refused)
+            # Raised with the reply word for word (D2, G2).
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('send_outreach_email', refused)
 
         result = _send_email(
             to_email=prospect['email'],
@@ -1940,7 +1942,9 @@ def register_outreach_tools(helper, assistant, user_id: str):
             return json.dumps({'success': False, 'error': f'Prospect {prospect_id} not found'})
         refused = refuse_other_goals_prospect('create_followup_sequence', prospect)
         if refused is not None:
-            return json.dumps(refused)
+            # Raised with the reply word for word (D2, G2).
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('create_followup_sequence', refused)
 
         try:
             step_list = json.loads(steps) if isinstance(steps, str) else steps
@@ -2029,7 +2033,9 @@ def register_outreach_tools(helper, assistant, user_id: str):
         # 'won' / 'lost' (review of 88b6821f2, S6).
         refused = refuse_other_goals_prospect('move_prospect_stage', prospect)
         if refused is not None:
-            return json.dumps(refused)
+            # Raised with the reply word for word (D2, G2).
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('move_prospect_stage', refused)
 
         old_stage = prospect['stage']
         prospect['stage'] = new_stage

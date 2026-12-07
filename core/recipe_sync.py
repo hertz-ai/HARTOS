@@ -480,6 +480,11 @@ def push_recipe(prompts_dir: str, prompt_id, user_id: str = '',
                 'source_checksum': source_checksum,
                 'pushed_at': envelope['uploaded_at'],
             }
+            # The id the parent knows this agent by (its central row,
+            # sync_agent_to_parent), kept so the agent list can show one
+            # card per agent (recorded_central_ids, #346).
+            if as_prompt_id not in (None, ''):
+                cache[cache_key]['central_id'] = str(as_prompt_id)
             _store_push_cache(cache)
             return True
         # M1: surface as WARNING - cross-device sync silently broken
@@ -516,6 +521,17 @@ def note_settled(prompt_id) -> None:
     if isinstance(entry, dict):
         entry['settled'] = True
         _store_push_cache(cache)
+
+
+def recorded_central_ids() -> dict:
+    """{agent id on this node: the id the parent knows it by}, both as text
+    (str(), as the agent list compares ids), for every agent whose last
+    stored push went under another id (push_recipe's ``as_prompt_id``, kept
+    since #346).  An agent pushed before the id was kept has no entry here
+    until it is sent again."""
+    return {str(pid): str(entry['central_id'])
+            for pid, entry in _load_push_cache().items()
+            if isinstance(entry, dict) and entry.get('central_id') not in (None, '')}
 
 
 #: A pull the parent refused DEFINITIVELY (it answered 404, 403 or 410 for

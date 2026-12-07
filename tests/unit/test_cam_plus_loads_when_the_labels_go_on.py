@@ -75,7 +75,7 @@ class _Stream:
     def run(self, messages, loads_after=None, path='/?user_id=42'):
         model = _transcriber([])
 
-        def _decode(buf, keep_buffer=False, language=None, kind='final'):
+        def _decode(buf, keep_buffer=False, language=None, kind='final', languages=None):
             self._note(('decode', 'interim' if keep_buffer else kind))
             return model(buf, keep_buffer=keep_buffer, language=language, kind=kind)
         setup = mock.Mock()

@@ -247,12 +247,6 @@ class TestAPauseForTheUserIsNotAFailure:
         assert 'action 2 did not finish' in rec.messages[0]
         assert 'actions 3 to 4 were not reached' in rec.messages[0]
 
-    @pytest.mark.parametrize('value,needs', [
-        ('no', True), ('No - I need the likes of the user', True),
-        (' no', True), ('yes', False), ('', False), (None, False)])
-    def test_the_shared_rule(self, lh, value, needs):
-        assert lh.autonomy_needs_user(value) is needs
-
     def test_the_waiting_states_are_exactly_the_three_the_enum_names(self, lh):
         assert lh.ACTION_STATES_AWAITING_USER == frozenset({
             lh.ActionState.PENDING, lh.ActionState.FALLBACK_REQUESTED,

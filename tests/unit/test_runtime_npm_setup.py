@@ -426,7 +426,9 @@ def gated(env, monkeypatch):
     asks = []
     answer = {'value': 'granted'}
 
-    def ask_owner_for_setup(capability, *, reason):
+    # The real signature (capability_setup.ask_owner_for_setup): df1d31411
+    # passes the card the list of what the setup downloads as items=.
+    def ask_owner_for_setup(capability, *, reason, items=None):
         asks.append((capability, reason))
         return answer['value']
     import integrations.agent_engine.capability_setup as capability_setup
