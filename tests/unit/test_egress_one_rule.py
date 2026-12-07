@@ -75,7 +75,9 @@ class _CrossbarSession:
         self.published = []
         self._loop = asyncio.new_event_loop()
 
-    def publish(self, uri, payload):
+    # options=: e1487ae50 publishes with PublishOptions(acknowledge=True), so
+    # a relayed push counts only once the router has it.
+    def publish(self, uri, payload, options=None):
         self.published.append((uri, payload))
         done = self._loop.create_future()
         done.set_result(None)

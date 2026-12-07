@@ -113,6 +113,15 @@ class APinListIsCheckedOnlyAgainstItsOwnFolder(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._remove)
+        # The stand-in files carry the Windows build's names (the only build
+        # pinned), so the library is looked up by its Windows name on every
+        # OS, as test_model_setup_has_the_files_only_when_every_pinned_build_
+        # is_on_disk does: on Linux _library_path looked for
+        # libnemo_speech_asr_c.so and found nothing.  Started after _remove is
+        # registered, so the folder is removed on the real platform.
+        p = mock.patch.object(st.sys, 'platform', 'win32')
+        p.start()
+        self.addCleanup(p.stop)
 
     def _remove(self):
         for f in sorted(self.root.rglob('*'), key=lambda p: len(p.parts), reverse=True):

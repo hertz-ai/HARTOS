@@ -32,6 +32,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from core.tool_refusal import ToolRefused  # noqa: E402
+
 
 # ── 1. Funnel link health ──────────────────────────────────────────
 
@@ -111,17 +113,21 @@ def _consent(granted: bool):
 
 
 def test_external_post_blocked_without_consent():
+    """Blocked is a refusal the tool raises (D2; #370 item 12); its fields
+    are the whole reply."""
     funcs = _marketing_funcs()
-    with _consent(False):
-        out = json.loads(funcs['post_to_channel']('twitter', 'hello world'))
+    with _consent(False), pytest.raises(ToolRefused) as refused:
+        funcs['post_to_channel']('twitter', 'hello world')
+    out = refused.value.fields
     assert out['success'] is False
     assert out['consent_required'] == 'public_exposure'
 
 
 def test_external_browser_post_blocked_without_consent():
     funcs = _marketing_funcs()
-    with _consent(False):
-        out = json.loads(funcs['post_to_channel_via_browser']('hackernews', 'hi'))
+    with _consent(False), pytest.raises(ToolRefused) as refused:
+        funcs['post_to_channel_via_browser']('hackernews', 'hi')
+    out = refused.value.fields
     assert out['ok'] is False
     assert out['consent_required'] == 'public_exposure'
 
@@ -129,10 +135,12 @@ def test_external_browser_post_blocked_without_consent():
 def test_external_post_proceeds_with_consent():
     """With consent the gate passes — the result is no longer consent_required
     (it falls through to the adapter lookup, which is fine; the point is the gate
-    did not block)."""
+    did not block).  Twitter cannot be connected here, so the lookup's answer
+    is a refusal the tool raises (D2; #370 item 12), read from its fields."""
     funcs = _marketing_funcs()
-    with _consent(True):
-        out = json.loads(funcs['post_to_channel']('twitter', 'hello world'))
+    with _consent(True), pytest.raises(ToolRefused) as refused:
+        funcs['post_to_channel']('twitter', 'hello world')
+    out = refused.value.fields
     assert 'consent_required' not in out
 
 
@@ -149,13 +157,15 @@ def test_browser_post_proceeds_with_consent():
 
 def test_internal_platform_post_is_not_consent_gated():
     """create_social_post stays on-platform — it must NOT require public_exposure
-    even when external consent is denied."""
+    even when external consent is denied: it goes on to the database, whose
+    error here raises to the executor's one catch (review rv_c33e F2: its
+    catch-all, which answered it as JSON, is gone), never consent_required."""
     funcs = _marketing_funcs()
     with _consent(False), \
          patch('integrations.social.models.get_db',
                side_effect=RuntimeError('no db in test')):
-        out = json.loads(funcs['create_social_post']('title', 'body'))
-    assert 'consent_required' not in out
+        with pytest.raises(RuntimeError, match='no db in test'):
+            funcs['create_social_post']('title', 'body')
 
 
 def test_external_post_allowed_fails_closed_on_error():
@@ -602,6 +612,16 @@ def _post(*args, **kwargs):
     return json.loads(_marketing_funcs()['post_to_channel'](*args, **kwargs))
 
 
+def _refused_post(*args, **kwargs):
+    """The real post_to_channel tool on a post it cannot make: it raises its
+    refusal (D2: a failed tool call raises once and is caught once; #370
+    item 12), whose fields are the whole reply it used to return."""
+    with pytest.raises(ToolRefused) as refused:
+        _marketing_funcs()['post_to_channel'](*args, **kwargs)
+    assert refused.value.tool == 'post_to_channel'
+    return refused.value.fields
+
+
 def _destination(world, channel, chat_id):
     """The owner chose ``chat_id`` for ``channel`` on the Channels page."""
     world.admin._channels[channel] = {'channel_type': channel, 'enabled': True,
@@ -662,7 +682,7 @@ def test_a_send_the_channel_refuses_is_reported_as_not_sent(world):
     tg = _Adapter('telegram', SendResult(success=False, error='chat not found'))
     world.registry.register(tg)
     _destination(world, 'telegram', '-1001')
-    out = _post('Telegram', 'hello')
+    out = _refused_post('Telegram', 'hello')
     assert len(tg.sent) == 1
     assert (out['success'], out['sent']) == (False, False)
     assert out['posts'][0]['error'] == 'chat not found'
@@ -739,7 +759,7 @@ def test_a_file_outside_the_data_folder_is_not_attached_and_nothing_posts(
     world.registry.register(tg)
     _destination(world, 'telegram', '-1001')
     with patch('core.platform_paths.get_data_dir', return_value=str(data)):
-        out = _post('telegram', 'demo', media_url=str(outside))
+        out = _refused_post('telegram', 'demo', media_url=str(outside))
     assert tg.sent == []
     assert out['sent'] is False and 'data folder' in out['error']
 
@@ -749,7 +769,7 @@ def test_nothing_is_posted_while_the_channel_loop_is_down(world):
     world.registry.register(tg)
     _destination(world, 'telegram', '-1001')
     world.integration._loop = None
-    out = _post('telegram', 'hello')
+    out = _refused_post('telegram', 'hello')
     assert tg.sent == []
     assert (out['success'], out['sent']) == (False, False)
 
@@ -788,7 +808,7 @@ def test_a_channel_its_answer_could_never_start_asks_nothing(world, channel):
     """Twitter needs five credentials, and Slack needs SLACK_APP_TOKEN on
     the server: register_channel starts neither from one value, so no card
     is filed (the rejected version filed five for Twitter)."""
-    out = _post(channel, 'hello')
+    out = _refused_post(channel, 'hello')
     assert _credential_asks() == [] and _card_requests(world) == []
     assert (out['sent'], out['needs_owner'], out['cannot_connect_here']) == (
         False, False, True)
@@ -799,7 +819,7 @@ def test_a_channel_where_no_answer_could_be_used_asks_nothing(world, channel):
     """On a person-to-person channel every destination needs a
     subscription, which the owner cannot give on a card: connecting it or
     asking where posts go only led to answers refused on every post."""
-    out = _post(channel, 'hello')
+    out = _refused_post(channel, 'hello')
     assert _credential_asks() == [] and _card_requests(world) == []
     assert world.cards == [] and world.wired == []
     assert (out['sent'], out['needs_owner'], out['cannot_post_here']) == (
@@ -903,12 +923,12 @@ def test_a_start_that_could_not_be_scheduled_asks_nothing_and_keeps_no_try(
                         or {'success': False,
                             'error': f'the channel loop is not running for {cred}'})
     _owner_enters(TOKEN)
-    first = _post('telegram', 'hello')
+    first = _refused_post('telegram', 'hello')
     assert first.get('cannot_connect_here') is True
     assert first['needs_owner'] is False and first['sent'] is False
     assert 'the channel loop is not running' in first['error']
     assert TOKEN not in json.dumps(first)
-    second = _post('telegram', 'hello')
+    second = _refused_post('telegram', 'hello')
     assert world.wired == [('telegram', TOKEN), ('telegram', TOKEN)]
     assert second.get('cannot_connect_here') is True
     assert world.watched == [] and _card_requests(world) == []
@@ -961,7 +981,7 @@ def test_a_newer_connect_with_another_value_is_never_overwritten(world):
     register('telegram', json.dumps({'bot_token': OTHER}))   # B, another way
     _watch_ends(world, connected=True)
     world.registry.register(_Adapter('telegram', status=ChannelStatus.DISCONNECTED))
-    out = _post('telegram', 'hello')                 # B has dropped
+    out = _refused_post('telegram', 'hello')         # B has dropped
     assert world.wired == [('telegram', TOKEN), ('telegram', OTHER)]
     assert out.get('connected_elsewhere') is True and out['needs_owner'] is False
     assert _card_requests(world) == []
@@ -1038,7 +1058,7 @@ def test_a_newer_start_while_the_owner_value_was_unreadable_is_never_overwritten
         _register_another_way(OTHER)                 # B, another way
     _watch_ends(world, connected=True)
     world.registry.register(_Adapter('telegram', status=ChannelStatus.DISCONNECTED))
-    out = _post('telegram', 'hello')                 # B has dropped
+    out = _refused_post('telegram', 'hello')         # B has dropped
     assert world.wired == [('telegram', TOKEN), ('telegram', OTHER)]
     assert out.get('connected_elsewhere') is True and out['needs_owner'] is False
     assert _card_requests(world) == []
@@ -1072,7 +1092,7 @@ def test_a_reconnect_that_cannot_start_is_not_reported_as_connecting(
     monkeypatch.setattr(api_channels, '_wire_live_adapter',
                         lambda ch, cred: world.wired.append((ch, cred))
                         or {'success': False, 'error': 'the channel loop is down'})
-    out = _post('telegram', 'hello')
+    out = _refused_post('telegram', 'hello')
     assert world.wired == [('telegram', TOKEN), ('telegram', TOKEN)]
     assert out.get('cannot_connect_here') is True and out.get('connecting') is None
 
@@ -1093,11 +1113,11 @@ def test_another_start_during_a_refused_register_is_not_taken_as_ours(
         return {'success': True}
     monkeypatch.setattr(api_channels, '_wire_live_adapter', wire)
     _owner_enters(TOKEN)
-    out = _post('telegram', 'hello')
+    out = _refused_post('telegram', 'hello')
     assert out.get('cannot_connect_here') is True and out['needs_owner'] is False
     assert TOKEN not in json.dumps(out)
     _watch_ends(world, connected=False)              # the other start fails
-    later = _post('telegram', 'hello')
+    later = _refused_post('telegram', 'hello')
     assert later.get('value_refused') is None
     assert _card_requests(world) == []
 
@@ -1212,11 +1232,11 @@ def test_an_owner_who_said_no_is_not_asked_again(world):
 def test_a_node_with_no_owner_connects_nothing_and_asks_no_one(
         world, monkeypatch):
     monkeypatch.delenv('HEVOLVE_OWNER_USER_ID')
-    out = _post('telegram', 'hello')
+    out = _refused_post('telegram', 'hello')
     assert _credential_asks() == [] and _card_requests(world) == []
     assert out['needs_owner'] is True and 'no owner' in out['error']
     world.registry.register(_Adapter('telegram'))
-    out = _post('telegram', 'hello')
+    out = _refused_post('telegram', 'hello')
     assert world.cards == [] and out['sent'] is False
 
 
@@ -1272,7 +1292,7 @@ def test_a_refused_answer_is_named_in_the_next_question(world):
 
 def test_a_channel_with_no_catalog_entry_asks_nothing_and_names_the_browser(
         world):
-    out = _post('linkedin', 'hello')
+    out = _refused_post('linkedin', 'hello')
     assert _card_requests(world) == [] and world.cards == []
     assert (out['success'], out['sent']) == (False, False)
     assert 'post_to_channel_via_browser' in out['error']

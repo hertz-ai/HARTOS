@@ -394,6 +394,22 @@ def test_a_text_turn_is_not_told(dispatcher, turn_voice):
         'sing me a rhyme')
 
 
+def test_a_draft_whose_sing_line_cannot_be_read_goes_on_and_says_why(
+        dispatcher, turn_voice, monkeypatch, caplog):
+    """rv_d087 / rv_sing_excepts (12-06): the draft's import of the sing line
+    swallowed a failure with no trace (owner: no silent exception)."""
+    import logging
+    turn_voice({'turn': TURN, 'avatar_id': None, 'media_mode': 'audio',
+                'language': 'en'})
+    monkeypatch.setitem(sys.modules, 'integrations.channels.media.tts_text_normalizer', None)
+    with caplog.at_level(logging.WARNING):
+        prompt = dispatcher._build_draft_classifier_prompt('sing me a rhyme')
+    assert SING_TAG_INSTRUCTION not in prompt
+    said = [r for r in caplog.records if 'sing line could not be read' in r.getMessage()]
+    assert said, [r.getMessage() for r in caplog.records][-10:]
+    assert said[0].exc_info
+
+
 def test_the_instruction_asks_for_no_attribute_and_no_quote():
     """Quote marks are cut from a chat reply before speech and the draft
     answers in one-line JSON: an attribute would come out broken."""

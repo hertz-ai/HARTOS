@@ -17,6 +17,11 @@ says it: the register_channel tool, the card's answer, the connect form
 the reason of the build its reader just ran: another thread's build (boot
 restore) neither clears it nor replaces it.
 
+D2 (hartos-84, 2026-12-04): register_channel raises what it could not do
+instead of answering "Error registering channel: ...", so the card's answer
+and the connect form, which call it directly, say that error themselves
+(agent_tools.register_channel_says) rather than answer a 500.
+
 Each test runs the real _wire_live_adapter, register_channel, _build_adapter
 and teams_adapter module, imported afresh with botbuilder's import made to
 fail.  Stand-ins only for the boundaries: the channel loop, the adapter
@@ -97,11 +102,18 @@ class _FakeApi:
         pass
 
 
-def _owner_answers(monkeypatch, integration, values):
+class _FullDisk(_FakeApi):
+    """An admin config store on a full disk: saving it raises."""
+
+    def _save_config(self):
+        raise OSError(28, 'No space left on device')
+
+
+def _owner_answers(monkeypatch, integration, values, api=None):
     """The owner's answer to the Teams card, through consent_api."""
     monkeypatch.setenv('HEVOLVE_OWNER_USER_ID', 'owner-1')
     monkeypatch.setattr('integrations.channels.admin.api.get_api',
-                        lambda: _FakeApi())
+                        lambda: api or _FakeApi())
 
     def _no_db():
         raise RuntimeError('no db in this test')
@@ -228,6 +240,43 @@ def test_the_connect_form_says_it_too(no_botbuilder, desktop, monkeypatch):
         with db_session() as db:
             db.query(UserChannelBinding).filter_by(
                 user_id=str(reg['id'])).delete()
+
+
+def test_a_start_that_raises_tells_the_owner_why_on_the_card(monkeypatch):
+    """register_channel raises what it could not do (D2: a tool raises, and
+    only the agent's executor catches) where it used to answer "Error
+    registering channel: ...".  The owner's answer to the card is not the
+    agent's call: its 409 still names the error (here the channel settings
+    cannot be saved, the disk is full), not an uncaught 500."""
+    refused = _owner_answers(
+        monkeypatch, _integration(),
+        {'app_id': 'app-id-1', 'app_password': 'pw-secret-1'}, api=_FullDisk())
+    assert refused is not None
+    message, status = refused
+    assert status == 409
+    assert message.startswith(
+        'teams was not started: Error registering channel: '
+        '[Errno 28] No space left on device'), message
+    assert 'pw-secret-1' not in message and 'app-id-1' not in message
+
+
+def test_a_start_that_raises_tells_the_connect_form_why(monkeypatch):
+    """The same raise from the connect form's submit (_connect_from_form,
+    which POST /<channel>/connect and /bindings use) is its 400 naming the
+    error, not an uncaught 500."""
+    from flask import Flask, g
+    from integrations.social.api_channels import _connect_from_form
+    monkeypatch.setattr('integrations.channels.admin.api.get_api',
+                        lambda: _FullDisk())
+    _use(monkeypatch, _integration())
+    with Flask(__name__).test_request_context(method='POST'):
+        g.user_id = 'owner-1'
+        resp, status = _connect_from_form(
+            'teams', {'app_id': 'app-id-1', 'app_password': 'pw-secret-1'})
+        body = resp.get_json()
+    assert status == 400
+    assert body == {'success': False, 'error': (
+        'Error registering channel: [Errno 28] No space left on device')}, body
 
 
 def test_a_login_probe_says_it_too(no_botbuilder, desktop):

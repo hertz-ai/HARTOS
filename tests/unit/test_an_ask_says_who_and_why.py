@@ -125,13 +125,16 @@ SPEECH = '1794031134533'
 def _what_the_model_reads(prompt_id=SPEECH):
     """ask_person as an agent gets it: its description, its parameters'
     descriptions (the Annotated metadata autogen puts in the tool schema) and
-    the function."""
+    the function, answering what the model reads: a refused ask raises
+    core.tool_refusal.ToolRefused with its reply word for word (design d2;
+    tests/unit/tool_reply)."""
     import typing
     from integrations.agent_engine import person_ask
+    from tests.unit.tool_reply import as_the_model_reads
     _name, desc, func = person_ask.ask_person_tool('10202', prompt_id)
     hints = typing.get_type_hints(func, include_extras=True)
     params = [str(m) for h in hints.values() for m in getattr(h, '__metadata__', ())]
-    return desc, params, func
+    return desc, params, as_the_model_reads(func)
 
 
 def _json_objects(text):

@@ -17,7 +17,8 @@ something other than spaces, then the next '>', anywhere in the key, is a
 placeholder nobody filled (the review of this change measured 48 logged
 placeholder calls in 5 spellings, all of that shape, and no stored key outside
 the incident's own record).  The
-tools answer with an "Error: ..." reply, which core.constants.tool_reply_failed
+tools raise core.tool_refusal.ToolRefused; the model reads its "Error: ..."
+reply (tests/unit/tool_reply), which core.constants.tool_reply_failed
 reads as a failed call, so the REUSE fabrication gate re-steers the action
 instead of crediting it.
 
@@ -76,7 +77,11 @@ def _tools(store, user_id=LEARNER):
         'strip_json_values': lambda d: d,
         'save_conversation_db': lambda *a, **k: None,
     }
-    return {name: fn for name, _desc, fn in build_core_tool_closures(ctx)}
+    # As the model reads them: a refused call raises
+    # core.tool_refusal.ToolRefused (design d2), read here as its text.
+    from tests.unit.tool_reply import as_the_model_reads
+    return {name: as_the_model_reads(fn)
+            for name, _desc, fn in build_core_tool_closures(ctx)}
 
 
 def _store():

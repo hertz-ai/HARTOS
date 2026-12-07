@@ -167,7 +167,7 @@ def _decoder(decodes, ended, final_s=0.0, model=None):
     ``decodes`` and (kind, when it ended) of every final in ``ended``."""
     hear = model or _transcriber(decodes)
 
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         if model is not None:
             decodes.append(('interim' if keep_buffer else kind, buf.getvalue()))
         out = hear(buf, keep_buffer=keep_buffer, language=language, kind=kind)
@@ -330,7 +330,7 @@ class NoWordIsDroppedOnFewerAnswersThanRuleOneNeeds(unittest.TestCase):
         stream = _marked([(10.3, ROOM)])
         labels, decodes, ended = _Labels(), [], []
 
-        def _room_words(buf, keep_buffer=False, language=None, kind='final'):
+        def _room_words(buf, keep_buffer=False, language=None, kind='final', languages=None):
             data = buf.getvalue()
             if keep_buffer:
                 wt._decode_timing.quiet_s = None

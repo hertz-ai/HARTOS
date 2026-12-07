@@ -127,8 +127,11 @@ def _tool(request_id='msg_1795692632118_6tuxrs'):
     func = person_ask.ask_person_tool(PERSON, AGENT, request_id=lambda: request_id)[2]
 
     def in_the_turn(*args, **kwargs):
+        # What the model reads: a refused ask raises ToolRefused with its
+        # reply word for word (design d2; tests/unit/tool_reply).
+        from tests.unit.tool_reply import reply_of
         with request_id_context(request_id):
-            return func(*args, **kwargs)
+            return reply_of(func, *args, **kwargs)
     return in_the_turn
 
 

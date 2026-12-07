@@ -8,8 +8,8 @@ WHY FOUR, AND WHY THAT IS THE WHOLE STORY.
 
     learn success  — first time an instruction is seen (no matching recipe)
     reuse success  — a banked recipe MATCHED, i.e. every REUSE walk
-    screenshot failure                }  TOOL_FAILURE_RESULTS, the strings
-    generic failure                   }  the fabrication gate keys on
+    screenshot failure                }  one raised refusal
+    generic failure                   }  (response_view.failure_refusal)
 
 The history of this defect is a history of fixing one at a time:
 
@@ -29,9 +29,11 @@ The failure exits matter most: that is where the model decides whether to
 retry, adapt, or tell the user it could not — and it was handed a bare
 constant with no record of what had been attempted.
 
-DELIBERATELY UNCHANGED: the TOOL_FAILURE_RESULTS strings themselves.  The
-fabrication gate matches them by SUBSTRING, so the observation is APPENDED
-after the constant; a refusal still reads as a refusal and a failed action
+The failure exits RAISE (design d2, owner D1/D2 2026-12-01): they returned
+a TOOL_FAILURE_RESULTS string with the observation appended.  The raised
+core.tool_refusal.ToolRefused reaches the model through the executor's one
+catch as text that opens "Error:", which the fabrication gate
+(core.constants.tool_reply_failed) reads as failed, so a failed action
 still cannot count as completed.
 """
 
@@ -94,17 +96,14 @@ class TestEveryExitCarriesWhatItSaw(unittest.TestCase):
 
     def test_the_failure_returns_carry_it_too(self):
         """Where knowing what was ATTEMPTED matters most."""
-        i = self.src.find('TOOL_FAILURE_RESULTS[1]')
-        self.assertNotEqual(i, -1, 'the failure branch changed shape')
-        window = self.src[i:i + 1600]
-        # The reply is built by response_view.failure_reply (one builder for
-        # CREATE and REUSE); it is the one that reads both.
+        # The refusal is built by response_view.failure_refusal (one builder
+        # for CREATE and REUSE); it is the one that reads both.
         self.assertIn(
-            '_rv.failure_reply(_failure, response)', window,
-            'the failure branch returns a bare constant. The loop records '
-            'every command it fired and its reasoning on EVERY exit and '
-            'publishes exit_reason precisely so the caller can be honest '
-            '(local_loop.py:756) — this branch threw all of it away.')
+            'raise _rv.failure_refusal(response)', self.src,
+            'the failure branch no longer raises the one refusal. The loop '
+            'records every command it fired and its reasoning on EVERY exit '
+            'and publishes exit_reason precisely so the caller can be honest '
+            '(local_loop.py:756).')
         from integrations.vlm import response_view
         run = {'status': 'incomplete', 'exit_reason': 'timeout',
                'execution_time_seconds': 5,
@@ -113,7 +112,7 @@ class TestEveryExitCarriesWhatItSaw(unittest.TestCase):
                                                     'reasoning': 'list it',
                                                     'result': 'a.txt',
                                                     'ok': True}}]}
-        reply = response_view.failure_reply('FAILED', run)
+        reply = str(response_view.failure_refusal(run))
         self.assertIn(
             response_view.observation_text(run), reply,
             'the failure reply does not carry what the run observed')
@@ -122,13 +121,18 @@ class TestEveryExitCarriesWhatItSaw(unittest.TestCase):
             'the failure branch does not say WHY the loop stopped, though '
             'exit_reason is published for exactly that')
 
-    def test_the_failure_contract_is_untouched(self):
-        """TOOL_FAILURE_RESULTS is the fabrication gate's key — append, never
-        substitute."""
-        for k in ('TOOL_FAILURE_RESULTS[0]', 'TOOL_FAILURE_RESULTS[1]'):
-            self.assertIn(k, self.src,
-                          '%s was removed; the fabrication gate keys on these '
-                          'exact strings to tell a refusal from real work' % k)
+    def test_the_failed_call_reads_as_failed(self):
+        """The fabrication gate tells a refusal from real work by
+        core.constants.tool_reply_failed: the raised refusal's text is
+        failed, for each way a run can end without finishing."""
+        from core.constants import tool_reply_failed
+        from integrations.vlm import response_view
+        for run in ({'status': 'incomplete', 'exit_reason': 'timeout'},
+                    {'status': 'blocked', 'exit_reason': 'consent_required'},
+                    {'status': 'error',
+                     'message': 'Failed to capture screenshot'}):
+            reply = str(response_view.failure_refusal(run))
+            self.assertTrue(tool_reply_failed(reply), reply)
 
     def test_this_module_no_longer_parses_the_response_itself(self):
         """One shape, one reader."""

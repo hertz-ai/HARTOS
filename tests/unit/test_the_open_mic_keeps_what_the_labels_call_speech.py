@@ -91,7 +91,7 @@ def _transcriber(decodes, interim_text=None):
     how long ago its last word ended.  A final's words carry their times, as
     the worker's do (_transcribe_final), so the speech labels' keep rule
     hears every final here (rv_stt2 F1: without them it never ran)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         loud = _loud(data)
         decodes.append(('interim' if keep_buffer else kind, data))
@@ -255,7 +255,7 @@ def _writes_words_for_any_sound(decodes):
     """A stand-in decode that writes words for any sound, as Whisper wrote
     "Thank you." for a first second of room on build #24, and records every
     decode as (the final's kind or 'interim', its audio)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         decodes.append(('interim' if keep_buffer else kind, data))
         if keep_buffer:
@@ -477,7 +477,7 @@ class TheCeilingCarryAndTheCut(unittest.TestCase):
         kinds, heard = [], []
         model = _wordy_model()
 
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if not keep_buffer:
                 kinds.append((kind, len(buf.getvalue())))
             return model(buf, keep_buffer=keep_buffer, language=language, kind=kind)

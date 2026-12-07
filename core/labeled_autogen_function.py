@@ -20,10 +20,11 @@ This module closes that gap:
      `core.tool_logging.log_tool_execution` decorator, which:
        - Branches sync vs async via `inspect.iscoroutinefunction(func)`.
        - Emits the per-tool UI status BEFORE invocation.
-       - Logs entry, args, success result, errors (with traceback).
+       - Logs entry, args and the success result.
        - Coerces non-string returns to str.
-       - Returns a structured JSON error envelope on exception (autogen
-         friendly — the LLM sees the failure as a normal tool output).
+       - Lets an exception through (plain_errors=False): the autogen
+         executor's one catch (hartos.helper.executor_refusal) answers
+         the model and writes the failed call's one log record (D2).
 
   4. Passes the wrapped function to `autogen.register_function` with
      identical `caller`/`executor`/`name`/`description` kwargs.
@@ -84,9 +85,10 @@ def register_labeled_function(
     tool_name = name or func.__name__
     register_tool_label(tool_name, ui_label)
 
-    # Canonical chokepoint — preserves the sync/async branch, structured
-    # error envelope, str-coercion, and publish_chat_stage emit.  All
-    # behavior lives in one place (CLAUDE.md Gate 4: no parallel paths).
+    # Canonical chokepoint — preserves the sync/async branch,
+    # str-coercion, and publish_chat_stage emit; a raise goes on to the
+    # executor's one catch.  All behavior lives in one place (CLAUDE.md
+    # Gate 4: no parallel paths).
     wrapped = log_tool_execution(func)
 
     return _autogen_register_function(

@@ -25,6 +25,7 @@ These tests call the real lifecycle_hooks functions on the real state machine;
 only the registries and the learning sinks are faked (the shared harness).
 """
 import hashlib
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -72,6 +73,19 @@ def _agent(*tools, **extra):
                            **extra)
 
 
+def _told(call_id):
+    """A send that tells the person something and asks nothing.  Every
+    delivered send declares which it is since 2026-10-31
+    (core.agent_tools.send_message_to_user: expects_reply is required, and
+    a call without it fails and sends nothing).  The 10-05 dump's sends
+    predate the argument; left undeclared, a send counts as an ask
+    (lifecycle_hooks.send_is_ask), and an open ask holds any step's verdict
+    (the forward fix of a3f3acd2d)."""
+    return _call(call_id, 'send_message_to_user',
+                 json.dumps({'text': 'One moment, I am reading your progress.',
+                             'expects_reply': False}))
+
+
 def _live_window():
     """Action 1 as the 23:53 dump shows it: the model sends a message and
     reads the history, the ChatInstructor re-posts the action, the named tool
@@ -83,12 +97,12 @@ def _live_window():
     """
     return [
         _DISPATCH_1,
-        _call('m1', 'send_message_to_user'), _result('m1', _SENT),
+        _told('m1'), _result('m1', _SENT),
         _call('h1', 'get_chat_history'), _result('h1', _HISTORY),
         _DISPATCH_1,
         _call('g1', 'get_data_by_key', '{"key": "tutor.progress"}'),
         _result('g1', _PROGRESS),
-        _call('m2', 'send_message_to_user'), _result('m2', _SENT),
+        _told('m2'), _result('m2', _SENT),
         _DISPATCH_1,
         {'role': 'user', 'name': 'Assistant', 'content': _PROSE},
     ]
@@ -214,7 +228,7 @@ class TestNoReceiptStillMeansNoCompletion(_CreateHarness):
         read are not get_data_by_key (#147's rule, on the derived path)."""
         self._refused(msgs=[
             _DISPATCH_1,
-            _call('m1', 'send_message_to_user'), _result('m1', _SENT),
+            _told('m1'), _result('m1', _SENT),
             _call('h1', 'get_chat_history'), _result('h1', _HISTORY)])
 
     def test_the_named_tools_failed_result_is_not_a_receipt(self):
@@ -248,8 +262,7 @@ class TestNoReceiptStillMeansNoCompletion(_CreateHarness):
         self.assertEqual(result['action'], 'force_completion')
 
     def test_repeated_unfindable_claims_still_end_gave_up(self):
-        self._set_log([_DISPATCH_1, _call('m1', 'send_message_to_user'),
-                       _result('m1', _SENT)])
+        self._set_log([_DISPATCH_1, _told('m1'), _result('m1', _SENT)])
         self._state(S.IN_PROGRESS)
         actions = [self._hook(self._verdict(
             {'message_index': 2, 'kind': 'tool_receipt'}))['action']

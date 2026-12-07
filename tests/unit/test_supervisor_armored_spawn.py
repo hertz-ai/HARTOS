@@ -153,6 +153,47 @@ def test_snippet_installs_hook_and_imports_real_bundle():
 
 @pytest.mark.skipif(not _armor_available(),
                     reason="hevolvearmor native / cryptography not available")
+def test_snippet_opens_a_bundle_whose_key_starts_with_a_carriage_return():
+    """Build #32 (12-06): its random key began with 0x0d.  The snippet stripped
+    the raw bytes to 31, took them for hex, failed, and the HevolveAI server
+    started without the armor hook.  The same bundle, made with such a key,
+    must import through the EXACT supervisor snippet."""
+    ah = _load_producer()
+    tmp = tempfile.mkdtemp(prefix='armor_cr_')
+    try:
+        pkg = os.path.join(tmp, 'src', 'armed_cr_fixture')
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, '__init__.py'), 'w') as f:
+            f.write('')
+        with open(os.path.join(pkg, 'bar.py'), 'w') as f:
+            f.write('ANSWER = 42\n')
+
+        key = b'\r' + ah.generate_key()[1:]
+        mods = os.path.join(tmp, 'modules')
+        stats = ah.armor_package(pkg, os.path.join(mods, 'armed_cr_fixture'), key, False)
+        assert stats['failed'] == 0
+        key_file = os.path.join(tmp, '_key.bin')
+        with open(key_file, 'wb') as f:
+            f.write(key)
+
+        env = dict(os.environ)
+        env['HEVOLVE_ARMORED_DIR'] = mods
+        env['HEVOLVE_ARMOR_KEY_FILE'] = key_file
+        env['PYTHONPATH'] = (os.path.join(ROOT, 'hevolvearmor')
+                             + os.pathsep + env.get('PYTHONPATH', ''))
+        prog = hs._ARMOR_INSTALL_SNIPPET + (
+            "import armed_cr_fixture.bar as b\n"
+            "print('RESULT', b.ANSWER)\n"
+        )
+        r = subprocess.run([sys.executable, '-c', prog],
+                           capture_output=True, text=True, env=env, timeout=120)
+        assert 'RESULT 42' in r.stdout, (r.stdout + '\n' + r.stderr)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.mark.skipif(not _armor_available(),
+                    reason="hevolvearmor native / cryptography not available")
 def test_snippet_is_noop_without_bundle():
     """Dev path: no HEVOLVE_ARMORED_DIR → the snippet does nothing, no error,
     so the api_server import that follows loads the plain on-disk package."""

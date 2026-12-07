@@ -59,9 +59,9 @@ autobahn==23.6.2
 #     reuse_recipe.create_agents_for_role passes it, so the role group raised
 #     TypeError at construction (CI: 3 setup ERRORs in the group-log tests).
 #   - MessageHistoryLimiter / MessageTokenLimiter do not pop a window that
-#     opens on a tool result; helper._context_limiter_classes corrects the
-#     0.2.37 pop, so under 0.2.35 it duplicated the newest message and ran
-#     past the token budget (CI: 85 failures in
+#     opens on a tool result; core.llm_outbound_logger._seat_limiter_classes
+#     corrects the 0.2.37 pop, so under 0.2.35 it duplicated the newest
+#     message and ran past the token budget (CI: 85 failures in
 #     test_context_limiters_keep_the_newest.py).
 # Requires-Dist is identical to pyautogen 0.2.35; Requires-Python is >=3.8,<3.13.
 # ddgs SERP parsing (see the ddgs note above) - NOT transitive in this image
