@@ -649,6 +649,13 @@ def _load_prospects() -> Dict:
 def _save_prospects(data: Dict):
     """Save prospect data to local JSON store. Thread-safe.
 
+    Written through core.file_cache.atomic_json_write, the one atomic JSON
+    writer, so a save cut off part way never cuts the store: a failed save
+    (a full disk) leaves the store as it was, removes its temp file and
+    raises; a crash or kill leaves the store as it was, with at most a
+    hidden temp file beside it.  The in-place write it replaces left a
+    cut-off store, which reads as empty (#384a).
+
     Safety: refuses to overwrite non-empty data with empty data.  Before an
     empty save, no store yet is said at debug; a store that cannot be read
     is written over by the empty store, which is a warning with its
@@ -673,9 +680,8 @@ def _save_prospects(data: Dict):
                                'an empty save (%s: %s); the empty store is '
                                'written over it', _PROSPECT_FILE,
                                type(e).__name__, e, exc_info=True)
-        os.makedirs(os.path.dirname(_PROSPECT_FILE), exist_ok=True)
-        with open(_PROSPECT_FILE, 'w') as f:
-            json.dump(data, f, indent=2, default=str)
+        from core.file_cache import atomic_json_write
+        atomic_json_write(_PROSPECT_FILE, data, indent=2)
 
 
 def _get_erxes():
@@ -1394,16 +1400,15 @@ def _read_held(path: str) -> Dict:
 @contextmanager
 def _held_drafts():
     """The held drafts (a dict by draft id), locked for the caller's
-    read-modify-write and saved when the block ends without raising."""
+    read-modify-write and saved when the block ends without raising,
+    through core.file_cache.atomic_json_write: a failed save (a full disk)
+    leaves the file as it was, removes its temp file and raises (#384a)."""
+    from core.file_cache import atomic_json_write
     with _held_lock:
         path = _held_file()
         data = _read_held(path)
         yield data['drafts']
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, default=str)
-        os.replace(tmp, path)
+        atomic_json_write(path, data, indent=2)
 
 
 def _goalless_email_is_held() -> bool:
