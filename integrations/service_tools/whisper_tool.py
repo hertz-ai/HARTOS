@@ -1387,7 +1387,7 @@ def populate_stt_catalog(catalog) -> int:
          0.87, 0.72, ['multilingual', 'faster-whisper'], 'standard', 50),
         # large-v3-turbo (2026-12-07, #358): here so the registry can fetch and
         # bench it, not to decode live.  Priority 0 keeps small the pick in
-        # every state but turbo loaded by hand: turbo on disk scores
+        # every state where the small row can be picked: turbo on disk scores
         # 92 + 0 + 200 (GPU fit) + 50 (on disk) = 342, under small not on
         # disk at 80 + 65 + 200 = 345.  A swap waits on the bench and the owner.
         ('stt-faster-whisper-turbo',  'Whisper Large v3 Turbo (faster-whisper)', 1.2, 2.0, 1.62,

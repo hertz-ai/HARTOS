@@ -143,7 +143,7 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     # model 2.8 GB + ~1.5 GB KV at the 12288 ctx cap = 4.3 GB min_vram.
     "llm_main":             (4.3,  2.8),
     # STT engines -- one row per faster-whisper size the catalog can pick
-    # (model_orchestrator._CATALOG_TO_VRAM_KEY names all five; the tiny and
+    # (model_orchestrator._CATALOG_TO_VRAM_KEY names every one; the tiny and
     # small rows were missing, so a small-on-GPU worker booked nothing).
     "whisper":              (2.0,  1.5),
     "whisper_tiny":         (0.3,  0.1),    # faster-whisper tiny

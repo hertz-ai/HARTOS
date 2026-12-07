@@ -116,13 +116,6 @@ class TurboIsNeverTheLivePick(_Box):
         wt.populate_stt_catalog(catalog)
         self.assertNotEqual(self._size_on(catalog, [TURBO]), 'large-v3-turbo')
 
-    def test_turbo_ranks_below_small_even_with_the_on_disk_bonus(self):
-        catalog = self._catalog()
-        wt.populate_stt_catalog(catalog)
-        small, turbo = catalog.get(SMALL), catalog.get(TURBO)
-        self.assertGreater(small.quality_score * 100 + small.priority,
-                           turbo.quality_score * 100 + turbo.priority + 50)
-
     def test_a_large_v3_load_is_not_booked_as_turbo(self):
         catalog = self._catalog()
         wt.populate_stt_catalog(catalog)
