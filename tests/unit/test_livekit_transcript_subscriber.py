@@ -10,8 +10,12 @@ fakes for the WS connector.
 """
 from __future__ import annotations
 
+import logging
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 
 class ResampleTest(unittest.TestCase):
@@ -202,6 +206,88 @@ class CrossProducerInvariantTest(unittest.TestCase):
         self.assertEqual(len(urls), 1)
         self.assertIn('call_id=call-LK-7', urls[0])
         self.assertIn('user_id=participant-zed', urls[0])
+
+
+# ── A peer's video frame that cannot be handed off is on the log ────────
+# (owner 2026-07-15: no exception is gulped silently).  A call hands the
+# world model one frame a second, so a failure is logged at the camera's
+# pace (core.failure_log_pace): the first with its traceback, then a count.
+# A frame that meets the call's end is not a failure.
+
+class _Bridge:
+    """The world-model bridge, for a peer who said yes to sharing."""
+
+    def _has_cloud_consent(self, user_id):
+        return True
+
+    def submit_sensor_frame(self, *args):
+        pass
+
+
+class _Executor:
+    def __init__(self, error=None):
+        self.error, self.submitted = error, []
+
+    def submit(self, fn, *args):
+        if self.error:
+            raise self.error
+        self.submitted.append(args)
+
+    def shutdown(self, wait=True):
+        pass
+
+
+@pytest.fixture
+def peer_video(monkeypatch, caplog):
+    from integrations.agent_engine import world_model_bridge
+    import integrations.social.livekit_transcript_subscriber as mod
+    # DRY (Gate 2): the one fresh-pace fixture lives with the pace's own tests.
+    from tests.unit.test_the_camera_is_on_only_while_an_agent_needs_it import (
+        _a_fresh_failure_pace,
+    )
+    pace = _a_fresh_failure_pace(monkeypatch)
+    monkeypatch.setattr(world_model_bridge, 'get_world_model_bridge', lambda: _Bridge())
+    caplog.set_level(logging.DEBUG, logger=mod.logger.name)
+    sub = mod.LiveKitTranscriptSubscriber(
+        call_id='call-LK-9', livekit_url='wss://x', token='t')
+    return SimpleNamespace(sub=sub, pace=pace, warnings=lambda: [
+        r for r in caplog.records
+        if r.name == mod.logger.name and r.levelno >= logging.WARNING])
+
+
+def test_a_frame_hand_off_that_keeps_failing_is_logged_once_then_counted(peer_video):
+    from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
+    sub = peer_video.sub
+    sub._video_executor = _Executor(RuntimeError("can't start new thread"))
+    for _ in range(4):
+        sub._forward_peer_video('alice', b'jpeg')
+    peer_video.pace.now += REPEATED_FAILURE_SUMMARY_S
+    sub._forward_peer_video('alice', b'jpeg')
+    sub._video_executor = _Executor()
+    sub._forward_peer_video('alice', b'jpeg')    # handed off: the pace starts over
+    assert sub._video_executor.submitted == [('alice', b'jpeg', 'peer_user', 0.0)]
+    sub._video_executor = _Executor(RuntimeError("can't start new thread"))
+    sub._forward_peer_video('alice', b'jpeg')
+
+    logged = peer_video.warnings()
+    assert [r.exc_info is not None for r in logged] == [True, False, True], (
+        [r.getMessage() for r in logged])
+    assert 'call-LK-9' in logged[0].getMessage()
+    assert 'failed 4 more times' in logged[1].getMessage()
+    assert "can't start new thread" in logged[1].getMessage()
+
+
+def test_at_the_calls_end_a_frame_is_dropped_silently_and_the_call_forgotten(peer_video):
+    import core.failure_log_pace as pace
+    sub = peer_video.sub
+    sub._video_executor = _Executor(RuntimeError("can't start new thread"))
+    sub._forward_peer_video('alice', b'jpeg')
+    sub.stop()
+    sub._video_executor.error = RuntimeError('cannot schedule new futures after shutdown')
+    sub._forward_peer_video('alice', b'jpeg')    # the frame that met the call's end
+
+    assert len(peer_video.warnings()) == 1, [r.getMessage() for r in peer_video.warnings()]
+    assert pace._failing == {}, "an ended call's failure is kept for the process's life"
 
 
 if __name__ == '__main__':

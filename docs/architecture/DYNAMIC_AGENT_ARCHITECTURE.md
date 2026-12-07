@@ -84,7 +84,6 @@ class DynamicAgentDiscovery:
 - Action (what the agent does)
 - Recipe (step-by-step instructions)
 - Status (done/pending)
-- Autonomy (can_perform_without_user_input)
 - Fallback strategy
 
 ### 2. DynamicAgentExecutor
@@ -140,7 +139,6 @@ class TrainedAgent:
     action: str                # What the agent does
     recipe: List[Dict]         # Step-by-step instructions
     status: str                # "done" | "pending"
-    can_perform_without_user_input: str  # "yes" | "no"
     fallback_action: str       # Fallback strategy
     metadata: Dict             # Additional info
     recipe_file: str           # Path to recipe JSON
@@ -167,7 +165,6 @@ Each agent automatically gets A2A-compatible skills:
     "flow_id": 0,
     "flow_name": "story creation",
     "persona": "creator",
-    "autonomous": true,
     "has_fallback": true,
     "recipe_steps": 4
   }
@@ -223,13 +220,13 @@ info = get_registered_agent_info()
 #   "total_agents": 5,
 #   "by_prompt": {"71": ["71_0", "71_1"], "8888": ["8888_0"]},
 #   "by_persona": {"creator": ["71_0"], "data_analyst": ["8888_0"]},
-#   "autonomous_agents": ["71_0", "8888_0"],
+#   "agents_with_fallback": ["71_0", "8888_0"],
 #   ...
 # }
 
 # Print formatted list
 list_available_agents()
-# Shows: Agent ID | Persona | Status | Autonomous | Has Fallback | Steps
+# Shows: Agent ID | Persona | Status | Has Fallback | Steps
 ```
 
 ---
@@ -291,7 +288,6 @@ Agent ID: 71_0
   Status: done
   Action: Create a 100-word story...
   Recipe Steps: 4
-  Autonomous: yes
   Has Fallback: yes
   Skills: 5
     1. creator_story_creation: Create a 100-word story in dialogue format...
@@ -299,10 +295,10 @@ Agent ID: 71_0
 
 [Prompt 71] Generic Story
 --------------------------------------------------------------------------------
-  ✓ 71_0           | Persona: creator        | ⚡ | 🔄 | Steps: 4
+  ✓ 71_0           | Persona: creator        | 🔄 | Steps: 4
 
 Total: 5 agents
-Legend: ✓=Done ○=Pending ⚡=Autonomous 👤=User-Interactive 🔄=Has-Fallback
+Legend: ✓=Done ○=Pending 🔄=Has-Fallback
 ```
 
 ---

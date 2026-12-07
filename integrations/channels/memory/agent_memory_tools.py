@@ -147,7 +147,7 @@ def create_memory_tools(
         except Exception as e:
             logger.warning(f"Recall failed: {e}")
             from core.tool_refusal import recall_failed
-            return recall_failed('recall_memory', 'MemoryGraph', e)
+            raise recall_failed('recall_memory', 'MemoryGraph', e)
 
     def backtrace_memory(
         memory_id_or_query: str,

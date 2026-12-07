@@ -204,26 +204,26 @@ def build_book_tools(ctx) -> List[Tuple[str, str, Any]]:
         return books[0]
 
     def _no_book(tool, book_name, books=None):
-        """The refusal for a book this call cannot resolve, in the call's own
-        terms.  Owner rule 2026-11-09: a refusal says what was wrong and how
-        to fix it, built by core.tool_refusal so core.tool_logging does not
-        count it as a hintless one."""
+        """The refusal (core.tool_refusal.ToolRefused, which the tool raises)
+        for a book this call cannot resolve, in the call's own terms.  Owner
+        rule 2026-11-09: a refusal says what was wrong and how to fix it."""
         if _no_user():
             # NOT the same problem as an empty library, and the old text sent
             # the agent to ask for a PDF upload -- which cannot help, because
             # there is nobody to upload it for.  _books() returns [] in both
             # cases, which is why the two looked alike here.
-            return tool_refusal.refuse(
+            # RETRY_NEVER carries the sentence telling the person (F3).
+            return tool_refusal.ToolRefused(
                 tool,
                 'this turn carries no user id, so there is no library to search',
-                'Tell the person their session is not identified; uploading a '
-                'book cannot fix it',
+                "The person's session is not identified; uploading a book "
+                "cannot fix it",
                 retry=tool_refusal.RETRY_NEVER)
         names = [str(b.get('book_name') or b.get('filename') or '').strip()
                  for b in (_books() if books is None else books)]
         names = [n for n in names if n]
         if not names:
-            return tool_refusal.refuse(
+            return tool_refusal.ToolRefused(
                 tool,
                 'this user has no parsed books yet, so no book_name can resolve',
                 'Ask the person to upload a PDF, then call parse_book_pdf',
@@ -234,7 +234,7 @@ def build_book_tools(ctx) -> List[Tuple[str, str, Any]]:
         if len(names) > _NAME_HINT_CAP:
             shown += (' (and %d more -- call list_books for the full list)'
                       % (len(names) - _NAME_HINT_CAP,))
-        return tool_refusal.refuse(
+        return tool_refusal.ToolRefused(
             tool,
             "no parsed book matches book_name=%r" % (str(book_name or '').strip(),),
             "Use one of this user's exact book names: %s, or pass an empty "
@@ -250,11 +250,11 @@ def build_book_tools(ctx) -> List[Tuple[str, str, Any]]:
             # Same confusion _no_book carried until 2026-11-10: _books()
             # returns [] for a turn with no user AND for a user with no
             # books, and only one of those is fixed by uploading a PDF.
-            return tool_refusal.refuse(
+            raise tool_refusal.ToolRefused(
                 'list_books',
                 'this turn carries no user id, so there is no library to read',
-                'Tell the person their session is not identified; uploading '
-                'a book cannot fix it',
+                "The person's session is not identified; uploading a book "
+                "cannot fix it",
                 retry=tool_refusal.RETRY_NEVER)
         books = _books()
         if not books:
@@ -290,7 +290,7 @@ def build_book_tools(ctx) -> List[Tuple[str, str, Any]]:
         books = _books()
         book = _find_book(book_name, books)
         if not book:
-            return _no_book('list_book_chapters', book_name, books)
+            raise _no_book('list_book_chapters', book_name, books)
         rows = _layouts(book.get('file_id'))
         if not rows:
             return f"No parsed pages for '{book.get('book_name')}'. It may still be parsing."
@@ -336,7 +336,7 @@ def build_book_tools(ctx) -> List[Tuple[str, str, Any]]:
         books = _books()
         book = _find_book(book_name, books)
         if not book:
-            return _no_book('read_book_page', book_name, books)
+            raise _no_book('read_book_page', book_name, books)
         rows = _layouts(book.get('file_id'))
         want = int(page_number or 0)
         page_rows = [r for r in rows if int(r.get('page_number') or 0) == want]
@@ -378,7 +378,7 @@ def build_book_tools(ctx) -> List[Tuple[str, str, Any]]:
         books = _books()
         book = _find_book(book_name, books)
         if not book:
-            return _no_book('read_book_chapter', book_name, books)
+            raise _no_book('read_book_chapter', book_name, books)
         rows = _layouts(book.get('file_id'))
         want = str(chapter or '').strip().lower()
         hit = [r for r in rows if want and want in str(r.get('chapter_name') or '').lower()]

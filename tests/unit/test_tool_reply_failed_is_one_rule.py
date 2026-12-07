@@ -22,6 +22,12 @@ tool that RAISED counted as having done the action's work.
 Now both sides call core.constants.tool_reply_failed.  These tests import
 and call the real banker and the real REUSE gate; the source guard at the end
 keeps the rule at one.
+
+Since design d2 (owner D1/D2, 2026-12-01) a call that cannot be done RAISES
+core.tool_refusal.ToolRefused, and the executor's one catch answers it with
+core.tool_logging.refusal_for's text, which opens "Error:".  No tool writes
+TOOL_FAILURE_RESULTS or the envelope now; replies stored before still read
+as failed (legacy reads, kept as EMPTY_SEARCH_RESULT is).
 """
 import ast
 import os
@@ -34,12 +40,33 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from core.constants import (  # noqa: E402
-    TOOL_FAILURE_RESULTS, tool_reply_failed)
-from core.tool_logging import _error_envelope  # noqa: E402
+    TOOL_EXECUTION_FAILED_PREFIX, TOOL_FAILURE_RESULTS, tool_reply_failed)
+from core.tool_logging import refusal_for  # noqa: E402
 from tests.unit.test_trace_action_banking import banked, _code_run  # noqa: E402,F401
 
 _TOOL = 'execute_windows_or_android_command'
+# A consent refusal as stored before design d2 (legacy read) ...
 _CONSENT_REFUSED = TOOL_FAILURE_RESULTS[0] + '\nComputer control consent refused'
+
+
+def _consent_refused_now():
+    """... and the reply the model reads for it now: the refusal CREATE's and
+    REUSE's command tools raise, rendered by the executor's one catch."""
+    from core.tool_refusal import ToolRefused
+    from integrations.vlm.response_view import refused_before_start
+    refused = refused_before_start(
+        'consent_required', 'Not run: the owner has not allowed agents to '
+        'control this computer. They have been asked; this can run once they '
+        'allow it.')
+    assert isinstance(refused, ToolRefused)
+    return refusal_for(_TOOL, refused)
+
+
+@pytest.fixture(autouse=True)
+def _no_vault(monkeypatch):
+    """refusal_for masks through the credential vault, a boundary."""
+    import core.tool_logging as tl
+    monkeypatch.setattr(tl, 'credential_vault', lambda: None)
 
 
 def _one_call(reply, call_id='v', name=_TOOL):
@@ -55,12 +82,22 @@ def _one_call(reply, call_id='v', name=_TOOL):
 # The predicate, fed each producer's REAL output.
 # ---------------------------------------------------------------------------
 class TestPredicate:
-    def test_the_tool_logging_envelope_is_a_failure(self):
-        assert tool_reply_failed(_error_envelope('google_search',
-                                                 RuntimeError('quota')))
+    def test_the_reply_for_a_raised_call_is_a_failure(self):
+        from core.tool_refusal import ToolRefused
+        assert tool_reply_failed(refusal_for('google_search',
+                                             RuntimeError('quota')))
+        assert tool_reply_failed(refusal_for('google_search', ToolRefused(
+            'google_search', 'the key was refused', 'Do not search again')))
+        assert tool_reply_failed(_consent_refused_now())
+
+    def test_an_envelope_stored_before_is_still_a_failure(self):
+        assert tool_reply_failed(
+            TOOL_EXECUTION_FAILED_PREFIX
+            + ' {"tool": "google_search", "error": "quota"}')
 
     def test_every_canonical_refusal_is_a_failure_with_a_reason_appended(self):
-        # create_recipe and reuse_recipe both APPEND the reason on a newline.
+        # Stored before design d2: create_recipe and reuse_recipe both
+        # APPENDED the reason on a newline.
         for s in TOOL_FAILURE_RESULTS:
             assert tool_reply_failed(s)
             assert tool_reply_failed(f'{s}\nComputer control consent refused')
@@ -96,10 +133,13 @@ class TestPredicate:
 # CREATE: the real trace banker.
 # ---------------------------------------------------------------------------
 class TestBankerUsesTheCanonicalRule:
-    def test_a_consent_refused_desktop_call_is_not_banked(self, banked):
-        """The reviewer's probe, as an assertion."""
+    @pytest.mark.parametrize('now', [False, True])
+    def test_a_consent_refused_desktop_call_is_not_banked(self, banked, now):
+        """The reviewer's probe, as an assertion: the stored shape and the
+        refusal the tool raises now."""
+        reply = _consent_refused_now() if now else _CONSENT_REFUSED
         ok, data, _ = banked([{'content': 'Execute Action 2: open the dashboard'}]
-                             + _one_call(_CONSENT_REFUSED))
+                             + _one_call(reply))
         assert ok is True
         assert [s['tool_name'] for s in data['recipe']] == [''], data['recipe']
         assert 'no-op' in data['recipe'][0]['steps']
@@ -188,7 +228,15 @@ def _reuse_chat(reply):
     return _GC([_DISPATCH, proposal, result], agents)
 
 
-_RAISED = _error_envelope(_TOOL, RuntimeError('display unavailable'))
+# What the model reads for a call that raised (the executor's one catch),
+# built in the test (refusal_for reads the credential vault).
+_RAISED = 'raised'
+
+
+def _reply(reply):
+    if reply == _RAISED:
+        return refusal_for(_TOOL, RuntimeError('display unavailable'))
+    return _consent_refused_now() if reply == 'now' else reply
 
 
 @pytest.fixture()
@@ -207,21 +255,21 @@ def rr():
 class TestReuseGateUsesTheCanonicalRule:
     @pytest.mark.parametrize('reply', [
         _RAISED, 'Error: Function execute_windows_or_android_command not found.',
-        _CONSENT_REFUSED])
+        _CONSENT_REFUSED, 'now'])
     def test_a_failed_reply_leaves_the_tool_unrun(self, rr, reply):
         mod, key = rr
-        gc = _reuse_chat(reply)
+        gc = _reuse_chat(_reply(reply))
         assert mod._reuse_fabricated_tools(key, 1, gc, gc.agents) == [_TOOL]
 
-    @pytest.mark.parametrize('reply', [_RAISED, _CONSENT_REFUSED])
+    @pytest.mark.parametrize('reply', [_RAISED, _CONSENT_REFUSED, 'now'])
     def test_a_failed_reply_is_no_completion_receipt(self, rr, reply):
         mod, key = rr
-        assert mod._reuse_completion_evidence(key, 1, _reuse_chat(reply)) is None
+        assert mod._reuse_completion_evidence(key, 1, _reuse_chat(_reply(reply))) is None
 
-    @pytest.mark.parametrize('reply', [_RAISED, _CONSENT_REFUSED])
+    @pytest.mark.parametrize('reply', [_RAISED, _CONSENT_REFUSED, 'now'])
     def test_a_failed_reply_is_no_own_tool_progress(self, rr, reply):
         mod, key = rr
-        gc = _reuse_chat(reply)
+        gc = _reuse_chat(_reply(reply))
         assert mod._reuse_own_tool_progress(key, 1, gc, gc.agents) == 0
 
     def test_a_real_result_still_clears_all_three(self, rr):

@@ -125,7 +125,7 @@ class InterimWindowBoundTest(unittest.TestCase):
 
         seen_interim_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             # keep_buffer=True is the interim path; record its byte length.
             if keep_buffer:
                 seen_interim_sizes.append(len(buf.getvalue()))
@@ -160,7 +160,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         final_sizes = []
         interim_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
                 interim_sizes.append(len(buf.getvalue()))
             else:
@@ -192,7 +192,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         ws = _FakeWS(messages)
         seen_langs = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             seen_langs.append(language)
             return ("ok", "hi")
 
@@ -212,7 +212,7 @@ class InterimWindowBoundTest(unittest.TestCase):
         ws = _FakeWS(messages)
         seen_langs = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             seen_langs.append(language)
             return ("ok", "en")
 
@@ -232,7 +232,7 @@ class InterimWindowBoundTest(unittest.TestCase):
 
         final_sizes = []
 
-        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _fake_transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if not keep_buffer:
                 final_sizes.append(len(buf.getvalue()))
             return ("flushed", "en")
@@ -355,7 +355,11 @@ class DeviceSelectionFallbackTest(unittest.TestCase):
         self.assertIsNotNone(model)
         self.assertEqual(captured["model_size"], "medium")
         self.assertEqual(captured["device"], "cuda")
-        self.assertEqual(captured["compute_type"], "float16")
+        # The fake card offers int8_float16, which _gpu_compute_type takes
+        # first since 3115ba479 (same words, 603 MiB against float16's 859).
+        # A card with no int8_float16 still gets float16: that fallback is
+        # pinned in tests/unit/test_stt_cuda_runtime_fallback.py.
+        self.assertEqual(captured["compute_type"], "int8_float16")
 
     def test_cuda_load_failure_falls_back_to_the_cpu_size_once(self):
         """A CUDA load that raises (OOM, missing cuBLAS) must not kill STT:

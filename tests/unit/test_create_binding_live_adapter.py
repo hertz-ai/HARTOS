@@ -138,24 +138,35 @@ class TestExtractCredential:
         assert key is None and value is None
 
 
+def _stored_bot_token(user_id):
+    """The bot token as the user's telegram binding row keeps it, opened
+    (sealed when the vault has a key, plain when it has none).  Read from
+    the row because the reply carries no credential: fb9c8646d (design D8-c)
+    answers every binding through binding_for_client."""
+    from integrations.channels.flask_integration import unseal_binding_metadata
+    with db_session(commit=False) as db:
+        row = db.query(UserChannelBinding).filter_by(
+            user_id=user_id, channel_type='telegram').one()
+        return unseal_binding_metadata('telegram', row.metadata_json).get('bot_token')
+
+
 class TestCreateBindingPersistsCredential:
     """Bug 1: the token must actually end up in metadata_json."""
 
     def test_bot_token_persisted_to_metadata(self, client):
-        headers, _ = _register(client)
+        headers, user_id = _register(client)
         with patch('integrations.social.api_channels._wire_live_adapter',
                     return_value={'success': True}):
             resp = client.post('/api/social/channels/bindings', headers=headers, json={
                 'channel_type': 'telegram', 'bot_token': '123456:ABC-DEF',
             })
         assert resp.status_code == 201, resp.get_json()
-        data = resp.get_json()['data']
-        assert data['metadata_json'] is not None
-        assert data['metadata_json'].get('bot_token') == '123456:ABC-DEF'
+        assert _stored_bot_token(user_id) == '123456:ABC-DEF'
+        assert '123456:ABC-DEF' not in resp.get_data(as_text=True)
 
     def test_credential_survives_rebind(self, client):
         """Reconnecting (existing binding path) must not drop the token."""
-        headers, _ = _register(client)
+        headers, user_id = _register(client)
         with patch('integrations.social.api_channels._wire_live_adapter',
                     return_value={'success': True}):
             client.post('/api/social/channels/bindings', headers=headers, json={
@@ -164,7 +175,8 @@ class TestCreateBindingPersistsCredential:
             resp = client.post('/api/social/channels/bindings', headers=headers, json={
                 'channel_type': 'telegram', 'bot_token': 'second-token',
             })
-        assert resp.get_json()['data']['metadata_json']['bot_token'] == 'second-token'
+        assert resp.status_code == 201, resp.get_json()
+        assert _stored_bot_token(user_id) == 'second-token'
 
 
 class TestCreateBindingWiresLiveAdapter:

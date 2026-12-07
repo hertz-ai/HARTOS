@@ -720,44 +720,40 @@ def build_channel_tool_closures(ctx):
         chat_id: Annotated[Optional[str], "Target chat ID. Use 'all' to send to all bindings for this channel"] = "all",
     ) -> str:
         """Send a message to a specific messaging channel or broadcast to all connected channels."""
+        uid = user_id or _get_user_id_from_threadlocal()
+
+        if channel_type.lower() == 'all' or chat_id.lower() == 'all':
+            from integrations.channels.response.router import get_response_router
+            router = get_response_router()
+            router.route_response(
+                user_id=uid,
+                response_text=message,
+                channel_context=_get_channel_context(),
+                fan_out=True,
+            )
+            return f"Message broadcast to all connected channels for user {uid}."
+
+        # The channel integration owns the adapters' loop; ChannelRegistry
+        # has none (tests/unit/test_channel_loop_owner.py).
+        import concurrent.futures
+        from integrations.channels.flask_integration import (
+            CHANNEL_SEND_WAIT_S, get_channel_integration)
         try:
-            uid = user_id or _get_user_id_from_threadlocal()
+            result = get_channel_integration().send_threadsafe(
+                channel_type, chat_id, message, wait=CHANNEL_SEND_WAIT_S)
+        except concurrent.futures.TimeoutError:
+            # Still running on the adapter loop: it may yet arrive, and
+            # an "error" here made the agent send it a second time.
+            return (f"The message to {channel_type}:{chat_id} was not "
+                    f"confirmed after {CHANNEL_SEND_WAIT_S}s; it may still "
+                    f"arrive. Do not send it again.")
+        if result is None:
+            return ("Channel adapters are not running, so the message "
+                    "was not sent.")
+        if result.success:
+            return f"Message sent to {channel_type}:{chat_id} successfully."
+        return f"Failed to send to {channel_type}: {result.error}"
 
-            if channel_type.lower() == 'all' or chat_id.lower() == 'all':
-                from integrations.channels.response.router import get_response_router
-                router = get_response_router()
-                router.route_response(
-                    user_id=uid,
-                    response_text=message,
-                    channel_context=_get_channel_context(),
-                    fan_out=True,
-                )
-                return f"Message broadcast to all connected channels for user {uid}."
-
-            # The channel integration owns the adapters' loop; ChannelRegistry
-            # has none (tests/unit/test_channel_loop_owner.py).
-            import concurrent.futures
-            from integrations.channels.flask_integration import (
-                CHANNEL_SEND_WAIT_S, get_channel_integration)
-            try:
-                result = get_channel_integration().send_threadsafe(
-                    channel_type, chat_id, message, wait=CHANNEL_SEND_WAIT_S)
-            except concurrent.futures.TimeoutError:
-                # Still running on the adapter loop: it may yet arrive, and
-                # an "error" here made the agent send it a second time.
-                return (f"The message to {channel_type}:{chat_id} was not "
-                        f"confirmed after {CHANNEL_SEND_WAIT_S}s; it may still "
-                        f"arrive. Do not send it again.")
-            if result is None:
-                return ("Channel adapters are not running, so the message "
-                        "was not sent.")
-            if result.success:
-                return f"Message sent to {channel_type}:{chat_id} successfully."
-            return f"Failed to send to {channel_type}: {result.error}"
-
-        except Exception as e:
-            logger.error("send_to_channel error: %s", e)
-            return f"Error sending message: {e}"
 
     tools.append((
         "send_to_channel",
@@ -777,326 +773,322 @@ def build_channel_tool_closures(ctx):
         config_json: Annotated[str, "JSON config with required credentials, e.g. '{\"bot_token\": \"123:ABC\"}'"],
     ) -> str:
         """Register and connect a new messaging channel. Creates config, enables it, and creates a user binding."""
+        channel_type = channel_type.lower().strip()
+
+        from integrations.channels.metadata import get_channel_metadata, list_all_channels
+        meta = get_channel_metadata(channel_type)
+        if not meta:
+            available = ', '.join(sorted(list_all_channels().keys()))
+            return f"Unknown channel '{channel_type}'. Available channels: {available}"
+
         try:
-            channel_type = channel_type.lower().strip()
+            config = json.loads(config_json)
+        except json.JSONDecodeError:
+            # If user just pasted a token, try to assign it to the first
+            # USER-VISIBLE field (skip auto:True infrastructure fields
+            # like WhatsApp's api_url/access_token — the user wouldn't
+            # paste a WAHA URL when prompted for "WhatsApp number").
+            fields = [f for f in meta.get('setup_fields', [])
+                      if not f.get('auto')]
+            if fields:
+                config = {fields[0]['key']: config_json.strip()}
+            else:
+                return f"Could not parse config. Expected JSON. Required fields: {[f['key'] for f in meta.get('setup_fields', [])]}"
 
-            from integrations.channels.metadata import get_channel_metadata, list_all_channels
-            meta = get_channel_metadata(channel_type)
-            if not meta:
-                available = ', '.join(sorted(list_all_channels().keys()))
-                return f"Unknown channel '{channel_type}'. Available channels: {available}"
+        # A {{secret:NAME}} still here was not resolved where the tool
+        # runs (log_tool_execution resolves every owner-entered one), so
+        # the owner has not entered it.  Saved, it became the channel's
+        # token: a dead adapter, an unhealthy banner and a failed restore
+        # on every boot.  Nothing is saved.
+        from hartos.ai_key_vault import SECRET_ALIAS_RE
+        unresolved = sorted({m for v in config.values() if isinstance(v, str)
+                             for m in SECRET_ALIAS_RE.findall(v)})
+        if unresolved:
+            return (f"{meta['display_name']} was not saved: "
+                    f"{', '.join(unresolved)} has not been entered by the "
+                    f"owner yet. Connect it once they have entered it.")
 
+        # One account of a channel that holds several (an email mailbox)
+        # has one connecting account: who connected it decides who may
+        # send from it (outreach_crm_tools._may_use_mailbox).  Another
+        # account's connect of the same address is refused before
+        # anything is saved or replaced; this node's own account (the
+        # owner) always may, and takes the mailbox over below.
+        from integrations.channels.flask_integration import (
+            FlaskChannelIntegration)
+        account = FlaskChannelIntegration.channel_account(channel_type, config)
+        connecting = user_id or _get_user_id_from_threadlocal()
+        takes_over = False
+        if account and connecting:
+            held_by_another, takes_over = _account_claim(
+                channel_type, account, connecting)
+            if held_by_another and not takes_over:
+                return (f"{meta['display_name']} ({account}) was not "
+                        f"connected: another account on this node already "
+                        f"holds it, and one mailbox has one account. Ask "
+                        f"the account that connected it, or this node's "
+                        f"owner, to use it or to disconnect it first.")
+
+        # Auto-fill auto:True fields from env-var defaults so the
+        # user doesn't have to know about gateway infrastructure
+        # (WAHA api_url for WhatsApp, etc).  Order:
+        #   1. config[key] explicitly supplied by caller — wins
+        #   2. WHATSAPP_<KEY_UPPER> env var — operator override
+        #      (e.g. WHATSAPP_API_URL=https://my-waha.example.com)
+        #   3. setup_fields[].default — schema default
+        #   4. '' if no default
+        # Single helper inside this closure — DRY across all
+        # auto-fill paths in register_channel.
+        import os
+        env_prefix = f"{channel_type.upper()}_"
+        for f in meta.get('setup_fields', []) or []:
+            if not f.get('auto'):
+                continue
+            key = f.get('key')
+            if not key or config.get(key) not in (None, ''):
+                continue
+            env_val = os.getenv(env_prefix + key.upper())
+            if env_val is not None:
+                config[key] = env_val
+            elif 'default' in f:
+                config[key] = f['default']
+            else:
+                config[key] = ''
+
+        from integrations.channels.flask_integration import (
+            seal_binding_credential,
+        )
+        from integrations.channels.metadata import required_setup_keys
+        required = required_setup_keys(meta)
+
+        # An account of a channel that holds several (a mailbox) is held
+        # by whoever CONNECTED it, so a connect counts only once it is
+        # proven (_account_refusal): nothing below is written for one
+        # that is not.
+        if account:
+            refusal = _account_refusal(channel_type, meta, config,
+                                       required, account)
+            if refusal:
+                logger.warning("register_channel: %s not connected: %s",
+                               channel_type, refusal.split(': ', 1)[-1][:120])
+                return refusal
+
+        # The copy kept in admin_config.json carries each credential
+        # sealed, as the binding below does (seal_binding_credential):
+        # nothing starts a channel from this copy (boot reads the
+        # binding), and the card that asked the owner for the value said
+        # it is kept encrypted (review of f8fdb9c64: it was written in
+        # plain text).  The live connect below uses ``config`` itself.
+        saved = dict(config)
+        if meta['auth_method'] != 'gateway_qr':
+            for k in required:
+                if saved.get(k):
+                    saved[k] = seal_binding_credential(channel_type, saved[k])
+
+        # Save via admin API singleton
+        from integrations.channels.admin.api import get_api
+        api = get_api()
+
+        if channel_type in api._channels:
+            api._channels[channel_type].update({'config': saved, 'enabled': True})
+            # Its own config now: no longer an entry that only holds the
+            # announcement target.
+            api._channels[channel_type].pop(ANNOUNCE_ONLY_KEY, None)
+        else:
+            api._channels[channel_type] = {
+                'channel_type': channel_type,
+                'name': meta['display_name'],
+                'enabled': True,
+                'config': saved,
+            }
+        api._save_config()
+        # A single-credential channel's token is also kept on the user's
+        # binding: that row is what restore_persisted_channels reads at
+        # boot (flask_integration._binding_credentials), and the same
+        # place the /bindings form stores it, so a channel connected
+        # from chat or OAuth comes back after a restart.  Encrypted when
+        # the vault has a key (seal_binding_credential).
+        from integrations.channels.flask_integration import (
+            CONNECTED_BY_TOOL, FlaskChannelIntegration)
+        # A channel that holds several accounts (email: one mailbox per
+        # address) keeps each on its own binding, under the account, with
+        # every setting its adapter is started from (sealed as in
+        # ``saved``): boot restore rebuilds each account from its row, and
+        # a second mailbox never overwrites the first's.
+        cred_meta = {}
+        if account:
+            cred_meta = {
+                k: saved[k] for k in sorted(
+                    FlaskChannelIntegration.credential_metadata_keys(channel_type))
+                if config.get(k)}
+        elif (len(required) == 1 and meta['auth_method'] != 'gateway_qr'
+                and config.get(required[0])):
+            cred_meta = {required[0]: saved[required[0]]}
+        elif starts_from_its_values(channel_type, meta):
+            # Started from several values (below): every setting its
+            # start reads is kept, sealed as in ``saved``, so boot
+            # restore brings it back with all of them, as an account.
+            cred_meta = {
+                k: saved[k] for k in sorted(
+                    FlaskChannelIntegration.credential_metadata_keys(channel_type))
+                if config.get(k)}
+
+        # Create user binding
+        uid = connecting
+        if uid:
             try:
-                config = json.loads(config_json)
-            except json.JSONDecodeError:
-                # If user just pasted a token, try to assign it to the first
-                # USER-VISIBLE field (skip auto:True infrastructure fields
-                # like WhatsApp's api_url/access_token — the user wouldn't
-                # paste a WAHA URL when prompted for "WhatsApp number").
-                fields = [f for f in meta.get('setup_fields', [])
-                          if not f.get('auto')]
-                if fields:
-                    config = {fields[0]['key']: config_json.strip()}
-                else:
-                    return f"Could not parse config. Expected JSON. Required fields: {[f['key'] for f in meta.get('setup_fields', [])]}"
-
-            # A {{secret:NAME}} still here was not resolved where the tool
-            # runs (log_tool_execution resolves every owner-entered one), so
-            # the owner has not entered it.  Saved, it became the channel's
-            # token: a dead adapter, an unhealthy banner and a failed restore
-            # on every boot.  Nothing is saved.
-            from hartos.ai_key_vault import SECRET_ALIAS_RE
-            unresolved = sorted({m for v in config.values() if isinstance(v, str)
-                                 for m in SECRET_ALIAS_RE.findall(v)})
-            if unresolved:
-                return (f"{meta['display_name']} was not saved: "
-                        f"{', '.join(unresolved)} has not been entered by the "
-                        f"owner yet. Connect it once they have entered it.")
-
-            # One account of a channel that holds several (an email mailbox)
-            # has one connecting account: who connected it decides who may
-            # send from it (outreach_crm_tools._may_use_mailbox).  Another
-            # account's connect of the same address is refused before
-            # anything is saved or replaced; this node's own account (the
-            # owner) always may, and takes the mailbox over below.
-            from integrations.channels.flask_integration import (
-                FlaskChannelIntegration)
-            account = FlaskChannelIntegration.channel_account(channel_type, config)
-            connecting = user_id or _get_user_id_from_threadlocal()
-            takes_over = False
-            if account and connecting:
-                held_by_another, takes_over = _account_claim(
-                    channel_type, account, connecting)
-                if held_by_another and not takes_over:
-                    return (f"{meta['display_name']} ({account}) was not "
-                            f"connected: another account on this node already "
-                            f"holds it, and one mailbox has one account. Ask "
-                            f"the account that connected it, or this node's "
-                            f"owner, to use it or to disconnect it first.")
-
-            # Auto-fill auto:True fields from env-var defaults so the
-            # user doesn't have to know about gateway infrastructure
-            # (WAHA api_url for WhatsApp, etc).  Order:
-            #   1. config[key] explicitly supplied by caller — wins
-            #   2. WHATSAPP_<KEY_UPPER> env var — operator override
-            #      (e.g. WHATSAPP_API_URL=https://my-waha.example.com)
-            #   3. setup_fields[].default — schema default
-            #   4. '' if no default
-            # Single helper inside this closure — DRY across all
-            # auto-fill paths in register_channel.
-            import os
-            env_prefix = f"{channel_type.upper()}_"
-            for f in meta.get('setup_fields', []) or []:
-                if not f.get('auto'):
-                    continue
-                key = f.get('key')
-                if not key or config.get(key) not in (None, ''):
-                    continue
-                env_val = os.getenv(env_prefix + key.upper())
-                if env_val is not None:
-                    config[key] = env_val
-                elif 'default' in f:
-                    config[key] = f['default']
-                else:
-                    config[key] = ''
-
-            from integrations.channels.flask_integration import (
-                seal_binding_credential,
-            )
-            from integrations.channels.metadata import required_setup_keys
-            required = required_setup_keys(meta)
-
-            # An account of a channel that holds several (a mailbox) is held
-            # by whoever CONNECTED it, so a connect counts only once it is
-            # proven (_account_refusal): nothing below is written for one
-            # that is not.
-            if account:
-                refusal = _account_refusal(channel_type, meta, config,
-                                           required, account)
-                if refusal:
-                    logger.warning("register_channel: %s not connected: %s",
-                                   channel_type, refusal.split(': ', 1)[-1][:120])
-                    return refusal
-
-            # The copy kept in admin_config.json carries each credential
-            # sealed, as the binding below does (seal_binding_credential):
-            # nothing starts a channel from this copy (boot reads the
-            # binding), and the card that asked the owner for the value said
-            # it is kept encrypted (review of f8fdb9c64: it was written in
-            # plain text).  The live connect below uses ``config`` itself.
-            saved = dict(config)
-            if meta['auth_method'] != 'gateway_qr':
-                for k in required:
-                    if saved.get(k):
-                        saved[k] = seal_binding_credential(channel_type, saved[k])
-
-            # Save via admin API singleton
-            from integrations.channels.admin.api import get_api
-            api = get_api()
-
-            if channel_type in api._channels:
-                api._channels[channel_type].update({'config': saved, 'enabled': True})
-                # Its own config now: no longer an entry that only holds the
-                # announcement target.
-                api._channels[channel_type].pop(ANNOUNCE_ONLY_KEY, None)
-            else:
-                api._channels[channel_type] = {
-                    'channel_type': channel_type,
-                    'name': meta['display_name'],
-                    'enabled': True,
-                    'config': saved,
-                }
-            api._save_config()
-            # A single-credential channel's token is also kept on the user's
-            # binding: that row is what restore_persisted_channels reads at
-            # boot (flask_integration._binding_credentials), and the same
-            # place the /bindings form stores it, so a channel connected
-            # from chat or OAuth comes back after a restart.  Encrypted when
-            # the vault has a key (seal_binding_credential).
-            from integrations.channels.flask_integration import (
-                CONNECTED_BY_TOOL, FlaskChannelIntegration)
-            # A channel that holds several accounts (email: one mailbox per
-            # address) keeps each on its own binding, under the account, with
-            # every setting its adapter is started from (sealed as in
-            # ``saved``): boot restore rebuilds each account from its row, and
-            # a second mailbox never overwrites the first's.
-            cred_meta = {}
-            if account:
-                cred_meta = {
-                    k: saved[k] for k in sorted(
-                        FlaskChannelIntegration.credential_metadata_keys(channel_type))
-                    if config.get(k)}
-            elif (len(required) == 1 and meta['auth_method'] != 'gateway_qr'
-                    and config.get(required[0])):
-                cred_meta = {required[0]: saved[required[0]]}
-            elif starts_from_its_values(channel_type, meta):
-                # Started from several values (below): every setting its
-                # start reads is kept, sealed as in ``saved``, so boot
-                # restore brings it back with all of them, as an account.
-                cred_meta = {
-                    k: saved[k] for k in sorted(
-                        FlaskChannelIntegration.credential_metadata_keys(channel_type))
-                    if config.get(k)}
-
-            # Create user binding
-            uid = connecting
-            if uid:
+                from integrations.social.models import get_db, UserChannelBinding
+                db = get_db()
                 try:
-                    from integrations.social.models import get_db, UserChannelBinding
-                    db = get_db()
-                    try:
-                        _row = {'user_id': str(uid), 'channel_type': channel_type}
-                        if account:
-                            _row['channel_sender_id'] = account
-                        existing = db.query(UserChannelBinding).filter_by(
-                            **_row).first()
-                        if not existing:
-                            db.add(UserChannelBinding(
-                                user_id=str(uid),
-                                channel_type=channel_type,
-                                channel_sender_id=account or CONNECTED_BY_TOOL,
-                                auth_method=meta['auth_method'],
-                                metadata_json=cred_meta or None,
-                                is_active=True,
-                            ))
-                        else:
-                            existing.is_active = True
-                            if cred_meta:
-                                existing.metadata_json = {
-                                    **(existing.metadata_json or {}), **cred_meta}
-                        if account and takes_over:
-                            # The node's own account connected it: any other
-                            # account's claim on this address (a squatter's,
-                            # made before the owner connected it) ends, so
-                            # its goals can no longer send from it.
-                            db.query(UserChannelBinding).filter(
-                                UserChannelBinding.channel_type == channel_type,
-                                UserChannelBinding.channel_sender_id == account,
-                                UserChannelBinding.user_id != str(uid),
-                            ).update({'is_active': False})
-                        db.commit()
-                    finally:
-                        db.close()
-                except Exception as e:
-                    logger.warning("register_channel: %s binding not saved for "
-                                   "user %s (it will not survive a restart): %s",
-                                   channel_type, uid, e)
+                    _row = {'user_id': str(uid), 'channel_type': channel_type}
+                    if account:
+                        _row['channel_sender_id'] = account
+                    existing = db.query(UserChannelBinding).filter_by(
+                        **_row).first()
+                    if not existing:
+                        db.add(UserChannelBinding(
+                            user_id=str(uid),
+                            channel_type=channel_type,
+                            channel_sender_id=account or CONNECTED_BY_TOOL,
+                            auth_method=meta['auth_method'],
+                            metadata_json=cred_meta or None,
+                            is_active=True,
+                        ))
+                    else:
+                        existing.is_active = True
+                        if cred_meta:
+                            existing.metadata_json = {
+                                **(existing.metadata_json or {}), **cred_meta}
+                    if account and takes_over:
+                        # The node's own account connected it: any other
+                        # account's claim on this address (a squatter's,
+                        # made before the owner connected it) ends, so
+                        # its goals can no longer send from it.
+                        db.query(UserChannelBinding).filter(
+                            UserChannelBinding.channel_type == channel_type,
+                            UserChannelBinding.channel_sender_id == account,
+                            UserChannelBinding.user_id != str(uid),
+                        ).update({'is_active': False})
+                    db.commit()
+                finally:
+                    db.close()
+            except Exception as e:
+                logger.warning("register_channel: %s binding not saved for "
+                               "user %s (it will not survive a restart): %s",
+                               channel_type, uid, e)
 
-            missing = [k for k in required if not config.get(k)]
-            if missing:
-                return (f"{meta['display_name']} registered with partial config. "
-                        f"Missing: {missing}. Complete setup in the Channels page.")
+        missing = [k for k in required if not config.get(k)]
+        if missing:
+            return (f"{meta['display_name']} registered with partial config. "
+                    f"Missing: {missing}. Complete setup in the Channels page.")
 
-            name = meta['display_name']
-            if meta['auth_method'] == 'gateway_qr':
-                # WhatsApp: the binding is the easy half; the link itself is
-                # the QR scan, and its live adapter is wired by the gateway
-                # pairing watcher once the phone confirms.  A generic adapter
-                # built here would lack the gateway identity (see
-                # FlaskChannelIntegration._RESTORE_EXCLUDED).
-                # How to link (pair code, number form or QR) depends on the
-                # device and whether a number is known; the caller that
-                # starts the link says which.
-                return (f"{name} registered and enabled! Auth: gateway_qr. "
-                        f"Link it from your phone to finish.")
+        name = meta['display_name']
+        if meta['auth_method'] == 'gateway_qr':
+            # WhatsApp: the binding is the easy half; the link itself is
+            # the QR scan, and its live adapter is wired by the gateway
+            # pairing watcher once the phone confirms.  A generic adapter
+            # built here would lack the gateway identity (see
+            # FlaskChannelIntegration._RESTORE_EXCLUDED).
+            # How to link (pair code, number form or QR) depends on the
+            # device and whether a number is known; the caller that
+            # starts the link says which.
+            return (f"{name} registered and enabled! Auth: gateway_qr. "
+                    f"Link it from your phone to finish.")
 
-            if account:
-                # One account of a channel that holds several (an email
-                # mailbox), started live from all its settings, beside the
-                # channel's other accounts (owner, 2026-11-16: central holds
-                # one mailbox per company and sends each goal's mail from its
-                # own).  The same wiring as below, given every setting.
-                from integrations.social.api_channels import _wire_live_adapter
-                token, extras = FlaskChannelIntegration._binding_credentials(
-                    channel_type, config)
-                label = f"{name} ({account})"
-                wired = _wire_live_adapter(channel_type, token, extras)
-                if not wired.get('success'):
-                    logger.warning("register_channel: %s saved but not started: %s",
-                                   label, wired.get('error'))
-                    return (f"{label} was saved, but it could not be started: "
-                            f"{wired.get('error')}. Nothing will be sent or "
-                            f"received on it until this is fixed.")
-                _owner = user_id or _get_user_id_from_threadlocal() or None
-                setting = owner_setting(channel_type, meta, account)
-                _watch_start(channel_type, meta, _owner,
-                             fp=(credential_fingerprint(config[setting])
-                                 if setting and config.get(setting) else None),
-                             account=account,
-                             on_connected=(
-                                 (lambda: _mailbox_next_step(_owner, account))
-                                 if channel_type == 'email' else None))
-                return (f"{label} registered and enabled! Auth: "
-                        f"{meta['auth_method']}. Connecting now; you'll see a "
-                        f"confirmation here once it's live. This is a goal "
-                        f"mailbox: it sends the outreach email of goals whose "
-                        f"sender_email is this address and reads its inbox "
-                        f"only for prospects' replies. It does not chat with "
-                        f"the agent or answer mail, and every other mail stays "
-                        f"unread for you.")
-
-            blocker = chat_connect_blocker(channel_type, meta)
-            several = bool(blocker) and blocker[0] == SEVERAL_CREDENTIALS
-            if several and not starts_from_its_values(channel_type, meta):
-                # Its start does not read the values it was given (another
-                # name, or no multi-value start at all): saved but NOT
-                # running, and nothing starts it later.  Say so, rather than
-                # promise a restart that would not bring it up.
-                return (f"{name} was saved, but it can't be started from here: "
-                        f"it needs several credentials, and this server can't "
-                        f"start it from them. Nothing will arrive on {name} "
-                        f"until an operator starts it.")
-            if several:
-                unmet = FlaskChannelIntegration.unmet_required_settings(
-                    channel_type, config)
-            else:
-                unmet = blocker[1] if blocker and blocker[0] == SERVER_SETTINGS else None
-            if unmet:
-                # A setting only the operator can supply (Slack's app-level
-                # SLACK_APP_TOKEN, Matrix's MATRIX_USER_ID): name it, instead
-                # of the adapter's bare "returned False".
-                logger.warning("register_channel: %s saved but cannot run, "
-                               "server lacks %s", channel_type, unmet)
-                return (f"{name} was saved, but this server can't run it yet: "
-                        f"the operator must set {', '.join(unmet)}. Nothing "
-                        f"will arrive on {name} until then.")
-
-            # Go live now: the same wiring the connect form's /bindings
-            # route uses (it rebuilds an adapter that is dead or holds an
-            # older token), so "connected" means an adapter is running.
-            from integrations.social.api_channels import (
-                _extract_credential, _wire_live_adapter,
-            )
-            if several:
-                # Every value its start reads, as one mailbox is started
-                # (the account branch above).
-                credential, extras = FlaskChannelIntegration._binding_credentials(
-                    channel_type, config)
-                wired = _wire_live_adapter(channel_type, credential, extras)
-            else:
-                _key, credential = _extract_credential(config, meta)
-                wired = _wire_live_adapter(channel_type, credential)
+        if account:
+            # One account of a channel that holds several (an email
+            # mailbox), started live from all its settings, beside the
+            # channel's other accounts (owner, 2026-11-16: central holds
+            # one mailbox per company and sends each goal's mail from its
+            # own).  The same wiring as below, given every setting.
+            from integrations.social.api_channels import _wire_live_adapter
+            token, extras = FlaskChannelIntegration._binding_credentials(
+                channel_type, config)
+            label = f"{name} ({account})"
+            wired = _wire_live_adapter(channel_type, token, extras)
             if not wired.get('success'):
                 logger.warning("register_channel: %s saved but not started: %s",
-                               channel_type, wired.get('error'))
-                return (f"{name} was saved, but it could not be started: "
-                        f"{wired.get('error')}. Nothing will arrive on {name} "
-                        f"until this is fixed.")
+                               label, wired.get('error'))
+                return (f"{label} was saved, but it could not be started: "
+                        f"{wired.get('error')}. Nothing will be sent or "
+                        f"received on it until this is fixed.")
+            _owner = user_id or _get_user_id_from_threadlocal() or None
+            setting = owner_setting(channel_type, meta, account)
+            _watch_start(channel_type, meta, _owner,
+                         fp=(credential_fingerprint(config[setting])
+                             if setting and config.get(setting) else None),
+                         account=account,
+                         on_connected=(
+                             (lambda: _mailbox_next_step(_owner, account))
+                             if channel_type == 'email' else None))
+            return (f"{label} registered and enabled! Auth: "
+                    f"{meta['auth_method']}. Connecting now; you'll see a "
+                    f"confirmation here once it's live. This is a goal "
+                    f"mailbox: it sends the outreach email of goals whose "
+                    f"sender_email is this address and reads its inbox "
+                    f"only for prospects' replies. It does not chat with "
+                    f"the agent or answer mail, and every other mail stays "
+                    f"unread for you.")
 
-            # The adapter's start() is scheduled, not finished.  Watch its
-            # status and tell the user how it ended: a success card when it
-            # is live, a toast (and a fleet banner on their other devices)
-            # when it is not.  A daemon thread so the tool returns now; the
-            # verdict is kept (start_verdict).
-            owner = user_id or _get_user_id_from_threadlocal() or None
-            _watch_start(channel_type, meta, owner,
-                         credential_fingerprint(credential) if credential else None)
-            return (f"{name} registered and enabled! Auth: {meta['auth_method']}. "
-                    f"Connecting now; you'll see a confirmation here once it's live.")
+        blocker = chat_connect_blocker(channel_type, meta)
+        several = bool(blocker) and blocker[0] == SEVERAL_CREDENTIALS
+        if several and not starts_from_its_values(channel_type, meta):
+            # Its start does not read the values it was given (another
+            # name, or no multi-value start at all): saved but NOT
+            # running, and nothing starts it later.  Say so, rather than
+            # promise a restart that would not bring it up.
+            return (f"{name} was saved, but it can't be started from here: "
+                    f"it needs several credentials, and this server can't "
+                    f"start it from them. Nothing will arrive on {name} "
+                    f"until an operator starts it.")
+        if several:
+            unmet = FlaskChannelIntegration.unmet_required_settings(
+                channel_type, config)
+        else:
+            unmet = blocker[1] if blocker and blocker[0] == SERVER_SETTINGS else None
+        if unmet:
+            # A setting only the operator can supply (Slack's app-level
+            # SLACK_APP_TOKEN, Matrix's MATRIX_USER_ID): name it, instead
+            # of the adapter's bare "returned False".
+            logger.warning("register_channel: %s saved but cannot run, "
+                           "server lacks %s", channel_type, unmet)
+            return (f"{name} was saved, but this server can't run it yet: "
+                    f"the operator must set {', '.join(unmet)}. Nothing "
+                    f"will arrive on {name} until then.")
 
-        except Exception as e:
-            logger.error("register_channel error: %s", e)
-            return f"Error registering channel: {e}"
+        # Go live now: the same wiring the connect form's /bindings
+        # route uses (it rebuilds an adapter that is dead or holds an
+        # older token), so "connected" means an adapter is running.
+        from integrations.social.api_channels import (
+            _extract_credential, _wire_live_adapter,
+        )
+        if several:
+            # Every value its start reads, as one mailbox is started
+            # (the account branch above).
+            credential, extras = FlaskChannelIntegration._binding_credentials(
+                channel_type, config)
+            wired = _wire_live_adapter(channel_type, credential, extras)
+        else:
+            _key, credential = _extract_credential(config, meta)
+            wired = _wire_live_adapter(channel_type, credential)
+        if not wired.get('success'):
+            logger.warning("register_channel: %s saved but not started: %s",
+                           channel_type, wired.get('error'))
+            return (f"{name} was saved, but it could not be started: "
+                    f"{wired.get('error')}. Nothing will arrive on {name} "
+                    f"until this is fixed.")
+
+        # The adapter's start() is scheduled, not finished.  Watch its
+        # status and tell the user how it ended: a success card when it
+        # is live, a toast (and a fleet banner on their other devices)
+        # when it is not.  A daemon thread so the tool returns now; the
+        # verdict is kept (start_verdict).
+        owner = user_id or _get_user_id_from_threadlocal() or None
+        _watch_start(channel_type, meta, owner,
+                     credential_fingerprint(credential) if credential else None)
+        return (f"{name} registered and enabled! Auth: {meta['auth_method']}. "
+                f"Connecting now; you'll see a confirmation here once it's live.")
+
 
     tools.append((
         "register_channel",
@@ -1113,48 +1105,45 @@ def build_channel_tool_closures(ctx):
     @log_tool_execution
     def list_channels() -> str:
         """List all connected messaging channels, their status, and user's channel bindings."""
-        try:
-            uid = user_id or _get_user_id_from_threadlocal()
-            lines = []
+        uid = user_id or _get_user_id_from_threadlocal()
+        lines = []
 
-            from integrations.channels.registry import get_registry
-            registry = get_registry()
-            status = registry.get_status()
+        from integrations.channels.registry import get_registry
+        registry = get_registry()
+        status = registry.get_status()
 
-            if status:
-                lines.append("**Active Channel Adapters:**")
-                for name, st in status.items():
-                    state = 'Connected' if st.connected else 'Disconnected'
-                    lines.append(f"- {name}: {state}")
-            else:
-                lines.append("No channel adapters currently running.")
+        if status:
+            lines.append("**Active Channel Adapters:**")
+            for name, st in status.items():
+                state = 'Connected' if st.connected else 'Disconnected'
+                lines.append(f"- {name}: {state}")
+        else:
+            lines.append("No channel adapters currently running.")
 
-            if uid:
+        if uid:
+            try:
+                from integrations.social.models import get_db, UserChannelBinding
+                db = get_db()
                 try:
-                    from integrations.social.models import get_db, UserChannelBinding
-                    db = get_db()
-                    try:
-                        bindings = db.query(UserChannelBinding).filter_by(
-                            user_id=str(uid), is_active=True,
-                        ).all()
-                        if bindings:
-                            lines.append("\n**Your Channel Bindings:**")
-                            for b in bindings:
-                                pref = ' (preferred)' if b.is_preferred else ''
-                                lines.append(f"- {b.channel_type}: {b.channel_sender_id or 'linked'}{pref}")
-                    finally:
-                        db.close()
-                except Exception:
-                    pass
+                    bindings = db.query(UserChannelBinding).filter_by(
+                        user_id=str(uid), is_active=True,
+                    ).all()
+                    if bindings:
+                        lines.append("\n**Your Channel Bindings:**")
+                        for b in bindings:
+                            pref = ' (preferred)' if b.is_preferred else ''
+                            lines.append(f"- {b.channel_type}: {b.channel_sender_id or 'linked'}{pref}")
+                finally:
+                    db.close()
+            except Exception:
+                pass
 
-            ctx = _get_channel_context()
-            if ctx:
-                lines.append(f"\n**Current message from:** {ctx.get('channel', 'unknown')} "
-                             f"(sender: {ctx.get('sender_name', ctx.get('sender_id', 'unknown'))})")
+        ctx = _get_channel_context()
+        if ctx:
+            lines.append(f"\n**Current message from:** {ctx.get('channel', 'unknown')} "
+                         f"(sender: {ctx.get('sender_name', ctx.get('sender_id', 'unknown'))})")
 
-            return '\n'.join(lines) if lines else "No channel information available."
-        except Exception as e:
-            return f"Error listing channels: {e}"
+        return '\n'.join(lines) if lines else "No channel information available."
 
     tools.append((
         "list_channels",
@@ -1179,47 +1168,44 @@ def build_channel_tool_closures(ctx):
     def suggest_channels() -> str:
         """Suggest messaging channels the user already uses but hasn't connected,
         detected from their own browser history (scoped to known app domains)."""
-        try:
-            uid = user_id or _get_user_id_from_threadlocal()
-            from integrations.channels.browser_detect import detect_channel_usage
-            result = detect_channel_usage()  # gated; consent via env flag
-            if not result.get('enabled'):
-                return result.get('notice') or "Browser channel detection is off."
+        uid = user_id or _get_user_id_from_threadlocal()
+        from integrations.channels.browser_detect import detect_channel_usage
+        result = detect_channel_usage()  # gated; consent via env flag
+        if not result.get('enabled'):
+            return result.get('notice') or "Browser channel detection is off."
 
-            detected = set(result.get('channels') or [])
-            notice = result.get('notice', '')
-            if not detected:
-                return ("No known messaging-app domains found in your browser "
-                        f"history. {notice}")
+        detected = set(result.get('channels') or [])
+        notice = result.get('notice', '')
+        if not detected:
+            return ("No known messaging-app domains found in your browser "
+                    f"history. {notice}")
 
-            # Drop channels the user already has an active binding for.
-            connected = set()
-            if uid:
+        # Drop channels the user already has an active binding for.
+        connected = set()
+        if uid:
+            try:
+                from integrations.social.models import get_db, UserChannelBinding
+                db = get_db()
                 try:
-                    from integrations.social.models import get_db, UserChannelBinding
-                    db = get_db()
-                    try:
-                        for b in db.query(UserChannelBinding).filter_by(
-                                user_id=str(uid), is_active=True).all():
-                            connected.add(b.channel_type)
-                    finally:
-                        db.close()
-                except Exception:
-                    pass
+                    for b in db.query(UserChannelBinding).filter_by(
+                            user_id=str(uid), is_active=True).all():
+                        connected.add(b.channel_type)
+                finally:
+                    db.close()
+            except Exception:
+                pass
 
-            suggestions = sorted(detected - connected)
-            if not suggestions:
-                return ("The channels you use are already connected. " + notice)
+        suggestions = sorted(detected - connected)
+        if not suggestions:
+            return ("The channels you use are already connected. " + notice)
 
-            from integrations.channels.metadata import get_channel_metadata
-            names = ', '.join(
-                (get_channel_metadata(c) or {}).get('display_name', c)
-                for c in suggestions
-            )
-            return (f"You appear to use these channels that aren't connected yet: "
-                    f"{names}. Want me to connect any of them? {notice}")
-        except Exception as e:
-            return f"Error suggesting channels: {e}"
+        from integrations.channels.metadata import get_channel_metadata
+        names = ', '.join(
+            (get_channel_metadata(c) or {}).get('display_name', c)
+            for c in suggestions
+        )
+        return (f"You appear to use these channels that aren't connected yet: "
+                f"{names}. Want me to connect any of them? {notice}")
 
     tools.append((
         "suggest_channels",
@@ -1245,22 +1231,19 @@ def build_channel_tool_closures(ctx):
         limit: Annotated[int, "Maximum number of events to return"] = 20,
     ) -> str:
         """List the user's upcoming meetings/events (from ingested calendar / Zoom / Meet feeds)."""
-        try:
-            uid = user_id or _get_user_id_from_threadlocal()
-            from integrations.social.events import list_upcoming_events as _list_events
-            rows = _list_events(within_hours=within_hours, limit=limit,
-                                created_by=str(uid) if uid else None)
-            if not rows:
-                return "No upcoming events in your calendar for that window."
-            lines = ["**Upcoming events:**"]
-            for r in rows:
-                when = r.get('start_time') or '(time TBD)'
-                loc = f" — {r['location']}" if r.get('location') else ''
-                url = f" ({r['url']})" if r.get('url') else ''
-                lines.append(f"- {when}: {r.get('title', '(untitled)')}{loc}{url}")
-            return '\n'.join(lines)
-        except Exception as e:
-            return f"Error listing events: {e}"
+        uid = user_id or _get_user_id_from_threadlocal()
+        from integrations.social.events import list_upcoming_events as _list_events
+        rows = _list_events(within_hours=within_hours, limit=limit,
+                            created_by=str(uid) if uid else None)
+        if not rows:
+            return "No upcoming events in your calendar for that window."
+        lines = ["**Upcoming events:**"]
+        for r in rows:
+            when = r.get('start_time') or '(time TBD)'
+            loc = f" — {r['location']}" if r.get('location') else ''
+            url = f" ({r['url']})" if r.get('url') else ''
+            lines.append(f"- {when}: {r.get('title', '(untitled)')}{loc}{url}")
+        return '\n'.join(lines)
 
     tools.append((
         "list_upcoming_events",
@@ -1287,31 +1270,28 @@ def build_channel_tool_closures(ctx):
         prov = (provider or "").strip().lower()
         uid = user_id or _get_user_id_from_threadlocal()
         created_by = str(uid) if uid else None
-        try:
-            from integrations.social.events import (
-                fetch_and_ingest_zoom, fetch_and_ingest_gmeet)
-            if prov == "zoom":
-                tok = access_token or os.getenv("ZOOM_ACCESS_TOKEN", "")
-                if not tok:
-                    return ("No Zoom token available — connect your Zoom account "
-                            "(OAuth) or set ZOOM_ACCESS_TOKEN, then try again.")
-                events = fetch_and_ingest_zoom(tok, created_by=created_by)
-            elif prov in ("meet", "gmeet", "google", "google_meet"):
-                tok = access_token or os.getenv("GOOGLE_CALENDAR_TOKEN", "")
-                if not tok:
-                    return ("No Google token available — connect your Google account "
-                            "(OAuth) or set GOOGLE_CALENDAR_TOKEN, then try again.")
-                events = fetch_and_ingest_gmeet(tok, created_by=created_by)
-            else:
-                return f"Unknown provider '{provider}'. Use 'zoom' or 'meet'."
-            n = len(events)
-            if n == 0:
-                return (f"No upcoming {prov} meetings found (or the token was "
-                        "rejected). Nothing new ingested.")
-            return (f"Synced {n} upcoming {prov} meeting(s) into your calendar. "
-                    "Ask me to list your upcoming events to see them.")
-        except Exception as e:
-            return f"Error syncing {prov or 'meetings'}: {e}"
+        from integrations.social.events import (
+            fetch_and_ingest_zoom, fetch_and_ingest_gmeet)
+        if prov == "zoom":
+            tok = access_token or os.getenv("ZOOM_ACCESS_TOKEN", "")
+            if not tok:
+                return ("No Zoom token available — connect your Zoom account "
+                        "(OAuth) or set ZOOM_ACCESS_TOKEN, then try again.")
+            events = fetch_and_ingest_zoom(tok, created_by=created_by)
+        elif prov in ("meet", "gmeet", "google", "google_meet"):
+            tok = access_token or os.getenv("GOOGLE_CALENDAR_TOKEN", "")
+            if not tok:
+                return ("No Google token available — connect your Google account "
+                        "(OAuth) or set GOOGLE_CALENDAR_TOKEN, then try again.")
+            events = fetch_and_ingest_gmeet(tok, created_by=created_by)
+        else:
+            return f"Unknown provider '{provider}'. Use 'zoom' or 'meet'."
+        n = len(events)
+        if n == 0:
+            return (f"No upcoming {prov} meetings found (or the token was "
+                    "rejected). Nothing new ingested.")
+        return (f"Synced {n} upcoming {prov} meeting(s) into your calendar. "
+                "Ask me to list your upcoming events to see them.")
 
     tools.append((
         "sync_meetings",
@@ -1380,164 +1360,168 @@ def build_channel_tool_closures(ctx):
         get / send Nunba on another device AND has confirmed which channel
         to use.  Never auto-dispatch — always confirm first.
         """
-        try:
-            from core.install_links import (
-                get_install_link,
-                is_allowed_install_link,
-                is_supported_device,
-                is_supported_install_channel,
-            )
+        from core.install_links import (
+            get_install_link,
+            is_allowed_install_link,
+            is_supported_device,
+            is_supported_install_channel,
+        )
 
-            channel_type_n = (channel_type or '').lower().strip()
-            target_n = (target_device or '').lower().strip()
+        channel_type_n = (channel_type or '').lower().strip()
+        target_n = (target_device or '').lower().strip()
 
-            if not is_supported_install_channel(channel_type_n):
-                return (
-                    f"Error: '{channel_type}' is not a supported install-handoff "
-                    f"channel.  Allowed: telegram, discord, whatsapp, slack, signal, "
-                    f"web, email."
-                )
-            if not is_supported_device(target_n):
-                return (
-                    f"Error: '{target_device}' is not a supported target device. "
-                    f"Allowed: android, ios, windows, macos, linux."
-                )
-
-            # Resolve the URL
-            if install_link:
-                if not is_allowed_install_link(install_link):
-                    return (
-                        "Error: install_link override is not on the allowlist. "
-                        "Allowed hosts: github.com, play.google.com, "
-                        "apps.apple.com, hevolve.ai, testflight.apple.com."
-                    )
-                url = install_link
-            else:
-                url = get_install_link(target_n, locale)
-                if not url:
-                    return (
-                        f"Error: no canonical install link configured for "
-                        f"target_device={target_n}, locale={locale}."
-                    )
-
-            # Resolve the destination chat_id from the caller's bindings
-            # only.  Cross-user lookups are impossible by construction:
-            # we filter by user_id == caller.
-            uid = user_id or _get_user_id_from_threadlocal()
-            if not uid:
-                return (
-                    "Error: cannot identify the requesting user; refusing "
-                    "to dispatch install link without an authenticated "
-                    "session."
-                )
-
-            resolved_chat_id = chat_id
-            if not resolved_chat_id:
-                try:
-                    from integrations.social.models import (
-                        get_db, UserChannelBinding,
-                    )
-                    db = get_db()
-                    try:
-                        q = db.query(UserChannelBinding).filter_by(
-                            user_id=str(uid),
-                            channel_type=channel_type_n,
-                            is_active=True,
-                        )
-                        # Prefer the explicitly-flagged preferred binding
-                        binding = q.filter_by(is_preferred=True).first() or q.first()
-                        if not binding:
-                            return (
-                                f"You don't have a paired {channel_type_n} "
-                                f"yet.  Open the Channels page to connect "
-                                f"one, then I can send the install link there."
-                            )
-                        resolved_chat_id = (
-                            binding.channel_chat_id
-                            or binding.channel_sender_id
-                        )
-                    finally:
-                        db.close()
-                except Exception as e:
-                    logger.error("send_install_link binding lookup error: %s", e)
-                    return (
-                        f"Error: could not resolve a {channel_type_n} "
-                        f"binding for the requesting user."
-                    )
-            else:
-                # Caller passed an explicit chat_id — verify it belongs to
-                # this user, NOT to someone else (no-spam guarantee).
-                try:
-                    from integrations.social.models import (
-                        get_db, UserChannelBinding,
-                    )
-                    db = get_db()
-                    try:
-                        owns = db.query(UserChannelBinding).filter_by(
-                            user_id=str(uid),
-                            channel_type=channel_type_n,
-                            is_active=True,
-                        ).filter(
-                            (UserChannelBinding.channel_chat_id == resolved_chat_id)
-                            | (UserChannelBinding.channel_sender_id == resolved_chat_id)
-                        ).first()
-                        if not owns:
-                            return (
-                                f"Refusing to send: chat_id {resolved_chat_id} "
-                                f"is not bound to your account on "
-                                f"{channel_type_n}."
-                            )
-                    finally:
-                        db.close()
-                except Exception as e:
-                    logger.error("send_install_link ownership check error: %s", e)
-                    return f"Error: could not verify chat_id ownership: {e}"
-
-            # Compose the message — short, friendly, links open natively
-            message = (
-                f"Here's the Nunba install link for your {target_n} device:\n"
-                f"{url}\n\n"
-                f"Open it on the {target_n} device and follow the prompts.  "
-                f"Reply here if you hit any issue during setup."
-            )
-
-            # Dispatch through the channel integration, which owns the
-            # adapters' loop (the same plumbing as send_to_channel).
-            from integrations.channels.flask_integration import (
-                CHANNEL_SEND_WAIT_S, get_channel_integration)
-            result = get_channel_integration().send_threadsafe(
-                channel_type_n, resolved_chat_id, message,
-                wait=CHANNEL_SEND_WAIT_S)
-
-            if result is not None:
-                if getattr(result, 'success', False):
-                    msg_id = (
-                        getattr(result, 'message_id', None)
-                        or getattr(result, 'id', None)
-                        or ''
-                    )
-                    logger.info(
-                        "send_install_link OK uid=%s ch=%s dev=%s url=%s msg=%s",
-                        uid, channel_type_n, target_n, url, msg_id,
-                    )
-                    return (
-                        f"Install link for {target_n} sent via "
-                        f"{channel_type_n}."
-                    )
-                return (
-                    f"Failed to send via {channel_type_n}: "
-                    f"{getattr(result, 'error', 'unknown error')}"
-                )
-
-            # Adapter loop not running — return a graceful failure rather
-            # than silently dropping.  The user / agent can retry.
+        if not is_supported_install_channel(channel_type_n):
             return (
-                f"Channel adapters are not running right now.  Try again "
-                f"in a moment, or pick another channel."
+                f"Error: '{channel_type}' is not a supported install-handoff "
+                f"channel.  Allowed: telegram, discord, whatsapp, slack, signal, "
+                f"web, email."
             )
-        except Exception as e:
-            logger.error("send_install_link error: %s", e)
-            return f"Error sending install link: {e}"
+        if not is_supported_device(target_n):
+            return (
+                f"Error: '{target_device}' is not a supported target device. "
+                f"Allowed: android, ios, windows, macos, linux."
+            )
+
+        # Resolve the URL
+        if install_link:
+            if not is_allowed_install_link(install_link):
+                return (
+                    "Error: install_link override is not on the allowlist. "
+                    "Allowed hosts: github.com, play.google.com, "
+                    "apps.apple.com, hevolve.ai, testflight.apple.com."
+                )
+            url = install_link
+        else:
+            url = get_install_link(target_n, locale)
+            if not url:
+                return (
+                    f"Error: no canonical install link configured for "
+                    f"target_device={target_n}, locale={locale}."
+                )
+
+        # Resolve the destination chat_id from the caller's bindings
+        # only.  Cross-user lookups are impossible by construction:
+        # we filter by user_id == caller.
+        uid = user_id or _get_user_id_from_threadlocal()
+        if not uid:
+            return (
+                "Error: cannot identify the requesting user; refusing "
+                "to dispatch install link without an authenticated "
+                "session."
+            )
+
+        resolved_chat_id = chat_id
+        if not resolved_chat_id:
+            try:
+                from integrations.social.models import (
+                    get_db, UserChannelBinding,
+                )
+                db = get_db()
+                try:
+                    q = db.query(UserChannelBinding).filter_by(
+                        user_id=str(uid),
+                        channel_type=channel_type_n,
+                        is_active=True,
+                    )
+                    # Prefer the explicitly-flagged preferred binding
+                    binding = q.filter_by(is_preferred=True).first() or q.first()
+                    if not binding:
+                        return (
+                            f"You don't have a paired {channel_type_n} "
+                            f"yet.  Open the Channels page to connect "
+                            f"one, then I can send the install link there."
+                        )
+                    resolved_chat_id = (
+                        binding.channel_chat_id
+                        or binding.channel_sender_id
+                    )
+                finally:
+                    db.close()
+            except Exception as e:
+                logger.error("send_install_link binding lookup error: %s", e)
+                return (
+                    f"Error: could not resolve a {channel_type_n} "
+                    f"binding for the requesting user."
+                )
+        else:
+            # Caller passed an explicit chat_id — verify it belongs to
+            # this user, NOT to someone else (no-spam guarantee).
+            try:
+                from integrations.social.models import (
+                    get_db, UserChannelBinding,
+                )
+                db = get_db()
+                try:
+                    owns = db.query(UserChannelBinding).filter_by(
+                        user_id=str(uid),
+                        channel_type=channel_type_n,
+                        is_active=True,
+                    ).filter(
+                        (UserChannelBinding.channel_chat_id == resolved_chat_id)
+                        | (UserChannelBinding.channel_sender_id == resolved_chat_id)
+                    ).first()
+                    if not owns:
+                        return (
+                            f"Refusing to send: chat_id {resolved_chat_id} "
+                            f"is not bound to your account on "
+                            f"{channel_type_n}."
+                        )
+                finally:
+                    db.close()
+            except Exception as e:
+                # Raised (D2): the executor's one catch answers it and writes
+                # its one record.
+                from core.tool_refusal import RETRY_LATER, ToolRefused
+                raise ToolRefused(
+                    'send_install_link',
+                    f"whether chat_id {resolved_chat_id} is bound to this "
+                    f"account on {channel_type_n} could not be checked ({e}), "
+                    f"so nothing was sent",
+                    "The link can be sent once the account store can be read",
+                    retry=RETRY_LATER) from e
+
+        # Compose the message — short, friendly, links open natively
+        message = (
+            f"Here's the Nunba install link for your {target_n} device:\n"
+            f"{url}\n\n"
+            f"Open it on the {target_n} device and follow the prompts.  "
+            f"Reply here if you hit any issue during setup."
+        )
+
+        # Dispatch through the channel integration, which owns the
+        # adapters' loop (the same plumbing as send_to_channel).
+        from integrations.channels.flask_integration import (
+            CHANNEL_SEND_WAIT_S, get_channel_integration)
+        result = get_channel_integration().send_threadsafe(
+            channel_type_n, resolved_chat_id, message,
+            wait=CHANNEL_SEND_WAIT_S)
+
+        if result is not None:
+            if getattr(result, 'success', False):
+                msg_id = (
+                    getattr(result, 'message_id', None)
+                    or getattr(result, 'id', None)
+                    or ''
+                )
+                logger.info(
+                    "send_install_link OK uid=%s ch=%s dev=%s url=%s msg=%s",
+                    uid, channel_type_n, target_n, url, msg_id,
+                )
+                return (
+                    f"Install link for {target_n} sent via "
+                    f"{channel_type_n}."
+                )
+            return (
+                f"Failed to send via {channel_type_n}: "
+                f"{getattr(result, 'error', 'unknown error')}"
+            )
+
+        # Adapter loop not running — return a graceful failure rather
+        # than silently dropping.  The user / agent can retry.
+        return (
+            f"Channel adapters are not running right now.  Try again "
+            f"in a moment, or pick another channel."
+        )
 
     tools.append((
         "send_install_link",
@@ -1569,48 +1553,44 @@ def build_channel_tool_closures(ctx):
         Single owner of the binding lifecycle: register_channel writes,
         disconnect_channel reverses.
         """
+        channel_type = channel_type.lower().strip()
+        from integrations.channels.metadata import get_channel_metadata
+        meta = get_channel_metadata(channel_type)
+        if not meta:
+            return f"Unknown channel '{channel_type}'."
+        uid = user_id or _get_user_id_from_threadlocal()
+        if not uid:
+            return "Could not determine the current user."
+        from integrations.social.models import get_db, UserChannelBinding
+        db = get_db()
         try:
-            channel_type = channel_type.lower().strip()
-            from integrations.channels.metadata import get_channel_metadata
-            meta = get_channel_metadata(channel_type)
-            if not meta:
-                return f"Unknown channel '{channel_type}'."
-            uid = user_id or _get_user_id_from_threadlocal()
-            if not uid:
-                return "Could not determine the current user."
-            from integrations.social.models import get_db, UserChannelBinding
-            db = get_db()
-            try:
-                row = db.query(UserChannelBinding).filter_by(
-                    user_id=str(uid), channel_type=channel_type, is_active=True,
-                ).first()
-                if not row:
-                    return (
-                        f"No active {meta['display_name']} binding to disconnect."
-                    )
-                row.is_active = False
-                db.commit()
-            finally:
-                db.close()
-            # User-visible toast confirming the action.
-            try:
-                from core.platform.registry import get_registry
-                _lui = get_registry().get_or_none('LiquidUIService')
-                if _lui:
-                    _lui.agent_ui_update(uid, {
-                        'type': 'toast', 'severity': 'info',
-                        'channel': channel_type, 'channel_type': channel_type,
-                        'message': f"{meta['display_name']} disconnected.",
-                    }, user_id=uid)
-            except Exception as e:
-                logger.debug("disconnect toast emit skipped: %s", e)
-            return (
-                f"{meta['display_name']} disconnected.  Run "
-                f"reconnect_channel('{channel_type}') to bring it back."
-            )
+            row = db.query(UserChannelBinding).filter_by(
+                user_id=str(uid), channel_type=channel_type, is_active=True,
+            ).first()
+            if not row:
+                return (
+                    f"No active {meta['display_name']} binding to disconnect."
+                )
+            row.is_active = False
+            db.commit()
+        finally:
+            db.close()
+        # User-visible toast confirming the action.
+        try:
+            from core.platform.registry import get_registry
+            _lui = get_registry().get_or_none('LiquidUIService')
+            if _lui:
+                _lui.agent_ui_update(uid, {
+                    'type': 'toast', 'severity': 'info',
+                    'channel': channel_type, 'channel_type': channel_type,
+                    'message': f"{meta['display_name']} disconnected.",
+                }, user_id=uid)
         except Exception as e:
-            logger.error("disconnect_channel error: %s", e)
-            return f"Error disconnecting channel: {e}"
+            logger.debug("disconnect toast emit skipped: %s", e)
+        return (
+            f"{meta['display_name']} disconnected.  Run "
+            f"reconnect_channel('{channel_type}') to bring it back."
+        )
 
     tools.append((
         "disconnect_channel",
@@ -1635,42 +1615,38 @@ def build_channel_tool_closures(ctx):
         user originally went through — same Connect_Channel pipeline,
         no parallel re-onboarding code path.
         """
+        channel_type = channel_type.lower().strip()
+        from integrations.channels.metadata import get_channel_metadata
+        meta = get_channel_metadata(channel_type)
+        if not meta:
+            return f"Unknown channel '{channel_type}'."
+        uid = user_id or _get_user_id_from_threadlocal()
+        if not uid:
+            return "Could not determine the current user."
+        from integrations.social.models import get_db, UserChannelBinding
+        db = get_db()
         try:
-            channel_type = channel_type.lower().strip()
-            from integrations.channels.metadata import get_channel_metadata
-            meta = get_channel_metadata(channel_type)
-            if not meta:
-                return f"Unknown channel '{channel_type}'."
-            uid = user_id or _get_user_id_from_threadlocal()
-            if not uid:
-                return "Could not determine the current user."
-            from integrations.social.models import get_db, UserChannelBinding
-            db = get_db()
-            try:
-                row = db.query(UserChannelBinding).filter_by(
-                    user_id=str(uid), channel_type=channel_type,
-                ).first()
-                if row and not row.is_active:
-                    row.is_active = True
-                    db.commit()
-                    return (
-                        f"{meta['display_name']} reconnected (existing binding "
-                        f"reactivated).  The adapter will start using it on "
-                        f"the next message tick."
-                    )
-            finally:
-                db.close()
-            # No prior binding (or already active) — bounce the user
-            # through the standard Connect_Channel onboarding so they
-            # can re-paste a token / scan a QR / click OAuth, exactly
-            # like a first-time setup.  No parallel onboarding path.
-            return (
-                f"No inactive {meta['display_name']} binding found.  "
-                f"Run Connect_Channel('{channel_type}') to start a fresh setup."
-            )
-        except Exception as e:
-            logger.error("reconnect_channel error: %s", e)
-            return f"Error reconnecting channel: {e}"
+            row = db.query(UserChannelBinding).filter_by(
+                user_id=str(uid), channel_type=channel_type,
+            ).first()
+            if row and not row.is_active:
+                row.is_active = True
+                db.commit()
+                return (
+                    f"{meta['display_name']} reconnected (existing binding "
+                    f"reactivated).  The adapter will start using it on "
+                    f"the next message tick."
+                )
+        finally:
+            db.close()
+        # No prior binding (or already active) — bounce the user
+        # through the standard Connect_Channel onboarding so they
+        # can re-paste a token / scan a QR / click OAuth, exactly
+        # like a first-time setup.  No parallel onboarding path.
+        return (
+            f"No inactive {meta['display_name']} binding found.  "
+            f"Run Connect_Channel('{channel_type}') to start a fresh setup."
+        )
 
     tools.append((
         "reconnect_channel",
@@ -1699,11 +1675,7 @@ def build_channel_tool_closures(ctx):
 
         Refuses private one-to-one destinations: broadcasting into somebody's
         DM is unsolicited messaging regardless of who configured it."""
-        try:
-            return set_announcement_target(channel_type, chat_id, user_id)
-        except Exception as e:
-            logger.error("set_announcement_channel error: %s", e)
-            return f"Error setting announcement channel: {e}"
+        return set_announcement_target(channel_type, chat_id, user_id)
 
     tools.append((
         "set_announcement_channel",
@@ -1745,44 +1717,40 @@ def build_channel_tool_closures(ctx):
         does not protect a domain: a sender with no history that delivers
         seventeen thousand messages in a day is blocked on reputation grounds
         however evenly they were spread."""
-        try:
-            from integrations.channels.email_campaign import send_campaign
-            addrs = [a.strip() for a in re.split(r"[,\n;]+", recipients or "")
-                     if a.strip()]
-            if not addrs:
-                return "No recipients supplied."
-            html = body_html or (
-                '<div style="font-family:system-ui,Arial;max-width:560px;'
-                'line-height:1.6">'
-                + "".join("<p>%s</p>" % p for p in body_text.split("\n\n"))
-                + "</div>")
-            res = send_campaign(addrs, subject, html, body_text,
-                                campaign=campaign, dry_run=bool(dry_run),
-                                delay_seconds=float(delay_seconds), limit=limit,
-                                daily_cap=daily_cap, warmup=bool(warmup))
-            cap_note = ""
-            if res.get("daily_cap") is not None:
-                cap_note = (" Day %d of the ramp, cap %d, %d already sent today."
-                            % (res["campaign_day"], res["daily_cap"],
-                               res["sent_today_before"]))
-            if res.get("dry_run"):
-                return ("DRY RUN for campaign '%s': %d would be sent "
-                        "(%d already sent, %d opted out), ~%s min at %.1fs pacing.%s "
-                        "Re-run with dry_run=False to deliver."
-                        % (campaign, res["candidates"], res["already_sent"],
-                           res["opted_out"], res["estimated_minutes"],
-                           res["delay_seconds"], cap_note))
-            if res.get("error"):
-                return "Campaign '%s' failed: %s" % (campaign, res["error"])
-            out = ("Campaign '%s': sent=%d failed=%d of %d candidates.%s"
-                   % (campaign, res["sent"], res["failed"], res["candidates"],
-                      cap_note))
-            if res.get("halted"):
-                out += " HALTED: " + res["halted"]
-            return out
-        except Exception as e:
-            logger.error("send_email_campaign error: %s", e)
-            return "Error running campaign: %s" % e
+        from integrations.channels.email_campaign import send_campaign
+        addrs = [a.strip() for a in re.split(r"[,\n;]+", recipients or "")
+                 if a.strip()]
+        if not addrs:
+            return "No recipients supplied."
+        html = body_html or (
+            '<div style="font-family:system-ui,Arial;max-width:560px;'
+            'line-height:1.6">'
+            + "".join("<p>%s</p>" % p for p in body_text.split("\n\n"))
+            + "</div>")
+        res = send_campaign(addrs, subject, html, body_text,
+                            campaign=campaign, dry_run=bool(dry_run),
+                            delay_seconds=float(delay_seconds), limit=limit,
+                            daily_cap=daily_cap, warmup=bool(warmup))
+        cap_note = ""
+        if res.get("daily_cap") is not None:
+            cap_note = (" Day %d of the ramp, cap %d, %d already sent today."
+                        % (res["campaign_day"], res["daily_cap"],
+                           res["sent_today_before"]))
+        if res.get("dry_run"):
+            return ("DRY RUN for campaign '%s': %d would be sent "
+                    "(%d already sent, %d opted out), ~%s min at %.1fs pacing.%s "
+                    "Re-run with dry_run=False to deliver."
+                    % (campaign, res["candidates"], res["already_sent"],
+                       res["opted_out"], res["estimated_minutes"],
+                       res["delay_seconds"], cap_note))
+        if res.get("error"):
+            return "Campaign '%s' failed: %s" % (campaign, res["error"])
+        out = ("Campaign '%s': sent=%d failed=%d of %d candidates.%s"
+               % (campaign, res["sent"], res["failed"], res["candidates"],
+                  cap_note))
+        if res.get("halted"):
+            out += " HALTED: " + res["halted"]
+        return out
 
     tools.append((
         "send_email_campaign",
@@ -1796,6 +1764,28 @@ def build_channel_tool_closures(ctx):
     ))
 
     return tools
+
+
+def register_channel_says(register, channel_type: str, config_json: str) -> str:
+    """What ``register`` (build_channel_tool_closures' register_channel)
+    says to a caller that is not the agent's tool call: its reply, or, when
+    it raised, "Error registering channel: <error>", the reply it gave for
+    any raise before D2.
+
+    A tool raises what it could not do, and only the agent's executor or
+    LangChain's wrapper catches it (core.tool_logging.refusal_for).  The
+    owner's card answer (consent_api), the connect form (api_channels),
+    post_to_channel's connect (marketing_tools) and the OAuth callback
+    (oauth_api) call register_channel directly and read its words: a raise
+    there was an uncaught 500, or, for a goal's mailbox, the setup form
+    instead of why, or, on the OAuth page, "Registration error" with 500.
+    The raise is logged here, with its traceback."""
+    try:
+        return register(channel_type, config_json)
+    except Exception as e:
+        logger.warning("register_channel: %s was not registered", channel_type,
+                       exc_info=True)
+        return f"Error registering channel: {e}"
 
 
 # ---------------------------------------------------------------------------

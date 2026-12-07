@@ -236,7 +236,7 @@ def test_a_held_turn_leaves_the_step_waiting_and_takes_no_answer(speech):
     assert run.rr.user_tasks[KEY].current_action == 1
     # Nothing of her message is kept: the reply that says so is true.
     assert run.L.recorded_answers(KEY, 1, 0) == []
-    assert run.L.ledger_user_answered(KEY, 1, 0) is False
+    assert bool(run.L.recorded_answer_requests(KEY, 1, 0)) is False
     assert (run.L.ledger_open_ask(KEY, 1, 0) or {}).get('request_id') == 'request-1'
 
 

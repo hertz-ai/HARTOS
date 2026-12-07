@@ -9,6 +9,7 @@ screen lives, gated on the canonical ConsentService flow (a denied tick
 files the pending ask) and on the user-yield gate (#687).  Same
 injected-callback style as test_goal_seed_loop / test_commit_ceiling_loop.
 """
+import logging
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -18,6 +19,10 @@ import pytest
 from integrations.vision.vision_service import (
     VisionService,
     run_screen_capture_loop,
+)
+# DRY (Gate 2): the one fresh-pace fixture lives with the pace's own tests.
+from tests.unit.test_the_camera_is_on_only_while_an_agent_needs_it import (
+    _a_fresh_failure_pace,
 )
 
 JPEG = b'\xff\xd8fakejpeg'
@@ -92,6 +97,67 @@ def test_raising_consent_check_survives_to_next_tick():
         consent_ok, lambda: JPEG, puts.append, lambda: False,
         sleep=lambda: None, stop=_stop_after(2))
     assert puts == [JPEG]
+
+
+# ── A failing tick is on the log (owner 2026-07-15: no exception is gulped
+# silently).  The loop ticks every 10 s, so like the camera ask it logs the
+# first failure with its traceback, then one summary line every
+# REPEATED_FAILURE_SUMMARY_S (core.failure_log_pace).
+
+
+def _capture_lines(caplog):
+    return [r for r in caplog.records
+            if 'screen capture' in r.getMessage().lower()
+            and r.levelno >= logging.WARNING]
+
+
+def test_a_failing_tick_is_logged_in_full_once_then_summarised(monkeypatch, caplog):
+    import integrations.vision.vision_service as vsmod
+    from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
+    pace = _a_fresh_failure_pace(monkeypatch)
+    caplog.set_level(logging.WARNING, logger=vsmod.logger.name)
+    calls = {'n': 0}
+
+    def consent_ok():
+        calls['n'] += 1
+        if calls['n'] == 5:    # five minutes after the first failure
+            pace.now += REPEATED_FAILURE_SUMMARY_S
+        raise RuntimeError('consent table locked')
+
+    puts = []
+    run_screen_capture_loop(
+        consent_ok, lambda: JPEG, puts.append, lambda: False,
+        sleep=lambda: None, stop=_stop_after(5))
+
+    assert puts == []
+    logged = _capture_lines(caplog)
+    assert [r.exc_info is not None for r in logged] == [True, False], (
+        [r.getMessage() for r in logged])
+    summary = logged[1].getMessage()
+    assert 'failed 4 more times' in summary and 'consent table locked' in summary
+
+
+def test_after_a_tick_that_worked_the_next_failure_is_logged_in_full(monkeypatch, caplog):
+    import integrations.vision.vision_service as vsmod
+    _a_fresh_failure_pace(monkeypatch)
+    caplog.set_level(logging.WARNING, logger=vsmod.logger.name)
+    answers = iter([RuntimeError('db busy'), True, RuntimeError('db busy')])
+
+    def consent_ok():
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    puts = []
+    run_screen_capture_loop(
+        consent_ok, lambda: JPEG, puts.append, lambda: False,
+        sleep=lambda: None, stop=_stop_after(3))
+
+    assert puts == [JPEG]
+    logged = _capture_lines(caplog)
+    assert [r.exc_info is not None for r in logged] == [True, True], (
+        [r.getMessage() for r in logged])
 
 
 def test_start_without_owner_identity_spawns_no_thread(monkeypatch):

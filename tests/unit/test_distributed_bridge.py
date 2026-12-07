@@ -127,14 +127,31 @@ class TestDistributedDispatch:
             assert _has_hive_peers() is False
 
     def test_has_hive_peers_false_when_only_self(self):
-        """Only self in peer table (count=1) → local dispatch."""
+        """Only this node's own row in the peer table → local dispatch.
+
+        Since 985c27dfc the count is of OTHER live nodes (this node's row is
+        left out by its gossip node_id, not assumed to be one of the rows),
+        so "only self" is a real peer_nodes row naming this node, active and
+        just heard from.  The same table with one other live node in it
+        answers True, so the False is the query's, not a failed read's."""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
         from integrations.agent_engine.dispatch import _has_hive_peers
-        mock_db = MagicMock()
-        mock_query = MagicMock()
-        mock_query.filter.return_value.count.return_value = 1
-        mock_db.query.return_value = mock_query
-        with patch('integrations.social.models.get_db', return_value=mock_db):
+        from integrations.social.models import PeerNode
+        from integrations.social.peer_discovery import get_peer_discovery
+        engine = create_engine('sqlite://')
+        PeerNode.__table__.create(engine)
+        db = sessionmaker(bind=engine)()
+        db.add(PeerNode(node_id=get_peer_discovery().node_id,
+                        url='https://this-node.example', status='active',
+                        last_seen=datetime.utcnow()))
+        db.commit()
+        with patch('integrations.social.models.get_db', return_value=db):
             assert _has_hive_peers() is False
+            db.add(PeerNode(node_id='another-node', url='https://peer.example',
+                            status='active', last_seen=datetime.utcnow()))
+            db.commit()
+            assert _has_hive_peers() is True
 
     def test_has_hive_peers_true_when_multiple_active(self):
         """Multiple active peers → distribute."""
@@ -364,6 +381,7 @@ class TestDistributedWorkerLoop:
         dispatch._internal_auth_headers mints. On the central tier
         security/middleware.py gate 2 answers a bare POST with 401, so
         every claimed task died silently there (measured 2026-09-02)."""
+        from core.chat_client import OWN_TURN_HEADER
         from integrations.distributed_agent.worker_loop import DistributedWorkerLoop
         mock_coordinator.claim_next_task.return_value = mock_task
 
@@ -378,7 +396,12 @@ class TestDistributedWorkerLoop:
                    return_value=mock_resp) as mock_post:
             wl._tick()
             mock_post.assert_called_once()
-            assert mock_post.call_args.kwargs['headers'] == minted
+            # The minted credential, plus the turn's own secret that
+            # core.chat_client.own_http_turn adds to a daemon turn's
+            # self-POST (#284, a3f509d02).
+            sent = mock_post.call_args.kwargs['headers']
+            assert sent['Authorization'] == minted['Authorization']
+            assert sent.get(OWN_TURN_HEADER)
             mock_coordinator.submit_result.assert_called_once_with(
                 'task_abc123', wl._node_id, 'Generated content')
 

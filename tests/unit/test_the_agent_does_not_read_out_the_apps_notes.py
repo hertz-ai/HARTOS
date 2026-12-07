@@ -34,10 +34,16 @@ fix is in WHAT is given, and these tests pin that on the real code:
     python -m pytest tests/unit/test_the_agent_does_not_read_out_the_apps_notes.py --noconftest -q
 """
 import inspect
+import json
 import re
 import time
 
 import pytest
+
+from tests.unit.test_create_loop_end_to_end import (  # noqa: F401  (fixture)
+    PROMPT_ID, UP, create_env)
+from tests.unit.test_the_actions_list_carries_no_creation_values import (  # noqa: F401
+    _actions_section, _build, _system_messages, idle_desktop)
 
 PERSON = 'apps_notes_test'
 RR = 'hartos.reuse_recipe'
@@ -158,11 +164,50 @@ class TestTheNoToolRecordIsNotAStep:
         assert [s['tool_name'] for s in shown['recipe']] == ['send_message_to_user']
         assert len(saved['recipe']) == 2
 
-    def test_both_places_that_show_steps_read_through_it(self, rr):
-        """The dispatch message and the prompt's recipe block."""
+    def test_both_places_that_show_steps_read_through_it(self, rr, create_env,
+                                                         monkeypatch):
+        """The dispatch message and the prompt's recipe block.
+
+        Re-pointed 2026-12-06.  The second check counted the module's
+        ``_saved_action_without_values(`` calls (>= 4: the def, the dispatch
+        message, the Actions list, the recipe block).  D6 (0acd96888, owner
+        2026-12-01) took every step out of the Actions list (_action_plan),
+        so the count fell to 3 while the property held.  Now pinned on the
+        real seat prompts and step message: the no-tool record is in none of
+        them, and the real step beside it is where steps are shown."""
+        from core.constants import NO_TOOL_STEP_RECORD
         assert '_saved_action_without_values(' in inspect.getsource(
             rr._build_reuse_action_message)
-        assert inspect.getsource(rr).count('_saved_action_without_values(') >= 4
+        saved = dict(self._action(rr, [
+            {'steps': NO_TOOL_STEP_RECORD, 'tool_name': ''},
+            {'steps': 'send_message_to_user({"text": "hi"})',
+             'tool_name': 'send_message_to_user'}]),
+            action_id=1, persona='Researcher',
+            can_perform_without_user_input='yes')
+        # The flow's recipe (read by the Actions list and the step message)
+        # and the action's own file (read by the recipe block).
+        (create_env.prompts / f'{PROMPT_ID}_0_recipe.json').write_text(
+            json.dumps({'status': 'done', 'actions': [saved]}), encoding='utf-8')
+        (create_env.prompts / f'{PROMPT_ID}_0_1.json').write_text(
+            json.dumps(saved), encoding='utf-8')
+        built = _build(create_env, monkeypatch)[1]
+        try:
+            seats = _system_messages(built)
+            assert seats, 'no seat prompt carries an Actions section'
+            for system in seats:
+                actions = _actions_section(system)
+                recipe = system.split('<recipeStart>', 1)[1].split('<recipeEnd>', 1)[0]
+                assert 'Respond to user' in actions, actions
+                assert NO_TOOL_STEP_RECORD not in actions, actions
+                assert 'send_message_to_user(text)' in recipe, recipe
+                assert NO_TOOL_STEP_RECORD not in recipe, recipe
+            with create_env.app.app_context():
+                message = rr._build_reuse_action_message(UP, 1)
+            assert 'send_message_to_user(text)' in message, message
+            assert NO_TOOL_STEP_RECORD not in message, message
+        finally:
+            rr.user_agents.pop(UP, None)
+            rr.request_id_list.pop(UP, None)
 
 
 class TestTheUserIdIsNotSomethingToFetchOrSay:
