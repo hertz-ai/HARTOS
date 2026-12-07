@@ -238,7 +238,11 @@ def test_the_fallback_turn_stops_calling_the_expert_at_the_cap_and_waits(central
         assert agent_daemon._dispatch_backoff.get(GOAL_ID) is None, \
             'the turn that crossed the cap took a strike'
         own_calls = hits.get('own', 0)
-        assert own_calls >= 1, 'the refused call did not fall to the own model'
+        # Re-pointed 2026-12-06: since 610da67b5 (an expert turn never dials a
+        # model that is refusing calls) with_local_fallback gives a turn no
+        # fallback to this node's own model while its provider refuses, and
+        # the free quota was spent above, so the refused call reaches no model.
+        assert own_calls == 0, 'the refused call fell to the refusing own model'
 
         # The ticks after: no model can take the goal, so it waits.
         for _ in range(2):

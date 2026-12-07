@@ -76,7 +76,7 @@ def _turn(agent=AGENT):
 
 def _no_words():
     """Whisper writing no words for anything (a child's sound)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         if keep_buffer:
             wt._decode_timing.quiet_s = None
         else:

@@ -103,16 +103,20 @@ def _own_turn_tool(agent):
                                       request_id=lambda: f'req-own-{agent}')[2]
 
     def on_a_background_turn(*args, **kwargs):
+        # What the model reads: a refused ask raises ToolRefused with its
+        # reply word for word (design d2; tests/unit/tool_reply).
+        from tests.unit.tool_reply import reply_of
         with request_id_context(f'daemon_goal-{agent}'):
-            return func(*args, **kwargs)
+            return reply_of(func, *args, **kwargs)
     return on_a_background_turn
 
 
 def _background_tool(agent):
     """The same tool on a background turn (a daemon goal's request id)."""
     from integrations.agent_engine import person_ask
-    return person_ask.ask_person_tool(PERSON, agent,
-                                      request_id=lambda: 'daemon_goal-1')[2]
+    from tests.unit.tool_reply import as_the_model_reads
+    return as_the_model_reads(person_ask.ask_person_tool(
+        PERSON, agent, request_id=lambda: 'daemon_goal-1')[2])
 
 
 def _fill(tool):

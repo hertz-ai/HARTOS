@@ -61,21 +61,31 @@ DIRS_TTL_S = 30.0
 _dirs_memo = {'key': None, 'at': 0.0, 'dirs': []}
 
 
+def _models_roots() -> List[Path]:
+    """The current models root, then the roots models lived in before the person moved their
+    models folder (model_storage.earlier_base_dirs).  Builds paths only."""
+    from integrations.service_tools.model_storage import earlier_base_dirs, get_base_dir
+    roots = [get_base_dir()]
+    roots += [r for r in earlier_base_dirs() if r not in roots]
+    return roots
+
+
 def spoken_media_dirs() -> List[Path]:
     """Every folder a reply's voice or face is written to on this node.  The system temp folder is
     NOT one: some TTS fallbacks write there, and Nunba still finds those as before, but a temp folder
     is the OS's to sweep, and a face is never served from it."""
-    # The models root is model_storage's (HEVOLVE_MODEL_DIR, default ~/.hevolve/models): the same
-    # resolver the engines' output folders and the TTS memo are placed by, so an operator who moves
-    # the models off the home drive moves what is served and pruned with them.
-    from integrations.service_tools.model_storage import get_base_dir
-    home, base = Path.home(), get_base_dir()
-    key, now = (str(home), str(base)), time.monotonic()
+    # The models roots are model_storage's (HEVOLVE_MODEL_DIR, default ~/.hevolve/models, and the
+    # roots models lived in before the person moved their models folder): the same resolver the
+    # engines' output folders and the TTS memo are placed by, so what is served and pruned follows
+    # the models, and what was kept before a move is still served and pruned (#149, rv_149 H1).
+    home, roots = Path.home(), _models_roots()
+    key, now = (str(home), tuple(str(r) for r in roots)), time.monotonic()
     if _dirs_memo['key'] == key and now - _dirs_memo['at'] < DIRS_TTL_S:
         return list(_dirs_memo['dirs'])
     # Served: every model's output folder (as the voice route always read) and the named prunable ones
     # (so prunable is a subset by construction, C1), then Nunba's caches.
-    dirs = sorted(set(base.glob('*/output')) | {base / s for s in NAMED_PRUNABLE})
+    dirs = sorted({d for base in roots for d in base.glob('*/output')}
+                  | {base / s for base in roots for s in NAMED_PRUNABLE})
     dirs += _nunba_caches(home)
     _dirs_memo.update(key=key, at=now, dirs=dirs)
     return list(dirs)
@@ -137,10 +147,9 @@ def _nunba_caches(home: Path) -> List[Path]:
 def prunable_dirs() -> List[Path]:
     """The folders prune_spoken_media may empty: a NAMED subset of spoken_media_dirs() (see the module
     note).  Builds paths only: it creates no folder and imports no model library."""
-    from integrations.service_tools.model_storage import get_base_dir
-    base = get_base_dir()
     subdirs = set(NAMED_PRUNABLE) | set(_engine_output_subdirs())
-    return sorted(base / s for s in subdirs) + _nunba_caches(Path.home())
+    return (sorted({base / s for base in _models_roots() for s in subdirs})
+            + _nunba_caches(Path.home()))
 
 
 def find_spoken_media(filename, *, kind: str) -> Optional[Path]:
@@ -253,9 +262,11 @@ def prune_spoken_media(*, pct_of_free: Optional[float] = None, now: Optional[flo
                        f"(avatarforcing_tool.settle_faces) and cannot be pruned yet")
     # The disk the stored faces and voices live on: the models root (HEVOLVE_MODEL_DIR may move it off
     # the home drive), else the home (review rv_lowvram nit).
-    from integrations.service_tools.model_storage import get_base_dir
-    root = get_base_dir()
-    free = (free_bytes or _platform_free_bytes)(str(root if root.exists() else Path.home()))
+    # Kept media can sit on more than one drive once the models folder moved (#149): the cap is
+    # measured on the fullest of them, so the old drive is never filled by a cap set on a roomy new
+    # one (review rv_149 R2-B1).
+    probe = free_bytes or _platform_free_bytes
+    free = min(probe(str(p)) for p in [r for r in _models_roots() if r.exists()] + [Path.home()])
     cap = (free + held) * pct / 100.0
     for _mtime, size, p, ino in sorted(files, key=lambda f: (f[0], str(f[2]))):
         if held <= cap:

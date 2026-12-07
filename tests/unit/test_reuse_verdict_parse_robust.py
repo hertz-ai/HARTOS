@@ -39,7 +39,14 @@ class ReuseVerdictParseRobust(unittest.TestCase):
         self.assertTrue(self.body, "verdict-parsing state_transition not found")
 
     def test_uses_retrieve_json(self):
-        self.assertIn('retrieve_json(messages[-1]["content"])', self.body,
+        # Re-pointed 2026-12-06.  The anchor was
+        # `retrieve_json(messages[-1]["content"])`.  4d5850bdb (the selector
+        # reads the last message's text once, so no rule raises on none) has
+        # the selector read that text once into `_last_text`, and the verdict
+        # is parsed from it, so the old line is gone while the property holds.
+        self.assertIn('_last_text = messages[-1].get("content")', self.body,
+                      "the selector must read the last message's text")
+        self.assertIn('last_json = retrieve_json(_last_text)', self.body,
                       "the verdict must be parsed with the canonical "
                       "retrieve_json, not bare json.loads")
 

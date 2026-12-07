@@ -90,9 +90,11 @@ def face_links(path: str, *, page_base: str = '', phone_base: str = '') -> tuple
 
 def face_output_dir() -> Path:
     """The face sidecar's output folder, where a finished face is kept (stream_server.save_stream):
-    <models root>/avatarforcing/output, the model folder RuntimeToolManager gives the sidecar."""
-    from .model_storage import get_base_dir
-    return get_base_dir() / TOOL / 'output'
+    <the engine's folder>/output, inside the model folder RuntimeToolManager gives the sidecar
+    (model_storage.get_tool_dir: under an earlier root when the engine was set up before the
+    models folder moved, #149 review rv_149 C1)."""
+    from .model_storage import model_storage
+    return model_storage.get_tool_dir(TOOL) / 'output'
 
 
 def _owner_file(sid) -> Optional[Path]:

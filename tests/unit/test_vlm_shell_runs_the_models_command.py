@@ -146,20 +146,28 @@ _HIE = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(
 
 
 def _lifted_shell_handler(ran):
+    """_handle_shell_command_tool and the gated path it runs the command on
+    (_run_shell_command, where abffee892 moved the body), lifted together.
+    The audit line (_record_shell_command) is its own subject and is a
+    no-op here; the constants are the module's own, from core.constants."""
+    from core.constants import CODE_EXECUTION_REPLY_PREFIX, SHELL_COMMAND_OUTPUT_CHARS
     from core.subprocess_safe import BoundedResult
     src = open(_HIE, encoding='utf-8').read()
     tree = ast.parse(src)
-    node = next(n for n in tree.body
-                if isinstance(n, ast.FunctionDef) and n.name == '_handle_shell_command_tool')
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+             and n.name in ('_handle_shell_command_tool', '_run_shell_command')]
     ns = {
         'sys': sys, 'os': _os, 'logging': logging, 'json': json,
         'SHELL_COMMAND_TIMEOUT_S': 30,
+        'SHELL_COMMAND_OUTPUT_CHARS': SHELL_COMMAND_OUTPUT_CHARS,
+        'CODE_EXECUTION_REPLY_PREFIX': CODE_EXECUTION_REPLY_PREFIX,
+        '_record_shell_command': lambda command, reply: None,
         'thread_local_data': MagicMock(get_user_id=lambda: '', get_prompt_id=lambda: ''),
         'app': MagicMock(), 'logger': MagicMock(), 'current_app': MagicMock(),
         'run_bounded': lambda argv, timeout=None, **kw: ran.append(list(argv)) or BoundedResult(
             returncode=0, stdout='ok', stderr='', timed_out=False),
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), _HIE, 'exec'), ns)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), _HIE, 'exec'), ns)
     return ns['_handle_shell_command_tool']
 
 

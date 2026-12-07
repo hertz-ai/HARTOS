@@ -7,9 +7,10 @@ later ones got missed for months.
 GATE 1, probabilistic (#159).  A noise/silence window must NOT surface as a
 (hallucinated) phrase, and its auto-detected language must NOT leak to the
 caller as if a human had spoken it (the live "さて、さて、もみ" → Japanese reply
-incident).  vad_filter=True strips silent audio regions but a short noise burst
-still decodes to a hallucinated segment; the post-decode
-no_speech_prob/avg_logprob gate is what catches it.
+incident).  When this was written vad_filter=True stripped silent audio
+regions, but a short noise burst still decoded to a hallucinated segment; the
+post-decode no_speech_prob/avg_logprob gate is what catches it (the detector
+is off since 12-04, see below).
 
 GATE 2, textual (#604).  Whisper is TRAINED to emit bracketed annotations for
 non-speech audio — "[Music]", "(applause)" — and it emits them confidently, so
@@ -39,14 +40,18 @@ impossible.
 
 Gates 2 and 3 are gone: their decisions on 2026-11-30 (owner: "remove all the
 frigging hand crafted filters which fails"; they dropped real speech), their
-code on 2026-12-01.  Gate 1 went on 2026-12-02: it dropped a segment when
-EITHER signal failed, while Whisper itself drops one only when BOTH do
-(faster-whisper 1.2.1 transcribe.py:1215-1226, openai-whisper the same, at
-the same defaults) and already has, so it only lost words Whisper kept with
-confidence (build #20: an interim "Mama", then an empty final at no_speech
-0.75, logprob -0.3).  Whisper's own decision is what stays; on an open mic
-the speaker-turns labels decide which words are speech (whisper_tool
-_HeardSpeech, test_a_final_keeps_whispers_words_inside_labelled_speech.py).
+code on 2026-12-01.  Gate 1 went on 2026-12-02 and is BACK on 2026-12-04:
+owner, "on Nov 30th I meant we remove our loudness filter etc", so Whisper's
+own checks were never meant to go.  Without it room sound became turns
+(Japanese "thank you for watching", Korean, Chinese).  Its known cost: it
+drops a word like build #20's "Mama" (no_speech 0.75, logprob -0.3).
+Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
+~22:35 IST picked "Line only" after a bench of the real decode where the
+detector lost 14 of 48 words on the room clips and gate 1 alone lost none.
+Gates 2 and 3 (ours) stay out;
+on an open mic the speaker-turns labels also decide which words are speech
+(whisper_tool _HeardSpeech,
+test_a_final_keeps_whispers_words_inside_labelled_speech.py).
 
 Behavioural: real _segments_text / _faster_whisper_transcribe /
 _legacy_transcribe / _transcribe_impl; mock ONLY the model boundary; assert
@@ -74,10 +79,9 @@ def _seg(text, no_speech_prob, avg_logprob):
                            avg_logprob=avg_logprob)
 
 
-# ── the join: every segment the model returned ──────────────────────────────
-def test_every_segment_the_model_returned_is_kept_whatever_its_scores():
-    # Whisper returned them, so its own no-speech decision kept them: no
-    # second line of ours drops one ("Mama" at no_speech 0.75 was).
+# ── the join: the texts it is handed ─────────────────────────────────────────
+def test_the_join_keeps_every_text_it_is_handed():
+    # Whisper's line is applied before the join (_segment_is_speech).
     assert wt._segments_text(["hello there", " Mama ", "garbled"]) == \
         "hello there Mama garbled"
 
@@ -87,14 +91,23 @@ def test_empty_segments_add_nothing():
     assert wt._segments_text([]) == ""
 
 
-def test_no_hand_written_segment_line_is_left():
-    for name in ('_filter_speech_text', '_segment_is_speech', 'NO_SPEECH_PROB_MAX',
-                 'AVG_LOGPROB_MIN'):
-        assert not hasattr(wt, name), name
+# ── Whisper's own line, at its own defaults ─────────────────────────────────
+def test_whispers_own_line_is_back_at_its_defaults():
+    # RED before 2026-12-04: the names were gone.
+    assert wt.NO_SPEECH_PROB_MAX == 0.6
+    assert wt.AVG_LOGPROB_MIN == -1.0
+    assert wt._segment_is_speech(0.6, -1.0)
+    assert wt._segment_is_speech(0.05, -0.4)
+    assert not wt._segment_is_speech(0.61, -0.3)
+    assert not wt._segment_is_speech(0.85, -0.15)
+    assert not wt._segment_is_speech(0.2, -1.01)
+    assert wt._segment_is_speech(None, None)
 
 
-# ── faster-whisper path: what the model returned, as it returned it ────────
-def test_faster_whisper_keeps_a_segment_whisper_kept():
+# ── faster-whisper path: what Whisper's own checks keep ────────────────────
+def test_faster_whisper_drops_a_segment_over_whispers_no_speech_line():
+    # The known cost (build #20 "Mama" at 0.75); room noise scored the same
+    # way (12-04, no_speech 0.81-0.88) is what this stops.
     fake_model = SimpleNamespace(transcribe=lambda path, **kw: (
         [_seg("Mama", 0.75, -0.3)],
         SimpleNamespace(language="en", language_probability=0.4),
@@ -103,8 +116,24 @@ def test_faster_whisper_keeps_a_segment_whisper_kept():
          patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
          patch.object(wt, '_record_whisper_success'):
         out = json.loads(wt._faster_whisper_transcribe("/tmp/x.wav"))
-    assert out["text"] == "Mama"
-    assert out["language"] == "en"
+    assert out["text"] == ""
+    assert out["language"] == "unknown"
+
+
+def test_faster_whisper_leaves_whispers_built_in_detector_off():
+    # RED on a055b18a1 (it turned the detector on, and the bench lost 14 of 48
+    # words); owner 12-04 picked "Line only".
+    seen = {}
+
+    def _transcribe(path, **kw):
+        seen.update(kw)
+        return [_seg("hello", 0.05, -0.4)], SimpleNamespace(language="en")
+    fake_model = SimpleNamespace(transcribe=_transcribe)
+    with patch.object(wt, '_whisper_load_breaker', None), \
+         patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
+         patch.object(wt, '_record_whisper_success'):
+        wt._faster_whisper_transcribe("/tmp/x.wav")
+    assert seen.get("vad_filter") is False
 
 
 def test_faster_whisper_no_segments_returns_empty_unknown():
@@ -133,8 +162,8 @@ def test_faster_whisper_speech_returns_text_and_language():
     assert out["language"] == "en"
 
 
-# ── legacy openai-whisper path: the SAME join (no parallel rule) ───────────
-def test_legacy_keeps_a_segment_whisper_kept():
+# ── legacy openai-whisper path: the SAME line (no parallel rule) ───────────
+def test_legacy_drops_a_segment_over_whispers_no_speech_line():
     fake_model = SimpleNamespace(transcribe=lambda path, **kw: {
         "text": "Thank you",
         "language": "en",
@@ -144,8 +173,8 @@ def test_legacy_keeps_a_segment_whisper_kept():
     with patch.object(wt, '_select_legacy_model', return_value='base'), \
          patch.object(wt, '_get_whisper_model', return_value=fake_model):
         out = json.loads(wt._legacy_transcribe("/tmp/x.wav"))
-    assert out["text"] == "Thank you"
-    assert out["language"] == "en"
+    assert out["text"] == ""
+    assert out["language"] == "unknown"
 
 
 def test_legacy_no_words_returns_empty_unknown():

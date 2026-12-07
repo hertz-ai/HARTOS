@@ -329,7 +329,7 @@ class TestAnUnknownLastStepIsSaidInTheOneLiner(unittest.TestCase):
     apart from the listed steps, so the model deciding whether to retry
     hears there too that the step may already have happened.  (CREATE's
     reply left the steps out when this was written; it lists them since
-    cc3897fc8, through response_view.failure_reply.)"""
+    cc3897fc8, now in the refusal response_view.failure_refusal builds.)"""
 
     def setUp(self):
         from integrations.vlm import response_view as rv

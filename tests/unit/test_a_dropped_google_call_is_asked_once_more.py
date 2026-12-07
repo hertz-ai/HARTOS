@@ -41,7 +41,8 @@ import pytest
 
 import hartos.helper as helper
 from core.constants import tool_reply_failed
-from core.tool_refusal import refusal_has_hint
+from tests.unit.tool_reply import reply_of
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SECRET = 'AIzaFAKEKEY_dropped_call_456'
@@ -49,6 +50,15 @@ ROWS = [{'title': 'Rice exporters of India', 'link': 'https://example.org/rice',
          'snippet': 'A list of rice exporters'},
         {'title': 'APEDA rice', 'link': 'https://example.org/apeda',
          'snippet': 'Basmati and non-basmati exporters'}]
+
+
+def _searched(query):
+    """hartos.helper.top5_results's answer as the model reads it: its rows,
+    or the text of the refusal it raises (design d2: a search that cannot be
+    done is a failed call, raised; tests/unit/tool_reply)."""
+    return reply_of(helper.top5_results, query)
+
+
 _QUOTA_SPENT = ("Quota exceeded for quota metric 'Queries' and limit 'Queries "
                 "per day' of service 'customsearch.googleapis.com'")
 
@@ -115,14 +125,14 @@ _PASSING = {
 @pytest.mark.parametrize('first', sorted(_PASSING))
 def test_a_passing_failure_then_a_working_call_returns_its_rows(rig, first):
     search = rig(_Search(_PASSING[first](), ROWS))
-    out = helper.top5_results('rice exporters India')
+    out = _searched('rice exporters India')
     assert out == ROWS, out
     assert search.calls == [2, 4], "asked once more, as before a59caf223"
 
 
 def test_two_passing_failures_end_in_words_after_two_calls(rig, caplog):
     search = rig(_Search(_dropped(), _http_error(503)))
-    out = helper.top5_results('rice exporters India')
+    out = _searched('rice exporters India')
     assert isinstance(out, str), out
     assert tool_reply_failed(out) and refusal_has_hint(out), out
     assert '503' in out, "names the last call's failure"
@@ -141,7 +151,7 @@ _KEY_REFUSED = {
 @pytest.mark.parametrize('refused', sorted(_KEY_REFUSED))
 def test_a_refused_key_is_asked_once(rig, refused):
     search = rig(_Search(_KEY_REFUSED[refused](), ROWS))
-    out = helper.top5_results('rice exporters India')
+    out = _searched('rice exporters India')
     assert isinstance(out, str), out
     assert tool_reply_failed(out) and refusal_has_hint(out), out
     assert 'GOOGLE_API_KEY' in out and 'GOOGLE_CSE_ID' in out, out
@@ -150,7 +160,7 @@ def test_a_refused_key_is_asked_once(rig, refused):
 
 def test_a_429_that_names_the_spent_quota_is_asked_once(rig):
     search = rig(_Search(_http_error(429, _QUOTA_SPENT), ROWS))
-    out = helper.top5_results('rice exporters India')
+    out = _searched('rice exporters India')
     assert isinstance(out, str) and '429' in out and 'quota' in out, out
     assert refusal_has_hint(out)
     assert search.calls == [2]
@@ -163,7 +173,7 @@ def test_a_429_that_names_the_spent_quota_is_asked_once(rig):
 ], ids=lambda a: a[0])
 def test_the_key_reaches_neither_the_result_nor_the_log(rig, caplog, answers):
     rig(_Search(*answers[1]()))
-    out = helper.top5_results('rice exporters India')
+    out = _searched('rice exporters India')
     assert SECRET not in str(out)
     assert SECRET not in caplog.text, [r.getMessage() for r in caplog.records]
 
@@ -210,7 +220,7 @@ def test_googleapiclient_debug_lines_never_carry_the_key(rig, caplog,
                 return [{'Result': 'No good Google Search Result was found'}]
             return [{'title': r['title'], 'link': r['link']} for r in items]
     rig(_Wrapper())
-    out = helper.top5_results('rice exporters India')
+    out = _searched('rice exporters India')
     assert uris and all(SECRET in u for u in uris), "the key rode the wire"
     assert SECRET not in str(out)
     assert SECRET not in caplog.text, [
@@ -249,7 +259,8 @@ def _entry_top5_results(search, log):
     ns = {'search': search, 'app': types.SimpleNamespace(logger=log),
           'asyncio': asyncio, 'async_main': _no_crawl, 're': re}
     exec(ast.get_source_segment(src, fn), ns)
-    return ns['top5_results']
+    # Read as the model reads it: the refusal it raises is its text (d2).
+    return lambda query: reply_of(ns['top5_results'], query)
 
 
 @pytest.mark.parametrize('refused', sorted(_KEY_REFUSED))
