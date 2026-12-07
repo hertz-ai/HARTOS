@@ -12336,6 +12336,17 @@ def _chat_view():
                                           'r', encoding='utf-8') as _bf:
                                     _bdata = json.load(_bf)
                             except Exception:
+                                # This branch runs only after the elif above
+                                # found the file, so a read that fails is
+                                # unexpected: the build still resumes, on no
+                                # goal and no name, and says why (owner
+                                # 07-15: no exception gulped silently).  Once
+                                # per person and agent: review_agents is set
+                                # just below.
+                                app.logger.warning(
+                                    "#485: the saved file of agent %r could not "
+                                    "be read, so its build resumes without its "
+                                    "goal and name", prompt_id, exc_info=True)
                                 _bdata = {}
                             resume_build_input[_ak] = {
                                 'input': _own_build_input(_bdata),
