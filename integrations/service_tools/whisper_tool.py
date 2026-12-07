@@ -3851,28 +3851,16 @@ async def _stt_stream_handler(websocket):
         hearing_record = None
         logger.warning("STT stream: no hearing record for this stream", exc_info=True)
 
-    # A stream nobody releases (a call, a continuous mic) holds Whisper in use
-    # for as long as it is open (owner 12-07: "I want a robust Speech to text").
-    # The STT worker's idle timer asks holds() (ToolWorker._held_by_its_pin), and
-    # the lifecycle's eviction paths skip a model in use (gpu_worker.try_free_vram
-    # does not ask; it picks by its own order).  On 12-07 at 16:24:59 the timer
-    # stopped Whisper under an open, quiet mic, and the next words were decoded on
-    # the CPU.  Push-to-talk holds nothing: its worker's timer runs as before.
+    # Every open stream holds Whisper in use for as long as it is open: every mic
+    # listens while its switch is on (owner 12-07: "I want a robust Speech to
+    # text"; "all ways are always listening, there is a switch to control the
+    # mic listens or not that's it").  The STT worker's idle timer asks holds()
+    # (ToolWorker._held_by_its_pin), and the lifecycle's eviction paths skip a
+    # model in use (gpu_worker.try_free_vram does not ask; it picks by its own
+    # order).  On 12-07 at 16:24:59 the timer stopped Whisper under an open,
+    # quiet mic, and the next words were decoded on the CPU.  The hold is taken
+    # when the stream opens and released first thing in its finally.
     mic_hold = None
-
-    def _hold_whisper():
-        nonlocal mic_hold
-        if mic_hold is not None:
-            return
-        try:
-            from .model_lifecycle import get_model_lifecycle_manager
-            hold = get_model_lifecycle_manager().inference_guard(
-                _stt_tool._lifecycle_name(), counts_as_use=False)
-            hold.__enter__()
-            mic_hold = hold
-        except Exception:
-            logger.warning("STT stream: Whisper is not held for this open mic",
-                           exc_info=True)
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -3972,8 +3960,15 @@ async def _stt_stream_handler(websocket):
 
     logger.info("STT stream opened (%s)", 'call' if call_id else 'mic')
     try:
-        if call_id:
-            _hold_whisper()
+        try:
+            from .model_lifecycle import get_model_lifecycle_manager
+            hold = get_model_lifecycle_manager().inference_guard(
+                _stt_tool._lifecycle_name(), counts_as_use=False)
+            hold.__enter__()
+            mic_hold = hold
+        except Exception:
+            logger.warning("STT stream: Whisper is not held for this open mic",
+                           exc_info=True)
         async for message in websocket:
             # Control messages (JSON)
             if isinstance(message, str):
@@ -4004,7 +3999,6 @@ async def _stt_stream_handler(websocket):
                             stt_lang = _cfg_lang
                         if ctrl.get('continuous') is True:
                             continuous = True
-                            _hold_whisper()
                         if ctrl.get('clip') is True:
                             clip = True
                         # Which mic the page opened, as it says (#336): the

@@ -307,10 +307,16 @@ class AnOpenMicHoldsWhisper(unittest.TestCase):
         self.assertTrue(all(seen), seen)
         self.assertNotIn(self.name, self.m._persisted_hints, 'a mark was left behind')
 
-    def test_a_push_to_talk_stream_holds_nothing(self):
+    def test_a_mic_that_sends_no_flag_holds_whisper_too(self):
+        # Owner 12-07: "all ways are always listening, there is a switch to
+        # control the mic listens or not that's it".  The chat panel's mic,
+        # the kids games and the embed send no `continuous`; their mic is
+        # open all the same.
         seen = self._serve(*_voice_frames(1.0), FINAL, *[QUIET] * 10)
         self.assertTrue(seen, 'nothing was decoded')
-        self.assertFalse(any(seen), seen)
+        self.assertTrue(all(seen), seen)
+        self.assertFalse(self.m.holds(self.name), 'the mic closed and Whisper is still held')
+        self.assertNotIn(self.name, self.m._persisted_hints)
 
 
 if __name__ == '__main__':
