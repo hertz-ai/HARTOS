@@ -1,7 +1,11 @@
-"""#114: ONE tool-log impl serves both contracts — the autogen JSON envelope
-(default) and the LangChain plain-string error + Tool.name override. Behavioural:
-call the real log_tool_execution on raising/normal funcs and observe the returned
+"""#114: ONE tool-log impl serves both paths -- autogen's (default) and
+LangChain's (plain_errors=True) + Tool.name override. Behavioural: call the
+real log_tool_execution on raising/normal funcs and observe the returned
 string + the name handed to the UI emit. No grep tests.
+
+Design d2 (owner D1/D2, 2026-12-01): on autogen's path a raise goes on to the
+executor's one catch (hartos.helper.executor_refusal); on LangChain's the
+wrapper answers with the same text, core.tool_logging.refusal_for.
 """
 import os
 import sys
@@ -9,6 +13,8 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+import pytest  # noqa: E402
 
 import core.tool_logging as tl  # noqa: E402
 from core.tool_logging import log_tool_execution  # noqa: E402
@@ -20,17 +26,15 @@ def _capture_emits(monkeypatch):
     return seen
 
 
-def test_default_returns_json_envelope_on_error(monkeypatch):
+def test_default_passes_the_raise_on_to_the_executor(monkeypatch):
     _capture_emits(monkeypatch)
 
     @log_tool_execution
     def boom(x):
         raise ValueError('nope')
 
-    out = boom('a')
-    assert out.startswith('Tool execution failed:')       # autogen envelope
-    assert '"error_type": "ValueError"' in out
-    assert '"tool_function": "boom"' in out
+    with pytest.raises(ValueError, match='nope'):    # the executor answers
+        boom('a')
 
 
 def test_plain_errors_returns_plain_string(monkeypatch):
@@ -41,7 +45,10 @@ def test_plain_errors_returns_plain_string(monkeypatch):
 
     wrapped = log_tool_execution(boom, name='Search CRM', plain_errors=True)
     out = wrapped('a')
-    assert out == "Tool 'Search CRM' encountered an error: nope"   # LangChain
+    # LangChain: the one renderer's text, the same the executor answers.
+    assert out == tl.refusal_for('Search CRM', ValueError('nope'))
+    assert out.startswith('Error: the Search CRM call could not be done: '
+                          'it raised ValueError: nope'), out
 
 
 def test_name_override_drives_the_ui_emit(monkeypatch):
@@ -79,7 +86,7 @@ if __name__ == '__main__':
             setattr(obj, name, val)
 
     mp = _MP()
-    test_default_returns_json_envelope_on_error(mp); print('PASS envelope')
+    test_default_passes_the_raise_on_to_the_executor(mp); print('PASS raise')
     test_plain_errors_returns_plain_string(mp); print('PASS plain')
     test_name_override_drives_the_ui_emit(mp); print('PASS name-emit')
     test_default_name_is_func_name(mp); print('PASS default-name')

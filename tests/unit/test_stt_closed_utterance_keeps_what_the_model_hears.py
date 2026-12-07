@@ -17,8 +17,13 @@ That day a CLOSED utterance (a stream's final, an uploaded clip) the VAD
 heard no speech in was put to the model under a stricter "sure" line, and
 its text carried a mark the post-filter read.  On 2026-11-30 the VAD, the
 sure line and the post-filter went (owner: "remove all the frigging hand
-crafted filters which fails"), and their code on 2026-12-01.  What this
-file still pins is that every caller says whether an utterance is closed,
+crafted filters which fails"), and their code on 2026-12-01.  On 2026-12-04
+Whisper's own segment line came back (no_speech_prob <= 0.6 and avg_logprob
+>= -1.0; owner: "on Nov 30th I meant we remove our loudness filter etc"),
+and its built-in detector stays off (owner 12-04 "Line only": it lost 14 of
+48 words on the room clips).  Our pre-check, the sure line and the
+post-filter stay out.
+What this file still pins is that every caller says whether an utterance is closed,
 and how it ended, all the way to the decode (the decode answers the
 stream's 60 s ceiling final, 'flush', with the model's kept words; that is
 pinned in test_the_long_cut_never_splits_a_sentence.py).
@@ -49,7 +54,7 @@ def test_the_engines_are_told_the_utterance_is_closed_and_their_text_is_kept():
 def test_the_worker_passes_closed_from_the_request():
     seen = {}
 
-    def impl(path, language, model_size, closed=False):
+    def impl(path, language, model_size, closed=False, languages=None):
         seen['closed'] = closed
         return json.dumps({'text': '', 'language': 'unknown'})
 
@@ -92,7 +97,7 @@ def test_a_final_carries_how_it_ended_to_the_decode():
     import asyncio
     kinds = []
 
-    def buffer(audio_buffer, keep_buffer=False, language=None, kind='final'):
+    def buffer(audio_buffer, keep_buffer=False, language=None, kind='final', languages=None):
         kinds.append(kind)
         return ('', 'unknown')
 

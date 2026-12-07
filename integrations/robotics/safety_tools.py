@@ -28,7 +28,12 @@ def configure_workspace_limits(limits_json: str) -> str:
     try:
         limits = json.loads(limits_json)
     except (json.JSONDecodeError, TypeError) as e:
-        return f"Error: invalid JSON — {e}"
+        # Raised (D2): the executor's one catch answers it.
+        from core.tool_refusal import ToolRefused
+        raise ToolRefused('configure_workspace_limits',
+                          f"limits_json is not valid JSON ({e})",
+                          'Send limits_json as a JSON object, e.g. '
+                          '"x": [-1.0, 1.0] for each axis inside braces') from e
 
     from integrations.robotics.safety_monitor import get_safety_monitor
     monitor = get_safety_monitor()
@@ -90,7 +95,11 @@ def configure_estop_sources(config_json: str) -> str:
     try:
         config = json.loads(config_json)
     except (json.JSONDecodeError, TypeError) as e:
-        return f"Error: invalid JSON — {e}"
+        from core.tool_refusal import ToolRefused
+        raise ToolRefused('configure_estop_sources',
+                          f"config_json is not valid JSON ({e})",
+                          'Send config_json as a JSON object with gpio_pins '
+                          'and/or serial, as the tool describes') from e
 
     from integrations.robotics.safety_monitor import get_safety_monitor
     monitor = get_safety_monitor()

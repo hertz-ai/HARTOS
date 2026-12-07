@@ -11,6 +11,7 @@ the wav2vec2 line exactly once, and puts a checkout that moved back on the pinne
 commit.
 """
 import importlib.util
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,10 +61,11 @@ def _checkout(tmp_path, *, venv=True, weights=True, patched=True, base_exists=Tr
         py = sm.venv_python(d)
         py.parent.mkdir(parents=True)
         py.write_text('')
-        home = tmp_path / ('python-base' if base_exists else 'gone')
-        if base_exists:
-            home.mkdir()
-        (d / '.venv' / 'pyvenv.cfg').write_text(f'home = {home}\nversion = 3.12.3\n')
+        # Made by the app's venv creator (this interpreter here), checked and marked by setup (#136).
+        home = sm.creator_home() if base_exists else tmp_path / 'gone'
+        (d / '.venv' / 'pyvenv.cfg').write_text(
+            'home = %s\nversion = %d.%d.%d\n' % ((home,) + tuple(sys.version_info[:3])))
+        (d / '.venv' / sm.VENV_MARKER).write_text('built and checked')
     if weights:
         pre = d / 'pretrained_dir'
         (pre / 'wav2vec2-base-960h').mkdir(parents=True)
@@ -84,6 +86,23 @@ class TestSetupModel:
     @pytest.mark.parametrize('missing', ['venv', 'weights', 'patched', 'base_exists'])
     def test_anything_missing_is_not_ready(self, tmp_path, missing):
         assert not sm.is_ready(_checkout(tmp_path, **{missing: False}))
+
+    # #136, owner 12-04: "all model inference via model management only ever, if we are manually
+    # creating then it;s not part of product".  The face's venv on the owner's desktop was made
+    # from a miniconda Python (3.10); it must be rebuilt by this setup, never trusted.
+    def test_a_venv_another_python_built_is_not_ready(self, tmp_path):
+        d = _checkout(tmp_path)
+        other = tmp_path / 'miniconda3' / 'envs' / 'ltx-cuda'
+        other.mkdir(parents=True)
+        (d / '.venv' / 'pyvenv.cfg').write_text(f'home = {other}\nversion = 3.10.19\n')
+        assert not sm.venv_base_ok(d)
+        assert not sm.is_ready(d)
+
+    def test_a_venv_whose_install_was_cut_off_is_not_ready(self, tmp_path):
+        d = _checkout(tmp_path)
+        (d / '.venv' / sm.VENV_MARKER).unlink()  # the app's Python, but not all its packages
+        assert sm.venv_base_ok(d)
+        assert not sm.is_ready(d)
 
     def test_the_face_detector_belongs_to_ready(self, tmp_path, small_checkpoints):
         d = _checkout(tmp_path)

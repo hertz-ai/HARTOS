@@ -11,6 +11,7 @@ if sys.platform == 'win32':
     import asyncio as _asyncio_boot
     _asyncio_boot.set_event_loop_policy(_asyncio_boot.WindowsSelectorEventLoopPolicy())
 from core.subprocess_safe import run_bounded
+from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
 import io
 if sys.platform == 'win32' and not _under_test():
@@ -3106,10 +3107,6 @@ _WATCHER_COOLDOWN_S = 5
 #: answer is 200 tokens at most.
 WATCHERS_MAX_PER_PERSON = 5
 
-#: While the matcher's model keeps failing, one summary line this often
-#: (core.failure_log_pace), after the first failure's own line.
-_WATCHER_MATCH_FAILURE_SUMMARY_S = 300
-
 #: user_id -> the camera caption event that person's watchers last read.
 _watcher_caption_read = {}
 
@@ -3171,7 +3168,8 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
     from core.agent_tools import camera_refusal_on_a_background_turn
     refused = camera_refusal_on_a_background_turn(tool)
     if refused:
-        return refused
+        # Raised (D2): the calling tool's one catch answers the model.
+        raise refused
 
     parts = {}
     for segment in input_text.split('|'):
@@ -3192,7 +3190,7 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
         from hartos.helper import camera_off_for_this_agent
         refused = camera_off_for_this_agent(tool)
         if refused:
-            return refused
+            raise refused
 
     user_id = thread_local_data.get_user_id() or 'default'
     # Its own name: two watchers made in the same second shared one, and the
@@ -3207,16 +3205,17 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
     # can tell the person (owner 2026-11-09: a refusal says what to do).
     live = _active_watchers.get(user_id, [])
     if len(live) >= WATCHERS_MAX_PER_PERSON:
-        from core.tool_refusal import RETRY_LATER, refuse
+        from core.tool_refusal import RETRY_LATER, ToolRefused
         watched = '; '.join(f"'{w['condition']}'" for w in live)
         import math
         ends_in = max(1, math.ceil((min(w['expires_at'] for w in live) - _time.time()) / 60))
-        return refuse(
+        # RETRY_LATER carries the sentence that tells the person; the fix
+        # keeps its own content once (F3).
+        raise ToolRefused(
             tool,
             f"{len(live)} watchers are already live for this person, the most "
             f"one person has at a time, watching for: {watched}",
-            f"Tell the person what is already being watched and that the "
-            f"next watcher can be added once one ends; the first ends in "
+            f"The next watcher can be added once one ends; the first ends in "
             f"about {ends_in} minutes",
             retry=RETRY_LATER)
 
@@ -3301,9 +3300,10 @@ def _evaluate_audio_watchers(user_id, transcript, modality='audio', only=None):
     evaluation as before.
 
     A model that cannot be asked, or an answer that cannot be read, is
-    logged as a warning with its reason, then as one summary line every
-    _WATCHER_MATCH_FAILURE_SUMMARY_S while it keeps failing: it was a debug
-    line, so a watcher that never fired left nothing on the log (review of
+    logged as a warning with its reason and traceback, then as one summary
+    line every REPEATED_FAILURE_SUMMARY_S while it keeps failing
+    (core.failure_log_pace.log_repeated_failure): it was a debug line, so a
+    watcher that never fired left nothing on the log (review of
     2f0c28a14)."""
     import time as _time
     watchers = [w for w in _active_watchers.get(user_id, [])
@@ -3340,17 +3340,11 @@ def _evaluate_audio_watchers(user_id, transcript, modality='audio', only=None):
         from core.failure_log_pace import failure_cleared
         failure_cleared(('watcher_match', modality))
     except Exception as e:
-        from core.failure_log_pace import repeated_failure
-        more = repeated_failure(('watcher_match', modality),
-                                _WATCHER_MATCH_FAILURE_SUMMARY_S)
-        if more == 0:
-            app.logger.warning(
-                f"{modality.capitalize()} watcher eval failed, {len(watchers)} "
-                f"watcher(s) not matched: {type(e).__name__}: {e}")
-        elif more:
-            app.logger.warning(
-                f"{modality.capitalize()} watcher eval failed {more} more "
-                f"times, last with {type(e).__name__}: {e}")
+        from core.failure_log_pace import log_repeated_failure
+        log_repeated_failure(
+            app.logger, ('watcher_match', modality), e,
+            f"{modality.capitalize()} watcher eval failed",
+            f"{len(watchers)} watcher(s) not matched")
 
 
 def _push_workflow_flowchart(user_id, prompt_id, request_id=None):
@@ -4714,274 +4708,271 @@ def _handle_connect_channel_tool(input_text: str) -> str:
           "config": {"bot_token":...}}' → full JSON dict
     """
     import json as _json
-    try:
-        channel_type = None
-        config_json = '{}'
-        text = (input_text or '').strip()
+    channel_type = None
+    config_json = '{}'
+    text = (input_text or '').strip()
 
-        if text.startswith('{'):
-            try:
-                parsed = _json.loads(text)
-                channel_type = (parsed.get('channel') or parsed.get('channel_type') or '').lower()
-                cfg = parsed.get('config') or {}
-                config_json = _json.dumps(cfg) if isinstance(cfg, dict) else str(cfg)
-            except _json.JSONDecodeError:
-                logging.getLogger(__name__).debug("_handle_connect_channel_tool: swallowed _json.JSONDecodeError", exc_info=True)
-
-        if not channel_type:
-            parts = text.split(None, 1)
-            channel_type = parts[0].lower() if parts else ''
-            if len(parts) > 1:
-                config_json = parts[1].strip() or '{}'
-
-        if not channel_type:
-            return (
-                "Which channel should I connect? Say 'whatsapp', 'telegram', 'slack', "
-                "'discord', etc. You can also include credentials like "
-                "'telegram {\"bot_token\": \"123:ABC\"}'."
-            )
-
-        from integrations.channels.agent_tools import build_channel_tool_closures
-        ctx = {
-            'user_id': thread_local_data.get_user_id(),
-            'prompt_id': thread_local_data.get_prompt_id(),
-        }
-        tools = build_channel_tool_closures(ctx) or []
-        register_fn = next(
-            (t[2] for t in tools
-             if isinstance(t, tuple) and len(t) >= 3 and t[0] == 'register_channel'),
-            None,
-        )
-        if register_fn is None:
-            return "Channel registration is not available on this node."
-        result = register_fn(channel_type, config_json)
-        # Liquid UI co-pilot: when the tool reports missing-credential
-        # fields, surface a floating form via agent_ui_update so the
-        # existing AgentOverlay FormOverlay (case 'form' renderer)
-        # collects the credentials inline in chat instead of forcing
-        # the user to navigate to the admin Channels page.  The text
-        # return is preserved unchanged so the LangChain agent can
-        # summarize it to the user — the form is the IMPERATIVE next
-        # step, the text is context.  Best-effort: never raise, never
-        # block the tool return.  Same emit pattern model_orchestrator
-        # already uses (see notify_loaded line ~872).
+    if text.startswith('{'):
         try:
-            if isinstance(result, str) and 'Missing:' in result:
-                from integrations.channels.metadata import (
-                    get_channel_metadata, is_oauth_configured,
-                )
-                meta = get_channel_metadata(channel_type) or {}
+            parsed = _json.loads(text)
+            channel_type = (parsed.get('channel') or parsed.get('channel_type') or '').lower()
+            cfg = parsed.get('config') or {}
+            config_json = _json.dumps(cfg) if isinstance(cfg, dict) else str(cfg)
+        except _json.JSONDecodeError:
+            logging.getLogger(__name__).debug("_handle_connect_channel_tool: swallowed _json.JSONDecodeError", exc_info=True)
 
-                # ── OAuth click-through fork (PR O) ────────────────
-                # When the operator has set HARTOS_OAUTH_CLIENT_<TYPE>
-                # env, prefer click-through over paste-form.  Calls the
-                # SAME ``build_authorize_url`` helper /api/oauth/start
-                # uses (oauth_api.build_authorize_url) — single source
-                # of URL truth.  Emits a Liquid UI ``oauth_link``
-                # payload that AgentOverlay's case 'oauth_link' renders.
-                # Falls through to the paste-form on any failure.
-                if is_oauth_configured(channel_type):
-                    try:
-                        from integrations.channels.oauth_api import (
-                            build_authorize_url,
-                        )
-                        authorize_url, _state = build_authorize_url(
-                            user_id=int(thread_local_data.get_user_id() or 0),
-                            channel_type=channel_type,
-                        )
-                        from core.platform.registry import get_registry
-                        _lui = get_registry().get_or_none('LiquidUIService')
-                        if _lui:
-                            _lui.agent_ui_update(
-                                thread_local_data.get_user_id() or 'system',
-                                {
-                                    'type': 'oauth_link',
-                                    'channel': channel_type,
-                                    'channel_type': channel_type,
-                                    'display_name': meta.get('display_name') or channel_type,
-                                    'color': meta.get('color') or '#6c63ff',
-                                    'icon': meta.get('icon') or 'link',
-                                    'url': authorize_url,
-                                    # COMPONENT_TYPES['oauth_link'] declares
-                                    # authorize_url/provider/title
-                                    # (liquid_ui_service.py:690) and the web
-                                    # renderer builds its ONLY action from
-                                    # `data.authorize_url`
-                                    # (AgentOverlay.jsx:736).  Only `url` was
-                                    # emitted, so actions was [] and the card
-                                    # rendered "Sign in to service" with
-                                    # nothing to click -- the handshake could
-                                    # not be completed on the desktop.  `url`
-                                    # stays: the RN card reads it
-                                    # (AgentInlineChatCard.js:382).
-                                    'authorize_url': authorize_url,
-                                    'provider': meta.get('display_name') or channel_type,
-                                    'title': f"Sign in to {meta.get('display_name') or channel_type}",
-                                    'external_url': meta.get('external_url'),
-                                    'cta_label': f"Connect with {meta.get('display_name') or channel_type}",
-                                },
-                                user_id=thread_local_data.get_user_id() or None,
-                            )
-                            return (
-                                f"To connect {meta.get('display_name') or channel_type}, "
-                                f"click the button I just sent — it will open the provider's "
-                                f"sign-in page in your browser.  After you authorize, the "
-                                f"channel will be connected automatically."
-                            )
-                    except Exception as oauth_err:
-                        logger.debug(
-                            "Connect_Channel: OAuth fork failed, falling back to form: %s",
-                            oauth_err,
-                        )
-                        # Fall through to the paste-form path below.
+    if not channel_type:
+        parts = text.split(None, 1)
+        channel_type = parts[0].lower() if parts else ''
+        if len(parts) > 1:
+            config_json = parts[1].strip() or '{}'
 
-                setup_fields = meta.get('setup_fields') or []
-                # Skip auto:True fields (WAHA api_url, access_token, etc)
-                # — these are server-provisioned via env-var defaults in
-                # register_channel; surfacing them in the chat form would
-                # ask the user about gateway infrastructure they shouldn't
-                # need to know about.  Operator override stays available
-                # via the admin Channels page (which shows ALL fields).
-                visible_fields = [f for f in setup_fields if not f.get('auto')]
-                if visible_fields:
+    if not channel_type:
+        return (
+            "Which channel should I connect? Say 'whatsapp', 'telegram', 'slack', "
+            "'discord', etc. You can also include credentials like "
+            "'telegram {\"bot_token\": \"123:ABC\"}'."
+        )
+
+    from integrations.channels.agent_tools import build_channel_tool_closures
+    ctx = {
+        'user_id': thread_local_data.get_user_id(),
+        'prompt_id': thread_local_data.get_prompt_id(),
+    }
+    tools = build_channel_tool_closures(ctx) or []
+    register_fn = next(
+        (t[2] for t in tools
+         if isinstance(t, tuple) and len(t) >= 3 and t[0] == 'register_channel'),
+        None,
+    )
+    if register_fn is None:
+        return "Channel registration is not available on this node."
+    result = register_fn(channel_type, config_json)
+    # Liquid UI co-pilot: when the tool reports missing-credential
+    # fields, surface a floating form via agent_ui_update so the
+    # existing AgentOverlay FormOverlay (case 'form' renderer)
+    # collects the credentials inline in chat instead of forcing
+    # the user to navigate to the admin Channels page.  The text
+    # return is preserved unchanged so the LangChain agent can
+    # summarize it to the user — the form is the IMPERATIVE next
+    # step, the text is context.  Best-effort: never raise, never
+    # block the tool return.  Same emit pattern model_orchestrator
+    # already uses (see notify_loaded line ~872).
+    try:
+        if isinstance(result, str) and 'Missing:' in result:
+            from integrations.channels.metadata import (
+                get_channel_metadata, is_oauth_configured,
+            )
+            meta = get_channel_metadata(channel_type) or {}
+
+            # ── OAuth click-through fork (PR O) ────────────────
+            # When the operator has set HARTOS_OAUTH_CLIENT_<TYPE>
+            # env, prefer click-through over paste-form.  Calls the
+            # SAME ``build_authorize_url`` helper /api/oauth/start
+            # uses (oauth_api.build_authorize_url) — single source
+            # of URL truth.  Emits a Liquid UI ``oauth_link``
+            # payload that AgentOverlay's case 'oauth_link' renders.
+            # Falls through to the paste-form on any failure.
+            if is_oauth_configured(channel_type):
+                try:
+                    from integrations.channels.oauth_api import (
+                        build_authorize_url,
+                    )
+                    authorize_url, _state = build_authorize_url(
+                        user_id=int(thread_local_data.get_user_id() or 0),
+                        channel_type=channel_type,
+                    )
                     from core.platform.registry import get_registry
-                    from security.edge_privacy import (
-                        is_secret_key as _is_secret_key,
-                        secret_key_form as _secret_key_form)
                     _lui = get_registry().get_or_none('LiquidUIService')
                     if _lui:
                         _lui.agent_ui_update(
                             thread_local_data.get_user_id() or 'system',
                             {
-                                'type': 'form',
-                                'title': f"Connect {meta.get('display_name') or channel_type}",
+                                'type': 'oauth_link',
                                 'channel': channel_type,
-                                'fields': [
-                                    {
-                                        'name': f.get('key'),
-                                        'label': f.get('label') or f.get('key'),
-                                        'placeholder': f.get('placeholder') or '',
-                                        # The one secret-name rule, with any
-                                        # '*_key' masked too: a channel's
-                                        # signing or app key is typed into
-                                        # this box ('password' was not).
-                                        'secret': bool(
-                                            f.get('secret')
-                                            or _is_secret_key(
-                                                _secret_key_form(f.get('key') or ''),
-                                                ('key',))
-                                        ),
-                                        'help': f.get('help') or '',
-                                        'type': f.get('type') or 'text',
-                                        'default': f.get('default'),
-                                    }
-                                    for f in visible_fields
-                                ],
-                                # external_url surfaces a "Open <Provider>"
-                                # button at the top of the form so users
-                                # can launch BotFather / Discord dev portal
-                                # / Slack app installer in their browser
-                                # before pasting the resulting token.
+                                'channel_type': channel_type,
+                                'display_name': meta.get('display_name') or channel_type,
+                                'color': meta.get('color') or '#6c63ff',
+                                'icon': meta.get('icon') or 'link',
+                                'url': authorize_url,
+                                # COMPONENT_TYPES['oauth_link'] declares
+                                # authorize_url/provider/title
+                                # (liquid_ui_service.py:690) and the web
+                                # renderer builds its ONLY action from
+                                # `data.authorize_url`
+                                # (AgentOverlay.jsx:736).  Only `url` was
+                                # emitted, so actions was [] and the card
+                                # rendered "Sign in to service" with
+                                # nothing to click -- the handshake could
+                                # not be completed on the desktop.  `url`
+                                # stays: the RN card reads it
+                                # (AgentInlineChatCard.js:382).
+                                'authorize_url': authorize_url,
+                                'provider': meta.get('display_name') or channel_type,
+                                'title': f"Sign in to {meta.get('display_name') or channel_type}",
                                 'external_url': meta.get('external_url'),
-                                'submit_label': 'Connect',
-                                # The renderer POSTs the field values to
-                                # `action` (Nunba FormOverlay).  The old
-                                # submit_action name was read by nothing,
-                                # so Connect dropped the typed token.
-                                'action': f'/api/social/channels/{channel_type}/connect',
+                                'cta_label': f"Connect with {meta.get('display_name') or channel_type}",
                             },
                             user_id=thread_local_data.get_user_id() or None,
                         )
-        except Exception as e:
-            logger.debug("Connect_Channel: liquid UI emit skipped: %s", e)
+                        return (
+                            f"To connect {meta.get('display_name') or channel_type}, "
+                            f"click the button I just sent — it will open the provider's "
+                            f"sign-in page in your browser.  After you authorize, the "
+                            f"channel will be connected automatically."
+                        )
+                except Exception as oauth_err:
+                    logger.debug(
+                        "Connect_Channel: OAuth fork failed, falling back to form: %s",
+                        oauth_err,
+                    )
+                    # Fall through to the paste-form path below.
 
-        # ── QR-session post-success hookup ────────────────────────
-        # For channels with auth_method='qr_session' (whatsapp,
-        # telegram_user, discord_user) the binding alone isn't enough —
-        # the user also needs to scan a QR with their existing client
-        # to authorize the session.  Reuse the existing
-        # `set_qr_callback` on each adapter and the existing
-        # `agent_ui_update` Liquid UI emit pipe (same emitter the
-        # form uses, just a new payload kind).  Single hook for all
-        # three channels — DRY.
-        try:
-            if isinstance(result, str) and 'registered and enabled' in result:
-                from integrations.channels.metadata import get_channel_metadata
-                meta = get_channel_metadata(channel_type) or {}
-                if meta.get('auth_method') == 'qr_session':
-                    _wire_qr_pair_emitter(channel_type, meta)
-        except Exception as e:
-            logger.debug("Connect_Channel: qr_pair wire skipped: %s", e)
+            setup_fields = meta.get('setup_fields') or []
+            # Skip auto:True fields (WAHA api_url, access_token, etc)
+            # — these are server-provisioned via env-var defaults in
+            # register_channel; surfacing them in the chat form would
+            # ask the user about gateway infrastructure they shouldn't
+            # need to know about.  Operator override stays available
+            # via the admin Channels page (which shows ALL fields).
+            visible_fields = [f for f in setup_fields if not f.get('auto')]
+            if visible_fields:
+                from core.platform.registry import get_registry
+                from security.edge_privacy import (
+                    is_secret_key as _is_secret_key,
+                    secret_key_form as _secret_key_form)
+                _lui = get_registry().get_or_none('LiquidUIService')
+                if _lui:
+                    _lui.agent_ui_update(
+                        thread_local_data.get_user_id() or 'system',
+                        {
+                            'type': 'form',
+                            'title': f"Connect {meta.get('display_name') or channel_type}",
+                            'channel': channel_type,
+                            'fields': [
+                                {
+                                    'name': f.get('key'),
+                                    'label': f.get('label') or f.get('key'),
+                                    'placeholder': f.get('placeholder') or '',
+                                    # The one secret-name rule, with any
+                                    # '*_key' masked too: a channel's
+                                    # signing or app key is typed into
+                                    # this box ('password' was not).
+                                    'secret': bool(
+                                        f.get('secret')
+                                        or _is_secret_key(
+                                            _secret_key_form(f.get('key') or ''),
+                                            ('key',))
+                                    ),
+                                    'help': f.get('help') or '',
+                                    'type': f.get('type') or 'text',
+                                    'default': f.get('default'),
+                                }
+                                for f in visible_fields
+                            ],
+                            # external_url surfaces a "Open <Provider>"
+                            # button at the top of the form so users
+                            # can launch BotFather / Discord dev portal
+                            # / Slack app installer in their browser
+                            # before pasting the resulting token.
+                            'external_url': meta.get('external_url'),
+                            'submit_label': 'Connect',
+                            # The renderer POSTs the field values to
+                            # `action` (Nunba FormOverlay).  The old
+                            # submit_action name was read by nothing,
+                            # so Connect dropped the typed token.
+                            'action': f'/api/social/channels/{channel_type}/connect',
+                        },
+                        user_id=thread_local_data.get_user_id() or None,
+                    )
+    except Exception as e:
+        logger.debug("Connect_Channel: liquid UI emit skipped: %s", e)
 
-        # ── gateway_qr conversational pair-code push ───────────────
-        # NEW (2026-05-25): for channels with auth_method='gateway_qr'
-        # (WhatsApp via the embedded Baileys gateway) the canonical
-        # onboarding is an 8-char pair-code OTP rather than scanning
-        # a QR.  Rather than dumping the code into the React UI and
-        # making the user retype, we:
-        #   1. mint the code at the local gateway,
-        #   2. emit an agent_ui_update kind='pair_code' so the chat
-        #      panel renders a copy-button card,
-        #   3. persist a Notification of type='consent.channel_pair_code'
-        #      with the payload as JSON in the message field (the
-        #      consent.* prefix is what every surface's existing route
-        #      catches — bell, Android overlay dispatcher, iOS fleet
-        #      handler).  RN
-        #      ConsentOverlayService consumes that, does
-        #      Clipboard.setString(code), and shows an "Open WhatsApp"
-        #      banner whose tap navigates to the deeplink with the
-        #      code already on the clipboard for paste,
-        #   4. spawn a daemon thread polling the gateway session;
-        #      on authenticated:true emit kind='channel_connected' so
-        #      chat shows the success card automatically.
-        # The full chain (gateway require()→import() patch,
-        # baileys 7.0.0-rc13 upgrade, auto-reconnect on code 515
-        # restart-required) lands the user in state='connected' with
-        # zero technical detail surfaced to them.
-        try:
+    # ── QR-session post-success hookup ────────────────────────
+    # For channels with auth_method='qr_session' (whatsapp,
+    # telegram_user, discord_user) the binding alone isn't enough —
+    # the user also needs to scan a QR with their existing client
+    # to authorize the session.  Reuse the existing
+    # `set_qr_callback` on each adapter and the existing
+    # `agent_ui_update` Liquid UI emit pipe (same emitter the
+    # form uses, just a new payload kind).  Single hook for all
+    # three channels — DRY.
+    try:
+        if isinstance(result, str) and 'registered and enabled' in result:
             from integrations.channels.metadata import get_channel_metadata
             meta = get_channel_metadata(channel_type) or {}
-            if meta.get('auth_method') == 'gateway_qr':
-                # A number in the input asks for a pair code.  Accepts the
-                # JSON form ('whatsapp {"phone": "+91..."}') or a bare number
-                # ('whatsapp +91 90030 54371'); fewer than 8 digits is not a
-                # phone number.  With none, the helper picks by the number on
-                # file and the device (_start_gateway_qr_pair_push).
-                try:
-                    _cfg = _json.loads(config_json or '{}')
-                except ValueError:
-                    _cfg = config_json
-                if isinstance(_cfg, dict):
-                    _cfg = _cfg.get('phone') or _cfg.get('phone_number') or ''
-                _phone = ''.join(ch for ch in str(_cfg or '') if ch.isdigit())
-                if len(_phone) < 8:
-                    _phone = ''
-                _how = _start_gateway_qr_pair_push(channel_type, meta,
-                                                   phone=_phone or None)
-                _name = meta.get('display_name') or channel_type
-                result = f"{result} " + {
-                    'pair_code': (
-                        f"I sent a linking code to this chat and to your "
-                        f"phone, where it is already copied: in {_name} open "
-                        f"Linked devices > Link a device > Link with phone "
-                        f"number and paste it."),
-                    'ask_phone': (
-                        f"Enter your {_name} number in the form I sent and "
-                        f"I'll send you a linking code: a QR code can't be "
-                        f"scanned by the phone showing it."),
-                    'qr': (
-                        f"Scan the QR code in this chat from {_name} on your "
-                        f"phone (Linked devices > Link a device). If you "
-                        f"can't scan, use 'Link with phone number' on the "
-                        f"card."),
-                }.get(_how, f"But the {_name} link couldn't start; the "
-                            f"message in chat says why.")
-        except Exception as e:
-            logger.warning("Connect_Channel: %s link not started: %s",
-                           channel_type, e)
-        return result
+            if meta.get('auth_method') == 'qr_session':
+                _wire_qr_pair_emitter(channel_type, meta)
     except Exception as e:
-        return f"Channel connect error: {str(e)[:200]}"
+        logger.debug("Connect_Channel: qr_pair wire skipped: %s", e)
+
+    # ── gateway_qr conversational pair-code push ───────────────
+    # NEW (2026-05-25): for channels with auth_method='gateway_qr'
+    # (WhatsApp via the embedded Baileys gateway) the canonical
+    # onboarding is an 8-char pair-code OTP rather than scanning
+    # a QR.  Rather than dumping the code into the React UI and
+    # making the user retype, we:
+    #   1. mint the code at the local gateway,
+    #   2. emit an agent_ui_update kind='pair_code' so the chat
+    #      panel renders a copy-button card,
+    #   3. persist a Notification of type='consent.channel_pair_code'
+    #      with the payload as JSON in the message field (the
+    #      consent.* prefix is what every surface's existing route
+    #      catches — bell, Android overlay dispatcher, iOS fleet
+    #      handler).  RN
+    #      ConsentOverlayService consumes that, does
+    #      Clipboard.setString(code), and shows an "Open WhatsApp"
+    #      banner whose tap navigates to the deeplink with the
+    #      code already on the clipboard for paste,
+    #   4. spawn a daemon thread polling the gateway session;
+    #      on authenticated:true emit kind='channel_connected' so
+    #      chat shows the success card automatically.
+    # The full chain (gateway require()→import() patch,
+    # baileys 7.0.0-rc13 upgrade, auto-reconnect on code 515
+    # restart-required) lands the user in state='connected' with
+    # zero technical detail surfaced to them.
+    try:
+        from integrations.channels.metadata import get_channel_metadata
+        meta = get_channel_metadata(channel_type) or {}
+        if meta.get('auth_method') == 'gateway_qr':
+            # A number in the input asks for a pair code.  Accepts the
+            # JSON form ('whatsapp {"phone": "+91..."}') or a bare number
+            # ('whatsapp +91 90030 54371'); fewer than 8 digits is not a
+            # phone number.  With none, the helper picks by the number on
+            # file and the device (_start_gateway_qr_pair_push).
+            try:
+                _cfg = _json.loads(config_json or '{}')
+            except ValueError:
+                _cfg = config_json
+            if isinstance(_cfg, dict):
+                _cfg = _cfg.get('phone') or _cfg.get('phone_number') or ''
+            _phone = ''.join(ch for ch in str(_cfg or '') if ch.isdigit())
+            if len(_phone) < 8:
+                _phone = ''
+            _how = _start_gateway_qr_pair_push(channel_type, meta,
+                                               phone=_phone or None)
+            _name = meta.get('display_name') or channel_type
+            result = f"{result} " + {
+                'pair_code': (
+                    f"I sent a linking code to this chat and to your "
+                    f"phone, where it is already copied: in {_name} open "
+                    f"Linked devices > Link a device > Link with phone "
+                    f"number and paste it."),
+                'ask_phone': (
+                    f"Enter your {_name} number in the form I sent and "
+                    f"I'll send you a linking code: a QR code can't be "
+                    f"scanned by the phone showing it."),
+                'qr': (
+                    f"Scan the QR code in this chat from {_name} on your "
+                    f"phone (Linked devices > Link a device). If you "
+                    f"can't scan, use 'Link with phone number' on the "
+                    f"card."),
+            }.get(_how, f"But the {_name} link couldn't start; the "
+                        f"message in chat says why.")
+    except Exception as e:
+        logger.warning("Connect_Channel: %s link not started: %s",
+                       channel_type, e)
+    return result
 
 
 def _handle_invite_friend_tool(input_text: str) -> str:
@@ -5389,8 +5380,10 @@ def _with_tool_logging(func, tool_name):
     (#114, single tool-log impl; no more parallel emit/error logic here).
 
     LangChain ``Tool`` objects carry a ``.name`` distinct from ``func.__name__``
-    (-> name=tool_name for the correct UI label), and the agent_executor wants a
-    plain-string error rather than the autogen JSON envelope (-> plain_errors).
+    (-> name=tool_name for the correct UI label), and the agent_executor wants
+    the failed call answered as text, not raised (-> plain_errors: the
+    wrapper's one catch answers a raised core.tool_refusal.ToolRefused or
+    API error with core.tool_logging.refusal_for's text).
     The per-tool UI stage emit + TOOL_LABELS lookup now live once in
     core.tool_logging._emit_tool_call_stage.
     """
@@ -6578,9 +6571,12 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     # fit — so no second trim implementation and no budget drift.  Best-effort:
     # never block a chat turn on the optimisation; an untrimmed oversized body
     # still fails loudly at llama-server exactly as it did before this line.
+    # Only a body bound for the node's own llama-server is fitted, by the
+    # hooks' own target rule (ContextFit.fit_for_url): a hosted GPT_API is
+    # not served from this slot, and the hooks never cut its calls either.
     try:
         from core.llm_outbound_logger import ContextFit
-        body = ContextFit.trim_to_budget(body)[0]
+        body = ContextFit.fit_for_url(api_url, body)
     except Exception:
         logging.getLogger(__name__).debug(
             "_pooled_post_with_refusal_check: wire-trim skipped", exc_info=True)
@@ -7339,27 +7335,31 @@ def parse_text_to_image(inp):
         headers = {}
         response = requests.request(
             "POST", url, headers=headers, data=payload, timeout=240)
-        # The one image refusal core.agent_tools.text_2_image answers too
+        # The one image refusal core.agent_tools.text_2_image raises too
         # (core.tool_refusal.image_not_made): this returned None for any
         # status but 200 and the exception's text when the call raised
-        # (review of e0b313bdd), so the model had nothing to act on.
+        # (review of e0b313bdd), so the model had nothing to act on.  Raised
+        # (D2): the LangChain wrapper's one catch answers the model.
         from core.tool_refusal import image_not_made
         if response.status_code == 200:
             img_url = response.json().get("img_url")
             if img_url:
                 return img_url
-            return image_not_made('Text to image', 'its reply held no image')
+            raise image_not_made('Text to image', 'its reply held no image')
         else:
             post_dict = {'user_id': thread_local_data.get_user_id(), 'status': TaskStatus.ERROR.value, 'task_name': TaskNames.STABLE_DIFF.value, 'uid': thread_local_data.get_request_id(
             ), 'task_id': f"{TaskNames.STABLE_DIFF.value}_{str(thread_local_data.get_request_id())}", 'request_id': thread_local_data.get_request_id(), 'failure_reason': f'Exception happend at stable diff for req_id: {thread_local_data.get_request_id()}'}
             publish_async('com.hertzai.longrunning.log', post_dict)
-            return image_not_made('Text to image', f'HTTP {response.status_code}')
+            raise image_not_made('Text to image', f'HTTP {response.status_code}')
+    except ToolRefused:
+        # Its own refusal above, raised as it is, not re-said as a timeout.
+        raise
     except Exception as e:
         post_dict = {'user_id': thread_local_data.get_user_id(), 'status': TaskStatus.TIMEOUT.value, 'task_name': TaskNames.ANIMATE_CHARACTER.value, 'uid': thread_local_data.get_request_id(
         ), 'task_id': f"{TaskNames.ANIMATE_CHARACTER.value}_{str(thread_local_data.get_request_id())}", 'request_id': thread_local_data.get_request_id(), 'failure_reason': f'Exception happend at stable diff for req_id: {thread_local_data.get_request_id()} timed out'}
         publish_async('com.hertzai.longrunning.log', post_dict)
         from core.tool_refusal import image_not_made
-        return image_not_made('Text to image', type(e).__name__)
+        raise image_not_made('Text to image', type(e).__name__) from e
 
 
 def parse_image_to_text(inp):
@@ -7611,7 +7611,8 @@ def parse_visual_context(inp: str):
     from core.agent_tools import camera_refusal_on_a_background_turn
     refused = camera_refusal_on_a_background_turn('Visual_Context_Camera')
     if refused:
-        return refused
+        # Raised (D2): the LangChain wrapper's one catch answers the model.
+        raise refused
     # The camera is shared and stays on for the agents still allowed, so an
     # agent the owner turned it off for is refused before the service is
     # started or a frame is read (review of 2dd5600a9: this tool read one
@@ -7619,7 +7620,7 @@ def parse_visual_context(inp: str):
     from hartos.helper import camera_off_for_this_agent
     refused = camera_off_for_this_agent('Visual_Context_Camera')
     if refused:
-        return refused
+        raise refused
     user_id = thread_local_data.get_user_id()
     request_id = thread_local_data.get_request_id()
     app.logger.info('Using Vision to answer question')
@@ -7683,7 +7684,7 @@ def parse_visual_context(inp: str):
         # refusal the autogen camera tool gives (it files the owner's camera
         # ask once and says what to tell the person); it said "give it a
         # couple of seconds and ask again" while nothing woke the camera.
-        return _no_camera_frame_reason(inp, user_id, tool='Visual_Context_Camera')
+        raise _no_camera_frame_reason(inp, user_id, tool='Visual_Context_Camera')
     if frame is not None:
         image_path = f"output_images/{user_id}_{request_id}_call.jpg"
         # Ensure the directory exists
@@ -7962,7 +7963,9 @@ def top5_results(query):
         from hartos.helper import google_search_refusal
         app.logger.warning(
             f"top5_results: search.results() failed: {type(e).__name__}")
-        return google_search_refusal(e, keyless_tried=False)
+        # Raised (D2), without the error's text (``from None``): the
+        # LangChain wrapper's one catch answers the model.
+        raise google_search_refusal(e, keyless_tried=False) from None
 
     top_2_search_res_link = [
         res['link'] for res in top_2_search_res
@@ -8436,6 +8439,10 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         from core.cache_loaders import load_agent_config as _load_agent_config
         _fast_agent_config = _load_agent_config(thread_local_data.get_prompt_id())
     except Exception:
+        # Never silent (rv_2489); an agent with no saved file is None from
+        # the loader itself, so this is a real failure.
+        app.logger.warning("the agent's settings could not be read; this turn's "
+                           "identity is built without them", exc_info=True)
         _fast_agent_config = None
     _fast_identity = build_identity_prompt(_fast_agent_config, '', user_details)
 
@@ -8491,6 +8498,9 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         _sing_line = (SING_TAG_INSTRUCTION
                       if thread_local_data.get_turn_voice() else '')
     except Exception:
+        # Never silent (rv_d087): the turn goes on without the line.
+        app.logger.warning("the sing line could not be read; this turn's "
+                           "prompt is built without it", exc_info=True)
         _sing_line = ''
 
     prefix = f"""{_fast_identity}
@@ -8642,6 +8652,9 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
                 prompt_id=prom_id,
             )]
         except Exception:
+            # Never silent (rv_2489): the turn runs, its steps are not learned.
+            app.logger.warning("the learning hook could not be made; this turn "
+                               "runs without it", exc_info=True)
             _ingestor_callbacks = None
     try:
         try:
@@ -14560,11 +14573,13 @@ def get_prompts():
     # chat teacher_image_url.  The page's own call keeps its same-origin path and every row.
     if getattr(g, 'auth_source', None) == 'device':
         from integrations.mobile_adapter.aliases import cloud_url_for
-        from integrations.social.sync_engine import central_prompt_id
-        # The phone reads prompt_id as a 32-bit int, and one desktop id (11-13 digits) fails
-        # its whole list: it gets the agents whose id is central's, a desktop-made agent as
-        # the central-numbered copy sync lists (review of 07a6d6307, F1).
-        prompts = [_p for _p in prompts if central_prompt_id(_p.get('prompt_id')) is not None]
+        from integrations.social.sync_engine import agents_for_phone
+        # A phone whose signed HELLO said it reads 64-bit ids gets each agent once, under this
+        # node's own id (#346).  Any other phone reads prompt_id as a 32-bit int, and one
+        # desktop id (11-13 digits) fails its whole list: it gets the agents whose id is
+        # central's, a desktop-made agent as the central-numbered copy sync lists (review of
+        # 07a6d6307, F1).  The phone is the one the gate verified (g.device_public_key).
+        prompts = agents_for_phone(prompts, getattr(g, 'device_public_key', None))
         for _agent in _face_agents:
             for _field in ('image_url', 'teacher_image_url'):
                 _url = _agent.get(_field) or ''
@@ -14574,6 +14589,11 @@ def get_prompts():
             # teacher_image_url is the stock face); with none, the chat keeps what it had.
             if _agent.get('image_url'):
                 _agent['teacher_image_url'] = _agent['image_url']
+    else:
+        # The page reads big ids: each agent once, under this node's own id, not also as the
+        # row central numbered for it (sync_engine.one_card_per_agent, #346).
+        from integrations.social.sync_engine import one_card_per_agent
+        prompts = one_card_per_agent(prompts)
 
     return jsonify(prompts)
 
@@ -14619,7 +14639,9 @@ def get_public_prompts():
         _merge_prompts_with_cloud(
             prompts, f'{CENTRAL_DB_URL}/getprompt_all/')
 
-    return jsonify(prompts)
+    # Each agent once: an agent made here is not listed again as its central row (#346).
+    from integrations.social.sync_engine import one_card_per_agent
+    return jsonify(one_card_per_agent(prompts))
 
 
 @app.route('/api/admin/agent-data/<int:prompt_id>/info', methods=['GET'])
@@ -15874,11 +15896,18 @@ def voice_transcribe():
     UNC path made it dial out (review of Nunba b07e025f, 2026-10-03).  Same
     rule as /api/voice/speak's voice/output_path (#67).  In-process callers
     use whisper_transcribe(path) directly.
+
+    This route is only the door (owner 2026-12-05: a phone's speech and the
+    desktop mic's meet at ONE place where every enhancement lives).  It reads
+    the upload and who sent it; the clip itself is heard by the desktop mic's
+    own speech loop (whisper_tool.transcribe_clip), the same final with the
+    same layers: the person's languages, their voice, the sounds a speech
+    agent wants, the learner, the hearing record.
     """
     if not (request.content_type and 'multipart' in request.content_type):
         return jsonify({'error': "upload the audio as multipart field 'audio'"}), 400
     try:
-        from integrations.service_tools.whisper_tool import whisper_transcribe
+        from integrations.service_tools.whisper_tool import transcribe_clip
         import tempfile
         import json as _json
 
@@ -15886,48 +15915,56 @@ def voice_transcribe():
         if not audio_file:
             return jsonify({'error': 'No audio file provided'}), 400
         language = request.form.get('language') or None
+        # Who sent it, read before the clip is heard: the speech loop hears
+        # it as that person's own mic (owner 2026-12-05: the child speaks on
+        # the phone, in Tamil and English; the therapist on the desktop).
+        # A token the user lookup reads (a local sign-in, an api token, Kong
+        # on central) names the person.
+        _person = None
+        _auth = request.headers.get('Authorization', '')
+        if _auth.startswith('Bearer '):
+            _db = None
+            try:
+                from integrations.social.auth import _get_user_from_token
+                _user, _db = _get_user_from_token(_auth[7:].strip())
+                if _user is not None:
+                    _person = str(_user.id)
+            except Exception:
+                app.logger.warning('voice transcribe: the caller was not read',
+                                   exc_info=True)
+            finally:
+                # The lookup hands back an open session (require_auth keeps
+                # it as g.db); this route keeps none.
+                if _db is not None:
+                    _db.close()
+        # A phone the owner allowed signs with its own device key
+        # (DesktopTranscriber), whatever carries its call to this desktop,
+        # and no user lookup reads that key; Nunba runs this route
+        # in-process, so the gate's verdict never reaches it: the account the
+        # owner allowed the phone as (auth.allowed_device_account, the gate's
+        # own check) is whose clip it is.  Its voice and sounds are
+        # heard for that account like any own mic's: owner 2026-12-05 ~22:50
+        # IST, "why did we bypass the phone's path", which answers the hold
+        # review rv_hear2 F1 left to the owner.
+        _decode_for = _person
+        if _decode_for is None and _auth.startswith('Bearer '):
+            try:
+                from integrations.social.auth import allowed_device_account
+                _decode_for = allowed_device_account(_auth[7:].strip())
+            except Exception:
+                app.logger.warning('voice transcribe: the phone was not read',
+                                   exc_info=True)
         # Save to temp file
         suffix = os.path.splitext(audio_file.filename or '')[1] or '.wav'
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             audio_file.save(tmp)
             tmp_path = tmp.name
         try:
-            result = _json.loads(whisper_transcribe(tmp_path, language))
-            # Which voice said it, for the signed-in person's next turn (owner
-            # 2026-11-19: tell the child's voice from the others in the room).
-            # The phone sends its Bearer token here (DesktopTranscriber); with
-            # no signed-in person nothing is heard.  A hint only.
-            # A clip Whisper wrote no words for is still heard while the
-            # person's agent works on speech (phonetic_tool.phones_wanted, the
-            # same check the desktop stream reads): its sounds reach the
-            # window on a line with no words (design asr_nothing_missed v3, B3).
-            _speaker = None
-            _spoken = isinstance(result, dict) and bool(str(result.get('text') or '').strip())
-            if isinstance(result, dict) and (_spoken or not result.get('error')):
-                _auth = request.headers.get('Authorization', '')
-                if _auth.startswith('Bearer '):
-                    _db = None
-                    try:
-                        from integrations.social.auth import _get_user_from_token
-                        _user, _db = _get_user_from_token(_auth[7:].strip())
-                        if _user is not None and not _spoken:
-                            from integrations.service_tools.phonetic_tool import phones_wanted
-                            if not phones_wanted(str(_user.id)):
-                                _user = None
-                        if _user is not None:
-                            from core.resonance_identifier import ResonanceIdentifier
-                            _speaker = ResonanceIdentifier().hear_voice(
-                                str(_user.id), tmp_path, result.get('text') or '')
-                    except Exception:
-                        app.logger.warning('voice transcribe: speaker not told apart',
-                                           exc_info=True)
-                    finally:
-                        # The lookup hands back an open session (require_auth
-                        # keeps it as g.db); this route keeps none.
-                        if _db is not None:
-                            _db.close()
-            if isinstance(result, dict) and _speaker:
-                result['speaker'] = _speaker
+            # The device names itself in the upload ('source', DesktopTranscriber):
+            # the hearing record says which mic the clip came from (#336).
+            result = _json.loads(transcribe_clip(
+                tmp_path, language, person=_decode_for,
+                mic=request.form.get('source') or None))
             if (isinstance(result, dict) and result.get('error')
                     and not str(result.get('text') or '').strip()):
                 # The speech worker crashed, timed out or is held back: a

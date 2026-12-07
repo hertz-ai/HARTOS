@@ -66,7 +66,6 @@ def route():
         'retrieve_json': lambda text: None,
         'user_tasks': {'u1_p1': SimpleNamespace(current_action=1)},
         'individual_recipe': [],
-        'action_is_autonomous': lambda v: bool(v),
         'publish_intermediate_thoughts_to_user': MagicMock(),
         '_reuse_speaker_says_to_user': MagicMock(),
         're': __import__('re'),

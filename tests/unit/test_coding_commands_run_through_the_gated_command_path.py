@@ -124,6 +124,7 @@ def test_the_owner_says_no_and_nothing_runs(workspace, monkeypatch):
 
 
 def test_a_hard_denied_command_is_refused_before_anyone_is_asked(workspace, monkeypatch):
+    import psutil
     import hart_intelligence_entry as hie
     from integrations.vlm import safety
     asked, ran = [], []
@@ -131,8 +132,13 @@ def test_a_hard_denied_command_is_refused_before_anyone_is_asked(workspace, monk
                         lambda agent_id, **kw: asked.append(agent_id))
     monkeypatch.setattr(hie, 'run_bounded', lambda *a, **k: ran.append(a))
     tool = _tool(monkeypatch)
+    # This process by the name the system gives it, the name the own-process
+    # check reads (psutil): python.exe on Windows; on Linux the main thread's
+    # name, which need not be 'python' (CI run 47514582920: 'taskkill /im
+    # python.exe /f' was not refused on the Linux runner).
+    own = psutil.Process().name()
     for command in ('shutdown /r /t 0', 'rm -rf /', 'format c:',
-                    'taskkill /im python.exe /f'):
+                    f'taskkill /im {own} /f'):
         reply = tool(command)
         assert reply.startswith('Shell_Command refused'), (command, reply)
     assert asked == [] and ran == []

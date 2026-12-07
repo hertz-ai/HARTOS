@@ -362,9 +362,12 @@ class TestSafetyTools:
         assert 'configured' in result.lower() or 'x' in result
 
     def test_configure_workspace_limits_invalid_json(self):
+        """The refusal is raised (D2) and read as the model reads it."""
         from integrations.robotics.safety_tools import configure_workspace_limits
-        result = configure_workspace_limits('not json')
+        from tests.unit.tool_reply import reply_of
+        result = reply_of(configure_workspace_limits, 'not json')
         assert 'error' in result.lower()
+        assert 'limits_json is not valid JSON' in result
 
     def test_get_safety_status_tool(self):
         from integrations.robotics.safety_tools import get_safety_status

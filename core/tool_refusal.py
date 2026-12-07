@@ -23,6 +23,18 @@ A refusal built here carries the three things a retry needs:
     end without the tool's result), so a refusal no retry can fix is not
     retried as it was.
 
+A refusal the agent cannot fix by changing its call -- RETRY_LATER,
+RETRY_NEVER, RETRY_FINISH_WITHOUT, or a tool that raised -- also carries
+TELL_THE_PERSON: the person gets the failure in plain words with what would
+fix it, and is never asked to send their message again or to try again.
+The owner, 2026-12-01 (D2): "owner receives the questions always in plain
+words but agents shd propose a way to fix it"; and 2026-12-02: a person is
+never asked to repeat, the server replays a message itself.  It stands
+between the fix and the retry sentence, because the finish-without readers
+(refusal_lets_step_finish, core.constants.is_empty_search_result) read the
+closing sentence (review rv_d2design C1: after it, no image, memory or
+search step could finish without its result).
+
 A text refusal opens with "Error:" (core.constants.TOOL_ERROR_REPLY_PREFIXES),
 so core.constants.tool_reply_failed reads it as a failed call and the REUSE
 gate re-steers instead of crediting it.  A tool that answers JSON keeps its
@@ -35,14 +47,18 @@ cannot use, a precondition not met.  Argument-shape refusals (unknown or
 missing names, broken JSON) are made before the tool runs, by
 hartos/helper.py tool_argument_error, in their own words ("Error: <tool> was
 not run: ...", each naming the argument and what to send instead); they do
-not carry REFUSAL_MARK and never reach the count below, since the tool did
-not run.  core.tool_logging
-counts every failed reply that came back without a hint
-([TOOL-REFUSAL-NO-HINT]), which is how this framework is enforced: each lane
-can see the refusals it has not moved here yet.  A tool wrapped by
-log_tool_execution is counted on its own return; a tool registered as a
-plain callable is counted by the autogen executor (hartos.helper,
-note_executor_reply), once either way.
+not carry REFUSAL_MARK.
+
+A tool whose call cannot be done RAISES ToolRefused; any other exception is
+an API error.  The owner, 2026-12-01 (D1): one exception contract for tool
+failures, captured in one place.  Both are caught once, by the executor
+(hartos.helper.executor_refusal) or by LangChain's wrapper
+(core.tool_logging.log_tool_execution, plain_errors=True), and rendered by
+ONE function, core.tool_logging.refusal_for, masked by the credential
+vault, with one log record per failed call.  A tool used to RETURN its
+refusal, so its failed call was logged TOOL EXECUTION SUCCESS: of 29,707
+tool calls on the desktop 11-02..12-01, ~5,800 failed calls were (design
+d2).  A tool that answers JSON raises with ``fields=``, its whole reply.
 """
 from __future__ import annotations
 
@@ -59,8 +75,7 @@ RETRY_OTHER_TOOL = 'other_tool'
 RETRY_FINISH_WITHOUT = 'finish_without'
 
 # The words every text refusal built here carries, and the JSON key that
-# holds the sentence in a JSON refusal.  core.tool_logging reads both to tell
-# a refusal that says what to do from one that does not.
+# holds the sentence in a JSON refusal.
 REFUSAL_MARK = ' call could not be done: '
 NOTE_KEY = 'note'
 
@@ -69,8 +84,8 @@ _RETRY_SENTENCES = {
                       "will be refused again."),
     RETRY_LATER: ("This will not change during this turn; do not call {tool} "
                   "again now."),
-    RETRY_NEVER: ("Calling {tool} again cannot work; tell the person what "
-                  "could not be done."),
+    # What the person is told is TELL_THE_PERSON, which comes before this.
+    RETRY_NEVER: "Calling {tool} again cannot work.",
     # A call to a tool that does not exist: "call it again with that
     # changed" told the model to call the missing tool again (review of
     # 2ddf102da, F3), so this one points away from it.
@@ -82,6 +97,15 @@ _RETRY_SENTENCES = {
 # How every text refusal built by ``refuse`` opens, before the tool's name.
 _TEXT_REFUSAL_OPEN = "Error: the "
 
+#: The ONE sentence that tells the model to give the person the failure and
+#: its fix (the module docstring).  No braces: it is LangChain tool text too.
+TELL_THE_PERSON = (
+    "Tell the person in plain words what could not be done and what would "
+    "fix it (what they or this machine's owner can do); never ask them to "
+    "send it again or try again.")
+#: The retry modes whose refusal carries it: the agent cannot fix the call.
+_TELLS_THE_PERSON = frozenset({RETRY_LATER, RETRY_NEVER, RETRY_FINISH_WITHOUT})
+
 
 def _clause(text, what):
     clause = str(text or '').strip()
@@ -91,20 +115,27 @@ def _clause(text, what):
 
 
 def refuse(tool: str, problem: str, fix: str, *,
-           retry: str = RETRY_AFTER_FIX) -> str:
+           retry: str = RETRY_AFTER_FIX, raised: bool = False) -> str:
     """The text a tool returns when the call it was given cannot be done:
-    ``Error: the <tool> call could not be done: <problem>. <fix>. <retry>``.
+    ``Error: the <tool> call could not be done: <problem>. <fix>.
+    [TELL_THE_PERSON] <retry>``.
 
     ``problem`` and ``fix`` are required and must be the call's own terms
     (the argument and the value, the precondition and the tool that meets
-    it), never a code.  ``retry`` says whether calling again can help."""
+    it), never a code.  ``retry`` says whether calling again can help.
+    ``raised``: the tool raised while it ran (hartos.helper
+    executor_refusal), so whether the agent can fix it is not known.
+    TELL_THE_PERSON goes in for ``raised`` and for the retry modes in
+    _TELLS_THE_PERSON, before the retry sentence."""
     if retry not in _RETRY_SENTENCES:
         raise ValueError(f'unknown retry {retry!r}; use one of '
                          f'{sorted(_RETRY_SENTENCES)}')
     name = str(tool or '').strip() or 'tool'
+    person = (f"{TELL_THE_PERSON} "
+              if raised or retry in _TELLS_THE_PERSON else '')
     return (f"{_TEXT_REFUSAL_OPEN}{name}{REFUSAL_MARK}{_clause(problem, 'what was wrong')} "
             f"{_clause(fix, 'how to fix it')} "
-            f"{_RETRY_SENTENCES[retry].format(tool=name)}")
+            f"{person}{_RETRY_SENTENCES[retry].format(tool=name)}")
 
 
 def refusal_fields(tool: str, code: str, problem: str, fix: str, *,
@@ -117,18 +148,58 @@ def refusal_fields(tool: str, code: str, problem: str, fix: str, *,
             NOTE_KEY: refuse(tool, problem, fix, retry=retry)}
 
 
-def refusal_has_hint(content) -> bool:
-    """Whether a failed reply says what was wrong and what to do: a text
-    refusal built by ``refuse`` (it carries REFUSAL_MARK anywhere, so a
-    tool may append it to an older failure text), or a JSON refusal with a
-    non-empty NOTE_KEY."""
-    body = '' if content is None else str(content)
-    if REFUSAL_MARK in body:
-        return True
-    if f'"{NOTE_KEY}"' not in body:      # no note key: skip the parse
-        return False
-    payload = _json_object(body)
-    return bool(payload and str(payload.get(NOTE_KEY) or '').strip())
+class ToolRefused(Exception):
+    """A tool call that cannot be done: raised by the tool, caught once by
+    the executor or the LangChain wrapper, which answer the model with
+    ``str(exc)`` (core.tool_logging.refusal_for).
+
+    ``str(exc)`` is refuse()'s text: ``problem`` and ``fix`` are required
+    (ValueError without them, or with an unknown ``retry``), so no refusal
+    can leave the model without what was wrong and how to fix it.
+
+    ``fields``: a tool that answers JSON passes its WHOLE reply.  The text
+    is then that reply as JSON with ``status`` 'refused'; a note the tool
+    wrote itself (NOTE_KEY) is kept word for word (person_ask's notes,
+    owner-approved G1), and a reply without one gets ``retry`` and refuse()'s
+    sentence under NOTE_KEY, as refusal_fields gives."""
+
+    def __init__(self, tool, problem, fix, retry=RETRY_AFTER_FIX, fields=None):
+        name = str(tool or '').strip() or 'tool'
+        text = refuse(name, problem, fix, retry=retry)
+        self.tool, self.problem, self.fix, self.retry = name, problem, fix, retry
+        self.fields = None
+        if fields is not None:
+            import json
+            reply = dict(fields)
+            reply['status'] = 'refused'
+            if not str(reply.get(NOTE_KEY) or '').strip():
+                reply['retry'] = retry
+                reply[NOTE_KEY] = text
+            self.fields = reply
+            text = json.dumps(reply, default=str)
+        super().__init__(text)
+
+
+def raise_if_refused(tool, result, fix=None):
+    """Raise ToolRefused for a dispatcher's ``result`` dict that is a
+    refusal (top-level ``status`` 'refused'), keeping the whole result;
+    return None for any other result, which is the tool's answer.
+
+    The one reader for a tool that hands on what a dispatcher returned
+    (browser_research.tools.dispatch, outreach_crm_tools'
+    refuse_other_goals_prospect): the dispatcher keeps returning dicts for
+    its other callers (an HTTP route), and the tool raises.  ``fix`` is used
+    only when the result carries no note of its own."""
+    if not (isinstance(result, dict) and result.get('status') == 'refused'):
+        return None
+    retry = result.get('retry')
+    if retry not in _RETRY_SENTENCES:
+        retry = RETRY_AFTER_FIX
+    raise ToolRefused(
+        tool,
+        str(result.get('error') or result.get('refused') or 'the call was refused'),
+        fix or 'Do what the note in the reply says',
+        retry=retry, fields=result)
 
 
 def refusal_lets_step_finish(content, tool=None) -> bool:
@@ -241,28 +312,28 @@ def nothing_recalled(query, window=None, open_side=None) -> str:
             f"search again will find nothing.")
 
 
-def recall_failed(tool: str, store: str, error) -> str:
-    """What a memory recall answers when ``store`` could not be read: a
+def recall_failed(tool: str, store: str, error) -> ToolRefused:
+    """What a memory recall raises when ``store`` could not be read: a
     refusal naming the error's class (never its text, which can carry a
     path), and the step may finish without saved facts."""
-    return refuse(tool, f"the {store} memory store could not be read "
-                        f"({type(error).__name__})",
-                  "Carry on with this step without saved facts",
-                  retry=RETRY_FINISH_WITHOUT)
+    return ToolRefused(tool, f"the {store} memory store could not be read "
+                             f"({type(error).__name__})",
+                       "Carry on with this step without saved facts",
+                       retry=RETRY_FINISH_WITHOUT)
 
 
-def image_not_made(tool: str, why: str) -> str:
-    """What an image tool answers when the image service delivered no
+def image_not_made(tool: str, why: str) -> ToolRefused:
+    """What an image tool raises when the image service delivered no
     image (``why``: unreachable, the HTTP status, the error's class): a
     refusal saying to finish the step without the image.  text_2_image and
-    hart_intelligence_entry's 'Text to image' tool both answer it; it holds
+    hart_intelligence_entry's 'Text to image' tool both raise it; it holds
     no braces, so it is safe as LangChain tool text."""
-    return refuse(tool, f"the image service did not deliver an image for "
-                        f"this prompt ({why})",
-                  "Carry on without the image: put the image prompt and what "
-                  "the picture should show into the step's result as text, "
-                  "and finish the step",
-                  retry=RETRY_FINISH_WITHOUT)
+    return ToolRefused(tool, f"the image service did not deliver an image for "
+                             f"this prompt ({why})",
+                       "Carry on without the image: put the image prompt and "
+                       "what the picture should show into the step's result "
+                       "as text, and finish the step",
+                       retry=RETRY_FINISH_WITHOUT)
 
 
 def is_json_refusal(content) -> bool:
@@ -295,7 +366,7 @@ def _json_object(body: str):
 __all__ = ['FINISH_WITHOUT_JUDGE_RULE', 'NOTE_KEY', 'REFUSAL_MARK',
            'RETRY_AFTER_FIX', 'RETRY_FINISH_WITHOUT',
            'RETRY_LATER', 'RETRY_NEVER', 'RETRY_OTHER_TOOL',
-           'finish_without_marker', 'image_not_made',
-           'is_json_refusal',
-           'nothing_recalled', 'recall_failed', 'refusal_fields',
-           'refusal_has_hint', 'refusal_lets_step_finish', 'refuse']
+           'TELL_THE_PERSON', 'ToolRefused', 'finish_without_marker',
+           'image_not_made', 'is_json_refusal',
+           'nothing_recalled', 'raise_if_refused', 'recall_failed',
+           'refusal_fields', 'refusal_lets_step_finish', 'refuse']

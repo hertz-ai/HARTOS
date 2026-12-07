@@ -14,7 +14,7 @@ buffer.  (The history limiter was not it: 17-43 messages against a limit of
 50.)  Once a REUSE turn has ~3,000 tokens of verdicts and instructions after
 the task, every seat loses it.
 
-The rule pinned here: hartos.helper's limiters put back every message of
+The rule pinned here: the seats' limiters (ContextFit.seat_window) put back every message of
 ``core.llm_outbound_logger.protected_messages`` -- the same set the wire trim
 never drops -- in its place, the token limiter bounding it to the
 per-message cap like any other message.  Everything else is autogen's
@@ -30,7 +30,21 @@ from autogen.agentchat.contrib.capabilities import transforms as ag  # noqa: E40
 from core.constants import (  # noqa: E402
     AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
     AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-from hartos.helper import history_limiter, token_limiter  # noqa: E402
+from core.llm_outbound_logger import ContextFit  # noqa: E402
+
+
+def history_limiter(max_messages, keep_first_message=False):
+    """The seats' history transform (ContextFit.seat_window), no model list:
+    the configured window."""
+    return ContextFit.seat_window(max_messages, 1, 1,
+                                  keep_first_message=keep_first_message)[0]
+
+
+def token_limiter(max_tokens, max_tokens_per_message, min_tokens=0):
+    """The seats' token transform (ContextFit.seat_window), no model list:
+    the configured window."""
+    return ContextFit.seat_window(1, max_tokens, max_tokens_per_message,
+                                  min_tokens)[1]
 
 _TOKENS = dict(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
                max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,

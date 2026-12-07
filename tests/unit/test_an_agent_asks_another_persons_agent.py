@@ -172,8 +172,11 @@ def revoke(creator, joiner):
 
 
 def ask(env, caller, role, message=QUESTION):
-    return env.pr._send_message_to_roles_impl(
-        caller, P, role, message,
+    """The tool's reply as the model reads it: a refusal it raises is its
+    text (design d2, tests/unit/tool_reply)."""
+    from tests.unit.tool_reply import reply_of
+    return reply_of(
+        env.pr._send_message_to_roles_impl, caller, P, role, message,
         publish_fn=lambda *a, **k: env.seen.published.append(a))
 
 
@@ -190,7 +193,8 @@ def prompt_of(env):
 
 def finishes_the_step(reply):
     from core.constants import tool_reply_failed
-    from core.tool_refusal import refusal_has_hint, refusal_lets_step_finish
+    from core.tool_refusal import refusal_lets_step_finish
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     assert tool_reply_failed(reply) and refusal_has_hint(reply), reply
     return refusal_lets_step_finish(reply, 'send_message_to_roles')
 

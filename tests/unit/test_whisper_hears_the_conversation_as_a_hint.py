@@ -219,7 +219,12 @@ def _lesson_mic(test, messages, known=('ball', 'apple'), speech_agent=True, prof
     test.addCleanup(wt.logger.removeHandler, lines)
     test.addCleanup(wt.logger.setLevel, level)
     socket = _Mic(messages, path='/?user_id=%s' % PERSON)
-    with mock.patch.object(speaker_turns, 'labels_ready', lambda: True), \
+    # Language narrowing reads the person's store for the languages a window
+    # may be decoded in; that read puts nothing into the decode, and language
+    # is not this file's subject, so it is stood in (rv_L2 T2) and the "no
+    # memory read for a final" assertion below keeps its full strength.
+    with mock.patch.object(wt, '_narrowing_languages', lambda person, language=None: None), \
+            mock.patch.object(speaker_turns, 'labels_ready', lambda: True), \
             mock.patch.object(speaker_turns, 'speech_in', _speech_in), \
             mock.patch.object(speaker_turns, 'diarize', Diarizer(), create=True), \
             mock.patch.object(wt, '_stt_call', _worker(requests)), \
@@ -353,7 +358,11 @@ class TheWorkerNeverHandsWhisperAHint(unittest.TestCase):
                                   'closed': 'pause', 'hint': 'ball apple'})
             wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'clip.wav',
                                   'closed': 'pause'})
-        self.assertEqual(got, [{}, {}])
+        # Nothing of the hint reaches the decode.  (The worker now also hands
+        # on the person's languages, rv_L2 T2; that is not a hint.)
+        self.assertEqual(len(got), 2)
+        for kw in got:
+            self.assertFalse({'hint', 'hotwords', 'initial_prompt'} & set(kw), kw)
 
 
 if __name__ == '__main__':

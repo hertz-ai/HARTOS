@@ -19,7 +19,9 @@ The fix routes every autogen registration through
      Gate 4 — single chokepoint, no parallel wrappers).  That
      decorator emits `publish_chat_stage('tool_call', text=…)` BEFORE
      invocation, logs entry/args/result/error, coerces non-string
-     returns to str, returns a JSON error envelope on exception.
+     returns to str, and passes an exception on to the executor's one
+     catch (hartos.helper.executor_refusal, design d2), which answers
+     the model and writes the call's one record.
 
 Tests below pin those contracts so the next refactor can't silently
 strip them.
@@ -28,7 +30,6 @@ from __future__ import annotations
 
 import ast
 import io
-import json
 import logging
 import os
 from unittest.mock import MagicMock, patch
@@ -192,17 +193,19 @@ def test_wrapped_function_skips_emit_when_no_user_context(caplog):
     ), "expected debug log when context absent"
 
 
-# ─── T4: Tool exceptions are LOGGED and returned as JSON envelope ───
+# ─── T4: Tool exceptions reach the executor's one catch, which LOGS them ───
 #
-# Contract change in unification: log_tool_execution returns a JSON
-# error envelope STRING instead of re-raising — autogen's executor
-# treats the string as a normal tool output that the LLM can read.
+# Design d2 (owner D1/D2, 2026-12-01): log_tool_execution no longer
+# answers a raise with a JSON envelope; it passes it on, and the patched
+# autogen executor's one catch (hartos.helper.executor_refusal) answers
+# the model with core.tool_logging.refusal_for's text and writes the one
+# record.  autogen's chat loop never sees the raise.
 
 def test_tool_exception_is_logged_and_returns_json_envelope(caplog):
-    """Tool exceptions must (a) appear in logs at ERROR level
-    (b) be returned to autogen as a 'Tool execution failed: {json}'
-    string envelope (NOT raised), per the canonical log_tool_execution
-    contract.  Re-raising would have broken autogen's chat loop."""
+    """Tool exceptions must (a) appear in logs at ERROR level, once, and
+    (b) reach the model as a failed call it can read ("Error: the <tool>
+    call could not be done: ..."), answered by the executor's one catch.
+    (Name kept from the envelope contract it replaces.)"""
     from core.labeled_autogen_function import register_labeled_function
 
     def _bad_fn():
@@ -230,23 +233,27 @@ def test_tool_exception_is_logged_and_returns_json_envelope(caplog):
     # logger itself.
     agent_logger = logging.getLogger('agent_logger')
     agent_logger.addHandler(caplog.handler)
+    from hartos.helper import executor_refusal
     try:
         with caplog.at_level(logging.ERROR, logger='agent_logger'):
-            result = wrapped()
+            with pytest.raises(RuntimeError, match='intentional T4 failure') as err:
+                wrapped()
+            result = executor_refusal('unique_autogen_smoke_t4', {},
+                                      raised=err.value)
     finally:
         agent_logger.removeHandler(caplog.handler)
 
     assert isinstance(result, str)
-    assert result.startswith('Tool execution failed: ')
-    payload = json.loads(result[len('Tool execution failed: '):])
-    assert payload['status'] == 'error'
-    assert payload['tool_function'] == 'unique_autogen_smoke_t4'
-    assert payload['error_type'] == 'RuntimeError'
-    assert 'intentional T4 failure' in payload['error_message']
+    assert result.startswith(
+        'Error: the unique_autogen_smoke_t4 call could not be done: it '
+        'raised RuntimeError: intentional T4 failure'), result
 
-    assert any('TOOL EXECUTION ERROR' in r.message
-               for r in caplog.records), \
-        "ERROR log line for tool exception was not emitted"
+    # One record (by identity: with agent_logger propagating, caplog's
+    # handler sees the same record twice, once per place it is attached).
+    errors = {id(r) for r in caplog.records
+              if 'TOOL EXECUTION ERROR' in r.getMessage()}
+    assert len(errors) == 1, \
+        "one ERROR log line for the tool exception, written by the catch"
 
 
 def test_emit_failure_does_not_block_tool_and_is_logged(caplog):

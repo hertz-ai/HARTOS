@@ -189,12 +189,15 @@ class ToolSchemaFitsLiveCtx(unittest.TestCase):
 
     def test_the_twenty_three_tool_set_that_works_is_left_alone(self):
         """MAIN_LEG_CORE_TOOLS at 2,489 tok fits 4,096 — 516 such bodies
-        returned 200 and must not be pruned by a fix aimed at the 400s."""
+        returned 200 and must not be pruned by a fix aimed at the 400s.
+        Those bodies carried 23 names; ask_person is the 24th, on the main
+        leg since 9d7bcef04 (the constant since 93f8f29d7).  The name of
+        this test is kept so its id stays the same."""
         _pin_ctx(self._restore, 4096)
         assistant = _FakeAgent(sorted(MAIN_LEG_CORE_TOOLS), n_props=1)
-        self.assertEqual(len(assistant.llm_config['tools']), 23,
-                         'MAIN_LEG_CORE_TOOLS is the 23-name set the 200 '
-                         'bodies carry')
+        self.assertEqual(len(assistant.llm_config['tools']), 24,
+                         'MAIN_LEG_CORE_TOOLS is the 23 names the 200 bodies '
+                         'carried plus ask_person (9d7bcef04)')
         dropped = fit_schema_to_ctx(assistant)
         self.assertEqual(dropped, set(),
                          f'the working set must survive untouched; dropped '

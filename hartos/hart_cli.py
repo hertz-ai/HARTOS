@@ -1897,7 +1897,14 @@ def mcp_execute(ctx, tool_name, arguments):
             _error_exit(f'MCP tool not found: {tool_name}', json_output)
             return
 
-        result = tool_fn(**args)
+        from core.tool_refusal import ToolRefused
+        try:
+            result = tool_fn(**args)
+        except ToolRefused as refused:
+            # An MCP tool raises a call it could not do (D2): print what was
+            # wrong and the fix, as the refusal names them.
+            _error_exit(f'{refused.problem}. {refused.fix}', json_output)
+            return
 
         if json_output:
             click.echo(json.dumps({'result': result}, indent=2, default=str))
