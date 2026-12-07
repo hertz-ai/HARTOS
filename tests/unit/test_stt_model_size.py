@@ -145,6 +145,16 @@ def test_every_catalog_size_has_a_vram_budget_key():
     assert wt._vram_key_for_size('distil-large-v3') == 'whisper_base'
 
 
+def test_turbo_books_its_own_budget_and_has_a_ladder_row():
+    """#358 (owner 12-07, large-v3-turbo through the registry): turbo at 8-bit
+    is about 1.2 GB, so it books its own budget, not large-v3's 3 GB and not
+    the CPU default, and the placement ladder knows its key."""
+    from integrations.service_tools.vram_manager import MODE_LADDER, VRAM_BUDGETS
+    key = wt._vram_key_for_size('large-v3-turbo')
+    assert key == 'whisper_large_turbo'
+    assert key in VRAM_BUDGETS and key in MODE_LADDER
+
+
 # ── the parent's one call site ─────────────────────────────────────────────
 
 class _FakeTool:
@@ -335,3 +345,46 @@ def test_a_fetch_answers_from_the_disk_not_from_the_call_returning(monkeypatch):
     monkeypatch.setattr(wt, '_faster_whisper_model_cached', lambda size: True)
     assert wt.fetch_faster_whisper('large-v3') is True
     assert asked == ['Systran/faster-whisper-large-v3'] * 2
+
+
+# ── large-v3-turbo comes from its own repo (#358) ──────────────────────────
+# Owner 12-07: "yes" to large-v3-turbo, fetched through the registry (owner
+# 11-29: no hand download, not even to try a candidate).  Systran never
+# published turbo; faster-whisper's own map names
+# mobiuslabsgmbh/faster-whisper-large-v3-turbo, the repo WhisperModel loads
+# 'large-v3-turbo' from.  The one fetch and the on-disk check must look
+# there, and every other size keeps its Systran repo.
+
+TURBO_REPO = 'mobiuslabsgmbh/faster-whisper-large-v3-turbo'
+
+
+def test_turbo_is_fetched_from_its_own_repo(monkeypatch):
+    import huggingface_hub
+    asked = []
+    monkeypatch.setattr(huggingface_hub, 'snapshot_download',
+                        lambda repo_id, **k: asked.append(repo_id))
+    monkeypatch.setattr(wt, '_faster_whisper_model_cached', lambda size: True)
+    assert wt.fetch_faster_whisper('large-v3-turbo') is True
+    assert asked == [TURBO_REPO], 'the fetch asked a repo that does not exist'
+
+
+def test_turbo_is_looked_for_in_its_own_repo(monkeypatch):
+    import huggingface_hub
+    looked = []
+    monkeypatch.setattr(huggingface_hub, 'try_to_load_from_cache',
+                        lambda repo_id, filename, **k: looked.append((repo_id, filename)))
+    assert wt._faster_whisper_model_cached('large-v3-turbo') is False
+    assert looked == [(TURBO_REPO, 'model.bin')]
+
+
+def test_every_other_size_keeps_its_systran_repo(monkeypatch):
+    import huggingface_hub
+    asked = []
+    monkeypatch.setattr(huggingface_hub, 'snapshot_download',
+                        lambda repo_id, **k: asked.append(repo_id))
+    monkeypatch.setattr(wt, '_faster_whisper_model_cached', lambda size: True)
+    sizes = [s for s in wt._CATALOG_ID_TO_FASTER_WHISPER_SIZE.values()
+             if s != 'large-v3-turbo']
+    for size in sizes:
+        wt.fetch_faster_whisper(size)
+    assert asked == [f'Systran/faster-whisper-{s}' for s in sizes]

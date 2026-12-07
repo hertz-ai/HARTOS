@@ -852,6 +852,7 @@ class ModelOrchestrator:
         'stt-faster-whisper-base':   'whisper_base',
         'stt-faster-whisper-small':  'whisper_small',
         'stt-faster-whisper-medium': 'whisper_medium',
+        'stt-faster-whisper-turbo':  'whisper_large_turbo',
         'stt-faster-whisper-large':  'whisper_large',
         # STT — sherpa-onnx (CPU-only ONNX, no GPU VRAM)
         'stt-sherpa-moonshine-tiny':  'sherpa_moonshine_tiny',

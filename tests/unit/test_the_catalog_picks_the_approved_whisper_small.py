@@ -34,6 +34,11 @@ vm = importlib.import_module('integrations.service_tools.vram_manager')
 
 SMALL, MEDIUM, LARGE = ('stt-faster-whisper-small', 'stt-faster-whisper-medium',
                         'stt-faster-whisper-large')
+# #358 (owner 12-07): large-v3-turbo is a registry row so autosetup can fetch
+# it for the bench; it is never the live pick until the bench and the owner
+# say so.  Its id holds no 'whisper-large-v3': _find_entry_by_name matches by
+# substring and the loader reports large-v3 as 'whisper-large-v3'.
+TURBO = 'stt-faster-whisper-turbo'
 
 
 def _remove(root):
@@ -92,6 +97,39 @@ class TheApprovedSmallIsPicked(_Box):
                                bigger.quality_score * 100 + bigger.priority, bigger.id)
         # The quality scores themselves are unchanged: medium still hears more.
         self.assertGreater(medium.quality_score, small.quality_score)
+
+
+class TurboIsNeverTheLivePick(_Box):
+    """#358: select_best adds 200 for a GPU fit and 50 for a model on disk
+    (model_catalog select_best).  At priority 50 the turbo row on disk scored
+    92 + 50 + 200 + 50 = 392 against small not on disk at 80 + 65 + 200 = 345,
+    and faster_whisper_model_size loads what is on disk: a device that fetched
+    turbo from the model page first would have decoded with it, unbenched."""
+
+    def test_with_every_size_on_disk_it_is_still_small(self):
+        catalog = self._catalog()
+        wt.populate_stt_catalog(catalog)
+        self.assertEqual(self._size_on(catalog, [SMALL, MEDIUM, LARGE, TURBO]), 'small')
+
+    def test_turbo_on_disk_without_small_is_not_picked(self):
+        catalog = self._catalog()
+        wt.populate_stt_catalog(catalog)
+        self.assertNotEqual(self._size_on(catalog, [TURBO]), 'large-v3-turbo')
+
+    def test_turbo_ranks_below_small_even_with_the_on_disk_bonus(self):
+        catalog = self._catalog()
+        wt.populate_stt_catalog(catalog)
+        small, turbo = catalog.get(SMALL), catalog.get(TURBO)
+        self.assertGreater(small.quality_score * 100 + small.priority,
+                           turbo.quality_score * 100 + turbo.priority + 50)
+
+    def test_a_large_v3_load_is_not_booked_as_turbo(self):
+        catalog = self._catalog()
+        wt.populate_stt_catalog(catalog)
+        with mock.patch.object(mo.ModelOrchestrator, '_scan_downloaded', lambda self: None):
+            orch = mo.ModelOrchestrator(catalog=catalog)
+        found = orch._find_entry_by_name('stt', 'whisper-large-v3')
+        self.assertNotEqual(getattr(found, 'id', None), TURBO)
 
 
 class ASavedCatalogGetsTheNewRanking(_Box):

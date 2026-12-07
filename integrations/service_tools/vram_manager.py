@@ -57,6 +57,7 @@ MODE_LADDER: Dict[str, Tuple[str, ...]] = {
     'whisper_base': ('gpu', 'cpu'),
     'whisper_small': ('gpu', 'cpu'),
     'whisper_medium': ('gpu', 'cpu'),
+    'whisper_large_turbo': ('gpu', 'cpu'),
     'whisper_large': ('gpu', 'cpu'),
 }
 #: A live session (a person watching) needs this real-time factor or better: frames made per
@@ -149,7 +150,8 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "whisper_base":         (0.5,  0.2),    # faster-whisper base (CPU-friendly)
     "whisper_small":        (1.0,  0.5),    # faster-whisper small
     "whisper_medium":       (2.0,  1.5),    # faster-whisper medium
-    "whisper_large":        (4.0,  3.0),    # faster-whisper large-v3-turbo
+    "whisper_large_turbo":  (1.5,  1.2),    # faster-whisper large-v3-turbo (809M, 4 decoder layers)
+    "whisper_large":        (4.0,  3.0),    # faster-whisper large-v3 (the full model)
     # TTS engines
     "tts_chatterbox_turbo": (5.6,  3.8),    # English, [laugh]/[chuckle] tags
     "tts_f5":               (2.5,  1.3),    # English+Chinese, voice cloning

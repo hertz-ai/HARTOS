@@ -315,7 +315,7 @@ def _faster_whisper_model_cached(model_size: str) -> bool:
     Pure huggingface_hub -- no ctranslate2 DLLs enter the parent process."""
     try:
         from huggingface_hub import try_to_load_from_cache
-        hit = try_to_load_from_cache(f'Systran/faster-whisper-{model_size}', 'model.bin')
+        hit = try_to_load_from_cache(_faster_whisper_repo(model_size), 'model.bin')
         return isinstance(hit, str)
     except Exception as e:
         logger.debug("_faster_whisper_model_cached(%s): %s", model_size, e)
@@ -337,7 +337,7 @@ def fetch_faster_whisper(model_size: str) -> bool:
     no ctranslate2 DLLs enter the calling process.  Raises what the fetch
     raises; the caller words the failure."""
     from huggingface_hub import snapshot_download
-    snapshot_download(repo_id=f'Systran/faster-whisper-{model_size}')
+    snapshot_download(repo_id=_faster_whisper_repo(model_size))
     return _faster_whisper_model_cached(model_size)
 
 
@@ -1385,6 +1385,13 @@ def populate_stt_catalog(catalog) -> int:
          0.80, 0.85, ['multilingual', 'faster-whisper'], 'lite', 65),
         ('stt-faster-whisper-medium', 'Whisper Medium (faster-whisper)', 1.5, 2.0, 1.50,
          0.87, 0.72, ['multilingual', 'faster-whisper'], 'standard', 50),
+        # large-v3-turbo (2026-12-07, #358): here so the registry can fetch and
+        # bench it, not to decode live.  Priority 0 keeps small the pick in
+        # every state but turbo loaded by hand: turbo on disk scores
+        # 92 + 0 + 200 (GPU fit) + 50 (on disk) = 342, under small not on
+        # disk at 80 + 65 + 200 = 345.  A swap waits on the bench and the owner.
+        ('stt-faster-whisper-turbo',  'Whisper Large v3 Turbo (faster-whisper)', 1.2, 2.0, 1.62,
+         0.92, 0.70, ['multilingual', 'faster-whisper'], 'standard', 0),
         ('stt-faster-whisper-large',  'Whisper Large v3 (faster-whisper)', 3.0, 4.0, 3.10,
          0.94, 0.55, ['multilingual', 'faster-whisper'], 'full', 50),
         # sherpa-onnx (lightweight ONNX, no PyTorch)
@@ -1454,8 +1461,24 @@ _CATALOG_ID_TO_FASTER_WHISPER_SIZE = {
     'stt-faster-whisper-base':   'base',
     'stt-faster-whisper-small':  'small',
     'stt-faster-whisper-medium': 'medium',
+    'stt-faster-whisper-turbo':  'large-v3-turbo',
     'stt-faster-whisper-large':  'large-v3',
 }
+
+#: Sizes whose CTranslate2 weights are not under Systran's name.  Systran never
+#: published large-v3-turbo; faster-whisper's own size map (1.2.1) loads it from
+#: this repo, so the fetch and the on-disk check must look there too.  Kept in
+#: code, not on the catalog row: an admin edit of a row must not move the fetch
+#: away from what WhisperModel(size) loads, and importing faster_whisper for
+#: its map would load ctranslate2 into the parent.
+_FASTER_WHISPER_REPOS = {
+    'large-v3-turbo': 'mobiuslabsgmbh/faster-whisper-large-v3-turbo',
+}
+
+
+def _faster_whisper_repo(model_size: str) -> str:
+    """The Hugging Face repo that holds faster-whisper's weights for a size."""
+    return _FASTER_WHISPER_REPOS.get(model_size, f'Systran/faster-whisper-{model_size}')
 
 
 #: What the page is told while the speech model a request needs is not on

@@ -260,8 +260,8 @@ class TestPopulateTtsCatalog:
 class TestPopulateSttCatalog:
     """Tests for populate_stt_catalog from integrations.service_tools.whisper_tool."""
 
-    # 5 faster-whisper + 6 sherpa-onnx = 11 total
-    EXPECTED_COUNT = 11
+    # 6 faster-whisper + 6 sherpa-onnx = 12 total
+    EXPECTED_COUNT = 12
 
     EXPECTED_IDS = {
         # faster-whisper (primary engine, CTranslate2)
@@ -269,6 +269,7 @@ class TestPopulateSttCatalog:
         'stt-faster-whisper-base',
         'stt-faster-whisper-small',
         'stt-faster-whisper-medium',
+        'stt-faster-whisper-turbo',     # large-v3-turbo, #358 (owner 12-07)
         'stt-faster-whisper-large',
         # sherpa-onnx (lightweight ONNX)
         'stt-sherpa-moonshine-tiny',
@@ -627,7 +628,7 @@ class TestPopulateFromSubsystems:
     """
 
     EXPECTED_LLM_COUNT = 10  # +1: llm-tiel-coder-35b-a3b-mtp (2026-09-22)
-    EXPECTED_STT_COUNT = 11
+    EXPECTED_STT_COUNT = 12  # +1: stt-faster-whisper-turbo (2026-12-07, #358)
     EXPECTED_VLM_COUNT = 5  # +1 for qwen08b caption model
     EXPECTED_EMBODIED_COUNT = 3  # Qwen-RobotSuite foundation models
     EXPECTED_VIDEOGEN_COUNT = 3  # +1: avatarforcing, the live talking avatar
