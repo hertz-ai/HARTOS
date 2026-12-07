@@ -198,7 +198,8 @@ def test_the_stt_worker_leaves_the_booking_to_the_parent(monkeypatch):
     # Live 12-07 (rv_stt): the STT worker built a whole ModelOrchestrator on
     # its first load, about 10.4 s of the cold first word, only to book the
     # model in its own memory, which nothing reads: the parent booked it when
-    # it spawned the worker.  The worker's exit built one again to unbook.
+    # it spawned the worker.  Its exit unbooked through that same orchestrator;
+    # with the load's build gone, an exit would build one, so the drop skips too.
     # gpu_worker calls _load once, inside the worker only, before the first
     # request; after that neither a load nor a drop asks for the orchestrator.
     # The in-process booking stays with the test above, which never calls
