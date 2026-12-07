@@ -33,6 +33,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Annotated, Optional, Dict, List, NamedTuple
 
+from core.cache_loaders import AGENT_DATA_DIR
+
 logger = logging.getLogger('hevolve_outreach')
 
 # ── Configuration ──
@@ -612,10 +614,9 @@ def verify_outgoing_email(to_email: str, subject: str, html: str) -> Optional[Di
 _prospect_lock = threading.Lock()
 
 # ── Local prospect store (file-backed, works without Erxes) ──
-_PROSPECT_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    '..', '..', 'agent_data', 'outreach_prospects.json'
-)
+# In the node's agent-data folder, where its ledgers are, never the code
+# folder: a reinstall replaces that, and on NixOS it is read-only (#386).
+_PROSPECT_FILE = os.path.join(AGENT_DATA_DIR, 'outreach_prospects.json')
 
 
 def _load_prospects() -> Dict:
