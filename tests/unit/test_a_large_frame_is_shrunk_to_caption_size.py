@@ -98,9 +98,10 @@ def _claiming(width, height, pad_to=0):
     return bytes(b[:2]) + comment * (pad_to // len(comment)) + bytes(b[2:])
 
 
-def _png_claiming(width, height):
+def _png_claiming(width, height, colour=2):
     """A PNG whose header (checksum and all) claims ``width`` x ``height``
-    and carries no picture."""
+    and carries no picture; ``colour`` is the header's colour type (2 RGB,
+    6 RGBA)."""
     import struct
     import zlib
 
@@ -108,7 +109,7 @@ def _png_claiming(width, height):
         return (struct.pack('>I', len(data)) + kind + data
                 + struct.pack('>I', zlib.crc32(kind + data)))
     return (b'\x89PNG\r\n\x1a\n'
-            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, colour, 0, 0, 0))
             + chunk(b'IDAT', zlib.compress(b'\x00' * 16)) + chunk(b'IEND', b''))
 
 
@@ -254,3 +255,72 @@ def test_bytes_whose_header_gives_no_size_are_not_decoded(monkeypatch):
         raise AssertionError('decoded bytes whose size was never read')
     monkeypatch.setattr(cv2, 'imdecode', decoded)
     assert shrink_frame(picture) is None
+
+
+# keep_alpha: a stored picture whose transparency is the point ------------------------------
+#
+# Owner 2026-12-07: an avatar cut out of its background keeps its transparency (bg_remove), and
+# one too big for a device-link reply is bounded by this step (Nunba upload_routes
+# _bounded_avatar).  A JPEG turns the clear pixels black, so asked to keep_alpha, a picture with
+# transparency comes back as a PNG that keeps it; everything else is the JPEG it always was.
+
+_PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+
+
+def _cutout(width, height):
+    """An RGBA PNG: a clear border around an opaque, busy person-sized block."""
+    import io
+    from PIL import Image
+    rng = np.random.default_rng(3)
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    block = rng.integers(0, 255, (height // 2, width // 2, 3), dtype=np.uint8)
+    rgba[height // 4: height // 4 + height // 2, width // 4: width // 4 + width // 2, :3] = block
+    rgba[height // 4: height // 4 + height // 2, width // 4: width // 4 + width // 2, 3] = 255
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode='RGBA').save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def test_asked_to_keep_alpha_a_transparent_picture_stays_transparent():
+    import io
+    from PIL import Image
+    small = shrink_frame(_cutout(2000, 1000), max_side=500, keep_alpha=True)
+    assert small[:8] == _PNG_SIGNATURE
+    with Image.open(io.BytesIO(small)) as img:
+        assert img.mode == 'RGBA' and img.size == (500, 250)
+        assert img.getpixel((2, 2))[3] == 0          # the clear border is still clear
+        assert img.getpixel((250, 125))[3] == 255    # the person still opaque
+
+
+def test_a_small_transparent_picture_is_never_enlarged():
+    import io
+    from PIL import Image
+    small = shrink_frame(_cutout(200, 100), max_side=500, keep_alpha=True)
+    with Image.open(io.BytesIO(small)) as img:
+        assert img.size == (200, 100) and img.mode == 'RGBA'
+
+
+def test_not_asked_a_transparent_picture_is_a_jpeg_as_before():
+    small = shrink_frame(_cutout(2000, 1000), max_side=500)
+    assert small[:2] == b'\xff\xd8'
+
+
+def test_keep_alpha_leaves_a_picture_with_no_transparency_a_jpeg():
+    small = shrink_frame(_jpeg(2000, 1000), max_side=500, keep_alpha=True)
+    assert small[:2] == b'\xff\xd8' and _about(_size(small), (500, 250))
+
+
+def test_keep_alpha_still_refuses_a_claim_past_the_decode_limit(monkeypatch):
+    """The claim is held to the cap before the alpha path decodes a pixel.  The header claims
+    RGBA, so the alpha path is the one asked; a decode is recorded, not raised, since that path
+    answers None to any error (review of the 12-07 change, nit 1)."""
+    from PIL import ImageFile
+    decoded = []
+
+    def load(self, *_a, **_k):
+        decoded.append(self.size)
+        raise OSError('decoded a picture whose claim is past the cap')
+    monkeypatch.setattr(ImageFile.ImageFile, 'load', load)
+    side = int(frame_store.MAX_FRAME_PIXELS ** 0.5) + 10
+    assert shrink_frame(_png_claiming(side, side, colour=6), keep_alpha=True) is None
+    assert decoded == []

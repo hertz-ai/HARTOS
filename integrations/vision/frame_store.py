@@ -80,11 +80,19 @@ MAX_FRAME_PIXELS = 8192 * 6144
 
 
 def shrink_frame(frame_bytes: bytes, max_side: int = 640,
-                 quality: int = 70) -> Optional[bytes]:
+                 quality: int = 70, keep_alpha: bool = False) -> Optional[bytes]:
     """``frame_bytes`` re-encoded as a JPEG at most ``max_side`` px on its
     long side, the size the page's own camera sends and the caption model
     reads; None when the bytes are no image.  A frame already that small
     keeps its size (it is never enlarged).
+
+    With ``keep_alpha``, an image that has transparency (an RGBA, LA or PA
+    image, or a palette or grey one with a transparent colour) is re-encoded as
+    a PNG that keeps it, since a JPEG would flatten its clear pixels to black;
+    any other image is a JPEG as before.  For a stored picture whose
+    transparency is the point: an avatar cut out of its background
+    (bg_remove), bounded for one device-link reply (Nunba upload_routes
+    _bounded_avatar).  Camera frames never ask for it.
 
     For a producer whose frames are larger than a frame entry point keeps:
     a phone sends its camera's own JPEGs, and Nunba's /api/vision/frame
@@ -106,10 +114,24 @@ def shrink_frame(frame_bytes: bytes, max_side: int = 640,
     try:
         with Image.open(io.BytesIO(frame_bytes)) as claimed:
             width, height = claimed.size
+            clear = keep_alpha and (claimed.mode in ('RGBA', 'LA', 'PA')
+                                    or 'transparency' in claimed.info)
     except Exception:
         return None
     if width * height > MAX_FRAME_PIXELS:
         return None
+    if clear:
+        try:
+            with Image.open(io.BytesIO(frame_bytes)) as source:
+                img = source.convert('RGBA')
+            img.thumbnail((max_side, max_side), Image.LANCZOS)   # never enlarged
+            out = io.BytesIO()
+            # zlib's default level, not optimize: measured 12-07 on a 12 MP photo-like cut-out,
+            # optimize cost 15-33% more time per encode for files at most 4% smaller.
+            img.save(out, format='PNG')
+            return out.getvalue()
+        except Exception:
+            return None
     try:
         img = cv2.imdecode(np.frombuffer(frame_bytes, np.uint8), cv2.IMREAD_COLOR)
         if img is None:
