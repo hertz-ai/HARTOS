@@ -636,13 +636,15 @@ def test_a_long_bounce_list_is_bounded_and_the_trimmed_view_keeps_the_ab_stats(
 def test_the_seats_token_cut_keeps_the_bounce_counts(channels, store, no_mailer, no_wait,
                                                      monkeypatch, tool):
     """Review of fe99feac3: the create and reuse seats register these tools
-    behind hartos.helper.token_limiter, which keeps only the head of a tool
-    message, and that cut comes before the wire trim.  Counts moved to the
-    tail survived the wire trim and were cut there: the agent could not
-    tell that 20 had bounced."""
+    behind the seats' token limiter (ContextFit.seat_window; built here with
+    no model list, the window a turn with a hosted model keeps), which keeps
+    only the head of a tool message, and
+    that cut comes before the wire trim.  Counts moved to the tail survived
+    the wire trim and were cut there: the agent could not tell that 20 had
+    bounced."""
     from core.constants import (AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                 AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-    from hartos.helper import token_limiter
+    from core.llm_outbound_logger import ContextFit
     _twenty_bounced(store, channels)
     tools = dict(_tools(store, monkeypatch), **_journey_tools(store, monkeypatch))
     out = tools[tool]()
@@ -655,9 +657,9 @@ def test_the_seats_token_cut_keeps_the_bounce_counts(channels, store, no_mailer,
         {'role': 'tool', 'name': 'Assistant', 'tool_call_id': 'call_1',
          'content': out},
     ]
-    limiter = token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
-                            max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-                            min_tokens=0)
+    limiter = ContextFit.seat_window(
+        max_messages=1, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0)[1]
 
     kept = [m for m in limiter.apply_transform(turn) if m.get('role') == 'tool']
 

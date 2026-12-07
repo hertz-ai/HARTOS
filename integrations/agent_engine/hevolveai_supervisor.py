@@ -565,8 +565,10 @@ _ARMOR_INSTALL_SNIPPET = (
     "    _kf = os.environ.get('HEVOLVE_ARMOR_KEY_FILE', '')\n"
     "    if _ad and os.path.isdir(_ad) and _kf and os.path.isfile(_kf):\n"
     "        from hevolvearmor._loader import install_loader\n"
-    "        _raw = open(_kf, 'rb').read().strip()\n"
-    "        _k = _raw if len(_raw) == 32 else bytes.fromhex(_raw.decode('ascii'))\n"
+    # The raw 32-byte key is used whole (build #32's began with 0x0d, which
+    # .strip() dropped, 12-06); only a hex key file is stripped.
+    "        _raw = open(_kf, 'rb').read()\n"
+    "        _k = _raw if len(_raw) == 32 else bytes.fromhex(_raw.strip().decode('ascii'))\n"
     "        install_loader(_ad, _k)\n"
     "except Exception:\n"
     "    pass\n"

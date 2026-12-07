@@ -27,9 +27,9 @@ import integrations.service_tools.model_catalog as mc
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv('HEVOLVE_LLAMA_MTP_N', raising=False)
-    mc._spec_type_cache.clear()
+    mc._server_help_cache.clear()
     yield
-    mc._spec_type_cache.clear()
+    mc._server_help_cache.clear()
 
 
 @pytest.fixture
@@ -59,20 +59,20 @@ _OLD = '--spec-type none,draft-simple,ngram-simple'
 def test_an_mtp_model_on_a_capable_server_gets_mtp(monkeypatch, binary):
     _facts(monkeypatch, architecture='qwen35moe', mtp=True, mtp_layers=1)
     _help(monkeypatch, _NEW)
-    assert mc.mtp_spec_args('tiel-mtp.gguf', binary) == [
+    assert mc.mtp_spec_args('tiel-mtp.gguf', binary, experts_in_ram=False) == [
         '--spec-type', 'draft-mtp', '--spec-draft-n-max', '3']
 
 
 def test_a_plain_model_gets_nothing(monkeypatch, binary):
     _facts(monkeypatch, architecture='qwen35', mtp=False)
     _help(monkeypatch, _NEW)
-    assert mc.mtp_spec_args('qwen-4b.gguf', binary) == []
+    assert mc.mtp_spec_args('qwen-4b.gguf', binary, experts_in_ram=False) == []
 
 
 def test_an_old_server_is_never_handed_a_flag_it_would_die_on(monkeypatch, binary):
     _facts(monkeypatch, architecture='qwen35moe', mtp=True, mtp_layers=1)
     _help(monkeypatch, _OLD)
-    assert mc.mtp_spec_args('tiel-mtp.gguf', binary) == []
+    assert mc.mtp_spec_args('tiel-mtp.gguf', binary, experts_in_ram=False) == []
 
 
 @pytest.mark.parametrize('why', ['no answer', 'missing binary'])
@@ -80,27 +80,27 @@ def test_an_unknown_server_is_treated_as_not_capable(monkeypatch, tmp_path, bina
     _facts(monkeypatch, architecture='qwen35moe', mtp=True, mtp_layers=1)
     _help(monkeypatch, None)
     path = binary if why == 'no answer' else str(tmp_path / 'gone.exe')
-    assert mc.mtp_spec_args('tiel-mtp.gguf', path) == []
+    assert mc.mtp_spec_args('tiel-mtp.gguf', path, experts_in_ram=False) == []
 
 
 def test_an_unreadable_model_gets_nothing(monkeypatch, binary):
     _facts(monkeypatch)                      # read_gguf_facts -> {}
     _help(monkeypatch, _NEW)
-    assert mc.mtp_spec_args('broken.gguf', binary) == []
+    assert mc.mtp_spec_args('broken.gguf', binary, experts_in_ram=False) == []
 
 
 def test_the_override_can_turn_it_off(monkeypatch, binary):
     _facts(monkeypatch, architecture='qwen35moe', mtp=True, mtp_layers=1)
     _help(monkeypatch, _NEW)
     monkeypatch.setenv('HEVOLVE_LLAMA_MTP_N', '0')
-    assert mc.mtp_spec_args('tiel-mtp.gguf', binary) == []
+    assert mc.mtp_spec_args('tiel-mtp.gguf', binary, experts_in_ram=False) == []
 
 
 def test_the_override_sets_the_draft_depth(monkeypatch, binary):
     _facts(monkeypatch, architecture='qwen35moe', mtp=True, mtp_layers=1)
     _help(monkeypatch, _NEW)
     monkeypatch.setenv('HEVOLVE_LLAMA_MTP_N', '2')
-    assert mc.mtp_spec_args('tiel-mtp.gguf', binary)[-1] == '2'
+    assert mc.mtp_spec_args('tiel-mtp.gguf', binary, experts_in_ram=False)[-1] == '2'
 
 
 def test_the_override_cannot_force_mtp_onto_a_plain_model(monkeypatch, binary):
@@ -108,7 +108,7 @@ def test_the_override_cannot_force_mtp_onto_a_plain_model(monkeypatch, binary):
     _facts(monkeypatch, architecture='qwen35', mtp=False)
     _help(monkeypatch, _NEW)
     monkeypatch.setenv('HEVOLVE_LLAMA_MTP_N', '3')
-    assert mc.mtp_spec_args('qwen-4b.gguf', binary) == []
+    assert mc.mtp_spec_args('qwen-4b.gguf', binary, experts_in_ram=False) == []
 
 
 def test_the_binary_is_probed_once(monkeypatch, binary):
@@ -116,7 +116,7 @@ def test_the_binary_is_probed_once(monkeypatch, binary):
     calls = []
     _help(monkeypatch, _NEW, calls)
     for _ in range(3):
-        mc.mtp_spec_args('tiel-mtp.gguf', binary)
+        mc.mtp_spec_args('tiel-mtp.gguf', binary, experts_in_ram=False)
     assert len(calls) == 1 and calls[0][-1] == '--help'
 
 

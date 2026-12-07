@@ -60,8 +60,7 @@ def _verifier_prompt():
             mock.patch.object(cr, 'get_llm_config', return_value={}), \
             mock.patch.object(cr, 'user_tasks', {
                 'system_daemon_74416785': SimpleNamespace(actions=['recall'])}):
-        cr.instantiate_status_verifier_agent('system_daemon_74416785',
-                                             autonomous=True)
+        cr.instantiate_status_verifier_agent('system_daemon_74416785')
     return built['system_message']
 
 

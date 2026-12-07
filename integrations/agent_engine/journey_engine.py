@@ -810,7 +810,9 @@ def register_journey_tools(helper, assistant, user_id: str):
         # 88b6821f2, M1).
         refused = refuse_other_goals_prospect('advance_prospect_stage', prospect)
         if refused is not None:
-            return json.dumps(refused)
+            # Raised with the reply word for word (D2, G2).
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('advance_prospect_stage', refused)
 
         result = engine.advance_prospect(prospect, force_stage=target_stage,
                                          store=data)
@@ -852,7 +854,9 @@ def register_journey_tools(helper, assistant, user_id: str):
         # A goal's turn writes only to its own goal's prospects.
         refused = refuse_other_goals_prospect('send_prospect_message', prospect)
         if refused is not None:
-            return json.dumps(refused)
+            # Raised with the reply word for word (D2, G2).
+            from core.tool_refusal import raise_if_refused
+            raise_if_refused('send_prospect_message', refused)
 
         result = engine.send_via_channel(prospect, message, channel)
         if result.get('pending'):

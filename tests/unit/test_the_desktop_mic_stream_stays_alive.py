@@ -105,7 +105,7 @@ def _serve(socket):
 
 
 def _stand_in(final_text=SAID, interim_text='hel', final_sizes=None):
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         if keep_buffer:
             return (interim_text, 'en')
         if final_sizes is not None:
@@ -119,7 +119,7 @@ def _hearing_model(calls=None):
     holds a voice (any sample at or over 200, so a quiet voice at 300 counts
     and the room at 30 does not), none elsewhere, and how long ago its last
     word ended.  It knows nothing of loudness lines."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         pcm = array.array('h')
         data = buf.getvalue()
         pcm.frombytes(data[:len(data) - (len(data) % 2)])
@@ -369,7 +369,7 @@ class AMicThatStaysOpen(unittest.TestCase):
         read_when_done = []
         socket_box = []
 
-        def _slow(buf, keep_buffer=False, language=None, kind='final'):
+        def _slow(buf, keep_buffer=False, language=None, kind='final', languages=None):
             time.sleep(0.4)
             read_when_done.append(socket_box[0].consumed)
             return ('hel', 'en')
@@ -386,7 +386,7 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_finals_leave_in_the_order_they_were_spoken(self):
         lock, calls = threading.Lock(), []
 
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
                 return ('', 'en')
             with lock:
@@ -403,7 +403,7 @@ class AMicThatStaysOpen(unittest.TestCase):
     def test_a_final_never_lands_before_the_interim_still_decoding(self):
         # rv_4594: a slow interim sent after its final put stale words back
         # on the page under the finished sentence.
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
                 time.sleep(0.4)
                 return ('hel', 'en')

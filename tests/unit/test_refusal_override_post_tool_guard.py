@@ -112,6 +112,11 @@ class TestPostToolGuard(unittest.TestCase):
             {'role': 'user', 'content': words + ' word' * 3000 + ' TAIL'}]}
         per_slot = 900 + 200 + WIRE_TRIM_SAFETY_MARGIN_TOKENS
         pooled = MagicMock(return_value=_resp(_PRE_TOOL_REFUSAL))
+        # The node's own llama-server, the only server W10 cuts a body for
+        # (ContextFit.fit_for_url): the llm port is a wire target by
+        # construction, whatever is listening.
+        from core.port_registry import get_port
+        local_url = 'http://127.0.0.1:%d/v1/chat/completions' % get_port('llm')
         # The window, the server's own count and the elided store are the
         # trim's boundaries; the trim itself is the real one.
         with patch.object(lol, '_get_budget_per_slot', lambda: per_slot), \
@@ -120,8 +125,7 @@ class TestPostToolGuard(unittest.TestCase):
                 patch.object(hie, 'pooled_post', pooled), \
                 patch.dict(os.environ, {'HEVOLVE_LANGCHAIN_REFUSAL_OVERRIDE': '1'}):
             hie._pooled_post_with_refusal_check(
-                'http://127.0.0.1:8080/v1/chat/completions',
-                json=body, app_logger=MagicMock())
+                local_url, json=body, app_logger=MagicMock())
         self.assertEqual(pooled.call_count, 2)
         sent = pooled.call_args_list[0].kwargs['json']['messages']
         # Precondition: the trim put the note first, ahead of the person's turn.

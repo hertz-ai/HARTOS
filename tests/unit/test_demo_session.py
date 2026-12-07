@@ -643,7 +643,10 @@ def test_show_ribbon_is_the_same_ribbon(monkeypatch):
 # ── The tools an agent calls ──────────────────────────────────────────────
 
 def _tools():
+    """The core tools by name, each read as the model reads it: a refusal
+    the tool raises is its text (design d2, tests/unit/tool_reply)."""
     from core.agent_tools import build_core_tool_closures
+    from tests.unit.tool_reply import reply_of
     ctx = {
         'user_id': USER, 'prompt_id': PROMPT, 'agent_data': {},
         'helper_fun': SimpleNamespace(), 'user_prompt': f'{USER}_{PROMPT}',
@@ -651,7 +654,8 @@ def _tools():
         'send_message_to_user1': lambda *a, **k: None,
         'retrieve_json': lambda s: s, 'strip_json_values': lambda d: d,
         'save_conversation_db': lambda *a, **k: None}
-    return {name: fn for name, _d, fn in build_core_tool_closures(ctx)}
+    return {name: (lambda f: lambda *a, **k: reply_of(f, *a, **k))(fn)
+            for name, _d, fn in build_core_tool_closures(ctx)}
 
 
 @pytest.fixture

@@ -24,8 +24,9 @@ may:
   * only inside files_root after symlinks resolve (core.platform_paths
     .is_within: a sibling folder sharing the prefix is not inside).
 
-Every refusal is a core.tool_refusal refusal saying what was wrong and what
-to do; the ones no retry can fix let the step finish without the file.
+Every refusal is a core.tool_refusal.ToolRefused, which the tool raises,
+saying what was wrong and what to do; the ones no retry can fix let the step
+finish without the file.
 """
 import logging
 import os
@@ -45,9 +46,10 @@ _MAX_LISTED = 40
 
 
 class GoalFile(NamedTuple):
-    """What a goal's turn got for a file: its ``text``, or the ``refusal``."""
+    """What a goal's turn got for a file: its ``text``, or the ``refusal``
+    (a core.tool_refusal.ToolRefused the tool raises)."""
     text: Optional[str]
-    refusal: Optional[str]
+    refusal: Optional[Exception]
 
 
 def _goal_record(goal_id):
@@ -69,8 +71,8 @@ def _goal_record(goal_id):
 
 
 def _refuse(tool, problem, fix, retry):
-    from core.tool_refusal import refuse
-    return GoalFile(None, refuse(tool, problem, fix, retry=retry))
+    from core.tool_refusal import ToolRefused
+    return GoalFile(None, ToolRefused(tool, problem, fix, retry=retry))
 
 
 def _finish_without(tool, problem, fix="Carry on with the goal's own text "
@@ -172,10 +174,10 @@ def _turn_goal_folder(tool):
     return root, None
 
 
-def goal_folder_listing(tool) -> Optional[str]:
-    """What ``tool`` answers on this node's own goal turn when it was given
-    no file name and the goal names a folder: a refusal naming the files in
-    it, to be called again with one.  None in any other case (the caller
+def goal_folder_listing(tool) -> Optional[Exception]:
+    """What ``tool`` raises on this node's own goal turn when it was given
+    no file name and the goal names a folder: a refusal (ToolRefused) naming
+    the files in it, to be called again with one.  None in any other case (the caller
     answers as before)."""
     got = _turn_goal_folder(tool)
     if got is None or got[0] is None:

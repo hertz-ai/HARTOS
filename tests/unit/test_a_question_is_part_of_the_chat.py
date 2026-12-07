@@ -131,8 +131,11 @@ def _tool(session_user=CHILD, request_id=TURN, agent=SPEECH):
     ask_person = {t[0]: t[2] for t in build_core_tool_closures(ctx)}['ask_person']
 
     def on_a_background_turn(*args, **kwargs):
+        # What the model reads: a refused ask raises ToolRefused with its
+        # reply word for word (design d2; tests/unit/tool_reply).
+        from tests.unit.tool_reply import reply_of
         with request_id_context(f'daemon_goal-{agent}'):
-            return ask_person(*args, **kwargs)
+            return reply_of(ask_person, *args, **kwargs)
     return on_a_background_turn
 
 

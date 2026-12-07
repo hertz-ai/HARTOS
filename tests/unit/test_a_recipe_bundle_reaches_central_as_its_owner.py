@@ -1397,11 +1397,14 @@ def test_only_the_accounts_own_finished_agents_are_re_sent(resends):
 
 
 def test_a_settled_agent_is_not_re_sent(resends):
+    """Settled, and its central row recorded by that push (#346): nothing to send.  A settled
+    desktop agent with no recorded central row is sent once more, to record it
+    (test_a_phone_that_reads_big_ids_lists_the_desktops_own_agent)."""
     sync_engine, prompts, calls = resends
     _agent(prompts, RHYME, '10202')
     envelope = recipe_sync.build_envelope(str(prompts), RHYME)
     with open(recipe_sync._PUSH_CACHE_FILE, 'w', encoding='utf-8') as f:
-        json.dump({RHYME: {'checksum': 'x', 'settled': True,
+        json.dump({RHYME: {'checksum': 'x', 'settled': True, 'central_id': '353',
                            'source_checksum': envelope['checksum']}}, f)
     assert sync_engine.resend_unsettled_agents(str(prompts), '10202') == []
     assert calls == []

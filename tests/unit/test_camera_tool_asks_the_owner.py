@@ -89,7 +89,10 @@ def _asks(sent):
 
 
 def _call(helper, user_id):
-    with pytest.raises(RuntimeError) as err:
+    """The refusal's text: the tool raises it (core.tool_refusal.ToolRefused)
+    and the executor's one catch hands the model str() of it."""
+    from core.tool_refusal import ToolRefused
+    with pytest.raises(ToolRefused) as err:
         helper.get_user_camera_inp(QUESTION, user_id, 'r-1')
     return str(err.value)
 
@@ -264,8 +267,8 @@ def test_every_no_frame_reply_says_what_to_do(helper, emitted, monkeypatch,
     screen or an allowed camera may change ("later"); a No, or a turn no
     camera here serves, will not ("never").  The 28 calls of 11-07 retried a
     reply that said none of it."""
-    from core.tool_refusal import refusal_has_hint
     from integrations.social import models
+    from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
     from integrations.social.consent_service import ConsentService
     user = OWNER
     if answer == 'allowed':

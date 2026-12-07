@@ -17,8 +17,9 @@ StatusVerifier, Assistant -- and the request was not among them.  09:15-12:35
 that day, 255 of 1,549 ToolMessageHandler inputs opened on a tool result, at
 most 11 of them explained by the handler's own pre-steps.
 
-hartos.helper.history_limiter / token_limiter are autogen's classes with the
-newest message put back; the window is otherwise autogen's own.  Pinned here:
+ContextFit.seat_window's two transforms (core.llm_outbound_logger) are
+autogen's classes with the newest message put back; with no model list (as
+here) the window is otherwise autogen's own.  Pinned here:
   1. the upstream defect, so the correction can go the day autogen fixes it
   2. the correction, on the live verifier shape and through the full chain
   3. equality with autogen whenever autogen keeps the newest
@@ -43,7 +44,22 @@ from autogen.agentchat.contrib.capabilities.transform_messages import TransformM
 from core.constants import (  # noqa: E402
     AUTOGEN_HISTORY_LIMIT, AUTOGEN_MESSAGE_TOKEN_BUDGET,
     AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-from hartos.helper import ToolMessageHandler, history_limiter, token_limiter  # noqa: E402
+from core.llm_outbound_logger import ContextFit  # noqa: E402
+from hartos.helper import ToolMessageHandler  # noqa: E402
+
+
+def history_limiter(max_messages, keep_first_message=False):
+    """The seats' history transform (ContextFit.seat_window), no model list:
+    the configured window."""
+    return ContextFit.seat_window(max_messages, 1, 1,
+                                  keep_first_message=keep_first_message)[0]
+
+
+def token_limiter(max_tokens, max_tokens_per_message, min_tokens=0):
+    """The seats' token transform (ContextFit.seat_window), no model list:
+    the configured window."""
+    return ContextFit.seat_window(1, max_tokens, max_tokens_per_message,
+                                  min_tokens)[1]
 
 _REPO = pathlib.Path(__file__).resolve().parents[2]
 _RECIPE_REQUEST = ('Focus on the current task at hand and create a detailed '
@@ -257,5 +273,5 @@ def test_no_agent_builder_constructs_autogens_limiters_directly():
                         path.relative_to(_REPO).as_posix(), node.lineno))
     assert not offenders, (
         "autogen's limiters drop the newest message when the window opens on "
-        "a tool result; build them with hartos.helper.history_limiter / "
-        "token_limiter instead: %s" % offenders)
+        "a tool result; build them with "
+        "core.llm_outbound_logger.ContextFit.seat_window instead: %s" % offenders)

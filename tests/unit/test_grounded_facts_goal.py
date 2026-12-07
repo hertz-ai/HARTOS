@@ -105,17 +105,22 @@ class TestVerifyFactsTool(unittest.TestCase):
         self.assertEqual(out['rejected_count'], 1)
         self.assertIn('14', out['rejected'][0]['reason'])
 
+    # An error the tool did not expect raises out of it, to the executor's
+    # one catch, which answers it as a failed call (D2: a failed tool call
+    # raises once and is caught once; #370).  No reply comes back, so none
+    # can read as all clear and no fact is grounded.  The executor's answer
+    # is pinned in test_a_marketing_tool_that_raises_is_a_failed_call.py
+    # (test_claims_the_tool_cannot_read_are_one_failed_call).
+
     def test_an_internal_error_does_not_read_as_all_clear(self):
         with patch('integrations.agent_engine.grounded_facts.verify_all',
                    side_effect=RuntimeError('boom')):
-            out = json.loads(self._tool()('[{"claim":"x","source_url":"y"}]'))
-        self.assertFalse(out['success'])
-        self.assertEqual(out['grounded'], [])
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                self._tool()('[{"claim":"x","source_url":"y"}]')
 
     def test_malformed_input_fails_closed(self):
-        out = json.loads(self._tool()('not json'))
-        self.assertFalse(out['success'])
-        self.assertEqual(out['grounded'], [])
+        with self.assertRaises(json.JSONDecodeError):
+            self._tool()('not json')
 
 
 class TestGoalShape(unittest.TestCase):

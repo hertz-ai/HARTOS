@@ -55,12 +55,8 @@ def route():
         'current_app': MagicMock(),
         '_agent_that_executes': lambda group, msg: (None, None),
         'retrieve_json': _retrieve_json,
-        # No recipe entry for the action: the verdict block's autonomy
-        # lookup raises IndexError and falls through, as for a turn whose
-        # message is not a StatusVerifier verdict.
         'user_tasks': {'u1_p1': SimpleNamespace(current_action=1)},
         'individual_recipe': [],
-        'action_is_autonomous': lambda v: bool(v),
         'publish_intermediate_thoughts_to_user': MagicMock(),
         '_reuse_speaker_says_to_user': says,
         're': __import__('re'),

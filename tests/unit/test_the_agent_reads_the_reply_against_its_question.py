@@ -158,7 +158,7 @@ class TestTheAgentsReadingDecides:
         assert run.state['sends'] == [ASK_LINE, RE_ASK]
         assert run.rr.user_tasks[run.key].current_action == 1, reply
         assert _task(run, 1).status != TaskStatus.COMPLETED
-        assert run.L.ledger_user_answered(run.key, 1, 0) is False
+        assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
         answers = (_task(run, 1).context or {}).get(run.L.USER_INPUT_EVIDENCE_KEY) or []
         assert not any(a.get('answer') == STORY for a in answers), answers
         assert run.L.ledger_open_ask(run.key, 1, 0) is not None

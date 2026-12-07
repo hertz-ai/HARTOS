@@ -70,7 +70,7 @@ def _whisper(finals):
     """A stand-in decode: for a final, two words over each run of a voice,
     with their times (Whisper's kept words); for an interim, 'hel' where a
     voice is."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         data = buf.getvalue()
         runs = _runs(data)
         if keep_buffer:

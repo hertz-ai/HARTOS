@@ -89,7 +89,7 @@ def test_the_resumed_goal_turn_takes_the_cards_answer_as_the_steps_reply(goal_tu
     assert handed.call_count == 0, 'the answered question was handed on again'
     assert run.state['sends'] == [ASK_LINE], 'the question was asked again'
     assert run.rr.user_tasks[run.key].current_action == 4
-    assert run.L.ledger_user_answered(run.key, 1, 0) is True
+    assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is True
     assert _task(run, 1).result == 'ba', _task(run, 1).result
     assert run.L.ledger_open_ask(run.key, 1, 0) is None
     seed = next(s for s in run.state['steers'][steers_before:]
@@ -177,7 +177,7 @@ def test_a_card_answer_with_no_receipt_ends_the_step_and_is_not_offered_again(go
     _answer(run)
     run.turn('tick', DAEMON, kind='reply')
     _settle()
-    assert run.L.ledger_user_answered(run.key, 1, 0) is False
+    assert bool(run.L.recorded_answer_requests(run.key, 1, 0)) is False
     assert run.L.ledger_open_ask(run.key, 1, 0) is None, 'the given-up step keeps no ask'
     assert run.L.escalation_answer_for(run.key, 1, 0, DAEMON) is None
     assert len(run.legs['cards']) == 1

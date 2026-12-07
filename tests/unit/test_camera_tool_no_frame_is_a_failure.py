@@ -33,9 +33,12 @@ core.tool_logging.log_tool_execution.  Only the boundaries are replaced: the
 in-process FrameStore lookup, the Redis client, the local VLM POST and the
 vision API POST.
 
+Since design d2 (owner D1/D2, 2026-12-01) the no-frame call raises
+core.tool_refusal.ToolRefused, and the executor's one catch
+(hartos.helper.executor_refusal) answers the model with its text.
+
     python -m pytest tests/unit/test_camera_tool_no_frame_is_a_failure.py -q
 """
-import json
 import logging
 import pickle
 from typing import get_type_hints
@@ -48,9 +51,10 @@ redis = pytest.importorskip('redis')
 flask = pytest.importorskip('flask')
 
 from core.agent_tools import build_core_tool_closures  # noqa: E402
-from core.constants import TOOL_EXECUTION_FAILED_PREFIX, tool_reply_failed  # noqa: E402
+from core.constants import tool_reply_failed  # noqa: E402
 from core.session_cache import TTLCache  # noqa: E402
 from core.tool_logging import log_tool_execution  # noqa: E402
+from core.tool_refusal import ToolRefused  # noqa: E402
 
 # The daemon identity from the log, so the test runs the case that happened.
 DAEMON_USER = 'c23d388c-07a0-4a79-816d-5b95642683c0'
@@ -135,7 +139,7 @@ def test_no_frame_raises_instead_of_answering(helper):
     """THE REGRESSION.  Pre-fix this returned OLD_SENTENCE as the answer."""
     with patch.object(helper, 'redis_client') as rc:
         rc.get.side_effect = _refused()
-        with pytest.raises(RuntimeError) as err:
+        with pytest.raises(ToolRefused) as err:
             helper.get_user_camera_inp(NON_VISUAL_QUESTION, DAEMON_USER, 'r-1')
     text = str(err.value).lower()
     assert 'camera' in text, err.value
@@ -145,24 +149,28 @@ def test_no_frame_raises_instead_of_answering(helper):
 
 
 def test_through_the_tool_wrapper_it_is_a_failed_call(helper, caplog):
-    """What the model and the pipeline actually see: the canonical failure
-    envelope, which tool_reply_failed reads as a failure, and an ERROR line
-    where 732 SUCCESS lines used to be."""
+    """What the model and the pipeline actually see: the wrapper passes the
+    raised refusal on, and the executor's one catch answers it with text
+    tool_reply_failed reads as a failure, with one refused-call record where
+    732 SUCCESS lines used to be."""
     caplog.set_level(logging.INFO, logger='agent_logger')
     _desc, tool = _camera_tool(_ctx(helper))
     with patch.object(helper, 'redis_client') as rc:
         rc.get.side_effect = _refused()
-        reply = _on_the_persons_turn('r-1', tool, NON_VISUAL_QUESTION)
+        with pytest.raises(ToolRefused) as raised:
+            _on_the_persons_turn('r-1', tool, NON_VISUAL_QUESTION)
+    reply = helper.executor_refusal('get_user_camera_inp', {},
+                                    raised=raised.value)
 
     assert reply != OLD_SENTENCE
     assert tool_reply_failed(reply), reply
-    envelope = json.loads(reply[len(TOOL_EXECUTION_FAILED_PREFIX):])
-    assert envelope['tool_function'] == 'get_user_camera_inp'
-    assert 'camera' in envelope['error_message'].lower()
+    assert reply.startswith(
+        'Error: the get_user_camera_inp call could not be done: '), reply
+    assert 'camera' in reply.lower() and 'redis' not in reply.lower(), reply
 
     lines = [r.getMessage() for r in caplog.records]
-    assert any(m.startswith('TOOL EXECUTION ERROR: get_user_camera_inp')
-               for m in lines), lines
+    assert [m for m in lines if m.startswith(
+        '[TOOL-CALL-REFUSED] get_user_camera_inp')], lines
     assert not any(m.startswith('TOOL EXECUTION SUCCESS: get_user_camera_inp')
                    for m in lines), lines
 

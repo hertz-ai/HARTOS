@@ -16,8 +16,10 @@ logger = logging.getLogger('hevolve_security')
 _FERNET_PREFIX = b'gAAAAA'
 
 
-def _get_data_key() -> Optional[Fernet]:
-    """Get Fernet cipher for data-at-rest encryption."""
+def _data_key_text():
+    """The data key as configured, '' when none: the environment, else the
+    secrets store.  The one place it is read (_get_data_key,
+    data_key_fingerprint)."""
     key = os.environ.get('HEVOLVE_DATA_KEY')
     if not key:
         try:
@@ -25,7 +27,12 @@ def _get_data_key() -> Optional[Fernet]:
             key = get_secret('HEVOLVE_DATA_KEY')
         except Exception:
             pass
+    return key or ''
 
+
+def _get_data_key() -> Optional[Fernet]:
+    """Get Fernet cipher for data-at-rest encryption."""
+    key = _data_key_text()
     if not key:
         return None
 
@@ -34,6 +41,21 @@ def _get_data_key() -> Optional[Fernet]:
     except Exception:
         logger.error("Invalid HEVOLVE_DATA_KEY format. Must be a Fernet key.")
         return None
+
+
+def data_key_fingerprint() -> str:
+    """A short one-way digest of the configured data key, '' when none is
+    configured: it changes when the key does, so a writer that remembers
+    what it wrote can tell a file was written under another key
+    (core.llm_outbound_logger._keep_elided).  Not the key, and nothing the
+    key can be recovered from; its callers keep it in memory and never log
+    it."""
+    key = _data_key_text()
+    if not key:
+        return ''
+    import hashlib
+    raw = key.encode() if isinstance(key, str) else bytes(key)
+    return hashlib.sha256(b'hevolve data key fingerprint:' + raw).hexdigest()[:16]
 
 
 def generate_data_key() -> str:

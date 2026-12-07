@@ -56,6 +56,10 @@ if ROOT not in sys.path:
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
+# A refusal is raised (design d2): a tool called here is read as the model
+# reads it, through the executor's one catch.
+from tests.unit.tool_reply import reply_of  # noqa: E402
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint  # noqa: E402
 
 USER = '10202'
 OTHER = '20303'
@@ -421,11 +425,14 @@ class TestTheCameraTool:
     def test_with_no_new_frame_the_tool_refuses_and_asks_no_vision_model(self, tool, monkeypatch):
         _Clock(monkeypatch)
         import requests
+        from core.tool_refusal import ToolRefused
         monkeypatch.setattr(requests, 'post', lambda *a, **k: (_ for _ in ()).throw(
             AssertionError('a vision model was asked with no new frame')))
         monkeypatch.setattr(tool.h, '_no_camera_frame_reason',
-                            lambda inp, user_id: 'no camera frame yet')
-        with pytest.raises(RuntimeError, match='no camera frame yet'):
+                            lambda inp, user_id: ToolRefused(
+                                'get_user_camera_inp', 'no camera frame yet',
+                                'ask again once the camera is on'))
+        with pytest.raises(ToolRefused, match='no camera frame yet'):
             tool.h.get_user_camera_inp('what am I holding?', USER, 'r-1')
 
     def test_a_visual_turns_mark_is_left_to_the_turn(self, tool, reuse, monkeypatch):
@@ -461,10 +468,12 @@ def _entry_functions(monkeypatch):
                  wanted_names | {'WATCHER_TTL_MAX_MINUTES', '_watcher_caption_pattern',
                                  '_WATCHER_COOLDOWN_S', '_evaluate_audio_watchers',
                                  'WATCHERS_MAX_PER_PERSON', '_watchers_read_caption',
-                                 '_watcher_caption_read',
-                                 '_WATCHER_MATCH_FAILURE_SUMMARY_S'}, ns)
+                                 '_watcher_caption_read'}, ns)
     _a_fresh_failure_pace(monkeypatch)
     assert wanted_names <= found
+    # Called as the model reads it: a refusal the tool raises is its text.
+    raw = ns['_handle_visual_watcher_tool']
+    ns['_handle_visual_watcher_tool'] = lambda *a, **k: reply_of(raw, *a, **k)
     ns['_active_watchers'] = {}
     # The model the one matcher by meaning asks (_evaluate_audio_watchers):
     # ``answer`` is what it replies to a prompt, ``asked`` the prompts.
@@ -589,7 +598,8 @@ def chat_tool(tool, svc, monkeypatch):
                 {'get_frame', 'parse_visual_context'}, ns) == {
                     'get_frame', 'parse_visual_context'}
     return types.SimpleNamespace(
-        ask=ns['parse_visual_context'], store=tool.store, svc=svc,
+        ask=lambda inp: reply_of(ns['parse_visual_context'], inp),
+        store=tool.store, svc=svc,
         grabbed=grabbed, asked_models=asked_models, h=tool.h)
 
 
@@ -615,7 +625,6 @@ class TestTheChatCameraTool:
         assert chat_tool.asked_models == [], (
             f'a vision model was shown {_image_the_model_was_shown()}')
         assert chat_tool.grabbed == [], 'the screen was grabbed for a camera question'
-        from core.tool_refusal import refusal_has_hint
         assert refusal_has_hint(reply), reply
         assert 'Visual_Context_Camera' in reply
 
@@ -648,8 +657,8 @@ class TestTheRefusalNamesAPausedCamera:
     def test_an_allowed_camera_with_no_frame_is_not_told_to_open_nunba(self, tool, monkeypatch):
         """Nunba may be open with its camera paused, or held by another app."""
         _owner_answers(monkeypatch, 'OWNER_ALLOWED')
-        reason = tool.h._no_camera_frame_reason('what am I holding?', USER)
-        assert 'paused' in reason and 'asking again' in reason
+        reason = str(tool.h._no_camera_frame_reason('what am I holding?', USER))
+        assert 'paused' in reason and 'asking again' in reason.lower()
         assert 'open Nunba on this computer with a camera connected' not in reason
         assert 'get_user_camera_inp' in reason
 
@@ -998,7 +1007,6 @@ class TestABackgroundTurnRegistersNoWatcher:
         assert _visual_triggers(watchers.vs) == []
         from core.agent_tools import camera_wanted
         assert camera_wanted(USER) is False, "it keeps the person's camera on"
-        from core.tool_refusal import refusal_has_hint
         assert refusal_has_hint(reply), reply
         assert 'Visual_Context_Watcher' in reply and what in reply, reply
 
@@ -1064,7 +1072,6 @@ class TestABackgroundTurnGetsNoCameraFrame:
         assert chat_tool.asked_models == [], 'the frame was sent to the model'
         assert asked == [], "the owner's camera ask was filed for a background turn"
         assert chat_tool.grabbed == []
-        from core.tool_refusal import refusal_has_hint
         assert refusal_has_hint(reply), reply
         assert 'Visual_Context_Camera' in reply and what in reply, reply
 
@@ -1099,12 +1106,12 @@ class TestTheOneRefusalOfAChatCameraTool:
         from core.agent_tools import camera_refusal
         camera_refusal_on_a_background_turn = self._the_refusal()
         _chat_turn(monkeypatch, PEER_TURN)
-        reply = camera_refusal_on_a_background_turn('Visual_Context_Camera')
+        reply = str(camera_refusal_on_a_background_turn('Visual_Context_Camera'))
         assert "another agent's request" in reply
         assert "answers no person's message" not in reply, (
             'the turn was named from the bound id, which the chat path leaves empty')
         # Left out, the bound id is named, as the other camera tools use it.
-        assert "answers no person's message" in camera_refusal('get_user_camera_inp')
+        assert "answers no person's message" in str(camera_refusal('get_user_camera_inp'))
 
 
 # ── A visual watcher is matched by meaning, by the one matcher ──────────
@@ -1344,7 +1351,6 @@ class TestTheChatCameraToolWaitsOnce:
         idle_service.service.start = broken
         reply = idle_service.tool.ask('what am I holding?')
         assert idle_service.did == ['start', 'wait', 'start'], idle_service.did
-        from core.tool_refusal import refusal_has_hint
         assert refusal_has_hint(reply), reply
 
 
@@ -1402,7 +1408,9 @@ def reuse_watcher_tool(monkeypatch):
     import core.safe_hartos_attr as sha
     monkeypatch.setattr(sha, 'safe_hartos_attr', lambda name, default=None: (
         handler if name == '_handle_visual_watcher_tool' else default))
-    return types.SimpleNamespace(call=ns['register_visual_watcher'], reached=reached)
+    return types.SimpleNamespace(
+        call=lambda text: reply_of(ns['register_visual_watcher'], text),
+        reached=reached)
 
 
 class TestReusesWatcherToolAnswersOnlyThePersonsTurn:
@@ -1420,14 +1428,14 @@ class TestReusesWatcherToolAnswersOnlyThePersonsTurn:
         _chat_turn(monkeypatch, thread_id, bound=bound)
         reply = reuse_watcher_tool.call(self.WATCH)
         assert reuse_watcher_tool.reached == [], 'the watcher was registered'
-        from core.tool_refusal import refusal_has_hint
         assert refusal_has_hint(reply), reply
         assert 'register_visual_watcher' in reply and what in reply, reply
 
     def test_it_is_the_refusal_the_sibling_camera_tools_give(self, reuse_watcher_tool, monkeypatch):
         from core.agent_tools import camera_refusal
         _chat_turn(monkeypatch, None, bound='')
-        assert reuse_watcher_tool.call(self.WATCH) == camera_refusal('register_visual_watcher')
+        assert reuse_watcher_tool.call(self.WATCH) == str(
+            camera_refusal('register_visual_watcher'))
 
     def test_the_persons_own_turn_registers_it_under_the_tools_name(
             self, reuse_watcher_tool, monkeypatch):
@@ -1454,7 +1462,6 @@ class TestAPersonsWatchersAreCapped:
             'CONDITION: one too many | ACTION: say no | TTL: 5')
         assert len(watchers.ns['_active_watchers'][USER]) == cap, 'the watcher was registered'
         assert len(_visual_triggers(watchers.vs)) == cap
-        from core.tool_refusal import refusal_has_hint
         assert refusal_has_hint(reply), reply
         assert 'Visual_Context_Watcher' in reply
         assert "'thing 0 appears'" in reply and "'thing 4 appears'" in reply, reply
@@ -1492,6 +1499,7 @@ class TestAFailedMatchIsOnTheLog:
                 if 'watcher eval failed' in r.getMessage() and r.levelno >= logging.WARNING]
 
     def test_the_reason_is_a_warning_once_then_a_summary(self, watchers, monkeypatch, caplog):
+        from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
         pace = _a_fresh_failure_pace(monkeypatch)
 
         def down(**kw):
@@ -1506,11 +1514,14 @@ class TestAFailedMatchIsOnTheLog:
         assert len(logged) == 1, [r.getMessage() for r in logged]
         assert 'ConnectionError: model server refused the connection' in logged[0].getMessage()
         assert 'Visual' in logged[0].getMessage() and '1 watcher' in logged[0].getMessage()
-        pace.now += watchers.ns['_WATCHER_MATCH_FAILURE_SUMMARY_S']
+        pace.now += REPEATED_FAILURE_SUMMARY_S
         _caption(watchers, USER, 'a man holds another mug')
         logged = self._warnings(caplog)
         assert len(logged) == 2 and 'failed 4 more times' in logged[1].getMessage(), (
             [r.getMessage() for r in logged])
+        # The first line carries its traceback (owner 2026-07-15), the
+        # summary does not.
+        assert [r.exc_info is not None for r in logged] == [True, False]
 
     def test_after_a_match_that_worked_the_next_failure_is_logged_again(
             self, watchers, monkeypatch, caplog):
@@ -1546,6 +1557,7 @@ class TestAFailingAskIsSummarised:
             self, svc, monkeypatch, caplog):
         import core.agent_tools as tools
         import integrations.vision.vision_service as vsmod
+        from core.failure_log_pace import REPEATED_FAILURE_SUMMARY_S
         pace = _a_fresh_failure_pace(monkeypatch)
         assert pace is not None, 'no pace for a failure that repeats'
 
@@ -1557,7 +1569,7 @@ class TestAFailingAskIsSummarised:
         caplog.set_level(logging.WARNING, logger=vsmod.logger.name)
 
         def five_minutes_pass():
-            pace.now += vsmod.CAMERA_ASK_FAILURE_SUMMARY_S
+            pace.now += REPEATED_FAILURE_SUMMARY_S
 
         page = _Page([USER, 'video_start'] + [_jpeg() for _ in range(7)],
                      between={8: five_minutes_pass})
@@ -1603,3 +1615,31 @@ class TestTheFailureLogPace:
         failure_cleared('other')
         import core.failure_log_pace as mod
         assert mod._failing == {}, 'a key that works again is kept'
+
+    def test_the_one_logger_writes_the_first_in_full_then_a_count_until_it_works(
+            self, monkeypatch, caplog):
+        """log_repeated_failure: the lines vision, the watcher matcher and
+        the LiveKit peer-video hand-off write for a step that keeps failing."""
+        pace = _a_fresh_failure_pace(monkeypatch)
+        assert pace is not None, 'no pace for a failure that repeats'
+        from core.failure_log_pace import (
+            REPEATED_FAILURE_SUMMARY_S, failure_cleared, log_repeated_failure)
+        log = logging.getLogger('a step that repeats')
+        caplog.set_level(logging.WARNING, logger=log.name)
+
+        def fail(times, error):
+            for _ in range(times):
+                log_repeated_failure(log, ('step',), error, 'The step failed',
+                                     'it is skipped')
+
+        fail(3, RuntimeError('the first'))
+        pace.now += REPEATED_FAILURE_SUMMARY_S
+        fail(1, TimeoutError('the last'))
+        failure_cleared(('step',))
+        fail(1, OSError('after it worked'))
+        assert [(r.getMessage(), r.exc_info is not None) for r in caplog.records] == [
+            ('The step failed (RuntimeError: the first); it is skipped', True),
+            ('The step failed 3 more times, last with TimeoutError: the last; '
+             'it is skipped', False),
+            ('The step failed (OSError: after it worked); it is skipped', True),
+        ]

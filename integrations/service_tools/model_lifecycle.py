@@ -2184,8 +2184,8 @@ class ModelLifecycleManager:
             logger.error("llama-server binary not found")
             return False
 
-        # Find model + mmproj from catalog
-        model_path, mmproj_path = self._find_model_files()
+        # Find the model and its companion files (projector, engram)
+        model_path, mmproj_path, engram_path = self._find_model_files()
         if not model_path:
             logger.error("No GGUF model file found")
             return False
@@ -2245,6 +2245,15 @@ class ModelLifecycleManager:
         ]
         if mmproj_path:
             cmd.extend(['--mmproj', mmproj_path])
+        # The engram n-gram table, found beside the model the way the
+        # projector is (_find_model_files) and passed the one way every spawn
+        # passes it.
+        try:
+            from integrations.service_tools.model_catalog import engram_args
+            cmd.extend(engram_args(engram_path, server_bin))
+        except Exception as e:
+            logger.info("Engram probe skipped on restart (%s); launching "
+                        "without it", e)
 
         # The THIRD spawn path, and it has to place a mixture of experts the
         # same way the other two do. The catalog admits a 35B on an 8 GB card
@@ -2252,24 +2261,29 @@ class ModelLifecycleManager:
         # the flag would try to put all 21 GiB on the card, so the model
         # would survive selection and die on the recovery that was meant to
         # save it. Asked of the shared helper, never decided here.
+        placement: List[str] = []
         if gpu_layers:
             try:
                 from integrations.service_tools.model_catalog import (
                     moe_offload_args)
                 from integrations.service_tools.vram_manager import (
                     vram_manager)
-                cmd.extend(moe_offload_args(
-                    model_path, float(vram_manager.get_free_vram())))
+                placement = moe_offload_args(
+                    model_path, float(vram_manager.get_free_vram()))
+                cmd.extend(placement)
             except Exception as e:
                 logger.info("MoE placement probe skipped on restart (%s); "
                             "launching with unchanged flags", e)
 
         # Multi-token prediction: on when the model carries an MTP head and
-        # the binary accepts the flag.  The same call every spawn makes, so
-        # a restart never silently drops what the first launch had.
+        # the binary accepts the flag, off while the placement above put its
+        # experts in system RAM.  The same call every spawn makes, so a
+        # restart never silently drops what the first launch had.
         try:
-            from integrations.service_tools.model_catalog import mtp_spec_args
-            cmd.extend(mtp_spec_args(model_path, server_bin))
+            from integrations.service_tools.model_catalog import (
+                experts_in_ram, mtp_spec_args)
+            cmd.extend(mtp_spec_args(model_path, server_bin,
+                                     experts_in_ram=experts_in_ram(placement)))
         except Exception as e:
             logger.info("MTP probe skipped on restart (%s); launching "
                         "without it", e)
@@ -2324,11 +2338,20 @@ class ModelLifecycleManager:
         return None
 
     @staticmethod
-    def _find_model_files() -> Tuple[Optional[str], Optional[str]]:
-        """Find GGUF model + mmproj from known locations.
+    def _find_model_files() -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Find a GGUF model, a projector and an engram from known locations.
 
         Searches ~/.nunba/models/ and ~/.trueflow/models/ for the largest
         Qwen GGUF file (prefers 4B over 0.8B for the main LLM port).
+
+        Companion files are found by their name prefix and are never taken
+        for the model: 'mmproj' (a vision projector) and 'engram' (an engram
+        n-gram table, the second shard of a model like Qwen4-35B-A3B, which
+        Nunba stores as engram-<model>.gguf).  Each is the first one found,
+        not matched to the model chosen -- the projector has always been
+        found that way here.
+
+        Returns (model, mmproj, engram); each None when not found.
         """
         home = str(Path.home())
         model_dirs = [
@@ -2337,7 +2360,7 @@ class ModelLifecycleManager:
         ]
         best_model = None
         best_size = 0
-        mmproj = None
+        mmproj = engram = None
 
         for d in model_dirs:
             if not os.path.isdir(d):
@@ -2348,13 +2371,15 @@ class ModelLifecycleManager:
                     continue
                 if f.startswith('mmproj') and f.endswith('.gguf') and not mmproj:
                     mmproj = fp
+                elif f.startswith('engram') and f.endswith('.gguf'):
+                    engram = engram or fp
                 elif f.endswith('.gguf') and not f.startswith('mmproj'):
                     size = os.path.getsize(fp)
                     if size > best_size:
                         best_size = size
                         best_model = fp
 
-        return best_model, mmproj
+        return best_model, mmproj, engram
 
     def _restart_rtm_tool(self, tool_name: str, mode: str) -> bool:
         """Restart a RuntimeToolManager-managed tool."""
