@@ -220,10 +220,17 @@ def test_a_task_the_expert_is_not_offered_for_is_never_claimed(expert,
     assert w._idle_reason == HELD_WORDS, w._idle_reason
 
 
-def test_with_the_free_model_answering_the_task_runs_on_it(expert):
+def test_with_the_free_model_answering_the_task_runs_on_it(no_expert):
     """Breaker CLOSED: unchanged.  No model_config, so on native HARTOS the
     in-process route is skipped and the HTTP fallback carries the task, as
-    before."""
+    before.
+
+    No expert is configured here (no_expert, re-pointed 2026-12-06): since
+    985c27dfc (c) the worker takes an earning goal's turn the way
+    dispatch_goal does, so with an expert configured the task runs on the
+    expert even while the free model answers; that is pinned by
+    test_a_hive_goal_finishes_on_central.py::
+    test_the_worker_runs_an_earning_goals_hive_turn_on_the_expert."""
     http = MagicMock(return_value=types.SimpleNamespace(
         status_code=200, json=lambda: {'response': REPLY}))
     coord, seen, _w = _worker_tick(Goal(gid=HIVE_GOAL), {'usd': 0.0}, http)

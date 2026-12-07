@@ -13,9 +13,13 @@ so each reply logged [TOOL-REFUSAL-NO-HINT]; it told the agent that IT had
 used the computer; and after the pause the agent restarted the step from its
 first sentence ("Open a default web browser ...") and opened rss.com again.
 
-The reply must keep TOOL_FAILURE_RESULTS first (the fabrication gate reads
-it), and add the core.tool_refusal sentence.  Both legs' REAL tools run;
-only the owner-consent check and the VLM are replaced.
+The tool raises core.tool_refusal.ToolRefused (design d2, owner D1/D2
+2026-12-01): the reply the model reads (reply_of, the executor's one catch)
+opens "Error:", which the fabrication gate reads as failed, and says what
+stopped the run, the steps it did, and what to do.  It replaces the reply
+CREATE and REUSE built (TOOL_FAILURE_RESULTS + summary + refusal + steps).
+Both legs' REAL tools run; only the owner-consent check and the VLM are
+replaced.
 
     python -m pytest tests/unit/test_a_paused_computer_use_reply_says_what_to_do.py -q -p no:cacheprovider
 """
@@ -28,6 +32,8 @@ from tests.unit.test_a_list_shaped_recipe_step_reaches_the_loop import (  # noqa
 from tests.unit.test_create_loop_end_to_end import create_env  # noqa: F401
 from tests.unit.test_create_vlm_learning_files_its_action import (  # noqa: F401
     computer)
+
+from tests.unit.tool_reply import reply_of  # noqa: E402
 
 TOOL = 'execute_windows_or_android_command'
 DONE_STEP = 'opened the news page in the browser'
@@ -49,17 +55,15 @@ def _incomplete(reason):
 
 
 def _assert_hinted(reply):
-    from core.constants import TOOL_FAILURE_RESULTS, tool_reply_failed
-    from core.tool_logging import note_unhinted_refusal
-    from core.tool_refusal import refusal_has_hint
+    """The tool's own refusal: what was wrong, what to do, and whether
+    calling again can help (every retry sentence names the tool)."""
+    from core.constants import tool_reply_failed
+    from core.tool_refusal import REFUSAL_MARK
     assert isinstance(reply, str), reply
-    assert reply.startswith(TOOL_FAILURE_RESULTS[0]), (
-        'the fabrication gate keys on TOOL_FAILURE_RESULTS: append, never '
-        'substitute\n' + reply)
+    assert reply.startswith('Error: the %s%s' % (TOOL, REFUSAL_MARK)), reply
     assert tool_reply_failed(reply), reply
-    assert refusal_has_hint(reply), (
+    assert '%s again' % TOOL in reply, (
         'the reply says nothing the model can act on:\n' + reply)
-    assert note_unhinted_refusal(TOOL, reply) is False
 
 
 @pytest.mark.parametrize('reason', ['user_active', 'max_iterations',
@@ -68,7 +72,7 @@ def test_reuse_says_what_to_do_for_every_unfinished_run(
         reuse_sent, monkeypatch, reason):
     run, sent = reuse_sent
     monkeypatch.setattr(list_steps, '_done', lambda: _incomplete(reason))
-    reply = run('Check the weather on the desktop widget', action=3)
+    reply = reply_of(run, 'Check the weather on the desktop widget', action=3)
     assert sent, 'the VLM was never called'
     _assert_hinted(reply)
 
@@ -77,7 +81,7 @@ def test_a_paused_reply_speaks_of_the_owner_and_keeps_the_steps_done(
         reuse_sent, monkeypatch):
     run, _sent = reuse_sent
     monkeypatch.setattr(list_steps, '_done', lambda: _incomplete('user_active'))
-    reply = run('Check the weather on the desktop widget', action=3)
+    reply = reply_of(run, 'Check the weather on the desktop widget', action=3)
     assert 'you resumed' not in reply, (
         'the reply tells the agent that it was the one using the computer')
     assert 'owner' in reply
@@ -91,7 +95,7 @@ def test_create_says_what_to_do_for_a_paused_run(computer, monkeypatch):
     _env, run, sent = computer
     monkeypatch.setattr(create_twin, '_vlm_run',
                         lambda *c: _incomplete('user_active'))
-    reply = run('Open Notepad', 'open notepad', action=2)
+    reply = reply_of(run, 'Open Notepad', 'open notepad', action=2)
     assert sent, 'the VLM was never called'
     _assert_hinted(reply)
     assert 'you resumed' not in reply
@@ -133,7 +137,7 @@ def test_a_step_cut_off_by_the_owner_is_not_called_done(
     run, _sent = reuse_sent
     _block, response = _cut_off_by_the_owner()
     monkeypatch.setattr(list_steps, '_done', lambda: response)
-    reply = run('Check the weather on the desktop widget', action=3)
+    reply = reply_of(run, 'Check the weather on the desktop widget', action=3)
     assert 'you resumed' not in reply
     assert 'those that did not fail are done' in reply, reply
 
@@ -145,14 +149,16 @@ def test_stopped_is_said_of_the_owner():
 
 
 def test_a_finished_run_carries_no_refusal_and_any_other_one_does():
-    from core.tool_refusal import refusal_has_hint
+    from core.tool_refusal import REFUSAL_MARK, ToolRefused
     from integrations.vlm import response_view
     assert response_view.failure_refusal(
         {'status': 'success', 'exit_reason': 'done',
-         'extracted_responses': []}) == ''
-    for odd in (None, {}, {'status': 'incomplete',
-                           'exit_reason': 'never-heard-of'}):
-        assert refusal_has_hint(response_view.failure_refusal(odd)), odd
+         'extracted_responses': []}) is None
+    for odd in (None, {}, 'not a dict', {'status': 'incomplete',
+                                         'exit_reason': 'never-heard-of'}):
+        refused = response_view.failure_refusal(odd)
+        assert isinstance(refused, ToolRefused), odd
+        assert REFUSAL_MARK in str(refused) and '%s again' % TOOL in str(refused)
 
 
 # --- review of cc3897fc8 (rv_cc38): typing cut off partway, the pause worded
@@ -454,33 +460,8 @@ def test_direct_chat_keeps_its_other_endings(monkeypatch):
         'it manually?')
 
 
-# The layout CREATE and REUSE each built by hand before failure_reply, kept
-# here word for word: the one builder must return the same bytes.
-
-def _by_hand_create(failure, why, hint, observed, vlm_context):
-    return (f"{failure}\n"
-            f"{why or vlm_context or 'Computer action refused'}"
-            + (f"\n{hint}" if hint else '')
-            + (f"\nWhat it did before stopping:\n{observed}"
-               if observed else ''))
-
-
-def _by_hand_reuse(failure, why, hint, observed):
-    if why or observed or hint:
-        return '%s\n%s%s%s' % (
-            failure,
-            why,
-            ('\n' + hint) if hint else '',
-            ('\nWhat it did before stopping:\n' + observed)
-            if observed else '')
-    return failure
-
-
-def _parts(response):
-    from integrations.vlm import response_view as rv
-    return (rv.outcome_summary(response), rv.failure_refusal(response),
-            rv.observation_text(response))
-
+# --- the one refusal both legs raise (response_view.failure_refusal; it
+# --- folded failure_reply, which folded the layout each leg built by hand) --
 
 def _responses():
     out = [_incomplete(reason) for reason in (
@@ -493,111 +474,187 @@ def _responses():
         {'status': 'incomplete', 'exit_reason': 'destructive_operation',
          'extracted_responses': []},
         {'status': 'incomplete'}, {}, None, 'not a dict',
-        {'status': 'success', 'exit_reason': 'done',
-         'extracted_responses': []},
         {'message': 'Failed to capture screenshot', 'status': 'error'}]
     return out
 
 
-def test_the_one_reply_builder_returns_what_both_legs_built_by_hand():
-    from core.constants import TOOL_FAILURE_RESULTS
+def test_the_one_refusal_says_how_it_ended_the_steps_and_what_to_do():
+    """The parts each leg's reply carried, now in one refusal: how the run
+    ended (outcome_summary), the steps under the heading, and the fix."""
+    from core.constants import tool_reply_failed
     from integrations.vlm import response_view as rv
     for response in _responses():
-        why, hint, observed = _parts(response)
-        for failure in TOOL_FAILURE_RESULTS[:2]:
-            assert rv.failure_reply(failure, response) == _by_hand_reuse(
-                failure, why, hint, observed), response
-            for context in ('', 'windows Agent did:\n- a step'):
-                assert rv.failure_reply(
-                    failure, response,
-                    fallback=context or 'Computer action refused',
-                ) == _by_hand_create(failure, why, hint, observed,
-                                     context), response
+        said = str(rv.failure_refusal(response))
+        _assert_hinted(said)
+        assert tool_reply_failed(said), response
+        why = rv.outcome_summary(response)
+        if why:
+            assert why in said, (response, said)
+        observed = rv.observation_text(response)
+        if observed:
+            assert '\n%s:\n%s' % (rv.STEPS_HEADING, observed) in said, said
+        else:
+            assert rv.STEPS_HEADING + ':' not in said, said
+        # No refusal of this tool asks anyone to try again (owner D2).
+        assert 'try again' not in said.replace(
+            'never ask them to send it again or try again', ''), said
 
 
-@pytest.mark.parametrize('why', ['', 'Paused after 2 step(s).'])
-@pytest.mark.parametrize('hint', ['', 'Not run: do this instead.'])
-@pytest.mark.parametrize('observed', ['', '- a\n- b'])
-def test_the_builder_keeps_every_part_combination_of_both_legs(
-        monkeypatch, why, hint, observed):
-    """outcome_summary is '' only for a response it cannot read, so the
-    parts are set here to reach each branch the two copies had."""
+@pytest.mark.parametrize('reason, retry', [
+    ('user_active', 'later'), ('stopped', 'never'),
+    ('consent_required', 'never'), ('destructive_operation', 'never'),
+    ('timeout', 'after_fix'), ('max_iterations', 'after_fix')])
+def test_the_ending_decides_whether_calling_again_can_help(reason, retry):
     from integrations.vlm import response_view as rv
-    monkeypatch.setattr(rv, 'outcome_summary', lambda _r: why)
-    monkeypatch.setattr(rv, 'failure_refusal', lambda _r: hint)
-    monkeypatch.setattr(rv, 'observation_text', lambda _r: observed)
-    assert rv.failure_reply('FAILED', {}) == _by_hand_reuse(
-        'FAILED', why, hint, observed)
-    for context in ('', 'context'):
-        assert rv.failure_reply(
-            'FAILED', {}, fallback=context or 'Computer action refused',
-        ) == _by_hand_create('FAILED', why, hint, observed, context)
+    assert rv.failure_refusal(_incomplete(reason)).retry == retry
 
 
-def test_the_builder_never_raises_and_keeps_the_failure_line(monkeypatch):
+def test_the_builder_never_raises_and_keeps_the_problem(monkeypatch):
+    from core.tool_refusal import ToolRefused
     from integrations.vlm import response_view as rv
 
     def _boom(_response):
         raise RuntimeError('reader broke')
     monkeypatch.setattr(rv, 'observation_text', _boom)
-    assert rv.failure_reply('FAILED', _incomplete('timeout')) == 'FAILED'
-    assert rv.failure_reply('FAILED', _incomplete('timeout'),
-                            fallback='context') == 'FAILED'
+    refused = rv.failure_refusal(_incomplete('timeout'))
+    assert isinstance(refused, ToolRefused)
+    assert 'the computer-use run did not finish' in str(refused), str(refused)
+
+
+def test_a_screen_that_could_not_be_captured_says_the_app_is_not_running():
+    """What TOOL_FAILURE_RESULTS[1] told REUSE's model, without its
+    "Open the companion app & try again"."""
+    from integrations.vlm import response_view as rv
+    refused = rv.failure_refusal(
+        dict(_incomplete('action_error'), message='Failed to capture screenshot'))
+    said = str(refused)
+    assert 'companion app is not running' in said, said
+    assert 'open the companion app' in said and refused.retry == 'later'
+    assert DONE_STEP in said, said
+
+
+@pytest.mark.parametrize('reason, refusal', [
+    ('destructive_operation', 'destructive_computer_operation: power, reset, '
+                              'erase, or format requests require a human to '
+                              'act directly'),
+    ('consent_required', 'Not run: the owner has not allowed agents to '
+                         'control this computer. They have been asked; this '
+                         'can run once they allow it.')])
+def test_a_run_refused_before_it_started_says_safetys_own_sentence(
+        reason, refusal):
+    from integrations.vlm import response_view as rv
+    said = str(rv.refused_before_start(reason, refusal))
+    _assert_hinted(said)
+    assert refusal.rstrip('.') in said, said
+    assert rv.STEPS_HEADING not in said
+    assert 'do not take the computer again unless the person asks' in said.lower()
 
 
 @pytest.mark.parametrize('reason', ['user_active', 'timeout', 'stopped'])
-def test_reuse_returns_the_builders_reply_byte_for_byte(
+def test_reuse_raises_the_builders_refusal_byte_for_byte(
         reuse_sent, monkeypatch, reason):
-    from core.constants import TOOL_FAILURE_RESULTS
+    from core.tool_refusal import ToolRefused
+    from integrations.vlm import response_view as rv
     run, _sent = reuse_sent
     response = _incomplete(reason)
     monkeypatch.setattr(list_steps, '_done', lambda: response)
-    reply = run('Check the weather on the desktop widget', action=3)
-    assert reply == _by_hand_reuse(TOOL_FAILURE_RESULTS[0], *_parts(response))
-    assert '\nWhat it did before stopping:\n- shell - ' in reply
+    with pytest.raises(ToolRefused) as raised:
+        run('Check the weather on the desktop widget', action=3)
+    assert str(raised.value) == str(rv.failure_refusal(response))
+    assert '\nWhat it did before stopping:\n- shell - ' in str(raised.value)
 
 
-def test_reuse_keeps_the_screenshot_failure_line(reuse_sent, monkeypatch):
-    from core.constants import TOOL_FAILURE_RESULTS
+def test_reuse_says_the_screenshot_failure(reuse_sent, monkeypatch):
+    from integrations.vlm import response_view as rv
     run, _sent = reuse_sent
     response = dict(_incomplete('action_error'),
                     message='Failed to capture screenshot')
     monkeypatch.setattr(list_steps, '_done', lambda: response)
-    reply = run('Check the weather on the desktop widget', action=3)
-    assert reply == _by_hand_reuse(TOOL_FAILURE_RESULTS[1], *_parts(response))
-    assert reply.startswith(TOOL_FAILURE_RESULTS[1])
+    reply = reply_of(run, 'Check the weather on the desktop widget', action=3)
+    assert reply == str(rv.failure_refusal(response))
+    assert 'companion app is not running' in reply
 
 
 @pytest.mark.parametrize('reason', ['user_active', 'timeout', 'stopped'])
-def test_create_returns_the_builders_reply_byte_for_byte(
+def test_create_raises_the_builders_refusal_byte_for_byte(
         computer, monkeypatch, reason):
-    from core.constants import TOOL_FAILURE_RESULTS
+    from core.tool_refusal import ToolRefused
+    from integrations.vlm import response_view as rv
     _env, run, _sent = computer
     response = _incomplete(reason)
     monkeypatch.setattr(create_twin, '_vlm_run', lambda *c: response)
-    reply = run('Open Notepad', 'open notepad', action=2)
-    assert reply == _by_hand_create(TOOL_FAILURE_RESULTS[0], *_parts(response),
-                                    vlm_context='')
-    assert '\nWhat it did before stopping:\n- shell - ' in reply
+    with pytest.raises(ToolRefused) as raised:
+        run('Open Notepad', 'open notepad', action=2)
+    assert str(raised.value) == str(rv.failure_refusal(response))
+    assert '\nWhat it did before stopping:\n- shell - ' in str(raised.value)
 
 
-def test_create_keeps_its_own_text_when_the_run_has_no_summary(
-        computer, monkeypatch):
-    """CREATE's second line falls back to what its agent did, then to
-    'Computer action refused'; REUSE's has no fallback."""
-    from core.constants import TOOL_FAILURE_RESULTS
+def test_create_with_no_summary_still_lists_the_steps(computer, monkeypatch):
+    """CREATE's own fallback line ('Computer action refused', or what its
+    agent did) stood in for a missing summary; the refusal's plain problem
+    sentence does now, and the steps are listed as before."""
     from integrations.vlm import response_view as rv
     _env, run, _sent = computer
     response = _incomplete('timeout')
     monkeypatch.setattr(create_twin, '_vlm_run', lambda *c: response)
     monkeypatch.setattr(rv, 'outcome_summary', lambda _r: '')
-    lines = run('Open Notepad', 'open notepad', action=2).split('\n')
-    assert lines[0] == TOOL_FAILURE_RESULTS[0]
-    assert lines[1].endswith(' Agent did:') and DONE_STEP in lines[2], lines
-    response = dict(_incomplete('timeout'), extracted_responses=[])
-    monkeypatch.setattr(rv, 'failure_refusal', lambda _r: '')
-    assert run('Open Notepad', 'open notepad', action=2) == (
-        TOOL_FAILURE_RESULTS[0] + '\nComputer action refused')
+    reply = reply_of(run, 'Open Notepad', 'open notepad', action=2)
+    assert 'the computer-use run did not finish' in reply, reply
+    assert DONE_STEP in reply, reply
+
+
+# --- review rv_c33e F2: an error the tool did not expect is the executor's
+# --- (hartos.helper.executor_refusal: masked, one record), not a reply -----
+
+def _vlm_breaks(message):
+    raise RuntimeError('the VLM socket closed')
+
+
+def test_reuse_raises_an_error_it_did_not_expect_and_frees_the_tool(
+        reuse_sent, monkeypatch):
+    """Its catch-all answered {"error": e}, a dict the fabrication gate read
+    as the action done.  The error raises; the tool is free for the next
+    call (its finally)."""
+    run, _sent = reuse_sent
+    finished = list_steps._done
+    monkeypatch.setattr(list_steps, '_done', lambda: _vlm_breaks(None))
+    with pytest.raises(RuntimeError, match='the VLM socket closed'):
+        run('Check the weather on the desktop widget', action=3)
+    monkeypatch.setattr(list_steps, '_done', finished)
+    assert 'already being executed' not in str(
+        run('Check the weather on the desktop widget', action=3))
+
+
+def test_create_raises_an_error_it_did_not_expect(computer, monkeypatch):
+    """Its catch-all answered a hand-written "SYSTEM ERROR ... Please try
+    again" text, which no reader took as a failed call."""
+    import integrations.vlm.vlm_adapter as adapter
+    _env, run, _sent = computer
+    monkeypatch.setattr(adapter, 'execute_vlm_instruction', _vlm_breaks)
+    with pytest.raises(RuntimeError, match='the VLM socket closed'):
+        run('Open Notepad', 'open notepad', action=2)
+
+
+def test_create_says_a_screen_it_could_not_capture_as_the_one_refusal_does(
+        computer, monkeypatch):
+    """Its catch-all answered "COMPANION APP REQUIRED ... Try the command
+    again"; the refusal response_view.failure_refusal gives for a screen it
+    could not capture is raised instead, as REUSE's is."""
+    from core.tool_refusal import ToolRefused
+    from integrations.vlm import response_view as rv
+    import integrations.vlm.vlm_adapter as adapter
+    _env, run, _sent = computer
+    said = 'Failed to capture screenshot: no display'
+
+    def _no_screen(message):
+        raise RuntimeError(said)
+    monkeypatch.setattr(adapter, 'execute_vlm_instruction', _no_screen)
+    with pytest.raises(ToolRefused) as raised:
+        run('Open Notepad', 'open notepad', action=2)
+    assert str(raised.value) == str(rv.failure_refusal({'message': said}))
+    assert 'companion app is not running' in str(raised.value)
+    assert 'try again' not in str(raised.value).replace(
+        'never ask them to send it again or try again', '')
 
 
 def test_source_guard_the_heading_is_written_once():
@@ -612,8 +669,8 @@ def test_source_guard_the_heading_is_written_once():
             count += source.read().count('What it did before stopping')
     assert count == 1, count
     for reason in ('user_active', 'timeout'):
-        assert '"%s"' % rv.STEPS_HEADING in rv.failure_refusal(
-            _incomplete(reason))
+        assert '"%s"' % rv.STEPS_HEADING in str(rv.failure_refusal(
+            _incomplete(reason)))
 
 
 # --- review of 5c93a9cfc: a filled-in credential is never quoted or counted,

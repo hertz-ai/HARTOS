@@ -44,7 +44,8 @@ but the flag was set regardless, because nothing checked whether the transition
 took.  The sticky flag then drives the OUTER-loop gate, which asks the user
 about a finished step forever.
 
-THE PREDICATE, deliberately NARROW: block iff the verdict says 'no' AND the
+THE PREDICATE, deliberately NARROW: block iff the step's ask to its person
+is still open (owner 2026-12-04; until then the verdict's 'no') AND the
 action is not TERMINAL.  The tempting stronger form — require the state to read
 back as PENDING — would also stop blocking for ASSIGNED and IN_PROGRESS, and
 nothing measured says those are broken; ASSIGNED->PENDING is refused by the
@@ -79,6 +80,12 @@ class UserInputGateTerminal(unittest.TestCase):
 
     def setUp(self):
         clear_action_states(_UP)
+        # The step's ask to its person is open (lifecycle_hooks.step_open_ask,
+        # which the gate reads through create_recipe's import).
+        asking = patch.object(create_recipe, 'step_open_ask',
+                              return_value=(4, 'Which sound shall we try?', None))
+        asking.start()
+        self.addCleanup(asking.stop)
 
     def tearDown(self):
         clear_action_states(_UP)
@@ -92,7 +99,7 @@ class UserInputGateTerminal(unittest.TestCase):
         self.assertEqual(get_action_state(_UP, 5), ActionState.TERMINATED,
                          'precondition: PENDING must be refused on a terminal action')
         self.assertFalse(
-            _should_block_on_user_input(_UP, 5, 'no'),
+            _should_block_on_user_input(_UP, 5),
             'a finished action cannot be waiting for the user')
 
     def test_genuinely_pending_action_IS_blocked(self):
@@ -108,31 +115,37 @@ class UserInputGateTerminal(unittest.TestCase):
         self.assertEqual(get_action_state(_UP, 3), ActionState.PENDING,
                          'precondition: the action really is pending')
         self.assertTrue(
-            _should_block_on_user_input(_UP, 3, 'no'),
-            "a pending action with 'no' MUST still block — this is the gate's job")
+            _should_block_on_user_input(_UP, 3),
+            "a pending action whose ask is open MUST still block — this is the gate's job")
 
-    def test_yes_never_blocks(self):
-        """'yes' is the recipe's own answer: no input needed."""
+    def test_a_step_with_no_open_ask_never_blocks(self):
+        """A step that asked nothing is its agent's (owner 2026-11-04)."""
         safe_set_state(_UP, 3, ActionState.IN_PROGRESS, 'working')
         safe_set_state(_UP, 3, ActionState.STATUS_VERIFICATION_REQUESTED, 'verify')
         safe_set_state(_UP, 3, ActionState.PENDING, 'verifier pending')
-        self.assertFalse(_should_block_on_user_input(_UP, 3, 'yes'))
+        with patch.object(create_recipe, 'step_open_ask', return_value=None):
+            self.assertFalse(_should_block_on_user_input(_UP, 3))
 
-    def test_missing_or_empty_gate_value_never_blocks(self):
-        """Only an explicit 'no' blocks; absence is not consent to stall."""
+    def test_a_daemon_turn_never_blocks(self):
+        """Nobody can answer a daemon turn: it retries first, then the goal
+        goes to its person (owner 2026-11-05, "Retry first, then ask")."""
+        from hartos.threadlocal import thread_local_data
         safe_set_state(_UP, 3, ActionState.IN_PROGRESS, 'working')
         safe_set_state(_UP, 3, ActionState.STATUS_VERIFICATION_REQUESTED, 'verify')
         safe_set_state(_UP, 3, ActionState.PENDING, 'verifier pending')
-        for value in ('', None, '   '):
-            self.assertFalse(_should_block_on_user_input(_UP, 3, value),
-                             f'{value!r} must not block')
+        previous = thread_local_data.get_request_id()
+        thread_local_data.set_request_id('daemon_goal-7')
+        try:
+            self.assertFalse(_should_block_on_user_input(_UP, 3))
+        finally:
+            thread_local_data.set_request_id(previous)
 
     def test_completed_action_is_NOT_blocked(self):
         """TERMINATED is not the only terminal — COMPLETED must behave the same."""
         safe_set_state(_UP, 2, ActionState.IN_PROGRESS, 'working')
         safe_set_state(_UP, 2, ActionState.STATUS_VERIFICATION_REQUESTED, 'verify')
         safe_set_state(_UP, 2, ActionState.COMPLETED, 'verified complete')
-        self.assertFalse(_should_block_on_user_input(_UP, 2, 'no'))
+        self.assertFalse(_should_block_on_user_input(_UP, 2))
 
     def test_unknown_action_keeps_todays_behaviour(self):
         """An unseen id reads ASSIGNED — non-terminal, so nothing changes.
@@ -143,7 +156,7 @@ class UserInputGateTerminal(unittest.TestCase):
         and nothing else, and this is the case most likely to be narrowed by
         accident.
         """
-        self.assertTrue(_should_block_on_user_input(_UP, 999, 'no'))
+        self.assertTrue(_should_block_on_user_input(_UP, 999))
 
     def test_same_round_cannot_answer_the_block_it_just_created(self):
         task = SimpleNamespace(_needs_user_input_action_id=None)
@@ -356,8 +369,8 @@ class TheReplyMovesTheActionOutOfPending(unittest.TestCase):
             self.assertTrue(_resume_prior_user_input_block(_UP, 'ball'))
         finally:
             create_recipe.initialise_current_flow_to_zero(_UP)
-        self.assertTrue(self.L.ledger_user_answered(_UP, 3, 1))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertTrue(bool(self.L.recorded_answer_requests(_UP, 3, 1)))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertTrue(task.verify_integrity())
 
     def test_an_answer_the_ledger_cannot_save_keeps_the_gate(self):
@@ -390,7 +403,7 @@ class TheReplyMovesTheActionOutOfPending(unittest.TestCase):
         create_recipe.user_tasks[_UP] = SimpleNamespace(current_action=3)
         self.assertTrue(_resume_prior_user_input_block(_UP, 'ball'))
         self.assertEqual(task.status, TaskStatus.IN_PROGRESS)
-        self.assertTrue(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertTrue(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertIsNone(getattr(create_recipe.user_tasks[_UP],
                                   '_needs_user_input_action_id', None))
         self.assertTrue(task.verify_integrity())
@@ -672,7 +685,7 @@ class ThePersonsWaitIsTheAskRecord(unittest.TestCase):
         self.assertFalse(self._turn('user-request-2', 'hi, how is the weather'))
         self.assertIsNone(self._flag())
         self.assertEqual(self._task(3).status, TaskStatus.BLOCKED)
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertFalse(self._task(3).context.get(self.L.USER_INPUT_EVIDENCE_KEY))
 
     def test_a_daemon_turns_wait_records_no_ask(self):
@@ -693,7 +706,7 @@ class ThePersonsWaitIsTheAskRecord(unittest.TestCase):
         self.assertEqual(self._task(3).status, TaskStatus.BLOCKED)
         self.assertTrue(self._turn('user-request-2', 'ball'))
         self.assertEqual(self._task(3).status, TaskStatus.IN_PROGRESS)
-        self.assertTrue(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertTrue(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertIsNone(self.L.ledger_open_ask(_UP, 3, 0), 'the answer closes the ask')
         self.assertTrue(self._task(3).verify_integrity())
 
@@ -705,23 +718,23 @@ class ThePersonsWaitIsTheAskRecord(unittest.TestCase):
         create_recipe.user_tasks[_UP]._needs_user_input_action_id = 3
         create_recipe.user_tasks[_UP]._needs_user_input_kind = 'human_required'
         self.assertFalse(self._turn('user-request-2', 'hello?'))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
 
     def test_the_reply_goes_to_the_current_action_not_the_lowest(self):
         from agent_ledger.core import TaskStatus
         self._person_asked(2, 'user-request-1')
         self._person_asked(3, 'user-request-1')
         self.assertTrue(self._turn('user-request-2', 'ball'))
-        self.assertTrue(self.L.ledger_user_answered(_UP, 3, 0))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 2, 0))
+        self.assertTrue(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 2, 0)))
         self.assertEqual(self._task(2).status, TaskStatus.BLOCKED)
 
     def test_a_flow_0_wait_is_not_taken_in_flow_1(self):
         self._person_asked(3, 'user-request-1', flow=0)
         create_recipe.recipe_for_persona[_UP] = 1
         self.assertFalse(self._turn('user-request-2', 'ball'))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 0))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 1))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 1)))
 
     def test_a_failed_answer_save_leaves_the_ask_open(self):
         """The ask closes when the answer is recorded, in the same sealed
@@ -730,7 +743,7 @@ class ThePersonsWaitIsTheAskRecord(unittest.TestCase):
         with patch.object(self.ledger, 'save', return_value=False):
             self.assertFalse(self.L.record_user_answer(_UP, 3, 'ball', 0))
         self.assertIsNotNone(self.L.ledger_open_ask(_UP, 3, 0))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertTrue(self.L.record_user_answer(_UP, 3, 'ball', 0))
         self.assertIsNone(self.L.ledger_open_ask(_UP, 3, 0))
         asks = self._task(3).context[self.L.ASK_DELIVERED_KEY]
@@ -903,7 +916,7 @@ class APersonsReplyToAnUnheldQuestionIsItsAnswer(unittest.TestCase):
                         'the reply is taken for the step')
         self.assertIsNone(self._flag(), 'and the gate it entered is clear again')
         self.assertEqual(self._answers(), ['the b sound'])
-        self.assertTrue(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertTrue(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertTrue(self.ledger.tasks['action_3'].verify_integrity())
         posted = [*self.gc.messages,
                   {'role': 'user', 'name': 'UserProxy', 'content': 'the b sound'},
@@ -997,12 +1010,12 @@ class APersonsReplyToAnUnheldQuestionIsItsAnswer(unittest.TestCase):
         self.assertEqual(self._answers(), ['the b sound'])
 
     def _still_waits(self, request='user-request-3'):
-        """The `completed` + `no` gate as state_transition asks it, on the
-        person's turn ``request``."""
+        """The gate as state_transition asks it of a pending verdict, on the
+        person's turn ``request``: is the step's ask still open?"""
         from hartos.threadlocal import thread_local_data
         thread_local_data.set_request_id(request)
         try:
-            return create_recipe._completed_verdict_still_waits(_UP, 3, 'no')
+            return create_recipe._should_block_on_user_input(_UP, 3)
         finally:
             thread_local_data.set_request_id(None)
 
@@ -1246,7 +1259,7 @@ class APersonsReplyToAnUnheldQuestionIsItsAnswer(unittest.TestCase):
         entries = self.ledger.tasks['action_3'].context[self.L.USER_INPUT_EVIDENCE_KEY]
         self.assertEqual([(e.get('flow'), e.get('answer'), e.get('request_id')) for e in entries],
                          [(0, 'yes', 'user-request-2')])
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 1))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 1)))
         found = self.L.step_open_question(_UP, 3)
         self.assertEqual((found or (None, None, None))[1:],
                          ('Shall we practise the m sound today?', 'user-request-5'))
@@ -1727,8 +1740,8 @@ class AnAnswerTheLedgerCannotSaveIsKeptAndRetried(unittest.TestCase):
         task._needs_user_input_kind = 'human_required'
         self.assertEqual(self._round('user-request-6', 'cat'),
                          ('round', 'ba\nhello\ncat'))
-        self.assertTrue(self.L.ledger_user_answered(_UP, 3, 1))
-        self.assertFalse(self.L.ledger_user_answered(_UP, 3, 0))
+        self.assertTrue(bool(self.L.recorded_answer_requests(_UP, 3, 1)))
+        self.assertFalse(bool(self.L.recorded_answer_requests(_UP, 3, 0)))
         self.assertEqual(self._answers(), ['cat'])
 
     def test_owed_words_are_only_ever_the_persons(self):

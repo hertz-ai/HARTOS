@@ -107,6 +107,18 @@ needs_an_installed_engine = pytest.mark.skipif(
            'ladder is correctly empty -- see TestBareNodeIsHonest',
 )
 
+# Serving English says nothing about Chinese: since 3c56fa0c6 mms_tts is
+# offered only for a language it has a model for, and MMS has none for
+# Chinese, so the zh ladder (tts_router.LANG_ENGINE_PREFERENCE) names no
+# mms_tts.  A node whose only engine is mms_tts serves English and offers
+# nothing for Chinese, as it should.
+needs_a_chinese_engine = pytest.mark.skipif(
+    not _node_can_serve('zh'),
+    reason='no TTS engine on this node can serve Chinese right now (the zh '
+           'ladder names no mms_tts since 3c56fa0c6: MMS has no Chinese '
+           'model), so the ladder is correctly empty',
+)
+
 def _node_can_serve_clone(lang='en'):
     """Whether this node can offer a CLONE-capable engine for ``lang`` now.
 
@@ -165,6 +177,7 @@ class TestTTSRouterSelection:
         candidates = router.select_engines("வணக்கம்", language="ta")
         assert len(candidates) >= 1
 
+    @needs_a_chinese_engine
     def test_select_chinese_returns_candidates(self, router):
         candidates = router.select_engines("你好世界", language="zh")
         assert len(candidates) >= 1

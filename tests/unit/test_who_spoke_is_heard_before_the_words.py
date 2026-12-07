@@ -122,7 +122,13 @@ class TheAppFetchesAndTheWorkerOpens(unittest.TestCase):
         asked = []
         orch = mock.Mock()
         orch.ensure_loaded_async = lambda kind, **k: asked.append(kind)
-        with mock.patch.object(speaker_turns, '_fetched', False), \
+        # On a platform with a pinned runtime (the Windows build here): since
+        # f99df51ef ready() asks nothing where none is pinned (runtime_asset
+        # None, as on Linux: test_a_platform_with_no_pinned_archive_has_no_runtime).
+        pinned = 'nemo-speech-0.3.0-windows-x86_64-cpu.zip'
+        with mock.patch.object(speaker_turns, 'runtime_asset',
+                               lambda mode='cpu': pinned), \
+                mock.patch.object(speaker_turns, '_fetched', False), \
                 mock.patch.object(speaker_turns.SpeakerTurnsLoader, 'is_downloaded',
                                   lambda self, entry: False), \
                 mock.patch('integrations.service_tools.model_orchestrator.get_orchestrator',

@@ -186,7 +186,14 @@ OTHER_PROGRAMS = [
     ['taskkill', '/F', '/IM', 'llama-server.exe'],
     ['nvidia-smi', '--query-gpu=memory.free', '--format=csv'],
     ['git', '-C', os.path.join(_BIN, 'llama-server'), 'status'],
-    'tasklist | findstr llama-server',
+    # One string with no shell is a Windows command line: CreateProcess
+    # starts its first word, tasklist.  On POSIX, Popen takes the whole
+    # string as the name of one program, a name holding llama-server, and
+    # the hook refuses it (CI run 47514582920).
+    pytest.param('tasklist | findstr llama-server', marks=pytest.mark.skipif(
+        sys.platform != 'win32',
+        reason='on POSIX, Popen with no shell reads the string as one '
+               'program named by all of it, not as a pipeline')),
     ['mock-llama-server', '--port', '8082'],
     [os.path.join(_BIN, 'fake-llama-server.exe'), '--port', '8082'],
     ['llama-server-bench.exe'],
@@ -275,7 +282,7 @@ def test_a_tests_own_double_still_receives_the_start(tmp_path, monkeypatch):
     monkeypatch.setattr(ModelLifecycleManager, '_find_llama_server_binary',
                         staticmethod(lambda: exe))
     monkeypatch.setattr(ModelLifecycleManager, '_find_model_files',
-                        staticmethod(lambda: (model, None)))
+                        staticmethod(lambda: (model, None, None)))
 
     with patch('core.health_probe.probe_llm', lambda *a, **k: {'status': 'down'}), \
             patch('subprocess.Popen') as double:
@@ -318,9 +325,9 @@ def test_the_watchdog_finds_nothing_of_the_persons_home(tmp_path):
     person, private = helper.home_pair()
 
     binary = ModelLifecycleManager._find_llama_server_binary()
-    model, projector = ModelLifecycleManager._find_model_files()
+    model, projector, engram = ModelLifecycleManager._find_model_files()
 
-    for found in (binary, model, projector):
+    for found in (binary, model, projector, engram):
         assert found is None or not _within(found, os.path.join(person, '.nunba'))
         assert found is None or not _within(found, os.path.join(person, '.trueflow'))
 
@@ -507,7 +514,7 @@ def test_a_binary_and_a_model_found_still_start_nothing(at_the_os, monkeypatch, 
     monkeypatch.setattr(ModelLifecycleManager, '_find_llama_server_binary',
                         staticmethod(lambda: str(exe)))
     monkeypatch.setattr(ModelLifecycleManager, '_find_model_files',
-                        staticmethod(lambda: (str(model), None)))
+                        staticmethod(lambda: (str(model), None, None)))
 
     started = ModelLifecycleManager()._restart_llm('cpu')
 

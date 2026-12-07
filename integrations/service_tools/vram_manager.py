@@ -10,6 +10,7 @@ Pattern from: integrations/vision/minicpm_installer.py (detect_gpu)
 
 import logging
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -384,6 +385,59 @@ def _nvidia_driver_supports_cuda12(driver_version: Optional[str]) -> bool:
         return True
     floor = _CUDA12_MIN_DRIVER_WIN if sys.platform == "win32" else _CUDA12_MIN_DRIVER_LINUX
     return num >= floor
+
+
+_CUDA_VERSION_RE = re.compile(r"CUDA Version:\s*([0-9]+\.[0-9]+)")
+
+
+def nvidia_smi_cuda_version(text: Optional[str]) -> Optional[str]:
+    """The "CUDA Version: X.Y" the plain nvidia-smi header prints (the
+    highest CUDA version the driver runs), as 'X.Y', or None when the text
+    has no such line.  The one parser of that line: driver_cuda_level below
+    and Nunba's desktop/ai_installer.py (_nvidia_cuda_readiness) read it
+    here."""
+    m = _CUDA_VERSION_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+# driver_cuda_level's answers by driver version ('591.44' -> '13.1').  The
+# level changes only with the driver.
+_DRIVER_CUDA_LEVELS: Dict[str, Optional[str]] = {}
+
+
+def driver_cuda_level() -> Optional[str]:
+    """The highest CUDA version the NVIDIA driver runs ('13.1'), or None when
+    no NVIDIA driver version is known (detect_gpu) or the level cannot be
+    read.
+
+    Not part of detect_gpu(): ``--query-gpu`` has no field for it, so it
+    costs a second nvidia-smi run, and only an install asks for it (Nunba's
+    choice of a torch build, tts.package_installer.gpu_torch_builds).  Read
+    once per driver version; a run that fails or times out is not
+    remembered, so the next ask tries again.
+    """
+    driver = (vram_manager.detect_gpu() or {}).get("driver_version")
+    if not driver:
+        return None
+    if driver in _DRIVER_CUDA_LEVELS:
+        return _DRIVER_CUDA_LEVELS[driver]
+    from core.subprocess_safe import run_bounded
+    try:
+        result = run_bounded([_resolve_nvidia_smi()], timeout=_nvidia_smi_timeout())
+    except Exception as e:
+        logger.debug(f"nvidia-smi CUDA level not read: {e}")
+        return None
+    if result.returncode != 0:
+        return None
+    level = nvidia_smi_cuda_version(result.stdout)
+    _DRIVER_CUDA_LEVELS[driver] = level
+    return level
+
+
+def _nvidia_smi_timeout() -> float:
+    """Seconds an nvidia-smi run may take (HEVOLVE_NVIDIA_SMI_TIMEOUT, 15 by
+    default); see detect_gpu for why it is this long."""
+    return float(os.environ.get('HEVOLVE_NVIDIA_SMI_TIMEOUT', '15'))
 
 
 _NVIDIA_SMI_PATH: Optional[str] = None
@@ -1090,8 +1144,7 @@ class VRAMManager:
         # log.  15s gives slow systems breathing room without leaving
         # zombie nvidia-smi processes around.  Override via env for
         # truly degraded systems.
-        _nvsmi_timeout = float(os.environ.get(
-            'HEVOLVE_NVIDIA_SMI_TIMEOUT', '15'))
+        _nvsmi_timeout = _nvidia_smi_timeout()
 
         # 1) nvidia-smi — zero-dependency, works on any NVIDIA GPU system.
         # Resolve the binary (PATH, else DriverStore) so a card whose driver

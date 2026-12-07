@@ -643,9 +643,10 @@ class LlamaCppManager:
         """
         from core.llama_geometry import (clamp_ctx_for_ram, ctx_for_role,
                                          derive_ctx_size)
-        from .model_catalog import (LAYER_COUNT_FALLBACK, gguf_fits_gpu,
+        from .model_catalog import (LAYER_COUNT_FALLBACK, experts_in_ram,
+                                    gguf_fits_gpu,
                                     gguf_partial_offload_layers,
-                                    moe_offload_args)
+                                    moe_offload_args, non_expert_bytes)
 
         params: Dict[str, Any] = {
             'n_gpu_layers': 0,
@@ -739,7 +740,18 @@ class LlamaCppManager:
             #      3.0 first and then applying a ladder reserves for TTS twice.
             #
             # So: pass the raw headroom and let the shared table decide.
-            params['ctx_size'] = derive_ctx_size(free_vram, size_gb or 0.0)
+            #
+            # Measured against what the GPU HOLDS.  With a mixture of experts'
+            # experts in system RAM (--cpu-moe) that is its non-expert bytes,
+            # not the whole file: a 19 GiB MoE on a card with 5 GiB free read
+            # as negative headroom and got the smallest tier, 4096, under the
+            # ~8K tool schema (owner's Qwen4 ask, 12-04).
+            gpu_gb = size_gb or 0.0
+            if experts_in_ram(params.get('extra_args')):
+                held = non_expert_bytes(model_path)
+                if held:
+                    gpu_gb = held / (1024 ** 3)
+            params['ctx_size'] = derive_ctx_size(free_vram, gpu_gb)
 
             # Flash attention: available on modern NVIDIA GPUs (Ampere+)
             # Heuristic: if GPU name contains known architectures
@@ -965,11 +977,16 @@ class LlamaCppManager:
 
         # Multi-token prediction, switched on by the MODEL (its MTP head)
         # and only for a binary that accepts it: model_catalog.mtp_spec_args,
-        # the same call every spawn makes.  Placement-independent -- it
-        # applies to a full, partial or CPU offload alike.
+        # the same call every spawn makes.  Off while the placement above put
+        # a mixture of experts' experts in system RAM (owner, 12-04).
+        #
+        # No engram here (model_catalog.engram_args): this spawn is handed a
+        # model path and finds no companion file for it -- it passes no
+        # --mmproj either.
         try:
-            from .model_catalog import mtp_spec_args
-            cmd.extend(mtp_spec_args(str(model_path), str(binary)))
+            from .model_catalog import experts_in_ram, mtp_spec_args
+            cmd.extend(mtp_spec_args(str(model_path), str(binary),
+                                     experts_in_ram=experts_in_ram(extra_args)))
         except Exception as e:
             logger.info("MTP probe skipped (%s); launching without it", e)
 

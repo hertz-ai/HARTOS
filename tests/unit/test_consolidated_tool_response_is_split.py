@@ -86,7 +86,7 @@ class ConsolidatedToolResponseTests(unittest.TestCase):
         """#104, central 2026-09-14 06:06, Guardian Convergence action 9.
 
         Two search_long_term_memory results came back bundled, 3,386,616
-        chars together. token_limiter cut the bundle's 'content' to its
+        chars together. The token limiter cut the bundle's 'content' to its
         allowance, but the split rebuilds each call's message from
         'tool_responses', which the limiter never touched. So the full size
         reached the hosted endpoint and every call was a bare 400 until the
@@ -95,7 +95,7 @@ class ConsolidatedToolResponseTests(unittest.TestCase):
         from autogen.agentchat.contrib.capabilities import transforms_util
         from core.constants import (AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                     AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-        from hartos.helper import token_limiter
+        from core.llm_outbound_logger import ContextFit
         store = str({'hive': {'scheduler': {'jobs': [
             {'name': 'guardian_convergence_monitor', 'interval_seconds': 21600,
              'status_history': ['cycle %d steady' % i for i in range(3000)]}]}}})
@@ -111,10 +111,10 @@ class ConsolidatedToolResponseTests(unittest.TestCase):
                  {'tool_call_id': 'call_1', 'role': 'tool', 'content': store},
                  {'tool_call_id': 'call_2', 'role': 'tool', 'content': store}]},
         ]
-        limiter = token_limiter(
-            max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        limiter = ContextFit.seat_window(
+            max_messages=1, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
             max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-            min_tokens=0)
+            min_tokens=0)[1]
         out = self.handler.apply_transform(limiter.apply_transform(turn))
         tools = [m for m in out if m.get('role') == 'tool']
         self.assertEqual([m.get('tool_call_id') for m in tools],
@@ -135,7 +135,7 @@ class ConsolidatedToolResponseTests(unittest.TestCase):
         from autogen.agentchat.contrib.capabilities import transforms_util
         from core.constants import (AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                     AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-        from hartos.helper import token_limiter
+        from core.llm_outbound_logger import ContextFit
         search = ' '.join(f'result {i}: a snippet' for i in range(120))
         self.assertLess(transforms_util.count_text_tokens(search) + 5,
                         AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
@@ -150,10 +150,10 @@ class ConsolidatedToolResponseTests(unittest.TestCase):
                  {'tool_call_id': 'call_1', 'role': 'tool', 'content': '7001'},
                  {'tool_call_id': 'call_2', 'role': 'tool', 'content': search}]},
         ]
-        limiter = token_limiter(
-            max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        limiter = ContextFit.seat_window(
+            max_messages=1, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
             max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-            min_tokens=0)
+            min_tokens=0)[1]
         out = self.handler.apply_transform(limiter.apply_transform(turn))
         self.assertEqual([m['content'] for m in out if m.get('role') == 'tool'],
                          ['7001', search])

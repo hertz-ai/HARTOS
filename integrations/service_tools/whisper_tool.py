@@ -637,26 +637,136 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-def _segments_text(texts) -> str:
-    """The text of the segments the model returned, joined: the one join the
-    faster-whisper and openai-whisper paths share.
+# Whisper's own "is this speech?" line, back as it was until 2026-11-30
+# (owner 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc";
+# OUR filters stay out: loudness floor, quiet-audio trim, the Silero
+# pre-check, the token cap).  Its built-in speech detector (vad_filter) stays
+# OFF: owner 2026-12-04 ~22:35 IST picked "Line only" after a bench of the real
+# decode on the 20 recorded room clips, where the detector alone lost 14 of 48
+# words (whole "I want the red ball." on both voices, "apple", "dog", "Hello")
+# and the line alone kept all 44 the decode got without it.  Do not turn the
+# detector back on without a held-out bench that loses no words.
+#   - a segment is kept only when its no_speech_prob is at most 0.6 and its
+#     avg_logprob at least -1.0, Whisper's own default thresholds.  This line
+#     is STRICTER than the library's own skip, which drops a segment only
+#     when both fail (faster-whisper 1.2.1 transcribe.py:1215-1226).  It
+#     stays by the owner's 12-04 ruling: do not fold it into the library's
+#     rule.
+#   - faster-whisper gives every segment of one 30 s decode window the same
+#     two scores, so the line keeps or drops a whole utterance (an interim,
+#     most finals), not single words.
+# Without the line room sound became turns on 12-04 (Japanese "thank you for
+# watching", Korean, Chinese, number strings; room noise decodes at
+# no_speech 0.81-0.88).  Real speech from a TV scores as speech and still
+# passes.  Known costs, told to the owner: an utterance Whisper scores over
+# 0.6 no-speech is dropped whole (build #20's real "Mama", 0.75); and noise is
+# still decoded, only its text is dropped, so it still costs decode time.
+NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
+AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
+# Whisper's own language guess is used for a window when it is at least this
+# sure (owner 2026-12-05 ~10:02 IST: "0.65 is confid3nce threshold for this
+# ajto lang detect").  A less sure guess is narrowed to the person's languages
+# (those they speak and those they are learning, as their agent saved them,
+# plus their preferred language) and English (_narrowed_language): on build
+# #28 room sound guessed as
+# Norwegian (0.40) and Javanese (0.20) reached the agent as "ʔ ʔ ʔ ..." x75
+# and "ლლლ..." (2026-12-05 11:57 and 12:01).
+LANGUAGE_CONFIDENT_MIN = 0.65
 
-    Whisper's own decision is the one kept.  It already drops a segment whose
-    no_speech probability is over 0.6 while its average log probability is
-    not over -1.0 (faster-whisper 1.2.1, transcribe.py:1215-1226; openai-whisper
-    the same, both at those defaults).  A line of ours dropped a segment when
-    EITHER held, so all it added was the loss of words Whisper kept with
-    confidence: live on build #20 an interim showed "Mama" and its final
-    (no_speech 0.75, log probability -0.3) went out empty.  Owner 11-29: "our
-    filtering must never lose a word the ASR model would get"; 11-30: "remove
-    all the frigging hand crafted filters".  On an open mic, what decides a
-    word is speech is the speaker-turns labels (_HeardSpeech)."""
+
+def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
+    """Whisper's own line for one segment: the one test both transcribe paths
+    keep text by and the pause is timed by, so a segment it drops can never
+    count as the last word said.  A missing signal counts as speech."""
+    nsp = no_speech_prob if no_speech_prob is not None else 0.0
+    alp = avg_logprob if avg_logprob is not None else 0.0
+    return nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
+
+
+def _signal(value) -> str:
+    """A score for a log line: two decimals, or '-' when it is missing."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return '%.2f' % value
+    return '-'
+
+
+def _log_dropped_segment(seg, info) -> None:
+    """One line for a segment with text that Whisper's line dropped: the
+    signals it was dropped on and how many characters it had, never its
+    words (C1).  So a segment the line drops names the check that dropped
+    it (owner 2026-12-05: two lines before "I'm Satish" went missing, and
+    nothing said why).  A window faster-whisper skips by itself, before any
+    segment exists, leaves no line here."""
+    try:
+        logger.info(
+            "STT segment dropped: no_speech=%s logprob=%s ratio=%s temperature=%s "
+            "language=%s start=%s end=%s characters=%d",
+            _signal(getattr(seg, 'no_speech_prob', None)),
+            _signal(getattr(seg, 'avg_logprob', None)),
+            _signal(getattr(seg, 'compression_ratio', None)),
+            _signal(getattr(seg, 'temperature', None)),
+            # No probability here: faster-whisper sets it to 1 whenever it is
+            # given a language, so it read as "sure" on every narrowed window;
+            # Whisper's own guess and score are on the "Detected language"
+            # line before it.
+            getattr(info, 'language', None) or '-',
+            _signal(getattr(seg, 'start', None)), _signal(getattr(seg, 'end', None)),
+            len((getattr(seg, 'text', '') or '').strip()))
+    except Exception:
+        logger.debug('STT: a dropped segment could not be logged', exc_info=True)
+
+
+def _segments_text(texts) -> str:
+    """The text of the kept segments, joined: the one join the faster-whisper
+    and openai-whisper paths share (each keeps a segment by
+    _segment_is_speech before it reaches here)."""
     return " ".join(t.strip() for t in texts if t and t.strip()).strip()
+
+
+def _narrowed_language(model, audio_path, languages):
+    """(audio, code): the window, read once, and the language to decode it
+    in, by the owner's 12-05 rule: Whisper's own guess when it is at least
+    LANGUAGE_CONFIDENT_MIN sure, else whichever of ``languages`` (the
+    person's languages and English, core.user_lang.stt_languages) Whisper
+    scores highest, so a language they are learning is chosen when it scores
+    highest, as the one they speak is.  code None decodes the window as
+    before, from the same array: a window longer than the model's own 30 s
+    segment keeps the per-segment detection multilingual gives it, a model
+    with no language head has nothing to choose, and a person whose own
+    language Whisper cannot decode (Konkani, Odia, ...) keeps Whisper's own
+    guess instead of being pushed into English (owner 2026-12-05: the
+    narrower "shd not penalise" a person's language).
+
+    Costs what the decode it replaces did: one encoder pass for the guess and
+    one for the decode, which no longer guesses (faster-whisper detects
+    whenever no language is passed).  A code Whisper does not know is never
+    passed to it (it raises, and a raise on cuda turns cuda off)."""
+    from faster_whisper.audio import decode_audio
+    extractor = model.feature_extractor
+    audio = decode_audio(audio_path, sampling_rate=extractor.sampling_rate)
+    if len(audio) > extractor.n_samples or not getattr(model.model, 'is_multilingual', False):
+        return audio, None
+    known = set(model.supported_languages)
+    allowed = [code for code in languages if code in known]
+    if len(allowed) < len(languages):
+        return audio, None
+    top, sure, scores = model.detect_language(audio=audio)
+    scores = dict(scores)
+    code = top
+    if sure < LANGUAGE_CONFIDENT_MIN:
+        code = max(allowed, key=lambda c: scores.get(c, 0.0))
+    # faster-whisper says this line itself when it guesses; it does not guess
+    # once given a language, so the line is said here, in its words
+    # (build_28\stt_live_stats.py and the live baselines read it).
+    logger.info("Detected language '%s' with probability %.2f; decoded in '%s' (%.2f) of %s",
+                top, sure, code, scores.get(code, 0.0), ','.join(allowed) or '-')
+    return audio, code
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
                                model_size: Optional[str] = None,
-                               closed: bool = False) -> Optional[str]:
+                               closed: bool = False,
+                               languages=None) -> Optional[str]:
     """Transcribe using faster-whisper. Returns JSON string or None on failure.
 
     ``model_size`` is the size the parent decided for this worker's life
@@ -679,16 +789,28 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         return None
 
     # Decode params:
-    #   - vad_filter=False → nothing strips audio before the model; the
-    #     model decides what is speech (tests/unit/test_the_model_decides_
-    #     what_is_speech.py).
+    #   - vad_filter=False → the whole window reaches the model; faster-whisper's
+    #     built-in detector lost 14 of 48 real words on the room clips (owner
+    #     2026-12-04 picked "Line only"; see NO_SPEECH_PROB_MAX).
     #   - condition_on_previous_text=False → don't feed the model its own
     #     prior output back; that feedback is what makes whisper get stuck
     #     repeating a token in an autoregressive loop.
+    #   - temperature=0.0 → Whisper's first answer only (owner 12-05 "New
+    #     build before demo").  faster-whisper's default re-decodes a window
+    #     up to 5 more times when its checks fail; on the 20 room clips +
+    #     70 sounds + 44 held-out clips those retries found 0 words, made one
+    #     sign-off up, and cost ~21% of the noise decode time (most of it one
+    #     sound looping through all six passes).  It bounds the passes (6 to
+    #     1), not a pass's length.  A retry at the next temperature was benched
+    #     12-05 for the looping first passes #28 let through and dropped: both
+    #     live loops were decoded in a wrong language (nn 0.40, jw 0.20), which
+    #     a retry keeps, and repeated drills paid a second pass, some looping
+    #     to the length limit.  The language is what ``languages`` narrows.
     # Matters most on the realtime streaming path, where a bounded window
     # is re-decoded every 2s and frequently contains gaps/silence.
     kwargs = {
         "beam_size": 5,
+        "temperature": 0.0,
         "vad_filter": False,
         "condition_on_previous_text": False,
         # Word times, so the stream can read a pause off the model's own
@@ -707,23 +829,31 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # inside one window is an open defect of the model, not fixed here.
         kwargs["multilingual"] = True
 
-    # No rule stands between the audio and the model (owner 2026-11-30:
-    # "remove all the frigging hand crafted filters which fails").  Until
-    # then Silero ran before the decode and again inside it (vad_filter),
-    # and a window it heard no speech in was refused, or decoded under an
-    # 8-token cap and kept only under a 0.3 no-speech line.  Measured that
-    # day it heard no speech in 2 of 20 real room clips at full loudness
-    # and 6 of 20 at a tenth ("Hello! Can you hear me?" among them); live,
-    # 31 of 34 such utterances kept nothing.  The model hears every window
-    # whole and its own decision says what is speech (_segments_text).
+    # None of OUR rules stands between the audio and the model (owner
+    # 2026-11-30, as he meant it on 12-04: no Silero pre-check refusing a
+    # window, no 8-token cap, no 0.3 no-speech line, no loudness floor), and
+    # not Whisper's own detector either (owner 12-04 "Line only").  Whisper's
+    # own segment line decides afterwards (_segment_is_speech).
     source = audio_path
 
     # The words of the segments the model returned, with their times: a
     # stream final's (KEPT_WORDS).
     kept_words = []
 
+    # The person's languages and English (core.user_lang.stt_languages): a
+    # window Whisper is unsure of is decoded in the one of these it scores
+    # highest (_narrowed_language).  None or empty, and always when a
+    # language is forced: as before.
+    narrow = [] if language else [c for c in (languages or ()) if c]
+
     def _decode(model):
-        segments, info = model.transcribe(source, **kwargs)
+        audio, options = source, kwargs
+        if narrow:
+            audio, code = _narrowed_language(model, source, narrow)
+            if code is not None:
+                options = dict(kwargs, language=code)
+                options.pop('multilingual', None)
+        segments, info = model.transcribe(audio, **options)
         last_word_end = [None]
         kept_words.clear()
 
@@ -731,9 +861,15 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             for seg in segments:
                 words = getattr(seg, 'words', None) or ()
                 end = words[-1].end if words else getattr(seg, 'end', None)
-                # Every segment with text is a word said: the pause is timed
-                # from the last one, as the text keeps it.
-                kept = bool((seg.text or '').strip())
+                seg_signals = (getattr(seg, 'no_speech_prob', None),
+                               getattr(seg, 'avg_logprob', None))
+                # A segment with text that Whisper's own line keeps is a word
+                # said: the pause is timed from the last one, as the text
+                # keeps it.
+                said = bool((seg.text or '').strip())
+                kept = said and _segment_is_speech(*seg_signals)
+                if said and not kept:
+                    _log_dropped_segment(seg, info)
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -742,8 +878,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                     # its segment's no-speech probability and log probability.
                     # Speech or not is judged by them (speech_confidence);
                     # without all three the row carries the times only.
-                    seg_signals = (getattr(seg, 'no_speech_prob', None),
-                                   getattr(seg, 'avg_logprob', None))
                     for w in words:
                         w_start, w_end = getattr(w, 'start', None), getattr(w, 'end', None)
                         if w_start is not None and w_end is not None:
@@ -754,7 +888,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                                    for v in signals):
                                 row += [round(float(v), 4) for v in signals]
                             kept_words.append(row)
-                yield seg.text
+                yield seg.text if kept else ''
 
         # Consumed HERE: the encode runs while the segments iterate.
         text = _segments_text(_counted())
@@ -1160,12 +1294,14 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if language:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        # The segments the model returned, joined as the faster-whisper path
-        # joins them (its own no-speech decision already applied); with no
-        # segments, its raw text.
+        # The segments Whisper's own line keeps (_segment_is_speech), joined
+        # as the faster-whisper path joins them; with no segments, its raw
+        # text.
         segs = result.get("segments") or []
         if segs:
-            text = _segments_text(s.get("text", "") for s in segs)
+            text = _segments_text(
+                s.get("text", "") for s in segs
+                if _segment_is_speech(s.get("no_speech_prob"), s.get("avg_logprob")))
         else:
             text = (result.get("text") or "").strip()
         return json.dumps({
@@ -1605,12 +1741,15 @@ _stt_tool = ToolWorker(
 
 def _run_engine_chain(audio_path: str, language: str = None,
                       model_size: Optional[str] = None,
-                      closed: bool = False) -> str:
+                      closed: bool = False, languages=None) -> str:
     """Try each STT engine in priority order; return the first that answers.
 
     Engine priority: faster-whisper → sherpa-onnx → openai-whisper.
     ``model_size`` is the faster-whisper size the parent decided for this
     worker (see ``_stt_call``); the other engines pick their own.
+    ``languages``: the person's languages and English, which an unsure
+    faster-whisper window is decoded in (_narrowed_language); the other
+    engines decode as before.
 
     Returns JSON string with 'text' and 'language' keys.  Callers go
     through _transcribe_impl, which hands this result on as it is.
@@ -1619,7 +1758,7 @@ def _run_engine_chain(audio_path: str, language: str = None,
     try:
         import faster_whisper  # noqa: F401
         result = _faster_whisper_transcribe(audio_path, language, model_size,
-                                            closed=closed)
+                                            closed=closed, languages=languages)
         if result:
             return result
     except ImportError:
@@ -1727,7 +1866,7 @@ def _run_engine_chain(audio_path: str, language: str = None,
 
 def _transcribe_impl(audio_path: str, language: str = None,
                      model_size: Optional[str] = None,
-                     closed: bool = False) -> str:
+                     closed: bool = False, languages=None) -> str:
     """Transcribe audio — runs inside the worker subprocess (or in the
     parent, where no worker could be started: _stt_call).
 
@@ -1743,7 +1882,8 @@ def _transcribe_impl(audio_path: str, language: str = None,
     # what to respond to").  Until then an "energy gate" emptied it when a
     # voice detector had heard no speech, and a text rule emptied lines that
     # were only a sound tag such as "(applause)".
-    return _run_engine_chain(audio_path, language, model_size, closed=closed)
+    return _run_engine_chain(audio_path, language, model_size, closed=closed,
+                             languages=languages)
 
 
 # The faster-whisper size the live worker was spawned for.  Decided by
@@ -1852,7 +1992,7 @@ def _stt_call(req: dict) -> dict:
             'cause': _stt_worker_cannot_start, 'start_failed': True}
 
 
-def whisper_transcribe(audio_path: str, language: str = None) -> str:
+def whisper_transcribe(audio_path: str, language: str = None, person=None) -> str:
     """Transcribe audio file to text, on the STT worker.
 
     Runs the STT engine chain in a dedicated worker subprocess so that
@@ -1864,14 +2004,21 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
     Args:
         audio_path: Path to audio file (WAV, MP3, WebM, etc.)
         language: Optional language code. Auto-detect if None.
+        person: the signed-in person the clip is from (the phone's upload;
+            owner 2026-12-05: the child speaks on the phone).  A clip
+            Whisper is unsure of is decoded in their languages and English,
+            as their own mic's stream is (_narrowing_languages).  None
+            decodes as before.
 
     Returns:
         JSON string with 'text' and 'language' keys.
     """
+    languages = _narrowing_languages(person, language)
     result = _stt_call({
         'op': 'transcribe',
         'audio_path': audio_path,
         'language': language,
+        'languages': list(languages) if languages else None,
         # An uploaded clip is a whole utterance (the phone route, Nunba's
         # /voice/transcribe, channel voice notes): the same rule as a
         # stream's final, so both hear the same words.
@@ -1882,6 +2029,108 @@ def whisper_transcribe(audio_path: str, language: str = None) -> str:
     raw = result.get('raw_json', json.dumps(result))
     _audit_transcript(audio_path, raw, language)
     return raw
+
+
+def _clip_pcm(data: bytes) -> Optional[bytes]:
+    """A clip's bytes as the stream's PCM16 16 kHz mono: a WAV already in
+    that format as it is (a phone records it so), anything else through
+    _container_to_pcm, the stream's own converter.  None when it is not
+    audio."""
+    import io
+    import wave
+    try:
+        with wave.open(io.BytesIO(data), 'rb') as wf:
+            if (wf.getnchannels() == STREAM_CHANNELS
+                    and wf.getsampwidth() == STREAM_BYTES_PER_SAMPLE
+                    and wf.getframerate() == STREAM_SAMPLE_RATE
+                    and wf.getcomptype() == 'NONE'):
+                return wf.readframes(wf.getnframes()) or None
+    except (wave.Error, EOFError) as e:
+        logger.debug("STT clip: not a plain WAV (%s); the stream's converter reads it", e)
+    return _container_to_pcm(data) or None
+
+
+def transcribe_clip(audio_path: str, language: str = None, person=None,
+                    mic: Optional[str] = None) -> str:
+    """A finished clip from a person's device (the phone's upload to
+    /api/voice/transcribe), heard by the same speech loop as the desktop
+    mic.  Owner 2026-12-05: "the line of code where the two streams from
+    desktop and phone ... shd be the same place where all our enhancements
+    shd be".
+
+    The clip goes through _stt_stream_handler on the stream server's own
+    loop, the way the call producers send theirs
+    (livekit_transcript_subscriber, discord_voice_recv_sink): one
+    connection for ``person`` (its user_id), {type:config, clip:true} so no
+    interim is decoded for it, the clip's PCM, {control:final}, and the
+    answer at {flushed:true}.  Its final is _emit_final's, every layer
+    included: the decode in the person's languages, the voice heard, the
+    sounds a speech agent wants (a clip Whisper wrote no words for too),
+    the learner under the person's consent, the hearing record (``mic``
+    names the device there) and the log line.  The clip becomes PCM here,
+    on the caller's thread, never in the stream's reader, which also reads
+    the desktop mic.
+
+    Returns JSON as whisper_transcribe does: {'text', 'language'}, 'text'
+    '' when nothing was said, and 'error' when the clip was not heard (not
+    audio, no speech loop, no answer within STREAM_DRAIN_TIMEOUT_S, or a
+    decode that failed).  An uploaded clip's audit line
+    (_audit_transcript) is written as before.
+    """
+    from urllib.parse import urlencode
+    out = {'text': '', 'language': 'unknown'}
+    try:
+        with open(audio_path, 'rb') as f:
+            pcm = _clip_pcm(f.read())
+    except OSError as e:
+        pcm = None
+        logger.warning("STT clip: the upload was not read: %s", e)
+    if not pcm:
+        out['error'] = 'the clip could not be read as audio'
+        return json.dumps(out)
+    port = get_stt_stream_port() or start_stt_stream_server()
+    if not port:
+        out['error'] = 'the speech loop is not running'
+        return json.dumps(out)
+    url = f'ws://127.0.0.1:{port}/'
+    if person:
+        url += '?' + urlencode({'user_id': str(person)})
+    config = {'type': 'config', 'clip': True}
+    if language:
+        config['language'] = language
+    if mic:
+        config['mic'] = {'label': str(mic)}
+    texts = []
+    try:
+        from websockets.sync.client import connect
+        with connect(url, max_size=2 * 1024 * 1024,
+                     open_timeout=STREAM_DRAIN_TIMEOUT_S) as ws:
+            ws.send(json.dumps(config))
+            for at in range(0, len(pcm), STREAM_CHUNK_BYTES):
+                ws.send(pcm[at:at + STREAM_CHUNK_BYTES])
+            ws.send(json.dumps({'control': 'final'}))
+            while True:
+                answer = json.loads(ws.recv(timeout=STREAM_DRAIN_TIMEOUT_S))
+                if answer.get('flushed'):
+                    break
+                if answer.get('error'):
+                    out['error'] = str(answer['error'])
+                elif answer.get('notice'):
+                    out['notice'] = answer['notice']
+                elif answer.get('is_final') and answer.get('text'):
+                    texts.append(answer['text'])
+                    out['language'] = answer.get('language') or out['language']
+    except TimeoutError:
+        out['error'] = ('the speech loop did not answer within %s s'
+                        % STREAM_DRAIN_TIMEOUT_S)
+    except Exception as e:
+        logger.warning("STT clip: not heard through the speech loop", exc_info=True)
+        out['error'] = 'the speech loop failed: %s' % (str(e) or type(e).__name__)
+    out['text'] = ' '.join(texts)
+    if out['text']:
+        out.pop('error', None)
+        _audit_transcript(audio_path, json.dumps(out), language)
+    return json.dumps(out)
 
 
 #: Why no STT worker can start in this build, once a start failed for a
@@ -2084,12 +2333,39 @@ STREAM_DRAIN_TIMEOUT_S = 30
 STREAM_LABEL_BIN_SECONDS = 0.05
 
 
-def _transcribe_final(audio_buffer, language=None, kind='final'):
+def _narrowing_languages(person, language=None):
+    """The languages an unsure window of ``person``'s own mic is decoded in
+    (core.user_lang.stt_languages: the languages their agent saved for them,
+    their preferred language and English, owner 2026-12-05), or None: a
+    forced language (the stream's {type:config}) decides alone, and a
+    stream with no person of its own (a call's speakers
+    chose nothing here) decodes as before.  Read on the decode's thread,
+    never the stream's loop: the person's store is a file.  A failure means
+    no narrowing for this window, never a failed decode."""
+    if language or not person:
+        return None
+    try:
+        from core.user_lang import stt_languages
+        from integrations.service_tools.phonetic_tool import current_agent
+        return stt_languages(person, current_agent(person))
+    except Exception:
+        logger.warning('STT: the language set could not be read; this window '
+                       'decodes as before', exc_info=True)
+        return None
+
+
+def _transcribe_final(audio_buffer, language=None, kind='final', person=None):
     """One final decode on this thread: (words, language, the model's kept
-    words with their times, or None when the decode gave none)."""
+    words with their times, or None when the decode gave none, and why the
+    decode failed, or None when it did not: _transcribe_buffer).  ``person``:
+    the user whose own mic this is (None for a call), for the languages an
+    unsure window is decoded in (_narrowing_languages)."""
     _decode_timing.kept_words = None
-    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind)
-    return text, lang, getattr(_decode_timing, 'kept_words', None)
+    _decode_timing.failed = None
+    text, lang = _transcribe_buffer(audio_buffer, language=language, kind=kind,
+                                    languages=_narrowing_languages(person, language))
+    return (text, lang, getattr(_decode_timing, 'kept_words', None),
+            getattr(_decode_timing, 'failed', None))
 
 
 def _carry_in_front(buf, carried: bytes) -> None:
@@ -2122,7 +2398,7 @@ def _cut_head(buf, nbytes: int) -> None:
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
                       end: Optional[int] = None, lane=None, tail=None,
-                      closed=None) -> bool:
+                      closed=None, record=None, clip: bool = False) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 60 s
@@ -2186,6 +2462,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     the tail is one more answer, never a verdict on its own (hevolve-66e6
     12-03).  A final whose window did not answer goes as today.
 
+    ``record``: the stream's hearing record (#336), or None.  It is given the
+    bytes Whisper decoded, the labelled speech the voiceprint was given, each
+    voice's audio after who spoke when, and this final's counts and tags
+    (the log line's, never its words).
+
     ``closed``: (time.monotonic(), the connection bytes received) when the
     final closed, so its connection seconds map to the camera's frame times
     (C11, identity design 12-03).  After an open mic's final is sent, when
@@ -2196,6 +2477,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     (owner 12-03: "leverage vision service for first voice signature
     acquisition").  One at a time per stream, never a loop; the stream's end
     waits for it as it waits for who spoke when (_SpeechLabels.close).
+
+    ``clip``: the connection carries one finished clip from a person's
+    device (transcribe_clip), answered at {"flushed": true}, after which the
+    phone sends the words as a turn at once.  Such a final's voice is heard
+    before this returns, so that turn's voice window already holds it, with
+    the sounds a speech agent wants, as the phone's route heard a clip
+    before it answered.  Any other stream's final with no labels (the
+    page's push-to-talk, an open mic before its labels act) is heard off
+    the path as before: the page acts on the final itself.  A labelled
+    final already waits for its voice; a call's is not heard here.
 
     Every final logs one line of counts and tags, never its words (ablation
     plan 12-03, 2.1): its start and end in connection seconds, its kind,
@@ -2214,6 +2505,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     import functools
     loop = asyncio.get_running_loop()
     pcm = audio_buffer.getvalue()
+    decoded_pcm = pcm       # what Whisper decodes, before any flush cut
     bytes_per_s = float(STREAM_SAMPLE_RATE * STREAM_BYTES_PER_SAMPLE)
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
     # On a thread, not the loop: the loop also reads every stream's audio and
@@ -2221,8 +2513,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
     # worker client queues concurrent calls under its own lock.
     decode_from = time.perf_counter()
-    text, lang, kept = await loop.run_in_executor(None, functools.partial(
-        _transcribe_final, audio_buffer, language=stt_lang, kind=kind))
+    text, lang, kept, failed = await loop.run_in_executor(None, functools.partial(
+        _transcribe_final, audio_buffer, language=stt_lang, kind=kind,
+        person=user_id if user_id and not call_id else None))
     decoded_at = time.perf_counter()
     notice = _stt_last_notice
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
@@ -2281,6 +2574,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # is heard whole as before.
     voiced = (heard.speech_of(start_s, pcm)
               if heard is not None and start_s is not None else None)
+    labelled = voiced       # the labels' speech, before C8b (#336's record)
     # C8b: labelled speech under voiceprint's MIN_SECONDS (a one-word answer,
     # "Ball!") gives CAM++ too little to take a voiceprint from, so the final
     # is heard whole, as before C8 and as a final with no labels.  A final
@@ -2290,6 +2584,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         voiced = None
     sent =len(words) if words and text else len(text.split())
     tags, out_at = [], None
+    # What the voice hearing got (#336's record): 'voices' (each voice's
+    # audio, S4), 'whole', 'speech' (the labelled speech) or 'none' (no
+    # voiceprint); None when nothing was heard.  Each voice's clip is kept
+    # for the record, which writes after the send.
+    handed, voices = None, []
     if text:
         # S4: who spoke when, before the send, only when a label window over
         # this utterance heard two or more voices (rv_1ab3 F2); a one-voice
@@ -2316,7 +2615,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                     tag = (told or {}).get('voice') or '?'
                     if said and tag not in tags:
                         tags.append(tag)
-                each_heard = True
+                    if record is not None:
+                        voices.append((tag, audio))
+                each_heard, handed = True, 'voices'
                 shown = _grouped_final(named) or text
         out_at = time.perf_counter()
         await websocket.send(json.dumps({
@@ -2344,9 +2645,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             call_id, user_id, pcm, text, lang)
         # Which voice said it, for the person's voice window (the one place,
         # core.resonance_identifier; a hint for the agent's turn, never a
-        # gate).  The phone's transcribe route already does this; the desktop
-        # mic's stream never did, so nothing it heard reached the window.  A
-        # call stream is not heard here.  An open mic's final with two or
+        # gate).  Every device's speech is heard here, the desktop mic's
+        # stream and a phone's clip alike (transcribe_clip; owner 2026-12-05:
+        # one place where the two meet).  A call stream is not heard here.  An open mic's final with two or
         # more voices was heard voice by voice above (S4); with one voice or
         # no answer it is heard whole, as before, and the stream waits for
         # that line so its end does not cut it off.
@@ -2354,6 +2655,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             if lane is not None:
                 told = await loop.run_in_executor(None, functools.partial(
                     _hear_voice, user_id, pcm, text, voiced=voiced))
+                handed = 'whole' if voiced is None else 'speech' if voiced else 'none'
                 tags = [(told or {}).get('voice') or '?']
                 # C11: a voice no persona profile named, alone in its labels,
                 # may be bound by sight; bind_by_sight decides the rest (the
@@ -2368,7 +2670,10 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                         None, _bind_by_sight, user_id, voiced,
                         closed[0] - (back - s), closed[0] - (back - e))
             else:
-                loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                hearing = loop.run_in_executor(None, _hear_voice, user_id, pcm, text)
+                if clip:
+                    await hearing   # a clip is answered at flushed (``clip``)
+                handed = 'whole'
     elif pcm and user_id and not call_id and (voiced or _phones_wanted(user_id)):
         # A finished utterance Whisper wrote no words for still goes to the
         # phonetic model while the person's agent works on speech: a soft or
@@ -2382,6 +2687,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         hear = (_hear_voice if voiced is None
                 else functools.partial(_hear_voice, voiced=voiced))
         loop.run_in_executor(None, hear, user_id, pcm, '')
+        handed = 'whole' if voiced is None else 'speech' if voiced else 'none'
         if notice:
             await websocket.send(json.dumps({'notice': notice}))
     elif notice:
@@ -2389,6 +2695,15 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # voice model is still downloading).  Its own message, never a
         # transcript, so no page takes it for speech.
         await websocket.send(json.dumps({'notice': notice}))
+    if failed and not text:
+        # The decode failed (the worker crashed, timed out or was held back),
+        # which is not "nothing was said".  Its own message, never a
+        # transcript: the desktop page's open mic acts on text, a notice and
+        # an empty final, push-to-talk on text alone, and neither reads
+        # 'error', so the desktop mic sees nothing new; a phone's clip
+        # (transcribe_clip) answers it as a failure, so the phone falls back
+        # as before.
+        await websocket.send(json.dumps({'error': failed}))
     # C13: the camera, where an agent already has it on, teaches speech or
     # not about the words NeMo left undecided, kept or dropped: after the
     # send, off the final's path, as the stream's one camera question in
@@ -2406,6 +2721,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             lane.sight = loop.run_in_executor(
                 None, _taught_by_sight, user_id, signals,
                 closed[0] - (back - s), closed[0] - (back - e))
+    if record is not None:
+        # #336: this final's audio as each model got it, and the log line's
+        # counts and tags (never its words), written after the send.
+        record.final(
+            decoded_pcm, end, len(pcm), labelled,
+            heard.spans_in(start_s, start_s + len(pcm) / bytes_per_s)
+            if heard is not None and start_s is not None else None,
+            voices=voices, kind=kind, decoded=decoded, sent=sent, language=lang,
+            tags=tags, undecided=len(undecided), judged_out=judged_out,
+            tail=judged, voiceprint=handed, person=bool(user_id))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
@@ -2740,8 +3065,12 @@ def _maybe_ingest_audio_sensor(
         WS ``user_id`` param when the client sends one, else the boot-declared
         owner (HEVOLVE_OWNER_USER_ID). That fallback is bounded: the STT server
         binds 127.0.0.1 only (start_stt_stream_server), so an identity-less
-        connection is a process on the owner's own machine, the same trust
-        source hive_guardrails uses for daemon goals. With no owner declared
+        connection is a process on this machine, the same trust source
+        hive_guardrails uses for daemon goals.  Since 5f610cb00 that includes
+        transcribe_clip relaying an uploaded clip whose sender the route
+        could not name: on the desktop only a local caller can send one; on
+        central, a caller whose token names no user.  Such a clip is taken
+        as the owner's like any identity-less stream. With no owner declared
         it skips rather than guesses. The reading records where the identity
         came from (``identity_source``, also folded into ``sensor_id``) so an
         owner-attributed segment stays identifiable later.
@@ -3440,6 +3769,12 @@ async def _stt_stream_handler(websocket):
     # push-to-talk: nobody releases it, so its utterance ends at a pause, as a
     # call's does.  The stream says so in its {type:config, continuous:true}.
     continuous = False
+    # A connection that carries one finished clip (a phone's upload,
+    # transcribe_clip) says so in its {type:config, clip:true}: nobody watches
+    # live words for it, so no interim is decoded, and its final does not
+    # wait behind one (owner 2026-12-05: the phone's speech meets the desktop
+    # mic's here, at the same final).
+    clip = False
     # The reader never waits on a decode (owner's mic 2026-11-24 14:39: audio
     # arrived in bursts and the socket closed unseen).  Interims run one at a
     # time beside it, a window it could not start is skipped for a newer one;
@@ -3468,6 +3803,19 @@ async def _stt_stream_handler(websocket):
     # front of the open buffer, so no label rule acts (the buffer's start is
     # computed from its length).
     flush_task = None
+    # #336: what the models hear on this device's own mic, kept as audio
+    # while the device's owner has switched it on (hearing_record); never a
+    # call's, which carries other people's voices.  Off, it only reads the
+    # switch.  It never raises into the stream.
+    record = None
+    try:
+        from integrations.audio import hearing_record
+        if not call_id:
+            record = hearing_record.Record('mic', rate=STREAM_SAMPLE_RATE,
+                                           width=STREAM_BYTES_PER_SAMPLE)
+    except Exception:
+        hearing_record = None
+        logger.warning("STT stream: no hearing record for this stream", exc_info=True)
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -3499,6 +3847,7 @@ async def _stt_stream_handler(websocket):
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
         lang_now = stt_lang
+        clip_now = clip
         utterance = _close_utterance()
         # The speech labels as they stand when this utterance closes: its
         # words are kept by them (_HeardSpeech).  Its start is taken by
@@ -3523,7 +3872,8 @@ async def _stt_stream_handler(websocket):
                                          user_id, kind=kind, carry_into=carry_into,
                                          heard=heard, end=end,
                                          lane=labels if heard is not None else None,
-                                         tail=tail, closed=closed)
+                                         tail=tail, closed=closed, record=record,
+                                         clip=clip_now)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -3595,6 +3945,14 @@ async def _stt_stream_handler(websocket):
                             stt_lang = _cfg_lang
                         if ctrl.get('continuous') is True:
                             continuous = True
+                        if ctrl.get('clip') is True:
+                            clip = True
+                        # Which mic the page opened, as it says (#336): the
+                        # device's name and its echo, noise and gain processing.
+                        if hearing_record is not None and isinstance(ctrl.get('mic'), dict):
+                            logger.info("STT stream mic: %s", hearing_record.mic_line(ctrl['mic']))
+                        if record is not None:
+                            record.config(ctrl)
                         continue
                 except (json.JSONDecodeError, ValueError):
                     logger.debug("_stt_stream_handler: swallowed json.JSONDecodeError, ValueError", exc_info=True)
@@ -3626,6 +3984,8 @@ async def _stt_stream_handler(websocket):
                 received += len(chunk_pcm)
                 if labels is not None:
                     labels.hear(chunk_pcm)
+                if record is not None:
+                    record.frames(chunk_pcm, received - len(chunk_pcm))
 
             buf_size = audio_buffer.getbuffer().nbytes
             labels_act = False
@@ -3702,6 +4062,8 @@ async def _stt_stream_handler(websocket):
                                     # Words were shown for it: they come off the page.
                                     _drop_utterance()
                                 _cut_head(audio_buffer, cut_to - head)
+                                if record is not None:
+                                    record.cut(head, cut_to)
                                 # The interim tick counts bytes received since
                                 # the last interim: a cut comes off its mark too.
                                 last_transcribe_size -= cut_to - head
@@ -3735,7 +4097,7 @@ async def _stt_stream_handler(websocket):
             # interim is still decoding, no second one starts: the next starts
             # on the newest window once it is done, so interims never queue up
             # behind the speaker.
-            if (buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
+            if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
                     and not (labels_act and not labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
@@ -3744,7 +4106,9 @@ async def _stt_stream_handler(websocket):
                 interim_task = asyncio.ensure_future(_send_interim(
                     websocket, interim_buf, stt_lang,
                     on_words=functools.partial(_words_shown, shown['utterance']),
-                    on_quiet=functools.partial(_quiet_heard, shown['utterance'])))
+                    on_quiet=functools.partial(_quiet_heard, shown['utterance']),
+                    person=user_id if user_id and not call_id else None,
+                    record=record, end=received))
 
     except Exception as e:
         ended_by = e
@@ -3761,6 +4125,8 @@ async def _stt_stream_handler(websocket):
             # Who spoke when (C3, S4): a request still in flight finishes
             # before the stream ends.
             await labels.close()
+        if record is not None:
+            record.close()
         # Seen at INFO: on 2026-11-24 the owner's mic socket ended at ~14:39
         # with only a DEBUG line, and the page kept showing Stop.
         logger.info(
@@ -3773,17 +4139,22 @@ async def _stt_stream_handler(websocket):
 
 
 async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
-                        on_quiet=None) -> None:
+                        on_quiet=None, person=None, record=None, end=None) -> None:
     """Decode one interim window on a thread and send its words, if any.
 
     Runs beside the stream's reader (see _stt_stream_handler), never in it.
     ``on_words``: called once the words are sent, so the handler knows the
-    page was shown words for this utterance."""
+    page was shown words for this utterance.  ``person``: the user whose own
+    mic this is, None for a call (_narrowing_languages).  ``record``: the
+    stream's hearing record (#336), told where the window ends in the
+    connection (``end``, bytes) and how many words it decoded."""
     import asyncio
     import functools
     try:
         text, lang, quiet = await asyncio.get_running_loop().run_in_executor(
-            None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang))
+            None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang,
+                                    person=person))
+        nbytes = interim_buf.getbuffer().nbytes
         # ``on_quiet``: how long the model's words have been stopped; the
         # handler ends the utterance on it (STREAM_PAUSE_SECONDS).
         if (text or '').strip() and quiet is not None and on_quiet is not None:
@@ -3794,6 +4165,8 @@ async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
             }))
             if on_words is not None:
                 on_words()
+        if record is not None and end is not None:
+            record.interim(end, nbytes, text, lang)
     except Exception as e:
         logger.debug(f"STT stream: an interim was not sent: {e}")
 
@@ -3905,21 +4278,26 @@ _stt_last_notice: Optional[str] = None
 _decode_timing = threading.local()
 
 
-def _transcribe_with_quiet(audio_buffer, language=None):
-    """One interim decode: (words, language, quiet seconds after the last word)."""
-    text, lang = _transcribe_buffer(audio_buffer, keep_buffer=True, language=language)
+def _transcribe_with_quiet(audio_buffer, language=None, person=None):
+    """One interim decode: (words, language, quiet seconds after the last word).
+    ``person`` as for _transcribe_final, so a caption and the final it turns
+    into are decoded in the same language."""
+    text, lang = _transcribe_buffer(audio_buffer, keep_buffer=True, language=language,
+                                    languages=_narrowing_languages(person, language))
     return text, lang, getattr(_decode_timing, 'quiet_s', None)
 
 
 def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                        language: Optional[str] = None,
-                       kind: str = 'final') -> tuple:
+                       kind: str = 'final', languages=None) -> tuple:
     """Transcribe accumulated audio buffer on the STT worker (in this
     process only where no worker could be started: _stt_call).
 
     Returns (text, language) tuple.  ``language`` is an optional forced
     language code (from the stream's {type:config} message); None lets
-    faster-whisper auto-detect per utterance.
+    faster-whisper auto-detect per utterance.  ``languages``: the person's
+    languages and English, which a window Whisper is unsure of is decoded in
+    (_narrowed_language, in the worker).
 
     With ``keep_buffer`` False (the final path) the caller's buffer is
     EMPTIED before the decode, so a caller that also needs the utterance's
@@ -3934,12 +4312,17 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
     process) stay alive.  Where no worker could be started the decode is in
     this process and has no such wall.
     Each answer also sets _stt_last_notice (its plain-words notice, or None).
+    A decode that failed (the worker crashed, timed out or was held back, or
+    answered with no transcript) is still ('', 'unknown'), and says why on
+    this thread's _decode_timing.failed, so a final can tell its client it
+    was not heard, which is not the same as nothing said (_emit_final).
     """
     global _stt_last_notice
     import tempfile
 
     _decode_timing.quiet_s = None
     _decode_timing.kept_words = None
+    _decode_timing.failed = None
     buf_bytes = audio_buffer.getvalue()
     # Only an empty buffer is skipped.  Until 2026-11-30 anything under one
     # second came back empty with no decode, which lost one-word answers
@@ -3969,14 +4352,26 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             'op': 'transcribe',
             'audio_path': tmp.name,
             'language': language,
+            'languages': list(languages) if languages else None,
             # A final (keep_buffer False) is a finished utterance, named by
             # how it ended (``kind``); an interim is ghost text a final will
             # replace.
             'closed': False if keep_buffer else kind,
         })
         _stt_last_notice = None
-        if 'error' in result and not result.get('raw_json'):
-            logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
+        # The phone route's own rule (voice_transcribe, hart_intelligence_
+        # entry): an error with no words is a failed decode, whatever its
+        # shape.  The engine chain's
+        # "No STT engine available" comes back through _synthesize as
+        # {'raw_json': raw, **parsed}, which the old test (no raw_json)
+        # passed as "nothing said": a phone's clip got a 200 with no words
+        # and no fallback (rv_5f61 F1).  A notice ("the voice model is still
+        # downloading") carries no error and stays a notice.  An interim's
+        # failure is not logged: its final's is, once per utterance.
+        if result.get('error') and not result.get('text'):
+            if not keep_buffer:
+                logger.warning(f"Streaming STT transcribe failed (returning empty text): {result.get('error')}")
+            _decode_timing.failed = str(result.get('error') or 'the speech worker failed')
             return ('', 'unknown')
         raw = result.get('raw_json') or json.dumps(result)
         try:
@@ -3986,9 +4381,11 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             _decode_timing.kept_words = parsed.get(KEPT_WORDS)
             return (parsed.get('text', ''), parsed.get('language', 'unknown'))
         except json.JSONDecodeError:
+            _decode_timing.failed = 'the speech worker answered with no transcript'
             return ('', 'unknown')
     except Exception as e:
         logger.warning(f"Streaming STT transcribe failed (returning empty text): {e}", exc_info=True)
+        _decode_timing.failed = str(e) or type(e).__name__
         return ('', 'unknown')
     finally:
         if tmp is not None:
@@ -3996,6 +4393,10 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
                 os.unlink(tmp.name)
             except Exception:
                 logger.exception("_transcribe_buffer: swallowed Exception")
+
+
+#: One start of the stream server at a time (start_stt_stream_server).
+_stt_ws_start_lock = threading.Lock()
 
 
 def start_stt_stream_server(port: int = 0) -> Optional[int]:
@@ -4008,11 +4409,24 @@ def start_stt_stream_server(port: int = 0) -> Optional[int]:
 
     Returns:
         Actual port number, or None if failed.
-    """
-    global _stt_ws_server, _stt_ws_port
 
+    One start at a time (_stt_ws_start_lock): transcribe_clip starts the
+    server from request threads on a node where nothing else did, and two
+    starts at once raced for the one port; the start that lost the bind
+    cleared the winner's port, so every later clip found no server
+    (rv_5f61 P1, 4 of 8 trials).
+    """
     if _stt_ws_port is not None:
         return _stt_ws_port  # already running
+    with _stt_ws_start_lock:
+        if _stt_ws_port is not None:
+            return _stt_ws_port
+        return _start_stt_stream_server(port)
+
+
+def _start_stt_stream_server(port: int) -> Optional[int]:
+    """start_stt_stream_server's start, under _stt_ws_start_lock."""
+    global _stt_ws_server, _stt_ws_port
 
     if port == 0:
         try:
@@ -4051,6 +4465,7 @@ def start_stt_stream_server(port: int = 0) -> Optional[int]:
         global _stt_ws_server, _stt_ws_port
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        bound = []      # this thread's own port, once its server bound
 
         try:
             import websockets
@@ -4066,13 +4481,19 @@ def start_stt_stream_server(port: int = 0) -> Optional[int]:
                     actual_port = server.sockets[0].getsockname()[1]
                 _stt_ws_server = server
                 _stt_ws_port = actual_port
+                bound.append(actual_port)
                 logger.info(f"Streaming STT WebSocket server on ws://127.0.0.1:{actual_port}")
                 await asyncio.Future()  # run forever
 
             loop.run_until_complete(_serve())
         except Exception as e:
             logger.error(f"STT stream server failed: {e}")
-            _stt_ws_port = None
+            # Only a server that bound here clears the port.  A start that
+            # lost the bind (one that outlived its 3 s wait, beside a later
+            # start) never set it, and must not clear the winner's
+            # (rv_5f61 P1).
+            if bound:
+                _stt_ws_port = None
 
     thread = threading.Thread(target=_run_server, daemon=True, name='stt-stream-ws')
     thread.start()
@@ -4365,7 +4786,8 @@ def _synthesize(_model, req: dict) -> dict:
     model_size = req.get('model_size')     # stamped by the parent's _stt_call
     if op == 'transcribe':
         raw = _transcribe_impl(req.get('audio_path'), req.get('language'),
-                               model_size, closed=req.get('closed') or False)
+                               model_size, closed=req.get('closed') or False,
+                               languages=req.get('languages'))
     elif op == 'detect_language':
         raw = _detect_language_impl(req.get('audio_path'), model_size)
     else:

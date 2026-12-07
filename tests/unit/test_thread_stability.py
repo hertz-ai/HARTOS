@@ -425,25 +425,37 @@ class TestPackagingModules:
 class TestSQLiteConfig:
     """Verify SQLite is configured for concurrent thread safety."""
 
-    def test_busy_timeout_is_3000(self):
-        """busy_timeout must be 3000ms (3s) — fail fast to avoid watchdog restarts.
+    # The PRAGMAs moved out of get_engine's text into module constants the
+    # connect hook runs (SQLITE_BUSY_TIMEOUT_MS, SQLITE_BOOT_PRAGMAS;
+    # e278103a9), so these read the constants and what a real connection
+    # reports, as test_book_pipeline.py TestSchema does.
+    @staticmethod
+    def _real_connection_pragma(tmp_path, monkeypatch, name):
+        """``name``'s value on a real connection of the engine get_engine()
+        builds on a scratch file (its connect hook included)."""
+        from integrations.social import models as m
+        scratch = tmp_path / 'thread_stability.db'
+        monkeypatch.setattr(m, 'DB_PATH', str(scratch))
+        monkeypatch.setattr(m, 'DB_URL', 'sqlite:///%s' % scratch)
+        monkeypatch.setattr(m, '_engine', None)
+        with m.get_engine().connect() as conn:
+            return conn.exec_driver_sql('PRAGMA ' + name).scalar()
 
-        The PRAGMA text is the module constant SQLITE_BOOT_PRAGMAS (built from
-        SQLITE_BUSY_TIMEOUT_MS), which the engine's connect hook executes, so
-        the test reads what will really run and checks the hook runs it."""
-        import inspect
-        from integrations.social.models import (
-            SQLITE_BOOT_PRAGMAS, SQLITE_BUSY_TIMEOUT_MS, get_engine)
-        assert SQLITE_BUSY_TIMEOUT_MS == 3000
-        assert 'PRAGMA busy_timeout=3000;' in SQLITE_BOOT_PRAGMAS
-        assert 'SQLITE_BOOT_PRAGMAS' in inspect.getsource(get_engine)
+    def test_busy_timeout_is_3000(self, tmp_path, monkeypatch):
+        """busy_timeout must be 3000ms (3s) — fail fast to avoid watchdog restarts."""
+        from integrations.social import models as m
+        assert m.SQLITE_BUSY_TIMEOUT_MS == 3000
+        assert (f'PRAGMA busy_timeout={m.SQLITE_BUSY_TIMEOUT_MS};'
+                in m.SQLITE_BOOT_PRAGMAS)
+        assert self._real_connection_pragma(
+            tmp_path, monkeypatch, 'busy_timeout') == 3000
 
-    def test_wal_mode_enabled(self):
+    def test_wal_mode_enabled(self, tmp_path, monkeypatch):
         """WAL journal mode must be set for concurrent access."""
-        import inspect
-        from integrations.social.models import SQLITE_BOOT_PRAGMAS, get_engine
-        assert 'PRAGMA journal_mode=WAL;' in SQLITE_BOOT_PRAGMAS
-        assert 'SQLITE_BOOT_PRAGMAS' in inspect.getsource(get_engine)
+        from integrations.social import models as m
+        assert 'PRAGMA journal_mode=WAL;' in m.SQLITE_BOOT_PRAGMAS
+        assert self._real_connection_pragma(
+            tmp_path, monkeypatch, 'journal_mode') == 'wal'
 
     def test_check_same_thread_false(self):
         """check_same_thread must be False for multi-threaded access."""

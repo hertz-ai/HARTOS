@@ -177,6 +177,121 @@ def get_preferred_lang(request_override: Optional[str] = None) -> str:
     return 'en'
 
 
+# ── The languages speech is heard in ────────────────────────────────
+
+def _is_language_key(key) -> bool:
+    """A key an agent saved a language under: its name says so (the speech
+    agent's home_language, a preferred_language, a learning_language, a
+    target_lang).  The agent chooses the name (owner 2026-12-05 ~14:30 IST:
+    "agents shd have control over this"); the value must still name a
+    language (language_codes) to count."""
+    return isinstance(key, str) and 'lang' in key.lower()
+
+
+def _agent_set_languages(store) -> List[str]:
+    """Every language this person's agent saved for them, in the store's
+    order and once each: under a key whose name says language, at the top of
+    the store or one level inside a saved object (the speech agent saved
+    {"child_name": ..., "home_language": "Tamil"} as one value)."""
+    codes: List[str] = []
+    if not isinstance(store, dict):
+        return codes
+    for key, value in store.items():
+        if _is_language_key(key):
+            found = language_codes(list(value.values()) if isinstance(value, dict) else value)
+        elif isinstance(value, dict):
+            found = [code for inner_key, inner in value.items() if _is_language_key(inner_key)
+                     for code in language_codes(inner)]
+        else:
+            continue
+        for code in found:
+            if code not in codes:
+                codes.append(code)
+    return codes
+
+
+_language_names_cache: Optional[dict] = None
+
+
+def _language_names() -> dict:
+    """Lower-cased language name, native name or code -> base ISO 639-1 code,
+    from the two language tables core.constants already keeps
+    (SUPPORTED_LANG_DICT's English names, NON_LATIN_SCRIPT_NAMES' native ones
+    in brackets)."""
+    global _language_names_cache
+    if _language_names_cache is None:
+        from core.constants import NON_LATIN_SCRIPT_NAMES
+        names = {}
+        for code, name in SUPPORTED_LANG_DICT.items():
+            base = code.split('-', 1)[0].lower()
+            names.setdefault(code.lower(), base)
+            names.setdefault(name.lower(), base)
+        for code, name in NON_LATIN_SCRIPT_NAMES.items():
+            native = name.split('(', 1)[1].rstrip(')').strip() if '(' in name else ''
+            if native:
+                names.setdefault(native.lower(), code.split('-', 1)[0].lower())
+        _language_names_cache = names
+    return _language_names_cache
+
+
+def language_codes(value) -> List[str]:
+    """The languages a saved answer names, as base ISO 639-1 codes, in its
+    order and once each: a code ('ta', 'ta-IN'), a name ('Tamil'), a native
+    name ('தமிழ்'), a name with a note ('Chinese (Mandarin)'), or several
+    ('Tamil and English').  [] for an answer that names no language (True,
+    'Okay', '<home_language>'): the next source applies (owner 2026-12-05)."""
+    import re
+    parts = value if isinstance(value, (list, tuple)) else [value]
+    names = _language_names()
+    codes: List[str] = []
+    for part in parts:
+        if not isinstance(part, str):
+            continue
+        # 'or' separates only as a spaced word ('Tamil or English'): alone it
+        # is Odia's own code ('or', 'or-IN'), which a bare \bor\b split away
+        # (rv_L2 N1 on f96478f58).
+        for piece in re.split(r'[,/&+;]|\band\b|\s+or\s+', part, flags=re.IGNORECASE):
+            key = piece.strip().strip('.').strip().lower()
+            code = (names.get(key) or names.get(key.split('(', 1)[0].strip())
+                    or names.get(key.replace('_', '-').split('-', 1)[0]))
+            if code and code not in codes:
+                codes.append(code)
+    return codes
+
+
+def stt_languages(user_id, prompt_id=None) -> List[str]:
+    """The languages a window of this person's own mic is decoded in when
+    Whisper is unsure of its guess: every language their current agent
+    (``prompt_id``) saved for them, their preferred language, and English.
+
+    The agent has control (owner 2026-12-05 ~14:30 IST: "agents shd have
+    control over this (the agent set preferred language I already
+    mentioned)"): the language its own ask saved, a mid-conversation change,
+    and a language the person is learning all count, under whatever key the
+    agent named for it (_agent_set_languages).  The preferred language
+    (get_preferred_lang: hart_language.json, env, onboarding) is always in,
+    so a language being learned never pushes out the one the person already
+    speaks, and the learned one is never narrowed away (owner, same hour:
+    "the language narrower shd not penalise the new language the user is
+    learning while biased towards the language he already speaks as well").
+    A saved answer that names no language is skipped.  The agent's languages
+    first, 'en' last.  Never raises: a store that cannot be read leaves the
+    preferred language and English."""
+    codes: List[str] = []
+    if user_id and prompt_id:
+        try:
+            from core.agent_tools import person_store_for
+            from core.cache_loaders import load_agent_data
+            codes = _agent_set_languages(load_agent_data(person_store_for(user_id, prompt_id)))
+        except Exception:
+            logger.warning("stt_languages: the languages the person's agent saved could "
+                           "not be read; the preferred language applies", exc_info=True)
+    for code in language_codes(get_preferred_lang()):
+        if code not in codes:
+            codes.append(code)
+    return [code for code in codes if code != 'en'] + ['en']
+
+
 # ── Write-side + on-change subscriber bus ───────────────────────────
 
 _listeners: List[Callable[[Optional[str], str], None]] = []

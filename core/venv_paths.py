@@ -74,19 +74,30 @@ def venv_root() -> str:
     """
     override = os.environ.get("NUNBA_VENV_ROOT_OVERRIDE", "").strip()
     if override:
-        os.makedirs(override, exist_ok=True)
+        # Not created here: the override can be the person's chosen models
+        # folder on a drive that is not attached now, and a folder made on
+        # every call turned that into an error before a venv still under an
+        # earlier root could be found (#149 review rv_149 C2).  The venv
+        # builder makes its own folder (tts.backend_venv.ensure_venv).
         return override
 
     global _VENV_ROOT_CACHE
     if _VENV_ROOT_CACHE is not None:
         return _VENV_ROOT_CACHE
 
-    from core.platform_paths import get_data_dir
-    base = os.path.join(str(get_data_dir()), "data", "venvs")
+    base = default_venv_root()
 
     os.makedirs(base, exist_ok=True)
     _VENV_ROOT_CACHE = base
     return base
+
+
+def default_venv_root() -> str:
+    """``<data_dir>/data/venvs``: where venvs live when no other root is set.
+    Nothing is created here; Nunba's desktop/models_location.py names it as the
+    earlier root when the person moves their models folder (#149)."""
+    from core.platform_paths import get_data_dir
+    return os.path.join(str(get_data_dir()), "data", "venvs")
 
 
 def validate_backend_name(backend: str) -> None:
@@ -106,10 +117,43 @@ def validate_backend_name(backend: str) -> None:
 _validate_backend_name = validate_backend_name
 
 
+def _earlier_venv_roots() -> List[str]:
+    """The venv roots in use before the person moved their models folder:
+    ``NUNBA_VENV_ROOT_EARLIER`` (os.pathsep-joined), set by the app beside
+    NUNBA_VENV_ROOT_OVERRIDE when it applies the chosen folder (Nunba
+    desktop/models_location.py).  Unset, no other root is ever read, so a
+    test that points the override at a scratch folder stays inside it."""
+    from core.platform_paths import _off_the_real_root_under_test, _platform_default_data_dir
+    raw = os.environ.get("NUNBA_VENV_ROOT_EARLIER", "")
+    # A test process that inherited the app's variable is kept off the
+    # person's real venvs by the one under-test guard (review rv_149 M6).
+    real = os.path.join(_platform_default_data_dir(), "data", "venvs")
+    return [_off_the_real_root_under_test(p.strip(), real, "earlier_venvs")
+            for p in raw.split(os.pathsep) if p.strip()]
+
+
+def _python_in(vpath: str) -> str:
+    """Where a venv at ``vpath`` keeps its interpreter on this platform."""
+    if sys.platform == "win32":
+        return os.path.join(vpath, "Scripts", "python.exe")
+    return os.path.join(vpath, "bin", "python")
+
+
 def venv_path(backend: str) -> str:
-    """Return the directory for a specific backend's venv."""
+    """Return the directory for a specific backend's venv.
+
+    A venv built under an earlier root (_earlier_venv_roots) before the
+    person moved their models folder stays there and is used where it is,
+    never built again (#149); every backend without one goes to venv_root().
+    """
     validate_backend_name(backend)
-    return os.path.join(venv_root(), backend)
+    path = os.path.join(venv_root(), backend)
+    if not os.path.isfile(_python_in(path)):
+        for root in _earlier_venv_roots():
+            earlier = os.path.join(root, backend)
+            if earlier != path and os.path.isfile(_python_in(earlier)):
+                return earlier
+    return path
 
 
 def venv_python(backend: str) -> str:
@@ -118,10 +162,7 @@ def venv_python(backend: str) -> str:
     The path is returned whether or not the venv exists on disk.  Use
     ``venv_python_if_exists`` for the existence-checked variant.
     """
-    vpath = venv_path(backend)
-    if sys.platform == "win32":
-        return os.path.join(vpath, "Scripts", "python.exe")
-    return os.path.join(vpath, "bin", "python")
+    return _python_in(venv_path(backend))
 
 
 # ── Which interpreter builds a backend venv, and did it build this one ───────
@@ -220,22 +261,31 @@ def venv_mismatch(backend: Optional[str]) -> Optional[str]:
         return None
     if not os.path.isfile(candidate):
         return None
-    vpath = venv_path(backend)
+    return venv_mismatch_at(venv_path(backend), f"venv {backend!r}")
+
+
+def venv_mismatch_at(vpath: str, label: str = "venv") -> Optional[str]:
+    """``venv_mismatch`` for a venv at a path (a model tool's own
+    ``<tool>/.venv``): why it may not be used by this process, or None when
+    ``venv_creator_python()`` built it.  A venv built by any other Python (a
+    hand-built one) is refused: owner 12-04, "all model inference via model
+    management only ever, if we are manually creating then it;s not part of
+    product"."""
     want_home = _creator_home()
     want_version = "%d.%d" % sys.version_info[:2]
     if not want_home:
-        return (f"venv {backend!r} at {vpath}: this process has no "
+        return (f"{label} at {vpath}: this process has no "
                 f"interpreter to run backend venvs with")
     cfg = _read_pyvenv_cfg(vpath)
     if not cfg:
-        return (f"venv {backend!r} at {vpath} has no readable pyvenv.cfg, so "
+        return (f"{label} at {vpath} has no readable pyvenv.cfg, so "
                 f"what built it is unknown; this process runs venvs built "
                 f"from {want_home} (Python {want_version})")
     home = cfg.get("home", "")
     version = cfg.get("version") or cfg.get("version_info") or ""
     got_version = ".".join(version.split(".")[:2])
     if not home or not _same_dir(home, want_home) or got_version != want_version:
-        return (f"venv {backend!r} at {vpath} was built from {home or '?'} "
+        return (f"{label} at {vpath} was built from {home or '?'} "
                 f"(Python {version or '?'}); this process runs venvs built "
                 f"from {want_home} (Python {want_version})")
     return None

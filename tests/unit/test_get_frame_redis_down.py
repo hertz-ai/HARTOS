@@ -56,13 +56,14 @@ def test_refused_redis_means_no_frame(helper):
 
 
 def test_camera_tool_reports_no_camera_frame_not_a_redis_error(helper):
-    # No frame is a failure of the camera question (it raises, and
-    # core.tool_logging turns that into the failure envelope; see
-    # test_camera_tool_no_frame_is_a_failure.py), but what it says is the
-    # camera, never the Redis connect that failed underneath.
+    # No frame is a failure of the camera question (it raises the refusal,
+    # core.tool_refusal.ToolRefused, which the executor's one catch hands
+    # the model; see test_camera_tool_no_frame_is_a_failure.py), but what it
+    # says is the camera, never the Redis connect that failed underneath.
+    from core.tool_refusal import ToolRefused
     with patch.object(helper, 'redis_client') as rc:
         rc.get.side_effect = _refused()
-        with pytest.raises(RuntimeError) as err:
+        with pytest.raises(ToolRefused) as err:
             helper.get_user_camera_inp('what do you see?', 7, 'r-1')
     assert not isinstance(err.value, redis.RedisError)
     assert 'camera' in str(err.value).lower()

@@ -169,6 +169,10 @@ def test_a_parallel_handoff_does_not_also_dispatch_the_goal_prompt():
 #   - the distributed branch returns the submitted goal id the instant
 #     submit_goal returns, so the gate ran before any work existed: a4734e50
 #     was completed at 12:39:36, its task claimed at 12:43:46, finished ~12:47.
+#
+# The ledger is read only for a goal the dispatch handed to the hive
+# (handed_to_hive=True); a turn that ran here is judged by its own spend
+# (985c27dfc, item d).  So the ledger tests below pass handed_to_hive=True.
 
 
 class _Coordinator:
@@ -208,7 +212,7 @@ def test_new_spend_completes_when_there_is_no_ledger_entry():
 def test_outstanding_ledger_tasks_block_completion_without_a_noop_strike():
     g = Goal(spark=141, cfg={'spark_at_dispatch': 101})
     with _with_coordinator({'total_tasks': 1, 'completed': 0}):
-        _settle_dispatched_goal(Db(), g, 'g1')
+        _settle_dispatched_goal(Db(), g, 'g1', handed_to_hive=True)
     assert g.status == 'active', 'work in flight must not be reported complete'
     assert 'awaiting_verification_since' in g.config_json
     assert 'noop_dispatch_count' not in g.config_json,         'in-flight work must not collect noop strikes or it auto-pauses in 5 ticks'
@@ -218,7 +222,7 @@ def test_all_ledger_tasks_done_completes_and_records_the_grounding():
     g = Goal(spark=141, cfg={'spark_at_dispatch': 101,
                              'awaiting_verification_since': '2026-09-02T12:39:36'})
     with _with_coordinator({'total_tasks': 2, 'completed': 2}):
-        _settle_dispatched_goal(Db(), g, 'g1')
+        _settle_dispatched_goal(Db(), g, 'g1', handed_to_hive=True)
     assert g.status == 'completed'
     assert g.config_json['completion_grounding'] == 'ledger_tasks_complete'
     assert 'awaiting_verification_since' not in g.config_json,         'completion must clear the waiting trail'
@@ -229,7 +233,7 @@ def test_waiting_forever_is_bounded_by_a_pause_with_its_own_reason():
     g = Goal(spark=141, cfg={'spark_at_dispatch': 101,
                              'awaiting_verification_since': stale})
     with _with_coordinator({'total_tasks': 1, 'completed': 0}):
-        _settle_dispatched_goal(Db(), g, 'g1')
+        _settle_dispatched_goal(Db(), g, 'g1', handed_to_hive=True)
     assert g.status == 'paused'
     assert 'ledger never reported every task done' in g.config_json['pause_reason']
 
@@ -239,7 +243,7 @@ def test_an_unreadable_wait_timestamp_keeps_waiting_rather_than_pausing():
     g = Goal(spark=141, cfg={'spark_at_dispatch': 101,
                              'awaiting_verification_since': 'not-a-timestamp'})
     with _with_coordinator({'total_tasks': 1, 'completed': 0}):
-        _settle_dispatched_goal(Db(), g, 'g1')
+        _settle_dispatched_goal(Db(), g, 'g1', handed_to_hive=True)
     assert g.status == 'active'
 
 

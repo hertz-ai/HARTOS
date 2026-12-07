@@ -94,21 +94,26 @@ def test_get_response_group_hands_the_flag_to_create_agents(mock_flask_app):
 # ── the whole loop ────────────────────────────────────────────────────────────
 
 def _verifier_hard_rules(env, monkeypatch):
-    """One entry per verifier the run builds: is the HARD RULE in its prompt?"""
+    """One entry per verifier the run builds: is it told the old flag (the
+    HARD RULE, or can_perform_without_user_input in its formats)?  Owner
+    2026-12-04: no verifier is."""
     built = []
     real = env.cr.instantiate_status_verifier_agent
 
-    def _build(user_prompt, autonomous=False):
-        agent = real(user_prompt, autonomous=autonomous)
-        built.append(env.cr._USER_INPUT_HARD_RULE in agent.system_message)
+    def _build(user_prompt):
+        agent = real(user_prompt)
+        built.append('HARD RULE' in agent.system_message
+                     or 'can_perform_without_user_input' in agent.system_message)
         return agent
     monkeypatch.setattr(env.cr, 'instantiate_status_verifier_agent', _build)
     return built
 
 
-def _finish_approved_plan(env, request_id, turns=3, text='Build the agent now'):
+def _finish_approved_plan(env, request_id, turns=3, text='Build the agent now',
+                          text_is_the_persons=True):
     """The turns of a caller finishing an approved plan:
-    recipe(..., autonomous=True), as chat() calls it."""
+    recipe(..., autonomous=True), as chat() calls it.  ``text_is_the_persons``
+    False: a build resuming on its saved input on her turn."""
     from hartos.threadlocal import thread_local_data
     thread_local_data.set_request_id(request_id)
     faulthandler.dump_traceback_later(300, exit=True)
@@ -116,7 +121,8 @@ def _finish_approved_plan(env, request_id, turns=3, text='Build the agent now'):
     with env.app.app_context():
         for _ in range(turns):
             replies.append(env.cr.recipe(USER_ID, text, PROMPT_ID,
-                                         None, request_id, autonomous=True))
+                                         None, request_id, autonomous=True,
+                                         text_is_the_persons=text_is_the_persons))
             if env.cr.scheduler_check.get(UP):
                 break
     return replies
@@ -340,7 +346,7 @@ def test_her_answer_to_the_step_she_was_asked_about_is_taken_once(create_env):
     second = _finish_approved_plan(env, 'her-request-6', turns=1, text=HER_ANSWER)
 
     with env.app.app_context():
-        assert env.cr.ledger_user_answered(UP, 2, 0), 'her answer was not recorded'
+        assert env.lh.recorded_answer_requests(UP, 2, 0), 'her answer was not recorded'
     assert (env.prompts / f'{PROMPT_ID}_0_2.json').exists(), (
         f'step 2 did not close on her answer: {second!r}')
     assert not any(ask in second[0] for ask in ('need your input',
@@ -350,11 +356,16 @@ def test_her_answer_to_the_step_she_was_asked_about_is_taken_once(create_env):
 
 # ── one hold for the person (review of 5dfba1d2a) ────────────────────────────
 
+QUESTION_TO_HER = 'Are these three sources the right ones?'
+
+
 def _step_2_asks_her_after_a_pending_verdict(env):
-    """Step 2's first verdict holds it for a person (`pending` + `no`: on a
-    freed run the step goes back to the agent, PENDING).  The agent then
-    reports the question sent, and the verifier says `completed` + `no`
-    with no answer from her yet: the gate holds the step."""
+    """Step 2's first verdict is `pending` before the step has asked her
+    anything: on a freed run the step goes back to the agent, PENDING.  The
+    agent then puts its question to her (a send declared expects_reply true),
+    and the verifier says `completed` with no answer from her yet: the step's
+    ask is open, so the gate holds it (owner 2026-12-04).  Until then the
+    agent only said it asked, and the verifier's `no` alone held the step."""
     real_verifier = env.script.verifier
     real_assistant = env.script.assistant
     verdicts = []
@@ -381,7 +392,9 @@ def _step_2_asks_her_after_a_pending_verdict(env):
     def assistant(recipient, messages=None, sender=None, config=None):
         c = _content(env.script._last())
         if env.script.current() == 2 and '"status": "pending"' in c:
-            return True, 'I asked her to confirm the sources. @StatusVerifier please verify.'
+            env.script.tools[2] = ('send_message_to_user',
+                                   {'text': QUESTION_TO_HER, 'expects_reply': True})
+            return True, 'I will ask her to confirm the sources. @Helper please save step 2.'
         return real_assistant(recipient, messages, sender, config)
 
     env.script.verifier = verifier
@@ -404,9 +417,8 @@ def test_the_gate_records_her_wait_on_a_step_a_pending_verdict_left_waiting(
 
     assert verdicts == [2, 2], verdicts
     # The turn says the step waits for her, by the ONE hold-reply rule (#290
-    # commit 3): the step's own question, or, as here, where the agent only
-    # said it asked and no question of the step's is on record or in its
-    # window, a plain waiting line; never "Step 2 ... is waiting for your
+    # commit 3): the step's own question (or a plain waiting line when none
+    # is on record or in its window); never "Step 2 ... is waiting for your
     # reply" and never the creator's "isn't coming together".  The hold is
     # what this test pins.
     assert replies[0].strip() and not replies[0].startswith('Step '), replies
@@ -487,7 +499,7 @@ def test_a_step_the_loop_break_put_to_her_is_held_for_her_answer(
     if between == 'her_ask_is_re_posted':
         _finish_approved_plan(env, 'her-request-8', turns=1)
         with env.app.app_context():
-            assert not env.cr.ledger_user_answered(UP, 2, 0), (
+            assert not env.lh.recorded_answer_requests(UP, 2, 0), (
                 'the re-posted ask was recorded as her answer')
     else:
         _lose_the_flag(env)
@@ -495,7 +507,7 @@ def test_a_step_the_loop_break_put_to_her_is_held_for_her_answer(
     answer = _finish_approved_plan(env, 'her-request-9', turns=1, text=HER_ANSWER)
 
     with env.app.app_context():
-        assert env.cr.ledger_user_answered(UP, 2, 0), 'her answer was not recorded'
+        assert env.lh.recorded_answer_requests(UP, 2, 0), 'her answer was not recorded'
     assert (env.prompts / f'{PROMPT_ID}_0_2.json').exists(), (
         f'step 2 did not close on her answer: {answer!r}')
     assert not any(ask in answer[0] for ask in ('need your input',
