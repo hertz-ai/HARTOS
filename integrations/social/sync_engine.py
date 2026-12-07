@@ -11,6 +11,7 @@ import threading
 import requests
 from datetime import datetime
 
+from core.failure_log_pace import failure_cleared, log_repeated_failure
 from core.http_pool import pooled_get, pooled_post
 from dataclasses import dataclass
 from typing import Dict, Optional, Callable
@@ -1145,13 +1146,18 @@ def phone_reads_big_ids(device_public_key) -> bool:
         from integrations.social.consent_service import device_fingerprint
         link = get_link_manager().get_device_link(device_fingerprint(device_public_key))
         capabilities = getattr(link, 'capabilities', None)
-        return isinstance(capabilities, dict) and capabilities.get('prompt_id_bits') == 64
-    except Exception:
+    except Exception as e:
         # A failed lookup is a real failure (the phone gets the 32-bit list),
         # so it is seen, as mobile_adapter's lookup failure is (rv_346 F1).
-        logger.warning("agent list: the phone's device link was not read; it gets "
-                       "the 32-bit list", exc_info=True)
+        # Every agent list a phone asks for looks it up, so a lookup that
+        # keeps failing warns once, with its traceback, and is then counted
+        # until one works (rv_346b Finding A).
+        log_repeated_failure(logger, ('phone_link_lookup',), e,
+                             "agent list: the phone's device link was not read",
+                             'it gets the 32-bit list')
         return False
+    failure_cleared(('phone_link_lookup',))
+    return isinstance(capabilities, dict) and capabilities.get('prompt_id_bits') == 64
 
 
 def one_card_per_agent(prompts, id_of=lambda row: row.get('prompt_id')) -> list:

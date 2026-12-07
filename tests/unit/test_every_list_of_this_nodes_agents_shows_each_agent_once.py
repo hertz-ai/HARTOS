@@ -34,6 +34,16 @@ class _Answer:
     status_code = 200
 
 
+@pytest.fixture(autouse=True)
+def _phone_link_lookup_starts_fresh():
+    """phone_reads_big_ids paces its failure line under one key for the whole process (rv_346b
+    Finding A), so each test starts as if the lookup had never failed."""
+    from core import failure_log_pace
+    failure_log_pace.failure_cleared(('phone_link_lookup',))
+    yield
+    failure_log_pace.failure_cleared(('phone_link_lookup',))
+
+
 @pytest.fixture
 def agents_here(tmp_path, monkeypatch):
     """This node's agent folder: an unrelated agent, the desktop agent, then central's copy of it
@@ -161,4 +171,64 @@ def test_a_push_cache_that_cannot_be_written_is_a_warning(tmp_path, monkeypatch,
     monkeypatch.setattr(recipe_sync, '_PUSH_CACHE_FILE', str(not_a_folder / 'state.json'))
     with caplog.at_level(logging.DEBUG, logger=recipe_sync.logger.name):
         recipe_sync._store_push_cache({DESKTOP_ID: {'central_id': str(CENTRAL_COPY)}})
-    assert [r for r in caplog.records if r.levelno >= logging.WARNING]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings
+    assert warnings[0].exc_info, 'the failed write carries its traceback (rv_346b Finding A)'
+
+
+def test_an_unreadable_push_cache_is_warned_once_then_counted(tmp_path, monkeypatch, caplog):
+    """rv_346b Finding A: every agent list, ask, catalogue build and MCP list_agents reads the
+    push cache, so while it could not be read each of them wrote one more WARNING, without a
+    traceback, and the line did not say what follows.  Now the first is warned in full and says
+    what follows, the rest in the same five minutes are counted, and a good read clears it."""
+    cache = tmp_path / 'recipe_sync_state.json'
+    cache.write_text('{not json', encoding='utf-8')
+    monkeypatch.setattr(recipe_sync, '_PUSH_CACHE_FILE', str(cache))
+
+    def _warnings():
+        return [r for r in caplog.records
+                if r.levelno >= logging.WARNING and r.name == recipe_sync.logger.name]
+
+    with caplog.at_level(logging.DEBUG, logger=recipe_sync.logger.name):
+        for _ in range(3):
+            assert recipe_sync.recorded_central_ids() == {}
+    first = _warnings()
+    assert len(first) == 1, [r.getMessage() for r in first]
+    assert first[0].exc_info, 'the first failed read carries its traceback'
+    assert 'listed twice' in first[0].getMessage()
+
+    cache.write_text('{}', encoding='utf-8')
+    assert recipe_sync.recorded_central_ids() == {}
+    cache.write_text('{not json', encoding='utf-8')
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=recipe_sync.logger.name):
+        assert recipe_sync.recorded_central_ids() == {}
+    assert len(_warnings()) == 1, 'after a good read the next failure is warned in full again'
+
+
+def test_a_push_cache_whose_bytes_are_not_text_reads_as_no_cache(tmp_path, monkeypatch):
+    """rv_346b's note: bytes that are not UTF-8 raised past _load_push_cache into the ask list
+    and MCP list_agents, which do not catch it; such a cache reads as no cache."""
+    cache = tmp_path / 'recipe_sync_state.json'
+    cache.write_bytes(b'\xff\xfe\x00{')
+    monkeypatch.setattr(recipe_sync, '_PUSH_CACHE_FILE', str(cache))
+    assert recipe_sync.recorded_central_ids() == {}
+
+
+def test_a_phone_link_lookup_that_keeps_failing_is_warned_once(monkeypatch, caplog):
+    """rv_346b Finding A: phones list 55-93 times an hour (gui_app.log) and every failed lookup
+    wrote a WARNING with a traceback.  The first is warned in full; the rest are counted."""
+    import core.peer_link.link_manager as link_manager
+    from integrations.social import sync_engine
+
+    def _down():
+        raise RuntimeError('link manager down')
+    monkeypatch.setattr(link_manager, 'get_link_manager', _down)
+    with caplog.at_level(logging.DEBUG, logger=sync_engine.logger.name):
+        for _ in range(3):
+            assert sync_engine.phone_reads_big_ids('a-device-key') is False
+    warnings = [r for r in caplog.records
+                if r.levelno >= logging.WARNING and r.name == sync_engine.logger.name]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    assert warnings[0].exc_info
+    assert '32-bit' in warnings[0].getMessage()

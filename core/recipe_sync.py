@@ -47,8 +47,14 @@ claims_system_agent), and then it answers 404.
 
 Best-effort: every push/pull is wrapped in try/except so a sync
 failure (offline, central down, schema mismatch) never blocks
-the user-facing flow.  All failures log at debug; only the rare
-schema-version mismatch warns.
+the user-facing flow.  These warn: a push central refused or that
+failed, a pull skipped on a schema mismatch, an unsafe file name in a
+pulled bundle, and a push cache that cannot be read or written; a push
+cache read that keeps failing warns once, with its traceback, and is
+then counted (core.failure_log_pace).  These log at debug: a pull
+central refused or that failed, a pulled file that could not be
+written, a file left out of a push because it could not be read, and a
+push cache that does not exist yet, as on every new node.
 """
 
 import hashlib
@@ -58,6 +64,8 @@ import os
 import re
 import time
 from typing import Dict, List, Optional
+
+from core.failure_log_pace import failure_cleared, log_repeated_failure
 
 logger = logging.getLogger('hevolve.recipe_sync')
 
@@ -69,7 +77,9 @@ SCHEMA_VERSION: int = 1
 #: Per-prompt last-pushed checksum cache file - skips redundant cloud
 #: writes during multi-flow CREATE (each flow triggers a push; if the
 #: bundle didn't change we can skip the network roundtrip).  See M7
-#: in the post-shipment idempotency review.
+#: in the post-shipment idempotency review.  Since #346 it also keeps
+#: the id central knows each pushed agent by (recorded_central_ids),
+#: which the agent lists read to show each agent once.
 _PUSH_CACHE_FILE: str = os.path.join(
     os.path.expanduser('~'), '.hevolve', 'recipe_sync_state.json')
 
@@ -134,24 +144,35 @@ def _load_push_cache() -> dict:
     and, since #346, the id central knows it by (recorded_central_ids, which
     the agent lists read to show each agent once).  Returns {} on missing or
     corrupt.  No cache yet is expected (DEBUG); one that cannot be read
-    loses every recorded central id, so those agents show twice, and is a
-    WARNING (rv_346 F3)."""
+    (not JSON, not UTF-8 text, or the read itself fails) loses every
+    recorded central id, so those agents show twice, and is a WARNING
+    (rv_346 F3).  Every agent list reads it, so a cache that keeps failing
+    warns once with its traceback and is then counted until a read works
+    (core.failure_log_pace, rv_346b Finding A)."""
+    key = ('push_cache', _PUSH_CACHE_FILE)
     try:
         with open(_PUSH_CACHE_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            cache = json.load(f)
     except FileNotFoundError:
+        failure_cleared(key)
         logger.debug('recipe_sync: no push cache yet at %s', _PUSH_CACHE_FILE)
         return {}
-    except (json.JSONDecodeError, OSError) as e:
-        logger.warning('recipe_sync: push cache %s not read: %s', _PUSH_CACHE_FILE, e)
+    except (OSError, ValueError) as e:
+        # ValueError covers both bytes that are not UTF-8 (UnicodeDecodeError)
+        # and text that is not JSON (JSONDecodeError).
+        log_repeated_failure(
+            logger, key, e, f'recipe_sync: push cache {_PUSH_CACHE_FILE} not read',
+            'each agent made here and pushed is listed twice, beside its central copy')
         return {}
+    failure_cleared(key)
+    return cache
 
 
 def _store_push_cache(cache: dict) -> None:
     """Write the cache atomically (temp + os.replace).  A write that fails
     loses the next push's skip and the central id just recorded (the agent
     lists show that agent twice until it is pushed again), so it is a
-    WARNING (rv_346 F3)."""
+    WARNING with its traceback (rv_346 F3, rv_346b Finding A)."""
     try:
         os.makedirs(os.path.dirname(_PUSH_CACHE_FILE), exist_ok=True)
         tmp = _PUSH_CACHE_FILE + '.tmp'
@@ -159,7 +180,7 @@ def _store_push_cache(cache: dict) -> None:
             json.dump(cache, f)
         os.replace(tmp, _PUSH_CACHE_FILE)
     except (IOError, OSError) as e:
-        logger.warning(f'recipe_sync: push-cache write failed: {e}')
+        logger.warning(f'recipe_sync: push-cache write failed: {e}', exc_info=True)
 
 
 def belongs_to_prompt(fname: str, prompt_id) -> bool:
