@@ -333,14 +333,14 @@ def test_on_a_regional_node_the_machine_owner_variable_grants_nothing(
                                 scope={'can_voice': True})
 
 
-@pytest.mark.parametrize('claimed_tier', ['regional', 'central', 'local'])
+@pytest.mark.parametrize('claimed_tier', ['regional', 'central'])
 def test_a_node_that_claims_a_shared_tier_gives_the_machine_owner_nothing(
         fresh_db, monkeypatch, claimed_tier):
     """The tier a node claims is what withholds the right: Nunba's own
     promotion sets HEVOLVE_NODE_TIER=regional with no certificate, and a
     desktop upgraded to central keeps no key, and get_node_tier answers
-    'flat' for both.  'local' (a node under a regional host) keeps the old
-    rule too.  No key material is involved: the claim alone refuses."""
+    'flat' for both.  No key material is involved: the claim alone refuses.
+    'local' is not a shared tier any more: see the next test."""
     db, _ = fresh_db
     me, author, agent, com = _machine_owner_and_stranger_agent(db, monkeypatch)
     monkeypatch.setenv('HEVOLVE_NODE_TIER', claimed_tier)
@@ -355,11 +355,13 @@ def test_a_node_that_claims_a_shared_tier_gives_the_machine_owner_nothing(
         CallService.revoke_agent(db, grant['id'], me.id)
 
 
-@pytest.mark.parametrize('claimed', [None, 'flat', ' Flat '])
+@pytest.mark.parametrize('claimed', [None, 'flat', ' Flat ', 'local'])
 def test_a_desktop_that_claims_no_shared_tier_keeps_the_machine_owners_right(
         fresh_db, monkeypatch, claimed):
     """A Nunba desktop sets no tier at all: unset is flat, as a claim
-    written with spaces or capitals is."""
+    written with spaces or capitals is.  'local' (a node under a regional
+    host) counts as flat since 24776eb10 (owner 2026-11-17: "yes but can
+    accept peers from the same network"), so it keeps the right too."""
     db, _ = fresh_db
     me, author, agent, com = _machine_owner_and_stranger_agent(db, monkeypatch)
     if claimed is None:

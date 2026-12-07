@@ -1137,8 +1137,8 @@ class TestTheLabelFollowsHowAccessHappened(unittest.TestCase):
         """
         import json
         from core.constants import tool_reply_failed
-        from core.tool_refusal import refusal_has_hint
         from integrations.browser_research import tools
+        from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
         with tempfile.TemporaryDirectory() as tmp:
             with patch('integrations.browser_research.audit._log_path',
                        return_value=os.path.join(tmp, 'a.log')):

@@ -493,7 +493,8 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
     if not owner or str(owner) != uid:
         return ('only the owner of this computer can enter its credentials', 403)
     from integrations.channels.agent_tools import (
-        build_channel_tool_closures, setup_fields, start_verdict)
+        build_channel_tool_closures, register_channel_says, setup_fields,
+        start_verdict)
     names = [f['name'] for f in setup_fields(channel)]
     if not isinstance(values, dict) or set(values) != set(names):
         return (f"this ask is answered with exactly these values: "
@@ -509,7 +510,7 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
     register = next(t[2] for t in build_channel_tool_closures(
         {'user_id': owner}) if t[0] == 'register_channel')
     before = start_verdict(channel)
-    said = str(register(channel, json.dumps(clean)))
+    said = str(register_channel_says(register, channel, json.dumps(clean)))
     after = start_verdict(channel)
     if after is None or (before is not None and after['start'] == before['start']):
         for typed in clean.values():

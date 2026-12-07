@@ -216,9 +216,8 @@ Three things can BLOCK a task. Each uses a different `BlockedReason`:
 
 | Source | When | BlockedReason | Who Decides |
 |--------|------|---------------|-------------|
-| Recipe config | `can_perform_without_user_input: "no"` on action | `input_required` | Decided at CREATE time when recipe is built |
 | Action classifier | Destructive op detected (ActionState.PREVIEW_PENDING) | `approval_required` | Runtime — `security/action_classifier.py` |
-| Agent itself | Agent calls `send_message_to_user` and flow stops | `input_required` | Runtime — LLM decides it needs user input |
+| Agent itself | The step's own ask to its person is open: a `send_message_to_user` its agent declared as asking (`expects_reply` true, or nothing declared) with no answer yet, or a consent card still open (`lifecycle_hooks.step_open_ask`) | `input_required` | Runtime — the agent's own declaration on its send or card; otherwise the verifier's status decides |
 | Prerequisites | Prerequisite task not completed | `dependency` | Automatic — ledger dependency graph |
 | Resource | GPU/VRAM unavailable | `resource_unavailable` | Runtime — compute check |
 | Rate limit | API rate limited | `rate_limited` | Runtime — rate limiter |

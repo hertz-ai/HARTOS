@@ -13,10 +13,7 @@ Use when a channel has no API-adapter credentials but the user is logged in to i
 in their desktop browser.  External posts must be operator-consent-gated by the
 CALLER (the marketing goal), exactly like ``marketing_tools.post_to_channel``.
 """
-import logging
 import sys
-
-logger = logging.getLogger('hevolve_social')
 
 
 def _host_os() -> str:
@@ -30,7 +27,8 @@ def _host_os() -> str:
 
 def post_to_platform_via_browser(platform, body=None, code=None,
                                  user_id='system', prompt_id='browser_post',
-                                 tier='inprocess', max_eta=600):
+                                 tier='inprocess', max_eta=600,
+                                 tool='post_to_channel_via_browser'):
     """Open ``platform``'s web composer in the logged-in browser and publish.
 
     Resolves the composer URL + default body from ``marketing.intents`` (single
@@ -39,19 +37,38 @@ def post_to_platform_via_browser(platform, body=None, code=None,
     Returns ``{ok, platform, code, status, detail}`` — ``ok`` is True only when
     the loop reports success.  ``ok=False`` (with ``error``) for an unknown
     platform or one with no browser composer (e.g. whatsapp → use its adapter).
+
+    A post it cannot make (those two, the loop ending without publishing)
+    also carries ``tool``'s refusal fields (core.tool_refusal.refusal_fields:
+    status 'refused', its code, retry and note), so the tool that hands it
+    on raises it (raise_if_refused, D2; #370 item 12).  The loop's own
+    status is then under 'browser_status'.  The loop raising is not a
+    refusal: the exception propagates to the caller.
     """
+    from core.tool_refusal import RETRY_AFTER_FIX, RETRY_LATER, refusal_fields
     from integrations.marketing.intents import get_intents
     intents = get_intents(platform)
     if not intents:
-        return {'ok': False, 'platform': platform,
-                'error': f'no canonical intent for platform {platform!r} '
-                         f'(see marketing/intents.py)'}
+        error = (f'no canonical intent for platform {platform!r} '
+                 f'(see marketing/intents.py)')
+        composers = ', '.join(sorted({i.platform for i in get_intents()
+                                      if i.intent_url}))
+        return {'ok': False, 'platform': platform, 'error': error,
+                **refusal_fields(
+                    tool, 'no_such_platform', error,
+                    f"Call it with channel set to a platform that has a web "
+                    f"composer: {composers}", retry=RETRY_AFTER_FIX)}
 
     intent = next((i for i in intents if code and i.code == code), intents[0])
     if not intent.intent_url:
+        error = (f'{platform} has no browser composer URL — use its '
+                 f'channel adapter (e.g. whatsapp_adapter) instead')
         return {'ok': False, 'platform': platform, 'code': intent.code,
-                'error': f'{platform} has no browser composer URL — use its '
-                         f'channel adapter (e.g. whatsapp_adapter) instead'}
+                'error': error,
+                **refusal_fields(
+                    tool, 'no_web_composer', error,
+                    f"Post on {platform} with post_to_channel, which uses its "
+                    f"channel adapter", retry=RETRY_AFTER_FIX)}
 
     text = (body or intent.body_text or '').strip()
     # Carry the intent's own notes into the instruction.
@@ -84,18 +101,27 @@ def post_to_platform_via_browser(platform, body=None, code=None,
         'max_ETA_in_seconds': int(max_eta),
     }
 
-    try:
-        from integrations.vlm.local_loop import run_local_agentic_loop
-        result = run_local_agentic_loop(message, tier=tier) or {}
-    except Exception as e:
-        logger.warning(f"browser post to {platform} failed: {e}")
-        return {'ok': False, 'platform': platform, 'code': intent.code, 'error': str(e)}
+    # A raise from the loop is not caught here: it reaches the tool
+    # executor's one catch (D2; review rv_d2f F1).
+    from integrations.vlm.local_loop import run_local_agentic_loop
+    result = run_local_agentic_loop(message, tier=tier) or {}
 
     status = str(result.get('status', 'unknown')).lower()
-    return {
+    out = {
         'ok': status in ('success', 'done', 'completed'),
         'platform': platform,
         'code': intent.code,
         'status': status,
         'detail': result.get('extracted_responses'),
     }
+    if not out['ok']:
+        # The loop ended without publishing: a refusal, whose status takes
+        # the key, so the loop's own word is kept under browser_status.
+        out['browser_status'] = status
+        out.update(refusal_fields(
+            tool, 'not_published',
+            f"the browser did not finish the post on {platform} (the loop "
+            f"ended '{status}')",
+            f"Look at {platform} before posting it again: the post may be "
+            f"there in part or whole", retry=RETRY_LATER))
+    return out

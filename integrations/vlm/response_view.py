@@ -54,9 +54,12 @@ VLM_MESSAGE_TYPES = ('action', 'completion', 'error')
 # names the tool that can actually replay it.
 _REPLAY_TOOL = 'execute_windows_or_android_command'
 
-# The heading a failure reply lists the run's steps under (failure_reply).
-# failure_refusal's sentences name it, so it is written once.
+# The heading a failure refusal lists the run's steps under
+# (failure_refusal), whose sentences name it, so it is written once.
 STEPS_HEADING = 'What it did before stopping'
+
+# The problem sentence when the run's own account cannot be read.
+_UNFINISHED = 'the computer-use run did not finish'
 
 # Lines starting with these are grounding mechanics, not observations: they
 # describe WHERE the model clicked, not WHAT it found.  Kept verbatim from the
@@ -182,8 +185,8 @@ def outcome_summary(response):
         n = len(observed_records(resp))
         secs = resp.get('execution_time_seconds') or 0
         # The one fact that decides a retry is said in this line as well as
-        # in the listed steps (failure_reply): the line is also read on its
-        # own, as the refusal's problem sentence (failure_refusal).
+        # in the listed steps: the line is also read on its own, as the
+        # refusal's problem sentence (failure_refusal).
         unknown = (' Its last step was still running when it stopped; that '
                    'result is unknown - check its effect before repeating it.'
                    if reason in ('timeout', 'stopped')
@@ -214,77 +217,93 @@ def outcome_summary(response):
         return ''
 
 
+def _refusal(tool, problem, reason, steps_listed):
+    """The ToolRefused for a run that ended for ``reason`` without finishing:
+    what to do and whether calling again can help follow from the reason."""
+    from core.tool_refusal import (
+        RETRY_AFTER_FIX, RETRY_LATER, RETRY_NEVER, ToolRefused)
+    if reason == 'user_active':
+        return ToolRefused(
+            tool, problem,
+            'The same step continues from the screen as it is on the next '
+            'dispatch, once the owner is idle; of the steps listed under '
+            '"%s", those that did not fail are '
+            'done, so do not start the step over' % STEPS_HEADING,
+            retry=RETRY_LATER)
+    if reason in ('stopped', 'consent_required', 'destructive_operation'):
+        # RETRY_NEVER carries the sentence that tells the person; the fix
+        # keeps only what it adds (F3: said once).
+        return ToolRefused(
+            tool, problem,
+            ('Say which of the steps listed were done and which were not, '
+             'and do not take the computer again unless the person asks'
+             if steps_listed else
+             'Do not take the computer again unless the person asks'),
+            retry=RETRY_NEVER)
+    return ToolRefused(
+        tool, problem,
+        'Call it again only with a different approach than the steps '
+        'listed under "%s"; the same instruction '
+        'repeats them' % STEPS_HEADING, retry=RETRY_AFTER_FIX)
+
+
 def failure_refusal(response, tool=_REPLAY_TOOL):
-    """core.tool_refusal.refuse() for a run that did not finish, '' for one
-    that did.  What stopped it is outcome_summary's sentence; what to do and
+    """The core.tool_refusal.ToolRefused a command tool raises for a run that
+    did not finish; None for one that did.  Its problem is outcome_summary's
+    sentence, then the run's steps under STEPS_HEADING; what to do and
     whether calling again can help follow from the exit_reason.
 
     Owner 2026-11-09: every refusal says what was refused and what to do.
     Both command tools' failure replies were TOOL_FAILURE_RESULTS +
-    outcome_summary + the observation, not built by refuse(), so each logged
-    [TOOL-REFUSAL-NO-HINT] (live 2026-11-21, agent 15004929489, 13:22:02 to
-    13:34:22) and after a pause the model restarted the step from its first
-    sentence.  Never raises: it sits on the tool's failure return."""
+    outcome_summary + the observation, not built by refuse(), and after a
+    pause the model restarted the step from its first sentence (live
+    2026-11-21, agent 15004929489, 13:22:02 to 13:34:22).  Owner 2026-12-01
+    (D2): a call that cannot be done raises, so CREATE's and REUSE's command
+    tools raise this one refusal, which replaces the reply each built by hand
+    and then through failure_reply; the executor's one catch answers the
+    model with its text (core.tool_logging.refusal_for), which opens
+    "Error:", so core.constants.tool_reply_failed reads it as failed.
+
+    A run whose screen could not be captured (the response's message) says
+    that the companion app is not running, as TOOL_FAILURE_RESULTS[1] said
+    for REUSE, without its "try again".  Never raises: a reader that breaks
+    leaves the plain problem sentence."""
+    resp = response if isinstance(response, dict) else {}
+    if resp.get('status') == 'success':
+        return None
     try:
-        from core.tool_refusal import (
-            RETRY_AFTER_FIX, RETRY_LATER, RETRY_NEVER, refuse)
-        resp = response or {}
-        if resp.get('status') == 'success':
-            return ''
         reason = resp.get('exit_reason') or ''
-        problem = outcome_summary(resp) or 'The computer-use run did not finish'
-        if reason == 'user_active':
-            return refuse(
-                tool, problem,
-                'The same step continues from the screen as it is on the next '
-                'dispatch, once the owner is idle; of the steps listed under '
-                '"%s", those that did not fail are '
-                'done, so do not start the step over' % STEPS_HEADING,
-                retry=RETRY_LATER)
-        if reason in ('stopped', 'consent_required', 'destructive_operation'):
-            return refuse(
-                tool, problem,
-                'Tell the person what was done and what was not, and do not '
-                'take the computer again unless they ask', retry=RETRY_NEVER)
-        return refuse(
-            tool, problem,
-            'Call it again only with a different approach than the steps '
-            'listed under "%s"; the same instruction '
-            'repeats them' % STEPS_HEADING, retry=RETRY_AFTER_FIX)
+        problem = outcome_summary(resp) or _UNFINISHED
+        observed = observation_text(resp)
+        no_screen = 'Failed to capture screenshot' in str(
+            resp.get('message') or '')
     except Exception:
-        return ''
+        reason, problem, observed, no_screen = '', _UNFINISHED, '', False
+    if observed:
+        problem = '%s\n%s:\n%s' % (problem, STEPS_HEADING, observed)
+    if no_screen:
+        from core.tool_refusal import RETRY_LATER, ToolRefused
+        return ToolRefused(
+            tool,
+            "the screen of that computer could not be captured: the Hevolve "
+            "AI companion app is not running on it. " + problem,
+            'The person can open the companion app on that computer; this '
+            'step can run once it is open', retry=RETRY_LATER)
+    return _refusal(tool, problem, reason, bool(observed))
 
 
-def failure_reply(failure, response, fallback=None):
-    """The command tool's reply for a run that did not finish, on both legs.
+def refused_before_start(reason, refusal, tool=_REPLAY_TOOL):
+    """The ToolRefused a command tool raises when integrations.vlm.safety
+    refused its run before anything ran: ``reason`` 'destructive_operation'
+    or 'consent_required' (vlm_adapter's exit_reason for the same two checks
+    at its door) and ``refusal``, safety's own sentence, as the problem.
 
-    ``failure`` (a core.constants.TOOL_FAILURE_RESULTS line) stays first and
-    whole: the fabrication gate reads it by substring.  Then
-    outcome_summary's line, failure_refusal's sentence, and the steps under
-    STEPS_HEADING, each only when there is one.
-
-    ``fallback`` is the text that stands in the summary's place when the
-    response has none.
-    CREATE passes its own text and always gets the two lines; REUSE passes
-    nothing, and a response that says nothing at all (no summary, no
-    refusal, no steps) is answered with ``failure`` alone, as it was.
-
-    Review of cc3897fc8: CREATE and REUSE each built this layout by hand and
-    the heading was written in four places.  Never raises: it is the tool's
-    failure return."""
-    try:
-        why = outcome_summary(response)
-        observed = observation_text(response)
-        hint = failure_refusal(response)
-        if fallback is None and not (why or observed or hint):
-            return failure
-        return '%s\n%s%s%s' % (
-            failure,
-            why or fallback or '',
-            ('\n' + hint) if hint else '',
-            ('\n%s:\n%s' % (STEPS_HEADING, observed)) if observed else '')
-    except Exception:
-        return failure
+    Why here: CREATE's and REUSE's command tools make the same two checks
+    and returned TOOL_FAILURE_RESULTS[0] + the sentence, each by hand; a
+    run refused at the VLM's door answers through failure_refusal.  One
+    table (_refusal) says what to do after either."""
+    return _refusal(tool, str(refusal or '').strip() or _UNFINISHED,
+                    reason, False)
 
 
 def recipe_steps(response, fallback_instruction, tool_name=_REPLAY_TOOL):

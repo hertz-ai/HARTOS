@@ -196,8 +196,10 @@ def test_a_revoked_join_stays_ended_while_the_store_cannot_be_read(pr, monkeypat
     import security.audit_trail as trail
     monkeypatch.setattr(trail, 'record', lambda *_a, **_k: None)
     topics = []
-    out = pr._send_message_to_roles_impl(
-        CHILD, P, 'Parent', 'Arjun cried at 4 pm',
+    # Its refusal is a raise (design d2), read as the model reads it.
+    from tests.unit.tool_reply import reply_of
+    out = reply_of(
+        pr._send_message_to_roles_impl, CHILD, P, 'Parent', 'Arjun cried at 4 pm',
         publish_fn=lambda topic, *_a, **_k: topics.append(topic))
     assert topics == [] and 'No persona' in out
 

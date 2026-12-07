@@ -41,10 +41,13 @@ from unittest import mock
 import pytest
 
 from core.constants import tool_reply_failed
-from core.tool_refusal import refusal_has_hint
+from tests.unit.tool_reply import reply_of
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
 
 
 def _tools(memory_graph=None, helper_fun=None):
+    """The core tools by name, each read as the model reads it: a refusal
+    the tool raises is its text (design d2, tests/unit/tool_reply)."""
     from core.agent_tools import build_core_tool_closures
     ctx = {k: None for k in (
         'user_id', 'prompt_id', 'agent_data', 'helper_fun', 'user_prompt',
@@ -55,7 +58,8 @@ def _tools(memory_graph=None, helper_fun=None):
                request_id_list={'s1': 'r1'}, memory_graph=memory_graph,
                simplemem_store=None, helper_fun=helper_fun or mock.Mock(),
                send_message_to_user1=mock.Mock(), retrieve_json=lambda v: v)
-    return {n: f for n, _, f in build_core_tool_closures(ctx)}
+    return {n: (lambda f: lambda *a, **k: reply_of(f, *a, **k))(f)
+            for n, _, f in build_core_tool_closures(ctx)}
 
 
 @pytest.fixture()
@@ -169,7 +173,7 @@ def test_recall_memory_answers_like_search_long_term_memory(tmp_path):
         assert 'carry on' in empty.lower() and not tool_reply_failed(empty)
         broken = mock.Mock()
         broken.recall.side_effect = RuntimeError('database is locked')
-        out = create_memory_tools(broken, '1', 's1')['recall_memory'][0]('x')
+        out = reply_of(create_memory_tools(broken, '1', 's1')['recall_memory'][0], 'x')
         assert tool_reply_failed(out) and refusal_has_hint(out), out
     finally:
         g.close()

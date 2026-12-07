@@ -403,7 +403,8 @@ def public_payload(payload: Any) -> Any:
 
 def map_content(data: Any, fn: Callable[[str], str],
                 contact_fn: Optional[Callable[[str], str]] = None,
-                secret_fn: Optional[Callable[[str], str]] = None) -> Any:
+                secret_fn: Optional[Callable[[str], str]] = None,
+                every_leaf: bool = False) -> Any:
     """A copy of ``data`` with ``fn`` applied to every content string leaf.
 
     A string under an identifier key whose value has that key's shape is
@@ -412,9 +413,17 @@ def map_content(data: Any, fn: Callable[[str], str],
     Leaves under a contact / secret key use ``contact_fn`` / ``secret_fn``
     when given.  Numbers, booleans and None are unchanged.  ``data`` is
     never mutated.
+
+    ``every_leaf``: ``fn`` also reaches the exempt leaves.  The exemption
+    keeps routing values byte-identical on an egress leg; a record that
+    routes nothing and keeps every value for good (security.audit_trail's
+    hash-chained lines) passes every string through ``fn``.
     """
     by_policy = {_CONTENT: fn, _CONTACT: contact_fn or fn,
                  _SECRET: secret_fn or fn}
+    # every leaf gets fn and no leaf has a function of its own: the policy
+    # could not change a result, so it is not worked out
+    classify = not (every_leaf and contact_fn is None and secret_fn is None)
 
     def walk(value, key, gossip):
         if isinstance(value, dict):
@@ -425,8 +434,12 @@ def map_content(data: Any, fn: Callable[[str], str],
         if isinstance(value, tuple):
             return tuple(walk(v, key, gossip) for v in value)
         if isinstance(value, str):
+            if not classify:
+                return fn(value)
             policy = _leaf_policy(key, value, gossip)
-            return value if policy == _EXEMPT else by_policy[policy](value)
+            if policy == _EXEMPT:
+                return fn(value) if every_leaf else value
+            return by_policy[policy](value)
         return value
 
     return walk(data, None, False)

@@ -26,9 +26,11 @@ import pytest
 
 from core.agent_tools import build_core_tool_closures
 from core.tool_refusal import (NOTE_KEY, RETRY_AFTER_FIX, RETRY_FINISH_WITHOUT,
-                                 RETRY_LATER, RETRY_NEVER, refusal_has_hint)
+                                 RETRY_LATER, RETRY_NEVER)
 from integrations.agent_engine import outreach_crm_tools as oct
 from integrations.browser_research import tools as br_tools
+from tests.unit.tool_reply import reply_of
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
 
 AGENT = '7731'
 OWNER = 'owner-1'
@@ -82,7 +84,8 @@ def _browser(user_id=OWNER, prompt_id=AGENT):
         'save_conversation_db': lambda *a, **k: None,
     }
     tools = {name: fn for name, _desc, fn in build_core_tool_closures(ctx)}
-    return tools['Agent_Browser']
+    # Read as the model reads it: a refusal it raises is its text (d2).
+    return lambda *a, **k: reply_of(tools['Agent_Browser'], *a, **k)
 
 
 # --- which mailbox's browser a turn may drive -------------------------------

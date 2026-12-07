@@ -24,11 +24,19 @@ within ~15 % of the tiktoken result for English prose.
 
 Encodings are cached per (model, encoding-name) so successive calls
 don't pay the encoding-load cost (~10 ms for cl100k_base).
+
+Within a ``counted_once`` block a text is encoded once: a turn
+(core.llm_outbound_logger.with_llm_context), the seats' token limiter and
+the wire trim each run in one, so the history they count again on every
+call of a turn is encoded once per turn.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import hashlib
 import json
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 # Tokens per OpenAI message envelope (role + separator).  Matches
 # OpenAI's published tokenizer accounting for chat completions.
@@ -78,20 +86,79 @@ def _get_encoding(model: Optional[str] = None):
         return None
 
 
-def count_tokens_for_text(text: Any, model: Optional[str] = None) -> int:
-    """Count tokens in a single text blob.  Always returns a non-
-    negative int; never raises.  Empty / None → 0.
-    """
-    if not text:
-        return 0
-    s = text if isinstance(text, str) else str(text)
-    enc = _get_encoding(model)
+#: The counts the running counted_once block keeps, None outside one.
+_counted_var: 'contextvars.ContextVar[Optional[dict]]' = contextvars.ContextVar(
+    'token_utils_counted', default=None)
+
+
+@contextlib.contextmanager
+def counted_once(memo: Optional[dict] = None):
+    """Within the block, a text one counter has counted is not counted
+    again by it (count_once): count_tokens_for_text's counts, by encoding.
+
+    ``memo`` is the dict that keeps them.  Without one, the block uses the
+    enclosing block's, else a dict of its own that goes with the block, so
+    a fit run inside a turn shares the turn's counts and one run outside a
+    turn still counts each of its texts once.
+
+    A count never changes, only how often a text is encoded.  The memo
+    holds each count under its counter's name and a 16-byte BLAKE2b digest
+    of the text, never the text."""
+    if memo is None:
+        memo = _counted_var.get()
+        if memo is None:
+            memo = {}
+    token = _counted_var.set(memo)
+    try:
+        yield memo
+    finally:
+        _counted_var.reset(token)
+
+
+def count_once(text: str, counter: str, count: Callable[[str], int]) -> int:
+    """``count(text)``, taken once per ``text`` and ``counter`` inside a
+    counted_once block, every time outside one.  ``counter`` names whose
+    numbers they are, so two counters that count a text differently never
+    answer for each other (core.llm_outbound_logger's TokenLimiter.get_logs
+    keeps autogen's own counts apart from these)."""
+    memo = _counted_var.get()
+    if memo is None:
+        return count(text)
+    seen = memo.get(counter)
+    if seen is None:
+        seen = memo.setdefault(counter, {})
+    key = hashlib.blake2b(text.encode('utf-8', 'surrogatepass'),
+                          digest_size=16).digest()
+    n = seen.get(key)
+    if n is None:
+        n = seen[key] = count(text)
+    return n
+
+
+def _encoded_tokens(enc, s: str) -> int:
+    """``s``'s token count under ``enc``, the approximation when ``enc`` is
+    None or cannot encode it."""
     if enc is not None:
         try:
             return len(enc.encode(s))
         except Exception:
             pass  # fall through to approximation
     return max(0, int(len(s) / _CHARS_PER_TOKEN_FALLBACK))
+
+
+def count_tokens_for_text(text: Any, model: Optional[str] = None) -> int:
+    """Count tokens in a single text blob.  Always returns a non-
+    negative int; never raises.  Empty / None → 0.  Inside a
+    counted_once block each text is encoded once per encoding.
+    """
+    if not text:
+        return 0
+    s = text if isinstance(text, str) else str(text)
+    enc = _get_encoding(model)
+    name = getattr(enc, 'name', None) if enc is not None else None
+    if not name:
+        return _encoded_tokens(enc, s)
+    return count_once(s, name, lambda t: _encoded_tokens(enc, t))
 
 
 def _content_to_text(content: Any) -> str:

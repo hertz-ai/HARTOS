@@ -55,20 +55,43 @@ def test_consumers_go_through_the_normalizer(relpath):
 
     The ImportError fallback in hart_intelligence_entry.py is allowed to
     mention it (cx_Freeze defence), so require the normalizer is imported
-    rather than banning the string outright.
+    rather than banning the string outright.  realtime.py imports
+    publish_client, which builds its client for resolve_publish_url()
+    (e1487ae50); the test below runs that path.
     """
     src = (REPO / relpath).read_text(encoding="utf-8")
     tree = ast.parse(src)
     imports_normalizer = any(
         isinstance(n, ast.ImportFrom)
         and (n.module or "").endswith("wamp_url")
-        and any(a.name == "resolve_publish_url" for a in n.names)
+        and any(a.name in ("resolve_publish_url", "publish_client")
+                for a in n.names)
         for n in ast.walk(tree)
     )
     assert imports_normalizer, (
         f"{relpath} must resolve WAMP_URL through core.wamp_url — a direct "
         "os.environ read makes it POST at a ws:// router socket again"
     )
+
+
+def test_the_realtime_fallback_posts_at_the_publish_bridge(monkeypatch):
+    """realtime's HTTP fallback publisher, built by core.wamp_url's
+    publish_client, takes the ws:// router URL the run scripts export as the
+    http:// publish bridge."""
+    from crossbarhttp import crossbarhttp
+    from integrations.social import realtime
+    built = []
+
+    class _Client:
+        def __init__(self, url, timeout=None, **_kw):
+            built.append((url, timeout))
+
+    monkeypatch.setattr(crossbarhttp, "Client", _Client)
+    monkeypatch.setattr(realtime, "_publisher", None)
+    monkeypatch.setenv("WAMP_URL", "ws://router.example:8088/ws")
+
+    assert isinstance(realtime._get_publisher(), _Client)
+    assert built == [("http://router.example:8088/publish", 2.0)]
 
 
 # ── container-aware default ───────────────────────────────────────────────

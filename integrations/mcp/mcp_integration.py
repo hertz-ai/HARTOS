@@ -300,14 +300,30 @@ class MCPToolRegistry:
             agent loses access to whichever MCP servers the user
             configured.
             """
+            # A call that is not done raises (D2): {"success": false} was
+            # read by core.constants.tool_reply_failed as work done.  The
+            # connector keeps answering dicts for its other callers.
+            from core.tool_refusal import (RETRY_AFTER_FIX, RETRY_LATER,
+                                           ToolRefused)
             connector = self.servers.get(server_name)
             if not connector:
-                return json.dumps({
-                    'success': False,
-                    'error': f'MCP server {server_name} not available'
-                })
+                raise ToolRefused(
+                    tool_name,
+                    f"the MCP server {server_name} is not connected on this "
+                    f"machine",
+                    "Do this step without it; the machine's owner can connect "
+                    "the server in the MCP settings",
+                    retry=RETRY_LATER)
 
             result = connector.execute_tool(original_name, kwargs)
+            if isinstance(result, dict) and result.get('success') is False:
+                raise ToolRefused(
+                    tool_name,
+                    f"the MCP server {server_name} did not do the call: "
+                    f"{result.get('error') or 'no reason given'}",
+                    "If that names one of your arguments, fix it; otherwise "
+                    "do not repeat the call",
+                    retry=RETRY_AFTER_FIX)
             return json.dumps(result)
 
         # Set function metadata

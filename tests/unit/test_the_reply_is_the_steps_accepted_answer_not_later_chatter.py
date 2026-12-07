@@ -118,15 +118,24 @@ def rr(monkeypatch):
     return rr
 
 
+def _is_synthesis_steer(message):
+    """Both synthesis steers (finished and INCOMPLETE) end with this shape."""
+    from hartos.reuse_recipe import _REUSE_SYNTHESIS_ANSWER_SHAPE
+    return _REUSE_SYNTHESIS_ANSWER_SHAPE in str(message or '')
+
+
 def _turn(rr, monkeypatch, rounds, step_3=STEP_3, history=()):
-    """``rounds[i]``: what the group writes after the i-th post (0 = the
-    seed's round, 1 = the synthesis steer's); ``history``: an earlier turn
-    already in the log.  Returns (reply, steers)."""
+    """``rounds[0]``: what the group writes after the seed (action 1's
+    dispatch); ``rounds[1]``: what it writes after the first synthesis
+    steer.  Any other post gets no words: the autonomy nudge, which D3
+    (owner 2026-12-02, dceb93196) posts for every step that has not asked,
+    now lands between the seed and the synthesis steer.  ``history``: an
+    earlier turn already in the log.  Returns (reply, the synthesis steers
+    posted)."""
     from unittest.mock import patch
     from flask import Flask
     user_prompt = f'{_F_USER}_{_F_PROMPT}'
-    actions = [{'action_id': i, 'action': t, 'recipe': [],
-                'can_perform_without_user_input': 'no' if i == 1 else 'yes'}
+    actions = [{'action_id': i, 'action': t, 'recipe': []}
                for i, t in ((1, STEP_1), (2, STEP_2), (3, step_3))]
     monkeypatch.setattr(rr, 'recipes', {user_prompt: {'actions': actions}})
     monkeypatch.setattr(rr, 'user_tasks', {user_prompt: rr.Action(actions)})
@@ -141,9 +150,16 @@ def _turn(rr, monkeypatch, rounds, step_3=STEP_3, history=()):
     def initiate_chat(recipient, message=None, **_kw):
         group_chat.messages.append(
             {'role': 'user', 'name': 'ChatInstructor', 'content': message})
-        i = len(posted)
+        first_steer = (_is_synthesis_steer(message)
+                       and not any(map(_is_synthesis_steer, posted)))
         posted.append(message)
-        for m in (rounds[i] if i < len(rounds) else []):
+        if len(posted) == 1:
+            written = rounds[0]
+        elif first_steer:
+            written = rounds[1] if len(rounds) > 1 else []
+        else:
+            written = []
+        for m in written:
             group_chat.messages.append(dict(m))
 
     ci = SimpleNamespace(initiate_chat=initiate_chat)
@@ -157,7 +173,7 @@ def _turn(rr, monkeypatch, rounds, step_3=STEP_3, history=()):
             SimpleNamespace(name='Assistant'), ci, seat, ci,
             SimpleNamespace(_oai_messages={}), group_chat, 'teach me page 2',
             'user', _F_USER, _F_PROMPT, _F_REQ)
-    return reply, posted[1:]
+    return reply, [p for p in posted[1:] if _is_synthesis_steer(p)]
 
 
 def test_the_lesson_goes_out_not_the_save_steps_library_options(rr, monkeypatch):
