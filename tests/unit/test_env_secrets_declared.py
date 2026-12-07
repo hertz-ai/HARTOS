@@ -123,6 +123,9 @@ def _module_name(rel):
     'ZALO_WEBHOOK_SECRET', 'MESSENGER_VERIFY_TOKEN', 'GITHUB_TOKEN',
     'STRIPE_API_KEY', 'LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET',
     'TELEGRAM_BOT_TOKEN', 'NEWS_API_KEY',
+    # coding_agent tool_backends hands it to the coding tool it starts; a
+    # key typed on Nunba's Providers page must reach it (step A review).
+    'OPENROUTER_API_KEY',
 ])
 def test_a_credential_the_process_reads_is_delivered(name):
     from hartos.ai_key_vault import reads_from_env

@@ -356,6 +356,16 @@ class AIKeyVault:
         if replaced is not None and replaced != value:
             announce_credential_stored(str(key_name))
 
+    def release_credential(self, key_name: str) -> None:
+        """Drop what hold_credential holds for ``key_name``: the store that
+        keeps it removed it (Nunba's Providers page, DELETE).  Without this
+        the held copy still answered get_tool_key until a restart.  Every
+        on_credential_removed listener is told the name, so what was
+        brought back for the key is set aside again."""
+        with self._lock:
+            self._held.pop(str(key_name), None)
+        _tell(_REMOVED_LISTENERS, str(key_name), 'removed')
+
     def _answer_record(self) -> Dict[str, list]:
         """Each name's consent answers (store_credential granted_only),
         oldest first, as [the value it wrote, the vault's value before it,
@@ -797,6 +807,7 @@ _ENV_SECRET_MODULES = (
     'integrations.channels.agent_tools',
     'integrations.channels.memory.simplemem_store',
     'integrations.channels.oauth_api',
+    'integrations.coding_agent.tool_backends',
     'integrations.commerce.commerce_api',
     'integrations.commerce.mcgroce_client',
     'integrations.service_tools.gh_pr_tool',
@@ -896,7 +907,8 @@ _REMOVED_LISTENERS: list = []
 def on_credential_removed(listener) -> None:
     """Call ``listener(key_name)`` after a revoke takes back the value a
     consent answer stored for that credential, whether no value is left or
-    the earlier one is back: the listener checks again.  Registering the
+    the earlier one is back, and after release_credential drops a held one:
+    the listener checks again.  Registering the
     same listener again changes nothing; one that raises is logged and
     skipped."""
     if listener not in _REMOVED_LISTENERS:

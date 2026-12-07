@@ -15,12 +15,13 @@ Thread-safe singleton via get_registry().
 
 import json
 import logging
-import os
 import threading
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
+
+from hartos.ai_key_vault import HF_TOKEN_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +127,7 @@ class Provider:
     def to_dict(self) -> dict:
         d = asdict(self)
         d['models'] = {k: asdict(v) for k, v in self.models.items()}
-        # api_key_set is runtime-only — compute from env, never persist
+        # api_key_set is runtime-only (has_api_key reads the vault), never persist
         d.pop('api_key_set', None)
         return d
 
@@ -144,10 +145,14 @@ class Provider:
         return p
 
     def get_api_key(self) -> str:
-        """Resolve API key from env var."""
+        """The provider's key, read through HARTOS's vault (the environment,
+        then what it stores or holds).  A key typed on Nunba's Providers page
+        is kept by the desktop vault and handed over at every start
+        (export_to_env), so it is here after a restart."""
         if not self.env_key:
             return ''
-        return os.environ.get(self.env_key, '')
+        from hartos.ai_key_vault import get_ai_key_vault
+        return get_ai_key_vault().get_tool_key(self.env_key) or ''
 
     def has_api_key(self) -> bool:
         return bool(self.get_api_key())
@@ -435,7 +440,9 @@ def _builtin_providers() -> List[Provider]:
             url='https://huggingface.co',
             base_url='https://api-inference.huggingface.co',
             api_format='custom',
-            env_key='HF_TOKEN',
+            # The vault's one name for the Hugging Face token, the one
+            # hf_token() reads; HF_TOKEN is only what loaders are handed.
+            env_key=HF_TOKEN_KEY,
             categories=['llm', 'image_gen', 'embedding', 'stt', 'tts'],
             tags=['free-tier', 'all-model-types', 'open-source'],
         ),
@@ -574,6 +581,12 @@ class ProviderRegistry:
                                         pm_known = {fn.name for fn in ProviderModel.__dataclass_fields__.values()}
                                         existing.models[mk] = ProviderModel(
                                             **{fk: fv for fk, fv in mv.items() if fk in pm_known})
+                            elif k == 'env_key':
+                                # A built-in row owns its key name.  save()
+                                # writes every field, so a file saved before
+                                # a rename would bring the old name back
+                                # (huggingface was saved as HF_TOKEN).
+                                continue
                             elif hasattr(existing, k):
                                 setattr(existing, k, v)
                     else:
@@ -748,16 +761,6 @@ class ProviderRegistry:
         p.last_health_check = time.time()
         p.avg_latency_ms = latency_ms
         p.error_rate_24h = error_rate
-
-    def set_api_key(self, provider_id: str, api_key: str):
-        """Set API key in environment for a provider."""
-        p = self._providers.get(provider_id)
-        if not p or not p.env_key:
-            return False
-        os.environ[p.env_key] = api_key
-        p.api_key_set = True
-        self.save()
-        return True
 
     # ── Summary for agents ────────────────────────────────────────────
 

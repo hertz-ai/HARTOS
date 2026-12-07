@@ -153,19 +153,64 @@ class TestProviderRegistry(unittest.TestCase):
         together = reg.get('together')
         model_id = list(together.models.keys())[0]
         pm = together.models[model_id]
-        old_speed = pm.avg_tok_per_s
 
         reg.update_model_stats('together', model_id, tok_per_s=150.0, success=True)
         self.assertGreater(pm.avg_tok_per_s, 0)
 
-    def test_set_api_key(self):
+    def test_a_key_the_vault_holds_is_the_provider_key(self):
+        """Provider.get_api_key reads HARTOS's vault.  A key typed on Nunba's
+        Providers page is kept by the desktop vault and handed over at every
+        start (hold_credential, never os.environ), so it is the provider's
+        key after a restart (hf_any_model_1208 step A)."""
+        import hartos.ai_key_vault as hartos_vault
         reg = self._make_registry()
-        result = reg.set_api_key('together', 'sk-test-key-xyz')
-        self.assertTrue(result)
-        self.assertEqual(os.environ.get('TOGETHER_API_KEY'), 'sk-test-key-xyz')
-        # Cleanup
-        if 'TOGETHER_API_KEY' in os.environ:
-            del os.environ['TOGETHER_API_KEY']
+        os.environ.pop('TOGETHER_API_KEY', None)
+        with patch.object(hartos_vault.AIKeyVault, '_instance', None), \
+                patch.object(hartos_vault, '_instance', None):
+            hartos_vault.get_ai_key_vault().hold_credential(
+                'TOGETHER_API_KEY', 'sk-test-key-xyz')
+            together = reg.get('together')
+            self.assertEqual(together.get_api_key(), 'sk-test-key-xyz')
+            self.assertTrue(together.has_api_key())
+            self.assertNotIn('TOGETHER_API_KEY', os.environ)
+
+    def test_a_released_key_is_gone_at_once(self):
+        """The Providers page's DELETE drops HARTOS's held copy
+        (release_credential): the provider has no key with no restart, and
+        each on_credential_removed listener is told the name."""
+        import hartos.ai_key_vault as hartos_vault
+        reg = self._make_registry()
+        os.environ.pop('TOGETHER_API_KEY', None)
+        told = []
+        with patch.object(hartos_vault.AIKeyVault, '_instance', None), \
+                patch.object(hartos_vault, '_instance', None), \
+                patch.object(hartos_vault, '_REMOVED_LISTENERS', [told.append]):
+            vault = hartos_vault.get_ai_key_vault()
+            vault.hold_credential('TOGETHER_API_KEY', 'sk-test-key-xyz')
+            self.assertTrue(reg.get('together').has_api_key())
+            vault.release_credential('TOGETHER_API_KEY')
+            self.assertFalse(reg.get('together').has_api_key())
+            self.assertEqual(told, ['TOGETHER_API_KEY'])
+
+    def test_a_saved_registry_never_renames_a_builtin_key(self):
+        """A built-in row owns its env_key.  This desktop's saved file has
+        huggingface as HF_TOKEN, and _load put that back over the vault name
+        hf_token() reads."""
+        from hartos.ai_key_vault import HF_TOKEN_KEY
+        with open(self.registry_path, 'w') as f:
+            json.dump({
+                'huggingface': {'id': 'huggingface', 'env_key': 'HF_TOKEN',
+                                'enabled': False},
+                'my_own': {'id': 'my_own', 'name': 'Mine',
+                           'provider_type': 'api',
+                           'env_key': 'MY_OWN_API_KEY'},
+            }, f)
+        reg = self._make_registry()
+        self.assertEqual(reg.get('huggingface').env_key, HF_TOKEN_KEY)
+        # The rest of a saved built-in row still applies, and a provider the
+        # user added keeps the name it was saved with.
+        self.assertFalse(reg.get('huggingface').enabled)
+        self.assertEqual(reg.get('my_own').env_key, 'MY_OWN_API_KEY')
 
     def test_capabilities_summary(self):
         reg = self._make_registry()
@@ -285,7 +330,7 @@ class TestProviderGateway(unittest.TestCase):
         os.environ['TOGETHER_API_KEY'] = 'test'
         os.environ['GROQ_API_KEY'] = 'test'
         try:
-            result = gw.generate('test', model_type='llm')
+            gw.generate('test', model_type='llm')
             # Should have tried at least once
             self.assertGreaterEqual(mock_call.call_count, 1)
         finally:
@@ -385,9 +430,7 @@ class TestEfficiencyMatrix(unittest.TestCase):
         self.assertIn('llm', summary['by_type'])
 
     def test_quality_scoring(self):
-        from integrations.providers.efficiency_matrix import (
-            EfficiencyMatrix, BenchmarkTask,
-        )
+        from integrations.providers.efficiency_matrix import BenchmarkTask
         m = self._make_matrix()
         task = BenchmarkTask(
             id='test', prompt='test',
