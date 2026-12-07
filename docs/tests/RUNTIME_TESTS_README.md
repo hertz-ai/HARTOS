@@ -271,7 +271,6 @@ curl -X POST http://localhost:9890/test/reset
       "agent_to_perform_this_action": "Assistant"
     }
   ],
-  "can_perform_without_user_input": "yes",
   "scheduled_tasks": []
 }
 ```

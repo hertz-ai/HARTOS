@@ -13,7 +13,8 @@ tool is either marked or listed in _STORED_ON_PURPOSE with a reason. Calls are
 followed broadly on purpose: a new tool that returns another reader's result
 verbatim is caught too, at the cost of one reasoned entry for a tool that only
 writes through a reader. A read is recognised by the name the store goes by
-in the builders (memory_graph or graph, simplemem_store), so a tool that reads
+in the builders (memory_graph or graph, simplemem_store), also when it is
+handed to core.agent_tools.free_text_recall, so a tool that reads
 through another name for the store (mg = memory_graph) is not seen: keep the
 builders' names. Source structure is the subject here, so the guard reads the
 source.
@@ -31,6 +32,11 @@ _BUILDERS = {
 _GRAPH_READS = {'recall', 'backtrace', 'backtrace_semantic',
                 'get_session_memories', 'context_recall'}
 _GRAPH_NAMES = {'memory_graph', 'graph'}
+# Module-level helpers that read the graph handed to them as their first
+# argument: core.agent_tools.free_text_recall calls graph.recall.  It sits
+# outside the builders, so following calls inside a builder never reaches
+# it; recall_memory reads through it since 641d7e289.
+_GRAPH_READ_HELPERS = {'free_text_recall'}
 
 # Tools that read stored memory, directly or through another reader, but whose
 # RESULT is not a read of stored state: new work, or the report of an action.
@@ -60,7 +66,13 @@ def _builder(path, name):
 
 def _reads_directly(fn):
     for node in ast.walk(fn):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if not isinstance(node, ast.Call):
+            continue
+        if (isinstance(node.func, ast.Name) and node.func.id in _GRAPH_READ_HELPERS
+                and node.args and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in _GRAPH_NAMES):
+            return True
+        if not isinstance(node.func, ast.Attribute):
             continue
         owner = node.func.value
         name = owner.id if isinstance(owner, ast.Name) else None

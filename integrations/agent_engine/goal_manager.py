@@ -1283,7 +1283,8 @@ def _fit_to_served_window(prompt, goal_id=''):
     The room is core.llm_outbound_logger.turn_message_room for the node's
     own model (core.autogen_config.get_autogen_config_list): the message
     room of the live llama-server window, the room a CREATE step's seat
-    keeps the prompt in (hartos.helper.token_limiter's turn-window mode); the
+    keeps the prompt in on a [hosted, local] turn (ContextFit.seat_window's
+    turn window; on an all-local turn the step carries it whole); the
     CREATE plan writer carries the prompt twice beside its own ~2,000
     tokens.  None for a hosted model, whose window is not read here: the
     prompt is left whole (Claude on central keeps everything).
@@ -1475,10 +1476,11 @@ _coding_no_repo_warned: set = set()
 # through the real tool builders and the goal type's tool tags.
 #
 # The goal, its workspace and the workflow come FIRST and the platform
-# identity and hive SDK block LAST, because a CREATE step carries this prompt
-# as its "Latest User message" cut to its first
-# core.constants.AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens (hartos.helper's
-# TokenLimiter keeps a message's head).  Until 2026-11-21 the identity came
+# identity and hive SDK block LAST, because a CREATE step on a turn with a
+# hosted model carries this prompt as its "Latest User message" cut to its
+# first core.constants.AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE tokens
+# (ContextFit.seat_window keeps a message's head; on an all-local turn the
+# step carries it whole).  Until 2026-11-21 the identity came
 # first: its 849 tokens (core.token_utils count) took most of that 1,000.
 
 #: The goal config key naming a coding goal's kind, one of CODING_PLAYBOOKS.

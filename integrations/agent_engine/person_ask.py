@@ -1394,10 +1394,15 @@ def ask_person_tool(user_id, prompt_id, agent_id=None, request_id=None):
                     isinstance(comp, dict) and comp.get('type') == 'file_request'):
                 logger.info("person ask refused (ask_in_the_chat) for user %s by "
                             "agent %s", person, asker)
-                return json.dumps({
-                    'answered': False, 'refused': 'ask_in_the_chat', 'status': 'refused',
-                    'note': _refusal_note('ask_in_the_chat', comp, person,
-                                          '' if asker is None else asker, background)})
+                # Raised, with the reply word for word: its note is the
+                # model's instruction (owner-approved G1, D2).
+                from core.tool_refusal import ToolRefused
+                raise ToolRefused(
+                    'ask_person', 'the question was not sent (ask_in_the_chat)',
+                    'Follow the note', fields={
+                        'answered': False, 'refused': 'ask_in_the_chat', 'status': 'refused',
+                        'note': _refusal_note('ask_in_the_chat', comp, person,
+                                              '' if asker is None else asker, background)})
         # asked_for: this session's person, whose persona the badge names
         # (the person asked can be another: a background goal's person).
         # asked_in: this turn, the one a step of this session waits in.
@@ -1411,7 +1416,10 @@ def ask_person_tool(user_id, prompt_id, agent_id=None, request_id=None):
                                            '' if asker is None else asker, background)}
             if out['refused'] == 'unknown_purpose':
                 reply['purposes'] = purposes
-            return json.dumps(reply)
+            from core.tool_refusal import ToolRefused
+            raise ToolRefused('ask_person',
+                              f"the question was not sent ({out['refused']})",
+                              'Follow the note', fields=reply)
         try:
             wait_s = min(float(wait_seconds or 0), float(MAX_WAIT_S))
         except (TypeError, ValueError):

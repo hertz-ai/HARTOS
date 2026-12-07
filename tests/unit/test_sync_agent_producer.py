@@ -17,7 +17,7 @@ in-memory User stand-in style of test_profile_sync.py.
 import os
 import sys
 import types
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 if _ROOT not in sys.path:
@@ -98,13 +98,15 @@ def test_agent_without_consent_does_not_rise(monkeypatch):
 def test_ownerless_agent_denied_by_real_consent_check(monkeypatch):
     """Ownerless system/hive agent (owner_id is None): the REAL
     ConsentService.check_consent denies (no consent row for a None owner) →
-    not replicated as public user content.  Uses the real gate against a mock DB
-    that returns no rows."""
+    not replicated as public user content.  Uses the real gate against a real,
+    empty consent table (_consent_db).  Re-pointed 2026-12-06 from a MagicMock
+    session that stubbed only query().filter().first(): since 0be16584a
+    active_grant reads the newest grant (.order_by(...).first()), which a mock
+    chain answers with a truthy mock."""
     _patch_gossip_and_skills(monkeypatch)
-    mock_db = MagicMock()
-    mock_db.query.return_value.filter.return_value.first.return_value = None  # no consent row
     with patch('integrations.social.sync_engine.SyncEngine.queue') as q:
-        out = federation.sync_agent_to_parent(mock_db, _agent_user(owner_id=None))
+        out = federation.sync_agent_to_parent(_consent_db(),
+                                              _agent_user(owner_id=None))
     assert out is None
     q.assert_not_called()
 

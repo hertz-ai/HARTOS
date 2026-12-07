@@ -18,8 +18,9 @@ person's voices are matched by.  Now:
     when the person's stream has an agent (S0): the voice's profile grows from
     its sounds, words or not (owner 11-30); with no agent it is heard as
     before (only for a speech agent's phones);
-  * a final with no labels (no labeller here) and the phone's transcribe
-    route are heard as before, whole.
+  * a final with no labels (no labeller here) and the phone's clip are
+    heard as before, whole: the speech loop the phone's route hands its clip
+    to (transcribe_clip) gives labels only to an open mic or a call.
 
 Through the real stream handler (a socket handing over microphone frames, a
 scripted speech_in, a stand-in decode), the real ResonanceIdentifier and the
@@ -27,7 +28,6 @@ real voiceprint.hear; CAM++ (_embed_samples) and the phonetic model
 (phonetic_tool.phones) stood in for by recorders of what they were handed.
 """
 import io
-import json
 import time
 import wave
 from types import SimpleNamespace
@@ -38,6 +38,8 @@ import pytest
 from integrations.audio import voiceprint
 from integrations.service_tools import phonetic_tool
 from integrations.service_tools import whisper_tool as wt
+from tests.unit.test_phones_hear_every_closed_utterance import (  # noqa: F401 (fixtures)
+    speech_loop, stream_port)
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (
     CONTINUOUS, FINAL, RATE, ROOM, SAID, VOICE, _audio, _frames, _serve, _Socket,
     _stand_in)
@@ -88,7 +90,7 @@ def _final_audio(decodes):
 
 def _silent_whisper(decodes):
     """A decode that writes no words for anything (a soft child sound)."""
-    def _transcribe(buf, keep_buffer=False, language=None, kind='final'):
+    def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
         decodes.append(('interim' if keep_buffer else kind, buf.getvalue()))
         if keep_buffer:
             wt._decode_timing.quiet_s = None
@@ -193,10 +195,12 @@ class TestWithoutLabels:
 
 
 class TestThePhoneRoute:
-    """The phone's transcribe route is unchanged: its clip is heard whole."""
+    """The phone's clip is heard whole, as before: the route hands it to the
+    desktop mic's own speech loop (owner 2026-12-05), which gives a clip no
+    labels, and the loop hears its voice off the final's path."""
 
     @pytest.fixture
-    def client(self):
+    def client(self, speech_loop):
         from hart_intelligence_entry import app
         if not any(r.rule == '/chat' for r in app.url_map.iter_rules()):
             pytest.skip("Flask app has no routes (partial import)")
@@ -217,7 +221,7 @@ class TestThePhoneRoute:
             w.setframerate(RATE)
             w.writeframes(_audio(1.5, VOICE))
         clip.seek(0)
-        monkeypatch.setattr(wt, 'whisper_transcribe', lambda path, lang: json.dumps({'text': 'ball'}))
+        monkeypatch.setattr(wt, '_transcribe_buffer', _stand_in(final_text='ball'))
         monkeypatch.setattr(auth, '_get_user_from_token',
                             lambda token: (SimpleNamespace(id=PERSON), _Db()))
         phonetic_tool.want_phones(PERSON, False, AGENT)
@@ -225,6 +229,7 @@ class TestThePhoneRoute:
                            content_type='multipart/form-data',
                            headers={'Authorization': 'Bearer t'})
         assert resp.status_code == 200
-        assert resp.get_json()['speaker']['voice'] == 'A'
+        assert resp.get_json() == {'text': 'ball', 'language': 'en'}
+        _wait_for(lambda: models.embedded and models.phoned, seconds=5.0)
         assert models.embedded == [int(1.5 * RATE)]
         assert models.phoned == [int(1.5 * RATE)]

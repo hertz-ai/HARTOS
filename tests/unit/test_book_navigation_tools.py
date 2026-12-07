@@ -77,8 +77,16 @@ def _render_images(pages):
             image.unlink()
 
 
-def _tools(user_id=42):
-    return dict((n, f) for n, _d, f in build_book_tools({'user_id': user_id}))
+def _tools(user_id=42, as_read=True):
+    """The book tools by name; ``as_read``: each answers what the model
+    reads, a refusal it raises being its text (design d2,
+    tests/unit/tool_reply).  as_read=False: the registered functions."""
+    from tests.unit.tool_reply import reply_of
+    tools = dict((n, f) for n, _d, f in build_book_tools({'user_id': user_id}))
+    if not as_read:
+        return tools
+    return {n: (lambda f: lambda *a, **k: reply_of(f, *a, **k))(f)
+            for n, f in tools.items()}
 
 
 def _call(name, *args, _books=None, _layouts=None, _images=(1, 2, 3, 4), **kwargs):
@@ -295,7 +303,7 @@ class DegradedMode(unittest.TestCase):
         must be ON and must not collapse it to (*args, **kwargs)."""
         import inspect
         import typing
-        fn = _tools()['read_book_page']
+        fn = _tools(as_read=False)['read_book_page']
         self.assertTrue(hasattr(fn, '__wrapped__'), 'guard not applied')
         self.assertEqual(list(inspect.signature(fn).parameters), ['page_number', 'book_name'])
         self.assertIn('page_number', typing.get_type_hints(fn, include_extras=True))
@@ -500,9 +508,7 @@ class ANamedBookIsNeverSwapped(unittest.TestCase):
         list_books, get_layouts = _library()
         with patch.object(bp, 'list_books', list_books), \
              patch.object(bp, 'get_layouts', get_layouts):
-            tools = dict((n, f)
-                         for n, _d, f in build_book_tools({'user_id': None}))
-            out = tools['list_book_chapters']('anything')
+            out = _tools(user_id=None)['list_book_chapters']('anything')
         self.assertTrue(out.startswith('Error:'), out)
         self.assertIn('no user id', out)
         self.assertNotIn('parse_book_pdf', out)
@@ -536,9 +542,7 @@ class ANamedBookIsNeverSwapped(unittest.TestCase):
         list_books, get_layouts = _library()
         with patch.object(bp, 'list_books', list_books), \
              patch.object(bp, 'get_layouts', get_layouts):
-            tools = dict((n, f)
-                         for n, _d, f in build_book_tools({'user_id': None}))
-            out = tools['list_books']()
+            out = _tools(user_id=None)['list_books']()
         self.assertTrue(out.startswith('Error:'), out)
         self.assertIn('no user id', out)
         self.assertNotIn('upload a PDF', out)

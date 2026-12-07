@@ -21,7 +21,7 @@ from flask import Flask
 
 import integrations.google_a2a.peer_reuse as peer_reuse
 from integrations.google_a2a.google_a2a_integration import A2AProtocolServer
-from integrations.social import kong_identity
+from integrations.social import kong_identity, node_topology
 from integrations.social.models import Base, get_engine
 from security.middleware import _apply_api_auth
 
@@ -31,10 +31,18 @@ AGENT = 'busygate_shared_0'
 @pytest.fixture
 def central(monkeypatch):
     """A central node's gate in front of its A2A jsonrpc view."""
+    from security import key_delegation
     for name in ('NUNBA_BUNDLED', 'HEVOLVE_API_KEY', 'NUNBA_CI',
                  'TRUSTED_PROXY'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('HEVOLVE_NODE_TIER', 'central')
+    # Central as its master key proves it (node_topology.central_standing,
+    # which the gate asks since 2da7e6c59); this test process holds no key,
+    # and an unproven claim is logged CRITICAL.  As
+    # test_a_recipe_bundle_reaches_central_as_its_owner's central fixture.
+    monkeypatch.setattr(key_delegation, 'get_node_tier', lambda: 'central')
+    monkeypatch.setattr(node_topology, '_central_claim_unproven', False,
+                        raising=False)
     Base.metadata.create_all(get_engine())
     monkeypatch.setattr(peer_reuse, 'export_allowed', lambda pid: True)
     app = Flask('busy_gate_a2a')

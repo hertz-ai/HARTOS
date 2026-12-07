@@ -232,9 +232,10 @@ class TestTraceBanking:
 #
 # The executor answers a tool call it cannot run with
 # "Error: Function <X> not found." (hartos/helper.py enhanced_execute_function,
-# the patched ConversableAgent.execute_function), and HARTOS's wrapped tools
-# answer an exception with core.tool_logging's "Tool execution failed: {...}"
-# envelope.  Code work is not a tool call at all: the Assistant posts a
+# the patched ConversableAgent.execute_function), and answers a tool that
+# raised with core.tool_logging.refusal_for's "Error: the <tool> call could
+# not be done: ..." (its one catch, design d2; before it, the wrapper's
+# "Tool execution failed: {...}" envelope).  Code work is not a tool call at all: the Assistant posts a
 # ```python block and the Executor replies "exitcode: 0 (execution
 # succeeded)\nCode output: ...".  The banker used to read only m['tool_calls']
 # and hard-code generalized_functions='', so it banked the failed call as the
@@ -327,11 +328,12 @@ class TestTraceBankingRecordsWhatSucceeded:
         assert ok is True
         assert [s['tool_name'] for s in data['recipe']] == ['google_search']
 
-    def test_the_tool_logging_failure_envelope_counts_as_failed(self, banked):
-        """The failure text is taken from its real producer, so a change to the
-        envelope's wording fails here instead of silently banking failures."""
-        from core.tool_logging import _error_envelope
-        envelope = _error_envelope('google_search', RuntimeError('quota'))
+    def test_the_reply_for_a_raised_call_counts_as_failed(self, banked):
+        """The failure text is taken from its real producer (the one catch's
+        reply, core.tool_logging.refusal_for, design d2), so a change to its
+        wording fails here instead of silently banking failures."""
+        from core.tool_logging import refusal_for
+        envelope = refusal_for('google_search', RuntimeError('quota'))
         ok, data, _ = banked([
             {'content': 'Execute Action 2: search'},
             {'content': '', 'tool_calls': [{'id': 'x', 'function': {

@@ -47,8 +47,12 @@ PROMPT = '1794820266612'
 
 
 def _tool(prompt_id=PROMPT):
+    """ask_person answering what the model reads: a refused ask raises
+    core.tool_refusal.ToolRefused with its reply word for word (design d2;
+    tests/unit/tool_reply)."""
     from integrations.agent_engine import person_ask
-    return person_ask.ask_person_tool('10202', prompt_id)[2]
+    from tests.unit.tool_reply import as_the_model_reads
+    return as_the_model_reads(person_ask.ask_person_tool('10202', prompt_id)[2])
 
 
 def _send(component, prompt_id=PROMPT):

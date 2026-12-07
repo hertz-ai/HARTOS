@@ -205,22 +205,19 @@ def build_remote_desktop_tools(ctx) -> List[Tuple[str, str, Any]]:
 
     def get_remote_sessions() -> str:
         """List all active remote desktop sessions."""
-        try:
-            from integrations.remote_desktop.session_manager import get_session_manager
-            sm = get_session_manager()
-            sessions = sm.get_active_sessions()
-            if not sessions:
-                return "No active remote desktop sessions."
-            lines = [f"Active sessions ({len(sessions)}):"]
-            for s in sessions:
-                lines.append(
-                    f"  {s.session_id[:8]} host={s.host_device_id[:12]} "
-                    f"mode={s.mode.value} state={s.state.value} "
-                    f"viewers={len(s.viewer_device_ids)}"
-                )
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Error listing sessions: {e}"
+        from integrations.remote_desktop.session_manager import get_session_manager
+        sm = get_session_manager()
+        sessions = sm.get_active_sessions()
+        if not sessions:
+            return "No active remote desktop sessions."
+        lines = [f"Active sessions ({len(sessions)}):"]
+        for s in sessions:
+            lines.append(
+                f"  {s.session_id[:8]} host={s.host_device_id[:12]} "
+                f"mode={s.mode.value} state={s.state.value} "
+                f"viewers={len(s.viewer_device_ids)}"
+            )
+        return "\n".join(lines)
 
     tools.append((
         "get_remote_sessions",
@@ -258,20 +255,17 @@ def build_remote_desktop_tools(ctx) -> List[Tuple[str, str, Any]]:
 
     def list_remote_windows() -> str:
         """List available application windows on this host for per-window streaming."""
-        try:
-            from integrations.remote_desktop.orchestrator import get_orchestrator
-            windows = get_orchestrator().list_remote_windows()
-            if not windows:
-                return "No application windows found."
-            lines = [f"Available windows ({len(windows)}):"]
-            for w in windows:
-                lines.append(
-                    f"  hwnd={w.get('hwnd')} \"{w.get('title', 'Untitled')}\" "
-                    f"({w.get('process_name', 'unknown')})"
-                )
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Error listing windows: {e}"
+        from integrations.remote_desktop.orchestrator import get_orchestrator
+        windows = get_orchestrator().list_remote_windows()
+        if not windows:
+            return "No application windows found."
+        lines = [f"Available windows ({len(windows)}):"]
+        for w in windows:
+            lines.append(
+                f"  hwnd={w.get('hwnd')} \"{w.get('title', 'Untitled')}\" "
+                f"({w.get('process_name', 'unknown')})"
+            )
+        return "\n".join(lines)
 
     tools.append((
         "list_remote_windows",
@@ -285,27 +279,24 @@ def build_remote_desktop_tools(ctx) -> List[Tuple[str, str, Any]]:
         window_title: Annotated[str, "Window title or pattern to stream"],
     ) -> str:
         """Start streaming a specific application window from the host."""
-        try:
-            from integrations.remote_desktop.window_capture import WindowEnumerator
-            enum = WindowEnumerator()
-            winfo = enum.get_window_by_title(window_title)
-            if not winfo:
-                return f"No window matching '{window_title}' found."
+        from integrations.remote_desktop.window_capture import WindowEnumerator
+        enum = WindowEnumerator()
+        winfo = enum.get_window_by_title(window_title)
+        if not winfo:
+            return f"No window matching '{window_title}' found."
 
-            from integrations.remote_desktop.orchestrator import get_orchestrator
-            result = get_orchestrator().stream_window(
-                window_hwnd=winfo.hwnd,
-                window_title=winfo.title,
-            )
-            if result.get('status') == 'error':
-                return f"Failed: {result.get('error')}"
-            return (
-                f"Streaming window: {result.get('window_title')}\n"
-                f"Session: {result.get('session_id')}\n"
-                f"Process: {result.get('process_name', 'unknown')}"
-            )
-        except Exception as e:
-            return f"Error streaming window: {e}"
+        from integrations.remote_desktop.orchestrator import get_orchestrator
+        result = get_orchestrator().stream_window(
+            window_hwnd=winfo.hwnd,
+            window_title=winfo.title,
+        )
+        if result.get('status') == 'error':
+            return f"Failed: {result.get('error')}"
+        return (
+            f"Streaming window: {result.get('window_title')}\n"
+            f"Session: {result.get('session_id')}\n"
+            f"Process: {result.get('process_name', 'unknown')}"
+        )
 
     tools.append((
         "stream_remote_window",
@@ -319,22 +310,19 @@ def build_remote_desktop_tools(ctx) -> List[Tuple[str, str, Any]]:
         types: Annotated[Optional[str], "Filter by type: usb,bluetooth,gamepad (comma-sep, or None for all)"] = None,
     ) -> str:
         """List local peripheral devices available for forwarding to remote host."""
-        try:
-            from integrations.remote_desktop.orchestrator import get_orchestrator
-            type_list = [t.strip() for t in types.split(',')] if types else None
-            peripherals = get_orchestrator().list_peripherals(types=type_list)
-            if not peripherals:
-                return "No peripherals found."
-            lines = [f"Peripherals ({len(peripherals)}):"]
-            for p in peripherals:
-                fwd = " [FORWARDING]" if p.get('forwarded') else ""
-                lines.append(
-                    f"  {p.get('peripheral_id')} {p.get('name')} "
-                    f"type={p.get('type')}{fwd}"
-                )
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Error listing peripherals: {e}"
+        from integrations.remote_desktop.orchestrator import get_orchestrator
+        type_list = [t.strip() for t in types.split(',')] if types else None
+        peripherals = get_orchestrator().list_peripherals(types=type_list)
+        if not peripherals:
+            return "No peripherals found."
+        lines = [f"Peripherals ({len(peripherals)}):"]
+        for p in peripherals:
+            fwd = " [FORWARDING]" if p.get('forwarded') else ""
+            lines.append(
+                f"  {p.get('peripheral_id')} {p.get('name')} "
+                f"type={p.get('type')}{fwd}"
+            )
+        return "\n".join(lines)
 
     tools.append((
         "list_peripherals",
@@ -381,21 +369,18 @@ def build_remote_desktop_tools(ctx) -> List[Tuple[str, str, Any]]:
 
     def discover_cast_targets() -> str:
         """Discover DLNA/UPnP renderers (smart TVs, speakers) on the local network."""
-        try:
-            from integrations.remote_desktop.orchestrator import get_orchestrator
-            targets = get_orchestrator().discover_cast_targets()
-            if not targets:
-                return "No DLNA/UPnP renderers found on the network."
-            lines = [f"Cast targets ({len(targets)}):"]
-            for t in targets:
-                lines.append(
-                    f"  {t.get('device_id', 'unknown')[:12]} "
-                    f"\"{t.get('friendly_name', 'Unknown')}\" "
-                    f"at {t.get('ip', '?')}:{t.get('port', '?')}"
-                )
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Error discovering cast targets: {e}"
+        from integrations.remote_desktop.orchestrator import get_orchestrator
+        targets = get_orchestrator().discover_cast_targets()
+        if not targets:
+            return "No DLNA/UPnP renderers found on the network."
+        lines = [f"Cast targets ({len(targets)}):"]
+        for t in targets:
+            lines.append(
+                f"  {t.get('device_id', 'unknown')[:12]} "
+                f"\"{t.get('friendly_name', 'Unknown')}\" "
+                f"at {t.get('ip', '?')}:{t.get('port', '?')}"
+            )
+        return "\n".join(lines)
 
     tools.append((
         "discover_cast_targets",

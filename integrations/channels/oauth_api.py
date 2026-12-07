@@ -505,7 +505,8 @@ def oauth_callback(channel_type: str):
     # Write binding via the existing register_channel path — same single
     # populator the paste form goes through.  No parallel write path.
     try:
-        from integrations.channels.agent_tools import build_channel_tool_closures
+        from integrations.channels.agent_tools import (
+            build_channel_tool_closures, register_channel_says)
         tool_ctx = {'user_id': ctx['user_id'], 'prompt_id': None}
         tools = build_channel_tool_closures(tool_ctx) or []
         register_fn = next(
@@ -519,7 +520,8 @@ def oauth_callback(channel_type: str):
                 mimetype='text/html', status=500,
             )
         import json as _json
-        result = register_fn(channel_type, _json.dumps(config))
+        result = register_channel_says(register_fn, channel_type,
+                                       _json.dumps(config))
         ok = isinstance(result, str) and 'registered and enabled' in result
         # No channel_connected card here: register_channel starts the
         # adapter and its _report_when_live watcher sends that card once the

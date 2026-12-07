@@ -37,10 +37,13 @@ def _isolate(monkeypatch, tmp_path):
 
 # ── venv_root: resolution order + caching ───────────────────────────────────
 class TestVenvRoot:
-    def test_override_env_wins_and_dir_is_created(self, tmp_path):
+    def test_override_env_wins_and_dir_is_not_created(self, tmp_path):
+        """The override can be the person's chosen models folder on a drive that
+        is not attached now; venv_root names it and creates nothing (#149 review
+        rv_149 C2).  The venv builder makes its own folder."""
         root = venv_paths.venv_root()
         assert root == str(tmp_path / "venvs")
-        assert os.path.isdir(root), "venv_root must materialise the override dir"
+        assert not os.path.exists(root), "venv_root must not create the override dir"
 
     def test_override_is_not_cached_so_a_changed_override_takes_effect(
             self, monkeypatch, tmp_path):

@@ -449,6 +449,39 @@ class TestOAuthCallbackRoute:
         assert b'hevolve://oauth-complete' in resp.data
         assert b'channel_type=discord' in resp.data
 
+    def test_a_register_channel_that_raises_says_why_on_the_close_page(
+            self, app_with_oauth, discord_env):
+        """D2 (c33e62684) took register_channel's catch-all away: a raise
+        reached this route's own except, and the page said "Registration
+        error" with 500.  It reads register_channel's words through
+        register_channel_says, as the card and the connect form do: the
+        reply it gave for a raise before D2, with 502 (review rv_c33e)."""
+        m = get_oauth_state_manager()
+        m._states.clear()
+        s = m.generate_state(user_id=42, channel_type='discord')
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {'access_token': 'BOT_TOKEN_XYZ'}
+
+        def full_disk(channel_type, config_json):
+            raise OSError(28, 'No space left on device')
+
+        with patch(
+            'integrations.channels.oauth_api.requests.post',
+            return_value=fake_resp,
+        ), patch(
+            'integrations.channels.agent_tools.build_channel_tool_closures',
+            return_value=[('register_channel', '...', full_disk)],
+        ):
+            resp = app_with_oauth.test_client().get(
+                f'/api/oauth/discord/callback?code=AUTH_CODE&state={s}',
+            )
+        assert resp.status_code == 502, resp.data
+        assert (b'Error registering channel: [Errno 28] No space left on device'
+                in resp.data), resp.data
+        assert b'BOT_TOKEN_XYZ' not in resp.data
+        assert b'hevolve://oauth-complete' in resp.data
+
     def test_pkce_verifier_is_sent_in_token_exchange(
         self, app_with_oauth, google_env,
     ):

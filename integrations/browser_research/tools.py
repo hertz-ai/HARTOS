@@ -167,6 +167,11 @@ def dispatch(
                 connection_mechanism='consent_denied', success=False,
                 error=f'consent missing for scope {scope!r}',
             )
+            # A refusal in core.tool_refusal's fields (status 'refused', its
+            # note), so the agent tool that hands this on raises it
+            # (raise_if_refused, D2); the card and the error stay for the
+            # HTTP route.
+            from core.tool_refusal import RETRY_LATER, refusal_fields
             return {
                 'success': False,
                 'error': f'consent required: grant {scope!r} via /admin/web-research',
@@ -175,6 +180,13 @@ def dispatch(
                     'scope': scope,
                     'platform': platform,
                 },
+                **refusal_fields(
+                    tool, 'consent_required',
+                    f"reading {platform} needs the person's consent "
+                    f"({scope}), and it is not given",
+                    "The person can grant it on the consent card now showing, "
+                    "or under Admin, Web research",
+                    retry=RETRY_LATER),
             }
         script_name = platform
 
@@ -191,12 +203,19 @@ def dispatch(
             success=False,
             error=f'url not allowed ({why}): {url}',
         )
+        from core.tool_refusal import refusal_fields
         return {
             'success': False,
             'error': f'url not allowed for script {script_name!r}: {why} ({url})',
             # The kind, as the agent_browser script names its own refusals,
             # so a caller can say whether a retry helps (rv_br5 on 9103f437a).
             'reason': 'not_web_address',
+            # A refusal the agent tool raises (raise_if_refused, D2).
+            **refusal_fields(
+                tool, 'not_a_web_address',
+                f"the address {url} is not allowed here: {why}",
+                "Use another address: the reason says what was wrong with "
+                "this one"),
         }
 
     # T3 tools — public reads, no consent needed.  T2 routes will add a
