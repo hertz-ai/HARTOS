@@ -684,8 +684,13 @@ class ModelLifecycleManager:
             carry_crash_state(previous, state)
             # A (re)start does not end a use: the mark (inference_guard) stays
             # until its holder leaves, as an open mic's does when it closes.
-            if previous is not None:
-                state.active_inference_count = previous.active_inference_count
+            # Read from the record standing now, under this lock, not from
+            # `previous`: between the two lock blocks the orchestrator may have
+            # rebuilt the record and a holder may have left or stayed (review of
+            # fbcdcb882; a stale copy held a model forever or dropped a live hold).
+            standing = self._models.get(tool_name)
+            if standing is not None:
+                state.active_inference_count = standing.active_inference_count
             # Apply persisted-from-previous-boot hints so warm-start
             # preference survives restart.  This is the J211 fix for
             # the cold-load penalty after Nunba is killed + relaunched.
@@ -3092,8 +3097,9 @@ class ModelLifecycleManager:
         pressure by its worker's timer.
 
         A model in use (inference_guard held: an open mic holds Whisper) is kept
-        whatever the pressure, as every eviction path skips it; a mark taken before
-        the model was tracked counts too.  The STT worker's timer stopped Whisper
+        whatever the pressure, as the lifecycle's own eviction paths skip it; a mark
+        taken before the model was tracked counts too.  gpu_worker.try_free_vram
+        does not ask: it picks by its own least-recently-used order.  The STT worker's timer stopped Whisper
         under an open, quiet mic (12-07 16:24:59), and the next words were decoded
         on the CPU.
 

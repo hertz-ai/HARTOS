@@ -3854,7 +3854,8 @@ async def _stt_stream_handler(websocket):
     # A stream nobody releases (a call, a continuous mic) holds Whisper in use
     # for as long as it is open (owner 12-07: "I want a robust Speech to text").
     # The STT worker's idle timer asks holds() (ToolWorker._held_by_its_pin), and
-    # every eviction path skips a model in use.  On 12-07 at 16:24:59 the timer
+    # the lifecycle's eviction paths skip a model in use (gpu_worker.try_free_vram
+    # does not ask; it picks by its own order).  On 12-07 at 16:24:59 the timer
     # stopped Whisper under an open, quiet mic, and the next words were decoded on
     # the CPU.  Push-to-talk holds nothing: its worker's timer runs as before.
     mic_hold = None

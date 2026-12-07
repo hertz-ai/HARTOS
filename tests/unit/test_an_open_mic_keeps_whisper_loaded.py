@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -139,16 +140,82 @@ class TheMarkCountsBeforeTheModelIsTracked(unittest.TestCase):
         m._persisted_hints.clear()
         m._on_tool_started('voice-x', device='gpu', inprocess=True, model_type='tts')
         m.notify_access('voice-x')
-        path = os.path.join(os.environ.get('TEMP', '.'), 'mic_hold_state_probe.json')
-        with mock.patch.object(ml, 'LIFECYCLE_STATE_FILE', ml.Path(path)):
-            with m.inference_guard('whisper', counts_as_use=False):
-                m._persist_state_to_disk(force=True)
-            with open(path, encoding='utf-8') as f:
-                saved = json.load(f)
-        os.remove(path)
+        # mkdtemp, not TemporaryDirectory: the venv's cleanup of the latter needs
+        # os._walk_symlinks_as_files, which its mixed stdlib lacks (task #35).
+        tmp = tempfile.mkdtemp(prefix='mic_hold_')
+        path = os.path.join(tmp, 'state.json')
+        try:
+            with mock.patch.object(ml, 'LIFECYCLE_STATE_FILE', ml.Path(path)):
+                with m.inference_guard('whisper', counts_as_use=False):
+                    m._persist_state_to_disk(force=True)
+                with open(path, encoding='utf-8') as f:
+                    saved = json.load(f)
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+            os.rmdir(tmp)
         self.assertIn('voice-x', saved['models'])
         self.assertNotIn('whisper', saved['models'])
         self.assertTrue(all('active_inference_count' not in h for h in saved['models'].values()))
+
+
+class ARebuildRacingTheMarkCountsItOnce(unittest.TestCase):
+    """_on_tool_started reads the old record, lets go of the lock to look up the
+    model type, then builds the new record.  The orchestrator may rebuild the
+    record in that gap, and a mic may close or stay open across it (review of
+    fbcdcb882).  The count the new record carries is the one standing when it is
+    built, not the one read before the gap."""
+
+    def _race(self, during):
+        """A voice row the orchestrator builds; `during` runs in the gap."""
+        m = _fresh_manager()
+        row = types.SimpleNamespace(id='tts-piper', device='gpu', model_type='tts',
+                                    pinned=False, idle_timeout_s=None)
+        name = mo.ModelOrchestrator._lifecycle_name(row)
+        orch = types.SimpleNamespace(_lifecycle_name=mo.ModelOrchestrator._lifecycle_name)
+        fired = []
+
+        def _gap(tool_name):
+            # The type lookup is the gap between the two lock blocks; it answers
+            # what a start of this voice carries.
+            if not fired:
+                fired.append(1)
+                during(m, orch, row)
+            return row.model_type
+
+        return m, name, _gap
+
+    def test_a_mark_released_during_a_rebuild_stays_released(self):
+        holder = {}
+
+        def during(m, orch, row):
+            mo.ModelOrchestrator._register_lifecycle(orch, row)
+            holder['guard'].__exit__(None, None, None)
+
+        m, name, gap = self._race(during)
+        with mock.patch.object(ml, 'get_model_lifecycle_manager', return_value=m):
+            m._on_tool_started(name, device='gpu', inprocess=True, model_type='tts')
+            holder['guard'] = m.inference_guard(name, counts_as_use=False)
+            holder['guard'].__enter__()
+            with mock.patch.object(ml, '_tool_model_type', gap):
+                m._on_tool_started(name, device='gpu', inprocess=True)
+        self.assertEqual(m._models[name].active_inference_count, 0,
+                         'a mark nobody holds came back: the model is held forever')
+        self.assertFalse(m.holds(name))
+
+    def test_a_mark_held_across_a_rebuild_is_kept(self):
+        def during(m, orch, row):
+            mo.ModelOrchestrator._register_lifecycle(orch, row)
+
+        m, name, gap = self._race(during)
+        with mock.patch.object(ml, 'get_model_lifecycle_manager', return_value=m):
+            with m.inference_guard(name, counts_as_use=False):
+                with mock.patch.object(ml, '_tool_model_type', gap):
+                    m._on_tool_started(name, device='gpu', inprocess=True)
+                self.assertEqual(m._models[name].active_inference_count, 1,
+                                 'the open mic still holds it, and the mark was dropped')
+                self.assertTrue(m.holds(name))
+            self.assertEqual(m._models[name].active_inference_count, 0)
 
 
 class AHeldModelIsKeptThroughIdle(unittest.TestCase):
