@@ -33,14 +33,15 @@ THE RULE
     (helper.keyless_search_report), said as it was: a bot-check page, the
     HTTP status, a search that failed, no results, and only the engines
     really asked.
-  * The search is REFUSED only when no engine gave a usable answer.  Then
-    the agent gets a core.tool_refusal refusal for google_search
-    (core.constants.search_refused_result): what each engine answered, tell
-    the person, do not make up a link or answer from memory, the step may
-    finish without the search.  When an engine searched and found nothing,
-    it is EMPTY_SEARCH_RESULT ("search again with different words") with the
-    same line under it.  Both still read as an empty lookup to the gate
-    that reads one (tool_result_is_empty).
+  * A search that gave no usable row is ONE core.tool_refusal refusal for
+    google_search (core.constants.search_refused_result): what each engine
+    answered, tell the person, do not make up a link or answer from memory,
+    the step may finish without the search.  Owner 2026-12-01 (D1): an
+    empty search counts as a failure, so an engine that searched and found
+    nothing gets the same refusal; the sentence before it
+    (EMPTY_SEARCH_RESULT, "search again with different words") is no
+    longer answered, and is still read as empty.  All of them read as an
+    empty lookup to the gate that reads one (tool_result_is_empty).
   * SEARXNG_URL is named, never its value, and offered to the owner only
     when it is not set.
 
@@ -61,7 +62,23 @@ import pytest
 import hartos.helper as helper
 from core import constants
 from core.constants import EMPTY_SEARCH_RESULT
-from core.tool_refusal import refusal_has_hint, refusal_lets_step_finish
+from core.tool_refusal import TELL_THE_PERSON, refusal_lets_step_finish
+from tests.unit.tool_reply import reply_of
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
+
+
+def _searched(query):
+    """hartos.helper.top5_results's answer as the model reads it: its rows,
+    or the text of the refusal it raises (design d2: an empty search is a
+    failed call, raised)."""
+    return reply_of(helper.top5_results, query)
+
+
+def _said_empty(*said):
+    """The text of the search refusal core.constants.empty_search_result
+    builds (a core.tool_refusal.ToolRefused, raised by the search)."""
+    return str(constants.empty_search_result(*said))
+
 
 QUESTION = 'How do speech therapy apps help children with speech delay?'
 BEST = 'best speech therapy apps for children with speech delay'
@@ -154,19 +171,25 @@ def web(monkeypatch):
     return state
 
 
-def _said(out):
-    """The one line under the empty answer naming what each engine answered."""
-    head, sep, said = out.partition('\n' + constants.SEARCH_ENGINES_SAID)
-    assert sep, out
-    return head, said
-
-
 def _refused(out):
     """The refused answer: one google_search refusal; its line of what each
     engine answered."""
     assert isinstance(out, str) and out.startswith(REFUSED_HEAD), out
     assert out.endswith(FINISH) and '\n' not in out, out
     return out[len(REFUSED_HEAD):]
+
+
+def _empty(out):
+    """A search that found nothing usable (owner 2026-12-01, D1: an empty
+    search counts as a failure).  It is the one google_search refusal, never
+    "search again with different words"; this returns its line of what each
+    engine answered, ending with its full stop, as _said read it under the
+    sentence before."""
+    said = _refused(out)
+    assert 'Search again with different words' not in out, out
+    line, sep, _rest = said.partition('. Do not make up a link')
+    assert sep, out
+    return line + '.'
 
 
 # -- every row an engine gave reaches the agent (CRITICAL) -------------------
@@ -195,7 +218,7 @@ def test_a_lone_row_an_engine_gave_reaches_the_agent(web, query, row):
     """The rows the commit before handed on: whether one answers the search
     is the agent's to judge, from its title, text and link."""
     web.ddgs = {'wikipedia': [row]}
-    out = helper.top5_results(query)
+    out = _searched(query)
     assert isinstance(out, list), out
     assert out[0]['source'] == [row['href']], out
     assert row['title'] in out[0]['text'] or row['href'] in out[0]['text'], out
@@ -204,13 +227,13 @@ def test_a_lone_row_an_engine_gave_reaches_the_agent(web, query, row):
 
 # -- one engine refusing is not a refused search (MEDIUM 1) ------------------
 
-def test_mojeeks_captcha_does_not_make_an_empty_search_refused(web):
+def test_mojeeks_captcha_is_said_beside_the_engines_that_found_nothing(web):
     """Mojeek serves its captcha on every search; ddgs's engines and
-    DuckDuckGo searched and found nothing, so the search found nothing."""
+    DuckDuckGo searched and found nothing.  Each is said as it answered, in
+    the one refusal an empty search is (D1)."""
     web.pages['duckduckgo'] = (200, NOTHING)
-    out = helper.top5_results(QUESTION)
-    head, said = _said(out)
-    assert head == EMPTY_SEARCH_RESULT and 'Search again with different words' in head
+    out = _searched(QUESTION)
+    said = _empty(out)
     assert said == ('ddgs: no results from any engine it asked (brave, wikipedia, yahoo); '
                     "mojeek: a bot-check page instead of results (it says 'captcha', HTTP 200); "
                     'duckduckgo: no results.')
@@ -220,18 +243,25 @@ def test_the_walks_search_is_said_as_each_engine_answered(web):
     """ddgs's engines searched and found nothing (ddgs says no more), mojeek
     and DuckDuckGo served bot-check pages: nothing was found, and the agent
     reads which engine refused and why."""
-    head, said = _said(helper.top5_results(QUESTION))
-    assert head == EMPTY_SEARCH_RESULT
+    said = _empty(_searched(QUESTION))
     assert 'ddgs: no results from any engine it asked (brave, wikipedia, yahoo)' in said
     assert "mojeek: a bot-check page instead of results (it says 'captcha', HTTP 200)" in said
     assert ("duckduckgo: a bot-check page instead of results (it says 'anomaly', HTTP 202)"
             in said)
 
 
-def test_engines_that_found_nothing_say_so_and_the_agent_may_search_again(web):
+def test_engines_that_found_nothing_say_so_and_the_agent_does_not_search_again(web):
+    """Owner 2026-12-01 (D1): an empty search counts as a failure.  ddgs
+    reports a blocked engine as "No results found.", so found-nothing cannot
+    be told from refused; "search again with different words" sent the
+    desktop agent round three searches (2026-11-29 11:25-11:27) before it
+    answered without any result.  Now the step may finish by telling the
+    person, and the owner reads how to fix the search."""
     web.pages = {'mojeek': (200, NOTHING), 'duckduckgo': (200, NOTHING)}
-    head, said = _said(helper.top5_results(QUESTION))
-    assert head == EMPTY_SEARCH_RESULT and 'Search again with different words' in head
+    out = _searched(QUESTION)
+    said = _empty(out)
+    assert refusal_lets_step_finish(out, 'google_search')
+    assert refusal_has_hint(out)
     assert said == ('ddgs: no results from any engine it asked (brave, wikipedia, yahoo); '
                     'mojeek: no results; duckduckgo: no results.')
 
@@ -252,7 +282,7 @@ def test_only_the_engines_asked_within_the_budget_are_named(web, monkeypatch):
             return 0.0 if Clock.reads <= 2 else 100.0
     monkeypatch.setattr(helper, 'time', Clock())
     web.pages['duckduckgo'] = (200, NOTHING)
-    head, said = _said(helper.top5_results(QUESTION))
+    said = _empty(_searched(QUESTION))
     assert web.asked == ['brave']
     assert said.startswith('ddgs: no results from any engine it asked (brave); '), said
 
@@ -261,7 +291,7 @@ def test_only_the_engines_asked_within_the_budget_are_named(web, monkeypatch):
 
 def test_with_no_engine_answering_the_search_is_one_google_search_refusal(web):
     web.no_ddgs()
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     said = _refused(out)
     assert said.startswith(
         "mojeek: a bot-check page instead of results (it says 'captcha', HTTP 200); "
@@ -274,12 +304,13 @@ def test_with_no_engine_answering_the_search_is_one_google_search_refusal(web):
 
 def test_the_refusal_says_what_to_do_and_not_to_search_again(web):
     web.no_ddgs()
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     _refused(out)
-    assert 'Tell the person plainly that the web search is not available right now and why' in out
-    assert 'do not make up a link or cite a source' in out
+    # What the person is told is refuse()'s one sentence, said once.
+    assert TELL_THE_PERSON in out and out.lower().count('tell the person') == 1, out
+    assert 'Do not make up a link or cite a source' in out
     assert 'do not answer from memory as if it had been searched' in out
-    assert 'It may work again later' in out
+    assert 'The web search may work again later' in out
     assert 'set GOOGLE_API_KEY and GOOGLE_CSE_ID, or set SEARXNG_URL to a SearXNG server' in out
     assert 'Search again with different words' not in out
 
@@ -288,7 +319,7 @@ def test_a_status_is_said_as_it_was_never_as_a_bot_check(web):
     web.no_ddgs()
     web.pages = {'mojeek': (429, '<html>Too Many Requests</html>'),
                  'duckduckgo': (503, '<html>Service Unavailable</html>')}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     said = _refused(out)
     assert said.startswith('mojeek: HTTP 429 and no results; duckduckgo: HTTP 503 and no '
                            'results. '), out
@@ -298,7 +329,7 @@ def test_a_status_is_said_as_it_was_never_as_a_bot_check(web):
 def test_a_tier_whose_search_failed_says_so(web):
     web.no_ddgs()
     web.pages['mojeek'] = ConnectionError('connection refused by www.mojeek.com')
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     said = _refused(out)
     assert said.startswith('mojeek: the search failed (ConnectionError); duckduckgo: '), out
     assert 'www.mojeek.com' not in out
@@ -308,7 +339,7 @@ def test_a_set_searxng_is_named_never_by_its_address_and_not_offered_again(web, 
     web.no_ddgs()
     monkeypatch.setenv('SEARXNG_URL', 'https://owner:s3cret-pass@searx.home.example')
     web.pages['searx'] = (503, '<html>Service Unavailable</html>')
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     said = _refused(out)
     assert 'searxng: the search failed (JSONDecodeError, HTTP 503)' in said, out
     assert 's3cret' not in out and 'searx.home.example' not in out and 'owner:' not in out
@@ -321,8 +352,7 @@ def test_a_searxng_that_searched_and_found_nothing_is_a_search_that_found_nothin
     web.no_ddgs()
     monkeypatch.setenv('SEARXNG_URL', 'https://searx.home.example')
     web.pages['searx'] = (200, json.dumps({'results': []}))
-    head, said = _said(helper.top5_results(QUESTION))
-    assert head == EMPTY_SEARCH_RESULT
+    said = _empty(_searched(QUESTION))
     # The node's own SearXNG is asked first (central, 23 Nov 2026, below).
     assert said.startswith('searxng: no results; mojeek: '), said
 
@@ -331,7 +361,7 @@ def test_the_refusal_carries_no_key(web, monkeypatch):
     """Carried over: no secret of this machine is said."""
     web.no_ddgs()
     monkeypatch.setenv('GOOGLE_API_KEY', 'AIzaSyD-not-a-real-key-0123456789abcdef')
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     _refused(out)
     assert 'AIzaSy' not in out
 
@@ -344,7 +374,7 @@ def test_a_lone_page_that_matches_the_search_is_kept(web):
         'body': 'Basmati is a variety of long, slender-grained aromatic rice which is '
                 'traditionally grown in the Indian subcontinent, mainly in India, Pakistan '
                 'and Nepal.'}]}
-    out = helper.top5_results('basmati rice')
+    out = _searched('basmati rice')
     assert isinstance(out, list) and out[0]['source'] == ['https://en.wikipedia.org/wiki/Basmati']
     assert web.fetched == [], 'the search was answered: no later tier is asked'
 
@@ -353,7 +383,7 @@ def test_two_rows_reach_the_agent(web):
     web.ddgs = {'yahoo': [
         {'title': 'Alpha', 'href': 'https://a.example/1', 'body': 'x' * 100},
         {'title': 'Beta', 'href': 'https://b.example/2', 'body': 'y' * 100}]}
-    out = helper.top5_results(BEST)
+    out = _searched(BEST)
     assert isinstance(out, list)
     assert out[0]['source'] == ['https://a.example/1', 'https://b.example/2']
 
@@ -362,16 +392,18 @@ def test_a_search_that_found_results_returns_them_and_reports_nothing(web):
     web.ddgs = {'yahoo': [{'title': f'Speech therapy apps {i}', 'href': f'https://e.example/{i}',
                            'body': 'How apps help children with a speech delay practise ' * 2}
                           for i in range(5)]}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and len(out[0]['source']) == 5
     assert helper.keyless_search_report() == ([], False)
 
 
 def test_an_earlier_searchs_report_is_not_said_for_a_later_search(web, monkeypatch):
-    first = helper.top5_results(QUESTION)
+    first = _searched(QUESTION)
     assert isinstance(first, str) and 'mojeek' in first
     monkeypatch.setattr(helper, '_keyless_top5', lambda q: [])
-    assert helper.top5_results('another question') is EMPTY_SEARCH_RESULT
+    later = _searched('another question')
+    assert _empty(later) == constants.NO_ENGINE_SAID + '.', later
+    assert 'mojeek' not in later
 
 
 def test_each_thread_reads_its_own_searchs_report(web):
@@ -380,7 +412,7 @@ def test_each_thread_reads_its_own_searchs_report(web):
     seen = {}
 
     def other():
-        seen['out'] = helper.top5_results(QUESTION)
+        seen['out'] = _searched(QUESTION)
         seen['report'] = helper.keyless_search_report()
     t = threading.Thread(target=other)
     t.start()
@@ -391,21 +423,25 @@ def test_each_thread_reads_its_own_searchs_report(web):
 
 # -- both answers are an empty lookup to the gate that reads one -------------
 
-def test_both_answers_with_their_line_are_an_empty_result(monkeypatch):
+def test_every_empty_search_is_the_refusal_and_an_empty_result(monkeypatch):
+    """D1: refused or found nothing, the answer is the one refusal with its
+    line.  The sentence before it (EMPTY_SEARCH_RESULT) is no longer
+    answered, and is still read as an empty lookup: old conversations and
+    banked steps carry it."""
     monkeypatch.delenv('SEARXNG_URL', raising=False)
-    refused = constants.empty_search_result(['mojeek: a bot-check page'], True)
-    nothing = constants.empty_search_result(['mojeek: no results'], False)
-    assert refused.startswith(REFUSED_HEAD + 'mojeek: a bot-check page. Tell the person')
-    assert nothing == (EMPTY_SEARCH_RESULT + '\n' + constants.SEARCH_ENGINES_SAID
-                       + 'mojeek: no results.')
-    for body in (refused, nothing, '  ' + refused + '\n', EMPTY_SEARCH_RESULT):
+    refused = _said_empty(['mojeek: a bot-check page'])
+    nothing = _said_empty(['mojeek: no results'])
+    assert refused.startswith(REFUSED_HEAD + 'mojeek: a bot-check page. Do not make up')
+    assert nothing.startswith(REFUSED_HEAD + 'mojeek: no results. Do not make up')
+    old = EMPTY_SEARCH_RESULT + '\n' + constants.SEARCH_ENGINES_SAID + 'mojeek: no results.'
+    for body in (refused, nothing, '  ' + refused + '\n', EMPTY_SEARCH_RESULT, old):
         assert constants.is_empty_search_result(body) and constants.tool_result_is_empty(body)
 
 
 def test_a_result_with_anything_more_is_not_empty(monkeypatch):
     from core.tool_refusal import RETRY_FINISH_WITHOUT, refuse
     monkeypatch.delenv('SEARXNG_URL', raising=False)
-    refused = constants.empty_search_result(['mojeek: a bot-check page'], True)
+    refused = _said_empty(['mojeek: a bot-check page'])
     quoted = refuse('google_search', 'the page read said "no search engine gave a usable '
                     'answer, and no Google search key is set on this machine"',
                     'Tell the person what the page said', retry=RETRY_FINISH_WITHOUT)
@@ -421,20 +457,22 @@ def test_a_result_with_anything_more_is_not_empty(monkeypatch):
         assert not constants.tool_result_is_empty(body), body
 
 
-def test_with_nothing_to_name_the_answer_is_the_one_sentence_itself():
-    """Carried over: callers that compare by identity keep working."""
-    assert constants.empty_search_result() is EMPTY_SEARCH_RESULT
-    assert constants.empty_search_result([], True) is EMPTY_SEARCH_RESULT
-    assert constants.empty_search_result(['', '  ']) is EMPTY_SEARCH_RESULT
+def test_with_nothing_to_name_the_refusal_says_no_engine_reported(monkeypatch):
+    """No engine left a word (none was asked, or none answered in time):
+    the refusal says so, so the gates that read an empty search still read
+    it as one."""
+    monkeypatch.delenv('SEARXNG_URL', raising=False)
+    for out in (_said_empty(), _said_empty([]),
+                _said_empty(['', '  '])):
+        assert _empty(out) == constants.NO_ENGINE_SAID + '.', out
+        assert constants.is_empty_search_result(out) and constants.tool_result_is_empty(out)
 
 
 def test_the_line_of_what_the_engines_said_is_one_bounded_line():
-    out = constants.empty_search_result([f'engine{i}: no results\nat all' for i in range(80)])
-    head, said = _said(out)
+    out = _said_empty([f'engine{i}: no results\nat all' for i in range(80)])
+    said = _empty(out)
     assert '\n' not in said and len(said) <= 601 and constants.is_empty_search_result(out)
-    refused = constants.empty_search_result([f'engine{i}: refused\nat all' for i in range(80)],
-                                            True)
-    assert '\n' not in refused and len(refused) < len(REFUSED_HEAD) + 601 + 500
+    assert len(out) < len(REFUSED_HEAD) + 601 + 500
 
 
 # -- ddgs's own errors are each engine's reason (review of dab24d38c) --------
@@ -462,7 +500,7 @@ ENGINES3 = ('brave', 'wikipedia', 'yahoo')
 
 def test_every_ddgs_engine_rate_limited_makes_the_search_refused(web):
     web.ddgs = {e: RatelimitException('202 Ratelimit') for e in ENGINES3}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     said = _refused(out)
     assert said.startswith(
         'ddgs brave: rate limited (RatelimitException: 202 Ratelimit); '
@@ -474,7 +512,7 @@ def test_every_ddgs_engine_rate_limited_makes_the_search_refused(web):
 
 def test_every_ddgs_engine_timed_out_makes_the_search_refused(web):
     web.ddgs = {e: TimeoutException('Request timed out') for e in ENGINES3}
-    said = _refused(helper.top5_results(QUESTION))
+    said = _refused(_searched(QUESTION))
     for engine in ENGINES3:
         assert f'ddgs {engine}: timed out (TimeoutException: Request timed out)' in said, said
 
@@ -498,7 +536,7 @@ def test_an_engine_that_gave_no_answer_in_its_time_is_said_so(web, monkeypatch):
         raise DDGSException('No results found.')
     monkeypatch.setattr(helper, 'time', Clock())
     web.ddgs = {e: slow for e in ENGINES3}
-    said = _refused(helper.top5_results(QUESTION))
+    said = _refused(_searched(QUESTION))
     assert said.startswith('ddgs brave: no answer within 4 s; ddgs wikipedia: no answer '
                            'within 4 s; ddgs yahoo: no answer within 4 s; '), said
 
@@ -508,8 +546,7 @@ def test_engines_that_failed_and_one_that_found_nothing_are_each_said(web):
     and the agent reads what each of the others answered."""
     web.ddgs = {'wikipedia': TimeoutException('Request timed out'),
                 'yahoo': RatelimitException('202 Ratelimit')}
-    head, said = _said(helper.top5_results(QUESTION))
-    assert head == EMPTY_SEARCH_RESULT
+    said = _empty(_searched(QUESTION))
     assert said.startswith('ddgs: no results from brave; '
                            'ddgs wikipedia: timed out (TimeoutException: Request timed out); '
                            'ddgs yahoo: rate limited (RatelimitException: 202 Ratelimit); '
@@ -525,9 +562,8 @@ def test_an_engine_asked_again_is_said_by_its_latest_answer(web, monkeypatch):
     def yahoo():
         raise answers.pop(0)
     web.ddgs = {'yahoo': yahoo}
-    head, said = _said(helper.top5_results(QUESTION))
+    said = _empty(_searched(QUESTION))
     assert web.asked == ['yahoo', 'brave', 'wikipedia', 'yahoo']
-    assert head == EMPTY_SEARCH_RESULT
     assert said.startswith('ddgs: no results from any engine it asked (yahoo, brave, '
                            'wikipedia); '), said
 
@@ -542,7 +578,7 @@ def test_a_ddgs_installed_without_its_parts_is_said(web, monkeypatch):
     package.DDGS = DDGS
     monkeypatch.setitem(sys.modules, 'ddgs', package)
     monkeypatch.setitem(sys.modules, 'ddgs.engines', types.ModuleType('ddgs.engines'))
-    said = _refused(helper.top5_results(QUESTION))
+    said = _refused(_searched(QUESTION))
     assert said.startswith("ddgs: the search failed (ModuleNotFoundError: No module named "
                            "'lxml'); mojeek: "), said
 
@@ -551,8 +587,7 @@ def test_an_honest_empty_ddgs_answer_stays_no_results(web):
     """Carried over: ddgs's own "No results found." is an engine that searched."""
     web.ddgs = {e: DDGSException('No results found.') for e in ENGINES3}
     web.pages['duckduckgo'] = (200, NOTHING)
-    head, said = _said(helper.top5_results(QUESTION))
-    assert head == EMPTY_SEARCH_RESULT and 'Search again with different words' in head
+    said = _empty(_searched(QUESTION))
     assert said.startswith('ddgs: no results from any engine it asked (brave, wikipedia, '
                            'yahoo); '), said
 
@@ -571,7 +606,7 @@ PROXY_ERROR = ('ConnectError: error sending request for url (https://html.duckdu
 
 def test_an_engines_error_words_carry_no_login_or_key(web):
     web.ddgs = {e: DDGSException(PROXY_ERROR) for e in ENGINES3}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     said = _refused(out)
     assert 's3cr3tP4ss' not in out and 'alice' not in out, out
     assert 'sk-live-' not in out and 'AbCdEf0123456789' not in out, out
@@ -587,7 +622,7 @@ def test_a_key_past_the_cut_is_masked_whole_not_cut_in_half(web):
     key = 'AIzaSyD-0123456789abcdefghijklmnopqrstu'
     assert len(key) == 39 and 140 < len(words) < 160
     web.ddgs = {e: DDGSException(words + key + ' trailing words') for e in ENGINES3}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     _refused(out)
     assert 'AIzaSy' not in out, out
 
@@ -597,7 +632,7 @@ def test_words_that_cannot_be_made_safe_are_left_out(web, monkeypatch):
     import integrations.service_tools.runtime_manager  # noqa: F401  (loaded before)
     monkeypatch.setitem(sys.modules, 'security.secret_redactor', None)
     web.ddgs = {e: DDGSException(PROXY_ERROR) for e in ENGINES3}
-    said = _refused(helper.top5_results(QUESTION))
+    said = _refused(_searched(QUESTION))
     assert said.startswith('ddgs brave: the search failed (DDGSException); '), said
     assert 's3cr3tP4ss' not in said and 'sk-live-' not in said
 
@@ -636,8 +671,7 @@ def test_an_honest_empty_after_a_slow_start_up_is_no_results(web, monkeypatch):
     monkeypatch.setitem(sys.modules, 'ddgs', package)
     monkeypatch.setitem(sys.modules, 'ddgs.engines', engines)
     monkeypatch.setattr(helper, 'time', Clock())
-    head, said = _said(helper.top5_results(QUESTION))
-    assert head == EMPTY_SEARCH_RESULT
+    said = _empty(_searched(QUESTION))
     assert said.startswith('ddgs: no results from any engine it asked (brave, wikipedia, '
                            'yahoo); '), said
 
@@ -667,7 +701,7 @@ def test_a_set_searxng_that_answers_is_the_only_engine_asked(web, monkeypatch):
     monkeypatch.setenv('SEARXNG_URL', 'https://searx.home.example')
     web.ddgs = {'yahoo': [{'title': 'Other', 'href': 'https://other.example/', 'body': 'x' * 200}]}
     web.pages['searx'] = (200, _searx_rows(6))
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and out[0]['source'] == COLLEGES, out
     assert web.asked == [], 'no ddgs engine is asked'
     assert len(web.fetched) == 1 and web.fetched[0].startswith('https://searx.home.example/'), \
@@ -683,7 +717,7 @@ def test_a_set_searxng_with_no_answer_hands_the_search_on(web, monkeypatch, page
     web.pages['searx'] = page
     web.ddgs = {'yahoo': [{'title': 'Speech therapy apps', 'href': 'https://e.example/1',
                            'body': 'How apps help children with a speech delay practise ' * 4}]}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and out[0]['source'] == ['https://e.example/1'], out
     assert web.asked, 'the ddgs engines are asked after it'
     assert web.fetched[0].startswith('https://searx.home.example/'), web.fetched
@@ -692,7 +726,7 @@ def test_a_set_searxng_with_no_answer_hands_the_search_on(web, monkeypatch, page
 def test_with_no_searxng_set_the_tiers_keep_their_order(web):
     web.no_ddgs()
     web.pages = {'mojeek': (200, NOTHING), 'duckduckgo': (200, NOTHING)}
-    _said(helper.top5_results(QUESTION))
+    _empty(_searched(QUESTION))
     assert [('mojeek' in u, 'duckduckgo' in u) for u in web.fetched] == [
         (True, False), (False, True)], web.fetched
 
@@ -716,7 +750,7 @@ def test_a_result_link_is_an_http_page_with_a_host(url, kept):
 def test_a_host_less_ddgs_row_is_dropped(web):
     web.ddgs = {'yahoo': [{'title': 'Brave via yahoo', 'href': HOSTLESS, 'body': 'b' * 200},
                           {'title': 'Real', 'href': 'https://real.example/1', 'body': 'r' * 200}]}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and out[0]['source'] == ['https://real.example/1'], out
 
 
@@ -727,7 +761,7 @@ def test_a_host_less_mojeek_row_is_dropped(web):
         '<li><a class="title" href="/go/v1/AZ_1">Relative</a><p class="s">' + 's' * 200 + '</p></li>'
         '<li><a class="title" href="https://real.example/m">Real</a><p class="s">' + 'r' * 200
         + '</p></li></ul></body></html>'))
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and out[0]['source'] == ['https://real.example/m'], out
 
 
@@ -740,7 +774,7 @@ def test_a_host_less_duckduckgo_row_is_dropped(web):
         '<div class="result"><a class="result__a" href="https://real.example/d">Real</a>'
         '<div class="result__snippet">' + 'r' * 200 + '</div></div>'
         '</body></html>'))}
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and out[0]['source'] == ['https://real.example/d'], out
 
 
@@ -750,5 +784,5 @@ def test_a_host_less_searxng_row_is_dropped_and_real_pages_fill_the_search(web, 
     monkeypatch.setenv('SEARXNG_URL', 'https://searx.home.example')
     web.pages['searx'] = (200, _searx_rows(5, first=[
         {'title': f'Brave {i}', 'url': f'{HOSTLESS}{i}', 'content': 'b' * 200} for i in range(3)]))
-    out = helper.top5_results(QUESTION)
+    out = _searched(QUESTION)
     assert isinstance(out, list) and out[0]['source'] == COLLEGES, out

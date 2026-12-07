@@ -85,6 +85,18 @@ def _no_prefix_of(secret, text):
     return not any(secret[:n] in text for n in range(4, len(secret) + 1))
 
 
+def _model_reads(tool, *args):
+    """What the model reads for one autogen call of ``tool`` (wrapped by
+    log_tool_execution): its reply, or the executor's one catch's answer to
+    what it raised (hartos.helper.executor_refusal, design d2: the wrapper
+    passes a raise on, and that catch answers and logs it)."""
+    from hartos.helper import executor_refusal
+    try:
+        return tool(*args)
+    except Exception as raised:
+        return executor_refusal(tool.__name__, {}, raised=raised)
+
+
 # ── F1: a bare environment variable is not an owner credential ─────────
 
 def test_an_env_only_variable_never_resolves_into_a_tool_argument():
@@ -147,7 +159,7 @@ def test_a_secret_in_an_exception_reaches_neither_model_nor_log(tool_log):
     def login(password: str) -> str:
         raise RuntimeError('login failed for ' + password)
 
-    out = login('{{secret:SITE_PASSWORD}}')
+    out = _model_reads(login, '{{secret:SITE_PASSWORD}}')
     log = tool_log.getvalue()
     assert SECRET not in out
     assert '{{secret:SITE_PASSWORD}}' in out
@@ -157,7 +169,8 @@ def test_a_secret_in_an_exception_reaches_neither_model_nor_log(tool_log):
 
 def test_plain_errors_mask_before_truncating_at_200(tool_log):
     """The value straddles character 200 of str(e): cutting first left a
-    prefix no exact-value mask could find."""
+    prefix no exact-value mask could find.  (Since design d2 the reply is
+    not cut at all: core.tool_logging.refusal_for, masked whole.)"""
     from core.tool_logging import log_tool_execution
     _vault().store_credential('site_password', SECRET)
 
@@ -171,8 +184,9 @@ def test_plain_errors_mask_before_truncating_at_200(tool_log):
 
 
 def test_a_json_escaped_secret_is_masked_in_the_error_envelope(tool_log):
-    """The autogen envelope is json.dumps'd, which escapes a quote or a
-    backslash: the escaped spelling is the value too."""
+    """A JSON reply escapes a quote or a backslash: the escaped spelling is
+    the value too.  (The autogen envelope this was written for is gone since
+    design d2; the executor's one catch answers a raise, masked.)"""
     from core.tool_logging import log_tool_execution
     tricky = 'pa"ss\\w0rd-DUMMY-é'
     _vault().store_credential('tricky_password', tricky)
@@ -181,7 +195,7 @@ def test_a_json_escaped_secret_is_masked_in_the_error_envelope(tool_log):
     def login(password: str) -> str:
         raise RuntimeError('rejected ' + password)
 
-    out = login('{{secret:TRICKY_PASSWORD}}')
+    out = _model_reads(login, '{{secret:TRICKY_PASSWORD}}')
     escaped = json.dumps(tricky)[1:-1]
     assert tricky not in out and escaped not in out
     assert '{{secret:TRICKY_PASSWORD}}' in out
@@ -290,7 +304,7 @@ def test_a_locked_consent_read_still_masks_and_fails_closed(tool_log, monkeypatc
     def login(password: str) -> str:
         raise RuntimeError('login failed for ' + password)
 
-    out = login('{{secret:SITE_PASSWORD}}')
+    out = _model_reads(login, '{{secret:SITE_PASSWORD}}')
     assert calls['n'] >= 1
     assert SECRET not in out and '{{secret:SITE_PASSWORD}}' in out
     assert SECRET not in tool_log.getvalue()

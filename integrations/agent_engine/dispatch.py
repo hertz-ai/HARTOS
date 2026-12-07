@@ -529,19 +529,33 @@ def mark_user_chat_activity():
         logger.debug('user-chat marker touch failed', exc_info=True)
 
 
-def _user_chat_marker_recent() -> bool:
-    """Another process on this machine recorded a genuine user chat within
-    the cooldown window (core.foreground.marker_age_s: the youngest foreign
-    marker; a stale one or this process's own reads as no).  The writer need
-    not be alive: the chat is a fact about the person, and a backend restart
-    does not send them away.  Fail-open False, like the gate's other
-    best-effort reads."""
+def _user_chat_marker_age() -> Optional[float]:
+    """Seconds since another process on this machine recorded a genuine user
+    chat, or None when none lies within the cooldown window
+    (core.foreground.marker_age_s: the youngest foreign marker; a stale one or
+    this process's own reads as None).  The writer need not be alive: the chat
+    is a fact about the person, and a backend restart does not send them away.
+    The one read of the ``user-chat`` marker, shared by is_user_recently_active
+    and seconds_since_user_chat.  A read that raises (in practice,
+    core.foreground cannot be imported) answers None (no recent chat), and the
+    failure is logged with its traceback (owner 2026-07-15: no exception is
+    gulped silently).  A marker folder that cannot be scanned is answered None
+    inside marker_age_s itself, which does not log it."""
     try:
         from core.foreground import marker_age_s, USER_CHAT_MARKER
         return marker_age_s(USER_CHAT_MARKER, _USER_CHAT_COOLDOWN,
-                            require_live=False) is not None
+                            require_live=False)
     except Exception:
-        return False
+        logger.warning("Could not read when the person last chatted; "
+                       "treating it as no recent chat", exc_info=True)
+        return None
+
+
+def _user_chat_marker_recent() -> bool:
+    """Another process on this machine recorded a genuine user chat within
+    the cooldown window (_user_chat_marker_age).  Fail-open False, like the
+    gate's other best-effort reads."""
+    return _user_chat_marker_age() is not None
 
 
 # Owner policy 2026-10-12: Claude is used only where it drives revenue, and it
@@ -843,7 +857,9 @@ def is_current_request_autonomous(request_id=None) -> bool:
     without it, autonomous goals were told they "may ask the user clarifying
     questions", asked, and stalled forever waiting for an answer that never came
     (the live 2026-06-04 :8080 capture showed a daemon goal in INTERACTIVE mode).
-    Degrades safe — any error / missing request_id returns False (interactive).
+    Degrades safe — any error / missing request_id returns False (interactive);
+    an error is logged with its traceback (owner 2026-07-15: no exception is
+    gulped silently).
     """
     try:
         from hartos.threadlocal import thread_local_data
@@ -855,6 +871,9 @@ def is_current_request_autonomous(request_id=None) -> bool:
         # (the agent stops asking clarifying questions it should ask).
         return bool(rid) and not is_genuine_user_request(rid)
     except Exception:
+        logger.warning("Could not tell whose turn this is (a person's or a "
+                       "background run's); treating it as a person's turn",
+                       exc_info=True)
         return False
 
 
@@ -862,11 +881,15 @@ def machine_is_idle() -> bool:
     """The ONE idle detector's answer: ResourceGovernor.get_mode() == MODE_IDLE
     (no input past IDLE_THRESHOLD_SECONDS and no external load).  Fail-CLOSED:
     a governor that cannot be consulted is not idle, the rule
-    agent_daemon._idle_only_blocked has always applied."""
+    agent_daemon._idle_only_blocked has always applied.  The failure is
+    logged with its traceback (owner 2026-07-15: no exception is gulped
+    silently)."""
     try:
         from core.resource_governor import MODE_IDLE, get_governor
         return get_governor().get_mode() == MODE_IDLE
     except Exception:
+        logger.warning("Could not read whether the machine is idle; "
+                       "treating it as not idle", exc_info=True)
         return False
 
 
@@ -927,12 +950,16 @@ def gate_closed_for_the_person() -> bool:
     person_using_the_machine, which is what pauses a running turn: it is True
     whenever that one names a person, so a turn the override admits is not
     paused by its first step.  Fail-closed like the override: an unreadable
-    foreground or governor means the machine is not free."""
+    foreground or governor means the machine is not free, and the failure
+    is logged with its traceback."""
     try:
         from core.foreground import foreground_active
         if foreground_active() or get_last_yield_reason() == 'foreground_request':
             return True
     except Exception:
+        logger.warning("Could not tell whether a person's request is in "
+                       "flight; treating the machine as not free",
+                       exc_info=True)
         return True
     return not machine_is_idle()
 
@@ -1009,14 +1036,12 @@ def seconds_since_user_chat() -> Optional[float]:
     is_user_recently_active uses: this process's ``_last_user_chat_at`` when it has ever been set,
     else another process's ``user-chat`` marker; None when no chat lies within _USER_CHAT_COOLDOWN.
     Read-only.  For a background job that needs a quiet period shorter than the cooldown (the idle
-    face clip, avatarforcing_idle.IDLE_QUIET_S) without a second activity tracker."""
+    face clip, avatarforcing_idle.IDLE_QUIET_S) without a second activity tracker.  A marker
+    read that raises answers None, as before, and is logged with its traceback
+    (_user_chat_marker_age says which failures that covers)."""
     if _last_user_chat_at > 0.0:
         return max(0.0, _time.time() - _last_user_chat_at)
-    try:
-        from core.foreground import marker_age_s, USER_CHAT_MARKER
-        return marker_age_s(USER_CHAT_MARKER, _USER_CHAT_COOLDOWN, require_live=False)
-    except Exception:
-        return None
+    return _user_chat_marker_age()
 
 
 def is_transient_deferral(goal_id=None) -> bool:
@@ -1114,8 +1139,8 @@ def _expert_cap_why(model_config=None, host=None) -> str:
         return ''
 
 
-# Why dispatch_goal last returned None for a goal whose turn ran and failed
-# or stopped, for the callers that report it (the daemon's pause reason, the
+# Why dispatch_goal last returned None for a goal (its turn failed, stopped
+# or never started), for the callers that report it (the daemon's pause reason, the
 # MCP tool, a parallel subtask's ledger error), keyed by the goal AND the
 # calling thread.  A goal's parallel subtasks are concurrent dispatch_goal
 # calls under one goal id: keyed by the goal alone, one subtask's call
@@ -1143,6 +1168,16 @@ _PAUSED_FOR_THE_PERSON = (f'{_DEFERRED_PREFIX} paused between steps; a person '
 _HELD_FOR_ANOTHER_TURN = f'{_DEFERRED_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}'
 _WAITING_FOR_THE_PERSON = (f'{_DEFERRED_PREFIX} the current step waits for the '
                            f"person's reply to its question")
+# Why a goal turn that never ran returned nothing, for the goal's person
+# (B2, owner 2026-12-01 D2: a background agent's failure reaches its person
+# in plain words).  The daemon's dispatch-failure pause tells it as "(last:
+# ...)".  Neither is 'deferred:': is_transient_deferral still decides from
+# its own checks whether the turn counts toward the auto-pause.
+_NO_GUARDRAILS = ('the guardrails are not installed on this node, so no goal '
+                  'turn may run')
+_LOCAL_TURN_NOT_STARTED = ("the turn did not start: this computer's model was "
+                           "busy, still loading, in use by a person, or its "
+                           "provider was refusing calls")
 
 
 def _failure_key(goal_id) -> tuple:
@@ -1221,8 +1256,8 @@ def _failed_turn(goal_id, reply) -> bool:
 
 
 def dispatch_failure_reason(goal_id) -> Optional[str]:
-    """Why the latest dispatch_goal for ``goal_id`` returned None after its
-    turn ran and failed or stopped, or None.  Read once, from the thread
+    """Why the latest dispatch_goal for ``goal_id`` returned None (its turn
+    failed, stopped or never started), or None.  Read once, from the thread
     that dispatched: the entry is removed.  A held turn's reason keeps its
     'deferred:' marker; plain_reason gives the words to show a person."""
     with _turn_failures_lock:
@@ -2069,6 +2104,7 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
                                                          holder=holder)
         if not bg_allowed:
             logger.warning(f"Dispatch blocked by budget gate for {goal_type} goal {goal_id}: {bg_reason}")
+            _record_turn_failure(goal_id, f'the budget gate held it: {bg_reason}')
             return None
     except ImportError:
         logger.warning('budget_gate not importable; goal %s dispatched without '
@@ -2137,9 +2173,11 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
             prompt, goal_dict=_guard_goal_dict, user_id=_consent_requester)
         if not allowed:
             logger.warning(f"Dispatch blocked for {goal_type} goal {goal_id}: {reason}")
+            _record_turn_failure(goal_id, f'the guardrails refused it: {reason}')
             return None
     except ImportError:
         logger.error("CRITICAL: hive_guardrails not available — blocking dispatch")
+        _record_turn_failure(goal_id, _NO_GUARDRAILS)
         return None
 
     # AUDIT LOG: record goal dispatch
@@ -2265,6 +2303,7 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
     _status, response = local_chat_dispatch(
         prompt, user_id, prompt_id, daemon_id=goal_id, model_config=model_config)
     if _status == 'deferred':
+        _record_turn_failure(goal_id, _LOCAL_TURN_NOT_STARTED)
         return None
     if _status == 'ok' and response:
         # A turn that ran and failed is not retried on Tier 2 in the same call.
@@ -2274,6 +2313,9 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
     # Circuit breaker: skip HTTP if server recently unresponsive
     if _cb_is_open():
         logger.info(f"Circuit breaker open — skipping Tier-2 HTTP for goal {goal_id}")
+        _record_turn_failure(goal_id, "the turn did not start: this node's own "
+                                      "chat service stopped answering, so it is "
+                                      "rested for a while")
         return None
 
     base_url = _local_dispatch_base_url()  # #71: probe live port, not dead 6777
@@ -2303,9 +2345,12 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
                 passed, reason = GuardrailEnforcer.after_response(response)
                 if not passed:
                     logger.warning(f"Response filtered for goal {goal_id}: {reason}")
+                    _record_turn_failure(
+                        goal_id, f'the guardrails withheld the answer: {reason}')
                     return None
             except ImportError:
                 logger.error("CRITICAL: hive_guardrails not available — blocking response")
+                _record_turn_failure(goal_id, _NO_GUARDRAILS)
                 return None
 
             # GUARDRAIL: coding goals — no merge without constitutional review
@@ -2322,9 +2367,13 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
                         logger.warning(
                             f"Coding goal {goal_id} output blocked by "
                             f"constitutional review: {reason}")
+                        _record_turn_failure(
+                            goal_id, f'the constitutional review withheld the '
+                                     f'code change: {reason}')
                         return None
                 except ImportError:
                     logger.error("CRITICAL: ConstitutionalFilter not available — blocking coding goal")
+                    _record_turn_failure(goal_id, _NO_GUARDRAILS)
                     return None
 
             # Record to world model (training data for hive intelligence)
@@ -2348,6 +2397,8 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
             logger.warning(
                 f"Goal dispatch got HTTP {resp.status_code} for {goal_type} "
                 f"goal {goal_id}: {resp.text[:200]}")
+            _record_turn_failure(
+                goal_id, f'the chat service answered HTTP {resp.status_code}')
             if resp.status_code in (429, 500, 502, 503):
                 _cb_record_failure()  # Server errors count toward circuit breaker
                 try:
@@ -2365,6 +2416,7 @@ def _dispatch_goal_turn(prompt: str, user_id: str, goal_id: str,
     except requests.RequestException as e:
         _cb_record_failure()
         logger.warning(f"Goal dispatch failed for {goal_type} goal {goal_id}: {e}")
+        _record_turn_failure(goal_id, f'the chat service could not be reached: {e}')
 
         # Queue the instruction for later execution when compute becomes available
         try:

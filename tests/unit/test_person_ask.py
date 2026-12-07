@@ -772,10 +772,13 @@ def test_a_file_ask_names_its_purpose_to_the_door_that_takes_the_files(legs):
 # -- the tool every agent has -----------------------------------------------------
 
 def _tool(user='10202'):
+    """The tool as the model reads it: a refused ask raises
+    core.tool_refusal.ToolRefused with its reply word for word (design d2)."""
     from integrations.agent_engine import person_ask
+    from tests.unit.tool_reply import reply_of
     name, desc, func = person_ask.ask_person_tool(user, '342')
     assert name == 'ask_person' and 'any of their devices' in desc
-    return func
+    return lambda *a, **k: reply_of(func, *a, **k)
 
 
 def test_every_agent_has_the_tool_on_its_main_leg():
@@ -895,8 +898,9 @@ def test_other_refusals_name_no_purposes(legs):
 
 def _refused_reply(func, component):
     """The tool's refused reply: the failed shape it always had, plus a note."""
+    from tests.unit.tool_reply import reply_of
     sent = component if isinstance(component, str) else json.dumps(component)
-    reply = json.loads(func(sent, 0))
+    reply = json.loads(reply_of(func, sent, 0))
     assert reply['answered'] is False and reply['status'] == 'refused', reply
     assert reply['note'].startswith('Not sent'), reply
     return reply

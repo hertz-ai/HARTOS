@@ -103,8 +103,12 @@ def _tool(prompt_id='84515916338'):
 
 
 def _send(component):
+    """The tool's reply as the model reads it: a refused ask raises
+    core.tool_refusal.ToolRefused with its reply word for word (design d2;
+    tests/unit/tool_reply)."""
+    from tests.unit.tool_reply import reply_of
     _name, _desc, func = _tool()
-    return json.loads(func(json.dumps(component), 0))
+    return json.loads(reply_of(func, json.dumps(component), 0))
 
 
 @pytest.mark.parametrize('component', ASKED_NOTHING,

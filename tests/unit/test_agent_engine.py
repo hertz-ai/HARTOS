@@ -421,11 +421,16 @@ class TestMarketingTools:
         assert 'post_to_channel' in registered_funcs
 
     def test_post_to_channel_no_adapter(self):
+        from core.tool_refusal import ToolRefused
         registered_funcs = self._register_marketing_and_capture()
 
-        # post_to_channel catches exceptions internally
-        result = json.loads(registered_funcs['post_to_channel'](
-            channel='twitter', content='Test post'))
+        # A post it cannot make is a refusal post_to_channel raises (D2: a
+        # failed tool call raises once and is caught once; #370 item 12);
+        # its fields are the whole reply.
+        with pytest.raises(ToolRefused) as refused:
+            registered_funcs['post_to_channel'](
+                channel='twitter', content='Test post')
+        result = refused.value.fields
         assert result['success'] is False
 
 

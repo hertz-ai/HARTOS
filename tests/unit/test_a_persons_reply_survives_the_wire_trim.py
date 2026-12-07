@@ -22,7 +22,7 @@ it, so the verdict is never sent, or read back, as the person's words
 (hartos-52's review).
 
 Real code: hartos.helper ToolMessageHandler.validate_messages, the seats'
-token limiter, and core.llm_outbound_logger._trim_to_budget, with only the
+token limiter, and core.llm_outbound_logger.ContextFit.trim_to_budget, with only the
 model's context size pinned.
 
     python -m pytest tests/unit/test_a_persons_reply_survives_the_wire_trim.py -q --noconftest
@@ -125,7 +125,7 @@ def _wire_trim(messages, monkeypatch):
                                   'messages': [{'role': 'system',
                                                 'content': 'You are the reuse assistant.'}]
                                   + messages}))
-    out, n_dropped, _, est_before, est_after, budget = lol._trim_to_budget(body)
+    out, n_dropped, _, est_before, est_after, budget = lol.ContextFit.trim_to_budget(body)
     assert n_dropped > 0 and est_before > budget, 'fixture failed to force a trim'
     return out['messages'], est_after, budget
 
@@ -145,10 +145,11 @@ def test_the_live_order_keeps_the_persons_reply_through_the_wire_trim(handler, m
 def test_the_persons_reply_survives_the_seats_2500_token_window():
     """The seats' limiter, before any merge: the reply's own seat is User and
     the opener is a verdict."""
-    from hartos.helper import token_limiter
-    out = token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
-                        max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-                        min_tokens=0).apply_transform(_live_order())
+    from core.llm_outbound_logger import ContextFit
+    out = ContextFit.seat_window(
+        max_messages=1, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+        min_tokens=0)[1].apply_transform(_live_order())
     kept = [m for m in out if REPLY in str(m.get('content'))]
     assert kept and kept[0].get('name') == 'User', [
         (m.get('role'), m.get('name')) for m in out]

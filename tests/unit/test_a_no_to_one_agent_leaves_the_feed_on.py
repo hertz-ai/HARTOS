@@ -188,23 +188,31 @@ def test_a_store_that_cannot_be_read_does_not_refuse_and_never_raises(monkeypatc
 
 
 def test_the_camera_tool_refuses_a_turned_off_agent_before_reading_a_frame(monkeypatch):
+    """The refusal is the frame wait's own (decisions.html B:HP-2: the tool
+    keeps no second check), so it runs through the real wait."""
     from flask import Flask
+    from core.tool_refusal import ToolRefused
     from hartos import helper
     from hartos.threadlocal import thread_local_data
+    store, decoded = _camera_wait(monkeypatch)
     _allow_all('camera_capture')
     _no('decline_never_asked', 'camera_capture', 'enable_camera', A)
-    read = []
-    monkeypatch.setattr(helper, '_camera_frame_after_now',
-                        lambda user_id: read.append(user_id))
-    monkeypatch.setattr(helper, '_no_camera_frame_reason', lambda *a: 'no frame')
     monkeypatch.setattr(thread_local_data, 'get_prompt_id', lambda: A)
     with Flask('camera-off-test').app_context():
-        with pytest.raises(RuntimeError) as refused:
+        # Raised (design d2); the executor's one catch hands the model str().
+        with pytest.raises(ToolRefused) as refused:
             helper.get_user_camera_inp('what do you see', OWNER, 'req-1')
         assert 'turned the camera off for this agent' in str(refused.value)
         assert 'answer without it' in str(refused.value)
-        assert read == [], 'a frame was read for an agent the owner turned off'
+        assert 'get_user_camera_inp' in str(refused.value), 'the refusal names another tool'
+        assert store.looks == 0 and decoded == [], (
+            'a frame was read for an agent the owner turned off')
         # Another agent still reaches the frame read.
+        read = []
+        monkeypatch.setattr(helper, '_camera_frame_after_now',
+                            lambda user_id: read.append(user_id))
+        monkeypatch.setattr(helper, '_no_camera_frame_reason',
+                            lambda *a: RuntimeError('no frame'))
         monkeypatch.setattr(thread_local_data, 'get_prompt_id', lambda: B)
         with pytest.raises(RuntimeError) as other:
             helper.get_user_camera_inp('what do you see', OWNER, 'req-2')
@@ -236,7 +244,8 @@ def test_an_allow_all_given_after_the_agents_no_covers_it_for_the_tools(monkeypa
     read = []
     monkeypatch.setattr(helper, '_camera_frame_after_now',
                         lambda user_id: read.append(user_id))
-    monkeypatch.setattr(helper, '_no_camera_frame_reason', lambda *a: 'no frame')
+    monkeypatch.setattr(helper, '_no_camera_frame_reason',
+                        lambda *a: RuntimeError('no frame'))
     monkeypatch.setattr(thread_local_data, 'get_prompt_id', lambda: A)
     with Flask('camera-covered-test').app_context():
         with pytest.raises(RuntimeError) as reached:
@@ -321,7 +330,9 @@ def _chat_camera_tool(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(thread_local_data, 'get_user_id', lambda: OWNER)
     monkeypatch.setattr(thread_local_data, 'get_request_id', lambda: None)
-    return ns['parse_visual_context'], store, decoded
+    # Read as the model reads it: a refusal it raises is its text (d2).
+    from tests.unit.tool_reply import reply_of
+    return (lambda inp: reply_of(ns['parse_visual_context'], inp)), store, decoded
 
 
 def test_the_chat_camera_tool_reads_no_frame_for_a_turned_off_agent(monkeypatch, tmp_path):
@@ -331,7 +342,8 @@ def test_the_chat_camera_tool_reads_no_frame_for_a_turned_off_agent(monkeypatch,
     from hartos.threadlocal import thread_local_data
     tool, store, decoded = _chat_camera_tool(monkeypatch, tmp_path)
     _allow_all('camera_capture')
-    assert cs.turn_off_for_agent('camera_capture', A, turn_user=OWNER) == cs.TURNED_OFF
+    done = cs.turn_off_in_chat('camera', A, turn_user=OWNER)
+    assert done.startswith('Done: camera is now turned off'), done
     monkeypatch.setattr(thread_local_data, 'get_prompt_id', lambda: A)
     reply = tool('what do you see')
     assert decoded == [] and store.looks == 0, (
@@ -379,11 +391,14 @@ def _watcher_tool(monkeypatch):
 
 def _registers(tool, said, name=None):
     """('registers', None) when the watcher tool gets past its checks, else
-    ('refused', its reply)."""
+    ('refused', its reply): the text of the refusal it raises (design d2)."""
+    from core.tool_refusal import ToolRefused
     try:
         reply = tool(said) if name is None else tool(said, tool=name)
     except _PastTheChecks:
         return 'registers', None
+    except ToolRefused as refused:
+        return 'refused', str(refused)
     return 'refused', reply
 
 
@@ -416,10 +431,11 @@ def test_the_frame_wait_itself_hands_a_turned_off_agent_nothing(monkeypatch):
     _allow_all('camera_capture')
     _no('decline_never_asked', 'camera_capture', 'enable_camera', A)
     monkeypatch.setattr(thread_local_data, 'get_prompt_id', lambda: A)
+    from core.tool_refusal import ToolRefused
     try:
         helper._camera_frame_after_now(OWNER)
         refused = ''
-    except RuntimeError as e:
+    except ToolRefused as e:
         refused = str(e)
     assert 'turned the camera off for this agent' in refused, (
         'the wait handed out a frame')
@@ -498,7 +514,7 @@ def test_a_tools_refusal_names_the_way_back_that_exists(monkeypatch):
         ConsentService.grant_consent(db, OWNER, 'camera_capture', agent_id=A)
     with db_session(commit=True) as db:
         ConsentService.decline(db, OWNER, 'camera_capture', agent_id=A)
-    own = helper.camera_off_for_this_agent('Visual_Context_Camera')
+    own = str(helper.camera_off_for_this_agent('Visual_Context_Camera'))
     assert 'Nothing turns it back on for this agent alone' in own, own
     assert 'allows the camera for all their agents in Privacy settings' in own
     assert 'Admin' not in own
@@ -732,8 +748,8 @@ def test_a_no_for_a_never_asked_agent_is_heard_by_pages_and_drops_no_card(world)
 def test_a_turn_off_in_chat_is_heard_by_pages_and_drops_no_card(world):
     _allow_all('computer_control')
     del world[:]
-    assert cs.turn_off_for_agent('computer_control', A,
-                                 turn_user=OWNER) == cs.TURNED_OFF
+    done = cs.turn_off_in_chat('computer control', A, turn_user=OWNER)
+    assert done.startswith('Done: computer control is now turned off'), done
     assert [d for t, d in world if t == 'consent.revoked'] == [_TOLD], world
     assert [e for e in world if e[0] == 'drop'] == []
 

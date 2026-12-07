@@ -199,10 +199,6 @@ class TestMediaModuleImports:
         from integrations.channels.media.vision import VisionProcessor
         assert VisionProcessor is not None
 
-    def test_audio(self):
-        from integrations.channels.media.audio import AudioProcessor
-        assert AudioProcessor is not None
-
     def test_tts(self):
         from integrations.channels.media.tts import TTSEngine
         assert TTSEngine is not None

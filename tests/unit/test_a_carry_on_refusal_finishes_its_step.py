@@ -27,17 +27,20 @@ from unittest import mock
 import pytest
 
 from core.constants import tool_reply_failed
-from core.tool_refusal import RETRY_LATER, refuse, refusal_has_hint
+from core.tool_refusal import RETRY_LATER, refuse
+from tests.unit.tool_reply import reply_of
+from tests.unit.tool_reply import says_what_to_do as refusal_has_hint
 
 ACTION = 'text_2_image: make a picture of a warm kitchen for the post'
 
 
 def _image_refusal():
-    """What the real text_2_image tool answers when no image came back."""
+    """What the model reads from the real text_2_image tool when no image
+    came back (the refusal it raises, tests/unit/tool_reply)."""
     from tests.unit.test_a_memory_or_image_step_can_move_on import _tools
     helper = mock.Mock()
     helper.txt2img.return_value = ''
-    return _tools(helper_fun=helper)['text_2_image']('a warm kitchen')
+    return reply_of(_tools(helper_fun=helper)['text_2_image'], 'a warm kitchen')
 
 
 class _Task:
@@ -135,14 +138,14 @@ def test_the_langchain_image_tool_refuses_in_words(monkeypatch):
     monkeypatch.setattr(hie, 'publish_async', lambda *a, **k: None)
     monkeypatch.setattr(hie.requests, 'request',
                         lambda *a, **k: mock.Mock(status_code=503))
-    out = hie.parse_text_to_image('a lightbulb')
+    out = reply_of(hie.parse_text_to_image, 'a lightbulb')
     assert isinstance(out, str) and tool_reply_failed(out), repr(out)
     assert refusal_has_hint(out) and 'without the image' in out, out
 
     def _boom(*a, **k):
         raise ConnectionError('http://img.internal:5459 refused')
     monkeypatch.setattr(hie.requests, 'request', _boom)
-    out = hie.parse_text_to_image('a lightbulb')
+    out = reply_of(hie.parse_text_to_image, 'a lightbulb')
     assert refusal_has_hint(out) and 'img.internal' not in out, out
     assert 'ConnectionError' in out
 

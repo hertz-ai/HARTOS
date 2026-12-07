@@ -13,7 +13,7 @@ names "raw requests.post" as the bypass — and llama-server 500'd with
 The turn then returned the generic "I ran into a problem handling that."
 
 Fix: ``_pooled_post_with_refusal_check`` routes the body through the SAME
-``_trim_to_budget`` before posting (idempotent; no second implementation).
+``ContextFit.trim_to_budget`` before posting (idempotent; no second implementation).
 This test drives an over-budget body through the wrapper with pooled_post
 mocked and asserts the body that reaches the wire fits the per-slot budget.
 
@@ -51,6 +51,13 @@ class TestLangchainWireTrimBudget(unittest.TestCase):
         # retry — we want exactly one POST to inspect.
         pooled = MagicMock(return_value=_resp('Here is the forecast.'))
 
+        # The node's own llama-server, the only server W10 fits a body for
+        # (ContextFit.fit_for_url): the llm port is a wire target by
+        # construction, whatever is listening (a hard-coded :8080 was one
+        # only while the desktop's llama answered there).
+        from core.port_registry import get_port
+        local_url = 'http://127.0.0.1:%d/v1/chat/completions' % get_port('llm')
+
         with patch.object(hie, 'pooled_post', pooled), \
                 patch.dict(os.environ, {
                     'HEVOLVE_LANGCHAIN_REFUSAL_OVERRIDE': '1',
@@ -58,8 +65,7 @@ class TestLangchainWireTrimBudget(unittest.TestCase):
                 }, clear=False):
             per_slot = _get_budget_per_slot()
             hie._pooled_post_with_refusal_check(
-                'http://127.0.0.1:8080/v1/chat/completions',
-                json=body, app_logger=MagicMock())
+                local_url, json=body, app_logger=MagicMock())
 
             self.assertEqual(pooled.call_count, 1, 'expected exactly one POST')
             sent = pooled.call_args.kwargs.get('json') or pooled.call_args[1].get('json')

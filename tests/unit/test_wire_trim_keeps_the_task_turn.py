@@ -11,14 +11,14 @@ the POST-trim wire body):
 
 In an autogen group chat every OTHER agent's message reaches a seat as
 role='user', so the StatusVerifier verdict became the newest user message --
-the only one ``_trim_to_budget`` protected -- and the user's text, the oldest
+the only one ``ContextFit.trim_to_budget`` protected -- and the user's text, the oldest
 droppable message, went first.  The Assistant then asked the user for the text
 again and the turn ended with no summary.
 
 The rule these tests pin: the speaker who opened the conversation's user side
 (the initiator whose task it is) keeps its newest turn, in addition to the
 newest user turn the Qwen template needs.  Behavioural -- they call the real
-``_trim_to_budget`` with the budget pinned; no source inspection.
+``ContextFit.trim_to_budget`` with the budget pinned; no source inspection.
 """
 import core.llm_outbound_logger as lol
 from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS, WIRE_TRIM_MARKER
@@ -56,7 +56,7 @@ def _trim_so_that_only(keep, messages, monkeypatch):
                 + WIRE_TRIM_SAFETY_MARGIN_TOKENS + 20)
     monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: per_slot)
     body = {'model': 'llama', 'messages': messages, 'max_tokens': _MAX_TOKENS}
-    out, n_dropped, _, _, est_after, budget = lol._trim_to_budget(body)
+    out, n_dropped, _, _, est_after, budget = lol.ContextFit.trim_to_budget(body)
     assert n_dropped > 0, 'fixture failed to force any trimming'
     return out['messages'], est_after, budget
 

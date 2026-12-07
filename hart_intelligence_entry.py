@@ -11,6 +11,7 @@ if sys.platform == 'win32':
     import asyncio as _asyncio_boot
     _asyncio_boot.set_event_loop_policy(_asyncio_boot.WindowsSelectorEventLoopPolicy())
 from core.subprocess_safe import run_bounded
+from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
 import io
 if sys.platform == 'win32' and not _under_test():
@@ -2296,59 +2297,10 @@ threading.Thread(
     target=_wire_vision_to_learning, daemon=True,
     name='vision_learning_wire').start()
 
-
-# ============================================================================
-# Speaker Diarization Pipeline (sidecar subprocess)
-# ============================================================================
-_diarization_service = None
-
-
-def _init_diarization_service():
-    """Start DiarizationService in standalone mode only.
-
-    In bundled mode (Nunba), Nunba owns the lifecycle.
-    Skips if HEVOLVE_DIARIZATION_URL is already set (external service).
-    """
-    global _diarization_service
-    if _is_bundled():
-        logging.getLogger(__name__).info(
-            "[Diarization] Bundled mode — Nunba owns lifecycle")
-        return
-
-    # If user already configured an external diarization URL, don't start sidecar
-    if os.environ.get('HEVOLVE_DIARIZATION_URL', '').strip():
-        logging.getLogger(__name__).info(
-            "[Diarization] External URL configured — skipping sidecar")
-        return
-
-    try:
-        from integrations.audio import DiarizationService
-        _diarization_service = DiarizationService()
-        _diarization_service.start()
-        logging.getLogger(__name__).info(
-            "[Diarization] DiarizationService starting (standalone mode)")
-    except ImportError:
-        logging.getLogger(__name__).info(
-            "[Diarization] audio module not available — disabled")
-    except Exception as e:
-        logging.getLogger(__name__).warning(
-            f"[Diarization] DiarizationService failed to start: {e}")
-
-
-def get_diarization_service():
-    """Get the active DiarizationService instance."""
-    if _diarization_service is not None:
-        return _diarization_service
-    main_mod = sys.modules.get('__main__')
-    if main_mod:
-        return getattr(main_mod, '_diarization_service', None)
-    return None
-
-
-# Boot diarization sidecar in background
-threading.Thread(
-    target=_init_diarization_service, daemon=True,
-    name='diarization_init').start()
+# Who spoke when is the speaker-turns worker's (integrations/audio/
+# speaker_turns.py, C3): no sidecar is started here.  The pyannote/whisperx
+# sidecar this module started in standalone mode is deleted (rv_c3 F1): no
+# client used its :8004 socket and no install shipped whisperx.
 
 # task scheduling and logging
 
@@ -3155,10 +3107,6 @@ _WATCHER_COOLDOWN_S = 5
 #: answer is 200 tokens at most.
 WATCHERS_MAX_PER_PERSON = 5
 
-#: While the matcher's model keeps failing, one summary line this often
-#: (core.failure_log_pace), after the first failure's own line.
-_WATCHER_MATCH_FAILURE_SUMMARY_S = 300
-
 #: user_id -> the camera caption event that person's watchers last read.
 _watcher_caption_read = {}
 
@@ -3220,7 +3168,8 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
     from core.agent_tools import camera_refusal_on_a_background_turn
     refused = camera_refusal_on_a_background_turn(tool)
     if refused:
-        return refused
+        # Raised (D2): the calling tool's one catch answers the model.
+        raise refused
 
     parts = {}
     for segment in input_text.split('|'):
@@ -3241,7 +3190,7 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
         from hartos.helper import camera_off_for_this_agent
         refused = camera_off_for_this_agent(tool)
         if refused:
-            return refused
+            raise refused
 
     user_id = thread_local_data.get_user_id() or 'default'
     # Its own name: two watchers made in the same second shared one, and the
@@ -3256,16 +3205,17 @@ def _handle_visual_watcher_tool(input_text, tool='Visual_Context_Watcher'):
     # can tell the person (owner 2026-11-09: a refusal says what to do).
     live = _active_watchers.get(user_id, [])
     if len(live) >= WATCHERS_MAX_PER_PERSON:
-        from core.tool_refusal import RETRY_LATER, refuse
+        from core.tool_refusal import RETRY_LATER, ToolRefused
         watched = '; '.join(f"'{w['condition']}'" for w in live)
         import math
         ends_in = max(1, math.ceil((min(w['expires_at'] for w in live) - _time.time()) / 60))
-        return refuse(
+        # RETRY_LATER carries the sentence that tells the person; the fix
+        # keeps its own content once (F3).
+        raise ToolRefused(
             tool,
             f"{len(live)} watchers are already live for this person, the most "
             f"one person has at a time, watching for: {watched}",
-            f"Tell the person what is already being watched and that the "
-            f"next watcher can be added once one ends; the first ends in "
+            f"The next watcher can be added once one ends; the first ends in "
             f"about {ends_in} minutes",
             retry=RETRY_LATER)
 
@@ -3350,9 +3300,10 @@ def _evaluate_audio_watchers(user_id, transcript, modality='audio', only=None):
     evaluation as before.
 
     A model that cannot be asked, or an answer that cannot be read, is
-    logged as a warning with its reason, then as one summary line every
-    _WATCHER_MATCH_FAILURE_SUMMARY_S while it keeps failing: it was a debug
-    line, so a watcher that never fired left nothing on the log (review of
+    logged as a warning with its reason and traceback, then as one summary
+    line every REPEATED_FAILURE_SUMMARY_S while it keeps failing
+    (core.failure_log_pace.log_repeated_failure): it was a debug line, so a
+    watcher that never fired left nothing on the log (review of
     2f0c28a14)."""
     import time as _time
     watchers = [w for w in _active_watchers.get(user_id, [])
@@ -3389,17 +3340,11 @@ def _evaluate_audio_watchers(user_id, transcript, modality='audio', only=None):
         from core.failure_log_pace import failure_cleared
         failure_cleared(('watcher_match', modality))
     except Exception as e:
-        from core.failure_log_pace import repeated_failure
-        more = repeated_failure(('watcher_match', modality),
-                                _WATCHER_MATCH_FAILURE_SUMMARY_S)
-        if more == 0:
-            app.logger.warning(
-                f"{modality.capitalize()} watcher eval failed, {len(watchers)} "
-                f"watcher(s) not matched: {type(e).__name__}: {e}")
-        elif more:
-            app.logger.warning(
-                f"{modality.capitalize()} watcher eval failed {more} more "
-                f"times, last with {type(e).__name__}: {e}")
+        from core.failure_log_pace import log_repeated_failure
+        log_repeated_failure(
+            app.logger, ('watcher_match', modality), e,
+            f"{modality.capitalize()} watcher eval failed",
+            f"{len(watchers)} watcher(s) not matched")
 
 
 def _push_workflow_flowchart(user_id, prompt_id, request_id=None):
@@ -4763,274 +4708,271 @@ def _handle_connect_channel_tool(input_text: str) -> str:
           "config": {"bot_token":...}}' → full JSON dict
     """
     import json as _json
-    try:
-        channel_type = None
-        config_json = '{}'
-        text = (input_text or '').strip()
+    channel_type = None
+    config_json = '{}'
+    text = (input_text or '').strip()
 
-        if text.startswith('{'):
-            try:
-                parsed = _json.loads(text)
-                channel_type = (parsed.get('channel') or parsed.get('channel_type') or '').lower()
-                cfg = parsed.get('config') or {}
-                config_json = _json.dumps(cfg) if isinstance(cfg, dict) else str(cfg)
-            except _json.JSONDecodeError:
-                logging.getLogger(__name__).debug("_handle_connect_channel_tool: swallowed _json.JSONDecodeError", exc_info=True)
-
-        if not channel_type:
-            parts = text.split(None, 1)
-            channel_type = parts[0].lower() if parts else ''
-            if len(parts) > 1:
-                config_json = parts[1].strip() or '{}'
-
-        if not channel_type:
-            return (
-                "Which channel should I connect? Say 'whatsapp', 'telegram', 'slack', "
-                "'discord', etc. You can also include credentials like "
-                "'telegram {\"bot_token\": \"123:ABC\"}'."
-            )
-
-        from integrations.channels.agent_tools import build_channel_tool_closures
-        ctx = {
-            'user_id': thread_local_data.get_user_id(),
-            'prompt_id': thread_local_data.get_prompt_id(),
-        }
-        tools = build_channel_tool_closures(ctx) or []
-        register_fn = next(
-            (t[2] for t in tools
-             if isinstance(t, tuple) and len(t) >= 3 and t[0] == 'register_channel'),
-            None,
-        )
-        if register_fn is None:
-            return "Channel registration is not available on this node."
-        result = register_fn(channel_type, config_json)
-        # Liquid UI co-pilot: when the tool reports missing-credential
-        # fields, surface a floating form via agent_ui_update so the
-        # existing AgentOverlay FormOverlay (case 'form' renderer)
-        # collects the credentials inline in chat instead of forcing
-        # the user to navigate to the admin Channels page.  The text
-        # return is preserved unchanged so the LangChain agent can
-        # summarize it to the user — the form is the IMPERATIVE next
-        # step, the text is context.  Best-effort: never raise, never
-        # block the tool return.  Same emit pattern model_orchestrator
-        # already uses (see notify_loaded line ~872).
+    if text.startswith('{'):
         try:
-            if isinstance(result, str) and 'Missing:' in result:
-                from integrations.channels.metadata import (
-                    get_channel_metadata, is_oauth_configured,
-                )
-                meta = get_channel_metadata(channel_type) or {}
+            parsed = _json.loads(text)
+            channel_type = (parsed.get('channel') or parsed.get('channel_type') or '').lower()
+            cfg = parsed.get('config') or {}
+            config_json = _json.dumps(cfg) if isinstance(cfg, dict) else str(cfg)
+        except _json.JSONDecodeError:
+            logging.getLogger(__name__).debug("_handle_connect_channel_tool: swallowed _json.JSONDecodeError", exc_info=True)
 
-                # ── OAuth click-through fork (PR O) ────────────────
-                # When the operator has set HARTOS_OAUTH_CLIENT_<TYPE>
-                # env, prefer click-through over paste-form.  Calls the
-                # SAME ``build_authorize_url`` helper /api/oauth/start
-                # uses (oauth_api.build_authorize_url) — single source
-                # of URL truth.  Emits a Liquid UI ``oauth_link``
-                # payload that AgentOverlay's case 'oauth_link' renders.
-                # Falls through to the paste-form on any failure.
-                if is_oauth_configured(channel_type):
-                    try:
-                        from integrations.channels.oauth_api import (
-                            build_authorize_url,
-                        )
-                        authorize_url, _state = build_authorize_url(
-                            user_id=int(thread_local_data.get_user_id() or 0),
-                            channel_type=channel_type,
-                        )
-                        from core.platform.registry import get_registry
-                        _lui = get_registry().get_or_none('LiquidUIService')
-                        if _lui:
-                            _lui.agent_ui_update(
-                                thread_local_data.get_user_id() or 'system',
-                                {
-                                    'type': 'oauth_link',
-                                    'channel': channel_type,
-                                    'channel_type': channel_type,
-                                    'display_name': meta.get('display_name') or channel_type,
-                                    'color': meta.get('color') or '#6c63ff',
-                                    'icon': meta.get('icon') or 'link',
-                                    'url': authorize_url,
-                                    # COMPONENT_TYPES['oauth_link'] declares
-                                    # authorize_url/provider/title
-                                    # (liquid_ui_service.py:690) and the web
-                                    # renderer builds its ONLY action from
-                                    # `data.authorize_url`
-                                    # (AgentOverlay.jsx:736).  Only `url` was
-                                    # emitted, so actions was [] and the card
-                                    # rendered "Sign in to service" with
-                                    # nothing to click -- the handshake could
-                                    # not be completed on the desktop.  `url`
-                                    # stays: the RN card reads it
-                                    # (AgentInlineChatCard.js:382).
-                                    'authorize_url': authorize_url,
-                                    'provider': meta.get('display_name') or channel_type,
-                                    'title': f"Sign in to {meta.get('display_name') or channel_type}",
-                                    'external_url': meta.get('external_url'),
-                                    'cta_label': f"Connect with {meta.get('display_name') or channel_type}",
-                                },
-                                user_id=thread_local_data.get_user_id() or None,
-                            )
-                            return (
-                                f"To connect {meta.get('display_name') or channel_type}, "
-                                f"click the button I just sent — it will open the provider's "
-                                f"sign-in page in your browser.  After you authorize, the "
-                                f"channel will be connected automatically."
-                            )
-                    except Exception as oauth_err:
-                        logger.debug(
-                            "Connect_Channel: OAuth fork failed, falling back to form: %s",
-                            oauth_err,
-                        )
-                        # Fall through to the paste-form path below.
+    if not channel_type:
+        parts = text.split(None, 1)
+        channel_type = parts[0].lower() if parts else ''
+        if len(parts) > 1:
+            config_json = parts[1].strip() or '{}'
 
-                setup_fields = meta.get('setup_fields') or []
-                # Skip auto:True fields (WAHA api_url, access_token, etc)
-                # — these are server-provisioned via env-var defaults in
-                # register_channel; surfacing them in the chat form would
-                # ask the user about gateway infrastructure they shouldn't
-                # need to know about.  Operator override stays available
-                # via the admin Channels page (which shows ALL fields).
-                visible_fields = [f for f in setup_fields if not f.get('auto')]
-                if visible_fields:
+    if not channel_type:
+        return (
+            "Which channel should I connect? Say 'whatsapp', 'telegram', 'slack', "
+            "'discord', etc. You can also include credentials like "
+            "'telegram {\"bot_token\": \"123:ABC\"}'."
+        )
+
+    from integrations.channels.agent_tools import build_channel_tool_closures
+    ctx = {
+        'user_id': thread_local_data.get_user_id(),
+        'prompt_id': thread_local_data.get_prompt_id(),
+    }
+    tools = build_channel_tool_closures(ctx) or []
+    register_fn = next(
+        (t[2] for t in tools
+         if isinstance(t, tuple) and len(t) >= 3 and t[0] == 'register_channel'),
+        None,
+    )
+    if register_fn is None:
+        return "Channel registration is not available on this node."
+    result = register_fn(channel_type, config_json)
+    # Liquid UI co-pilot: when the tool reports missing-credential
+    # fields, surface a floating form via agent_ui_update so the
+    # existing AgentOverlay FormOverlay (case 'form' renderer)
+    # collects the credentials inline in chat instead of forcing
+    # the user to navigate to the admin Channels page.  The text
+    # return is preserved unchanged so the LangChain agent can
+    # summarize it to the user — the form is the IMPERATIVE next
+    # step, the text is context.  Best-effort: never raise, never
+    # block the tool return.  Same emit pattern model_orchestrator
+    # already uses (see notify_loaded line ~872).
+    try:
+        if isinstance(result, str) and 'Missing:' in result:
+            from integrations.channels.metadata import (
+                get_channel_metadata, is_oauth_configured,
+            )
+            meta = get_channel_metadata(channel_type) or {}
+
+            # ── OAuth click-through fork (PR O) ────────────────
+            # When the operator has set HARTOS_OAUTH_CLIENT_<TYPE>
+            # env, prefer click-through over paste-form.  Calls the
+            # SAME ``build_authorize_url`` helper /api/oauth/start
+            # uses (oauth_api.build_authorize_url) — single source
+            # of URL truth.  Emits a Liquid UI ``oauth_link``
+            # payload that AgentOverlay's case 'oauth_link' renders.
+            # Falls through to the paste-form on any failure.
+            if is_oauth_configured(channel_type):
+                try:
+                    from integrations.channels.oauth_api import (
+                        build_authorize_url,
+                    )
+                    authorize_url, _state = build_authorize_url(
+                        user_id=int(thread_local_data.get_user_id() or 0),
+                        channel_type=channel_type,
+                    )
                     from core.platform.registry import get_registry
-                    from security.edge_privacy import (
-                        is_secret_key as _is_secret_key,
-                        secret_key_form as _secret_key_form)
                     _lui = get_registry().get_or_none('LiquidUIService')
                     if _lui:
                         _lui.agent_ui_update(
                             thread_local_data.get_user_id() or 'system',
                             {
-                                'type': 'form',
-                                'title': f"Connect {meta.get('display_name') or channel_type}",
+                                'type': 'oauth_link',
                                 'channel': channel_type,
-                                'fields': [
-                                    {
-                                        'name': f.get('key'),
-                                        'label': f.get('label') or f.get('key'),
-                                        'placeholder': f.get('placeholder') or '',
-                                        # The one secret-name rule, with any
-                                        # '*_key' masked too: a channel's
-                                        # signing or app key is typed into
-                                        # this box ('password' was not).
-                                        'secret': bool(
-                                            f.get('secret')
-                                            or _is_secret_key(
-                                                _secret_key_form(f.get('key') or ''),
-                                                ('key',))
-                                        ),
-                                        'help': f.get('help') or '',
-                                        'type': f.get('type') or 'text',
-                                        'default': f.get('default'),
-                                    }
-                                    for f in visible_fields
-                                ],
-                                # external_url surfaces a "Open <Provider>"
-                                # button at the top of the form so users
-                                # can launch BotFather / Discord dev portal
-                                # / Slack app installer in their browser
-                                # before pasting the resulting token.
+                                'channel_type': channel_type,
+                                'display_name': meta.get('display_name') or channel_type,
+                                'color': meta.get('color') or '#6c63ff',
+                                'icon': meta.get('icon') or 'link',
+                                'url': authorize_url,
+                                # COMPONENT_TYPES['oauth_link'] declares
+                                # authorize_url/provider/title
+                                # (liquid_ui_service.py:690) and the web
+                                # renderer builds its ONLY action from
+                                # `data.authorize_url`
+                                # (AgentOverlay.jsx:736).  Only `url` was
+                                # emitted, so actions was [] and the card
+                                # rendered "Sign in to service" with
+                                # nothing to click -- the handshake could
+                                # not be completed on the desktop.  `url`
+                                # stays: the RN card reads it
+                                # (AgentInlineChatCard.js:382).
+                                'authorize_url': authorize_url,
+                                'provider': meta.get('display_name') or channel_type,
+                                'title': f"Sign in to {meta.get('display_name') or channel_type}",
                                 'external_url': meta.get('external_url'),
-                                'submit_label': 'Connect',
-                                # The renderer POSTs the field values to
-                                # `action` (Nunba FormOverlay).  The old
-                                # submit_action name was read by nothing,
-                                # so Connect dropped the typed token.
-                                'action': f'/api/social/channels/{channel_type}/connect',
+                                'cta_label': f"Connect with {meta.get('display_name') or channel_type}",
                             },
                             user_id=thread_local_data.get_user_id() or None,
                         )
-        except Exception as e:
-            logger.debug("Connect_Channel: liquid UI emit skipped: %s", e)
+                        return (
+                            f"To connect {meta.get('display_name') or channel_type}, "
+                            f"click the button I just sent — it will open the provider's "
+                            f"sign-in page in your browser.  After you authorize, the "
+                            f"channel will be connected automatically."
+                        )
+                except Exception as oauth_err:
+                    logger.debug(
+                        "Connect_Channel: OAuth fork failed, falling back to form: %s",
+                        oauth_err,
+                    )
+                    # Fall through to the paste-form path below.
 
-        # ── QR-session post-success hookup ────────────────────────
-        # For channels with auth_method='qr_session' (whatsapp,
-        # telegram_user, discord_user) the binding alone isn't enough —
-        # the user also needs to scan a QR with their existing client
-        # to authorize the session.  Reuse the existing
-        # `set_qr_callback` on each adapter and the existing
-        # `agent_ui_update` Liquid UI emit pipe (same emitter the
-        # form uses, just a new payload kind).  Single hook for all
-        # three channels — DRY.
-        try:
-            if isinstance(result, str) and 'registered and enabled' in result:
-                from integrations.channels.metadata import get_channel_metadata
-                meta = get_channel_metadata(channel_type) or {}
-                if meta.get('auth_method') == 'qr_session':
-                    _wire_qr_pair_emitter(channel_type, meta)
-        except Exception as e:
-            logger.debug("Connect_Channel: qr_pair wire skipped: %s", e)
+            setup_fields = meta.get('setup_fields') or []
+            # Skip auto:True fields (WAHA api_url, access_token, etc)
+            # — these are server-provisioned via env-var defaults in
+            # register_channel; surfacing them in the chat form would
+            # ask the user about gateway infrastructure they shouldn't
+            # need to know about.  Operator override stays available
+            # via the admin Channels page (which shows ALL fields).
+            visible_fields = [f for f in setup_fields if not f.get('auto')]
+            if visible_fields:
+                from core.platform.registry import get_registry
+                from security.edge_privacy import (
+                    is_secret_key as _is_secret_key,
+                    secret_key_form as _secret_key_form)
+                _lui = get_registry().get_or_none('LiquidUIService')
+                if _lui:
+                    _lui.agent_ui_update(
+                        thread_local_data.get_user_id() or 'system',
+                        {
+                            'type': 'form',
+                            'title': f"Connect {meta.get('display_name') or channel_type}",
+                            'channel': channel_type,
+                            'fields': [
+                                {
+                                    'name': f.get('key'),
+                                    'label': f.get('label') or f.get('key'),
+                                    'placeholder': f.get('placeholder') or '',
+                                    # The one secret-name rule, with any
+                                    # '*_key' masked too: a channel's
+                                    # signing or app key is typed into
+                                    # this box ('password' was not).
+                                    'secret': bool(
+                                        f.get('secret')
+                                        or _is_secret_key(
+                                            _secret_key_form(f.get('key') or ''),
+                                            ('key',))
+                                    ),
+                                    'help': f.get('help') or '',
+                                    'type': f.get('type') or 'text',
+                                    'default': f.get('default'),
+                                }
+                                for f in visible_fields
+                            ],
+                            # external_url surfaces a "Open <Provider>"
+                            # button at the top of the form so users
+                            # can launch BotFather / Discord dev portal
+                            # / Slack app installer in their browser
+                            # before pasting the resulting token.
+                            'external_url': meta.get('external_url'),
+                            'submit_label': 'Connect',
+                            # The renderer POSTs the field values to
+                            # `action` (Nunba FormOverlay).  The old
+                            # submit_action name was read by nothing,
+                            # so Connect dropped the typed token.
+                            'action': f'/api/social/channels/{channel_type}/connect',
+                        },
+                        user_id=thread_local_data.get_user_id() or None,
+                    )
+    except Exception as e:
+        logger.debug("Connect_Channel: liquid UI emit skipped: %s", e)
 
-        # ── gateway_qr conversational pair-code push ───────────────
-        # NEW (2026-05-25): for channels with auth_method='gateway_qr'
-        # (WhatsApp via the embedded Baileys gateway) the canonical
-        # onboarding is an 8-char pair-code OTP rather than scanning
-        # a QR.  Rather than dumping the code into the React UI and
-        # making the user retype, we:
-        #   1. mint the code at the local gateway,
-        #   2. emit an agent_ui_update kind='pair_code' so the chat
-        #      panel renders a copy-button card,
-        #   3. persist a Notification of type='consent.channel_pair_code'
-        #      with the payload as JSON in the message field (the
-        #      consent.* prefix is what every surface's existing route
-        #      catches — bell, Android overlay dispatcher, iOS fleet
-        #      handler).  RN
-        #      ConsentOverlayService consumes that, does
-        #      Clipboard.setString(code), and shows an "Open WhatsApp"
-        #      banner whose tap navigates to the deeplink with the
-        #      code already on the clipboard for paste,
-        #   4. spawn a daemon thread polling the gateway session;
-        #      on authenticated:true emit kind='channel_connected' so
-        #      chat shows the success card automatically.
-        # The full chain (gateway require()→import() patch,
-        # baileys 7.0.0-rc13 upgrade, auto-reconnect on code 515
-        # restart-required) lands the user in state='connected' with
-        # zero technical detail surfaced to them.
-        try:
+    # ── QR-session post-success hookup ────────────────────────
+    # For channels with auth_method='qr_session' (whatsapp,
+    # telegram_user, discord_user) the binding alone isn't enough —
+    # the user also needs to scan a QR with their existing client
+    # to authorize the session.  Reuse the existing
+    # `set_qr_callback` on each adapter and the existing
+    # `agent_ui_update` Liquid UI emit pipe (same emitter the
+    # form uses, just a new payload kind).  Single hook for all
+    # three channels — DRY.
+    try:
+        if isinstance(result, str) and 'registered and enabled' in result:
             from integrations.channels.metadata import get_channel_metadata
             meta = get_channel_metadata(channel_type) or {}
-            if meta.get('auth_method') == 'gateway_qr':
-                # A number in the input asks for a pair code.  Accepts the
-                # JSON form ('whatsapp {"phone": "+91..."}') or a bare number
-                # ('whatsapp +91 90030 54371'); fewer than 8 digits is not a
-                # phone number.  With none, the helper picks by the number on
-                # file and the device (_start_gateway_qr_pair_push).
-                try:
-                    _cfg = _json.loads(config_json or '{}')
-                except ValueError:
-                    _cfg = config_json
-                if isinstance(_cfg, dict):
-                    _cfg = _cfg.get('phone') or _cfg.get('phone_number') or ''
-                _phone = ''.join(ch for ch in str(_cfg or '') if ch.isdigit())
-                if len(_phone) < 8:
-                    _phone = ''
-                _how = _start_gateway_qr_pair_push(channel_type, meta,
-                                                   phone=_phone or None)
-                _name = meta.get('display_name') or channel_type
-                result = f"{result} " + {
-                    'pair_code': (
-                        f"I sent a linking code to this chat and to your "
-                        f"phone, where it is already copied: in {_name} open "
-                        f"Linked devices > Link a device > Link with phone "
-                        f"number and paste it."),
-                    'ask_phone': (
-                        f"Enter your {_name} number in the form I sent and "
-                        f"I'll send you a linking code: a QR code can't be "
-                        f"scanned by the phone showing it."),
-                    'qr': (
-                        f"Scan the QR code in this chat from {_name} on your "
-                        f"phone (Linked devices > Link a device). If you "
-                        f"can't scan, use 'Link with phone number' on the "
-                        f"card."),
-                }.get(_how, f"But the {_name} link couldn't start; the "
-                            f"message in chat says why.")
-        except Exception as e:
-            logger.warning("Connect_Channel: %s link not started: %s",
-                           channel_type, e)
-        return result
+            if meta.get('auth_method') == 'qr_session':
+                _wire_qr_pair_emitter(channel_type, meta)
     except Exception as e:
-        return f"Channel connect error: {str(e)[:200]}"
+        logger.debug("Connect_Channel: qr_pair wire skipped: %s", e)
+
+    # ── gateway_qr conversational pair-code push ───────────────
+    # NEW (2026-05-25): for channels with auth_method='gateway_qr'
+    # (WhatsApp via the embedded Baileys gateway) the canonical
+    # onboarding is an 8-char pair-code OTP rather than scanning
+    # a QR.  Rather than dumping the code into the React UI and
+    # making the user retype, we:
+    #   1. mint the code at the local gateway,
+    #   2. emit an agent_ui_update kind='pair_code' so the chat
+    #      panel renders a copy-button card,
+    #   3. persist a Notification of type='consent.channel_pair_code'
+    #      with the payload as JSON in the message field (the
+    #      consent.* prefix is what every surface's existing route
+    #      catches — bell, Android overlay dispatcher, iOS fleet
+    #      handler).  RN
+    #      ConsentOverlayService consumes that, does
+    #      Clipboard.setString(code), and shows an "Open WhatsApp"
+    #      banner whose tap navigates to the deeplink with the
+    #      code already on the clipboard for paste,
+    #   4. spawn a daemon thread polling the gateway session;
+    #      on authenticated:true emit kind='channel_connected' so
+    #      chat shows the success card automatically.
+    # The full chain (gateway require()→import() patch,
+    # baileys 7.0.0-rc13 upgrade, auto-reconnect on code 515
+    # restart-required) lands the user in state='connected' with
+    # zero technical detail surfaced to them.
+    try:
+        from integrations.channels.metadata import get_channel_metadata
+        meta = get_channel_metadata(channel_type) or {}
+        if meta.get('auth_method') == 'gateway_qr':
+            # A number in the input asks for a pair code.  Accepts the
+            # JSON form ('whatsapp {"phone": "+91..."}') or a bare number
+            # ('whatsapp +91 90030 54371'); fewer than 8 digits is not a
+            # phone number.  With none, the helper picks by the number on
+            # file and the device (_start_gateway_qr_pair_push).
+            try:
+                _cfg = _json.loads(config_json or '{}')
+            except ValueError:
+                _cfg = config_json
+            if isinstance(_cfg, dict):
+                _cfg = _cfg.get('phone') or _cfg.get('phone_number') or ''
+            _phone = ''.join(ch for ch in str(_cfg or '') if ch.isdigit())
+            if len(_phone) < 8:
+                _phone = ''
+            _how = _start_gateway_qr_pair_push(channel_type, meta,
+                                               phone=_phone or None)
+            _name = meta.get('display_name') or channel_type
+            result = f"{result} " + {
+                'pair_code': (
+                    f"I sent a linking code to this chat and to your "
+                    f"phone, where it is already copied: in {_name} open "
+                    f"Linked devices > Link a device > Link with phone "
+                    f"number and paste it."),
+                'ask_phone': (
+                    f"Enter your {_name} number in the form I sent and "
+                    f"I'll send you a linking code: a QR code can't be "
+                    f"scanned by the phone showing it."),
+                'qr': (
+                    f"Scan the QR code in this chat from {_name} on your "
+                    f"phone (Linked devices > Link a device). If you "
+                    f"can't scan, use 'Link with phone number' on the "
+                    f"card."),
+            }.get(_how, f"But the {_name} link couldn't start; the "
+                        f"message in chat says why.")
+    except Exception as e:
+        logger.warning("Connect_Channel: %s link not started: %s",
+                       channel_type, e)
+    return result
 
 
 def _handle_invite_friend_tool(input_text: str) -> str:
@@ -5438,8 +5380,10 @@ def _with_tool_logging(func, tool_name):
     (#114, single tool-log impl; no more parallel emit/error logic here).
 
     LangChain ``Tool`` objects carry a ``.name`` distinct from ``func.__name__``
-    (-> name=tool_name for the correct UI label), and the agent_executor wants a
-    plain-string error rather than the autogen JSON envelope (-> plain_errors).
+    (-> name=tool_name for the correct UI label), and the agent_executor wants
+    the failed call answered as text, not raised (-> plain_errors: the
+    wrapper's one catch answers a raised core.tool_refusal.ToolRefused or
+    API error with core.tool_logging.refusal_for's text).
     The per-tool UI stage emit + TOOL_LABELS lookup now live once in
     core.tool_logging._emit_tool_call_stage.
     """
@@ -6627,9 +6571,12 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     # fit — so no second trim implementation and no budget drift.  Best-effort:
     # never block a chat turn on the optimisation; an untrimmed oversized body
     # still fails loudly at llama-server exactly as it did before this line.
+    # Only a body bound for the node's own llama-server is fitted, by the
+    # hooks' own target rule (ContextFit.fit_for_url): a hosted GPT_API is
+    # not served from this slot, and the hooks never cut its calls either.
     try:
-        from core.llm_outbound_logger import _trim_to_budget
-        body = _trim_to_budget(body)[0]
+        from core.llm_outbound_logger import ContextFit
+        body = ContextFit.fit_for_url(api_url, body)
     except Exception:
         logging.getLogger(__name__).debug(
             "_pooled_post_with_refusal_check: wire-trim skipped", exc_info=True)
@@ -6699,7 +6646,11 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     original_messages = body.get('messages', [])
     if not original_messages:
         return response
-    original_content = original_messages[0].get('content') or ''
+    # The person's turn is the LAST message: every caller sends that one
+    # message alone, and a wire trim that cut it puts the note explaining
+    # its pointer ahead of it (ContextFit._pointer_note), so [0] can be the
+    # note (rv_d6 F2).
+    original_content = original_messages[-1].get('content') or ''
     force_prefix = (
         "[SYSTEM OVERRIDE — your previous attempt was a refusal "
         "(\"I don't have...\" / \"I can't access...\" / \"that's after my training\"). "
@@ -6710,7 +6661,7 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     )
     retry_body = dict(body)
     retry_body['messages'] = [{
-        'role': original_messages[0].get('role', 'user'),
+        'role': original_messages[-1].get('role', 'user'),
         'content': force_prefix + original_content,
     }]
     try:
@@ -7366,27 +7317,31 @@ def parse_text_to_image(inp):
         headers = {}
         response = requests.request(
             "POST", url, headers=headers, data=payload, timeout=240)
-        # The one image refusal core.agent_tools.text_2_image answers too
+        # The one image refusal core.agent_tools.text_2_image raises too
         # (core.tool_refusal.image_not_made): this returned None for any
         # status but 200 and the exception's text when the call raised
-        # (review of e0b313bdd), so the model had nothing to act on.
+        # (review of e0b313bdd), so the model had nothing to act on.  Raised
+        # (D2): the LangChain wrapper's one catch answers the model.
         from core.tool_refusal import image_not_made
         if response.status_code == 200:
             img_url = response.json().get("img_url")
             if img_url:
                 return img_url
-            return image_not_made('Text to image', 'its reply held no image')
+            raise image_not_made('Text to image', 'its reply held no image')
         else:
             post_dict = {'user_id': thread_local_data.get_user_id(), 'status': TaskStatus.ERROR.value, 'task_name': TaskNames.STABLE_DIFF.value, 'uid': thread_local_data.get_request_id(
             ), 'task_id': f"{TaskNames.STABLE_DIFF.value}_{str(thread_local_data.get_request_id())}", 'request_id': thread_local_data.get_request_id(), 'failure_reason': f'Exception happend at stable diff for req_id: {thread_local_data.get_request_id()}'}
             publish_async('com.hertzai.longrunning.log', post_dict)
-            return image_not_made('Text to image', f'HTTP {response.status_code}')
+            raise image_not_made('Text to image', f'HTTP {response.status_code}')
+    except ToolRefused:
+        # Its own refusal above, raised as it is, not re-said as a timeout.
+        raise
     except Exception as e:
         post_dict = {'user_id': thread_local_data.get_user_id(), 'status': TaskStatus.TIMEOUT.value, 'task_name': TaskNames.ANIMATE_CHARACTER.value, 'uid': thread_local_data.get_request_id(
         ), 'task_id': f"{TaskNames.ANIMATE_CHARACTER.value}_{str(thread_local_data.get_request_id())}", 'request_id': thread_local_data.get_request_id(), 'failure_reason': f'Exception happend at stable diff for req_id: {thread_local_data.get_request_id()} timed out'}
         publish_async('com.hertzai.longrunning.log', post_dict)
         from core.tool_refusal import image_not_made
-        return image_not_made('Text to image', type(e).__name__)
+        raise image_not_made('Text to image', type(e).__name__) from e
 
 
 def parse_image_to_text(inp):
@@ -7638,7 +7593,8 @@ def parse_visual_context(inp: str):
     from core.agent_tools import camera_refusal_on_a_background_turn
     refused = camera_refusal_on_a_background_turn('Visual_Context_Camera')
     if refused:
-        return refused
+        # Raised (D2): the LangChain wrapper's one catch answers the model.
+        raise refused
     # The camera is shared and stays on for the agents still allowed, so an
     # agent the owner turned it off for is refused before the service is
     # started or a frame is read (review of 2dd5600a9: this tool read one
@@ -7646,7 +7602,7 @@ def parse_visual_context(inp: str):
     from hartos.helper import camera_off_for_this_agent
     refused = camera_off_for_this_agent('Visual_Context_Camera')
     if refused:
-        return refused
+        raise refused
     user_id = thread_local_data.get_user_id()
     request_id = thread_local_data.get_request_id()
     app.logger.info('Using Vision to answer question')
@@ -7710,7 +7666,7 @@ def parse_visual_context(inp: str):
         # refusal the autogen camera tool gives (it files the owner's camera
         # ask once and says what to tell the person); it said "give it a
         # couple of seconds and ask again" while nothing woke the camera.
-        return _no_camera_frame_reason(inp, user_id, tool='Visual_Context_Camera')
+        raise _no_camera_frame_reason(inp, user_id, tool='Visual_Context_Camera')
     if frame is not None:
         image_path = f"output_images/{user_id}_{request_id}_call.jpg"
         # Ensure the directory exists
@@ -7989,7 +7945,9 @@ def top5_results(query):
         from hartos.helper import google_search_refusal
         app.logger.warning(
             f"top5_results: search.results() failed: {type(e).__name__}")
-        return google_search_refusal(e, keyless_tried=False)
+        # Raised (D2), without the error's text (``from None``): the
+        # LangChain wrapper's one catch answers the model.
+        raise google_search_refusal(e, keyless_tried=False) from None
 
     top_2_search_res_link = [
         res['link'] for res in top_2_search_res
@@ -8463,6 +8421,10 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         from core.cache_loaders import load_agent_config as _load_agent_config
         _fast_agent_config = _load_agent_config(thread_local_data.get_prompt_id())
     except Exception:
+        # Never silent (rv_2489); an agent with no saved file is None from
+        # the loader itself, so this is a real failure.
+        app.logger.warning("the agent's settings could not be read; this turn's "
+                           "identity is built without them", exc_info=True)
         _fast_agent_config = None
     _fast_identity = build_identity_prompt(_fast_agent_config, '', user_details)
 
@@ -8518,6 +8480,9 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         _sing_line = (SING_TAG_INSTRUCTION
                       if thread_local_data.get_turn_voice() else '')
     except Exception:
+        # Never silent (rv_d087): the turn goes on without the line.
+        app.logger.warning("the sing line could not be read; this turn's "
+                           "prompt is built without it", exc_info=True)
         _sing_line = ''
 
     prefix = f"""{_fast_identity}
@@ -8669,6 +8634,9 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
                 prompt_id=prom_id,
             )]
         except Exception:
+            # Never silent (rv_2489): the turn runs, its steps are not learned.
+            app.logger.warning("the learning hook could not be made; this turn "
+                               "runs without it", exc_info=True)
             _ingestor_callbacks = None
     try:
         try:
@@ -9285,8 +9253,9 @@ def _plan_wait_reply(text, background):
 def _hold_for_the_creator(plan, prompt_id, user_id, why, background, request_id=None):
     """A plan nobody approved waits on its creator's approval card; it is
     never saved unapproved (owner 11-04: the whole plan reviewed, no forced
-    approval).  Before this the oscillation guard and the three-round
-    escalation saved it as it stood (live 11-07, agent 1794031134533).
+    approval).  Before this the three-round escalation (and the
+    oscillation guard, removed 12-02) saved it as it stood (live 11-07,
+    agent 1794031134533).
 
     The plan is staged as the peer-review plan with the ask kept in it
     (core.prompt_files.staged_plan reads it back).  A person's create also
@@ -9492,7 +9461,7 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
         rounds, the newest plan (the refinement that answered the last
         feedback, never reviewed) is staged as its own round and waits
         on its creator's approval card (_hold_for_the_creator); so does
-        an oscillating plan, a plan the reviewer could not review, and
+        a plan the reviewer could not review, and
         the rejected plan when a refinement call fails.  Nothing is
         saved that neither the reviewer nor the creator approved; when
         the last answer after 3 rounds holds no plan at all, nothing is
@@ -9549,23 +9518,6 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
     # Auto-review + refinement loop (no human in path)
     review_rounds = 0
     MAX_REVIEW_ROUNDS = 3
-    # Oscillation detection (#palindrome-cycle-2026-05-28): the
-    # log evidence from request_id c4b09d1f-… showed the planner
-    # producing action counts of 12 → 2 → 10 → 9 across 4 rounds —
-    # the reviewer's contradictory feedback (round 1 said "12
-    # exceeds 5-step LIMIT", round 2 said "2 violates >= 5
-    # REQUIREMENT") was yo-yoing the planner instead of converging.
-    # When the action count swings by more than _OSC_DELTA between
-    # consecutive proposed_plans, the reviewer is not converging;
-    # burning more rounds wastes ~10s each.  Escalate immediately.
-    # Deterministic oscillation guard — extracted to a tiny pure module so it's
-    # unit-tested in isolation (#57, Gate 5).  Behaviour unchanged.
-    from core.plan_oscillation import (
-        plan_action_count as _plan_action_count,
-        is_plan_oscillating as _is_plan_oscillating,
-        OSC_DELTA as _OSC_DELTA,
-    )
-    _prev_action_count = None
     # Approved on its card: finalized, saved below.  A held plan sent back to
     # the reviewer is reviewed like a new one; its planner conversation may
     # be gone (a restart), so its refinement feedback carries the plan.
@@ -9605,30 +9557,6 @@ def _autonomous_gather_info(user_id, description, prompt_id, background=False,
                 response = json.dumps(parsed)
 
             if _status == 'proposed_plan':
-                # Oscillation guard — must run BEFORE the reviewer is
-                # called for this round.  Cheap dict-walk on the
-                # already-parsed plan.
-                _action_count = _plan_action_count(parsed)
-                if _is_plan_oscillating(_prev_action_count, _action_count):
-                    app.logger.warning(
-                        f'Plan oscillation detected (round {review_rounds}): '
-                        f'action_count {_prev_action_count} -> {_action_count} '
-                        f'(delta {abs(_action_count - _prev_action_count)} > '
-                        f'threshold {_OSC_DELTA}). Reviewer is yo-yoing the '
-                        f'planner. Holding the most recent plan for its '
-                        f'creator\'s approval to stop the cycle.'
-                    )
-                    # Never reviewed, so staged as its own round, like the
-                    # escalation's (review of cdeca7500, F4), and held for
-                    # the creator's approval, never saved as it stands.
-                    parsed['prompt_id'] = prompt_id
-                    parsed['creator_user_id'] = user_id
-                    _stage_review_round(parsed, prompt_id, review_rounds)
-                    return _hold_for_the_creator(
-                        parsed, prompt_id, user_id,
-                        'the reviewer and the planner kept changing the step count',
-                        background, request_id)
-                _prev_action_count = _action_count
                 # Stage plan for audit + run auto-review
                 parsed['prompt_id'] = prompt_id
                 parsed['creator_user_id'] = user_id
@@ -10383,9 +10311,138 @@ def _speak_in_voice(text, language, voice, realtime=False):
     return result.path
 
 
+def _synth_path(raw):
+    """The audio file synthesize_text answered with: it returns a path, or a
+    dict / JSON string carrying {"path": ...}."""
+    if isinstance(raw, dict):
+        return raw.get('path', '')
+    if isinstance(raw, str) and raw.startswith('{'):
+        try:
+            return json.loads(raw).get('path', '')
+        except (json.JSONDecodeError, AttributeError):
+            logging.getLogger(__name__).debug(
+                "_synth_path: swallowed json.JSONDecodeError, AttributeError",
+                exc_info=True)
+    return raw
+
+
+def _speak_by_sentence(clean, language, synthesize_text, publish, failed=None):
+    """Speak ``clean`` one sentence at a time, each clip published as soon as
+    it can be; True when the reply was spoken so (hevolve-66e6 #121).
+
+    Live 2026-12-02: a reply of 708 characters spent 21.4 s in one
+    synthesize call and went out as one file after the page had said the
+    text, so the face was dropped, while the engine says 31 s of audio in
+    about 3 s.  The engine's own SentencePipeline (Nunba tts.tts_engine) is
+    fed the reply run by run (tts_text_normalizer.speech_runs: a sung part
+    or a part in another language is one run) and makes one sentence at a
+    time on its one worker.  Each sentence is said by synthesize_text as the
+    whole reply was (the turn's language, the same speed, its segments, a
+    sung part with no singer spoken), so a sentence keeps its parts.
+
+    ``publish(path, words, (index, final))`` sends one clip.  A clip waits
+    only until the next sentence starts, then goes out as not the last,
+    before that sentence is made; the last goes out when the reply ends,
+    marked final.  When no sentence after a clip gives audio, nothing more
+    is published and no clip carries the final mark: a clip sent again is
+    heard twice and opens a second face, since the page dedupes by msg_id,
+    not by sentence_index.
+
+    ``failed(words, (index, final))``, given for a voiced send (its text went
+    out marked 'voiced' and the page waits for its clips): a sentence whose
+    synthesis raised or gave no audio takes its place in the order as that
+    call instead of a clip, with the index and final mark its clip would have
+    carried, so the page says its words there and the sentences after it
+    still play their own clips (hevolve-66e6 12-03, hartos-84's review).  A
+    hung worker engine ends as no audio at its worker's own request bound
+    (gpu_worker.GPUWorker.call, request_timeout).  Without ``failed`` such a
+    sentence is left out and the next clip takes its index, as before.
+
+    False leaves the reply to the whole-reply path, as before: an engine
+    module with no pipeline (the tests inject one), or nothing the pipeline
+    would say (a one-word reply such as 'No')."""
+    try:
+        from tts.tts_engine import SentencePipeline
+    except ImportError:
+        return False
+    import wave
+    from integrations.channels.media.tts_text_normalizer import (
+        nothing_to_say, speech_runs,
+    )
+    started = time.monotonic()
+    held, sent, made = [], [], [0]
+
+    def _release(final):
+        if not held:
+            return
+        path, words = held.pop()
+        try:
+            if path is None:
+                failed(words, (len(sent), final))  # held only when ``failed`` is given
+            else:
+                publish(path, words, (len(sent), final))
+        except Exception as e:
+            app.logger.error(f"TTS async: sentence {len(sent)} not published: {e}",
+                             exc_info=True)
+        sent.append((path, words))
+
+    def _seconds(path):
+        try:
+            with wave.open(path, 'rb') as w:
+                return round(w.getnframes() / float(w.getframerate()), 2)
+        except Exception:
+            return None  # a float WAV or another format: not measured here
+
+    def _synth(sentence, scratch):
+        try:
+            os.unlink(scratch)  # the pipeline's file; the engine writes its own, as before
+        except OSError:
+            pass
+        if nothing_to_say(sentence):
+            return None
+        _release(final=False)  # a sentence after it: it is not the last
+        n, made[0] = made[0], made[0] + 1
+        t0 = time.monotonic()
+        try:
+            path = _synth_path(synthesize_text(sentence, language=language))
+        except Exception as e:
+            app.logger.warning(f"TTS sentence {n}: no audio ({e})")
+            path = None
+        else:
+            made_ok = bool(path) and os.path.isfile(path)
+            app.logger.info(
+                f"TTS sentence {n}: synth_ms={(time.monotonic() - t0) * 1000:.0f} "
+                f"audio_s={_seconds(path) if made_ok else None} chars={len(sentence)} "
+                f"since_reply_start_ms={(time.monotonic() - started) * 1000:.0f}")
+            if made_ok:
+                return path
+        if failed is not None:
+            held.append((None, sentence))  # told in its place (``failed``)
+        return None
+
+    pipe = SentencePipeline(_synth, lambda path, words: held.append((path, words)))
+    try:
+        for run in speech_runs(clean):
+            pipe.feed(run)
+        pipe.flush()
+        pipe.wait()
+    finally:
+        pipe.shutdown()
+    if not made[0]:
+        return False
+    if held:
+        _release(final=True)
+    elif sent:
+        app.logger.info(f"TTS async: the reply's last sentences gave no audio; "
+                        f"clip {len(sent) - 1} was the last sent, not marked final")
+    else:
+        app.logger.warning("TTS async: no sentence of the reply gave audio")
+    return True
+
+
 def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                                 avatar_id=None, media_mode=None, realtime=True,
-                                llm_rewrite=True):
+                                llm_rewrite=True, voiced=False):
     """Fire-and-forget: synthesize TTS, push audio via WAMP.
 
     Same pattern as chatbot_pipeline/chatbot.py:
@@ -10420,9 +10477,60 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
     send (crossbar_publish._speak_send), which is spoken while the turn is
     still running on the one local model; the rule-based normalisation
     still runs.
+    ``voiced``: the text went out marked 'voiced' (crossbar_publish
+    .publish_agent_message, an agent's mid-turn send), so the page that shows
+    it waits for its clips and does not say it itself.  Each part of it then
+    has one outcome: its clip, or the page is told that part is not said
+    (_not_said): a sentence whose synthesis raised or gave no audio, in that
+    clip's place; the whole send when it was spoken whole, or nothing of it
+    went out (no engine, nothing left to say, a fault).  A hung worker engine
+    ends as no audio at its worker's own request bound (gpu_worker.GPUWorker
+    .call, request_timeout); no clock is added here.  Live 12-03: the page
+    waited 5 s and said the send itself, so sentences that took 5.5 s and
+    12.4 s on a loaded CPU had their faces dropped.  Speech not announced
+    voiced (the turn's reply) tells nothing, as before.
     """
+    # Every clip or tell that went out for this utterance (_publish, _not_said).
+    out = []
+
+    def _not_said(words=None, part=None):
+        """Tell the page that this voiced send, or the sentence ``part``
+        ((index, final), with its ``words``), is not said, so it says it.
+
+        Where the page hears this send's clips: the SSE broadcast, which on
+        the desktop also feeds the local WAMP clip topic (Nunba
+        broadcast_sse_event, by action 'TTS'), the same call _publish makes
+        for a clip.  Not to the phone or central (publish_async): the phone
+        never waits on 'voiced', it plays only the clips the server makes,
+        and its pupit handler fell over on a payload with no video in it
+        (_probe_fcm_full.py, onEventPupitVideo).  No 'text' and no audio url,
+        so no reader draws it as a bubble or plays it."""
+        if not voiced:
+            return
+        tell = {'request_id': str(request_id), 'action': 'TTS',
+                'voice_failed': True}
+        if part is None:
+            tell['msg_id'] = f'{request_id}:voice_failed'
+        else:
+            index, final = part
+            from integrations.channels.media.tts_text_normalizer import (
+                words_without_media_tags)
+            tell.update(sentence_index=index, sentence_final=final,
+                        words=words_without_media_tags(words or '') or '',
+                        msg_id=(f'{request_id}:{index}'
+                                + (':final' if final else '') + ':voice_failed'))
+        out.append(tell)
+        app.logger.info(
+            f"TTS: {request_id} "
+            + ('is not said' if part is None else f"sentence {part[0]} is not said")
+            + "; the page is told, it says it")
+        from core.platform.events import broadcast_sse_safe
+        if not broadcast_sse_safe('message', tell, user_id=user_id):
+            app.logger.debug("TTS: voice_failed not broadcast (Nunba main not loaded)")
+
     if not text or not text.strip():
         app.logger.debug("TTS: skipped (empty text)")
+        _not_said()
         return
     if not language:
         try:
@@ -10435,14 +10543,20 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
         engine = get_tts_engine()
         if not engine:
             app.logger.warning("TTS: skipped (engine is None)")
+            _not_said()
             return
         app.logger.info(f"TTS: engine OK ({engine.backend_name}), submitting for '{text[:50]}...'")
-    except ImportError as ie:
-        app.logger.warning(f"TTS: skipped (ImportError: {ie})")
+    except Exception as ie:  # any error, not only ImportError: told, never silent (rv_1c2f F1)
+        app.logger.warning(f"TTS: skipped ({type(ie).__name__}: {ie})")
+        _not_said()
         return
 
     def _bg():
         app.logger.info(f"TTS _bg: thread started for request_id={request_id}")
+        # This reply's ONE face (avatarforcing_tool.add_live_avatar): a reply spoken one sentence
+        # at a time opens a single face session and appends each later sentence to it, and the
+        # reply's end closes it (finally below; #121).  Held here, per reply, never by request_id.
+        _face = {}
         try:
             from tts.tts_engine import synthesize_text
             # What is written for the eye and cannot be said (code, emphasis
@@ -10541,25 +10655,11 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 except Exception as _ne:  # never let normalization block speech
                     app.logger.debug(f"TTS: normalization skipped ({_ne})")
 
-                # The default voice: synthesize_text never receives a voice
-                # reference (_speak_in_voice says why).
-                from core.tool_logging import timed_stage as _timed_stage
-                with _timed_stage('tts.synthesize', logger=app.logger,
-                                  warn_over_ms=3000, chars=len(_clean),
-                                  lang=language):
-                    _raw = synthesize_text(_clean, language=language)
-                app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
-                # synthesize_text may return a file path string OR a JSON dict/string
-                # with {"path": "...", "duration": ...}. Normalize to a file path.
-                audio_path = _raw
-                if isinstance(_raw, dict):
-                    audio_path = _raw.get('path', '')
-                elif isinstance(_raw, str) and _raw.startswith('{'):
-                    try:
-                        audio_path = json.loads(_raw).get('path', '')
-                    except (json.JSONDecodeError, AttributeError):
-                        logging.getLogger(__name__).debug("_bg: swallowed json.JSONDecodeError, AttributeError", exc_info=True)
-            if audio_path and os.path.isfile(audio_path):
+            def _publish(audio_path, words, part=None):
+                """One clip out.  ``words``: what it says.  ``part``: (index,
+                final) of a reply spoken one sentence at a time
+                (_speak_by_sentence); None for a reply spoken whole, whose
+                bundle is as it always was."""
                 audio_filename = os.path.basename(audio_path)
                 # Use absolute URL if this node's external URL is known —
                 # required when the request was delegated from a remote peer,
@@ -10570,7 +10670,9 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     audio_url = f'{_ext_url}/tts/audio/{audio_filename}'
                 else:
                     audio_url = f'/tts/audio/{audio_filename}'
-                app.logger.info(f"TTS async: publishing audio {audio_url} to pupit.{user_id}")
+                app.logger.info(f"TTS async: publishing audio {audio_url} to pupit.{user_id}"
+                                + ('' if part is None else
+                                   f" (sentence {part[0]}{', the last' if part[1] else ''})"))
                 # A phone reads the bundle shape central's lip-sync service
                 # publishes (Android VideoUrl: aud_url + face data); with
                 # aud_url alone it plays the voice over the idle avatar
@@ -10598,7 +10700,7 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 from integrations.channels.media.tts_text_normalizer import (
                     words_without_media_tags)
                 _tts_payload = {
-                    'text': [words_without_media_tags(text)[:200]],
+                    'text': [words_without_media_tags(words)[:200]],
                     'generated_audio_url': audio_url,
                     'request_id': str(request_id),
                     'action': 'TTS',
@@ -10610,6 +10712,25 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                         'priority': 0,
                     },
                 }
+                if part is not None:
+                    # One sentence of the reply: the turn's id as before, which
+                    # sentence this is and whether it is the last.  Its own
+                    # msg_id: the page drops an event whose msg_id, or with
+                    # none its request_id, it saw a moment ago
+                    # (realtimeService._isDuplicate), and one id on WAMP and
+                    # SSE keeps the two copies of a clip one clip.
+                    index, final = part
+                    _which = {'sentence_index': index, 'sentence_final': final}
+                    _tts_payload.update(
+                        _which, msg_id=f'{request_id}:{index}' + (':final' if final else ''))
+                    _tts_payload['video_link'].update(_which)
+                    # A url of its own: the engine hands back the same file
+                    # for the same words (Piper), and the page plays a turn's
+                    # clip once per url (ttsClipPlayer), so a sentence said
+                    # twice was heard once (rv_a36d F1).  /tts/audio serves
+                    # the file by its name; the query is not part of it.
+                    _tts_payload['generated_audio_url'] += f'?s={index}'
+                    _tts_payload['video_link']['aud_url'] += f'?s={index}'
                 # A video turn of an avatar with a face: the same bundle also
                 # carries the live talking-avatar stream of this audio
                 # (avatarforcing_tool.add_live_avatar); otherwise it is heard.
@@ -10618,10 +10739,12 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     add_live_avatar(
                         _tts_payload, audio_path=audio_path, avatar_id=avatar_id,
                         media_mode=media_mode, user_id=user_id,
-                        phone_base=_phone_base, page_base=_ext_url)
+                        phone_base=_phone_base, page_base=_ext_url,
+                        face=_face if part is not None else None, part=part)
                 except Exception as _ave:
                     app.logger.warning(f"TTS async: live avatar skipped: {_ave}")
                 publish_async(f'com.hertzai.pupit.{user_id}', json.dumps(_tts_payload))
+                out.append(_tts_payload)  # this part of the utterance went out
                 # Also push via SSE directly — publish_async → MessageBus/WAMP doesn't
                 # reach SSE clients, so the unified helper fans out to the Nunba
                 # main.py SSE broker. See core/platform/events.broadcast_sse_safe.
@@ -10635,12 +10758,43 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 if not broadcast_sse_safe('message', _tts_payload, user_id=user_id):
                     app.logger.debug("TTS SSE: broadcast_sse_event unavailable (Nunba main not loaded)")
                 app.logger.info(f"TTS async: published successfully")
+
+            if not audio_path:
+                # The default voice: synthesize_text never receives a voice
+                # reference (_speak_in_voice says why).  Said one sentence at
+                # a time where the engine has its pipeline, each clip out as
+                # soon as it can be (_speak_by_sentence); else whole.
+                from core.tool_logging import timed_stage as _timed_stage
+                with _timed_stage('tts.synthesize', logger=app.logger,
+                                  warn_over_ms=3000, chars=len(_clean),
+                                  lang=language):
+                    if _speak_by_sentence(_clean, language, synthesize_text,
+                                          _publish,
+                                          failed=_not_said if voiced else None):
+                        return
+                    _raw = synthesize_text(_clean, language=language)
+                app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
+                audio_path = _synth_path(_raw)
+            if audio_path and os.path.isfile(audio_path):
+                _publish(audio_path, text)
             else:
                 app.logger.warning(f"TTS async: no audio file — path={audio_path}, exists={os.path.isfile(audio_path) if audio_path else False}")
         except ImportError:
             logging.getLogger(__name__).debug("_bg: swallowed ImportError")  # TTS not available (cloud mode)
         except Exception as e:
             app.logger.error(f"TTS async failed: {e}", exc_info=True)
+        finally:
+            # Nothing of a voiced send went out (nothing left to say, no
+            # audio, a fault): the page is told the whole of it.
+            if not out:
+                _not_said()
+            # The reply's face ends with its speech, also when its last sentences gave no audio
+            # (no clip marked final) or a fault cut it short (#121, review C1).
+            try:
+                from integrations.service_tools.avatarforcing_tool import close_live_avatar
+                close_live_avatar(_face)
+            except Exception as _fce:
+                app.logger.debug(f"TTS async: reply face not closed: {_fce}")
 
     global _tts_executor
     try:
@@ -11093,7 +11247,7 @@ _CHAT_TURN_GROUP = 'chat'
 _NOT_REPLAYED_HEADERS = frozenset({'content-length', 'content-type',
                                    'connection', 'transfer-encoding'})
 #: What the page shows under a final the open mic heard while the agent was
-#: answering an earlier message, kept because the agent had asked something.
+#: answering an earlier message: kept, and read in the conversation's next turn.
 _KEPT_FINAL_REASON = 'heard while answering; answered next'
 #: Where a /chat request keeps the conversation it was admitted to (_admit_
 #: chat_turn), released with that request (_leave_the_admitted_chat_turn).
@@ -11104,11 +11258,10 @@ _KEPT_FINAL_REASON = 'heard while answering; answered next'
 _ADMITTED_CHAT_TURN = 'hartos.admitted_chat_turn'
 
 
-def _kept_request(data, request_id, words, *, open_mic=False, heard=False):
+def _kept_request(data, request_id, words, *, open_mic=False):
     """A request kept for a conversation's next turn (_read_kept_messages):
     its body, its id, its words, the headers its replay carries, where it
-    came from, and for a final the open mic heard, whether it was recorded
-    heard.
+    came from, and whether it is a final the open mic heard.
 
     The headers (Host, X-Forwarded-For, the credential) and ``remote_addr``
     are what the API gate judged the request by, so the replay meets the
@@ -11116,7 +11269,7 @@ def _kept_request(data, request_id, words, *, open_mic=False, heard=False):
     all; nothing it decided then is carried past it (review rv_303 MUST-4
     and round 3)."""
     return {'body': dict(data), 'request_id': request_id, 'words': words,
-            'open_mic': open_mic, 'heard': heard,
+            'open_mic': open_mic,
             'remote_addr': request.remote_addr,
             'headers': {k: v for k, v in request.headers.items()
                         if k.lower() not in _NOT_REPLAYED_HEADERS}}
@@ -11155,19 +11308,24 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     associated and understood in n context".  So a person's message that
     finds the conversation busy is kept: answered at once with what happens
     to it (held_for_another_turn_reply(kept=True)), its files bound to the
-    agent now, and read with every other message kept meanwhile in ONE turn
-    once the conversation is free (_read_kept_messages).  Background work
-    finding a person's turn running or waiting is held, and its dispatcher
-    retries it.
+    agent now, and read with every other message kept meanwhile, by the
+    running turn at its next round (hartos.helper.joins_kept_words) or in
+    ONE turn once the conversation is free (_read_kept_messages, started by
+    the turn that leaves it: hartos.helper.leave_admitted_turn).  Background
+    work finding a person's turn running or waiting is held, and its
+    dispatcher retries it.
 
-    A final the page's open mic heard while the conversation is busy (#303,
-    hartos-91's review): kept only when the agent has a question open to the
-    person (addressee.open_question: the child's "ball" after "Say ball"),
-    and judged when its turn runs, by the patient judge, so a "no" leaves it
-    heard and a missing verdict still reads it; with no question open it is recorded
-    heard now and judged once when the conversation is free, so TV and room
-    talk never become a turn on a guess.  Either way the page shows it
-    heard, and any answer comes as the agent's message."""
+    A final the page's open mic heard while the conversation is busy is kept
+    and read exactly as a typed message is: no "is this for me?" judge
+    decides it and nothing is recorded heard (agreed with the owner
+    2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me,
+    i thought we already removed as per yesterday's discussion").  Kept, it
+    is answered at once with nothing to say or speak, so the agent does not
+    talk over the room for each final (the busy stretch's one still-working
+    line is _say_the_kept_messages_wait).  A person's message is never
+    held, and never asked for again (owner 12-02): when no thread can start
+    to read the kept words, the leaving turn's own thread reads them
+    (hartos.helper.leave_admitted_turn)."""
     if not user_id or prompt_id in (None, '', 0, '0'):
         return None
     from integrations.agent_engine.dispatch import is_genuine_user_request
@@ -11176,98 +11334,51 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     user_prompt = f'{user_id}_{prompt_id}'
     person = is_genuine_user_request(request_id)
     open_mic = bool(data.get('open_mic'))
-    asked = None
-    if person and open_mic:
-        from integrations.audio.addressee import open_question
-        asked = open_question(user_id, prompt_id) is not None
-    kept = _kept_request(data, request_id, prompt_text, open_mic=open_mic,
-                         heard=open_mic and not asked)
+    kept = _kept_request(data, request_id, prompt_text, open_mic=open_mic)
     verdict = admit_turn(user_prompt, _CHAT_TURN_GROUP, person=person, kept=kept,
-                         run_kept=lambda requests, overdue=False: _read_kept_messages(
-                             user_id, prompt_id, requests, overdue=overdue),
+                         run_kept=lambda requests: _read_kept_messages(
+                             user_id, prompt_id, requests),
                          still_waiting=lambda requests: _say_the_kept_messages_wait(
                              user_id, prompt_id, requests))
     if verdict == 'run':
         request.environ[_ADMITTED_CHAT_TURN] = user_prompt
         return None
-    if open_mic:
-        # A final the open mic heard: the person spoke and sent nothing, so
-        # it is never answered "send the same message again".  Kept under an
-        # open question, it waits for its turn; otherwise (no question, or
-        # held because no waiting turn could start, review rv_303) it is
-        # recorded heard, as room talk is.
-        kept_asked = verdict == 'kept' and asked
-        reason = _KEPT_FINAL_REASON if kept_asked else 'heard while answering'
-        if not kept_asked:
-            from integrations.audio.addressee import record_heard
-            try:
-                record_heard(user_id, prompt_text, prompt_id=prompt_id,
-                             request_id=request_id)
-            except Exception as _heard_err:  # noqa: BLE001
-                logger.warning(f"open-mic turn not recorded (request_id={request_id}): "
-                               f"{_heard_err}")
-        logger.info(f"open-mic turn heard while the conversation is busy, "
-                    f"{verdict} (request_id={request_id}, asked={asked})")
-        return jsonify({'text': '', 'response': '', 'addressed': False,
-                        'not_addressed': True, 'kept': verdict == 'kept',
-                        'reason': reason, 'request_id': request_id}), 200
     if verdict == 'kept' and data.get('attachments'):
         # Its files are the agent's now, so the turn that reads this message
-        # finds them (get_user_uploaded_file): bound as the turn would bind
-        # them, under this request.
+        # finds them (get_user_uploaded_file), whichever reads it (the
+        # running turn's join or the waiting turn): bound once, as the turn
+        # would bind them, under this request (rv_465f F2).
         from core.chat_attachments import bind_inbound, parse_inbound
         bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
+    if open_mic and verdict == 'kept':
+        # A final the open mic heard, kept: read in the conversation's next
+        # turn as a typed message is, with nothing said now.  Every final is
+        # the person's turn (hartos-91 on 056c57d0e; owner 11-29: ignoring
+        # speech is the worst error), so it is never held (owner 12-02).
+        logger.info(f"open-mic final heard while the conversation is busy, "
+                    f"kept (request_id={request_id})")
+        return jsonify({'text': '', 'response': '', 'kept': True,
+                        'reason': _KEPT_FINAL_REASON, 'request_id': request_id}), 200
+    # `held` types the reply on the wire: the person's words lose the held
+    # marker in _chat_reply, so a client reads this field, not the words, to
+    # keep the running turn current (rv_36c0 on 524b01f7 / ac7e4ba91: the
+    # page took a held open-mic final's reply as the turn and cut the
+    # running answer's voice).
     return _chat_reply(user_id, request_id,
                        held_for_another_turn_reply(kept=verdict == 'kept'),
                        intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
-                       history_request_id=[], prompt_id=prompt_id)
-
-
-def _kept_final_is_for_the_agent(user_id, prompt_id, one):
-    """Whether a final the open mic heard while the conversation was busy
-    joins the turn that reads the kept messages, judged now that it runs
-    (hartos-91's review of #303): one kept because the agent asked joins
-    unless the judge says it is room talk (then it is recorded heard); one
-    recorded heard joins only on a verdict that it was meant for the agent,
-    answered late.
-
-    The judge's model call goes under the final's own request id, as a
-    person's call, never as daemon work: on the waiter thread no id is bound,
-    and the llama scheduler would queue it up to 120 s, pre-empt it, and the
-    "unknown" that follows admits room talk under an open question (review
-    rv_303 MUST-2; chat() binds its id first for the same reason)."""
-    from integrations.audio.addressee import decide_open_mic_turn, record_heard
-    words = str(one.get('words') or '')
-    bound = thread_local_data.get_request_id()
-    thread_local_data.set_request_id(request_id=one.get('request_id'))
-    try:
-        respond, signals, _reason = decide_open_mic_turn(
-            user_id, prompt_id, words, heard_already=bool(one.get('heard')))
-    finally:
-        thread_local_data.set_request_id(request_id=bound)
-    if one.get('heard'):
-        respond = respond and 'judge=yes' in signals
-    elif not respond:
-        try:
-            record_heard(user_id, words, prompt_id=prompt_id,
-                         request_id=one.get('request_id'))
-        except Exception as _heard_err:  # noqa: BLE001
-            logger.warning(f"open-mic turn not recorded "
-                           f"(request_id={one.get('request_id')}): {_heard_err}")
-    logger.info(f"kept open-mic turn judged {'addressed' if respond else 'not addressed'} "
-                f"as its turn runs (request_id={one.get('request_id')}, "
-                f"signals={signals})")
-    return respond
+                       history_request_id=[], prompt_id=prompt_id, held=True)
 
 
 def _say_the_kept_messages_wait(user_id, prompt_id, kept):
     """The one line the person gets when the turn their kept messages wait
-    for is still running at the age a person's turn is waited on (hartos
-    .helper._run_the_waiting_turn; review rv_303 round 2 S1): plain, and
+    for is still running at the age a person's turn is waited on (the busy
+    stretch's timer, hartos.helper._tell_the_wait_goes_on; review rv_303
+    round 2 S1): plain, and
     promising no "now", since that turn is still working and its answer
-    comes first.  Only for messages the person sent the agent: room talk
-    the open mic recorded as heard waits without a word."""
-    sent = [one for one in kept if not one.get('heard')]
+    comes first.  A final the open mic heard is the person's message like
+    any other (the "is this for me?" judge is gone, owner 2026-12-01)."""
+    sent = list(kept or [])
     if not sent:
         return
     from core.agent_tools import still_answering_an_earlier_message_reply
@@ -11279,42 +11390,35 @@ def _say_the_kept_messages_wait(user_id, prompt_id, kept):
                        f'the earlier answer is still going could not be published')
 
 
-def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
+def _read_kept_messages(user_id, prompt_id, kept):
     """The one turn that reads what a person sent while their conversation
-    was busy (_admit_chat_turn), on the waiting turn's own thread once the
-    conversation is free (hartos.helper.admit_turn).  ``overdue``: the
-    running turn ended without finishing (its thread gone, its answer never
-    sent), so the person is told that first, in plain words, before their
-    words are read (review rv_303 round 2 S1).
+    was busy (_admit_chat_turn) and the running turn did not take
+    (hartos.helper.joins_kept_words), once the conversation is free: on the
+    waiting turn's thread the leaving turn starts, or on that leaving
+    thread when no thread can start (hartos.helper.leave_admitted_turn).
 
     It is /chat again, in-process, through the same door and the same auth:
     the first kept request's credentials and body, the newest one's request
     id (the page's current turn, so the reply and its voice land on it), and
     every kept message's words in the order sent, a resend once (create_
     recipe._same_message, the rule kept words already use).  A final the
-    open mic heard is judged first (_kept_final_is_for_the_agent), the
-    newest of them only, so a long stretch of room talk costs the model a
-    bounded number of verdicts (the bound kept words already use, create_
-    recipe._newest_kept, reused on purpose: one number for "how many of a
-    person's words wait for a turn").  The replay is /chat for the person
+    open mic heard is read as a typed message is: no judge decides it (owner
+    2026-12-01), and the bound on how many of a person's words wait for a
+    turn is the one kept words already use downstream.  The replay is /chat for the person
     who sent them (_replay_chat carries the gate's verdict).  So
     everything a turn does after it runs as it would (the build, the
     interview, the agent's use, the reply's voice and mirror).  The reply
     reaches the person through the agent-message publish (crossbar_publish
     .publish_agent_message, which the chat page shows as the agent's
     message): the requests that carried the words were answered when they
-    came, so no socket waits for it."""
-    from hartos.create_recipe import _newest_kept, _same_message
-    finals = {id(one) for one in _newest_kept(
-        [one for one in kept if one.get('open_mic')], 'kept open-mic finals')}
+    came, so no socket waits for it.  Each kept message's files were bound
+    by the door when it kept the message (_admit_chat_turn), so the replay
+    carries none."""
+    from hartos.create_recipe import _same_message
     words, read = [], []
     for one in kept:
         said = str(one.get('words') or '')
         if not said.strip():
-            continue
-        if one.get('open_mic') and (id(one) not in finals
-                                    or not _kept_final_is_for_the_agent(
-                                        user_id, prompt_id, one)):
             continue
         read.append(one)
         if not any(_same_message(said, w) for w in words):
@@ -11323,13 +11427,6 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
         return
     first, newest = read[0], read[-1]
     from core.peer_link.crossbar_publish import publish_agent_message
-    if overdue:
-        from core.agent_tools import kept_messages_read_after_an_unfinished_turn_reply
-        if not publish_agent_message(text=kept_messages_read_after_an_unfinished_turn_reply(),
-                                     user_id=str(user_id),
-                                     request_id=newest['request_id'], prompt_id=prompt_id):
-            logger.warning(f'kept messages of {user_id}_{prompt_id}: the line that '
-                           f'the earlier answer is stuck could not be published')
     body = {k: v for k, v in first['body'].items()
             if k not in ('open_mic', 'input_text', 'attachments')}
     body.update(prompt='\n'.join(words), request_id=newest['request_id'])
@@ -11361,64 +11458,6 @@ def _read_kept_messages(user_id, prompt_id, kept, overdue=False):
                                  request_id=newest['request_id'], prompt_id=prompt_id):
         logger.warning(f'kept messages of {user_id}_{prompt_id}: their answer '
                        f'could not be published')
-
-
-def _judge_heard_words_again(data, user_id, prompt_id, request_id, words):
-    """One more verdict, later, on an open-mic final whose judge could not
-    say and that no open question addressed (hartos-91's review of #303): it
-    was recorded heard and answered nothing.  On its own thread, once, the
-    judge is asked again with an ordinary model call's patience
-    (addressee.patient_judge); meant for the agent, the words are read as a
-    kept message (_read_kept_messages), through the door, so they wait for a
-    running turn like any other and the answer comes as the agent's message.
-
-    Its model call is background work on purpose (no request id on its
-    thread): it yields to any person's turn.  One at a time per conversation
-    (review rv_303 m4): each one is a 4B call that also evicts the turn's
-    cached prompt on the one-slot model, so a final heard while another
-    re-judge of the same conversation runs stays heard, logged.  Never
-    raises.  A chat with no agent gets the same one re-judge (review rv_303
-    m8): before #303 its undecided final was answered, so hearing it and
-    never judging it again would lose the person's words."""
-    conversation = f'{user_id}_{prompt_id or ""}'
-    with _REJUDGING_LOCK:
-        if conversation in _REJUDGING:
-            logger.info(f'open-mic turn not judged again: another final of '
-                        f'{conversation} is being judged (request_id={request_id})')
-            return
-        _REJUDGING.add(conversation)
-    kept = _kept_request(data, request_id, words)
-
-    def again():
-        try:
-            from integrations.audio.addressee import decide_open_mic_turn, patient_judge
-            respond, signals, _reason = decide_open_mic_turn(
-                user_id, prompt_id, words, judge=patient_judge, heard_already=True)
-            logger.info(f"open-mic turn judged again "
-                        f"{'addressed' if respond else 'not addressed'} "
-                        f"(request_id={request_id}, signals={signals})")
-            if respond and 'judge=yes' in signals:
-                _read_kept_messages(user_id, prompt_id, [kept])
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f'open-mic turn not judged again '
-                           f'(request_id={request_id}): {e}')
-        finally:
-            with _REJUDGING_LOCK:
-                _REJUDGING.discard(conversation)
-
-    try:
-        threading.Thread(target=again, name=f'judge-again-{request_id}',
-                         daemon=True).start()
-    except Exception as e:  # noqa: BLE001
-        with _REJUDGING_LOCK:
-            _REJUDGING.discard(conversation)
-        logger.warning(f'open-mic turn not judged again (request_id={request_id}): {e}')
-
-
-#: The conversations ('<user>_<agent>') whose heard final is being judged
-#: again right now (_judge_heard_words_again): one at a time each.
-_REJUDGING = set()
-_REJUDGING_LOCK = threading.Lock()
 
 
 @app.teardown_request
@@ -11759,12 +11798,10 @@ def _chat_view():
     # so the turn starts clean.
     thread_local_data.clear_creation_flags()
     thread_local_data.clear_agentic_flags()
-    # The turn's request id, bound before anything below asks a model: the
-    # open-mic judge's call is admitted by the llama scheduler under the
-    # thread's id (core.http_pool._classify_llama_call), and bound ~300
-    # lines lower it went with none, as daemon work: up to 120 s for a slot,
-    # pre-empted by any user turn, then no verdict and the words answered
-    # (review of 4e58dddcb).  One bind per /chat call (#590, below).
+    # The turn's request id, bound before anything below asks a model, so
+    # the llama scheduler classifies its calls by it (core.http_pool.
+    # _classify_llama_call): a person's turn as user work, where an empty
+    # id reads as daemon work.  One bind per /chat call (#590, below).
     thread_local_data.set_request_id(request_id=request_id)
     # Audit trail (owner 2026-11-20, security.audit_trail): records that carry
     # only this request id (captions, model calls, spoken replies) are this
@@ -11776,49 +11813,12 @@ def _chat_view():
     except Exception:
         app.logger.warning('chat: request not bound on the audit trail', exc_info=True)
 
-    # A final the chat page's always-on mic heard unprompted (body open_mic,
-    # Nunba Demopage): the turn's own model judges, once, here, before the
-    # turn is dispatched, answered, spoken or stamped as user activity,
-    # whether the words were meant for the agent (integrations.audio
-    # .addressee; the open ask, the agent's last line and the last turns are
-    # its context, no counts decide).  Not meant for it: the words are still
-    # captured in the chat history as heard by the open mic (record_heard),
-    # and the page gets the agent's feedback (addressed false, a one-line
-    # reason) with no reply and no TTS.  Owner 2026-11-24/25: the mic is on by
-    # default, no wake word; the agent decides and tells the UI; the whole
-    # meeting is captured.
     # One turn at a time per agent conversation, its person first: a message
     # that finds it busy is kept and read with the others in one turn once it
     # is free, never answered "send it again" (_admit_chat_turn, #288, #303).
-    # Before the open-mic judge, which needs the model the running turn holds.
     _admission = _admit_chat_turn(data, user_id, prompt_id, request_id, _prompt)
     if _admission is not None:
         return _admission
-
-    if data.get('open_mic'):
-        from integrations.audio.addressee import decide_open_mic_turn, record_heard
-        _om_respond, _om_signals, _om_reason = decide_open_mic_turn(
-            user_id, prompt_id, _prompt)
-        if not _om_respond:
-            try:
-                record_heard(user_id, _prompt, prompt_id=prompt_id,
-                             request_id=request_id)
-            except Exception as _om_err:  # noqa: BLE001
-                logger.warning(f"open-mic turn not recorded "
-                               f"(request_id={request_id}): {_om_err}")
-            logger.info(f"open-mic turn judged not addressed "
-                        f"(request_id={request_id}, signals={_om_signals})")
-            if 'judge=unknown' in _om_signals:
-                # The judge could not say and nothing asked: heard now, one
-                # more verdict later, never a turn on a guess (hartos-91);
-                # with an agent or without one (review rv_303 m8).
-                _judge_heard_words_again(data, user_id, prompt_id, request_id,
-                                         _prompt)
-            return jsonify({'text': '', 'response': '', 'addressed': False,
-                            'not_addressed': True, 'reason': _om_reason,
-                            'request_id': request_id}), 200
-        logger.info(f"open-mic turn judged addressed "
-                    f"(request_id={request_id}, signals={_om_signals})")
 
     create_agent = data.get('create_agent', None)
     # The caller's value, believed.  OWNER 2026-11-10: "do propr review and
@@ -12107,7 +12107,7 @@ def _chat_view():
 
     # #590 — the rid is bound BEFORE the speculative block, which RETURNS on
     # the should_speculate path; since the review of 4e58dddcb it is bound at
-    # the top of the turn, before the open-mic judge (above).  With the bind
+    # the top of the turn (above).  With the bind
     # below that block, a turn taking the speculative early return left the
     # rid unbound for the whole rest of the request.  Moved, not duplicated:
     # the single bind still runs exactly once per /chat call, and now on
@@ -13996,7 +13996,8 @@ def visual_agent():
         from integrations.social.consent_service import central_lacks
         if central_lacks('screen_capture'):
             return jsonify({'response': 'Not run: central has no screen.', 'vlm_status': 'no_screen'}), 200
-        _owner = os.environ.get('HEVOLVE_OWNER_USER_ID')
+        from integrations.agent_engine.capability_setup import setup_owner
+        _owner = setup_owner()
         _allowed = False
         if _owner:
             try:
@@ -14155,7 +14156,8 @@ def agent_approval():
         # every other surface to drop its copy of the card.  The owner of
         # this desktop owns the camera and the screen, so the row is theirs
         # — never the caller's user_id (#66).
-        _owner_id = os.environ.get('HEVOLVE_OWNER_USER_ID')
+        from integrations.agent_engine.capability_setup import setup_owner
+        _owner_id = setup_owner()
         _recorded = None
         if _owner_id:
             try:
@@ -14393,7 +14395,9 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     Local-first: when the same prompt_id exists in both, the local copy
     is kept (it carries the newer recipe payload + filesystem-side
     metadata) — but it ADOPTS the cloud twin's media fields
-    (``_CLOUD_MEDIA_FIELDS``) when it lacks them, so cloud-hosted idle
+    (``_CLOUD_MEDIA_FIELDS``) when it lacks them and the twin's face is its
+    own (the twin holds a picture of its own, and the local record names no
+    avatar of its own and shows no other picture), so cloud-hosted idle
     filler videos survive localization.  Cloud failures are swallowed so
     a flaky DB never breaks the local-only listing — same best-effort
     contract both /prompts and /prompts/public have always offered.
@@ -14410,6 +14414,20 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
                 _pid = str(item.get('prompt_id', ''))
                 local_twin = by_id.get(_pid)
                 if local_twin is not None:
+                    # Central's face is this agent's only when central's record holds a picture
+                    # of its own and the node's copy does not show another face: never for a
+                    # copy naming its own avatar (its face is that avatar's: get_prompts step 3).
+                    # Central's copy of an agent made on this node holds no picture, only
+                    # central's default face and its idle clip; grafted, every such agent
+                    # showed the same stock face (owner 12-02/12-03 "it shows same image for
+                    # all agents"; 26 rows, 3 Dec).  The node's copy of a central-made agent
+                    # holds no image_url (the sync writer stores none: 0 of 1316 records), so
+                    # the picture is read from central's record (review rv_52f3, F1).
+                    _central_image = item.get('image_url')
+                    if (local_twin.get('teacher_avatar_id')
+                            or not _central_image
+                            or (local_twin.get('image_url') or _central_image) != _central_image):
+                        continue
                     # Graft cloud media onto the winning local record.
                     for _f in _CLOUD_MEDIA_FIELDS:
                         if not local_twin.get(_f) and item.get(_f):
@@ -14427,7 +14445,8 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
 def get_prompts():
     """List prompts for a user.  Local files (filtered by whose agent it is,
     core.prompt_files.agent_account: its adopter, else its creator) merged
-    with the user's cloud-side prompts via _merge_prompts_with_cloud."""
+    with central's list for the user (their agents and every public one) via
+    _merge_prompts_with_cloud; with central unreachable, the local ones alone."""
     req_user_id = request.args.get('user_id', '')
     if not req_user_id:
         return jsonify({'error': 'user_id required'}), 400
@@ -14436,7 +14455,8 @@ def get_prompts():
 
     # 1. Local agent records (core.prompt_files: agents only, never the plans
     # the CREATE path stages beside them for review)
-    from core.prompt_files import agent_account, local_agent_prompts
+    from core.prompt_files import (agent_account, local_agent_prompts,
+                                   record_made_private)
     from integrations.service_tools.avatarforcing_idle import with_idle_face as _with_idle_face
     for pid, data in local_agent_prompts(PROMPTS_DIR):
         try:
@@ -14469,7 +14489,7 @@ def get_prompts():
                     'teacher_avatar_id': data.get('teacher_avatar_id'),
                     # The creator's choice (_stamp_agent_public); a record
                     # that names none is public, as /prompts/public lists it.
-                    'is_public': data.get('is_public') is not False,
+                    'is_public': not record_made_private(data),
                 })
         except Exception as e:
             app.logger.debug(f'/prompts: skipped local agent {pid}: {e}')
@@ -14481,10 +14501,16 @@ def get_prompts():
     # collapses to http://localhost:5000 (this same Flask process), so
     # merging would just hit our own /getprompt_onlyuserid handler and
     # see the same local prompts again — silent no-op.
+    # Every caller's list is hybrid: the node's agents plus everything central lists for the
+    # account (owner 12-02, "always local + central if internet available and only local
+    # agents if without internet"; earlier "when linked hybrid just like desktop").  Central's
+    # leg is getprompt_userid (the account's agents, every other account's public one, their
+    # faces and idle videos), never the own-rows list, which carries neither (review rv_07a6
+    # F2).  With no internet the merge's call fails and the list is the node's agents alone.
     if CENTRAL_DB_URL:
         _merge_prompts_with_cloud(
             prompts,
-            f'{CENTRAL_DB_URL}/getprompt_onlyuserid/?user_id={req_user_id}')
+            f'{CENTRAL_DB_URL}/getprompt_userid/?user_id={req_user_id}')
 
     # 3. A face agent's idle face, made by the live face's own model (owner 27 Nov;
     # avatarforcing_idle): AFTER the cloud merge, so central's fillers are grafted
@@ -14521,6 +14547,35 @@ def get_prompts():
             for _agent in _no_portrait:
                 _answer = _portraits.get(avatar_id_from(_agent.get('teacher_avatar_id'))) or {}
                 _agent['image_url'] = _answer.get('image_url') or ''
+    # A linked phone reads this list over the device link (mobile_adapter: GET mailer
+    # /getprompt_userid/; owner 12-02 "when linked hybrid just like desktop") and loads the
+    # portrait with its image loader through the same link, so a path this node serves is
+    # handed to it as the alias row's cloud URL (aliases.cloud_url_for): it reaches the phone
+    # on the LAN, on the relay and with no internet.  The phone's card reads image_url, its
+    # chat teacher_image_url.  The page's own call keeps its same-origin path and every row.
+    if getattr(g, 'auth_source', None) == 'device':
+        from integrations.mobile_adapter.aliases import cloud_url_for
+        from integrations.social.sync_engine import agents_for_phone
+        # A phone whose signed HELLO said it reads 64-bit ids gets each agent once, under this
+        # node's own id (#346).  Any other phone reads prompt_id as a 32-bit int, and one
+        # desktop id (11-13 digits) fails its whole list: it gets the agents whose id is
+        # central's, a desktop-made agent as the central-numbered copy sync lists (review of
+        # 07a6d6307, F1).  The phone is the one the gate verified (g.device_public_key).
+        prompts = agents_for_phone(prompts, getattr(g, 'device_public_key', None))
+        for _agent in _face_agents:
+            for _field in ('image_url', 'teacher_image_url'):
+                _url = _agent.get(_field) or ''
+                if _url.startswith('/'):
+                    _agent[_field] = cloud_url_for(_url.split('?')[0]) or ''
+            # Its own portrait is the face its chat shows (a merged agent's central
+            # teacher_image_url is the stock face); with none, the chat keeps what it had.
+            if _agent.get('image_url'):
+                _agent['teacher_image_url'] = _agent['image_url']
+    else:
+        # The page reads big ids: each agent once, under this node's own id, not also as the
+        # row central numbered for it (sync_engine.one_card_per_agent, #346).
+        from integrations.social.sync_engine import one_card_per_agent
+        prompts = one_card_per_agent(prompts)
 
     return jsonify(prompts)
 
@@ -14533,12 +14588,12 @@ def get_public_prompts():
 
     # 1. ALL local agent records, no user filter (core.prompt_files: agents
     # only, never the plans the CREATE path stages beside them for review)
-    from core.prompt_files import local_agent_prompts
+    from core.prompt_files import local_agent_prompts, record_made_private
     for pid, data in local_agent_prompts(PROMPTS_DIR):
         try:
             # One its creator made private is not listed (_stamp_agent_public);
             # a record that names no choice is public, as before.
-            if data.get('is_public') is False:
+            if record_made_private(data):
                 continue
             prompts.append({
                 'prompt_id': pid,
@@ -14566,7 +14621,9 @@ def get_public_prompts():
         _merge_prompts_with_cloud(
             prompts, f'{CENTRAL_DB_URL}/getprompt_all/')
 
-    return jsonify(prompts)
+    # Each agent once: an agent made here is not listed again as its central row (#346).
+    from integrations.social.sync_engine import one_card_per_agent
+    return jsonify(one_card_per_agent(prompts))
 
 
 @app.route('/api/admin/agent-data/<int:prompt_id>/info', methods=['GET'])
@@ -14730,6 +14787,17 @@ def _stored_owner(envelope):
     not public, and only an account whose id is that same blank string
     could push or read it."""
     return str((envelope or {}).get('owner') or '')
+
+
+def _bundle_agent_record(files, pid_str):
+    """The agent record a stored bundle carries (its ``<id>.json`` file,
+    parsed), or None when it carries none or one that is not JSON: what its
+    creator chose, read where the bundle is served (download_recipe_bundle)."""
+    content = files.get(f'{pid_str}.json') if isinstance(files, dict) else None
+    try:
+        return json.loads(content) if isinstance(content, str) else None
+    except ValueError:
+        return None
 
 
 _UNPROVEN_CENTRAL_REASON = (
@@ -15029,7 +15097,12 @@ def download_recipe_bundle(prompt_id):
     is needed (_sync_account; 401 without one), and the bundle's owner is
     the public/private line (owner, 2026-11-21: "treat them no owners as
     public agent; we have public or private demarcation"):
-      - a bundle stored with an owner is private: only that account reads it;
+      - a bundle stored with an owner is private: only that account reads it,
+        unless its own agent record says its creator ticked it public
+        (core.prompt_files.record_made_public; owner 2026-12-04: "created
+        locally + public selected then just sync to central ... public agents
+        gets synced to local users").  Then every signed-in account reads it,
+        under the same push checks as a bundle with no owner (below);
       - a bundle with no owner (kept before bundles had owners) is a public
         agent: every signed-in account reads it, as every caller could
         before owners.  fcaee0425 had locked those to everyone (404).
@@ -15044,8 +15117,9 @@ def download_recipe_bundle(prompt_id):
     (upload_recipe_bundle).
 
     Returns 404 when no blob has been uploaded yet, when the bundle is
-    another account's (a private agent is not revealed to someone it is not
-    theirs), and when a public one fails the checks above: the same body as
+    another account's and not ticked public (a private agent is not revealed
+    to someone it is not theirs), and when a public one fails the checks
+    above: the same body as
     no bundle in each case.
 
     Defense (post-shipment hardening, mirrors upload_recipe_bundle's
@@ -15068,6 +15142,7 @@ def download_recipe_bundle(prompt_id):
         return jsonify({
             'error': 'unsafe prompt_id - must be basename-safe',
         }), 400
+    from core.prompt_files import record_made_public
     from integrations.social.node_topology import central_standing
     standing = central_standing()
     if standing == 'unproven':
@@ -15100,12 +15175,15 @@ def download_recipe_bundle(prompt_id):
         if not isinstance(envelope, dict):
             return jsonify({'error': 'not_found'}), 404
         stored_owner = _stored_owner(envelope)
-        if stored_owner and stored_owner != owner:
-            return jsonify({'error': 'not_found'}), 404
-        if not stored_owner:
+        if stored_owner != owner:
+            files = envelope.get('files')
+            # Another account's agent is private unless its creator ticked
+            # it public (owner 12-04).
+            if stored_owner and not record_made_public(
+                    _bundle_agent_record(files, pid_str)):
+                return jsonify({'error': 'not_found'}), 404
             # A public agent: served only as a push would take it today
             # (upload_recipe_bundle's file checks, the same helpers).
-            files = envelope.get('files')
             if not (isinstance(files, dict) and files and all(
                     isinstance(fname, str) and _safe_filename(fname)
                     and belongs_to_prompt(fname, pid_str)
@@ -15285,16 +15363,13 @@ def health_readiness():
     except Exception as e:
         checks['vision_frame_store'] = f'fail: {e}'
 
-    # Check 6: Diarization sidecar (optional — reports nothing if disabled)
+    # Check 6: who spoke when.  The speaker-turns worker says it (C3): where
+    # it runs, or that it is not running.  Until 12-02 this line read the
+    # pyannote sidecar, which no desktop install ran (no whisperx); that
+    # sidecar is deleted (rv_c3 F1).
     try:
-        diar = get_diarization_service()
-        if diar is None:
-            checks['diarization'] = 'unavailable'
-        else:
-            # A sidecar start() left off (no token, a vault that cannot be
-            # read) is not starting: its own reason is printed.
-            checks['diarization'] = ('ready' if diar.is_ready() else
-                                     (diar.get_status().get('reason') or 'starting'))
+        from integrations.audio import speaker_turns
+        checks['diarization'] = speaker_turns.readiness()
     except Exception as e:
         checks['diarization'] = f'fail: {e}'
 
@@ -15803,11 +15878,18 @@ def voice_transcribe():
     UNC path made it dial out (review of Nunba b07e025f, 2026-10-03).  Same
     rule as /api/voice/speak's voice/output_path (#67).  In-process callers
     use whisper_transcribe(path) directly.
+
+    This route is only the door (owner 2026-12-05: a phone's speech and the
+    desktop mic's meet at ONE place where every enhancement lives).  It reads
+    the upload and who sent it; the clip itself is heard by the desktop mic's
+    own speech loop (whisper_tool.transcribe_clip), the same final with the
+    same layers: the person's languages, their voice, the sounds a speech
+    agent wants, the learner, the hearing record.
     """
     if not (request.content_type and 'multipart' in request.content_type):
         return jsonify({'error': "upload the audio as multipart field 'audio'"}), 400
     try:
-        from integrations.service_tools.whisper_tool import whisper_transcribe
+        from integrations.service_tools.whisper_tool import transcribe_clip
         import tempfile
         import json as _json
 
@@ -15815,48 +15897,56 @@ def voice_transcribe():
         if not audio_file:
             return jsonify({'error': 'No audio file provided'}), 400
         language = request.form.get('language') or None
+        # Who sent it, read before the clip is heard: the speech loop hears
+        # it as that person's own mic (owner 2026-12-05: the child speaks on
+        # the phone, in Tamil and English; the therapist on the desktop).
+        # A token the user lookup reads (a local sign-in, an api token, Kong
+        # on central) names the person.
+        _person = None
+        _auth = request.headers.get('Authorization', '')
+        if _auth.startswith('Bearer '):
+            _db = None
+            try:
+                from integrations.social.auth import _get_user_from_token
+                _user, _db = _get_user_from_token(_auth[7:].strip())
+                if _user is not None:
+                    _person = str(_user.id)
+            except Exception:
+                app.logger.warning('voice transcribe: the caller was not read',
+                                   exc_info=True)
+            finally:
+                # The lookup hands back an open session (require_auth keeps
+                # it as g.db); this route keeps none.
+                if _db is not None:
+                    _db.close()
+        # A phone the owner allowed signs with its own device key
+        # (DesktopTranscriber), whatever carries its call to this desktop,
+        # and no user lookup reads that key; Nunba runs this route
+        # in-process, so the gate's verdict never reaches it: the account the
+        # owner allowed the phone as (auth.allowed_device_account, the gate's
+        # own check) is whose clip it is.  Its voice and sounds are
+        # heard for that account like any own mic's: owner 2026-12-05 ~22:50
+        # IST, "why did we bypass the phone's path", which answers the hold
+        # review rv_hear2 F1 left to the owner.
+        _decode_for = _person
+        if _decode_for is None and _auth.startswith('Bearer '):
+            try:
+                from integrations.social.auth import allowed_device_account
+                _decode_for = allowed_device_account(_auth[7:].strip())
+            except Exception:
+                app.logger.warning('voice transcribe: the phone was not read',
+                                   exc_info=True)
         # Save to temp file
         suffix = os.path.splitext(audio_file.filename or '')[1] or '.wav'
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             audio_file.save(tmp)
             tmp_path = tmp.name
         try:
-            result = _json.loads(whisper_transcribe(tmp_path, language))
-            # Which voice said it, for the signed-in person's next turn (owner
-            # 2026-11-19: tell the child's voice from the others in the room).
-            # The phone sends its Bearer token here (DesktopTranscriber); with
-            # no signed-in person nothing is heard.  A hint only.
-            # A clip Whisper wrote no words for is still heard while the
-            # person's agent works on speech (phonetic_tool.phones_wanted, the
-            # same check the desktop stream reads): its sounds reach the
-            # window on a line with no words (design asr_nothing_missed v3, B3).
-            _speaker = None
-            _spoken = isinstance(result, dict) and bool(str(result.get('text') or '').strip())
-            if isinstance(result, dict) and (_spoken or not result.get('error')):
-                _auth = request.headers.get('Authorization', '')
-                if _auth.startswith('Bearer '):
-                    _db = None
-                    try:
-                        from integrations.social.auth import _get_user_from_token
-                        _user, _db = _get_user_from_token(_auth[7:].strip())
-                        if _user is not None and not _spoken:
-                            from integrations.service_tools.phonetic_tool import phones_wanted
-                            if not phones_wanted(str(_user.id)):
-                                _user = None
-                        if _user is not None:
-                            from core.resonance_identifier import ResonanceIdentifier
-                            _speaker = ResonanceIdentifier().hear_voice(
-                                str(_user.id), tmp_path, result.get('text') or '')
-                    except Exception:
-                        app.logger.warning('voice transcribe: speaker not told apart',
-                                           exc_info=True)
-                    finally:
-                        # The lookup hands back an open session (require_auth
-                        # keeps it as g.db); this route keeps none.
-                        if _db is not None:
-                            _db.close()
-            if isinstance(result, dict) and _speaker:
-                result['speaker'] = _speaker
+            # The device names itself in the upload ('source', DesktopTranscriber):
+            # the hearing record says which mic the clip came from (#336).
+            result = _json.loads(transcribe_clip(
+                tmp_path, language, person=_decode_for,
+                mic=request.form.get('source') or None))
             if (isinstance(result, dict) and result.get('error')
                     and not str(result.get('text') or '').strip()):
                 # The speech worker crashed, timed out or is held back: a

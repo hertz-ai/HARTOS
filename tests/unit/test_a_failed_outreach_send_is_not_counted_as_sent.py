@@ -605,21 +605,21 @@ def test_a_long_bounce_list_is_bounded_and_the_trimmed_view_keeps_the_ab_stats(
     or 8,000 chars (n_ctx 4096 on the installed build) then dropped the A/B
     stats, which sat before the list.  Now the counts cover all of them,
     the list holds the newest UNDELIVERED_LIST_LIMIT, and ab_test is last."""
-    from core.llm_outbound_logger import _truncate_msg_content
+    from core.llm_outbound_logger import ContextFit
     _twenty_bounced(store, channels)
 
     out = _journey_tools(store, monkeypatch)['view_journey_pipeline']()
 
     assert len(out) > 4000, len(out)                    # the 4,000 cut happens
     for budget in (4000, 8000):
-        cut, _ = _truncate_msg_content({'role': 'tool', 'content': out},
+        cut, _ = ContextFit.truncate_msg_content({'role': 'tool', 'content': out},
                                        budget, '...', lambda c: c)
         assert '"ab_test"' in cut['content'], (budget, len(out))
         # Review of 82a1248ee: the counts sat before the list, where the
         # cut removed them, so the agent could not tell 20 had bounced.
         assert '"given_up": 20' in cut['content'], (budget, len(out))
     status = _tools(store, monkeypatch)['get_pipeline_status']()
-    cut, _ = _truncate_msg_content({'role': 'tool', 'content': status},
+    cut, _ = ContextFit.truncate_msg_content({'role': 'tool', 'content': status},
                                    4000, '...', lambda c: c)
     assert '"given_up": 20' in cut['content'], len(status)
     listed = _summary(out)
@@ -636,13 +636,15 @@ def test_a_long_bounce_list_is_bounded_and_the_trimmed_view_keeps_the_ab_stats(
 def test_the_seats_token_cut_keeps_the_bounce_counts(channels, store, no_mailer, no_wait,
                                                      monkeypatch, tool):
     """Review of fe99feac3: the create and reuse seats register these tools
-    behind hartos.helper.token_limiter, which keeps only the head of a tool
-    message, and that cut comes before the wire trim.  Counts moved to the
-    tail survived the wire trim and were cut there: the agent could not
-    tell that 20 had bounced."""
+    behind the seats' token limiter (ContextFit.seat_window; built here with
+    no model list, the window a turn with a hosted model keeps), which keeps
+    only the head of a tool message, and
+    that cut comes before the wire trim.  Counts moved to the tail survived
+    the wire trim and were cut there: the agent could not tell that 20 had
+    bounced."""
     from core.constants import (AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                 AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-    from hartos.helper import token_limiter
+    from core.llm_outbound_logger import ContextFit
     _twenty_bounced(store, channels)
     tools = dict(_tools(store, monkeypatch), **_journey_tools(store, monkeypatch))
     out = tools[tool]()
@@ -655,9 +657,9 @@ def test_the_seats_token_cut_keeps_the_bounce_counts(channels, store, no_mailer,
         {'role': 'tool', 'name': 'Assistant', 'tool_call_id': 'call_1',
          'content': out},
     ]
-    limiter = token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
-                            max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-                            min_tokens=0)
+    limiter = ContextFit.seat_window(
+        max_messages=1, max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+        max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE, min_tokens=0)[1]
 
     kept = [m for m in limiter.apply_transform(turn) if m.get('role') == 'tool']
 

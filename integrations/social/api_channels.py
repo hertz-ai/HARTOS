@@ -743,7 +743,8 @@ def _connect_from_form(channel_type: str, data: dict):
     submit and by /bindings for one account of a channel that holds several
     and for a channel its several values start (create_binding)."""
     import json as _json
-    from integrations.channels.agent_tools import build_channel_tool_closures
+    from integrations.channels.agent_tools import (
+        build_channel_tool_closures, register_channel_says)
     config = {k: v for k, v in data.items()
               if k != 'channel_type' and isinstance(v, (str, bool, int, float))}
     tools = build_channel_tool_closures({'user_id': g.user_id, 'prompt_id': None}) or []
@@ -754,7 +755,8 @@ def _connect_from_form(channel_type: str, data: dict):
         logger.warning("channel_connect_submit: register_channel unavailable")
         return jsonify({'success': False,
                         'error': 'Channel registration is not available on this node.'}), 503
-    result = register_fn(channel_type, _json.dumps(config))
+    result = register_channel_says(register_fn, channel_type,
+                                   _json.dumps(config))
     ok = isinstance(result, str) and 'registered and enabled' in result
     if not ok:
         logger.warning("channel_connect_submit: %s not connected: %s",

@@ -51,7 +51,7 @@ IMAGE_STEP = 'text_2_image: make a picture of a bag of rice for the catalog'
 
 def _image_refusal():
     # The live text, built the way both image tools build it.
-    return image_not_made('text_2_image', 'ReadTimeout')
+    return str(image_not_made('text_2_image', 'ReadTimeout'))
 
 
 def _judge_view(body, tool='text_2_image'):
@@ -91,7 +91,7 @@ def test_the_judge_reads_an_image_refusal_as_a_finished_step():
 
 def test_the_judge_reads_a_txt2img_refusal_the_same_way():
     from core.tool_refusal import finish_without_marker
-    view = _judge_view(image_not_made('txt2img', 'HTTP 504'), tool='txt2img')
+    view = _judge_view(str(image_not_made('txt2img', 'HTTP 504')), tool='txt2img')
     assert finish_without_marker('txt2img') in view, view
 
 
@@ -217,8 +217,11 @@ def _upload_tool(monkeypatch, turn_id):
                memory_graph=None, simplemem_store=None,
                helper_fun=mock.Mock(), send_message_to_user1=mock.Mock(),
                retrieve_json=lambda v: v)
-    return {n: f for n, _, f in
+    from tests.unit.tool_reply import reply_of
+    tool = {n: f for n, _, f in
             agent_tools.build_core_tool_closures(ctx)}['get_user_uploaded_file']
+    # Read as the model reads it: the refusal it raises is its text (d2).
+    return lambda *a, **k: reply_of(tool, *a, **k)
 
 
 def test_a_goal_turn_with_nothing_uploaded_may_finish_without_a_file(monkeypatch):
@@ -250,7 +253,7 @@ def test_a_goal_turn_still_gets_a_file_it_was_sent(monkeypatch):
 def _quoted_in_a_video_error():
     """A Generate_video HTTP 500 whose body quotes txt2img's refusal."""
     return ('Error: Generate_video failed: HTTP 500 from the video service: '
-            + image_not_made('txt2img', 'ReadTimeout'))
+            + str(image_not_made('txt2img', 'ReadTimeout')))
 
 
 def test_a_refusal_quoted_in_another_tools_error_gets_no_note():
@@ -283,7 +286,7 @@ def test_a_page_that_quotes_the_sentence_gets_no_note():
 
 def test_another_tools_refusal_handed_back_whole_is_not_this_tools():
     """Generate_video answering txt2img's refusal verbatim made no video."""
-    body = image_not_made('txt2img', 'ReadTimeout')
+    body = str(image_not_made('txt2img', 'ReadTimeout'))
     assert refusal_lets_step_finish(body, 'txt2img')
     assert not refusal_lets_step_finish(body, 'Generate_video')
     assert not tool_reply_is_step_work(body, 'Generate_video')

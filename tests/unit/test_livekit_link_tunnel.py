@@ -46,7 +46,8 @@ class SignalPort:
     upgrade with 101, after which it echoes what it reads (the WebSocket),
     anything else with REFUSAL, keeping the connection for the next request.
     It records every connection, every byte it read before an upgrade, every
-    request line it was sent, and every connection's end.  A refusal's head
+    request line it was sent, and every connection's end (a read of nothing,
+    or a write the other end no longer takes).  A refusal's head
     and body go out as two writes, as a slow answer would arrive, and an
     upgrade answer in ``answer_piece``-byte writes when that is set; clearing
     ``answering`` holds every answer until it is set again, and clearing
@@ -92,7 +93,8 @@ class SignalPort:
                 self.ended.put(conn)
                 return
             if upgraded:
-                conn.sendall(data)
+                if not self._write(conn, data):
+                    return
                 continue
             self.read.put(data)
             buf += data
@@ -105,16 +107,32 @@ class SignalPort:
                     answer = self.upgrade_answer
                     step = self.answer_piece or len(answer)
                     for at in range(0, len(answer), step):
-                        conn.sendall(answer[at:at + step])
+                        if not self._write(conn, answer[at:at + step]):
+                            return
                         if step < len(answer):
                             time.sleep(0.02)
                 else:
-                    conn.sendall(REFUSAL_HEAD)
+                    if not self._write(conn, REFUSAL_HEAD):
+                        return
                     time.sleep(0.1)
-                    conn.sendall(REFUSAL[len(REFUSAL_HEAD):])
+                    if not self._write(conn, REFUSAL[len(REFUSAL_HEAD):]):
+                        return
             if upgraded and buf:
-                conn.sendall(buf)
+                if not self._write(conn, buf):
+                    return
                 buf = b''
+
+    def _write(self, conn, data):
+        """Send ``data``; False, with the connection's end recorded, once the
+        other end has gone.  On Linux a write to a connection the tunnel has
+        closed raises (ConnectionResetError at the echo, CI run
+        47514582920), and the thread died before it recorded the end."""
+        try:
+            conn.sendall(data)
+            return True
+        except OSError:
+            self.ended.put(conn)
+            return False
 
     def request_lines(self):
         lines = []

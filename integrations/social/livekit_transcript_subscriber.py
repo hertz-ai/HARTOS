@@ -32,6 +32,7 @@ import logging
 import threading
 from typing import Any, Callable, Dict, Optional
 
+from core.failure_log_pace import failure_cleared, log_repeated_failure
 from integrations.social._livekit_room import (
     _LiveKitRoomThread,
     HAS_LIVEKIT_RTC,
@@ -80,6 +81,9 @@ class LiveKitTranscriptSubscriber(_LiveKitRoomThread):
                  ws_connect: Optional[Callable[..., Any]] = None,
                  stt_port_provider: Optional[Callable[[], Optional[int]]] = None):
         super().__init__(call_id, livekit_url, token, room_factory)
+        # This call's entry in the paced failure log of the peer-video
+        # hand-off (_forward_peer_video).
+        self._video_failure_key = ('livekit_peer_video', self.call_id)
         self._ws_connect = ws_connect
         self._stt_port_provider = stt_port_provider
         # Per-participant WS clients keyed by participant identity.
@@ -104,6 +108,9 @@ class LiveKitTranscriptSubscriber(_LiveKitRoomThread):
                 ex.shutdown(wait=False)
             except Exception:
                 pass
+        # Call ids never repeat, so an ended call's failure entry would be
+        # kept for the process's life.
+        failure_cleared(self._video_failure_key)
 
     # ── Producer C bridge per participant ───────────────────────
 
@@ -384,7 +391,12 @@ class LiveKitTranscriptSubscriber(_LiveKitRoomThread):
         """Consent-gated, non-blocking hand-off of one peer video frame to the
         world model. Skips silently unless the peer has cloud-data consent
         (default OFF). The blocking bridge HTTP POST runs on a dedicated
-        1-worker executor so the asyncio loop is never blocked."""
+        1-worker executor so the asyncio loop is never blocked.
+
+        A hand-off that fails is logged at the one pace, per call
+        (core.failure_log_pace.log_repeated_failure): the first in full,
+        then a count.  After stop() a failure is the frame that met the
+        call's end, and is not logged."""
         try:
             from integrations.agent_engine.world_model_bridge import (
                 get_world_model_bridge)
@@ -400,25 +412,28 @@ class LiveKitTranscriptSubscriber(_LiveKitRoomThread):
             self._video_executor_submit(
                 bridge.submit_sensor_frame, participant_identity, jpeg,
                 'peer_user', 0.0)
+            failure_cleared(self._video_failure_key)
         except Exception as e:
-            logger.debug(
-                'livekit_transcript_subscriber: peer video forward '
-                'skipped (%s): %s', participant_identity, e)
+            if self._stop_evt.is_set():
+                return   # the frame that met the call's end
+            log_repeated_failure(
+                logger, self._video_failure_key, e,
+                f"Peer video hand-off of call {self.call_id} failed",
+                "the frame does not reach the world model")
 
     def _video_executor_submit(self, fn, *args) -> None:
         """Submit a blocking call on a lazily-built 1-worker executor (mirrors
         vision_service._flush_executor_submit) so peer-video forwarding never
-        blocks the realtime asyncio loop."""
+        blocks the realtime asyncio loop.  A failed submit (no thread can be
+        started, or the executor is already shut down at the call's end)
+        raises to its one caller, _forward_peer_video, which logs it."""
         ex = getattr(self, '_video_executor', None)
         if ex is None:
             from concurrent.futures import ThreadPoolExecutor
             ex = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix='lk-video-fwd')
             self._video_executor = ex
-        try:
-            ex.submit(fn, *args)
-        except Exception:
-            pass
+        ex.submit(fn, *args)
 
 
 __all__ = ['LiveKitTranscriptSubscriber', 'HAS_LIVEKIT_RTC',

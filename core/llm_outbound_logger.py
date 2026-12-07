@@ -476,10 +476,18 @@ def with_llm_context(source_name: str, request_id_arg: str = 'request_id'):
             # _elision_scope): the same contextvar hop as the request id.
             _uid_token = _user_id_var.set(uid) if uid else None
             # The lane needs no hop of its own: current_lane() reads the
-            # registry by the request id this context binds.
+            # registry by the request id this context binds.  The token
+            # counts the turn takes go with it too (counted_once): the
+            # seats and the wire count the turn's history on every call,
+            # and each text is encoded once per turn.  Bound to the turn,
+            # not kept by its id: a goal's turns all carry daemon_<goal id>
+            # (core.chat_client.daemon_request_id), as capture_finish_reasons
+            # notes for its own list.
+            from core.token_utils import counted_once
             try:
                 with source_context(source_name), request_id_context(rid):
-                    return fn(*args, **kwargs)
+                    with counted_once():
+                        return fn(*args, **kwargs)
             finally:
                 if _uid_token is not None:
                     _user_id_var.reset(_uid_token)
@@ -1290,7 +1298,7 @@ def _server_prompt_tokens(body: dict):
 
     Not memoised, for the reason _live_ctx_geometry is not: the answer
     belongs to this body and this server.  Two loopback POSTs, asked only
-    for a body the wire is about to cut (see _trim_to_budget).
+    for a body the wire is about to cut (see ContextFit.trim_to_budget).
 
     A server that did not answer is left alone for ten times as long as the
     failed ask took (review of de6bd1030: a hung server added up to 6 s to
@@ -1600,6 +1608,21 @@ def hosted_models(config_list):
     return models
 
 
+def _wire_fits(config_list) -> bool:
+    """True when EVERY entry of ``config_list`` calls the node's own
+    llama-server (:func:`endpoint_is_local_target`), so the wire fits every
+    request of the turn to the served window and is the one dropper (D6
+    round 2, ContextFit.seat_window).  False for any hosted entry --
+    [expert, local] included: autogen sends the hosted entry first and the
+    wire never trims it -- and for anything that is not a non-empty list.
+    :func:`hosted_models` asks "is ANY entry local" (the window governs);
+    this asks "is EVERY entry local" (nothing else sees the body)."""
+    if not isinstance(config_list, list) or not config_list:
+        return False
+    return all(isinstance(e, dict) and endpoint_is_local_target(e.get('base_url'))
+               for e in config_list)
+
+
 def turn_message_room(config_list):
     """Tokens one message of a turn on ``config_list`` may hold whole, or
     None when the turn's model is hosted (:func:`hosted_models`).
@@ -1609,7 +1632,8 @@ def turn_message_room(config_list):
     the constant backstop): what the wire always leaves the messages beside
     any schema the selection path keeps.  A message this size is one the
     trim's floor can carry, so it is what the seats' token limiter may keep
-    of one message (hartos.helper.token_limiter's turn-window mode) and what
+    of one message (ContextFit.seat_window's turn window, on a turn with a
+    hosted entry) and what
     a goal prompt is fitted to (goal_manager.GoalManager.build_prompt).
     12,288 -> 3,072, 8,192 -> 2,048, 4,096 -> 1,024.
 
@@ -1650,7 +1674,7 @@ def request_message_room(config_list, system_text, tools=None, max_tokens=None,
     that model is hosted (:func:`hosted_models`, whose calls are never
     trimmed here).
 
-    The wire trim's own budget for such a request (:func:`_trim_to_budget`:
+    The wire trim's own budget for such a request (:func:`ContextFit.trim_to_budget`:
     :func:`_message_budget` of the live slot, the request's max_tokens or
     the output budget it would be given, the margin and the tool schema's
     tokens) less what the system message costs, never below 0.  So a
@@ -1709,229 +1733,6 @@ def _schema_tokens(body: dict, model=None) -> int:
     return total
 
 
-def _compact_tool_schema(body: dict, model=None) -> tuple:
-    """Strip serialisation boilerplate from ``tools`` — same tools, fewer tokens.
-
-    Returns ``(body_or_new_body, tokens_saved)``; ``(body, 0)`` when there is
-    nothing to gain, so the caller's identity check still detects "unchanged".
-
-    WHY.  Measured 2026-09-11 on the 70-tool wire body that killed agent
-    18163818525 (llm_outbound.jsonl 22:34:31, source autogen.reuse): the schema
-    was 8,482 tokens against an n_ctx of 8,192, so the request could not fit
-    even with ZERO message content.  Anatomy of those tokens:
-
-        parameters    5090 (60.0%)   descriptions  1519 (17.9%)
-        JSON overhead 1623 (19.1%)   names          250 ( 2.9%)
-
-    The fat is not the prose.  It is what pydantic emits for every
-    ``Optional[X] = None`` argument::
-
-        "repo": {"anyOf": [{"type": "string"}, {"type": "null"}],
-                 "default": null, "description": "repo"}
-
-    Three redundancies in one property, removed here:
-
-      * ``anyOf: [{type: X}, {type: null}]`` -> ``{type: X}``.  Optionality is
-        ALREADY carried by the property's absence from ``required``; the null
-        branch also widens llama.cpp's GBNF grammar for no gain.  Applied ONLY
-        to non-required properties — where the argument IS required the caller
-        must pass something and null may be that something, so collapsing
-        there would narrow the contract rather than normalise its spelling.
-      * ``"default": null`` -> dropped.  Redundant with not-required, and
-        llama-server does not act on defaults.  A NON-null default is kept:
-        recall_memory's ``mode: 'hybrid'`` is the only thing telling the model
-        what happens if it omits the argument.
-      * ``"description": "repo"`` -> dropped.  A description equal to its own
-        key is zero information; these are an artefact of #542's signature
-        synthesis, which fills the description from the parameter name when the
-        source function carried no per-argument docstring.  A real description
-        is never touched — #787 measured 53% of tool calls emitted with empty
-        arguments, and per-argument prose is what fixes that.
-
-    Measured recovery on that exact block: -427 / -185 / -237 = **-842 tok**
-    (8482 -> 7640) with tools 70 -> 70, properties 131 -> 131 and required
-    args 62 -> 62.  Lossless by construction: only the SPELLING of the schema
-    changes, never which tools exist, which arguments they take, or which are
-    mandatory.
-
-    HONEST SCOPE.  842 tokens does not by itself make that body fit
-    (7640 + 1868 messages = 9508 > 8192).  This is the lossless half; bounding
-    the tool COUNT is a separate concern.  Do not read this function as
-    "the oversized body now fits".
-
-    WHY HERE.  The schema is generated by autogen/pydantic from Python
-    signatures inside third-party code, so there is no producer-side seam.  The
-    wire is where every framework's body converges and where ``_schema_tokens``
-    already charges the schema, so compaction and budget arithmetic are the
-    same number by construction and cannot drift apart.
-    """
-    block = body.get('tools')
-    if not isinstance(block, list) or not block:
-        return body, 0
-    from core.token_utils import count_tokens_for_text
-
-    def _tok(obj):
-        try:
-            return count_tokens_for_text(json.dumps(obj, ensure_ascii=False),
-                                         model)
-        except (TypeError, ValueError):
-            return 0
-
-    before = _tok(block)
-    if not before:
-        return body, 0
-    try:
-        new_block = _copy.deepcopy(block)
-    except Exception:
-        # Never fail an LLM call for a token optimisation.
-        return body, 0
-
-    changed = False
-    for entry in new_block:
-        if not isinstance(entry, dict):
-            continue
-        fn = entry.get('function')
-        if not isinstance(fn, dict):
-            continue
-        params = fn.get('parameters')
-        if not isinstance(params, dict):
-            continue
-        props = params.get('properties')
-        if not isinstance(props, dict):
-            continue
-        req = params.get('required')
-        required = set(req) if isinstance(req, list) else set()
-        for pname, spec in props.items():
-            if not isinstance(spec, dict):
-                continue
-            if pname not in required:
-                branches = spec.get('anyOf')
-                if isinstance(branches, list):
-                    non_null = [b for b in branches
-                                if isinstance(b, dict) and b.get('type') != 'null']
-                    has_null = any(isinstance(b, dict) and b.get('type') == 'null'
-                                   for b in branches)
-                    if has_null and len(non_null) == 1:
-                        spec.pop('anyOf', None)
-                        spec.update(non_null[0])
-                        changed = True
-                if 'default' in spec and spec.get('default') is None:
-                    spec.pop('default', None)
-                    changed = True
-            desc = spec.get('description')
-            if (isinstance(desc, str)
-                    and desc.strip().strip('.').lower().replace(' ', '_')
-                    == str(pname).lower()):
-                spec.pop('description', None)
-                changed = True
-
-    if not changed:
-        return body, 0
-    saved = before - _tok(new_block)
-    if saved <= 0:
-        return body, 0
-    new_body = dict(body)
-    new_body['tools'] = new_block
-    return new_body, saved
-
-
-def _truncate_msg_content(msg: dict, target_chars: int, marker: str,
-                          content_to_text) -> tuple:
-    """Cut the MIDDLE of one message's content: keep its head and its tail,
-    ``target_chars`` together, with ``marker`` where the middle was.
-
-    Never the head.  Live 2026-09-27 (installed build, REUSE probe
-    liveprobe_reuse_1): a dispatch turn reads "Perform this action -> Action
-    #1:... <the user's words> follow these steps: [...]", and the head cut
-    this used to make removed the marker and the words and kept the steps
-    (6 of 77 calls); the reply was off-topic.  A tool result's head is where
-    its status and failure text sit, and a system message's head is the
-    persona, so every kind of message keeps both ends.  The head gets the
-    larger half -- and never less than :func:`must_keep_head`: a REUSE
-    dispatch turn keeps its marker and the user's words whole, and only the
-    steps after ``ACTION_STEPS_SEPARATOR`` are elided (review of 111c458b0,
-    probed: a fixed half/half split cut the words to 250 chars).
-
-    Returns ``(new_msg, n_cut_chars)`` — ``(msg, 0)`` when it already fits.
-    Multimodal-aware: the text parts are replaced by ONE part holding the cut
-    text (they were joined to measure it; keeping the later ones as well
-    would send their text twice), image parts are kept.
-    The ONE truncation implementation; ``_trim_to_budget`` calls it for both
-    of its cuts: the pass over the messages the drop could not remove, and
-    the system-message last resort.
-    """
-    text = content_to_text(msg.get('content'))
-    if len(text) <= target_chars:
-        return msg, 0
-    new_msg = dict(msg)
-    target_chars = max(0, target_chars)
-    tail_chars = target_chars // 2
-    head_chars = target_chars - tail_chars
-    keep = must_keep_head(text, msg.get('role'))
-    lead = report_lead(text, msg.get('role')) if keep else 0
-    if lead:
-        # "<verdict>\n\n<order>": the order's marker and the user's words
-        # stay whole, the verdict ahead of them is cut like any other text.
-        if callable(marker):
-            marker = marker(text)
-        new_text = _report_led_cut(text, lead, keep, target_chars, marker)
-        if len(new_text) >= len(text):
-            return msg, 0
-        return (_msg_with_text(msg, new_text),
-                len(text) - len(new_text) + len(marker))
-    if keep > head_chars:
-        # The words stay whole even past target_chars: a request over its
-        # budget is reported by the caller; a request without the user's
-        # words is off-topic (liveprobe_reuse_1).
-        head_chars = keep
-        tail_chars = max(0, target_chars - head_chars)
-    elif keep and reports_in(text[keep:]):
-        # A turn that carries a finished action's report (reports_in): the
-        # head keeps the marker and the words and no more, and the rest of
-        # the room goes to the turn's end, where the reports and the newest
-        # order are.  What follows the head is the oldest text in the turn,
-        # the first action's steps: with half the room it was kept while
-        # the report after it was cut (live 2026-11-29 01:59, request
-        # 1795897741 row 9).  "Oldest shd be trimmed not latest appended"
-        # (owner, 2026-10-28).  The seats' limiter already cuts a dispatch
-        # turn this way (hartos.helper _truncate_tokens).
-        tail_chars += head_chars - keep
-        head_chars = keep
-    if head_chars + tail_chars >= len(text):
-        return msg, 0  # nothing left to elide without cutting the head
-    if callable(marker):
-        marker = marker(text)  # a pointer to this text (see elided_pointer)
-    # A dispatch turn is cut by the limiter's cut too, which also keeps the
-    # newest order a merged turn carries (keep_head_cut).
-    new_text = (keep_head_cut(text, head_chars, tail_chars, marker) if keep
-                else _middle_cut(text, head_chars, tail_chars, marker))
-    return _msg_with_text(msg, new_text), len(text) - len(new_text) + len(marker)
-
-
-def _msg_with_text(msg: dict, new_text: str) -> dict:
-    """``msg`` with its text replaced by ``new_text``.  Multimodal-aware:
-    the text parts become ONE part holding the new text (they were joined
-    to measure it; keeping the later ones too would send their text twice),
-    image parts are kept."""
-    new_msg = dict(msg)
-    if isinstance(new_msg.get('content'), list):
-        new_parts = []
-        replaced = False
-        for p in new_msg['content']:
-            if isinstance(p, dict) and p.get('type') == 'text':
-                if not replaced:
-                    new_parts.append({**p, 'text': new_text})
-                    replaced = True
-            else:
-                new_parts.append(p)
-        if not replaced:
-            new_parts.insert(0, {'type': 'text', 'text': new_text})
-        new_msg['content'] = new_parts
-    else:
-        new_msg['content'] = new_text
-    return new_msg
-
-
 # ─── Pointers to what the trim elides ───────────────────────────────────
 # Owner direction (2026-09-27): "tool results shd be saved with pointers and
 # whatever is trimmed needs pointers to memory"; "the pointer design shd be
@@ -1944,7 +1745,8 @@ def _msg_with_text(msg: dict, new_text: str) -> dict:
 # inside the trim's 64-token floor.  ``get_data_by_key(key="elided:<id>")``
 # reads the original back a page at a time.  A pointer is metadata only: no
 # instruction, no summary.  What it is and how to expand it is said once, in
-# the system message of a body that carries one (ELIDED_POINTER_EXPLANATION).
+# a note where the trim first changed a body that carries one
+# (ELIDED_POINTER_EXPLANATION, ContextFit._pointer_note).
 ELIDED_NAMESPACE = 'elided'
 # The store-id prefix every elided item carries (_elided_item), the one the
 # eviction sweep matches and core.agent_tools.person_store_id keeps clear of.
@@ -1957,6 +1759,16 @@ _ELIDED_TTL_S = 24 * 3600       # a REUSE replay reads it within the day
 _ELIDED_EVICT_EVERY = 50        # writes between eviction sweeps
 _elided_writes = 0
 _elided_evict_lock = threading.Lock()
+# The end of an agent-data file's name (core.cache_loaders.save_agent_data
+# writes <store id>_agent_data.json): what the sweep matches and what
+# _keep_elided finds an item's file by.
+_AGENT_DATA_SUFFIX = '_agent_data.json'
+# The elided items this process wrote: file path -> (sha256 of the text, its
+# kind, the data key's fingerprint, the file's size and mtime_ns).
+# _keep_elided touches such a file instead of writing it again while it is
+# still that write under that key; each sweep keeps only the files it left
+# on disk (_evict_elided).
+_elided_on_disk = {}
 _ELIDED_KINDS = {'tool': 'a tool result', 'user': 'a user turn',
                  'assistant': 'an assistant turn', 'system': 'the system prompt'}
 _ELIDED_LISTED_DROPS = 5        # dropped tool results named in the explanation
@@ -2016,10 +1828,15 @@ def strip_elided_pointers(text, marker_line=False):
     return pat.sub('', text)
 
 
-def _elided_id(text: str) -> str:
+def _elided_digest(text: str) -> str:
+    """The sha256 of ``text``: a pointer's id is its first 12 characters
+    (_elided_id); _keep_elided tells an unchanged item by all of it."""
     import hashlib
-    return hashlib.sha256(
-        text.encode('utf-8', 'surrogatepass')).hexdigest()[:12]
+    return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def _elided_id(text: str) -> str:
+    return _elided_digest(text)[:12]
 
 
 def elision_scope(user_id=None, request_id=None) -> str:
@@ -2062,7 +1879,7 @@ def _evict_elided() -> None:
         return
     try:
         from core.cache_loaders import AGENT_DATA_DIR
-        prefix, suffix = ELIDED_ITEM_PREFIX, '_agent_data.json'
+        prefix, suffix = ELIDED_ITEM_PREFIX, _AGENT_DATA_SUFFIX
         items = []
         for entry in os.scandir(AGENT_DATA_DIR):
             if entry.name.startswith(prefix) and entry.name.endswith(suffix):
@@ -2075,24 +1892,80 @@ def _evict_elided() -> None:
         now = time.time()
         excess = max(0, len(items) - _ELIDED_MAX_ITEMS)
         total = sum(size for _, size, _ in items)
+        left = set()
         for n, (mtime, size, path) in enumerate(items):
             if (n < excess or total > _ELIDED_MAX_BYTES
                     or now - mtime > _ELIDED_TTL_S):
                 try:
                     os.remove(path)
                     total -= size
+                    continue
                 except OSError as e:
                     logger.debug("wire-trim: elided item not evicted: %s", e)
+            left.add(path)
+        for path in list(_elided_on_disk):
+            if path not in left:
+                _elided_on_disk.pop(path, None)
     except Exception as e:
         logger.debug("wire-trim: elided eviction skipped: %s", e)
     finally:
         _elided_evict_lock.release()
 
 
+def _keep_elided(item: str, record: dict) -> bool:
+    """Write ``record`` as ``item`` (core.cache_loaders.save_agent_data) --
+    unless this process wrote the same text and kind there, under the data
+    key configured now, and the file is still that write (its size and
+    mtime): then the file is touched, its mtime being what the sweep orders
+    by (_evict_elided).  True when the item is on disk.
+
+    Every call of a session elides the same old results again: at 526
+    messages that was 54 atomic writes per call, 81 ms (rv_d6b2 p3_cost).
+    A touched file keeps the 'at', 'request_id' and 'saved_at' of its first
+    write; read_elided, the store's one reader, reads only 'text'.  A file
+    written under another HEVOLVE_DATA_KEY (or none) is written again:
+    touched, it stayed unreadable under the new key, or plaintext after a
+    key was set.  The key is known here by its fingerprint only
+    (security.crypto.data_key_fingerprint), which is never logged."""
+    from core.cache_loaders import AGENT_DATA_DIR, save_agent_data
+    try:
+        from security.crypto import data_key_fingerprint
+        key_state = data_key_fingerprint()
+    except ImportError:
+        key_state = ''   # save_agent_data writes plaintext then too
+    path = os.path.join(AGENT_DATA_DIR, item + _AGENT_DATA_SUFFIX)
+    text = record.get('text')
+    what = ((_elided_digest(text), record.get('kind'), key_state)
+            if isinstance(text, str) else None)
+    was = _elided_on_disk.get(path)
+    if what is not None and was is not None and was[:3] == what:
+        try:
+            st = os.stat(path)
+            if (st.st_size, st.st_mtime_ns) == was[3:]:
+                os.utime(path)
+                st = os.stat(path)
+                _elided_on_disk[path] = what + (st.st_size, st.st_mtime_ns)
+                return True
+        except OSError as e:
+            logger.debug("wire-trim: elided item %s not touched, written: %s", item, e)
+    _elided_on_disk.pop(path, None)
+    if not save_agent_data(item, record):
+        return False
+    if what is not None:
+        try:
+            st = os.stat(path)
+            _elided_on_disk[path] = what + (st.st_size, st.st_mtime_ns)
+        except OSError as e:
+            logger.debug("wire-trim: elided item %s written, not found after: %s",
+                         item, e)
+    return True
+
+
 def _save_elided(records: dict, scope=None) -> bool:
     """Write each record as its own item in ``scope`` (default: the current
     elision_scope) -- one small atomic file per item, no shared file
-    rewritten, no global lock on the hot path -- and sweep old items every
+    rewritten, no global lock on the hot path, an item already on disk
+    touched instead (_keep_elided) -- and sweep old items every
     _ELIDED_EVICT_EVERY writes.  Never raises; False when any item could not
     be written (the caller then sends plain markers, never a pointer to
     nothing)."""
@@ -2100,9 +1973,8 @@ def _save_elided(records: dict, scope=None) -> bool:
     if not records:
         return True
     try:
-        from core.cache_loaders import save_agent_data
         scope = scope or elision_scope()
-        ok = all(save_agent_data(_elided_item(scope, pid), rec)
+        ok = all(_keep_elided(_elided_item(scope, pid), rec)
                  for pid, rec in records.items())
         _elided_writes += len(records)
         if _elided_writes >= _ELIDED_EVICT_EVERY:
@@ -2143,285 +2015,6 @@ def read_elided(pointer_id: str, scope=None):
         return None
 
 
-def _middle_cut(text: str, head_chars: int, tail_chars: int,
-                marker: str) -> str:
-    """``text``'s first ``head_chars`` and last ``tail_chars`` characters with
-    ``marker`` between.  A cut never leaves half of a surrogate pair at
-    either edge: json.dumps would send it as a lone surrogate escape, which
-    llama.cpp refuses with a 500 (review of bb809af28)."""
-    head = text[:head_chars]
-    if head and 0xD800 <= ord(head[-1]) <= 0xDBFF:
-        head = head[:-1]
-    tail = text[-tail_chars:] if tail_chars else ''
-    if tail and 0xDC00 <= ord(tail[0]) <= 0xDFFF:
-        tail = tail[1:]
-    return head + marker + tail
-
-
-def _truncate_tool_call_arguments(msg: dict, room_tokens: int, marker,
-                                  model=None) -> tuple:
-    """Cut the arguments of the tool calls ``msg`` carries so they cost about
-    ``room_tokens`` together AS SENT; ``(new_msg, n_cut_chars)``.
-
-    Arguments stay one strict JSON object -- llama.cpp answers 500 "Failed
-    to parse tool call arguments as JSON" to anything else -- so a cut call's
-    arguments become ``{"trimmed_arguments": <head> marker <tail>}``.  Each
-    call gets an equal share of the room; one under its share is left as it
-    is.  Review of be96f2510: a call with 40k-char arguments kept whole with
-    its protected result sent 20,243 tokens against a 7,424 budget.
-
-    Sized on the ESCAPED result, not the raw text: json.dumps writes a quote
-    or a backslash as two characters and an emoji as a 12-character
-    surrogate escape, so a cut sized on the raw text stayed 10k-19k tokens
-    against 7,424 (review of f97b6bed8).  The cut shrinks until the sent
-    arguments fit, a few rounds at most.  ``marker`` is a string, or a
-    callable given the original arguments (it names the pointer)."""
-    from core.token_utils import count_tokens_for_text
-    calls = msg.get('tool_calls')
-    if not isinstance(calls, list) or not calls:
-        return msg, 0
-    share = max(1, int(room_tokens) // len(calls))
-    new_calls, n_cut = [], 0
-    for tc in calls:
-        fn = tc.get('function') if isinstance(tc, dict) else None
-        args = fn.get('arguments') if isinstance(fn, dict) else None
-        if (not isinstance(args, str)
-                or count_tokens_for_text(json.dumps(args), model) <= share):
-            new_calls.append(tc)
-            continue
-        mark = marker(args) if callable(marker) else marker
-        chars = _chars_for_tokens(args, share, model)
-        for _ in range(8):
-            tail_chars = chars // 2
-            cut = _middle_cut(args, chars - tail_chars, tail_chars, mark)
-            sent = json.dumps({'trimmed_arguments': cut})
-            # As the body is counted and sent: the arguments are a JSON
-            # string INSIDE the tool_calls JSON, so escaped once more.
-            cost = count_tokens_for_text(json.dumps(sent), model)
-            if cost <= share or chars <= 0:
-                break
-            chars = int(chars * share / cost * 0.9)
-        new_calls.append({**tc, 'function': {**fn, 'arguments': sent}})
-        n_cut += len(args) - len(cut) + len(mark)
-    if not n_cut:
-        return msg, 0
-    return {**msg, 'tool_calls': new_calls}, n_cut
-
-
-def _chars_for_tokens(text: str, tokens: int, model=None) -> int:
-    """How many characters of ``text`` hold about ``tokens`` tokens, at the
-    text's OWN chars/token -- dense JSON runs ~2.5, prose ~4, so one fixed
-    ratio either over- or under-cuts.  Falls back to 3.5 for empty text."""
-    from core.token_utils import count_tokens_for_text
-    n = count_tokens_for_text(text, model) if text else 0
-    ratio = (len(text) / n) if n else 3.5
-    # 10% under: a cut's two ends tokenize a little worse than the average
-    # (measured: 2-17 tokens over a 700-token room without it).
-    return int(max(0, tokens) * ratio * 0.9)
-
-
-def must_keep_head(text: str, role='user') -> int:
-    """How many leading characters of ``text`` no cut may take: a REUSE
-    dispatch turn's marker and the user's words, up to and including
-    ``ACTION_STEPS_SEPARATOR``.  0 for any other message.
-
-    The ONE rule for both places that shorten a turn: the wire trim (which
-    passes the message's role) and the seats' token limiter (whose messages
-    are conversation turns only: autogen adds the system prompt after the
-    transforms).  Only a user turn is a dispatch turn: a system prompt that
-    happens to contain the separator is cut like any other (review of
-    f97b6bed8).  The cut both places make, keep_head_cut, also keeps the
-    newest order of a turn merged from several (newest_order_head)."""
-    if role != 'user' or not isinstance(text, str):
-        return 0
-    from core.constants import ACTION_STEPS_SEPARATOR
-    at = text.find(ACTION_STEPS_SEPARATOR)
-    return at + len(ACTION_STEPS_SEPARATOR) if at >= 0 else 0
-
-
-def newest_order_head(text: str):
-    """``(start, end)`` of the NEWEST order a dispatch turn carries -- its
-    ``ACTION_DISPATCH_PREFIX`` marker through its ``ACTION_STEPS_SEPARATOR``
-    -- or None when the text holds no complete order.
-
-    A user turn can carry several orders: the ROLE-ORDER-GUARD (hartos.helper
-    ToolMessageHandler) joins consecutive user turns, so action 3's order can
-    sit after action 1's in one message.  Ask it only of a dispatch turn
-    (must_keep_head > 0): a system prompt can hold both strings."""
-    from core.constants import ACTION_DISPATCH_PREFIX, ACTION_STEPS_SEPARATOR
-    if not isinstance(text, str):
-        return None
-    at = text.rfind(ACTION_STEPS_SEPARATOR)
-    if at < 0:
-        return None
-    start = text.rfind(ACTION_DISPATCH_PREFIX, 0, at)
-    if start < 0:
-        return None
-    return start, at + len(ACTION_STEPS_SEPARATOR)
-
-
-_REPORT_RE = None  # compiled on first use
-
-
-def reports_in(text) -> list:
-    """``[(start, end), ...]`` of the reports a dispatch turn carries: the
-    verdict ``{"status": "completed", ...}`` that the next order was sent
-    right after (reuse sends "<verdict>\\n\\n<order>" as one turn).
-
-    That verdict is where a finished action's result lives on: "Top 3
-    headlines: 1. ... | <link>".  The steps after it read it, not the raw
-    tool result.  Live 2026-11-29 01:59 (News Channel, request 1795897741,
-    row 9): the combine step's request had lost action 1's report to the
-    cut, held 902 of 3,452 characters of action 2's raw result, and the
-    model wrote three stories that were in neither feed.
-
-    Only a verdict directly before an order counts; one followed by other
-    text is not read as a report."""
-    global _REPORT_RE
-    if not isinstance(text, str):
-        return []
-    if _REPORT_RE is None:
-        import re
-        from core.constants import ACTION_DISPATCH_PREFIX
-        order = re.escape(ACTION_DISPATCH_PREFIX)
-        _REPORT_RE = re.compile(
-            r'\{\s*"status"\s*:\s*"completed"(?:(?!' + order + r').)*?\}'
-            r'(?=\s*' + order + r')', re.S)
-    return [m.span() for m in _REPORT_RE.finditer(text)]
-
-
-def report_lead(text, role='user') -> int:
-    """How many leading characters of a dispatch turn are a finished
-    action's report sent ahead of the next order (reuse sends
-    "<verdict>\\n\\n<order>" as one turn): the index where that order
-    starts, or 0 when the turn does not open with a report.
-
-    must_keep_head keeps a turn whole up to its order's step list, which
-    for such a turn put the whole verdict inside the part no cut may take.
-    Review of e1af4b8f0 (rv_br5, probe_trim4, build #12's shape): a
-    2,747-character verdict stayed whole at 700 and 1,000 tokens of room,
-    the request ended at 1,551 tokens against budgets of 905 and 1,205,
-    and the system prompt was cut from 880 to 278 characters to pay for
-    it.  The order's marker and the user's words are what a turn cannot
-    lose; a report is text, and is cut from its end."""
-    if role != 'user' or not isinstance(text, str):
-        return 0
-    spans = reports_in(text)
-    if not spans or text[:spans[0][0]].strip():
-        return 0
-    from core.constants import ACTION_DISPATCH_PREFIX
-    at = text.find(ACTION_DISPATCH_PREFIX, spans[0][1])
-    return at if at > 0 and not text[spans[0][1]:at].strip() else 0
-
-
-def _report_led_cut(text: str, lead: int, keep: int, target_chars: int,
-                    marker: str) -> str:
-    """Cut a turn that opens with a report (report_lead): the order's
-    marker and words (``text[lead:keep]``) whole, and the room that is left
-    shared between the report ahead of them, kept from its start where its
-    first items are, and what follows the order (keep_head_cut).  A share
-    one side does not need goes to the other."""
-    report, body = text[:lead], text[lead:]
-    body_keep = keep - lead
-    room = max(0, target_chars - body_keep)
-    tail_want = len(body) - body_keep
-    report_room = min(len(report), max(room // 2, room - tail_want))
-    tail_room = min(tail_want, room - report_room)
-    new_report = (report if report_room >= len(report)
-                  else _middle_cut(report, report_room, 0, marker))
-    new_body = (body if tail_room >= tail_want
-                else keep_head_cut(body, body_keep, tail_room, marker))
-    return new_report + new_body
-
-
-def report_message_chars(report: str) -> int:
-    """How many characters of result a report (reports_in) carries: the
-    length of its ``message`` value.  Its status, action title and id say
-    nothing a later step can use; a report that cannot be read carries 0."""
-    try:
-        return len(str(json.loads(report).get('message') or ''))
-    except Exception:
-        pass
-    # A verdict that carries headlines often holds a quote that is not
-    # escaped ('... says "no deal" ...'): strict JSON refuses it, and the
-    # report then counted for nothing while the pipeline read it whole
-    # (hartos.helper.retrieve_json starts with json_repair; review of
-    # 77728045f, rv_br5: 0 here, 324 characters there).
-    try:
-        from json_repair import repair_json
-        read = json.loads(repair_json(report))
-        return len(str(read.get('message') or '')) if isinstance(read, dict) else 0
-    except Exception:
-        return 0
-
-
-def keep_head_cut(text: str, keep: int, tail_chars: int, marker: str) -> str:
-    """``text``'s first ``keep`` characters whole, then ``marker``, then its
-    last ``tail_chars``: the cut both the trim and the limiter make of a
-    dispatch turn (must_keep_head).
-
-    When the turn carries a newer order than the one its head keeps
-    (newest_order_head), that order's marker is kept whole as well, out of
-    the tail's share, and the older text between the two is what goes: the
-    oldest text is cut first, never the latest order appended (owner,
-    2026-10-28).  Live 2026-10-28 21:32, agent 54 (llm_outbound rows 85-106):
-    seven of the nine requests the tool seats made during action 3 carried
-    its order only in a turn merged after action 1's; the cut kept action
-    1's head and elided action 3's, and the model repeated action 1's calls
-    until the fabrication gate gave the action up."""
-    from core.constants import WIRE_TRIM_MARKER
-    tail_chars = max(0, tail_chars)
-    span = newest_order_head(text)
-    if span is None or span[1] <= keep or span[0] >= len(text) - tail_chars:
-        # The newest order is the one the head keeps, or the tail holds it.
-        return _middle_cut(text, keep, tail_chars, marker)
-    start, end = span
-    if start <= keep:
-        # It runs on from the head: one cut, after it.
-        return _middle_cut(text, end, max(0, tail_chars - (end - keep)), marker)
-    room = tail_chars - (end - start)
-    if room >= len(text) - end:
-        # Everything after it fits: one cut, before it.
-        return _middle_cut(text, keep, len(text) - start, marker)
-    room -= len(WIRE_TRIM_MARKER)
-    return (_middle_cut(text[:end], keep, end - start, marker)
-            + _middle_cut(text[end:], 0, max(0, room), WIRE_TRIM_MARKER))
-
-
-def ensure_user_turn(messages: list) -> bool:
-    """Give ``messages`` one role='user' turn if it has none; True when added.
-
-    Both model servers refuse a conversation without a user turn, and a
-    role='tool' result does not count: llama-server's Qwen3 chat template
-    raises a hard 500 "No user query found in messages." (measured
-    2026-09-03), and central's hosted Qwen endpoint answers a bare 400
-    "invalid request" (measured 2026-09-13, task #89).  The turn carries
-    WIRE_USER_SEED_TEXT and goes right after a leading system message.
-    Mutates ``messages`` in place; a no-op when any user turn exists.
-
-    One rule, two callers: the wire trim below applies it to the bodies it
-    intercepts (local llama-server ports only), and
-    ToolMessageHandler.validate_messages applies it on the agent path, the
-    only one of the two that sees a hosted endpoint's traffic.
-    """
-    from core.constants import WIRE_USER_SEED_TEXT
-    if not messages or any(isinstance(m, dict) and (m.get('role') or '') == 'user'
-                           for m in messages):
-        return False
-    idx = 1 if (isinstance(messages[0], dict)
-                and messages[0].get('role') == 'system') else 0
-    messages.insert(idx, {'role': 'user', 'name': 'User',
-                          'content': WIRE_USER_SEED_TEXT})
-    # A last-resort guard, not a path: since the seats' limiters put the
-    # task turn back (protected_messages), a body without a user turn means
-    # it was lost upstream.  Loud and counted, so it is seen, not absorbed.
-    record_user_seed(
-        "wire-trim: seeded a user turn (WIRE_USER_SEED_TEXT) into a body with "
-        "none -- the real task turn was lost before the wire",
-        [m.get('role') for m in messages if isinstance(m, dict)])
-    return True
-
-
 _user_seed_count = 0
 _user_seed_lock = threading.Lock()
 
@@ -2429,7 +2022,7 @@ _user_seed_lock = threading.Lock()
 def record_user_seed(why: str, roles: list) -> int:
     """Count one WIRE_USER_SEED_TEXT turn the wire added and warn with
     ``why`` and the body's first roles; returns the count.  The one rule for
-    every such turn: ensure_user_turn's and core.claude_native's, after a
+    every such turn: ContextFit.ensure_user_turn's and core.claude_native's, after a
     conversation that ended on the model's own turn (review of 70112e366)."""
     global _user_seed_count
     with _user_seed_lock:
@@ -2550,24 +2143,7 @@ def _current_order(messages: list):
                          "and a trimmed seat can lose its step's order",
                          exc_info=True)
         return None
-    import inspect
-    if 'joined' in inspect.signature(latest_dispatch).parameters:
-        return latest_dispatch(messages, user_turns_only=True, joined=True)
-    # A hartos from before ``joined`` (core hot-swapped over it): an order that
-    # leads its turn is still protected, one joined behind another turn is not.
-    # Said once, as the missing-walk case above is (review of d7dee5cc5: the
-    # keyword raised TypeError, which no guard caught, on every over-budget
-    # trim).
-    global _order_join_missing_logged
-    if not _order_join_missing_logged:
-        _order_join_missing_logged = True
-        logger.error("protected_messages: hartos.lifecycle_hooks.latest_dispatch "
-                     "takes no 'joined'; an order joined behind another turn is "
-                     "NOT protected")
-    return latest_dispatch(messages, user_turns_only=True)
-
-
-_order_join_missing_logged = False
+    return latest_dispatch(messages, user_turns_only=True, joined=True)
 
 
 _order_walk_missing_logged = False
@@ -2577,8 +2153,9 @@ def protected_messages(messages: list) -> list:
     """The messages no trimming may remove, newest-user first, deduplicated.
 
     THE one protected set, read by both places that shorten a conversation:
-    the wire trim (``_trim_to_budget``) and the seats' context limiters
-    (``hartos.helper`` history_limiter / token_limiter).  The limiters used
+    the wire trim (``ContextFit.trim_to_budget``) and the seats' context window
+    (``ContextFit.seat_window``, and its bound on an all-local turn,
+    ``ContextFit.fit_seat_history``).  The limiters used
     to keep only the newest message, and dropped the user's task turn
     BEFORE the wire saw the body: live 2026-09-27, REUSE probe
     liveprobe_reuse_1, 99 of 113 ToolMessageHandler inputs held no message
@@ -2621,653 +2198,2023 @@ def protected_messages(messages: list) -> list:
     return out
 
 
-def _drop_units(messages: list) -> dict:
-    """``id(message) -> the messages the drop must remove along with it``.
-
-    An assistant message that carries ``tool_calls`` and the role='tool'
-    messages answering it are one unit: removing the call and keeping a
-    result leaves an answer to a call the model never sees.  Measured on the
-    live llama-server (b10330, Qwen3.5-4B template, 2026-09-26): such a body
-    is accepted with 200 and renders the result as a bare ``<tool_response>``
-    user turn, no ``<tool_call>`` before it.  A result pairs with the NEAREST
-    earlier message announcing its ``tool_call_id``, since a model may reuse
-    ids across turns.  Only the top-level ``tool_call_id`` is read: autogen's
-    ``tool_responses`` bundle is split into one message per call before the
-    wire (0 of 1,111 logged wire bodies carried it, 2026-09-26).  A message
-    outside any unit is absent from the map and drops alone.
-    """
-    units = {}
-    announcer = {}  # call id -> the nearest earlier message announcing it
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        if m.get('role') == 'assistant' and isinstance(m.get('tool_calls'), list):
-            for tc in m['tool_calls']:
-                if isinstance(tc, dict) and isinstance(tc.get('id'), str):
-                    announcer[tc['id']] = m
-        elif (m.get('role') == 'tool'
-              and isinstance(m.get('tool_call_id'), str)):
-            parent = announcer.get(m['tool_call_id'])
-            if parent is not None:
-                unit = units.setdefault(id(parent), [parent])
-                unit.append(m)
-                units[id(m)] = unit
-    return units
-
-
-def _strip_pointers(msg: dict) -> dict:
-    """``msg`` with every pointer removed (the plain WIRE_TRIM_MARKER stays),
-    for a body whose elided text could not be saved."""
-    # The one pointer format, removed by the one stripper.
-    def sub(text):
-        return strip_elided_pointers(text, marker_line=True)
-    out = dict(msg)
-    if isinstance(out.get('content'), str):
-        out['content'] = sub(out['content'])
-    elif isinstance(out.get('content'), list):
-        out['content'] = [{**p, 'text': sub(p['text'])}
-                          if isinstance(p, dict) and isinstance(p.get('text'), str)
-                          else p for p in out['content']]
-    if out.get('tool_calls'):
-        calls = []
-        for tc in out['tool_calls']:
-            fn = tc.get('function') if isinstance(tc, dict) else None
-            if isinstance(fn, dict) and isinstance(fn.get('arguments'), str):
-                try:
-                    obj = json.loads(fn['arguments'])
-                    if isinstance(obj, dict) and isinstance(
-                            obj.get('trimmed_arguments'), str):
-                        obj['trimmed_arguments'] = sub(
-                            obj['trimmed_arguments'])
-                        tc = {**tc, 'function': {**fn, 'arguments': json.dumps(obj)}}
-                except ValueError as e:
-                    # Arguments that are not JSON carry no pointer to strip.
-                    logger.debug("wire-trim: call arguments not JSON: %s", e)
-            calls.append(tc)
-        out['tool_calls'] = calls
-    return out
-
-
 def _fixed_margin() -> int:
     from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS
     return WIRE_TRIM_SAFETY_MARGIN_TOKENS
 
 
-def _trim_to_budget(body: dict, _reserve: int = 0,
-                    _margin: int | None = None, _asked: bool = False) -> tuple:
-    """Return ``(trimmed_body, n_dropped, n_truncated_chars, est_before,
-    est_after, budget)``.
+def _counting_once(fn):
+    """``fn`` run in a core.token_utils.counted_once block: each text it
+    counts is counted once, with the turn's counts inside a turn
+    (with_llm_context)."""
+    import functools
 
-    Trim policy (best-effort, idempotent):
-      1. budget = :func:`_message_budget`: per_slot - max_tokens - safety -
-         the tool schema's tokens, never below the messages' floor when a
-         schema is what takes it there (the floor the fit leaves beside it)
-      2. If under budget → return unchanged.
-      3. Left-drop non-system messages (preserve index 0 if role=system)
-         until the remaining set fits.  Never dropped: the system message,
-         the most-recent message, the newest role='user' message, the
-         task turn (:func:`_task_turn`, the initiator's newest turn), the
-         newest role='tool' message and the current order
-         (:func:`_current_order`).  An assistant message carrying tool_calls drops together with the
-         results answering it (:func:`_drop_units`), and is kept with them
-         when one of them is never dropped.
-      4. If still over, cut the middle of the messages step 3 could not drop,
-         one at a time, until the set fits: the most-recent message first
-         when nothing protects it, then the protected ones, largest first.
-         Each is cut only as far as the others at their current size
-         require, never below 64 tokens nor below a dispatch turn's marker
-         and words (:func:`must_keep_head`), with ``WIRE_TRIM_MARKER`` where
-         its middle was so the LLM sees the truncation.
-      5. If STILL over, cut the middle of the system message the same way.
-      A cut keeps each message's head and tail (_truncate_msg_content).
-      A body that is still over after step 5 is sent as is and logged as
-      an error.
+    @functools.wraps(fn)
+    def _wrapper(*args, **kwargs):
+        from core.token_utils import counted_once
+        with counted_once():
+            return fn(*args, **kwargs)
+    return _wrapper
 
-    Idempotent: calling on an already-trimmed body returns it unchanged.
-    Multimodal-aware: rebuilds list-shaped content preserving image
-    parts.
 
-    Reuses ``core.token_utils`` for token counting (single source) and
-    ``core.constants`` for the safety margin + marker (single source).
+class ContextFit:
+    """Every fit of one LLM request to the served context window, in one
+    class (owner 2026-12-01 D6: "all trimming shd be via one framework vs
+    bespoke at multiple places"; 2026-12-02: "the trims in a single class
+    within a file atleast").
+
+    It holds the wire trim (trim_to_budget: the drop, the cuts, the
+    system-prompt last resort, the pointer note, the schema compaction, the
+    max_tokens pin, the user seed), the per-message cut rules the seats'
+    token limiter shares with it (must_keep_head, keep_head_cut,
+    middle_cut, truncate_msg_content), and the per-message cap the
+    transformer gives a tool result or a verdict (cap_texts).  autogen's
+    TransformMessages cannot hold these: it is handed the conversation
+    without the system message or the tools (autogen 0.2.37,
+    conversable_agent.py:1437), so the wire, where every framework's body
+    converges, is their home.
+
+    It also builds the seats' context window (seat_window: autogen's two
+    limiters minus their newest-message pop).  On a turn the local
+    llama-server alone serves, that window removes only what the wire's
+    drop would remove anyway (fit_seat_history), so the wire is the one
+    dropper; on any other turn it is the configured window.
+
+    The budget is not decided here: the readers (_get_budget_per_slot,
+    _message_budget, turn_message_room, request_message_room,
+    schema_token_room, prompt_token_room) stay module functions beside it,
+    the one budget authority every builder asks.
+
+    Listed as not moved (b3_design REVISION 1): the tool-menu fit
+    (core.agent_tool_menu.fit_schema_to_ctx, an import cycle), the goal
+    prompt fit (goal_manager._fit_to_served_window) and the order receipts
+    (hartos.helper_ledger.order_with_results), which would import upward
+    from core; the system-prompt builders P1-P9; the history windows H1-H3;
+    the tool-result bounds R1-R14.
     """
-    from core.constants import WIRE_TRIM_MARKER
-    from core.token_utils import (
-        count_tokens_for_messages, count_tokens_for_text, _content_to_text,
-    )
 
-    messages = list(body.get('messages') or [])
-    if not messages:
-        return body, 0, 0, 0, 0, 0
+    _REPORT_RE = None  # compiled on first use (reports_in)
 
-    # ─── Guarantee at least one role='user' turn (before any budget math) ───
-    # llama-server's Qwen3 chat template raises a hard 500 "No user query
-    # found in messages." whenever the body reaches it with no user turn — a
-    # role='tool' result does NOT satisfy it.  Measured live 2026-09-03
-    # 03:40:07 (source autogen.reuse, roles [system, assistant, tool,
-    # assistant]): a reuse group-chat reply view lost its user anchor and the
-    # turn died with that 500.  The anchor logic further down only PRESERVES
-    # an existing user turn during trimming, and the whole trim path is
-    # skipped for under-budget bodies (this one was 4 short messages ~ far
-    # under budget), so a user-less small body sailed straight through the
-    # `est_before <= budget` early-return untouched.  The wire is the single
-    # chokepoint EVERY outbound body crosses (autogen + langchain + raw SDK),
-    # which is why the guard belongs here and not in a per-agent transform:
-    # ToolMessageHandler.validate_messages is registered per agent and was
-    # bypassed on this reply path (no seed line logged, body still user-less).
-    # Idempotent — strict no-op when a user turn already exists.
-    if ensure_user_turn(messages):
-        # Rebuild body so BOTH the under-budget early-return and the trim
-        # path carry the seed (the early-return returns `body` as-is; a fresh
-        # dict also makes `_apply_trim_to_request`'s `trimmed is body` check
-        # re-serialize the wire bytes, exactly like the max_tokens pin below).
-        body = dict(body)
-        body['messages'] = messages
-        logger.info(
-            "wire-trim: seeded one user turn (body had no role='user' — would "
-            "trip llama-server's Qwen3 'No user query found in messages' 500).")
-    # For the one re-run with a reserve (see the end): its own copy of the
-    # list, which the drop and the cut below change in place.
-    _entry_body = dict(body, messages=list(messages))
+    @staticmethod
+    def cap_texts(texts, budget=None) -> list:
+        """``texts`` cut so that together they fit ``budget`` tokens, by
+        default one message's cap (AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE): the
+        transformer's cap on text it puts into a message after autogen's
+        own window has run.  The seats' token limiter gives the results of
+        one bundled tool reply that message's allowance
+        (the seats' token limiter's _bound_tool_responses, seat_window); a result read
+        from a peer seat and a verdict's committed words are each one
+        message (hartos.helper ToolMessageHandler).  The cut is
+        core.token_utils.fit_texts_to_token_budget."""
+        from core.constants import AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
+        from core.token_utils import fit_texts_to_token_budget
+        if budget is None:
+            budget = AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE
+        return fit_texts_to_token_budget(texts, budget)
 
-    model = body.get('model') or None
-    _named_max = body.get('max_tokens') or body.get('max_completion_tokens')
-    # The budget below RESERVES max_tokens out of the slot, but when the
-    # producer omits the field llama-server generates unbounded and the
-    # reservation is a lie.  Measured 2026-08-30 (llama rel 11.36-11.40,
-    # installed build): an autogen.reuse call with no max_tokens reached
-    # n_decoded=3,975, hit its 6,144-token slot ceiling AND exhausted the
-    # shared batch memory, collateral-failing a concurrent request whose
-    # 3,039 real tokens fit comfortably (#734).  So the wire pins the SAME
-    # value the budget math uses (below, once the prompt is counted).
-    _pin_max = 'max_tokens' not in body and 'max_completion_tokens' not in body
+    @staticmethod
+    def _pointer_note(listed) -> dict:
+        """The message that says what a pointer is and how to read one back
+        (ELIDED_POINTER_EXPLANATION), naming the dropped results ``listed``.
 
-    # ─── The tool schema occupies n_ctx too — count it or the budget is a lie ───
-    # llama-server bills prompt tokens for the SERIALISED TOOL SCHEMA exactly like
-    # message content, but this function only ever walked body['messages'], so the
-    # single largest consumer was invisible to the "zero-tolerance context overflow"
-    # guard. Measured 2026-08-07 over 1,407 real requests: the 29 that carried a
-    # tools block carried 67 tools ≈ 10,713 tokens — 2.6x an entire 4096 window and
-    # 87% of a 12288 one — and ALL 29 overflowed. The guard reported them as fitting.
-    #
-    # CLAUDE.md records why nothing upstream caught it either: autogen attaches
-    # system_message + tools AFTER transform_messages runs, so the frozen_debug
-    # "FULL INPUT MESSAGES DEBUG" dump is a messages-only view. The wire layer is the
-    # ONLY place the tools block is observable before it hits the socket, which makes
-    # counting it here not an optimisation but the whole point of the layer.
-    # Drop pydantic's Optional-boilerplate BEFORE charging the schema, so the
-    # budget reflects the bytes that actually reach the socket.  Compacting
-    # after this line would leave the budget pessimistic by exactly the saving
-    # and still fire the degrade branch below — the drift this layer exists to
-    # prevent.  Lossless (see _compact_tool_schema): same tools, same
-    # arguments, same required set.
-    body, _schema_saved = _compact_tool_schema(body, model)
-    if _schema_saved:
-        logger.debug("wire-trim: tool schema compacted, -%d tok", _schema_saved)
+        A user turn, placed by trim_to_budget where it first changed the
+        body.  Not the system message: its bytes stay the caller's, so the
+        server's prompt cache keeps them.  Not a system message of its own:
+        the served chat template refuses one anywhere but first (Qwen3.5-4B
+        /apply-template answered 500 "System message must be at the
+        beginning", measured 2026-12-03)."""
+        text = ELIDED_POINTER_EXPLANATION
+        if listed:
+            text += ' Removed earlier: ' + ' '.join(listed) + '.'
+        return {'role': 'user', 'content': text.strip()}
 
-    tools_tokens = _schema_tokens(body, model)
+    @staticmethod
+    def compact_tool_schema(body: dict, model=None) -> tuple:
+        """Strip serialisation boilerplate from ``tools`` — same tools, fewer tokens.
 
-    # The slot's ONE split, the one the selection path fits schemas by
-    # (schema_token_room -> core.agent_tools.fit_schema_to_ctx): the messages
-    # get _message_budget, and a schema past _schema_room cannot fit beside
-    # their floor.  A request that names no max_tokens is given the output
-    # half of the same split, output_token_budget, and pinned to it.  Its
-    # old pin, 2048 whatever the prompt left, cut the plan writer's 10-flow
-    # plan at 2048 with 3,772 tokens of the slot unused (2026-11-24).
-    per_slot = _get_budget_per_slot()
-    est_before = count_tokens_for_messages(messages, model)
-    max_tokens = (int(_named_max) if _named_max else
-                  output_token_budget(per_slot, est_before + tools_tokens))
-    if _pin_max:
-        body = dict(body)
-        body['max_tokens'] = max_tokens
-    budget = _message_budget(per_slot, max_tokens, tools_tokens)
-    if tools_tokens > _schema_room(per_slot):
-        # Say so LOUDLY: trimming messages cannot recover a schema that does
-        # not fit, so a quiet send here goes out over-length and llama-server
-        # rejects it anyway.  The fix is to prune the tool list for the
-        # persona, and an operator can only know that if this line names the
-        # cost.  It is never a schema the fit kept.
-        logger.error(
-            "wire-trim: the TOOL SCHEMA alone is %d tokens against an n_ctx of "
-            "%d (%d tool(s)), over the %d a schema may take beside the "
-            "messages' floor and the server's own overhead. Prune the tool "
-            "list for this agent; the request will very likely be rejected as "
-            "over-length.",
-            tools_tokens, per_slot, len(body.get('tools') or []),
-            _schema_room(per_slot))
+        Returns ``(body_or_new_body, tokens_saved)``; ``(body, 0)`` when there is
+        nothing to gain, so the caller's identity check still detects "unchanged".
 
-    if est_before <= budget:
-        return body, 0, 0, est_before, est_before, budget
+        WHY.  Measured 2026-09-11 on the 70-tool wire body that killed agent
+        18163818525 (llm_outbound.jsonl 22:34:31, source autogen.reuse): the schema
+        was 8,482 tokens against an n_ctx of 8,192, so the request could not fit
+        even with ZERO message content.  Anatomy of those tokens:
 
-    # About to cut.  The budget above holds back a flat guess of what the
-    # server bills beyond the wire's count; ask the server about THIS body
-    # and hold back what it says instead (_measured_margin).  Only here, so
-    # a body that fits pays nothing and behaves exactly as before.  The one
-    # re-run below is handed the answer and does not ask again.
-    if not _asked:
-        _asked = True
-        _margin = _measured_margin(body, est_before + tools_tokens)
-        if _margin is not None:
+            parameters    5090 (60.0%)   descriptions  1519 (17.9%)
+            JSON overhead 1623 (19.1%)   names          250 ( 2.9%)
+
+        The fat is not the prose.  It is what pydantic emits for every
+        ``Optional[X] = None`` argument::
+
+            "repo": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                     "default": null, "description": "repo"}
+
+        Three redundancies in one property, removed here:
+
+          * ``anyOf: [{type: X}, {type: null}]`` -> ``{type: X}``.  Optionality is
+            ALREADY carried by the property's absence from ``required``; the null
+            branch also widens llama.cpp's GBNF grammar for no gain.  Applied ONLY
+            to non-required properties — where the argument IS required the caller
+            must pass something and null may be that something, so collapsing
+            there would narrow the contract rather than normalise its spelling.
+          * ``"default": null`` -> dropped.  Redundant with not-required, and
+            llama-server does not act on defaults.  A NON-null default is kept:
+            recall_memory's ``mode: 'hybrid'`` is the only thing telling the model
+            what happens if it omits the argument.
+          * ``"description": "repo"`` -> dropped.  A description equal to its own
+            key is zero information; these are an artefact of #542's signature
+            synthesis, which fills the description from the parameter name when the
+            source function carried no per-argument docstring.  A real description
+            is never touched — #787 measured 53% of tool calls emitted with empty
+            arguments, and per-argument prose is what fixes that.
+
+        Measured recovery on that exact block: -427 / -185 / -237 = **-842 tok**
+        (8482 -> 7640) with tools 70 -> 70, properties 131 -> 131 and required
+        args 62 -> 62.  Lossless by construction: only the SPELLING of the schema
+        changes, never which tools exist, which arguments they take, or which are
+        mandatory.
+
+        HONEST SCOPE.  842 tokens does not by itself make that body fit
+        (7640 + 1868 messages = 9508 > 8192).  This is the lossless half; bounding
+        the tool COUNT is a separate concern.  Do not read this function as
+        "the oversized body now fits".
+
+        WHY HERE.  The schema is generated by autogen/pydantic from Python
+        signatures inside third-party code, so there is no producer-side seam.  The
+        wire is where every framework's body converges and where ``_schema_tokens``
+        already charges the schema, so compaction and budget arithmetic are the
+        same number by construction and cannot drift apart.
+        """
+        block = body.get('tools')
+        if not isinstance(block, list) or not block:
+            return body, 0
+        from core.token_utils import count_tokens_for_text
+
+        def _tok(obj):
+            try:
+                return count_tokens_for_text(json.dumps(obj, ensure_ascii=False),
+                                             model)
+            except (TypeError, ValueError):
+                return 0
+
+        before = _tok(block)
+        if not before:
+            return body, 0
+        try:
+            new_block = _copy.deepcopy(block)
+        except Exception:
+            # Never fail an LLM call for a token optimisation.
+            return body, 0
+
+        changed = False
+        for entry in new_block:
+            if not isinstance(entry, dict):
+                continue
+            fn = entry.get('function')
+            if not isinstance(fn, dict):
+                continue
+            params = fn.get('parameters')
+            if not isinstance(params, dict):
+                continue
+            props = params.get('properties')
+            if not isinstance(props, dict):
+                continue
+            req = params.get('required')
+            required = set(req) if isinstance(req, list) else set()
+            for pname, spec in props.items():
+                if not isinstance(spec, dict):
+                    continue
+                if pname not in required:
+                    branches = spec.get('anyOf')
+                    if isinstance(branches, list):
+                        non_null = [b for b in branches
+                                    if isinstance(b, dict) and b.get('type') != 'null']
+                        has_null = any(isinstance(b, dict) and b.get('type') == 'null'
+                                       for b in branches)
+                        if has_null and len(non_null) == 1:
+                            spec.pop('anyOf', None)
+                            spec.update(non_null[0])
+                            changed = True
+                    if 'default' in spec and spec.get('default') is None:
+                        spec.pop('default', None)
+                        changed = True
+                desc = spec.get('description')
+                if (isinstance(desc, str)
+                        and desc.strip().strip('.').lower().replace(' ', '_')
+                        == str(pname).lower()):
+                    spec.pop('description', None)
+                    changed = True
+
+        if not changed:
+            return body, 0
+        saved = before - _tok(new_block)
+        if saved <= 0:
+            return body, 0
+        new_body = dict(body)
+        new_body['tools'] = new_block
+        return new_body, saved
+
+    @staticmethod
+    def truncate_msg_content(msg: dict, target_chars: int, marker: str,
+                              content_to_text) -> tuple:
+        """Cut the MIDDLE of one message's content: keep its head and its tail,
+        ``target_chars`` together, with ``marker`` where the middle was.
+
+        Never the head.  Live 2026-09-27 (installed build, REUSE probe
+        liveprobe_reuse_1): a dispatch turn reads "Perform this action -> Action
+        #1:... <the user's words> follow these steps: [...]", and the head cut
+        this used to make removed the marker and the words and kept the steps
+        (6 of 77 calls); the reply was off-topic.  A tool result's head is where
+        its status and failure text sit, and a system message's head is the
+        persona, so every kind of message keeps both ends.  The head gets the
+        larger half -- and never less than :func:`ContextFit.must_keep_head`: a REUSE
+        dispatch turn keeps its marker and the user's words whole, and only the
+        steps after ``ACTION_STEPS_SEPARATOR`` are elided (review of 111c458b0,
+        probed: a fixed half/half split cut the words to 250 chars).
+
+        Returns ``(new_msg, n_cut_chars)`` — ``(msg, 0)`` when it already fits.
+        Multimodal-aware: the text parts are replaced by ONE part holding the cut
+        text (they were joined to measure it; keeping the later ones as well
+        would send their text twice), image parts are kept.
+        The ONE truncation implementation; ``ContextFit.trim_to_budget`` calls it for both
+        of its cuts: the pass over the messages the drop could not remove, and
+        the system-message last resort.
+        """
+        text = content_to_text(msg.get('content'))
+        if len(text) <= target_chars:
+            return msg, 0
+        new_msg = dict(msg)
+        target_chars = max(0, target_chars)
+        tail_chars = target_chars // 2
+        head_chars = target_chars - tail_chars
+        keep = ContextFit.must_keep_head(text, msg.get('role'))
+        lead = ContextFit.report_lead(text, msg.get('role')) if keep else 0
+        if lead:
+            # "<verdict>\n\n<order>": the order's marker and the user's words
+            # stay whole, the verdict ahead of them is cut like any other text.
+            if callable(marker):
+                marker = marker(text)
+            new_text = ContextFit._report_led_cut(text, lead, keep, target_chars, marker)
+            if len(new_text) >= len(text):
+                return msg, 0
+            return (ContextFit._msg_with_text(msg, new_text),
+                    len(text) - len(new_text) + len(marker))
+        if keep > head_chars:
+            # The words stay whole even past target_chars: a request over its
+            # budget is reported by the caller; a request without the user's
+            # words is off-topic (liveprobe_reuse_1).
+            head_chars = keep
+            tail_chars = max(0, target_chars - head_chars)
+        elif keep and ContextFit.reports_in(text[keep:]):
+            # A turn that carries a finished action's report (ContextFit.reports_in): the
+            # head keeps the marker and the words and no more, and the rest of
+            # the room goes to the turn's end, where the reports and the newest
+            # order are.  What follows the head is the oldest text in the turn,
+            # the first action's steps: with half the room it was kept while
+            # the report after it was cut (live 2026-11-29 01:59, request
+            # 1795897741 row 9).  "Oldest shd be trimmed not latest appended"
+            # (owner, 2026-10-28).  The seats' limiter already cuts a dispatch
+            # turn this way (hartos.helper _truncate_tokens).
+            tail_chars += head_chars - keep
+            head_chars = keep
+        if head_chars + tail_chars >= len(text):
+            return msg, 0  # nothing left to elide without cutting the head
+        if callable(marker):
+            marker = marker(text)  # a pointer to this text (see elided_pointer)
+        # A dispatch turn is cut by the limiter's cut too, which also keeps the
+        # newest order a merged turn carries (ContextFit.keep_head_cut).
+        new_text = (ContextFit.keep_head_cut(text, head_chars, tail_chars, marker) if keep
+                    else ContextFit.middle_cut(text, head_chars, tail_chars, marker))
+        return ContextFit._msg_with_text(msg, new_text), len(text) - len(new_text) + len(marker)
+
+    @staticmethod
+    def _msg_with_text(msg: dict, new_text: str) -> dict:
+        """``msg`` with its text replaced by ``new_text``.  Multimodal-aware:
+        the text parts become ONE part holding the new text (they were joined
+        to measure it; keeping the later ones too would send their text twice),
+        image parts are kept."""
+        new_msg = dict(msg)
+        if isinstance(new_msg.get('content'), list):
+            new_parts = []
+            replaced = False
+            for p in new_msg['content']:
+                if isinstance(p, dict) and p.get('type') == 'text':
+                    if not replaced:
+                        new_parts.append({**p, 'text': new_text})
+                        replaced = True
+                else:
+                    new_parts.append(p)
+            if not replaced:
+                new_parts.insert(0, {'type': 'text', 'text': new_text})
+            new_msg['content'] = new_parts
+        else:
+            new_msg['content'] = new_text
+        return new_msg
+
+    @staticmethod
+    def middle_cut(text: str, head_chars: int, tail_chars: int,
+                    marker: str) -> str:
+        """``text``'s first ``head_chars`` and last ``tail_chars`` characters with
+        ``marker`` between.  A cut never leaves half of a surrogate pair at
+        either edge: json.dumps would send it as a lone surrogate escape, which
+        llama.cpp refuses with a 500 (review of bb809af28)."""
+        head = text[:head_chars]
+        if head and 0xD800 <= ord(head[-1]) <= 0xDBFF:
+            head = head[:-1]
+        tail = text[-tail_chars:] if tail_chars else ''
+        if tail and 0xDC00 <= ord(tail[0]) <= 0xDFFF:
+            tail = tail[1:]
+        return head + marker + tail
+
+    @staticmethod
+    def _truncate_tool_call_arguments(msg: dict, room_tokens: int, marker,
+                                      model=None) -> tuple:
+        """Cut the arguments of the tool calls ``msg`` carries so they cost about
+        ``room_tokens`` together AS SENT; ``(new_msg, n_cut_chars)``.
+
+        Arguments stay one strict JSON object -- llama.cpp answers 500 "Failed
+        to parse tool call arguments as JSON" to anything else -- so a cut call's
+        arguments become ``{"trimmed_arguments": <head> marker <tail>}``.  Each
+        call gets an equal share of the room; one under its share is left as it
+        is.  Review of be96f2510: a call with 40k-char arguments kept whole with
+        its protected result sent 20,243 tokens against a 7,424 budget.
+
+        Sized on the ESCAPED result, not the raw text: json.dumps writes a quote
+        or a backslash as two characters and an emoji as a 12-character
+        surrogate escape, so a cut sized on the raw text stayed 10k-19k tokens
+        against 7,424 (review of f97b6bed8).  The cut shrinks until the sent
+        arguments fit, a few rounds at most.  ``marker`` is a string, or a
+        callable given the original arguments (it names the pointer)."""
+        from core.token_utils import count_tokens_for_text
+        calls = msg.get('tool_calls')
+        if not isinstance(calls, list) or not calls:
+            return msg, 0
+        share = max(1, int(room_tokens) // len(calls))
+        new_calls, n_cut = [], 0
+        for tc in calls:
+            fn = tc.get('function') if isinstance(tc, dict) else None
+            args = fn.get('arguments') if isinstance(fn, dict) else None
+            if (not isinstance(args, str)
+                    or count_tokens_for_text(json.dumps(args), model) <= share):
+                new_calls.append(tc)
+                continue
+            mark = marker(args) if callable(marker) else marker
+            chars = ContextFit.chars_for_tokens(args, share, model)
+            for _ in range(8):
+                tail_chars = chars // 2
+                cut = ContextFit.middle_cut(args, chars - tail_chars, tail_chars, mark)
+                sent = json.dumps({'trimmed_arguments': cut})
+                # As the body is counted and sent: the arguments are a JSON
+                # string INSIDE the tool_calls JSON, so escaped once more.
+                cost = count_tokens_for_text(json.dumps(sent), model)
+                if cost <= share or chars <= 0:
+                    break
+                chars = int(chars * share / cost * 0.9)
+            new_calls.append({**tc, 'function': {**fn, 'arguments': sent}})
+            n_cut += len(args) - len(cut) + len(mark)
+        if not n_cut:
+            return msg, 0
+        return {**msg, 'tool_calls': new_calls}, n_cut
+
+    @staticmethod
+    def chars_for_tokens(text: str, tokens: int, model=None) -> int:
+        """How many characters of ``text`` hold about ``tokens`` tokens, at the
+        text's OWN chars/token -- dense JSON runs ~2.5, prose ~4, so one fixed
+        ratio either over- or under-cuts.  Falls back to 3.5 for empty text."""
+        from core.token_utils import count_tokens_for_text
+        n = count_tokens_for_text(text, model) if text else 0
+        ratio = (len(text) / n) if n else 3.5
+        # 10% under: a cut's two ends tokenize a little worse than the average
+        # (measured: 2-17 tokens over a 700-token room without it).
+        return int(max(0, tokens) * ratio * 0.9)
+
+    @staticmethod
+    def must_keep_head(text: str, role='user') -> int:
+        """How many leading characters of ``text`` no cut may take: a REUSE
+        dispatch turn's marker and the user's words, up to and including
+        ``ACTION_STEPS_SEPARATOR``.  0 for any other message.
+
+        The ONE rule for both places that shorten a turn: the wire trim (which
+        passes the message's role) and the seats' token limiter (whose messages
+        are conversation turns only: autogen adds the system prompt after the
+        transforms).  Only a user turn is a dispatch turn: a system prompt that
+        happens to contain the separator is cut like any other (review of
+        f97b6bed8).  The cut both places make, ContextFit.keep_head_cut, also keeps the
+        newest order of a turn merged from several (ContextFit.newest_order_head)."""
+        if role != 'user' or not isinstance(text, str):
+            return 0
+        from core.constants import ACTION_STEPS_SEPARATOR
+        at = text.find(ACTION_STEPS_SEPARATOR)
+        return at + len(ACTION_STEPS_SEPARATOR) if at >= 0 else 0
+
+    @staticmethod
+    def newest_order_head(text: str):
+        """``(start, end)`` of the NEWEST order a dispatch turn carries -- its
+        ``ACTION_DISPATCH_PREFIX`` marker through its ``ACTION_STEPS_SEPARATOR``
+        -- or None when the text holds no complete order.
+
+        A user turn can carry several orders: the ROLE-ORDER-GUARD (hartos.helper
+        ToolMessageHandler) joins consecutive user turns, so action 3's order can
+        sit after action 1's in one message.  Ask it only of a dispatch turn
+        (ContextFit.must_keep_head > 0): a system prompt can hold both strings."""
+        from core.constants import ACTION_DISPATCH_PREFIX, ACTION_STEPS_SEPARATOR
+        if not isinstance(text, str):
+            return None
+        at = text.rfind(ACTION_STEPS_SEPARATOR)
+        if at < 0:
+            return None
+        start = text.rfind(ACTION_DISPATCH_PREFIX, 0, at)
+        if start < 0:
+            return None
+        return start, at + len(ACTION_STEPS_SEPARATOR)
+
+    @staticmethod
+    def reports_in(text) -> list:
+        """``[(start, end), ...]`` of the reports a dispatch turn carries: the
+        verdict ``{"status": "completed", ...}`` that the next order was sent
+        right after (reuse sends "<verdict>\\n\\n<order>" as one turn).
+
+        That verdict is where a finished action's result lives on: "Top 3
+        headlines: 1. ... | <link>".  The steps after it read it, not the raw
+        tool result.  Live 2026-11-29 01:59 (News Channel, request 1795897741,
+        row 9): the combine step's request had lost action 1's report to the
+        cut, held 902 of 3,452 characters of action 2's raw result, and the
+        model wrote three stories that were in neither feed.
+
+        Only a verdict directly before an order counts; one followed by other
+        text is not read as a report."""
+        if not isinstance(text, str):
+            return []
+        if ContextFit._REPORT_RE is None:
+            import re
+            from core.constants import ACTION_DISPATCH_PREFIX
+            order = re.escape(ACTION_DISPATCH_PREFIX)
+            ContextFit._REPORT_RE = re.compile(
+                r'\{\s*"status"\s*:\s*"completed"(?:(?!' + order + r').)*?\}'
+                r'(?=\s*' + order + r')', re.S)
+        return [m.span() for m in ContextFit._REPORT_RE.finditer(text)]
+
+    @staticmethod
+    def report_lead(text, role='user') -> int:
+        """How many leading characters of a dispatch turn are a finished
+        action's report sent ahead of the next order (reuse sends
+        "<verdict>\\n\\n<order>" as one turn): the index where that order
+        starts, or 0 when the turn does not open with a report.
+
+        ContextFit.must_keep_head keeps a turn whole up to its order's step list, which
+        for such a turn put the whole verdict inside the part no cut may take.
+        Review of e1af4b8f0 (rv_br5, probe_trim4, build #12's shape): a
+        2,747-character verdict stayed whole at 700 and 1,000 tokens of room,
+        the request ended at 1,551 tokens against budgets of 905 and 1,205,
+        and the system prompt was cut from 880 to 278 characters to pay for
+        it.  The order's marker and the user's words are what a turn cannot
+        lose; a report is text, and is cut from its end."""
+        if role != 'user' or not isinstance(text, str):
+            return 0
+        spans = ContextFit.reports_in(text)
+        if not spans or text[:spans[0][0]].strip():
+            return 0
+        from core.constants import ACTION_DISPATCH_PREFIX
+        at = text.find(ACTION_DISPATCH_PREFIX, spans[0][1])
+        return at if at > 0 and not text[spans[0][1]:at].strip() else 0
+
+    @staticmethod
+    def _report_led_cut(text: str, lead: int, keep: int, target_chars: int,
+                        marker: str) -> str:
+        """Cut a turn that opens with a report (ContextFit.report_lead): the order's
+        marker and words (``text[lead:keep]``) whole, and the room that is left
+        shared between the report ahead of them, kept from its start where its
+        first items are, and what follows the order (ContextFit.keep_head_cut).  A share
+        one side does not need goes to the other."""
+        report, body = text[:lead], text[lead:]
+        body_keep = keep - lead
+        room = max(0, target_chars - body_keep)
+        tail_want = len(body) - body_keep
+        report_room = min(len(report), max(room // 2, room - tail_want))
+        tail_room = min(tail_want, room - report_room)
+        new_report = (report if report_room >= len(report)
+                      else ContextFit.middle_cut(report, report_room, 0, marker))
+        new_body = (body if tail_room >= tail_want
+                    else ContextFit.keep_head_cut(body, body_keep, tail_room, marker))
+        return new_report + new_body
+
+    @staticmethod
+    def report_message_chars(report: str) -> int:
+        """How many characters of result a report (ContextFit.reports_in) carries: the
+        length of its ``message`` value.  Its status, action title and id say
+        nothing a later step can use; a report that cannot be read carries 0."""
+        try:
+            return len(str(json.loads(report).get('message') or ''))
+        except Exception:
+            pass
+        # A verdict that carries headlines often holds a quote that is not
+        # escaped ('... says "no deal" ...'): strict JSON refuses it, and the
+        # report then counted for nothing while the pipeline read it whole
+        # (hartos.helper.retrieve_json starts with json_repair; review of
+        # 77728045f, rv_br5: 0 here, 324 characters there).
+        try:
+            from json_repair import repair_json
+            read = json.loads(repair_json(report))
+            return len(str(read.get('message') or '')) if isinstance(read, dict) else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def keep_head_cut(text: str, keep: int, tail_chars: int, marker: str) -> str:
+        """``text``'s first ``keep`` characters whole, then ``marker``, then its
+        last ``tail_chars``: the cut both the trim and the limiter make of a
+        dispatch turn (ContextFit.must_keep_head).
+
+        When the turn carries a newer order than the one its head keeps
+        (ContextFit.newest_order_head), that order's marker is kept whole as well, out of
+        the tail's share, and the older text between the two is what goes: the
+        oldest text is cut first, never the latest order appended (owner,
+        2026-10-28).  Live 2026-10-28 21:32, agent 54 (llm_outbound rows 85-106):
+        seven of the nine requests the tool seats made during action 3 carried
+        its order only in a turn merged after action 1's; the cut kept action
+        1's head and elided action 3's, and the model repeated action 1's calls
+        until the fabrication gate gave the action up."""
+        from core.constants import WIRE_TRIM_MARKER
+        tail_chars = max(0, tail_chars)
+        span = ContextFit.newest_order_head(text)
+        if span is None or span[1] <= keep or span[0] >= len(text) - tail_chars:
+            # The newest order is the one the head keeps, or the tail holds it.
+            return ContextFit.middle_cut(text, keep, tail_chars, marker)
+        start, end = span
+        if start <= keep:
+            # It runs on from the head: one cut, after it.
+            return ContextFit.middle_cut(text, end, max(0, tail_chars - (end - keep)), marker)
+        room = tail_chars - (end - start)
+        if room >= len(text) - end:
+            # Everything after it fits: one cut, before it.
+            return ContextFit.middle_cut(text, keep, len(text) - start, marker)
+        room -= len(WIRE_TRIM_MARKER)
+        return (ContextFit.middle_cut(text[:end], keep, end - start, marker)
+                + ContextFit.middle_cut(text[end:], 0, max(0, room), WIRE_TRIM_MARKER))
+
+    @staticmethod
+    def ensure_user_turn(messages: list) -> bool:
+        """Give ``messages`` one role='user' turn if it has none; True when added.
+
+        Both model servers refuse a conversation without a user turn, and a
+        role='tool' result does not count: llama-server's Qwen3 chat template
+        raises a hard 500 "No user query found in messages." (measured
+        2026-09-03), and central's hosted Qwen endpoint answers a bare 400
+        "invalid request" (measured 2026-09-13, task #89).  The turn carries
+        WIRE_USER_SEED_TEXT and goes right after a leading system message.
+        Mutates ``messages`` in place; a no-op when any user turn exists.
+
+        One rule, two callers: the wire trim below applies it to the bodies it
+        intercepts (local llama-server ports only), and
+        ToolMessageHandler.validate_messages applies it on the agent path, the
+        only one of the two that sees a hosted endpoint's traffic.
+        """
+        from core.constants import WIRE_USER_SEED_TEXT
+        if not messages or any(isinstance(m, dict) and (m.get('role') or '') == 'user'
+                               for m in messages):
+            return False
+        idx = 1 if (isinstance(messages[0], dict)
+                    and messages[0].get('role') == 'system') else 0
+        messages.insert(idx, {'role': 'user', 'name': 'User',
+                              'content': WIRE_USER_SEED_TEXT})
+        # A last-resort guard, not a path: since the seats' limiters put the
+        # task turn back (protected_messages), a body without a user turn means
+        # it was lost upstream.  Loud and counted, so it is seen, not absorbed.
+        record_user_seed(
+            "wire-trim: seeded a user turn (WIRE_USER_SEED_TEXT) into a body with "
+            "none -- the real task turn was lost before the wire",
+            [m.get('role') for m in messages if isinstance(m, dict)])
+        return True
+
+    @staticmethod
+    def _guard_text(msg):
+        """``msg``'s content as the ROLE-ORDER-GUARD reads it: a content of
+        None reads as '' (validate_messages sets it so before the guard), a
+        missing content as None."""
+        content = msg.get('content')
+        return '' if content is None and 'content' in msg else content
+
+    @staticmethod
+    def role_order_runs(messages: list) -> tuple:
+        """The ROLE-ORDER-GUARD's plan for ``messages``: ``(runs, dropped)``.
+
+        ``runs``: lists of indices, in order.  A run is a turn the guard keeps
+        followed by the turns it joins into it (role_order_join): the same
+        role, not 'tool', neither side carrying tool_calls / function_call,
+        both contents strings.  ``dropped``: ``(index, why)`` for each message
+        the guard removes, ``why`` one of 'assistant', 'user' and
+        'terminate'.  Every message is in exactly one of the two.
+
+        One rule, two callers (the shape of ensure_user_turn): hartos.helper
+        ToolMessageHandler.validate_messages applies it to an agent's turns,
+        and fit_seat_history judges the turns it makes, so the seats' bound
+        sees the turns the wire reads.  Review rv_d6b2 F1: reuse posts a
+        verdict and the next order as two turns (555 of 555 in the live seat
+        dumps), and only the joined turn is a report (reports_in).  Pure: it
+        reads ``messages`` and changes nothing.
+        """
+        from core.constants import TERMINATE_TOKEN
+
+        def has_calls(msg):
+            return bool(msg.get('tool_calls') or msg.get('function_call'))
+
+        runs, dropped = [], []
+        last = len(messages) - 1
+        for i, msg in enumerate(messages):
+            role = (msg.get('role') or '').lower()
+            content = ContextFit._guard_text(msg)
+            calls = has_calls(msg)
+            empty = content is None or (isinstance(content, str) and content.strip() == '')
+            # An empty assistant message with no calls is an autogen
+            # placeholder, not a reply: llama-server's OpenAI endpoint answers
+            # 400 "Cannot have 2 or more assistant messages at the end of the
+            # list" (live 2026-05-08: Message[7]=Assistant,
+            # Message[8]={"content":"","role":"assistant"}, Message[10]=
+            # Assistant).  An empty USER message is the same placeholder seen
+            # from the other side: in a group chat another agent's turn reaches
+            # the speaker as role=user, so an agent that said nothing arrives as
+            # {"role": "user", "content": ""}.  The hosted Qwen endpoint answers
+            # any request holding one with a bare 400 "invalid request".
+            # Measured on central 2026-09-13: a recipe request opening with
+            # Message[0] user/Assistant "" failed, and the same conversation
+            # passed once that message had text or was removed, with or without
+            # its name field.
+            if role in ('assistant', 'user') and not calls and empty:
+                dropped.append((i, role))
+                continue
+            # A CONSUMED bare TERMINATE: the same class of artifact, a control
+            # token already acted on, carrying no content for the turn being
+            # built.  It matters because the join below CONCATENATES contents.
+            # A stale token joined into a later message makes
+            # hartos.helper._is_terminate_msg (a substring match, by design)
+            # fire on that message, and autogen applies the transform BEFORE any
+            # reply function (conversable_agent.py:2059) -- so
+            # check_termination_and_human_reply returns (True, None),
+            # generate_reply returns None, and run_chat breaks
+            # (groupchat.py:1190) without ever calling the model.  Measured
+            # live 2026-09-05, agent 88601674818 action 3: three attempts in
+            # 137 ms, llama-server /slots byte-identical across the turn, retry
+            # budget spent, HITL question repeating forever.
+            #
+            # Only a token that is NOT the last message qualifies.  A live
+            # TERMINATE still terminates; dropping that would loop the group
+            # chat forever, the opposite failure.  role='tool' is excluded for
+            # the same reason it is excluded from the join: a tool message is
+            # an answer slot keyed by tool_call_id, so dropping one always
+            # orphans its call and mints a placeholder over the real output.  A
+            # result that happens to read TERMINATE is a RESULT, never a control
+            # token.  Unlike the join case this one has not been observed in
+            # production; it is the same invariant applied at the sibling site,
+            # pinned by test.
+            if (not calls and i < last and role != 'tool' and isinstance(content, str)
+                    and content.strip() == TERMINATE_TOKEN):
+                dropped.append((i, 'terminate'))
+                continue
+            # Consecutive same-role turns join (the alternation rule behind the
+            # 400 above).  A message that carries tool_calls would lose its
+            # calls, so it never joins.  Nor does role='tool': a tool message is
+            # an ANSWER SLOT addressed by tool_call_id, not prose.  Joining two
+            # keeps only the first id, so every other call is left unanswered
+            # and ToolMessageHandler stamps HISTORICAL_TOOL_PLACEHOLDER over
+            # output that really was produced.  Measured live 2026-09-07 on the
+            # installed build: 104 occurrences across two log rotations, e.g.
+            # 03:47:27 merged indices 10..16 -- seven results into one message,
+            # six answers destroyed in a single call.  Nothing is lost by
+            # excluding them: consecutive tool messages are REQUIRED by the same
+            # API, one per tool_call in a parallel-call assistant message.
+            if runs:
+                first = messages[runs[-1][0]]
+                if ((first.get('role') or '').lower() == role and role != 'tool'
+                        and not has_calls(first) and not calls
+                        and isinstance(ContextFit._guard_text(first), str)
+                        and isinstance(content, str)):
+                    runs[-1].append(i)
+                    continue
+            runs.append([i])
+        return runs, dropped
+
+    @staticmethod
+    def role_order_join(messages: list, run: list) -> str:
+        """The text the turn ``run`` (two or more indices, role_order_runs)
+        gets from the ROLE-ORDER-GUARD: its parts joined by a blank line, an
+        empty part adding nothing.
+
+        The joined turn keeps its first part's name.  So when a person's seat
+        (core.constants.PERSON_SEATS) posted any part, the seats are recorded
+        out of band (note_merged_seats), the record _task_turn reads: live
+        2026-11-21 12:46:45, the reply "I am the child", joined after a
+        verifier verdict, left no person seat on the wire and was trimmed from
+        the next step's request.  Renaming the turn would put the verdict
+        under the person's name.  The one join both role_order_runs callers
+        make."""
+        from core.constants import PERSON_SEATS
+        parts = [messages[i] for i in run]
+        text = ContextFit._guard_text(parts[0])
+        for m in parts[1:]:
+            content = ContextFit._guard_text(m)
+            if content.strip():
+                text = text + '\n\n' + content if text.strip() else content
+        seats = {str(m.get('name') or '') for m in parts}
+        if len(parts) > 1 and seats & PERSON_SEATS:
+            note_merged_seats(text, seats)
+        return text
+
+    @staticmethod
+    def _drop_units(messages: list) -> dict:
+        """``id(message) -> the messages the drop must remove along with it``.
+
+        An assistant message that carries ``tool_calls`` and the role='tool'
+        messages answering it are one unit: removing the call and keeping a
+        result leaves an answer to a call the model never sees.  Measured on the
+        live llama-server (b10330, Qwen3.5-4B template, 2026-09-26): such a body
+        is accepted with 200 and renders the result as a bare ``<tool_response>``
+        user turn, no ``<tool_call>`` before it.  A result pairs with the NEAREST
+        earlier message announcing its ``tool_call_id``, since a model may reuse
+        ids across turns: a split result by its top-level ``tool_call_id``;
+        autogen's bundled reply, which the seats see before ToolMessageHandler
+        splits it into one message per call (fit_seat_history), by its
+        ``tool_responses`` ids.  The wire sees split results only (0 of 1,111
+        logged wire bodies carried a bundle, 2026-09-26), so its units are
+        unchanged by the second.  A message outside any unit is absent from
+        the map and drops alone.
+        """
+        units = {}
+        announcer = {}  # call id -> the nearest earlier message announcing it
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            if m.get('role') == 'assistant' and isinstance(m.get('tool_calls'), list):
+                for tc in m['tool_calls']:
+                    if isinstance(tc, dict) and isinstance(tc.get('id'), str):
+                        announcer[tc['id']] = m
+            elif m.get('role') == 'tool':
+                responses = m.get('tool_responses')
+                ids = ([m['tool_call_id']] if isinstance(m.get('tool_call_id'), str)
+                       else []) + [
+                    r['tool_call_id']
+                    for r in (responses if isinstance(responses, list) else [])
+                    if isinstance(r, dict) and isinstance(r.get('tool_call_id'), str)]
+                parent = next((announcer[c] for c in ids if c in announcer), None)
+                if parent is not None:
+                    unit = units.setdefault(id(parent), [parent])
+                    unit.append(m)
+                    units[id(m)] = unit
+        return units
+
+    @staticmethod
+    def _smallest_tokens(m, model, pointer_tokens, whole=None) -> int:
+        """The fewest tokens the wire's cut can leave of ``m``: its kept head
+        (must_keep_head, from report_lead), the cut's 64-token floor, its
+        pointer and the marker -- or ``m`` whole (``whole``, else its own
+        count) when that is less.  What trim_to_budget's report-turn rule
+        sizes a turn by."""
+        from core.constants import WIRE_TRIM_MARKER
+        from core.token_utils import (
+            count_tokens_for_messages, count_tokens_for_text, _content_to_text)
+        text = _content_to_text(m.get('content'))
+        keep = ContextFit.must_keep_head(text, m.get('role'))
+        head = text[ContextFit.report_lead(text, m.get('role')):keep] if keep else ''
+        # The cut leaves the head, its 64-token floor and its own mark.
+        return min(count_tokens_for_messages([m], model) if whole is None else whole,
+                   count_tokens_for_messages(
+                       [{'role': m.get('role') or 'user', 'content': head}],
+                       model) + 64 + pointer_tokens
+                   + count_tokens_for_text(WIRE_TRIM_MARKER, model))
+
+    @staticmethod
+    def _kept_carriers(messages, start, base, room, model, pointer_tokens,
+                       whole=None) -> list:
+        """The report turns of ``messages[start:]`` the drop keeps
+        (trim_to_budget, "A TURN THAT CARRIES A REPORT IS NOT DROPPED"):
+        newest first, each while its smallest form (_smallest_tokens) still
+        fits ``room``, skipping a turn of ``base`` (kept anyway) and a bare
+        "done"; the first that does not fit gives way with every older one.
+        ``whole``: ``id(turn) -> count_tokens_for_messages([turn])`` for the
+        turns the caller has counted, so none is counted again."""
+        from core.token_utils import _content_to_text
+        carriers = [m for m in messages[start:]
+                    if not m.get('tool_calls') and (m.get('role') or '') != 'tool'
+                    and ContextFit.reports_in(_content_to_text(m.get('content')))]
+        kept = []
+        for m in reversed(carriers):
+            if any(m is b for b in base):
+                continue
+            text = _content_to_text(m.get('content'))
+            if not any(ContextFit.report_message_chars(text[s:e])
+                       for s, e in ContextFit.reports_in(text)):
+                continue   # a bare "done": nothing a later step reads
+            cost = ContextFit._smallest_tokens(m, model, pointer_tokens,
+                                               whole=(whole or {}).get(id(m)))
+            if cost > room:
+                break      # this one and every older one give way
+            kept.append(m)
+            room -= cost
+        return kept
+
+    @staticmethod
+    def _drop_to_fit(messages, start, must_stay, kept_for_now, units, costs,
+                     need) -> list:
+        """The units of ``messages[start:]`` to remove, leftmost first, until
+        they save ``need`` tokens (``costs[i]`` is ``messages[i]``'s): the
+        wire's drop (trim_to_budget) and the seats' bound (fit_seat_history)
+        share it.  A unit (_drop_units) holding a message of ``must_stay`` is
+        never removed and frees nothing.  A unit holding one of
+        ``kept_for_now`` is not removed either, but counts as freed: the
+        seats' bound keeps it because the most generous wire keeps it, and
+        a wire with less room that drops it frees that much, so no later
+        unit goes on its account.  Each message is counted once, so the
+        walk is O(n)."""
+        stay = {id(m) for m in must_stay}
+        later = {id(m) for m in kept_for_now if m is not None}
+        at = {}
+        for i, m in enumerate(messages):
+            at.setdefault(id(m), []).append(i)
+        seen, saved, out = set(), 0, []
+        for i in range(start, len(messages)):
+            m = messages[i]
+            if id(m) in seen:
+                continue
+            unit = units.get(id(m), [m])
+            ids = {id(u) for u in unit}
+            seen |= ids
+            if ids & stay:
+                continue
+            cost = sum(costs[p] for u in ids for p in at.get(u, ()))
+            if not ids & later:
+                if saved >= need:
+                    break
+                out.append(unit)
+            saved += cost
+        return out
+
+    @staticmethod
+    def _keep_runs_apart(messages, runs, units, drops) -> list:
+        """``drops`` (units of ``messages`` from _drop_to_fit) less the units
+        that must stay so that the ROLE-ORDER-GUARD, run on what is left,
+        joins no two of ``runs`` (role_order_runs of ``messages``).
+
+        Removing every turn between two of one role puts them side by side,
+        and the guard, which runs after the seats, joins them.  A turn the
+        wire may drop is then welded onto one it never drops (the person's
+        task turn, a report turn), and the wire, which never saw that join,
+        drops a newer turn in its place.  So for each such pair the newest
+        removed turn between them stays.  The wire drops it anyway, and it
+        joins neither side: it was the run next to the later one."""
+        run_of = {id(messages[i]): r for r, run in enumerate(runs) for i in run}
+        at = {id(m): i for i, m in enumerate(messages)}
+        gone = {id(d) for unit in drops for d in unit}
+        for _ in range(len(runs)):
+            kept = [m for m in messages if id(m) not in gone]
+            back = []
+            for run in ContextFit.role_order_runs(kept)[0]:
+                for prev, i in zip(run, run[1:]):
+                    if run_of[id(kept[prev])] == run_of[id(kept[i])]:
+                        continue
+                    j = next((j for j in range(at[id(kept[i])] - 1, -1, -1)
+                              if id(messages[j]) in gone and id(messages[j]) in run_of),
+                             None)
+                    if j is not None:
+                        back.append(messages[j])
+            if not back:
+                break
+            for m in back:
+                gone -= {id(u) for u in units.get(id(m), [m])}
+        return [unit for unit in drops if all(id(u) in gone for u in unit)]
+
+    @staticmethod
+    def _autogen_sends(msg) -> list:
+        """What autogen 0.2.37 sends of ``msg``
+        (ConversableAgent._generate_oai_reply_from_client): a reply carrying
+        tool_responses goes out as those responses, plus the message itself
+        unless it is the role='tool' parent, whose content is not sent."""
+        responses = msg.get('tool_responses') if isinstance(msg, dict) else None
+        if not responses:
+            return [msg]
+        if msg.get('role') == 'tool':
+            return list(responses)
+        return list(responses) + [{k: v for k, v in msg.items() if k != 'tool_responses'}]
+
+    @staticmethod
+    def fit_seat_history(messages, room, model=None) -> list:
+        """The seats' bound on a turn the node's llama-server alone serves
+        (seat_window): ``messages`` whole when what autogen sends of them
+        (_autogen_sends) fits ``room`` (one slot, _turn_slot), else without
+        their oldest turns, and only turns the wire would drop anyway (owner
+        2026-12-05: "in the name of kv cache reuse we shd not compromise on
+        conversation quality as well").
+
+        It judges the turns the wire reads.  ToolMessageHandler runs after
+        the seats, and its ROLE-ORDER-GUARD joins consecutive same-role turns
+        (role_order_runs), so a StatusVerifier verdict and ChatInstructor's
+        next order reach the wire as ONE report turn, and a verdict followed
+        by the person's request as the task turn (review rv_d6b2 F1).  Each
+        run the guard joins is one turn here: judged on its joined text
+        (role_order_join), counted at its joined size, and removed whole or
+        not at all.  A message the guard drops counts nothing.
+
+        The wire's protected set and the newest turn stay; so do the opener
+        (the first role='user' turn, whose speaker _task_turn reads), the
+        newest message and every report turn a wire with this much room keeps
+        (_kept_carriers).  A wire with less room keeps fewer of those, so the
+        bound counts them as freed: it removes a turn only when every wire up
+        to one slot removes it too (_drop_to_fit).  Where removing the turns
+        between two kept ones of one role would let the guard join them, the
+        newest of those turns stays (_keep_runs_apart).  The price: the
+        history it hands on can pass one slot by those turns' size.  No
+        message is cut here: the wire's cut keeps head and tail and points at
+        the rest."""
+        from core.token_utils import count_tokens_for_messages, count_tokens_for_text
+        sends = [count_tokens_for_messages(ContextFit._autogen_sends(m), model)
+                 for m in messages]
+        if sum(sends) <= int(room):
+            return messages
+        runs = ContextFit.role_order_runs(messages)[0]
+        units = ContextFit._drop_units(messages)
+        costs = [0] * len(messages)   # what the guard hands on, by its first part
+        turns, parts_of = [], {}
+        for run in runs:
+            parts = [messages[i] for i in run]
+            if len(parts) == 1:
+                turn, costs[run[0]] = parts[0], sends[run[0]]
+            else:
+                turn = dict(parts[0], content=ContextFit.role_order_join(messages, run))
+                costs[run[0]] = count_tokens_for_messages(
+                    ContextFit._autogen_sends(turn), model)
+                for m in parts:
+                    units[id(m)] = parts
+            turns.append(turn)
+            parts_of[id(turn)] = parts
+        need = sum(costs) - int(room)
+        if need <= 0:
+            return messages
+        cost_of = {id(t): costs[run[0]] for t, run in zip(turns, runs)}
+
+        def members(kept):
+            return [m for t in kept if t is not None for m in parts_of[id(t)]]
+
+        base = []
+        for t in protected_messages(turns) + turns[-1:]:
+            if not any(t is b for b in base):
+                base.append(t)
+        pointer_tokens = count_tokens_for_text(
+            elided_pointer('0' * 12, 10 ** 6, 'an assistant turn') + '\n', model)
+        carriers = ContextFit._kept_carriers(
+            turns, 0, base,
+            int(room) - sum(ContextFit._smallest_tokens(t, model, pointer_tokens,
+                                                        whole=cost_of[id(t)])
+                            for t in base),
+            model, pointer_tokens,
+            # A turn's count is its own message's where autogen sends it as is.
+            {id(t): cost_of[id(t)] for t in turns if not t.get('tool_responses')})
+        opener = next((t for t in turns
+                       if isinstance(t, dict) and t.get('role') == 'user'), None)
+        drops = ContextFit._keep_runs_apart(messages, runs, units, ContextFit._drop_to_fit(
+            messages, 0, members(base), members(carriers + [opener]) + messages[-1:],
+            units, costs, need))
+        if not drops:
+            return messages
+        gone = {id(d) for unit in drops for d in unit}
+        logger.info("[SEAT-BOUND] %d of %d message(s) over one slot (%d tokens) "
+                    "removed here: each one the wire's drop would remove anyway",
+                    len(gone), len(messages), int(room))
+        return [m for m in messages if id(m) not in gone]
+
+    @staticmethod
+    def seat_window(max_messages, max_tokens, max_tokens_per_message, min_tokens=0,
+                    *, keep_first_message=False, turn_window=False, config_list=None):
+        """The seats' two context transforms, ``(history, tokens)``: autogen's
+        MessageHistoryLimiter and MessageTokenLimiter minus their
+        newest-message pop, with the protected set put back
+        (_seat_limiter_classes).
+
+        ``config_list``: a callable returning the turn's model list (the
+        registering module's get_llm_config()['config_list']).  When every
+        entry is the local llama-server (_wire_fits) the history transform
+        passes everything and the token transform caps bundled results (T4)
+        and bounds the history to one slot (fit_seat_history): the wire is
+        the one dropper.  Otherwise, and always without a reader (the
+        speaker-selection views), the configured window as before; with
+        ``turn_window`` the task turn keeps the served window's message room
+        on a [hosted, local] turn (turn_message_room)."""
+        history_cls, token_cls = _seat_limiter_classes()
+        history = history_cls(max_messages=max_messages,
+                              keep_first_message=keep_first_message)
+        tokens = token_cls(max_tokens=max_tokens,
+                           max_tokens_per_message=max_tokens_per_message,
+                           min_tokens=min_tokens)
+        history._config_list = tokens._config_list = config_list
+        tokens._turn_window = bool(turn_window)
+        return history, tokens
+
+    @staticmethod
+    def strip_pointers(msg: dict) -> dict:
+        """``msg`` with every pointer removed (the plain WIRE_TRIM_MARKER stays),
+        for a body whose elided text could not be saved."""
+        # The one pointer format, removed by the one stripper.
+        def sub(text):
+            return strip_elided_pointers(text, marker_line=True)
+        out = dict(msg)
+        if isinstance(out.get('content'), str):
+            out['content'] = sub(out['content'])
+        elif isinstance(out.get('content'), list):
+            out['content'] = [{**p, 'text': sub(p['text'])}
+                              if isinstance(p, dict) and isinstance(p.get('text'), str)
+                              else p for p in out['content']]
+        if out.get('tool_calls'):
+            calls = []
+            for tc in out['tool_calls']:
+                fn = tc.get('function') if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get('arguments'), str):
+                    try:
+                        obj = json.loads(fn['arguments'])
+                        if isinstance(obj, dict) and isinstance(
+                                obj.get('trimmed_arguments'), str):
+                            obj['trimmed_arguments'] = sub(
+                                obj['trimmed_arguments'])
+                            tc = {**tc, 'function': {**fn, 'arguments': json.dumps(obj)}}
+                    except ValueError as e:
+                        # Arguments that are not JSON carry no pointer to strip.
+                        logger.debug("wire-trim: call arguments not JSON: %s", e)
+                calls.append(tc)
+            out['tool_calls'] = calls
+        return out
+
+    @staticmethod
+    @_counting_once
+    def trim_to_budget(body: dict, _reserve: int = 0,
+                        _margin: int | None = None, _asked: bool = False,
+                        _costs: list | None = None) -> tuple:
+        """Return ``(trimmed_body, n_dropped, n_truncated_chars, est_before,
+        est_after, budget)``.
+
+        Trim policy (best-effort, idempotent):
+          1. budget = :func:`_message_budget`: per_slot - max_tokens - safety -
+             the tool schema's tokens, never below the messages' floor when a
+             schema is what takes it there (the floor the fit leaves beside it)
+          2. If under budget → return unchanged.
+          3. Left-drop non-system messages (preserve index 0 if role=system)
+             until the remaining set fits.  Never dropped: the system message,
+             the most-recent message, the newest role='user' message, the
+             task turn (:func:`_task_turn`, the initiator's newest turn), the
+             newest role='tool' message and the current order
+             (:func:`_current_order`).  An assistant message carrying tool_calls drops together with the
+             results answering it (:func:`ContextFit._drop_units`), and is kept with them
+             when one of them is never dropped.
+          4. If still over, cut the middle of the messages step 3 could not drop,
+             one at a time, until the set fits: the most-recent message first
+             when nothing protects it, then the protected ones, largest first.
+             Each is cut only as far as the others at their current size
+             require, never below 64 tokens nor below a dispatch turn's marker
+             and words (:func:`ContextFit.must_keep_head`), with ``WIRE_TRIM_MARKER`` where
+             its middle was so the LLM sees the truncation.
+          5. If STILL over, cut the middle of the system message the same way.
+          A cut keeps each message's head and tail (ContextFit.truncate_msg_content).
+          A body that is still over after step 5 is sent as is and logged as
+          an error.
+
+        Idempotent: calling on an already-trimmed body returns it unchanged.
+        Multimodal-aware: rebuilds list-shaped content preserving image
+        parts.
+
+        Reuses ``core.token_utils`` for token counting (single source) and
+        ``core.constants`` for the safety margin + marker (single source).
+        """
+        from core.constants import WIRE_TRIM_MARKER
+        from core.token_utils import (
+            count_tokens_for_messages, count_tokens_for_text, _content_to_text,
+        )
+
+        messages = list(body.get('messages') or [])
+        if not messages:
+            return body, 0, 0, 0, 0, 0
+
+        # ─── Guarantee at least one role='user' turn (before any budget math) ───
+        # llama-server's Qwen3 chat template raises a hard 500 "No user query
+        # found in messages." whenever the body reaches it with no user turn — a
+        # role='tool' result does NOT satisfy it.  Measured live 2026-09-03
+        # 03:40:07 (source autogen.reuse, roles [system, assistant, tool,
+        # assistant]): a reuse group-chat reply view lost its user anchor and the
+        # turn died with that 500.  The anchor logic further down only PRESERVES
+        # an existing user turn during trimming, and the whole trim path is
+        # skipped for under-budget bodies (this one was 4 short messages ~ far
+        # under budget), so a user-less small body sailed straight through the
+        # `est_before <= budget` early-return untouched.  The wire is the single
+        # chokepoint EVERY outbound body crosses (autogen + langchain + raw SDK),
+        # which is why the guard belongs here and not in a per-agent transform:
+        # ToolMessageHandler.validate_messages is registered per agent and was
+        # bypassed on this reply path (no seed line logged, body still user-less).
+        # Idempotent — strict no-op when a user turn already exists.
+        if ContextFit.ensure_user_turn(messages):
+            # Rebuild body so BOTH the under-budget early-return and the trim
+            # path carry the seed (the early-return returns `body` as-is; a fresh
+            # dict also makes `_apply_trim_to_request`'s `trimmed is body` check
+            # re-serialize the wire bytes, exactly like the max_tokens pin below).
+            body = dict(body)
+            body['messages'] = messages
             logger.info(
-                "wire-trim: asked the server about this body (the wire "
-                "counts %d tok); holding back %d instead of the fixed %d",
-                est_before + tools_tokens, _margin, _fixed_margin())
-    if _margin is not None:
-        budget = max(budget, _message_budget(
-            per_slot, max_tokens, tools_tokens, margin=_margin))
+                "wire-trim: seeded one user turn (body had no role='user' — would "
+                "trip llama-server's Qwen3 'No user query found in messages' 500).")
+        # For the one re-run with a reserve (see the end): its own copy of the
+        # list, which the drop and the cut below change in place.
+        _entry_body = dict(body, messages=list(messages))
+
+        model = body.get('model') or None
+        _named_max = body.get('max_tokens') or body.get('max_completion_tokens')
+        # The budget below RESERVES max_tokens out of the slot, but when the
+        # producer omits the field llama-server generates unbounded and the
+        # reservation is a lie.  Measured 2026-08-30 (llama rel 11.36-11.40,
+        # installed build): an autogen.reuse call with no max_tokens reached
+        # n_decoded=3,975, hit its 6,144-token slot ceiling AND exhausted the
+        # shared batch memory, collateral-failing a concurrent request whose
+        # 3,039 real tokens fit comfortably (#734).  So the wire pins the SAME
+        # value the budget math uses (below, once the prompt is counted).
+        _pin_max = 'max_tokens' not in body and 'max_completion_tokens' not in body
+
+        # ─── The tool schema occupies n_ctx too — count it or the budget is a lie ───
+        # llama-server bills prompt tokens for the SERIALISED TOOL SCHEMA exactly like
+        # message content, but this function only ever walked body['messages'], so the
+        # single largest consumer was invisible to the "zero-tolerance context overflow"
+        # guard. Measured 2026-08-07 over 1,407 real requests: the 29 that carried a
+        # tools block carried 67 tools ≈ 10,713 tokens — 2.6x an entire 4096 window and
+        # 87% of a 12288 one — and ALL 29 overflowed. The guard reported them as fitting.
+        #
+        # CLAUDE.md records why nothing upstream caught it either: autogen attaches
+        # system_message + tools AFTER transform_messages runs, so the frozen_debug
+        # "FULL INPUT MESSAGES DEBUG" dump is a messages-only view. The wire layer is the
+        # ONLY place the tools block is observable before it hits the socket, which makes
+        # counting it here not an optimisation but the whole point of the layer.
+        # Drop pydantic's Optional-boilerplate BEFORE charging the schema, so the
+        # budget reflects the bytes that actually reach the socket.  Compacting
+        # after this line would leave the budget pessimistic by exactly the saving
+        # and still fire the degrade branch below — the drift this layer exists to
+        # prevent.  Lossless (see ContextFit.compact_tool_schema): same tools, same
+        # arguments, same required set.
+        body, _schema_saved = ContextFit.compact_tool_schema(body, model)
+        if _schema_saved:
+            logger.debug("wire-trim: tool schema compacted, -%d tok", _schema_saved)
+
+        tools_tokens = _schema_tokens(body, model)
+
+        # The slot's ONE split, the one the selection path fits schemas by
+        # (schema_token_room -> core.agent_tools.fit_schema_to_ctx): the messages
+        # get _message_budget, and a schema past _schema_room cannot fit beside
+        # their floor.  A request that names no max_tokens is given the output
+        # half of the same split, output_token_budget, and pinned to it.  Its
+        # old pin, 2048 whatever the prompt left, cut the plan writer's 10-flow
+        # plan at 2048 with 3,772 tokens of the slot unused (2026-11-24).
+        per_slot = _get_budget_per_slot()
+        # EACH MESSAGE IS COUNTED ONCE, here, and its count kept beside it in
+        # ``costs``.  count_tokens_for_messages is a sum over messages, so the
+        # body's count is the sum of these; the drop, the cut and the room
+        # given back below keep that sum by recounting only the message they
+        # change.  They recounted the whole body for every candidate and
+        # every room given back: rv_d6b2's p3_cost, 1,786 ms per call on what
+        # the seats hand on of a 526-message session, 2,358 ms of a 900.  The
+        # one re-run with a reserve (see the end) starts from the same
+        # messages (_entry_body) and is handed these counts (``_costs``).
+        costs = (list(_costs) if _costs is not None
+                 else [count_tokens_for_messages([m], model) for m in messages])
+        _entry_costs = list(costs)
+        est_before = sum(costs)
+        max_tokens = (int(_named_max) if _named_max else
+                      output_token_budget(per_slot, est_before + tools_tokens))
+        if _pin_max:
+            body = dict(body)
+            body['max_tokens'] = max_tokens
+        budget = _message_budget(per_slot, max_tokens, tools_tokens)
+        if tools_tokens > _schema_room(per_slot):
+            # Say so LOUDLY: trimming messages cannot recover a schema that does
+            # not fit, so a quiet send here goes out over-length and llama-server
+            # rejects it anyway.  The fix is to prune the tool list for the
+            # persona, and an operator can only know that if this line names the
+            # cost.  It is never a schema the fit kept.
+            logger.error(
+                "wire-trim: the TOOL SCHEMA alone is %d tokens against an n_ctx of "
+                "%d (%d tool(s)), over the %d a schema may take beside the "
+                "messages' floor and the server's own overhead. Prune the tool "
+                "list for this agent; the request will very likely be rejected as "
+                "over-length.",
+                tools_tokens, per_slot, len(body.get('tools') or []),
+                _schema_room(per_slot))
+
         if est_before <= budget:
             return body, 0, 0, est_before, est_before, budget
 
-    # What a trim that elides adds -- the pointer explanation in the system
-    # message and the dropped results it names -- is only known once the
-    # trim has run.  So the trim runs aiming at the full budget and, when
-    # those additions then push it over, once more with exactly that much
-    # reserved (``_reserve``; see the end of this function).  A cut's own
-    # pointer is reserved in ``marker_tokens`` below.  The budget RETURNED
-    # is always the full one.
-    _sample_pointer = elided_pointer('0' * 12, 10 ** 6, 'an assistant turn')
-    _pointer_tokens = count_tokens_for_text(_sample_pointer + '\n', model)
-    full_budget = budget
-    budget = max(1, budget - int(_reserve))
-    elided = {}          # pointer_id -> record, saved once at the end
-    dropped_pointers = []
+        # About to cut.  The budget above holds back a flat guess of what the
+        # server bills beyond the wire's count; ask the server about THIS body
+        # and hold back what it says instead (_measured_margin).  Only here, so
+        # a body that fits pays nothing and behaves exactly as before.  The one
+        # re-run below is handed the answer and does not ask again.
+        if not _asked:
+            _asked = True
+            _margin = _measured_margin(body, est_before + tools_tokens)
+            if _margin is not None:
+                logger.info(
+                    "wire-trim: asked the server about this body (the wire "
+                    "counts %d tok); holding back %d instead of the fixed %d",
+                    est_before + tools_tokens, _margin, _fixed_margin())
+        if _margin is not None:
+            budget = max(budget, _message_budget(
+                per_slot, max_tokens, tools_tokens, margin=_margin))
+            if est_before <= budget:
+                return body, 0, 0, est_before, est_before, budget
 
-    def _remember(text, kind):
-        pid = _elided_id(text)
-        elided[pid] = {'text': text, 'kind': kind, 'at': time.time(),
-                       'request_id': _get_request_id()}
-        return elided_pointer(pid, len(text), kind)
+        # What a trim that elides adds -- the note that explains the pointers
+        # and names the dropped results (_pointer_note) -- is only known once the
+        # trim has run.  So the trim runs aiming at the full budget and, when
+        # those additions then push it over, once more with exactly that much
+        # reserved (``_reserve``; see the end of this function).  A cut's own
+        # pointer is reserved in ``marker_tokens`` below.  The budget RETURNED
+        # is always the full one.
+        _sample_pointer = elided_pointer('0' * 12, 10 ** 6, 'an assistant turn')
+        _pointer_tokens = count_tokens_for_text(_sample_pointer + '\n', model)
+        full_budget = budget
+        budget = max(1, budget - int(_reserve))
+        elided = {}          # pointer_id -> record, saved once at the end
+        dropped_pointers = []
+        # Where each drop began, in the list as it stands then.  Later drops
+        # never remove a message before the first one, so the smallest is
+        # still the first dropped message's place in the final list.
+        dropped_at = []
 
-    def _marker_for(msg):
-        kind = _ELIDED_KINDS.get(msg.get('role'), 'a message')
-        return lambda text: (WIRE_TRIM_MARKER + _remember(text, kind) + '\n')
+        def _remember(text, kind):
+            pid = _elided_id(text)
+            elided[pid] = {'text': text, 'kind': kind, 'at': time.time(),
+                           'request_id': _get_request_id()}
+            return elided_pointer(pid, len(text), kind)
 
-    has_system = bool(messages and isinstance(messages[0], dict)
-                      and messages[0].get('role') == 'system')
-    # Never dropped: the newest user message, the task turn, the newest
-    # tool result and the current order -- protected_messages, the one set the seats' context
-    # limiters keep too.  Each was added after a measured failure; the
-    # reasons live on that function.
-    protected = protected_messages(messages)
-    start = 1 if has_system else 0
-    n_dropped = 0
-    # A tool call and its results leave together or not at all (see
-    # _drop_units): review of 9ddc8b92d, probed, [system, User task,
-    # assistant tool_calls, StatusVerifier, tool] trimmed to [system, user,
-    # user, tool] -- the result kept, the call it answers dropped.
-    units = _drop_units(messages)
-    # A TURN THAT CARRIES A REPORT IS NOT DROPPED.  A finished action's
-    # verdict is the only record of its result once its raw result is gone
-    # (reports_in).  Merged into the protected task turn it stayed; sent as
-    # a turn of its own it was dropped whole with the oldest messages.
-    # Live 2026-11-29 07:36 IST (build #12, News Channel, request
-    # 1795917913): action 1's verdict held 12 BBC headlines with links,
-    # the combine step's request had lost that turn, and the reply was
-    # three Verge stories.  Such a turn is cut like any other message the
-    # drop keeps (it joins the candidates below).
-    #
-    # NEWEST FIRST, AS MANY AS FIT, AND ONLY THOSE THAT SAY SOMETHING.
-    # Keeping every such turn (e1af4b8f0) sent long runs over the budget:
-    # review by rv_br5 (probe_trim4), 6 actions with 600-character verdicts
-    # ended at 2,310 tokens against 805 and 1,405, 20 actions at 7,209,
-    # where the parent fitted 12 runs of 12; a bare "done" verdict was
-    # kept too.  So a report turn stays while its smallest form (its
-    # order's marker and words, and the cut's floor of its report) still
-    # fits beside the smallest form of what must stay anyway; the system
-    # prompt counts whole, it is never cut to make room for a report.
-    carriers = [m for m in messages[start:]
-                if not m.get('tool_calls') and (m.get('role') or '') != 'tool'
-                and reports_in(_content_to_text(m.get('content')))]
+        def _marker_for(msg):
+            kind = _ELIDED_KINDS.get(msg.get('role'), 'a message')
+            return lambda text: (WIRE_TRIM_MARKER + _remember(text, kind) + '\n')
 
-    def _smallest(m):
-        text = _content_to_text(m.get('content'))
-        keep = must_keep_head(text, m.get('role'))
-        head = text[report_lead(text, m.get('role')):keep] if keep else ''
-        # The cut leaves the head, its 64-token floor and its own mark.
-        return min(count_tokens_for_messages([m], model),
-                   count_tokens_for_messages(
-                       [{'role': m.get('role') or 'user', 'content': head}],
-                       model) + 64 + _pointer_tokens
-                   + count_tokens_for_text(WIRE_TRIM_MARKER, model))
+        has_system = bool(messages and isinstance(messages[0], dict)
+                          and messages[0].get('role') == 'system')
+        # Never dropped: the newest user message, the task turn, the newest
+        # tool result and the current order -- protected_messages, the one set the seats' context
+        # limiters keep too.  Each was added after a measured failure; the
+        # reasons live on that function.
+        protected = protected_messages(messages)
+        start = 1 if has_system else 0
+        n_dropped = 0
+        # A tool call and its results leave together or not at all (see
+        # ContextFit._drop_units): review of 9ddc8b92d, probed, [system, User task,
+        # assistant tool_calls, StatusVerifier, tool] trimmed to [system, user,
+        # user, tool] -- the result kept, the call it answers dropped.
+        units = ContextFit._drop_units(messages)
+        # A TURN THAT CARRIES A REPORT IS NOT DROPPED.  A finished action's
+        # verdict is the only record of its result once its raw result is gone
+        # (ContextFit.reports_in).  Merged into the protected task turn it stayed; sent as
+        # a turn of its own it was dropped whole with the oldest messages.
+        # Live 2026-11-29 07:36 IST (build #12, News Channel, request
+        # 1795917913): action 1's verdict held 12 BBC headlines with links,
+        # the combine step's request had lost that turn, and the reply was
+        # three Verge stories.  Such a turn is cut like any other message the
+        # drop keeps (it joins the candidates below).
+        #
+        # NEWEST FIRST, AS MANY AS FIT, AND ONLY THOSE THAT SAY SOMETHING.
+        # Keeping every such turn (e1af4b8f0) sent long runs over the budget:
+        # review by rv_br5 (probe_trim4), 6 actions with 600-character verdicts
+        # ended at 2,310 tokens against 805 and 1,405, 20 actions at 7,209,
+        # where the parent fitted 12 runs of 12; a bare "done" verdict was
+        # kept too.  So a report turn stays while its smallest form (its
+        # order's marker and words, and the cut's floor of its report) still
+        # fits beside the smallest form of what must stay anyway; the system
+        # prompt counts whole, it is never cut to make room for a report
+        # (ContextFit._kept_carriers, sized by ContextFit._smallest_tokens).
+        base = []
+        for m in protected + messages[-1:]:
+            if not any(m is b for b in base):
+                base.append(m)
+        cost_of = {id(m): c for m, c in zip(messages, costs)}
+        carrier_room = budget - sum(
+            ContextFit._smallest_tokens(m, model, _pointer_tokens, whole=cost_of[id(m)])
+            for m in base) - (costs[0] if has_system else 0)
+        kept_carriers = ContextFit._kept_carriers(messages, start, base, carrier_room,
+                                                  model, _pointer_tokens, cost_of)
+        must_stay = protected + messages[-1:] + kept_carriers
+        # The leftmost units that may go -- not the system prompt, not
+        # protected, not the newest message, each taken with the rest of its
+        # unit; a unit holding a message that must stay (a call whose result
+        # is the newest message) stays whole -- until the body fits, and not
+        # one more (owner 2026-12-05: "in the name of kv cache reuse we shd
+        # not compromise on conversation quality as well").  What a drop
+        # saves is its messages' own counts (``costs``, above).  Recounting
+        # the body after every drop was O(n^2): 176,623 message counts for a
+        # 603-message body (tests/unit/test_one_dropper_keeps_the_prompt_start.py).
+        drops = ContextFit._drop_to_fit(messages, start, must_stay, (), units, costs,
+                                        sum(costs) - budget)
+        if drops:
+            gone = {id(d) for unit in drops for d in unit}
+            dropped_at.append(next(i for i, m in enumerate(messages) if id(m) in gone))
+            costs[:] = [c for m, c in zip(messages, costs) if id(m) not in gone]
+            messages[:] = [m for m in messages if id(m) not in gone]
+            for unit in drops:
+                n_dropped += len(unit)
+                for d in unit:
+                    if isinstance(d, dict) and d.get('role') == 'tool':
+                        d_text = _content_to_text(d.get('content'))
+                        if d_text:
+                            dropped_pointers.append(_remember(d_text, 'a tool result'))
 
-    base = []
-    for m in protected + messages[-1:]:
-        if not any(m is b for b in base):
-            base.append(m)
-    carrier_room = budget - sum(_smallest(m) for m in base) - (
-        count_tokens_for_messages(messages[:1], model) if has_system else 0)
-    kept_carriers = []
-    for m in reversed(carriers):
-        if any(m is b for b in base):
-            continue
-        text = _content_to_text(m.get('content'))
-        if not any(report_message_chars(text[s:e])
-                   for s, e in reports_in(text)):
-            continue   # a bare "done": nothing a later step reads
-        cost = _smallest(m)
-        if cost > carrier_room:
-            break      # this one and every older one give way
-        kept_carriers.append(m)
-        carrier_room -= cost
-    must_stay = protected + messages[-1:] + kept_carriers
-    while True:
-        # Leftmost message that is not the system prompt, not protected and
-        # not the newest message -- the same "keep system + newest" floor --
-        # taken with the rest of its unit.  A unit holding a message that
-        # must stay (a call whose result is the newest message) stays whole.
-        drop = next((unit for unit in (units.get(id(messages[i]), [messages[i]])
-                                       for i in range(start, len(messages)))
-                     if not any(m is k for m in unit for k in must_stay)),
-                    None)
-        if drop is None:
-            break
-        messages[:] = [m for m in messages if not any(m is d for d in drop)]
-        n_dropped += len(drop)
-        for d in drop:
-            if isinstance(d, dict) and d.get('role') == 'tool':
-                d_text = _content_to_text(d.get('content'))
-                if d_text:
-                    dropped_pointers.append(_remember(d_text, 'a tool result'))
-        if count_tokens_for_messages(messages, model) <= budget:
-            break
+        # Each cut below sizes a message against everything else in the set plus
+        # two reserves: the envelope overhead of the message being cut, and the
+        # truncation marker prepended to it.  Previous bug: the marker was not
+        # reserved, so the cut message exceeded budget by the marker length
+        # (~7 tokens) and the wire request still tickled n_ctx.
+        _TOKENS_PER_MSG = 4  # OpenAI envelope overhead per message
+        marker_tokens = (count_tokens_for_text(WIRE_TRIM_MARKER, model)
+                         + _pointer_tokens)
 
-    # Each cut below sizes a message against everything else in the set plus
-    # two reserves: the envelope overhead of the message being cut, and the
-    # truncation marker prepended to it.  Previous bug: the marker was not
-    # reserved, so the cut message exceeded budget by the marker length
-    # (~7 tokens) and the wire request still tickled n_ctx.
-    _TOKENS_PER_MSG = 4  # OpenAI envelope overhead per message
-    marker_tokens = (count_tokens_for_text(WIRE_TRIM_MARKER, model)
-                     + _pointer_tokens)
+        n_truncated_chars = 0
+        total = sum(costs)   # the body's count, kept as each cut changes it
 
-    n_truncated_chars = 0
+        def _put(i, msg, cost=None):
+            # ``msg`` takes ``messages[i]``'s place, and ``costs`` and the
+            # body's count follow it.
+            nonlocal total
+            cost = count_tokens_for_messages([msg], model) if cost is None else cost
+            total += cost - costs[i]
+            costs[i] = cost
+            messages[i] = msg
 
-    # The drop above never removes a protected message or the newest one (nor
-    # a tool call whose result is the newest; that call is not cut), so
-    # when one of those is the oversized component, cutting its content is
-    # the only way to fit.  The cut once reached only messages[-1], and in the
-    # autogen.reuse conversations the anchor sits mid-list behind
-    # assistant/tool replies.  Measured 2026-08-30 19:35-19:46 on the
-    # installed build: system+anchor ~5597 tok against budget 3840 -- every
-    # trim ended in the STILL-over error below and llama-server rejected the
-    # turn, 95x in 11 minutes.  So the cut covers every message the drop
-    # kept: protecting a message from the drop must never make the trim
-    # unable to fit it.
-    #
-    # LARGEST FIRST.  Each message's room is computed with the others at their
-    # current size, so the order decides who is cut.  Anchor-first (the first
-    # cut) sized the anchor against a still-full task, floored it at 64
-    # tokens, then cut the task anyway and left budget unused: measured in the
-    # StatusVerifier seat (review of bac8f91c4), the Assistant's 2.7k-char
-    # result -- the thing the verifier must check -- went to ~224 chars while
-    # the user's 15k-char input was what needed cutting.  Shrinking the larger
-    # message first means the smaller one is only cut when the larger alone
-    # cannot make room.
-    #
-    # The NEWEST message is in the same pass.  It used to be cut first, in a
-    # separate step sized against the others at full size; in the
-    # StatusVerifier seat the anchor (the Assistant's result) IS the newest
-    # message, so it was floored while the 15k-char task was what needed
-    # cutting (review of 520c95e28, probed: anchor 2822 -> 247 chars, task
-    # cut anyway, est 569 of budget 740).  Deduplicated by identity: the
-    # newest message is often the anchor itself.  Room converts to chars at
-    # the message's own measured chars/token (_chars_for_tokens): a fixed 3.5
-    # over-counted dense text (JSON steps run ~2.5), so the cut left the
-    # message over its room.
-    #
-    # UNPROTECTED BEFORE PROTECTED.  When the newest message is protected by
-    # nothing (an assistant reply), it is cut before any protected message,
-    # whatever the sizes.  Largest-first decides only among the protected.
-    # The newest tool result used to be that unprotected message, and was
-    # floored at 64 tokens ahead of a whole task (review of 9ddc8b92d); it is
-    # protected now, so a 15k task and a 10.5k result share the cut, the
-    # larger first -- which can cut the middle of the task, the price of the result
-    # keeping real content (owner decision above).
-    #
-    # AND THE UNITS THEY PIN.  A protected tool result keeps its whole unit
-    # (_drop_units): the tool_calls message and every sibling result.  Those
-    # can be neither dropped nor, until the review of be96f2510, cut: a call
-    # with 40k-char arguments sent 20,243 tokens and three parallel ~16k
-    # results 8,307, each against a budget of 7,424.  They are unprotected
-    # candidates, so they are cut first, largest first; a call is cut in its
-    # arguments (_truncate_tool_call_arguments), a sibling in its content.
-    pinned = [m for m in messages
-              if any(m is k for u in (units.get(id(s), [s]) for s in must_stay)
-                     for k in u)]
-    candidates = []
-    for m in protected + messages[-1:] + pinned:
-        if not any(m is c for c in candidates):
-            candidates.append(m)
+        # The drop above never removes a protected message or the newest one (nor
+        # a tool call whose result is the newest; that call is not cut), so
+        # when one of those is the oversized component, cutting its content is
+        # the only way to fit.  The cut once reached only messages[-1], and in the
+        # autogen.reuse conversations the anchor sits mid-list behind
+        # assistant/tool replies.  Measured 2026-08-30 19:35-19:46 on the
+        # installed build: system+anchor ~5597 tok against budget 3840 -- every
+        # trim ended in the STILL-over error below and llama-server rejected the
+        # turn, 95x in 11 minutes.  So the cut covers every message the drop
+        # kept: protecting a message from the drop must never make the trim
+        # unable to fit it.
+        #
+        # LARGEST FIRST.  Each message's room is computed with the others at their
+        # current size, so the order decides who is cut.  Anchor-first (the first
+        # cut) sized the anchor against a still-full task, floored it at 64
+        # tokens, then cut the task anyway and left budget unused: measured in the
+        # StatusVerifier seat (review of bac8f91c4), the Assistant's 2.7k-char
+        # result -- the thing the verifier must check -- went to ~224 chars while
+        # the user's 15k-char input was what needed cutting.  Shrinking the larger
+        # message first means the smaller one is only cut when the larger alone
+        # cannot make room.
+        #
+        # The NEWEST message is in the same pass.  It used to be cut first, in a
+        # separate step sized against the others at full size; in the
+        # StatusVerifier seat the anchor (the Assistant's result) IS the newest
+        # message, so it was floored while the 15k-char task was what needed
+        # cutting (review of 520c95e28, probed: anchor 2822 -> 247 chars, task
+        # cut anyway, est 569 of budget 740).  Deduplicated by identity: the
+        # newest message is often the anchor itself.  Room converts to chars at
+        # the message's own measured chars/token (ContextFit.chars_for_tokens): a fixed 3.5
+        # over-counted dense text (JSON steps run ~2.5), so the cut left the
+        # message over its room.
+        #
+        # UNPROTECTED BEFORE PROTECTED.  When the newest message is protected by
+        # nothing (an assistant reply), it is cut before any protected message,
+        # whatever the sizes.  Largest-first decides only among the protected.
+        # The newest tool result used to be that unprotected message, and was
+        # floored at 64 tokens ahead of a whole task (review of 9ddc8b92d); it is
+        # protected now, so a 15k task and a 10.5k result share the cut, the
+        # larger first -- which can cut the middle of the task, the price of the result
+        # keeping real content (owner decision above).
+        #
+        # AND THE UNITS THEY PIN.  A protected tool result keeps its whole unit
+        # (ContextFit._drop_units): the tool_calls message and every sibling result.  Those
+        # can be neither dropped nor, until the review of be96f2510, cut: a call
+        # with 40k-char arguments sent 20,243 tokens and three parallel ~16k
+        # results 8,307, each against a budget of 7,424.  They are unprotected
+        # candidates, so they are cut first, largest first; a call is cut in its
+        # arguments (ContextFit._truncate_tool_call_arguments), a sibling in its content.
+        pinned = [m for m in messages
+                  if any(m is k for u in (units.get(id(s), [s]) for s in must_stay)
+                         for k in u)]
+        candidates = []
+        for m in protected + messages[-1:] + pinned:
+            if not any(m is c for c in candidates):
+                candidates.append(m)
 
-    def _reported(m):
-        """A tool result that a report in view covers (reports_in): the
-        next order was sent after a verdict whose message carries more text
-        than the 64-token floor would leave of this result
-        (report_message_chars: the message alone, not the verdict's title;
-        review of 060215388, a 228-character verdict whose message named
-        no item took a feed from 5 items to 1).  A bare "done" verdict
-        covers nothing.  Looked for up to the next call: a report after
-        that belongs to a later result."""
-        if (m.get('role') or '') != 'tool':
-            return False
-        text = _content_to_text(m.get('content'))
-        floor_chars = _chars_for_tokens(text, 64, model)
-        at = next(i for i, x in enumerate(messages) if x is m)
-        for later in messages[at + 1:]:
-            if later.get('tool_calls'):
+        def _reported(m):
+            """A tool result that a report in view covers (ContextFit.reports_in): the
+            next order was sent after a verdict whose message carries more text
+            than the 64-token floor would leave of this result
+            (ContextFit.report_message_chars: the message alone, not the verdict's title;
+            review of 060215388, a 228-character verdict whose message named
+            no item took a feed from 5 items to 1).  A bare "done" verdict
+            covers nothing.  Looked for up to the next call: a report after
+            that belongs to a later result."""
+            if (m.get('role') or '') != 'tool':
                 return False
-            later_text = _content_to_text(later.get('content'))
-            if any(report_message_chars(later_text[s:e]) > floor_chars
-                   for s, e in reports_in(later_text)):
-                return True
+            text = _content_to_text(m.get('content'))
+            floor_chars = ContextFit.chars_for_tokens(text, 64, model)
+            at = next(i for i, x in enumerate(messages) if x is m)
+            for later in messages[at + 1:]:
+                if later.get('tool_calls'):
+                    return False
+                later_text = _content_to_text(later.get('content'))
+                if any(ContextFit.report_message_chars(later_text[s:e]) > floor_chars
+                       for s, e in ContextFit.reports_in(later_text)):
+                    return True
+            return False
+
+        # REPORTED RAW RESULTS BEFORE THE REST.  Among the protected, a tool
+        # result whose action has since reported (_reported) is cut before the
+        # others, whatever the sizes.  Largest-first cut the turn that carried
+        # the earlier actions' reports down to its orders and left the raw
+        # result of an action that had already been summed up (live 2026-11-29
+        # 01:59, request 1795897741 row 9: 4,352 characters of reports and
+        # steps gone, 902 of a 3,452-character feed kept, and the combine step
+        # invented its stories).  The result is still read back by its pointer.
+        #
+        # A REPORT TURN THE DROP KEPT IS CUT WITH THE PROTECTED, NOT BEFORE
+        # THEM.  As an unprotected candidate it went to its floor first, while
+        # the first action's saved steps and the raw results stood whole, and
+        # the report it was kept for was gone (measured on build #12's shape
+        # after the review of e1af4b8f0).
+        def _cut_order(m):
+            held = (any(m is p for p in protected)
+                    or any(m is c for c in kept_carriers))
+            # The newest message last among them: it holds the newest report
+            # and the order now running, and at equal size the older report
+            # turns give way first (the candidates stand oldest first).
+            return (held, held and not _reported(m), m is messages[-1],
+                    -cost_of[id(m)])
+
+        cut_log = []  # (index, the message before its cut, characters cut)
+        for p in sorted(candidates, key=_cut_order):
+            if total <= budget:
+                break
+            # Always found: the drop skips every candidate (protected or newest).
+            p_idx = next(i for i, m in enumerate(messages) if m is p)
+            # The others' count: the body's less this message's.
+            overhead_tokens = (total - costs[p_idx]
+                               + _TOKENS_PER_MSG
+                               + marker_tokens)
+            p_text = _content_to_text(p.get('content'))
+            # A dispatch turn keeps its marker and words whatever its room
+            # (ContextFit.truncate_msg_content / ContextFit.must_keep_head): sized against a
+            # full-size tool result it went to the 64-token floor and lost them
+            # (review of 111c458b0).  The candidates after it are sized against
+            # what it kept.
+            room_for_p = max(64, budget - overhead_tokens)
+            new_p, n_cut = p, 0
+            if p.get('tool_calls'):
+                # A call is cut in its arguments AND its text, each in proportion
+                # to what it costs (review of f97b6bed8: a call carrying "Writing
+                # the file." was cut in neither, 20,416 tokens against 7,424).
+                args_tokens = count_tokens_for_text(
+                    json.dumps(p['tool_calls'], ensure_ascii=False), model)
+                text_tokens = (count_tokens_for_text(p_text, model)
+                               if p_text.strip() else 0)
+                args_room = max(1, room_for_p * args_tokens
+                                // max(1, args_tokens + text_tokens))
+                new_p, n_cut = ContextFit._truncate_tool_call_arguments(
+                    p, args_room,
+                    lambda t: (WIRE_TRIM_MARKER
+                               + _remember(t, 'tool call arguments') + '\n'),
+                    model)
+                room_for_p = max(64, room_for_p - args_room)
+            if p_text.strip():
+                target_chars = ContextFit.chars_for_tokens(p_text, room_for_p, model)
+                new_p, n_text = ContextFit.truncate_msg_content(
+                    new_p, target_chars, _marker_for(p), _content_to_text)
+                n_cut += n_text
+            if n_cut:
+                n_truncated_chars += n_cut
+                _put(p_idx, new_p)
+                cut_log.append((p_idx, p, n_cut))
+
+        # ROOM GIVEN BACK.  A candidate is sized against the others as they
+        # stood when its turn came, so the first one cut goes to its floor
+        # whenever the ones after it are still whole, and once those are cut
+        # too the request can end well under its budget with the first still
+        # at its floor.  Measured 2026-11-29 on row 9's shape (rv_br5): a
+        # 3,452-character feed sent as 236 characters while about 200 tokens
+        # of the budget went unused.  Each cut message is sized again from its
+        # own whole text against what the others ended as, in the order they
+        # were cut, and the larger piece is taken only when the request still
+        # fits.  A call's arguments are left as cut.  The note that explains
+        # the pointers is added after this and is paid for first: room taken
+        # here that it needed sent the whole trim round again with less, and
+        # that round cut a report (measured on the same fixture).
+        refill_budget = budget
+        if cut_log and not _reserve:
+            listed = dropped_pointers[-_ELIDED_LISTED_DROPS:]
+            note_cost = count_tokens_for_messages(
+                [ContextFit._pointer_note(listed)], model)
+            if note_cost * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
+                # No note will go (plain markers, below).  The pass keeps the
+                # reserve it had before the note became a message of its own,
+                # the explanation's text, so such a body is cut exactly as
+                # before (D6 round 1 moves the trim without changing it).
+                note_cost = count_tokens_for_text(
+                    ELIDED_POINTER_EXPLANATION + ' Removed earlier: '
+                    + ' '.join(listed) + '.', model)
+            refill_budget -= note_cost
+        for p_idx, original, old_cut in cut_log:
+            if total >= refill_budget:
+                break
+            if original.get('tool_calls'):
+                continue
+            o_text = _content_to_text(original.get('content'))
+            if not o_text.strip():
+                continue
+            room = refill_budget - (total - costs[p_idx]
+                                    + _TOKENS_PER_MSG + marker_tokens)
+            if room <= costs[p_idx]:
+                continue
+            again, new_cut = ContextFit.truncate_msg_content(
+                original, ContextFit.chars_for_tokens(o_text, room, model),
+                _marker_for(original), _content_to_text)
+            if new_cut >= old_cut:
+                continue
+            again_cost = count_tokens_for_messages([again], model)
+            if total - costs[p_idx] + again_cost > refill_budget:
+                continue
+            _put(p_idx, again, again_cost)
+            n_truncated_chars += new_cut - old_cut
+
+        # LAST resort: the SYSTEM message itself.  autogen.reuse builds its
+        # system prompt as persona boilerplate + the whole serialized recipe —
+        # measured 2026-08-30 20:06-20:20 on the installed build: 86 of 100
+        # STILL-over failures were this shape (sample: [system 28,154 chars,
+        # assistant 247]), each sent doomed and rejected by llama-server.  When
+        # the drop and the cut pass have both run and the set is STILL over, the
+        # system message is the only mass left; cutting its middle keeps the
+        # persona head and the actionable recipe tail.  Only reached
+        # when the alternative is a guaranteed reject.
+        if (total > budget
+                and has_system and len(messages) >= 1):
+            overhead_tokens = (total - costs[0]
+                               + _TOKENS_PER_MSG + marker_tokens)
+            room_for_system = max(64, budget - overhead_tokens)
+            target_chars = ContextFit.chars_for_tokens(
+                _content_to_text(messages[0].get('content')), room_for_system,
+                model)
+            new_sys, n_cut = ContextFit.truncate_msg_content(
+                messages[0], target_chars, _marker_for(messages[0]),
+                _content_to_text)
+            if n_cut:
+                n_truncated_chars += n_cut
+                _put(0, new_sys)
+
+        # ─── Pointers: save what was elided, then explain them -- or, when the
+        # store cannot be written, send plain markers (never a pointer to
+        # nothing).  A pointer that ended up cut out of a message is not saved.
+        budget = full_budget
+        sent = '\n'.join(_content_to_text(m.get('content')) + json.dumps(
+            m.get('tool_calls') or '', ensure_ascii=False) for m in messages)
+        listed = dropped_pointers[-_ELIDED_LISTED_DROPS:]
+        live = {pid: rec for pid, rec in elided.items()
+                if pid in sent or any(pid in lp for lp in listed)}
+        note = ContextFit._pointer_note(listed)
+        # The note is a message of its own: its cost is its text and its
+        # message envelope (count_tokens_for_messages), all reserved.
+        _added = count_tokens_for_messages([note], model) if live else 0
+        if live and _added * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
+            # A budget this small cannot spare the explanation for the text it
+            # needs: plain markers, as before pointers existed.
+            live = {}
+        if live and not _reserve:
+            if total + _added > full_budget:
+                return ContextFit.trim_to_budget(_entry_body, _reserve=_added,
+                                                 _margin=_margin, _asked=True,
+                                                 _costs=_entry_costs)
+        if not live and elided:
+            messages[:] = [ContextFit.strip_pointers(m) for m in messages]
+            total = count_tokens_for_messages(messages, model)
+        elif live and _save_elided(live):
+            # The note stands where the trim first changed the body: the
+            # first dropped message's place, or the first cut message's when
+            # that is earlier, taken back to the first message of its unit
+            # (ContextFit._drop_units): a cut tool result's note stands above
+            # the call it answers, never between the two (review rv_d6 F1:
+            # 6 of 119 logged eliding bodies would have been split, 2 of
+            # them a person's chat turns).  Never before the system message,
+            # which keeps the caller's bytes (a cut of it, the last resort
+            # above, carries its own pointer).  Everything before the note
+            # is the body as its caller built it, so the bytes a server's
+            # prompt cache can reuse end at the trim's own first change (or
+            # at the call above it), and "below" in the note is true of
+            # every pointer it explains except one in a cut system prompt.
+            # Before 2026-12-03 the note was appended to the system message,
+            # which changed the prompt's first bytes on every trim that
+            # elided (owner D6, "respect KV cache reuse").
+            first_change = max(start, min(
+                dropped_at + [i for i, _m, _c in cut_log], default=start))
+            unit = (ContextFit._drop_units(messages).get(id(messages[first_change]))
+                    if first_change < len(messages) else None)
+            if unit:
+                first_change = min(i for i, m in enumerate(messages)
+                                   if any(m is u for u in unit))
+            messages.insert(first_change, note)
+            total += _added
+        elif live:
+            messages[:] = [ContextFit.strip_pointers(m) for m in messages]
+            total = count_tokens_for_messages(messages, model)
+
+        # ─── Post-trim acceptance test — the trim is best-effort, so CHECK it ───
+        # Trimming can be structurally unable to reach the budget: every message
+        # it cuts keeps at least 64 tokens, and a tool call kept because its
+        # result is the newest message is not cut at all.  On 2026-08-29, when the trim could
+        # not yet cut the system message, that produced est 795 against a budget
+        # of 351 — over by 2.3x — and the request was sent anyway because `we
+        # truncated something` was treated as success.  llama-server then
+        # rejected it (11,236 > n_ctx 8192).  Say so here: a silent doomed
+        # request costs a full round trip and surfaces to the user as an
+        # unexplained failure (see #591 for the caller side).
+        _est_after = total
+        _wire_total = _est_after + tools_tokens
+        _per_slot = _get_budget_per_slot()
+        if _est_after > budget or _wire_total > _per_slot:
+            logger.error(
+                "[TRIM] trim could not reach budget — request is STILL over and "
+                "will very likely be rejected: messages %d tok + schema %d tok = "
+                "%d tok against n_ctx %d (budget was %d, %d msg(s) dropped, %d "
+                "char(s) truncated). Every message the trim may cut keeps at "
+                "least 64 tokens; the oversized component is %s.",
+                _est_after, tools_tokens, _wire_total, _per_slot, budget,
+                n_dropped, n_truncated_chars,
+                'the tool/function schema' if tools_tokens > _est_after
+                else 'the message content')
+
+        new_body = dict(body)
+        new_body['messages'] = messages
+        if _pin_max:
+            # The prompt the trim kept leaves at least what was reserved for the
+            # reply, and the reply is given it: the plan writer's request, its
+            # middle turns dropped, writes its plan in what they left.
+            new_body['max_tokens'] = max(
+                max_tokens, output_token_budget(per_slot, _est_after + tools_tokens))
+        return (new_body, n_dropped, n_truncated_chars,
+                est_before, _est_after, budget)
+
+    @staticmethod
+    def fit_for_url(url, body: dict) -> dict:
+        """``body`` fitted to the served window (trim_to_budget) when ``url``
+        is the node's own llama-server by the rule the httpx hooks trim by
+        (_is_target_request; the urllib hook asks the same rule and logs, but
+        does not trim); otherwise ``body`` itself, unchanged.
+
+        For a caller that posts outside httpx, so no hook fits its body: the
+        LangChain wrappers' requests path (hart_intelligence_entry
+        _pooled_post_with_refusal_check).  It fitted every body, so a call
+        to a hosted GPT_API was cut to the local slot, a window that is not
+        the hosted model's (D6 round 2, W10).  A URL urlsplit cannot parse
+        raises its ValueError."""
+        from urllib.parse import urlsplit
+        if not _is_target_request(urlsplit(str(url or '')), 'POST'):
+            return body
+        return ContextFit.trim_to_budget(body)[0]
+
+
+# ─── The seats' context window (ContextFit.seat_window) ──────────────────
+# Moved from hartos.helper (D6 round 2), so the seats' window and the wire's
+# drop live in one file and share one drop (ContextFit._drop_to_fit).
+#
+# autogen 0.2.37's MessageHistoryLimiter and MessageTokenLimiter both end the
+# same way (transforms.py:105-106 and :235-236):
+#
+#     if not transforms_util.is_tool_call_valid(truncated_messages):
+#         truncated_messages.pop()
+#
+# is_tool_call_valid() looks only at the FIRST message (role == 'tool',
+# transforms_util.py:117-118), and pop() removes the LAST.  So whenever the
+# window opens on a tool result, the limiter keeps that orphan and throws away
+# the newest message -- usually the instruction the agent is being asked to
+# answer.
+#
+# Live 2026-09-13 11:27:21, CREATE 87400889007 flow 1 action 3: the newest
+# message was ChatInstructor's recipe request.  The StatusVerifier's window
+# opened on two tool results, and the verifier got everything except the
+# request.  09:15-12:35 the same day, 255 of 1,549 ToolMessageHandler inputs
+# opened on a tool result; its own pre-steps explain at most 11 of them.
+#
+# The orphan is not handled here.  ToolMessageHandler comes next in every
+# chain that reaches a model and already converts or drops a leading tool
+# message (and any other orphan).  So the one correction is to put the newest
+# message back; the window is otherwise autogen's own.
+#
+# On a turn the local llama-server alone serves (_wire_fits of the seat's
+# model list) neither window applies: the wire fits every request of that
+# turn to the served window, so the history transform passes everything and
+# the token transform only caps bundled results and bounds the history to one
+# slot by what the wire would drop anyway (ContextFit.fit_seat_history).
+# Owner 2026-12-05: "in the name of kv cache reuse we shd not compromise on
+# conversation quality as well."
+_SEAT_LIMITER_CLASSES = None
+
+#: The name autogen's own counts are kept under in a counted_once block
+#: (core.token_utils.count_once, TokenLimiter.get_logs).
+#: transforms_util.count_text_tokens counts with its own model and its own
+#: rule for special tokens, so its numbers never answer for ours.
+_AUTOGEN_TEXT_COUNTER = 'autogen transforms_util.count_text_tokens'
+
+
+def _seat_fits_wire(reader) -> bool:
+    """The seat's turn is served only by the local llama-server
+    (:func:`_wire_fits` of ``reader()``).  No reader (a speaker-selection
+    view) or an unreadable list: False, the configured window, said as a
+    warning."""
+    if reader is None:
+        return False
+    try:
+        return _wire_fits(reader())
+    except Exception as e:
+        logger.warning("[SEAT-WINDOW] model list unreadable, configured window "
+                       "kept: %s", e)
         return False
 
-    # REPORTED RAW RESULTS BEFORE THE REST.  Among the protected, a tool
-    # result whose action has since reported (_reported) is cut before the
-    # others, whatever the sizes.  Largest-first cut the turn that carried
-    # the earlier actions' reports down to its orders and left the raw
-    # result of an action that had already been summed up (live 2026-11-29
-    # 01:59, request 1795897741 row 9: 4,352 characters of reports and
-    # steps gone, 902 of a 3,452-character feed kept, and the combine step
-    # invented its stories).  The result is still read back by its pointer.
-    #
-    # A REPORT TURN THE DROP KEPT IS CUT WITH THE PROTECTED, NOT BEFORE
-    # THEM.  As an unprotected candidate it went to its floor first, while
-    # the first action's saved steps and the raw results stood whole, and
-    # the report it was kept for was gone (measured on build #12's shape
-    # after the review of e1af4b8f0).
-    def _cut_order(m):
-        held = (any(m is p for p in protected)
-                or any(m is c for c in kept_carriers))
-        # The newest message last among them: it holds the newest report
-        # and the order now running, and at equal size the older report
-        # turns give way first (the candidates stand oldest first).
-        return (held, held and not _reported(m), m is messages[-1],
-                -count_tokens_for_messages([m], model))
 
-    cut_log = []  # (index, the message before its cut, characters cut)
-    for p in sorted(candidates, key=_cut_order):
-        if count_tokens_for_messages(messages, model) <= budget:
-            break
-        # Always found: the drop skips every candidate (protected or newest).
-        p_idx = next(i for i, m in enumerate(messages) if m is p)
-        others = messages[:p_idx] + messages[p_idx + 1:]
-        overhead_tokens = (count_tokens_for_messages(others, model)
-                           + _TOKENS_PER_MSG
-                           + marker_tokens)
-        p_text = _content_to_text(p.get('content'))
-        # A dispatch turn keeps its marker and words whatever its room
-        # (_truncate_msg_content / must_keep_head): sized against a
-        # full-size tool result it went to the 64-token floor and lost them
-        # (review of 111c458b0).  The candidates after it are sized against
-        # what it kept.
-        room_for_p = max(64, budget - overhead_tokens)
-        new_p, n_cut = p, 0
-        if p.get('tool_calls'):
-            # A call is cut in its arguments AND its text, each in proportion
-            # to what it costs (review of f97b6bed8: a call carrying "Writing
-            # the file." was cut in neither, 20,416 tokens against 7,424).
-            args_tokens = count_tokens_for_text(
-                json.dumps(p['tool_calls'], ensure_ascii=False), model)
-            text_tokens = (count_tokens_for_text(p_text, model)
-                           if p_text.strip() else 0)
-            args_room = max(1, room_for_p * args_tokens
-                            // max(1, args_tokens + text_tokens))
-            new_p, n_cut = _truncate_tool_call_arguments(
-                p, args_room,
-                lambda t: (WIRE_TRIM_MARKER
-                           + _remember(t, 'tool call arguments') + '\n'),
-                model)
-            room_for_p = max(64, room_for_p - args_room)
-        if p_text.strip():
-            target_chars = _chars_for_tokens(p_text, room_for_p, model)
-            new_p, n_text = _truncate_msg_content(
-                new_p, target_chars, _marker_for(p), _content_to_text)
-            n_cut += n_text
-        if n_cut:
-            n_truncated_chars += n_cut
-            messages[p_idx] = new_p
-            cut_log.append((p_idx, p, n_cut))
+def _seat_limiter_classes():
+    """autogen's two limiters with the newest message kept (see above), and
+    the all-local bound in place of their window (ContextFit.seat_window).
 
-    # ROOM GIVEN BACK.  A candidate is sized against the others as they
-    # stood when its turn came, so the first one cut goes to its floor
-    # whenever the ones after it are still whole, and once those are cut
-    # too the request can end well under its budget with the first still
-    # at its floor.  Measured 2026-11-29 on row 9's shape (rv_br5): a
-    # 3,452-character feed sent as 236 characters while about 200 tokens
-    # of the budget went unused.  Each cut message is sized again from its
-    # own whole text against what the others ended as, in the order they
-    # were cut, and the larger piece is taken only when the request still
-    # fits.  A call's arguments are left as cut.  The line that explains
-    # the pointers is added after this and is paid for first: room taken
-    # here that it needed sent the whole trim round again with less, and
-    # that round cut a report (measured on the same fixture).
-    refill_budget = budget
-    if cut_log and not _reserve:
-        refill_budget -= count_tokens_for_text(
-            ELIDED_POINTER_EXPLANATION + ' Removed earlier: ' + ' '.join(
-                dropped_pointers[-_ELIDED_LISTED_DROPS:]) + '.', model)
-    for p_idx, original, old_cut in cut_log:
-        if count_tokens_for_messages(messages, model) >= refill_budget:
-            break
-        if original.get('tool_calls'):
-            continue
-        o_text = _content_to_text(original.get('content'))
-        if not o_text.strip():
-            continue
-        others = messages[:p_idx] + messages[p_idx + 1:]
-        room = refill_budget - (count_tokens_for_messages(others, model)
-                                + _TOKENS_PER_MSG + marker_tokens)
-        if room <= count_tokens_for_messages([messages[p_idx]], model):
-            continue
-        again, new_cut = _truncate_msg_content(
-            original, _chars_for_tokens(o_text, room, model),
-            _marker_for(original), _content_to_text)
-        if new_cut >= old_cut:
-            continue
-        trial = messages[:p_idx] + [again] + messages[p_idx + 1:]
-        if count_tokens_for_messages(trial, model) > refill_budget:
-            continue
-        messages[p_idx] = again
-        n_truncated_chars += new_cut - old_cut
+    Built on first use, not at module level, so importing this module does
+    not import autogen (tests/unit/test_lazy_autogen_import.py).
+    """
+    global _SEAT_LIMITER_CLASSES
+    if _SEAT_LIMITER_CLASSES is not None:
+        return _SEAT_LIMITER_CLASSES
+    from autogen.agentchat.contrib.capabilities import transforms
 
-    # LAST resort: the SYSTEM message itself.  autogen.reuse builds its
-    # system prompt as persona boilerplate + the whole serialized recipe —
-    # measured 2026-08-30 20:06-20:20 on the installed build: 86 of 100
-    # STILL-over failures were this shape (sample: [system 28,154 chars,
-    # assistant 247]), each sent doomed and rejected by llama-server.  When
-    # the drop and the cut pass have both run and the set is STILL over, the
-    # system message is the only mass left; cutting its middle keeps the
-    # persona head and the actionable recipe tail.  Only reached
-    # when the alternative is a guaranteed reject.
-    if (count_tokens_for_messages(messages, model) > budget
-            and has_system and len(messages) >= 1):
-        others = messages[1:]
-        overhead_tokens = (count_tokens_for_messages(others, model)
-                           + _TOKENS_PER_MSG + marker_tokens)
-        room_for_system = max(64, budget - overhead_tokens)
-        target_chars = _chars_for_tokens(
-            _content_to_text(messages[0].get('content')), room_for_system,
-            model)
-        new_sys, n_cut = _truncate_msg_content(
-            messages[0], target_chars, _marker_for(messages[0]),
-            _content_to_text)
-        if n_cut:
-            n_truncated_chars += n_cut
-            messages[0] = new_sys
+    def dropped_newest(messages, kept):
+        # autogen pops only when the window's first message is a tool result,
+        # and after the pop that message is still first -- or nothing is left.
+        return (kept is not messages and bool(messages)
+                and (not kept or kept[0].get('role') == 'tool'))
 
-    # ─── Pointers: save what was elided, then explain them -- or, when the
-    # store cannot be written, send plain markers (never a pointer to
-    # nothing).  A pointer that ended up cut out of a message is not saved.
-    budget = full_budget
-    sent = '\n'.join(_content_to_text(m.get('content')) + json.dumps(
-        m.get('tool_calls') or '', ensure_ascii=False) for m in messages)
-    listed = dropped_pointers[-_ELIDED_LISTED_DROPS:]
-    live = {pid: rec for pid, rec in elided.items()
-            if pid in sent or any(pid in lp for lp in listed)}
-    _added = count_tokens_for_text(
-        ELIDED_POINTER_EXPLANATION + ' Removed earlier: '
-        + ' '.join(listed) + '.', model) if live else 0
-    if live and _added * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
-        # A budget this small cannot spare the explanation for the text it
-        # needs: plain markers, as before pointers existed.
-        live = {}
-    if live and not _reserve:
-        if count_tokens_for_messages(messages, model) + _added > full_budget:
-            return _trim_to_budget(_entry_body, _reserve=_added,
-                                   _margin=_margin, _asked=True)
-    if not live and elided:
-        messages[:] = [_strip_pointers(m) for m in messages]
-    elif live and _save_elided(live):
-        explanation = ELIDED_POINTER_EXPLANATION
-        if listed:
-            explanation += (' Removed earlier: ' + ' '.join(listed) + '.')
-        if has_system:
-            head = dict(messages[0])
-            head['content'] = (_content_to_text(head.get('content'))
-                               + explanation)
-            messages[0] = head
-        else:
-            messages.insert(0, {'role': 'system',
-                                'content': explanation.strip()})
-    elif live:
-        messages[:] = [_strip_pointers(m) for m in messages]
+    def note(which, newest):
+        logger.info(
+            f"[NEWEST-KEPT] autogen {which} opened its window on a tool "
+            f"result and would have dropped the newest message "
+            f"(role={newest.get('role')}, name={newest.get('name')}); kept it")
 
-    # ─── Post-trim acceptance test — the trim is best-effort, so CHECK it ───
-    # Trimming can be structurally unable to reach the budget: every message
-    # it cuts keeps at least 64 tokens, and a tool call kept because its
-    # result is the newest message is not cut at all.  On 2026-08-29, when the trim could
-    # not yet cut the system message, that produced est 795 against a budget
-    # of 351 — over by 2.3x — and the request was sent anyway because `we
-    # truncated something` was treated as success.  llama-server then
-    # rejected it (11,236 > n_ctx 8192).  Say so here: a silent doomed
-    # request costs a full round trip and surfaces to the user as an
-    # unexplained failure (see #591 for the caller side).
-    _est_after = count_tokens_for_messages(messages, model)
-    _wire_total = _est_after + tools_tokens
-    _per_slot = _get_budget_per_slot()
-    if _est_after > budget or _wire_total > _per_slot:
-        logger.error(
-            "[TRIM] trim could not reach budget — request is STILL over and "
-            "will very likely be rejected: messages %d tok + schema %d tok = "
-            "%d tok against n_ctx %d (budget was %d, %d msg(s) dropped, %d "
-            "char(s) truncated). Every message the trim may cut keeps at "
-            "least 64 tokens; the oversized component is %s.",
-            _est_after, tools_tokens, _wire_total, _per_slot, budget,
-            n_dropped, n_truncated_chars,
-            'the tool/function schema' if tools_tokens > _est_after
-            else 'the message content')
+    def same_message(kept_msg, original):
+        # The history limiter keeps the caller's dicts; the token limiter
+        # keeps deep copies whose content it may have cut from the tail
+        # (autogen's cut keeps the head).  So: the same dict, or the same
+        # speaker and call id with the kept content a head of the original.
+        if kept_msg is original:
+            return True
+        if not isinstance(kept_msg, dict) or not isinstance(original, dict):
+            return False
+        if any(kept_msg.get(k) != original.get(k)
+               for k in ('role', 'name', 'tool_call_id')):
+            return False
+        a, b = kept_msg.get('content'), original.get('content')
+        if isinstance(a, str) and isinstance(b, str):
+            return b.startswith(a[:200])
+        return a == b
 
-    new_body = dict(body)
-    new_body['messages'] = messages
-    if _pin_max:
-        # The prompt the trim kept leaves at least what was reserved for the
-        # reply, and the reply is given it: the plan writer's request, its
-        # middle turns dropped, writes its plan in what they left.
-        new_body['max_tokens'] = max(
-            max_tokens, output_token_budget(per_slot, _est_after + tools_tokens))
-    return (new_body, n_dropped, n_truncated_chars,
-            est_before, _est_after, budget)
+    def restore_protected(which, messages, kept, bound=None):
+        # Put back every message of the ONE protected set
+        # (protected_messages, which the wire trim never drops either) that
+        # autogen's window left out.  Live 2026-09-27, REUSE probe
+        # liveprobe_reuse_1: 99 of 113 ToolMessageHandler inputs held no
+        # message from User -- the token limiter keeps the newest ~2500
+        # tokens and the task turn is the oldest message -- so the user's
+        # words reached 4 of 77 LLM calls.  Each goes back in its place
+        # (before the first kept message that is newer), cut by ``bound``
+        # like any other message.
+        if kept is messages:
+            return kept
+        missing = [p for p in protected_messages(messages)
+                   if not any(same_message(k, p) for k in kept)]
+        if not missing:
+            return kept
+        kept = list(kept)
+
+        def original_index(k):
+            return next((i for i in range(len(messages) - 1, -1, -1)
+                         if same_message(k, messages[i])), len(messages))
+
+        for p in sorted(missing, key=lambda m: next(
+                i for i, x in enumerate(messages) if x is m)):
+            p_idx = next(i for i, x in enumerate(messages) if x is p)
+            at = next((j for j, k in enumerate(kept)
+                       if original_index(k) > p_idx), len(kept))
+            kept.insert(at, bound(p) if bound else p)
+            logger.info(
+                f"[PROTECTED-KEPT] autogen {which} dropped a protected "
+                f"message (role={p.get('role')}, name={p.get('name')}); "
+                f"put it back at {at}")
+        return kept
+
+    class HistoryLimiter(transforms.MessageHistoryLimiter):
+        #: Set by ContextFit.seat_window: a callable returning the turn's
+        #: model list, or None (a speaker-selection view: the window).
+        _config_list = None
+
+        def apply_transform(self, messages):
+            if _seat_fits_wire(self._config_list):
+                # The wire fits this turn; the token transform bounds it.
+                return messages
+            kept = super().apply_transform(messages)
+            newest = messages[-1] if messages else None
+            if dropped_newest(messages, kept) and all(m is not newest for m in kept):
+                # The window holds the caller's own dicts, and with room for
+                # two or more messages the newest is the last one autogen put
+                # in -- so the message it popped is exactly this one.
+                kept.append(newest)
+                note('MessageHistoryLimiter', newest)
+            return restore_protected('MessageHistoryLimiter', messages, kept)
+
+    class TokenLimiter(transforms.MessageTokenLimiter):
+        #: Set by ContextFit.seat_window, as HistoryLimiter._config_list.
+        _config_list = None
+        #: Set by seat_window(turn_window=True): the task turn gets the
+        #: served window's message room (_turn_room), see _widen_turns.
+        #: False: the configured caps only, as autogen's.
+        _turn_window = False
+
+        def apply_transform(self, messages):
+            if _seat_fits_wire(self._config_list):
+                # The wire fits this turn: only the bundled results are
+                # capped (T4, the split would undo any other cut) and the
+                # history is bounded to one slot by what the wire would
+                # drop anyway.  Each text is counted once (counted_once):
+                # in this call, and across the calls of a turn, which
+                # share the turn's counts (with_llm_context).
+                from core.token_utils import counted_once
+                with counted_once():
+                    return ContextFit.fit_seat_history(
+                        [self._bound_tool_responses(m) for m in messages],
+                        _turn_slot())
+            # autogen's per-message cut (_truncate_tokens below) is handed
+            # the text alone, never the role.  The texts of user turns --
+            # the only turns that keep their head (must_keep_head) -- are
+            # noted here so the cut can tell them apart.  Review of
+            # e1a1aa233: an assistant or tool message holding the separator
+            # kept its head too (~6,000 tokens against 2,500).
+            self._user_texts = {
+                m['content'] for m in messages
+                if isinstance(m, dict) and m.get('role') == 'user'
+                and isinstance(m.get('content'), str)}
+            self._room = self._turn_room()
+            kept = super().apply_transform(messages)
+            if dropped_newest(messages, kept):
+                # autogen cuts the newest message first, with nothing yet
+                # counted against the budget: to max_tokens_per_message, or to
+                # max_tokens when that is smaller.  Give it the same cut.
+                newest = self._bound_message(messages[-1])
+                kept.append(newest)
+                note('MessageTokenLimiter', newest)
+            kept = restore_protected('MessageTokenLimiter', messages, kept,
+                                     bound=self._bound_message)
+            kept = self._widen_turns(messages, kept)
+            return [self._bound_tool_responses(m) for m in kept]
+
+        def get_logs(self, pre_transform_messages, post_transform_messages):
+            # autogen's MessageTokenLimiter.get_logs (0.2.37): its line and
+            # its flag, from its count (transforms_util.count_text_tokens) of
+            # each message's 'content'.  Each text is counted once: the
+            # messages this transform hands on hold the texts it was handed,
+            # and autogen counted both lists whole, 83 ms of the chain's 303
+            # per call at 526 messages (rv_d6b2 p3_cost).  A text is counted
+            # once per turn too (count_once, under autogen's own name, so its
+            # numbers never stand in for core.token_utils' and the line stays
+            # autogen's); any other content once per call, known by the
+            # object itself, which both lists hold for the length of it.
+            from core.token_utils import count_once, counted_once
+            util = transforms.transforms_util
+            seen = {}
+
+            def count(content):
+                if isinstance(content, str):
+                    return count_once(content, _AUTOGEN_TEXT_COUNTER,
+                                      util.count_text_tokens)
+                if id(content) not in seen:
+                    seen[id(content)] = util.count_text_tokens(content)
+                return seen[id(content)]
+
+            with counted_once():
+                pre = sum(count(m['content']) for m in pre_transform_messages
+                          if 'content' in m)
+                post = sum(count(m['content']) for m in post_transform_messages
+                           if 'content' in m)
+            if post < pre:
+                return (f"Truncated {pre - post} tokens. "
+                        f"Number of tokens reduced from {pre} to {post}", True)
+            return "No tokens were truncated.", False
+
+        def _turn_room(self):
+            # The tokens one message of THIS turn's model may hold
+            # (turn_message_room, the wire's message floor of the live
+            # window; None for a hosted model), read per call: a session
+            # keeps its agents across turns and models
+            # (bind_agents_to_turn_model) and llama-server respawns on a tier
+            # change.  The turn's model list is the seat's reader's
+            # (seat_window's config_list: the registering module's
+            # get_llm_config, the list every seat is bound to).  None, the
+            # configured caps, when this limiter is not in turn-window mode,
+            # has no reader, or the room cannot be read.
+            if not self._turn_window or self._config_list is None:
+                return None
+            try:
+                room = turn_message_room(self._config_list())
+            except Exception as e:
+                logger.warning(f"[TURN-WINDOW] message room unreadable, "
+                               f"configured caps kept: {e}")
+                return None
+            return room if room and room > self._max_tokens_per_message else None
+
+        def _widen_turns(self, messages, kept):
+            # The task turn (_task_turn, one of the protected messages: the
+            # newest turn from a person's seat) carries the first step and
+            # the goal's or the person's words; it keeps up to the turn
+            # window's room instead of the per-message cap.  Only that one:
+            # autogen's loop above counted it at the configured cap, so the
+            # history it keeps is unchanged, and the wire trim is still the
+            # last bound.  Live 2026-11-21 (c461aaacc's measure): a CREATE
+            # step carried the coding goal's prompt cut to its first 1,000
+            # tokens, which ends inside workflow step 5, so steps 6-11 never
+            # reached a step.
+            if not self._room:
+                return kept
+            task = _task_turn(messages)
+            if task is None or not isinstance(task.get('content'), str):
+                return kept
+            kept = list(kept)
+            for j, k in enumerate(kept):
+                if not same_message(k, task) or k.get('content') == task['content']:
+                    continue
+                wide = self._truncate_str_to_tokens(task['content'], self._room)
+                if len(wide) > len(k.get('content') or ''):
+                    kept[j] = {**k, 'content': wide}
+            return kept
+
+        def _truncate_tokens(self, text, n_tokens):
+            # autogen keeps a message's first n tokens.  A REUSE dispatch
+            # turn keeps its marker and the user's words whole instead and
+            # loses only steps -- the rule the wire trim applies
+            # (ContextFit.must_keep_head).  Review of f97b6bed8: words over
+            # the 1,000-token per-message cap were cut here first, the
+            # "follow these steps:" boundary with them.
+            from core.constants import WIRE_TRIM_MARKER
+            role = ('user' if text in getattr(self, '_user_texts', ())
+                    else None)
+            keep = ContextFit.must_keep_head(text, role)
+            if not keep:
+                return super()._truncate_tokens(text, n_tokens)
+            util = transforms.transforms_util
+            if util.count_text_tokens(text) <= n_tokens:
+                return text
+            room = (n_tokens - util.count_text_tokens(text[:keep])
+                    - util.count_text_tokens(WIRE_TRIM_MARKER))
+            rest = text[keep:]
+            tail = ''
+            if room > 0 and rest:
+                tail = rest[-max(1, int(len(rest) * room
+                                        / max(1, util.count_text_tokens(rest))
+                                        * 0.9)):]
+            return ContextFit.keep_head_cut(text, keep, len(tail), WIRE_TRIM_MARKER)
+
+        def _bound_message(self, msg):
+            # The per-message cut autogen gives every message it keeps (head
+            # kept), for a message put back by restore_protected.  A copy:
+            # the original is the group chat's own.
+            msg = dict(msg)
+            util = transforms.transforms_util
+            if (util.is_content_right_type(msg.get('content'))
+                    and util.should_transform_message(
+                        msg, self._filter_dict, self._exclude_filter)):
+                msg['content'] = self._truncate_str_to_tokens(
+                    msg['content'],
+                    min(self._max_tokens, self._max_tokens_per_message))
+            return msg
+
+        def _bound_tool_responses(self, msg):
+            # autogen cuts a message's 'content' and never reads
+            # 'tool_responses'. A bundled tool reply carries every call's
+            # result there too, and ToolMessageHandler's split (#89) rebuilds
+            # one tool message per call from that list, so each cut above was
+            # undone before the request left. Live 2026-09-14 (#104),
+            # Guardian Convergence action 9: two search_long_term_memory
+            # results, 3,386,616 chars together, passed a 1000-token limit and
+            # every call to the hosted model was a bare 400. The bundle is one
+            # message, so its calls share that message's allowance, and only
+            # when they do not fit (ContextFit.cap_texts). New dicts only:
+            # the list may be the group chat's own.
+            responses = msg.get('tool_responses') if isinstance(msg, dict) else None
+            if not isinstance(responses, list) or not responses:
+                return msg
+            slots = [i for i, r in enumerate(responses)
+                     if isinstance(r, dict) and isinstance(r.get('content'), str)]
+            if not slots:
+                return msg
+            fitted = ContextFit.cap_texts(
+                [responses[i]['content'] for i in slots],
+                min(self._max_tokens, self._max_tokens_per_message))
+            bounded, cut = list(responses), False
+            for i, text in zip(slots, fitted):
+                if text != responses[i]['content']:
+                    bounded[i] = {**responses[i], 'content': text}
+                    cut = True
+            return {**msg, 'tool_responses': bounded} if cut else msg
+
+    _SEAT_LIMITER_CLASSES = (HistoryLimiter, TokenLimiter)
+    return _SEAT_LIMITER_CLASSES
 
 
 def _apply_trim_to_request(httpx_module, request, body: dict) -> tuple:
@@ -3283,8 +4230,8 @@ def _apply_trim_to_request(httpx_module, request, body: dict) -> tuple:
     update both here.
     """
     trimmed, n_dropped, n_truncated, est_before, est_after, budget = \
-        _trim_to_budget(body)
-    # `trimmed is body` iff NOTHING changed — _trim_to_budget returns the
+        ContextFit.trim_to_budget(body)
+    # `trimmed is body` iff NOTHING changed — ContextFit.trim_to_budget returns the
     # original object untouched only when the body already fit AND already
     # carried max_tokens.  Gating on the drop/truncate counts alone threw
     # away the max_tokens pin on the under-budget path (small prompts — the

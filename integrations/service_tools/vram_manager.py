@@ -10,6 +10,7 @@ Pattern from: integrations/vision/minicpm_installer.py (detect_gpu)
 
 import logging
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,8 +32,32 @@ def offload_fits(free_gb: float, model_gb: float) -> bool:
 #: Models that run in several measured modes, best first (each mode is the model's own flag set:
 #: avatarforcing_server.OFFLOAD_FLAGS).  suggest_offload_mode(need=...) picks among these by
 #: MEASURED fit and speed on this machine; models not listed keep the gpu/cpu_offload/cpu_only rule.
+#: Two modes are not CUDA modes (_suggest_measured_mode checks each mode's own device first):
+#: 'igpu', an integrated GPU through Vulkan, whose memory is the system's RAM; and 'cpu'.
 MODE_LADDER: Dict[str, Tuple[str, ...]] = {
     'avatarforcing': ('gpu', 'cpu_audio', 'cpu_audio_ft_int8'),
+    # The open mic's speech labeller (integrations/audio/speaker_turns.py).  Owner 2026-12-02
+    # 09:14 IST: NVIDIA when its free VRAM covers the model's measured need, then the iGPU when
+    # the running system's RAM leaves room for its measured footprint, and the CPU only last
+    # (and only when it keeps real time, owner 11-30).  d10_placement_v3.md.
+    'speaker-turns-nemotron-3': ('gpu', 'igpu', 'cpu'),
+    # The chat model (llama-server, Qwen3.5-4B with its vision projector), under its budget row
+    # 'llm_main' (LLM_BUDGET_KEY; its ledger row is 'llm', _ledger_key).  'cpu_projector' keeps the
+    # weights and KV cache on the GPU and runs the projector in RAM, its images capped at the owner's
+    # 1024 px (Nunba llama_config._mode_flags).  Owner 12-02 ~11:00 IST: "The face's swap moves the
+    # 4B projector to the CPU at 1024 px first; the 0.8B pauses (captions on the 4B) only if it
+    # still doesn't fit. Both revert the moment room returns."  projector_offload.md D1.
+    'llm_main': ('gpu', 'cpu_projector', 'cpu_only'),
+    # Whisper (speech to text), one row per faster-whisper budget key the catalog can pick
+    # (whisper_tool._vram_key_for_size): NVIDIA when its free VRAM covers that size's need, else
+    # the CPU at the same size.  CTranslate2 has no Vulkan, so there is no 'igpu' rung.  Build #20
+    # (12-02) started Whisper on a full card twice; each start hung 180 s and every open mic
+    # behind it got nothing (design_1202/whisper_on_the_ladder.md, rv_ladder_verdict.md).
+    'whisper_tiny': ('gpu', 'cpu'),
+    'whisper_base': ('gpu', 'cpu'),
+    'whisper_small': ('gpu', 'cpu'),
+    'whisper_medium': ('gpu', 'cpu'),
+    'whisper_large': ('gpu', 'cpu'),
 }
 #: A live session (a person watching) needs this real-time factor or better: frames made per
 #: frame shown.  Below it the face lags its voice, which is worse than the voice alone.
@@ -98,9 +123,13 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     # peaked at 971-989 MB streaming 512x512 (int8 weights, CUDA graphs).
     "avatarforcing":        (1.0,  1.0),
     "minicpm":              (6.0,  4.0),
-    # Speaker turns (Nemotron-3-Diarization through NeMo-Speech.cpp): CPU
-    # only, measured 2026-11-30 at about 155 MB of RAM and no GPU memory.
-    "speaker-turns-nemotron-3": (0.0, 0.0),
+    # Speaker turns (Nemotron-3-Diarization through NeMo-Speech.cpp's Vulkan
+    # build): MEASURED 2026-12-02 (b12_vk1, 7b) on the RTX 3070 Laptop, the
+    # label op's whole process peaked at 160 MiB of dedicated memory
+    # (nvidia-smi and the Windows GPU counters agree).  Booked only while the
+    # ladder (MODE_LADDER) places it on NVIDIA; its 'igpu' and 'cpu' modes
+    # take system RAM and book none.
+    "speaker-turns-nemotron-3": (160 / 1024, 160 / 1024),
     # Primary LLM (llama-server, Qwen3.5-4B Q4).  It is served by
     # llama_config/llamacpp_manager, not RuntimeToolManager, so nothing
     # calls allocate() for it -- but every OTHER selector must still
@@ -183,6 +212,165 @@ def _same_load(recorded: Optional[List[float]], tool_name: str) -> bool:
     return recorded == _declaration(tool_name)
 
 
+#: Where a Linux system keeps the Vulkan loader a GPU driver needs (libvulkan.so.1).
+_LINUX_LIBRARY_DIRS = ('/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/usr/lib64',
+                       '/usr/lib', '/lib/x86_64-linux-gnu', '/lib/aarch64-linux-gnu', '/lib64',
+                       '/lib')
+
+
+def _vulkan_loader_paths() -> List[str]:
+    """Where this system's Vulkan loader would be: Windows' System32\\vulkan-1.dll, Linux's
+    libvulkan.so.1 in the standard library folders; none on macOS (it has no system loader)."""
+    if sys.platform == 'win32':
+        root = os.environ.get('SystemRoot') or os.environ.get('WINDIR') or r'C:\Windows'
+        return [os.path.join(root, 'System32', 'vulkan-1.dll')]
+    if sys.platform.startswith('linux'):
+        return [os.path.join(folder, 'libvulkan.so.1') for folder in _LINUX_LIBRARY_DIRS]
+    return []
+
+
+def _free_ram_gb() -> Optional[float]:
+    """The system RAM free now, in GB, read the way the orchestrator reads it
+    (psutil.virtual_memory().available, model_orchestrator._get_compute_state); None when it
+    cannot be read."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1024 ** 3)
+    except Exception as e:
+        logger.debug(f"free RAM could not be read: {e}")
+        return None
+
+
+def _declared_ram_gb(tool_name: str) -> Optional[float]:
+    """The RAM ``tool_name`` declares: its catalog row's ram_gb, the one declared RAM figure (read
+    lazily, as the catalog's fit reads this module).  None when there is no row: nothing guessed.
+
+    A ladder key that is a budget key ('whisper_small') finds its row through the orchestrator's
+    one catalog-id to budget-key map, the first id it lists for that key ('stt-faster-whisper-
+    small'): without it the 'cpu' rung found no row for Whisper and never passed (rv_ladder F1)."""
+    try:
+        from integrations.service_tools.model_catalog import get_catalog
+        catalog = get_catalog()
+        row = catalog.get(tool_name)
+        if row is None:
+            from integrations.service_tools.model_orchestrator import ModelOrchestrator
+            row = next((catalog.get(cid) for cid, key
+                        in ModelOrchestrator._CATALOG_TO_VRAM_KEY.items()
+                        if key == tool_name and catalog.get(cid) is not None), None)
+    except Exception as e:
+        logger.debug(f"{tool_name}: its catalog row could not be read: {e}")
+        return None
+    ram = getattr(row, 'ram_gb', None)
+    return float(ram) if isinstance(ram, (int, float)) and ram > 0 else None
+
+
+def _peak_working_set_bytes(pid: Optional[int] = None) -> Optional[int]:
+    """The most system RAM the process ``pid`` (default: this one) has held: Windows' peak working
+    set; elsewhere this process's own maximum resident size.  None when it cannot be read."""
+    try:
+        import psutil
+        peak = getattr(psutil.Process(pid).memory_info(), 'peak_wset', None)
+        if peak:
+            return int(peak)
+    except Exception as e:
+        logger.debug(f"the peak working set could not be read: {e}")
+    if pid not in (None, os.getpid()):
+        return None
+    try:
+        import resource
+        most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(most) * (1 if sys.platform == 'darwin' else 1024)   # macOS: bytes; Linux: KiB
+    except Exception:
+        return None
+
+
+def _gpu_process_memory_bytes(pid: Optional[int] = None) -> Optional[Tuple[int, int]]:
+    """(dedicated, shared) GPU memory the process ``pid`` (default: this one) holds, in bytes, from
+    Windows' own "GPU Process Memory" counters (pdh.dll), summed over its adapters: the counters the
+    7b bench read, since nvidia-smi answers N/A per process under WDDM.  A process holding no GPU
+    memory has no counter instance: (0, 0).  None off Windows or when the counters cannot be read.
+    About 0.2-0.3 s (pdh lists every instance), so a worker reads it once, after its start."""
+    if sys.platform != 'win32':
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class _Value(ctypes.Structure):
+        _fields_ = [('CStatus', wintypes.DWORD), ('largeValue', ctypes.c_longlong)]
+
+    class _Item(ctypes.Structure):
+        _fields_ = [('szName', ctypes.c_wchar_p), ('FmtValue', _Value)]
+
+    fmt_large, more_data, no_data = 0x00000400, 0x800007D2, 0x800007D5
+    pid = os.getpid() if pid is None else int(pid)
+    try:
+        pdh = ctypes.WinDLL('pdh')
+        for name in ('PdhOpenQueryW', 'PdhAddEnglishCounterW', 'PdhCollectQueryData',
+                     'PdhGetFormattedCounterArrayW', 'PdhCloseQuery'):
+            getattr(pdh, name).restype = wintypes.DWORD
+        query = ctypes.c_void_p()
+        if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)) != 0:
+            return None
+    except Exception as e:
+        logger.debug(f"the GPU process counters could not be opened: {e}")
+        return None
+    try:
+        counters = []
+        for kind in ('Dedicated Usage', 'Shared Usage'):
+            counter = ctypes.c_void_p()
+            path = '\\GPU Process Memory(pid_%d_*)\\%s' % (pid, kind)
+            if pdh.PdhAddEnglishCounterW(query, ctypes.c_wchar_p(path), None,
+                                         ctypes.byref(counter)) != 0:
+                return None
+            counters.append(counter)
+        status = pdh.PdhCollectQueryData(query)
+        if status == no_data:
+            return 0, 0
+        if status != 0:
+            return None
+        totals = []
+        for counter in counters:
+            size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+            status = pdh.PdhGetFormattedCounterArrayW(counter, fmt_large, ctypes.byref(size),
+                                                      ctypes.byref(count), None)
+            if status != more_data:
+                totals.append(0)
+                continue
+            buf = ctypes.create_string_buffer(size.value)
+            if pdh.PdhGetFormattedCounterArrayW(counter, fmt_large, ctypes.byref(size),
+                                                ctypes.byref(count), buf) != 0:
+                return None
+            items = ctypes.cast(buf, ctypes.POINTER(_Item * count.value)).contents
+            totals.append(sum(i.FmtValue.largeValue for i in items if i.FmtValue.CStatus in (0, 1)))
+        return totals[0], totals[1]
+    except Exception as e:
+        logger.debug(f"the GPU process counters could not be read: {e}")
+        return None
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def mode_footprint_gb(mode: str, pid: Optional[int] = None) -> Optional[float]:
+    """What the process ``pid`` (default: this one) holds where ``mode`` puts it, in GB: the peak a
+    worker reports with its runs (VRAMManager.record_mode_measurement), which the ladder reads.
+      * 'cpu': system RAM, its peak working set (7b: 182 MiB for the speech labeller);
+      * 'igpu': system RAM too, its peak working set plus the shared GPU memory the integrated GPU
+        took from RAM (7b: 280 + 129 MiB);
+      * any other mode: NVIDIA memory, its dedicated GPU memory, the whole process (the 160 MiB the
+        labeller's budget states).
+    None when it cannot be read here (off Windows only the 'cpu' figure is read): nothing guessed."""
+    working_set = _peak_working_set_bytes(pid)
+    if mode == 'cpu':
+        return None if working_set is None else working_set / (1024 ** 3)
+    gpu = _gpu_process_memory_bytes(pid)
+    if gpu is None:
+        return None
+    dedicated, shared = gpu
+    if mode == 'igpu':
+        return None if working_set is None else (working_set + shared) / (1024 ** 3)
+    return dedicated / (1024 ** 3)
+
+
 def _nvidia_driver_supports_cuda12(driver_version: Optional[str]) -> bool:
     """True when an nvidia-smi driver_version is new enough for CUDA 12.
 
@@ -197,6 +385,59 @@ def _nvidia_driver_supports_cuda12(driver_version: Optional[str]) -> bool:
         return True
     floor = _CUDA12_MIN_DRIVER_WIN if sys.platform == "win32" else _CUDA12_MIN_DRIVER_LINUX
     return num >= floor
+
+
+_CUDA_VERSION_RE = re.compile(r"CUDA Version:\s*([0-9]+\.[0-9]+)")
+
+
+def nvidia_smi_cuda_version(text: Optional[str]) -> Optional[str]:
+    """The "CUDA Version: X.Y" the plain nvidia-smi header prints (the
+    highest CUDA version the driver runs), as 'X.Y', or None when the text
+    has no such line.  The one parser of that line: driver_cuda_level below
+    and Nunba's desktop/ai_installer.py (_nvidia_cuda_readiness) read it
+    here."""
+    m = _CUDA_VERSION_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+# driver_cuda_level's answers by driver version ('591.44' -> '13.1').  The
+# level changes only with the driver.
+_DRIVER_CUDA_LEVELS: Dict[str, Optional[str]] = {}
+
+
+def driver_cuda_level() -> Optional[str]:
+    """The highest CUDA version the NVIDIA driver runs ('13.1'), or None when
+    no NVIDIA driver version is known (detect_gpu) or the level cannot be
+    read.
+
+    Not part of detect_gpu(): ``--query-gpu`` has no field for it, so it
+    costs a second nvidia-smi run, and only an install asks for it (Nunba's
+    choice of a torch build, tts.package_installer.gpu_torch_builds).  Read
+    once per driver version; a run that fails or times out is not
+    remembered, so the next ask tries again.
+    """
+    driver = (vram_manager.detect_gpu() or {}).get("driver_version")
+    if not driver:
+        return None
+    if driver in _DRIVER_CUDA_LEVELS:
+        return _DRIVER_CUDA_LEVELS[driver]
+    from core.subprocess_safe import run_bounded
+    try:
+        result = run_bounded([_resolve_nvidia_smi()], timeout=_nvidia_smi_timeout())
+    except Exception as e:
+        logger.debug(f"nvidia-smi CUDA level not read: {e}")
+        return None
+    if result.returncode != 0:
+        return None
+    level = nvidia_smi_cuda_version(result.stdout)
+    _DRIVER_CUDA_LEVELS[driver] = level
+    return level
+
+
+def _nvidia_smi_timeout() -> float:
+    """Seconds an nvidia-smi run may take (HEVOLVE_NVIDIA_SMI_TIMEOUT, 15 by
+    default); see detect_gpu for why it is this long."""
+    return float(os.environ.get('HEVOLVE_NVIDIA_SMI_TIMEOUT', '15'))
 
 
 _NVIDIA_SMI_PATH: Optional[str] = None
@@ -309,6 +550,13 @@ def _win_gpu_vram_gb_from_registry() -> float:
 LLM_LEDGER_KEY = 'llm'
 LLM_BUDGET_KEY = 'llm_main'
 
+
+def _ledger_key(tool_name: str) -> str:
+    """The ledger row ``tool_name`` books its GPU room under: the chat model's budget row books
+    as LLM_LEDGER_KEY (llm_reserve_gb and free_vram_for read the same pair); any other tool under
+    its own name."""
+    return LLM_LEDGER_KEY if tool_name == LLM_BUDGET_KEY else tool_name
+
 # Where the chat model is.  UNKNOWN: nobody has said (a node with a remote
 # chat model, central, a test).  PENDING_GPU: a start that lands on the GPU
 # is under way and its server is not up yet, the only state that holds room
@@ -384,6 +632,9 @@ class VRAMManager:
         # `refresh_gpu_info` TTL reset on purpose — that reset is what let the
         # fork/exec storm restart every cycle on accelerator-less hosts.
         self._vendor_tools_absent: Optional[bool] = None
+        # True once no Vulkan loader was found (vulkan_present): latched for the process, as
+        # the vendor tools' absence is.
+        self._vulkan_absent: bool = False
         # Bundled mode: GPU state is stable (one model loaded at startup).
         # Poll every 120s not 30s to reduce subprocess overhead.
         _bundled = os.environ.get('NUNBA_BUNDLED') == '1'
@@ -405,6 +656,10 @@ class VRAMManager:
         # worked left it (llm_start_began / llm_start_ended).
         self._llm_starts: int = 0
         self._llm_start_outcome: Optional[str] = None
+        # The MODE_LADDER['llm_main'] mode the starts under way said they land in, and the mode
+        # the chat model's server last started in (llm_mode).  None: no start said one.
+        self._llm_start_mode: Optional[str] = None
+        self._llm_mode: Optional[str] = None
 
         # Measured VRAM usage telemetry: tool → actual model_size_gb seen
         # after a successful load.  Populated via record_actual_usage() —
@@ -463,7 +718,7 @@ class VRAMManager:
                         try:
                             rtf = v.get('rtf') or []
                             declared = v.get('declared')
-                            self._modes[str(k)] = {
+                            row = {
                                 'peak_gb': float(v.get('peak_gb') or 0.0),
                                 'rtf': [float(x) for x in rtf
                                         if isinstance(x, (int, float)) and x > 0][-RTF_SAMPLES:],
@@ -471,6 +726,18 @@ class VRAMManager:
                                 # row written before rows carried it.
                                 'declared': ([float(x) for x in declared]
                                              if isinstance(declared, list) else None)}
+                            # A start found no device of this mode's kind under this Vulkan
+                            # loader (_mode_absent).  Kept, or every restart of the app would
+                            # cost one more refused start (hartos-91, d10 placement Rev 3).
+                            absent = v.get('absent')
+                            if isinstance(absent, list):
+                                row['absent'] = [int(x) for x in absent]
+                            # The part of the model's 'gpu' need this mode leaves off the GPU
+                            # (record_mode_measurement share_gb).
+                            share = v.get('share_gb')
+                            if isinstance(share, (int, float)) and share > 0:
+                                row['share_gb'] = float(share)
+                            self._modes[str(k)] = row
                         except (AttributeError, TypeError, ValueError) as e:
                             logger.debug(f"VRAM measured: mode row {k!r} skipped: {e}")
         except Exception as e:
@@ -581,13 +848,28 @@ class VRAMManager:
 
     def record_mode_measurement(self, tool_name: str, mode: str,
                                 peak_gb: Optional[float] = None,
-                                rtf: Optional[float] = None) -> None:
-        """A run of ``tool_name`` in ``mode`` on this machine: its CUDA peak (the MAX seen is
-        kept) and its real-time factor (the last RTF_SAMPLES are kept; for a live face the minimum
-        decides an offload mode, the median (typical_rtf) the 'gpu' mode).
-        Out-of-range values are ignored, as record_actual_usage ignores them."""
+                                rtf: Optional[float] = None,
+                                absent: bool = False,
+                                share_gb: Optional[float] = None) -> None:
+        """A run of ``tool_name`` in ``mode`` on this machine: its peak (the MAX seen is kept; CUDA
+        memory for a CUDA mode, system RAM for 'igpu' and 'cpu': mode_footprint_gb) and its
+        real-time factor (the last RTF_SAMPLES are kept; for a live face the minimum decides an
+        offload mode, the median (typical_rtf) the 'gpu' mode).
+        Out-of-range values are ignored, as record_actual_usage ignores them.
+
+        ``absent``: a start in ``mode`` found no device of its kind here (an 'igpu' start whose
+        Vulkan device list holds no integrated GPU).  The row keeps the Vulkan loader's stamp
+        (vulkan_present), and the ladder passes the mode over while the stamp is unchanged
+        (_mode_absent): a driver install or update changes it, and the mode is tried again.  A
+        run in the mode clears the mark.  Kept with the speeds and peaks, in the same store.
+
+        ``share_gb``: the part of the model's 'gpu' need that ``mode`` leaves off the GPU, read on
+        this machine (the latest reading is kept, as the file it is read from can be replaced).  For
+        the chat model's 'cpu_projector': its projector file plus the projector compute buffer its
+        server logged at a GPU start, recorded by Nunba's spawn.  mode_need_gb reads it."""
         if not tool_name or not mode:
             return
+        stamp = self.vulkan_present() if absent else None
         with self._alloc_lock:
             entry = self._mode_row(tool_name, mode)
             if entry is None:
@@ -596,10 +878,19 @@ class VRAMManager:
                 entry = self._modes[f"{tool_name}@{mode}"] = {'peak_gb': 0.0, 'rtf': []}
                 if mode == 'gpu':
                     entry['declared'] = _declaration(tool_name)
+            ran = False
             if isinstance(peak_gb, (int, float)) and 0 < peak_gb <= 64.0:
                 entry['peak_gb'] = round(max(entry['peak_gb'], float(peak_gb)), 3)
+                ran = True
             if isinstance(rtf, (int, float)) and 0 < rtf <= 100.0:
                 entry['rtf'] = (entry['rtf'] + [round(float(rtf), 3)])[-RTF_SAMPLES:]
+                ran = True
+            if absent and stamp:
+                entry['absent'] = [int(x) for x in stamp]
+            elif ran:
+                entry.pop('absent', None)
+            if isinstance(share_gb, (int, float)) and 0 < share_gb <= 64.0:
+                entry['share_gb'] = round(float(share_gb), 6)
             self._persist_measured()
 
     def _load_reading(self, tool_name: str) -> Optional[float]:
@@ -666,18 +957,21 @@ class VRAMManager:
         readings turned slow while it was busy stayed "heard" for good, since the face was never
         run again to measure it (review of the typical-speed gate, 29 Nov).  A reply on a face
         that cannot keep up is still heard by the page's own buffer rule.  In memory only: a
-        restart opens it again.  Keyed by tool, since each tool retries one mode (the face its
-        'gpu', the phonetic model its 'cpu': cpu_keeps_up); ``mode`` only names it in the log."""
+        restart opens it again.  Keyed by (tool, mode): the face retries only its 'gpu' and the
+        phonetic model only its 'cpu' (cpu_keeps_up), so their windows are as they were, and the
+        speech labeller retries up to three modes, each in a window of its own (hartos-84,
+        d10 placement Rev 3)."""
         import time
         now = time.time()
         probe = getattr(self, '_speed_probes', None)
         if probe is None:
             probe = self._speed_probes = {}
-        opened = probe.get(tool_name)
+        key = (tool_name, mode)
+        opened = probe.get(key)
         if opened is not None and now - opened < SPEED_PROBE_WINDOW_S:
             return True
         if opened is None or now - opened >= SPEED_PROBE_EVERY_S:
-            probe[tool_name] = now
+            probe[key] = now
             logger.info(f"{tool_name}: its {mode} mode measured under real time here; trying it "
                         f"once more to measure it again")
             return True
@@ -698,6 +992,72 @@ class VRAMManager:
             return None
         mid = len(runs) // 2
         return runs[mid] if len(runs) % 2 else (runs[mid - 1] + runs[mid]) / 2
+
+    def _live_enough(self, tool_name: str, mode: str) -> bool:
+        """``mode`` may take a live turn: its typical speed is real time or better (typical_rtf);
+        or it is not measured enough yet, so its first runs measure it; or its hourly retry is open
+        (_speed_probe_open).  The 'gpu' mode's rule, for any mode that is judged the same way (the
+        integrated GPU), so the rule is not copied."""
+        rtf = self.typical_rtf(tool_name, mode)
+        if rtf is None or rtf >= LIVE_RTF:
+            return True
+        return self._speed_probe_open(tool_name, mode)
+
+    def vulkan_present(self) -> Optional[Tuple[int, int]]:
+        """The Vulkan loader's (size, mtime_ns) when a GPU driver installed one here, else None.
+
+        A plain file check (_vulkan_loader_paths): no native code is loaded.  A negative is
+        latched for the process, as the vendor tools' absence is (_probe_gpu).  The stamp is what
+        an absent mark keeps (record_mode_measurement): a driver install or update changes it.
+
+        A loader is a driver, not a device: every NVIDIA desktop has vulkan-1.dll and no
+        integrated GPU.  Only the worker can see a device's kind, so the worker decides and
+        records a miss.  Nunba has two detectors that are not reused here, for that reason and
+        for layering (HARTOS does not import Nunba, see get_allocations_display):
+        desktop/ai_installer.py (~183-321, NVIDIA to cuda, AMD or Intel to vulkan) and
+        llama/llama_installer.py (~541-617).  Both detect a vendor or a driver, not a device of
+        kind IGPU."""
+        if self._vulkan_absent:
+            return None
+        for path in _vulkan_loader_paths():
+            try:
+                found = os.stat(path)
+            except OSError:
+                continue
+            return int(found.st_size), int(found.st_mtime_ns)
+        self._vulkan_absent = True
+        logger.info("no Vulkan loader on this system; integrated-GPU modes are passed over "
+                    "for the life of this process")
+        return None
+
+    def _mode_absent(self, tool_name: str, mode: str, stamp: Tuple[int, int]) -> bool:
+        """A start in ``mode`` found no device of its kind under the Vulkan loader whose stamp is
+        ``stamp`` (record_mode_measurement(absent=True)); a changed loader is tried again."""
+        entry = self._mode_row(tool_name, mode) or {}
+        return entry.get('absent') == [int(x) for x in stamp]
+
+    def _ram_covers(self, tool_name: str, mode: str, free_ram_gb: Optional[float]) -> bool:
+        """The system RAM free now covers ``mode``'s footprint: its measured peak
+        (record_mode_measurement; for 'igpu' the working set plus the shared GPU memory, both
+        system RAM: mode_footprint_gb), else the model's declared RAM (its catalog row's ram_gb:
+        nothing guessed), plus MODE_HEADROOM_GB.  Owner 12-02 09:14: "understanding what's the
+        usage for the running system and ... the new model's memory footprint".
+
+        A mode that moves a share of the model off the GPU (record_mode_measurement share_gb: the
+        chat model's 'cpu_projector') takes that share in RAM, so the share is its footprint
+        (projector_offload.md D5: the first CPU encode failed, "failed to allocate CPU buffer of
+        size 672405504", while RAM was short)."""
+        if free_ram_gb is None:
+            return False
+        share = (self._mode_row(tool_name, mode) or {}).get('share_gb')
+        if share:
+            return free_ram_gb >= share + MODE_HEADROOM_GB
+        peak, _rtf = self.mode_measurement(tool_name, mode)
+        if peak is None:
+            peak = _declared_ram_gb(tool_name)
+            if peak is None:
+                return False
+        return free_ram_gb >= peak + MODE_HEADROOM_GB
 
     # ── GPU Detection ────────────────────────────────────────────
 
@@ -784,8 +1144,7 @@ class VRAMManager:
         # log.  15s gives slow systems breathing room without leaving
         # zombie nvidia-smi processes around.  Override via env for
         # truly degraded systems.
-        _nvsmi_timeout = float(os.environ.get(
-            'HEVOLVE_NVIDIA_SMI_TIMEOUT', '15'))
+        _nvsmi_timeout = _nvidia_smi_timeout()
 
         # 1) nvidia-smi — zero-dependency, works on any NVIDIA GPU system.
         # Resolve the binary (PATH, else DriverStore) so a card whose driver
@@ -1082,9 +1441,13 @@ class VRAMManager:
 
     # ── The chat model's room ───────────────────────────────────
 
-    def llm_start_began(self, on_gpu: bool) -> None:
+    def llm_start_began(self, on_gpu: bool, mode: Optional[str] = None) -> None:
         """Say a start of the chat model is under way, and whether it lands
-        on the GPU.  Called at the decision, before anything else is started
+        on the GPU.  ``mode``: the MODE_LADDER['llm_main'] mode it starts in, when
+        the start says one; llm_reserve_gb then holds that mode's need, and
+        llm_mode answers it once the start has served (projector_offload.md B2:
+        a restart into 'cpu_projector' holds 'cpu_projector''s room, not the
+        whole 4B's).  Called at the decision, before anything else is started
         beside it, so a voice or a face that asks first is told the room is
         spoken for.  Live 28 Nov 2026 19:51 IST (8 GB card): a 3.8 GB voice
         was placed "fit=gpu" at :25.4 with 7.83 GB free, the two
@@ -1097,7 +1460,10 @@ class VRAMManager:
         with self._alloc_lock:
             if self._llm_starts == 0:
                 self._llm_start_outcome = None
+                self._llm_start_mode = None
             self._llm_starts += 1
+            if mode is not None:
+                self._llm_start_mode = mode
             if on_gpu:
                 self._llm_placement = LLM_PLACEMENT_PENDING_GPU
             elif self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
@@ -1115,17 +1481,28 @@ class VRAMManager:
             if started:
                 self._llm_start_outcome = (LLM_PLACEMENT_ON_GPU if on_gpu
                                            else LLM_PLACEMENT_NOT_ON_GPU)
+                if self._llm_start_mode is not None:
+                    self._llm_mode = self._llm_start_mode
             self._llm_starts = max(0, self._llm_starts - 1)
             if self._llm_starts == 0:
                 self._llm_placement = (self._llm_start_outcome
                                        or LLM_PLACEMENT_UNKNOWN)
                 self._llm_start_outcome = None
+                self._llm_start_mode = None
 
     def llm_placement(self) -> str:
         return self._llm_placement
 
+    def llm_mode(self) -> Optional[str]:
+        """The MODE_LADDER['llm_main'] mode the chat model's server last started
+        in, as that start said (llm_start_began); None when no start in this
+        process said one (a server started elsewhere and adopted)."""
+        return self._llm_mode
+
     def llm_reserve_gb(self) -> float:
-        """GB held back for a chat model that is on its way to the GPU.
+        """GB held back for a chat model that is on its way to the GPU: the
+        need of the mode its start said (mode_need_gb), else the llm_main
+        budget's min_vram, as before modes.
 
         The one reader for can_fit and ModelOrchestrator.select_best.  Zero
         unless the placement is PENDING_GPU and the server has not booked
@@ -1136,6 +1513,11 @@ class VRAMManager:
             return 0.0
         if (self._allocations.get(LLM_LEDGER_KEY) or 0.0) > 0:
             return 0.0
+        mode = self._llm_start_mode
+        if mode is not None and mode in MODE_LADDER.get(LLM_BUDGET_KEY, ()):
+            need = self.mode_need_gb(LLM_BUDGET_KEY, mode)
+            if need is not None:
+                return float(need)
         effective = self.get_effective_budget(LLM_BUDGET_KEY)
         return float(effective[0]) if effective else 0.0
 
@@ -1264,15 +1646,27 @@ class VRAMManager:
 
     # ── Offload strategy ─────────────────────────────────────────
 
-    def suggest_offload_mode(self, tool_name: str, need: Optional[str] = None) -> str:
+    def suggest_offload_mode(self, tool_name: str, need: Optional[str] = None,
+                             running: bool = False, below: Optional[str] = None,
+                             leave_gb: float = 0.0) -> str:
         """Suggest the best offload mode for a tool.
 
         Returns: 'gpu' | 'cpu_offload' | 'cpu_only'; for a MODE_LADDER model asked with a
         ``need`` ('live': a person watches; 'async': made to be played later), one of its
         modes or 'cpu_only'.  ``need=None`` answers exactly as before for every model.
+
+        ``running``: the caller's own process for this tool is alive now, so the free VRAM
+        measured already lacks its own booking, and that booking counts back
+        (_suggest_measured_mode).  A caller whose process is not running passes nothing: a
+        booking it still holds then is a dead process's, and counting it would count the same
+        memory twice (the face asks only when it has no port; avatar-lowvram, d10 Rev 3).
+
+        ``below`` and ``leave_gb`` (a MODE_LADDER model only): the swap's step down asks which
+        mode below the one the model runs in now fits once ``leave_gb`` is left free beside it for
+        the model that asked for room (projector_offload.md D4 rev 3, hartos-91's B1).
         """
         if need is not None and tool_name in MODE_LADDER:
-            return self._suggest_measured_mode(tool_name, need)
+            return self._suggest_measured_mode(tool_name, need, running, below, leave_gb)
         gpu = self.detect_gpu()
         if not (gpu["cuda_available"] or gpu.get("metal_available")):
             return "cpu_only"
@@ -1298,12 +1692,21 @@ class VRAMManager:
         can_fit's floor, which _start_sidecar gates a 'gpu' start on, and the CUDA peak leaves the
         CUDA context out (critic review, 29 Nov: 0.835-1.0 GB free picked 'gpu', the start said
         "won't fit", and the setup counted as failed for 10 min).  The one rule the ladder and
-        the face's room report both read."""
+        the face's room report both read.
+
+        ONE EXCEPTION to "never guessed" (projector_offload.md D1, allowed by hartos-91 for this
+        reason only): an unmeasured offload mode whose share of the model this machine has read
+        (record_mode_measurement share_gb) needs the 'gpu' need less that share.  Both numbers are
+        this machine's own, never a constant: for the chat model's 'cpu_projector', its projector
+        file on disk plus the projector compute buffer its server logged at its last GPU start."""
         min_vram, model_size = self.get_effective_budget(tool_name) or (0.0, 0.0)
         peak, _rtf = self.mode_measurement(tool_name, mode)
         if peak is None:
             if mode != 'gpu':
-                return None
+                share = (self._mode_row(tool_name, mode) or {}).get('share_gb')
+                if not share:
+                    return None
+                return max(0.0, self.mode_need_gb(tool_name, 'gpu') - share)
             needed = model_size
         else:
             needed = peak + MODE_HEADROOM_GB
@@ -1311,35 +1714,84 @@ class VRAMManager:
             needed = max(needed, min_vram)
         return needed
 
-    def _suggest_measured_mode(self, tool_name: str, need: str) -> str:
-        """The best of the model's modes that fits the free VRAM now and meets ``need``.
+    def _suggest_measured_mode(self, tool_name: str, need: str, running: bool = False,
+                               below: Optional[str] = None, leave_gb: float = 0.0) -> str:
+        """The best of the model's modes that can run here now and meets ``need``.
 
-        Every mode needs CUDA (these engines are CUDA-only: Metal never qualifies).  A mode
-        fits when the free VRAM covers its measured peak + MODE_HEADROOM_GB, and 'gpu' also needs
-        the budget's min_vram (can_fit's floor, which _start_sidecar gates a 'gpu' start on); an
-        unmeasured mode is tried only if it is 'gpu' (by the model's budget) -- an offload mode
-        is never guessed small or fast enough.  'live' also needs the measured speed >= LIVE_RTF
-        (an unmeasured 'gpu' passes: its first run measures it).  Reads only the memo (detect_gpu /
-        get_free_vram): no new GPU read.  Nothing fits: 'cpu_only', and the turn is heard.
+        Each mode is checked on its own device first (d10_placement_v3.md, part 2):
+          * 'igpu', an integrated GPU through Vulkan: a Vulkan loader is installed
+            (vulkan_present), no start found that loader without a device of the kind
+            (_mode_absent), the system's free RAM covers its footprint (_ram_covers: its memory
+            is the system's), and for 'live' its speed (_live_enough);
+          * 'cpu': the free RAM covers it, and for 'live' the CPU keeps real time (cpu_keeps_up,
+            owner 11-30);
+          * every other mode needs CUDA, as it always did (Metal never qualifies).  It fits when
+            the free VRAM covers its measured peak + MODE_HEADROOM_GB, and 'gpu' also needs the
+            budget's min_vram (can_fit's floor, which _start_sidecar gates a 'gpu' start on); an
+            unmeasured mode is tried only if it is 'gpu' (by the model's budget) -- an offload
+            mode is never guessed small or fast enough.  'live' also needs the measured speed >=
+            LIVE_RTF (_live_enough for 'gpu', so an unmeasured 'gpu' passes and its first run
+            measures it; the minimum of the kept runs for an offload mode).
+        ``running``: the free VRAM counts the tool's own booking back (suggest_offload_mode), so
+        a worker already on 'gpu' is not moved off it by its own memory.  The booking is read under
+        the tool's ledger row (_ledger_key: the chat model books as 'llm').  Reads only the memo
+        (detect_gpu / get_free_vram) and, for a RAM mode, the free RAM once: no new GPU read.
+        ``below``: only the modes after this one are asked (a step down never answers the mode the
+        model is in); ``leave_gb``: room left free beside it for the model that asked (hartos-91's
+        B1: free + _allocations['llm'] - the face's need on the 10:47 card is 4.45 GB, so the 4B's
+        'cpu_projector' fits where, without its own room counted, only 'cpu_only' did).
+        Nothing fits: 'cpu_only' (the face's turn is heard; the speech labeller labels nothing).
         """
-        if not self.detect_gpu().get("cuda_available"):
-            return "cpu_only"
-        free = self.free_vram_for(tool_name)
-        for mode in MODE_LADDER[tool_name]:
-            peak, rtf = self.mode_measurement(tool_name, mode)
-            if mode == 'gpu':
-                rtf = self.typical_rtf(tool_name, mode)
+        cuda = self.detect_gpu().get("cuda_available")
+        free = None
+        free_ram = []          # read once per ask, when a RAM mode is reached
+
+        def _ram() -> Optional[float]:
+            if not free_ram:
+                free_ram.append(_free_ram_gb())
+            return free_ram[0]
+        modes = MODE_LADDER[tool_name]
+        if below is not None:
+            modes = modes[modes.index(below) + 1:] if below in modes else ()
+        for mode in modes:
+            if mode == 'igpu':
+                stamp = self.vulkan_present()
+                if stamp is None or self._mode_absent(tool_name, mode, stamp):
+                    continue
+                if not self._ram_covers(tool_name, mode, _ram()):
+                    continue
+                if need == 'live' and not self._live_enough(tool_name, mode):
+                    continue
+                return mode
+            if mode == 'cpu':
+                if not self._ram_covers(tool_name, mode, _ram()):
+                    continue
+                if need == 'live' and not self.cpu_keeps_up(tool_name):
+                    continue
+                return mode
+            if not cuda:
+                continue
+            if free is None:
+                free = self.free_vram_for(tool_name)
+                if running:
+                    free += self._allocations.get(_ledger_key(tool_name), 0.0)
+                free -= leave_gb
             needed = self.mode_need_gb(tool_name, mode)
-            if needed is None:
+            if needed is None or free < needed:
                 continue
-            if free < needed:
+            # A mode that moves a share of the model to RAM needs that RAM free too: the same
+            # RAM check the 'igpu' and 'cpu' modes ask (_ram_covers reads the share).
+            if ((self._mode_row(tool_name, mode) or {}).get('share_gb')
+                    and not self._ram_covers(tool_name, mode, _ram())):
                 continue
-            if need == 'live' and rtf is not None and rtf < LIVE_RTF:
-                if mode == 'gpu' and self._speed_probe_open(tool_name):
-                    return mode  # a fresh run re-measures it (_speed_probe_open)
-                continue
-            if need == 'live' and rtf is None and mode != 'gpu':
-                continue
+            if need == 'live':
+                if mode == 'gpu':
+                    if not self._live_enough(tool_name, mode):
+                        continue
+                else:
+                    _peak, rtf = self.mode_measurement(tool_name, mode)
+                    if rtf is None or rtf < LIVE_RTF:
+                        continue
             return mode
         return "cpu_only"
 

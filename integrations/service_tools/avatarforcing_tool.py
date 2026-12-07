@@ -25,7 +25,7 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Optional
 
@@ -90,9 +90,11 @@ def face_links(path: str, *, page_base: str = '', phone_base: str = '') -> tuple
 
 def face_output_dir() -> Path:
     """The face sidecar's output folder, where a finished face is kept (stream_server.save_stream):
-    <models root>/avatarforcing/output, the model folder RuntimeToolManager gives the sidecar."""
-    from .model_storage import get_base_dir
-    return get_base_dir() / TOOL / 'output'
+    <the engine's folder>/output, inside the model folder RuntimeToolManager gives the sidecar
+    (model_storage.get_tool_dir: under an earlier root when the engine was set up before the
+    models folder moved, #149 review rv_149 C1)."""
+    from .model_storage import model_storage
+    return model_storage.get_tool_dir(TOOL) / 'output'
 
 
 def _owner_file(sid) -> Optional[Path]:
@@ -460,12 +462,21 @@ def _tell_face_off(holder_id: str, user_id=None) -> None:
     threading.Thread(target=_send, name='avatar-face-off-notice', daemon=True).start()
 
 
-def _can_run_here(rtm) -> bool:
-    """An NVIDIA GPU with room for the model: the engine is CUDA-only (a Mac's Metal, which
-    the VRAM advisor also calls 'gpu', cannot run it)."""
+def _has_cuda(rtm) -> bool:
+    """An NVIDIA GPU: the engine is CUDA-only (a Mac's Metal, which the VRAM advisor also calls
+    'gpu', cannot run it)."""
     try:
-        if not (rtm.vram.detect_gpu() or {}).get('cuda_available'):
-            return False
+        return bool((rtm.vram.detect_gpu() or {}).get('cuda_available'))
+    except Exception as e:
+        logger.debug(f"{TOOL}: GPU check failed: {e}")
+        return False
+
+
+def _can_run_here(rtm) -> bool:
+    """An NVIDIA GPU with room for the model now (_has_cuda)."""
+    if not _has_cuda(rtm):
+        return False
+    try:
         # a mode a person can watch live: gpu, or an offload mode measured at real time here
         return rtm.vram.suggest_offload_mode(TOOL, need='live') != 'cpu_only'
     except Exception as e:
@@ -557,11 +568,43 @@ def _refused(error) -> bool:
     return isinstance(error, ConnectionError)
 
 
+def _begin_load() -> Future:
+    """The face's catalog row loaded through the orchestrator on a thread of its own; the Future
+    gets the row (None: not loaded) or the exception a bug raised.
+
+    Fold review F-D3-1 (hartos-91, 29 Nov): on a GPU short of room, load() makes room with the
+    lifecycle's own swap (the idlest evictable model leaves and is given back when the face
+    idles); it refuses beside a model the face gives the GPU up to (gpu_yields_to, owner
+    2026-11-29), and gives the swap back when the setup fails (RTM.setup_tool, which load() runs
+    for this row, refuses a live face that would run on the CPU).  Before, the setup refused on
+    a short GPU itself, so the swap was never offered."""
+    future: Future = Future()
+
+    def _load():
+        try:
+            from .model_orchestrator import get_orchestrator
+            from .runtime_manager import TOOL_CONFIGS
+            row_id = (TOOL_CONFIGS.get(TOOL) or {}).get('catalog_id')
+            future.set_result(get_orchestrator().load(row_id) if row_id else None)
+        except Exception as e:
+            future.set_exception(e)
+
+    # As this thread's request (hartos.threadlocal.carry, the one way to hand work to a worker),
+    # as ensure_loaded_async does, so the swap's "Rerouting compute" card knows whose turn it is.
+    try:
+        from hartos.threadlocal import thread_local_data
+        target = thread_local_data.carry(_load)
+    except Exception:
+        target = _load
+    threading.Thread(target=target, name='avatar-setup', daemon=True).start()
+    return future
+
+
 def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
-    """Set the model up in the background for the video turns after this one: only where it
-    can run (a GPU with room for it), and not again within SETUP_RETRY_S of the last attempt
-    (SETUP_RETRY_AFTER_FAILURE_S after one that failed).  setup_tool_async joins a setup
-    already running.  Each way out logs why this turn is heard (``request_id`` names it).
+    """Set the model up in the background for the video turns after this one (_begin_load: the
+    orchestrator's load, which makes room on a short GPU), and not again within SETUP_RETRY_S of
+    the last attempt (SETUP_RETRY_AFTER_FAILURE_S after one that failed; a load that returned
+    None is a failed one).  Each way out logs why this turn is heard (``request_id`` names it).
     ``avatar_id``: the face this turn asked for; once the setup succeeds and the model is ready,
     one warm session is run for it (_warm_when_ready)."""
     now = time.time()
@@ -576,31 +619,30 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
                     f"{wait:.0f} s ({'it failed' if _setup['failed'] else 'it ended'})"))
             return
         _setup['started_at'] = now
-    if not _can_run_here(rtm):
-        _say(request_id, f"not set up: no CUDA GPU with room for it here now "
-                         f"({_room_report(rtm)}); video turns are heard")
-        return
 
     def _done(future):
+        why = None
         try:
-            result = future.result()
+            entry = future.result()
         except Exception as e:
-            result = {'error': str(e)}
-        failed = not result or bool(result.get('error'))
+            entry, why = None, f"{type(e).__name__}: {e}"
+        failed = entry is None
         with _lock:
             _setup['failed'] = failed
         if failed:
             logger.warning(f"{TOOL}: setup failed; video turns are heard for "
-                           f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: {(result or {}).get('error')}")
+                           f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: "
+                           f"{why or 'the orchestrator could not load it (no room it could make, or its setup failed)'}")
         else:
             # Up, not yet ready: the model loads in the background.  The setup counts only once
             # /health says ready (_warm_when_ready); a server that dies first is a failed setup.
-            logger.info(f"{TOOL}: started on port {result.get('port')}; loading its model")
-            threading.Thread(target=_warm_when_ready, args=(rtm, result.get('port'), avatar_id),
+            port = rtm.get_tool_port(TOOL)
+            logger.info(f"{TOOL}: started on port {port}; loading its model")
+            threading.Thread(target=_warm_when_ready, args=(rtm, port, avatar_id),
                              name='avatar-warm', daemon=True).start()
 
     _say(request_id, "not running; setting it up for the next video turns")
-    future = rtm.setup_tool_async(TOOL)
+    future = _begin_load()
     with _lock:
         _setup['future'] = future
     future.add_done_callback(_done)
@@ -615,8 +657,13 @@ def _not_a_video_turn(media_mode, audio_path, avatar_id) -> Optional[str]:
     return None
 
 
-def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=None) -> Optional[dict]:
+def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=None,
+                 open_reply=False) -> Optional[dict]:
     """Start the live stream of one spoken reply: {'sid', 'frames', 'fps'}, or None.
+
+    ``open_reply``: the reply is still being spoken, one sentence at a time; this is its first
+    sentence and the session stays open for the rest (_append_audio).  The result also carries
+    'view': {'frames', 'closed'}, what the in-use hold watches until the reply closes.
 
     None, and the reply is heard as audio, unless all of these hold: a video turn
     (``media_mode == 'video'``), an audio file, an avatar whose portrait can be had, and the
@@ -636,15 +683,21 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
         return None
     port = rtm.get_tool_port(TOOL)
     if not port and not _can_run_here(rtm):
-        # nothing to set up here; no portrait lookup either.  With room the face runs beside a
-        # model it gives the GPU up to; short of room it never takes it from one (the catalog
-        # row's gpu_yields_to, the orchestrator's rule; owner 2026-11-29).
+        # With room the face runs beside a model it gives the GPU up to; short of room it never
+        # takes it from one (the catalog row's gpu_yields_to, the orchestrator's rule; owner
+        # 2026-11-29), and on a node with no CUDA GPU it can never run: nothing to set up and no
+        # portrait lookup.  Any other GPU short of room goes on to the setup, whose orchestrator
+        # load makes room (F-D3-1).
         holder = _gpu_given_up_to()
-        _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
-             if holder else f"not running, and it cannot run here now ({_room_report(rtm)})")
-        if holder:
-            _tell_face_off(holder, user_id)
-        return None
+        if holder or not _has_cuda(rtm):
+            _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
+                 if holder else f"not running, and it cannot run here ({_room_report(rtm)})")
+            if holder:
+                _tell_face_off(holder, user_id)
+            return None
+        # the figures the swap is asked to fix, beside the turn's own reason line
+        logger.info(f"{TOOL}: request {request_id}: short of room now ({_room_report(rtm)}); "
+                    f"the setup's orchestrator load makes room")
     face = _portrait(avatar_id)
     if not face:
         _say(request_id, f"avatar {avatar_id} has no portrait here")
@@ -661,9 +714,12 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
     from core.http_pool import pooled_post_once
     try:
         # file: URLs -- the sidecar runs on this machine and reads them itself.
-        r = pooled_post_once(f'http://127.0.0.1:{port}/session', timeout=SESSION_POST_TIMEOUT_S, json={
-            'audio_url': Path(audio_path).resolve().as_uri(),
-            'image_url': Path(face).resolve().as_uri()})
+        body = {'audio_url': Path(audio_path).resolve().as_uri(),
+                'image_url': Path(face).resolve().as_uri()}
+        if open_reply:
+            body['open'] = True
+        r = pooled_post_once(f'http://127.0.0.1:{port}/session', timeout=SESSION_POST_TIMEOUT_S,
+                             json=body)
         if r.status_code == 503:  # still loading the model
             _say(request_id, f"the model is still loading (503 on port {port})")
             return None
@@ -685,9 +741,16 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
     except Exception as e:
         logger.debug(f"{TOOL}: lifecycle access not marked: {e}")
     frames, fps = int(s.get('frames') or 0), int(s.get('fps') or 25)
-    threading.Thread(target=_hold_while_streaming, args=(port, s['sid'], frames, fps),
+    # A reply still being spoken: the hold watches its view until it closes.  A whole reply's
+    # session is started and answered exactly as before.
+    view = {'frames': frames, 'closed': False} if open_reply else None
+    threading.Thread(target=_hold_while_streaming,
+                     args=(port, s['sid'], frames, fps) + ((view,) if view else ()),
                      name='avatar-face-hold', daemon=True).start()
-    return {'sid': s['sid'], 'frames': frames, 'fps': fps}
+    out = {'sid': s['sid'], 'frames': frames, 'fps': fps}
+    if view:
+        out['view'] = view
+    return out
 
 
 #: How long the in-use hold waits for a reply's viewer to start reading (the sidecar generates
@@ -712,7 +775,7 @@ def _measured_rtf() -> float:
     return max(0.1, rtf or HOLD_FLOOR_RTF)
 
 
-def _hold_while_streaming(port, sid, frames, fps) -> None:
+def _hold_while_streaming(port, sid, frames, fps, reply=None) -> None:
     """Hold the lifecycle's own in-use count (model_lifecycle.inference_guard) while this reply's
     face is being made, so a swap or the headroom sweep never evicts the model mid-reply.
     notify_access alone left the face WARM with no active work, and request_swap may evict that:
@@ -723,7 +786,12 @@ def _hold_while_streaming(port, sid, frames, fps) -> None:
     fix: a shared 'running' let go too early on back-to-back replies).  The hold ends when the
     sidecar keeps the finished face (<sid>.mp4), when ours stops running, when no viewer starts
     within HOLD_START_GRACE_S of the sidecar being free, when ours runs twice as long as the
-    measured speed allows, or at HOLD_MAX_S, so a lost viewer never pins the model."""
+    measured speed allows, or at HOLD_MAX_S, so a lost viewer never pins the model.
+
+    ``reply``: a reply still being spoken ({'frames', 'closed'}, add_live_avatar's open face).
+    Its generation also waits for each next sentence, so while it is open the speed bound does
+    not apply; once closed the bound is the whole reply's length (review M3 of #121: bounded by
+    the first sentence, the hold let go mid-reply)."""
     try:
         from .model_lifecycle import get_model_lifecycle_manager
         from core.http_pool import pooled_get
@@ -731,8 +799,11 @@ def _hold_while_streaming(port, sid, frames, fps) -> None:
     except Exception as e:
         logger.debug(f"{TOOL}: in-use hold not taken for {sid}: {e}")
         return
-    seconds = (frames / fps) if frames and fps else 0.0
-    own_bound = 2 * seconds / _measured_rtf() + HOLD_START_GRACE_S
+
+    def own_bound():
+        f = (reply.get('frames') or frames) if reply is not None else frames
+        seconds = (f / fps) if f and fps else 0.0
+        return 2 * seconds / _measured_rtf() + HOLD_START_GRACE_S
     t0 = time.monotonic()
     waited_from = t0  # the start grace runs only while the sidecar is free
     ours_from = None
@@ -749,7 +820,7 @@ def _hold_while_streaming(port, sid, frames, fps) -> None:
             running = bool(h.get('running'))
             if running and h.get('sid') == sid:
                 ours_from = ours_from or now
-                if now - ours_from > own_bound:
+                if (reply is None or reply.get('closed')) and now - ours_from > own_bound():
                     return  # far slower than this machine measured: never pin the model
             elif ours_from is not None:
                 return  # ours ran and ended (its kept file lands a moment later)
@@ -760,8 +831,89 @@ def _hold_while_streaming(port, sid, frames, fps) -> None:
             time.sleep(0.5)
 
 
+def _wav_seconds(path) -> float:
+    """How long a sentence's clip is, read from its header (0.0 when it cannot be read): the
+    length a later sentence adds to its reply's face, known without asking the sidecar.  Read
+    with soundfile, which also reads the float WAVs some engines write (the standard library's
+    wave reads PCM only: review F5 of #121), else wave."""
+    try:
+        import soundfile
+        return float(soundfile.info(str(path)).duration)
+    except Exception:
+        pass
+    try:
+        import wave
+        with wave.open(str(path), 'rb') as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:
+        return 0.0
+
+
+def _put_face(payload: dict, page_url: str, phone_url: str, seconds: float) -> None:
+    """The stream a bundle carries: the page's URL and length, and a phone link's live video."""
+    payload['generated_video_url'] = page_url
+    payload['video_seconds'] = round(seconds, 2)
+    link = payload.get('video_link')
+    if isinstance(link, dict):
+        link['video'] = phone_url
+        link['stream'] = 'live'
+
+
+def _append_audio(face: dict, audio_path, final: bool) -> None:
+    """On the session worker (after the open, in sentence order): the next sentence of an open
+    reply, or its close (``audio_path`` None).  A sidecar that answers 404 (the reply was cut, or
+    its session closed) or does not answer drops the rest of this reply's face quietly: the rest
+    is heard, and no back-off is set (one barge-in must not turn faces off for the next turns)."""
+    from .runtime_manager import runtime_tool_manager as rtm
+    from core.http_pool import pooled_post_once
+    sid = face.get('sid')
+    port = rtm.get_tool_port(TOOL)
+    if not sid or not port:
+        face['gone'] = True
+        return
+    body = {'final': bool(final)}
+    if audio_path:
+        body['audio_url'] = Path(audio_path).resolve().as_uri()
+    status = None
+    try:
+        r = pooled_post_once(f'http://127.0.0.1:{port}/session/{sid}/audio',
+                             timeout=SESSION_POST_TIMEOUT_S, json=body)
+        status = r.status_code
+        s = r.json() if status == 200 else None
+    except Exception as e:
+        s = None
+        logger.info(f"{TOOL}: reply face {sid}: the rest is heard ({type(e).__name__}: {e})")
+    view = face.get('view')
+    if not isinstance(s, dict):
+        face['gone'] = True
+        if isinstance(view, dict):
+            view['closed'] = True  # the in-use hold goes by its speed bound from here
+        if status != 404:
+            # Not "no such open reply" (a timeout, a refusal): the session may still be open and
+            # holding the GPU; stop it the way a viewer leaving does (review F3 of #121).
+            from .avatarforcing_idle import _stop_session
+            _stop_session(port, sid)
+        logger.info(f"{TOOL}: reply face {sid}: the sidecar has no open session for it any more; "
+                    f"the rest of the reply is heard")
+        return
+    if isinstance(view, dict):
+        view['frames'] = int(s.get('frames') or view.get('frames') or 0)
+        if s.get('closed'):
+            view['closed'] = True
+
+
+def close_live_avatar(face) -> None:
+    """The end of a reply spoken sentence by sentence (its _bg, in a finally): a face it opened
+    and its last sentence did not close is closed now, so the face ends with the speech (review C1
+    of #121: when the last sentences give no audio, no clip is marked final).  Idempotent."""
+    if not isinstance(face, dict) or not face.get('sid') or face.get('closed') or face.get('gone'):
+        return
+    face['closed'] = True
+    _worker.submit(_append_audio, face, None, True)
+
+
 def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id=None,
-                    phone_base: str = '', page_base: str = '') -> bool:
+                    phone_base: str = '', page_base: str = '', face=None, part=None) -> bool:
     """Put one reply's live stream into its TTS bundle; True when it did.
 
     ``payload`` is the bundle as published (generated_audio_url, video_link with aud_url).
@@ -771,8 +923,29 @@ def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id
     ``is_cartoon`` and ``aud_url`` as they are (see the module note: today's app keeps playing
     the voice).  A bundle without a phone link gets none.  Returns within SESSION_BUDGET_S
     whatever happens, and never raises.
+
+    A reply spoken sentence by sentence (``part`` = (index, final), ``face`` = the reply's own
+    handle, held by its _bg) gets ONE face: the first sentence whose session opens (within the
+    budget) opens it, every later sentence's speech is appended to it on the worker without
+    waiting, and every bundle carries the same stream with the reply's length so far
+    (``video_seconds``).  A session opened past the budget is never appended to; the next
+    sentence opens the reply's face instead.  close_live_avatar ends it.
     """
     rid = payload.get('request_id') if isinstance(payload, dict) else None
+    if isinstance(face, dict) and part is not None and (face.get('sid') or face.get('gone')):
+        if face.get('gone') or face.get('closed'):
+            return False  # the face ended (dropped, or closed): the rest is heard
+        # Every sentence is appended, keyed on its own index: the same words said twice are two
+        # sentences (Piper hands back the same file for them), so a file is never the key (review
+        # F2 of #121).
+        if part[0] not in face['parts']:
+            face['parts'].add(part[0])
+            face['seconds'] += _wav_seconds(audio_path)
+            face['closed'] = bool(part[1])
+            _worker.submit(_append_audio, face, audio_path, bool(part[1]))
+        _put_face(payload, face['page_url'], face['phone_url'], face['seconds'])
+        return True
+    open_reply = isinstance(face, dict) and part is not None and not part[1]
     why = _not_a_video_turn(media_mode, audio_path, avatar_id)
     if why:
         logger.info(f"{TOOL}: request {rid} heard, not seen: {why}")
@@ -781,7 +954,8 @@ def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id
         logger.info(f"{TOOL}: request {rid} heard, not seen: the sidecar did not answer a moment "
                     f"ago ({_backoff['until'] - time.time():.0f} s of back-off left)")
         return False
-    future = _worker.submit(live_session, audio_path, avatar_id, media_mode, rid, user_id)
+    future = _worker.submit(live_session, audio_path, avatar_id, media_mode, rid, user_id,
+                            open_reply=open_reply)
     try:
         session = future.result(timeout=SESSION_BUDGET_S)
     except FutureTimeout:
@@ -800,10 +974,9 @@ def add_live_avatar(payload: dict, *, audio_path, avatar_id, media_mode, user_id
     _remember_owner(session['sid'], user_id, rid)
     path = STREAM_PATH.format(sid=session['sid'])
     page_url, phone_url = face_links(path, page_base=page_base, phone_base=phone_base)
-    payload['generated_video_url'] = page_url
-    payload['video_seconds'] = round(session['frames'] / max(1, session['fps']), 2)
-    link = payload.get('video_link')
-    if isinstance(link, dict):
-        link['video'] = phone_url
-        link['stream'] = 'live'
+    seconds = session['frames'] / max(1, session['fps'])
+    _put_face(payload, page_url, phone_url, seconds)
+    if open_reply:  # this reply's face: its later sentences are appended to this session
+        face.update(sid=session['sid'], page_url=page_url, phone_url=phone_url, seconds=seconds,
+                    parts={part[0]}, closed=False, view=session.get('view'))
     return True

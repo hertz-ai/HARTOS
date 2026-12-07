@@ -82,6 +82,12 @@ def _predicate():
                     break
         elif isinstance(node, ast.FunctionDef) and node.name == wanted_fn:
             body.append(node)
+        elif (isinstance(node, ast.ImportFrom) and node.module == 'core.constants'
+              and any((a.asname or a.name).startswith('_REUSE_')
+                      for a in node.names)):
+            # A _REUSE_* name bound from core.constants (the seat names since
+            # 2026-12-01; core.constants imports nothing heavy).
+            body.append(node)
     mod = ast.Module(body=body, type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), MODULE, 'exec'), ns)
     assert wanted_fn in ns, '%s not found in reuse_recipe.py' % wanted_fn

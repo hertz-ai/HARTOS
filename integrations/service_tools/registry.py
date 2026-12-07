@@ -365,29 +365,36 @@ class ServiceToolRegistry:
             silently dropped — confirmed real capability loss per the
             source comment at create_recipe.py:1651-1652).
             """
-            try:
-                if native_handler is not None:
-                    return native_handler(json.dumps(kwargs))
+            # A call that is not done raises (D2): the executor's one catch
+            # answers it.  {"success": false} was read by
+            # core.constants.tool_reply_failed as work done, and the
+            # catch-all here turned every raise into that.
+            if native_handler is not None:
+                return native_handler(json.dumps(kwargs))
 
-                from core.http_pool import pooled_get, pooled_post
+            from core.http_pool import pooled_get, pooled_post
 
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers[api_key_header] = f"Bearer {api_key}"
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers[api_key_header] = f"Bearer {api_key}"
 
-                url = f"{base_url}{path}"
+            url = f"{base_url}{path}"
 
-                if method == "GET":
-                    resp = pooled_get(url, params=kwargs, headers=headers, timeout=timeout)
-                else:
-                    resp = pooled_post(url, json=kwargs, headers=headers, timeout=timeout)
+            if method == "GET":
+                resp = pooled_get(url, params=kwargs, headers=headers, timeout=timeout)
+            else:
+                resp = pooled_post(url, json=kwargs, headers=headers, timeout=timeout)
 
-                if resp.status_code == 200:
-                    return json.dumps(resp.json())
-                else:
-                    return json.dumps({"success": False, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"})
-            except Exception as e:
-                return json.dumps({"success": False, "error": str(e)})
+            if resp.status_code == 200:
+                return json.dumps(resp.json())
+            from core.tool_refusal import RETRY_AFTER_FIX, ToolRefused
+            raise ToolRefused(
+                endpoint_executor.__name__,
+                f"the {tool_name} service answered HTTP {resp.status_code}: "
+                f"{resp.text[:200]}",
+                "If that names one of your arguments, fix it; otherwise do "
+                "not repeat the call",
+                retry=RETRY_AFTER_FIX)
 
         # Set function metadata (same as MCPToolRegistry.create_tool_function)
         # Single-function tools that name their one endpoint after the tool

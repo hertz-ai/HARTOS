@@ -232,9 +232,10 @@ class TestTraceBanking:
 #
 # The executor answers a tool call it cannot run with
 # "Error: Function <X> not found." (hartos/helper.py enhanced_execute_function,
-# the patched ConversableAgent.execute_function), and HARTOS's wrapped tools
-# answer an exception with core.tool_logging's "Tool execution failed: {...}"
-# envelope.  Code work is not a tool call at all: the Assistant posts a
+# the patched ConversableAgent.execute_function), and answers a tool that
+# raised with core.tool_logging.refusal_for's "Error: the <tool> call could
+# not be done: ..." (its one catch, design d2; before it, the wrapper's
+# "Tool execution failed: {...}" envelope).  Code work is not a tool call at all: the Assistant posts a
 # ```python block and the Executor replies "exitcode: 0 (execution
 # succeeded)\nCode output: ...".  The banker used to read only m['tool_calls']
 # and hard-code generalized_functions='', so it banked the failed call as the
@@ -327,11 +328,12 @@ class TestTraceBankingRecordsWhatSucceeded:
         assert ok is True
         assert [s['tool_name'] for s in data['recipe']] == ['google_search']
 
-    def test_the_tool_logging_failure_envelope_counts_as_failed(self, banked):
-        """The failure text is taken from its real producer, so a change to the
-        envelope's wording fails here instead of silently banking failures."""
-        from core.tool_logging import _error_envelope
-        envelope = _error_envelope('google_search', RuntimeError('quota'))
+    def test_the_reply_for_a_raised_call_counts_as_failed(self, banked):
+        """The failure text is taken from its real producer (the one catch's
+        reply, core.tool_logging.refusal_for, design d2), so a change to its
+        wording fails here instead of silently banking failures."""
+        from core.tool_logging import refusal_for
+        envelope = refusal_for('google_search', RuntimeError('quota'))
         ok, data, _ = banked([
             {'content': 'Execute Action 2: search'},
             {'content': '', 'tool_calls': [{'id': 'x', 'function': {
@@ -401,21 +403,16 @@ class TestTraceBankingIsNotBoundedByLastNMessages:
 
 
 class TestABankedActionCarriesItsPause:
-    """#160: every banked action was stamped can_perform_without_user_input
-    'yes', so a step that stopped for the person at creation (the gate asked,
-    the person answered) replayed on its own in REUSE, which reads this field
-    (_reuse_action_is_autonomous).  Live 2026-11-12 on build 72 that made one
-    child message run the speech agent's whole flow (23 model calls, 361 s,
-    the parents' names invented).  The ledger task is the record of that
-    pause: the create loop's resume records the person's answer on it, tagged
-    with the flow (lifecycle_hooks.record_user_answer), and one reader
-    (lifecycle_hooks.ledger_user_answered) serves the create gate and the
-    bank.  Re-landed after a3820a8fe held it: the same night a 'no' step was
-    shown to hold at its question and close on the person's reply in REUSE.
-    The stamp is ONE constant: the verifier's message is free model text and
-    a recipe bundle leaves the node (push_recipe, peer_reuse), and the
-    owner's rule of 2026-10-17 is that CREATE shares templates, never a
-    person's data; every reader needs only the leading 'no'."""
+    """History: #160 stamped can_perform_without_user_input on each banked
+    action, 'no' when the person answered the step at creation, because REUSE
+    read the field to decide whether to drive the step on its own.  Live
+    2026-11-12 on build 72 a 'yes' step made one child message run the speech
+    agent's whole flow (23 model calls, 361 s, the parents' names invented).
+    Owner 2026-12-02 (D3) removed the field as a decision input: the saved
+    value disagreed with what the build run did in 63 of 637 steps, and a
+    step now waits exactly when this run asks.  The bank stamps nothing, and
+    the person's words still never enter the bundle (owner 2026-10-17:
+    CREATE shares templates, never a person's data)."""
 
     STEP = [
         {'content': 'Execute Action 2: synthesize weekly recap'},
@@ -439,8 +436,12 @@ class TestABankedActionCarriesItsPause:
         L.register_ledger_for_session('u_test', led)
         return L, led
 
-    def test_a_step_the_person_answered_banks_the_no_constant(self, banked, tmp_path):
-        from core.constants import USER_ANSWERS_THIS_STEP, action_is_autonomous
+    def test_a_step_the_person_answered_banks_no_autonomy_field(self, banked, tmp_path):
+        """Owner 2 Dec 2026 (D3): whether a step runs without the person and
+        whether it asks are two sides of one coin, so the bank stamps neither
+        'yes' nor 'no': the next run waits exactly when it asks
+        (reuse_recipe._reuse_runs_alone reads this run's ask).  The person's
+        answer still never enters the bundle."""
         L, _ = self._ledger_with_action_2(tmp_path)
         try:
             assert L.block_for_user_input('u_test', 2, self.QUESTION)
@@ -452,28 +453,11 @@ class TestABankedActionCarriesItsPause:
             with L._state_lock:
                 L._ledger_registry.pop('u_test', None)
         assert ok is True
-        assert data['can_perform_without_user_input'] == USER_ANSWERS_THIS_STEP
-        assert USER_ANSWERS_THIS_STEP.lower().startswith('no')
-        assert action_is_autonomous(data['can_perform_without_user_input']) is False, (
-            'a step the person answered must never be auto-driven in REUSE')
+        assert 'can_perform_without_user_input' not in data
         assert 'Kumar' not in json.dumps(data), (
             'neither the question nor the answer may enter the recipe bundle')
 
-    def test_an_answer_from_another_flow_does_not_mark_this_flows_step(
-            self, banked, tmp_path):
-        """action_id restarts per flow and a later flow's action_2 is the
-        same ledger task, so the answer is matched by flow."""
-        L, _ = self._ledger_with_action_2(tmp_path)
-        try:
-            assert L.record_user_answer('u_test', 2, 'the Kumar week', 0)
-            ok, data, _ = banked(list(self.STEP), flow=1)
-        finally:
-            with L._state_lock:
-                L._ledger_registry.pop('u_test', None)
-        assert ok is True
-        assert data['can_perform_without_user_input'] == 'yes'
-
-    def test_a_step_that_never_stopped_banks_yes(self, banked):
+    def test_a_step_that_never_stopped_banks_no_autonomy_field(self, banked):
         ok, data, _ = banked(list(self.STEP))
         assert ok is True
-        assert data['can_perform_without_user_input'] == 'yes'
+        assert 'can_perform_without_user_input' not in data

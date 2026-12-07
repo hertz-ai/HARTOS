@@ -98,6 +98,44 @@ class TestPostToolGuard(unittest.TestCase):
         pooled = self._run("hello", "Hi! How can I help you today?")
         self.assertEqual(pooled.call_count, 1)
 
+    def test_a_cut_prompt_is_retried_as_the_persons_words_not_the_note(self):
+        """D6 F2 (rv_d6): this path's body is one user message.  When the
+        wire trim cuts it with a pointer, the note that explains the pointer
+        (ContextFit._pointer_note) stands first, so the retry must re-send
+        the person's message, the last one, and never the note."""
+        import hart_intelligence_entry as hie
+        import core.llm_outbound_logger as lol
+        from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS
+        self._assert_pattern_matches(_PRE_TOOL_REFUSAL)
+        words = "What is the 2026 IPL table? HEAD"
+        body = {'model': 'llama', 'max_tokens': 200, 'messages': [
+            {'role': 'user', 'content': words + ' word' * 3000 + ' TAIL'}]}
+        per_slot = 900 + 200 + WIRE_TRIM_SAFETY_MARGIN_TOKENS
+        pooled = MagicMock(return_value=_resp(_PRE_TOOL_REFUSAL))
+        # The node's own llama-server, the only server W10 cuts a body for
+        # (ContextFit.fit_for_url): the llm port is a wire target by
+        # construction, whatever is listening.
+        from core.port_registry import get_port
+        local_url = 'http://127.0.0.1:%d/v1/chat/completions' % get_port('llm')
+        # The window, the server's own count and the elided store are the
+        # trim's boundaries; the trim itself is the real one.
+        with patch.object(lol, '_get_budget_per_slot', lambda: per_slot), \
+                patch.object(lol, '_server_prompt_tokens', lambda body: None), \
+                patch.object(lol, '_save_elided', lambda records: True), \
+                patch.object(hie, 'pooled_post', pooled), \
+                patch.dict(os.environ, {'HEVOLVE_LANGCHAIN_REFUSAL_OVERRIDE': '1'}):
+            hie._pooled_post_with_refusal_check(
+                local_url, json=body, app_logger=MagicMock())
+        self.assertEqual(pooled.call_count, 2)
+        sent = pooled.call_args_list[0].kwargs['json']['messages']
+        # Precondition: the trim put the note first, ahead of the person's turn.
+        self.assertTrue(sent[0]['content'].startswith(
+            'Some messages below were shortened to fit.'), sent[0]['content'][:80])
+        retry = pooled.call_args_list[1].kwargs['json']['messages']
+        self.assertEqual([m['role'] for m in retry], ['user'])
+        self.assertIn(words, retry[0]['content'])
+        self.assertNotIn('shortened to fit', retry[0]['content'])
+
     def test_scaffold_constant_bound_to_template(self):
         """TOOL_RESPONSE_SCAFFOLD must stay byte-identical to the phrase in
         TEMPLATE_TOOL_RESPONSE (hart_intelligence_entry:~7519).  The template

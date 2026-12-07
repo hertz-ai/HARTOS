@@ -700,3 +700,67 @@ def test_a_step_whose_words_name_no_tool_keeps_the_no_output_rule(walk):
                request_id='turn2_req')
     assert not run.commits, run.commits
     assert run.pending[0] == [run.rr._REUSE_NO_OUTPUT_SENTINEL], run.pending
+
+
+# -- a step whose words name no tool, with tools banked --------------------
+#
+# Live 2026-12-02, news agent 358 on build #19 (request 6341417b, jv_1202's
+# root cause, section A).  Step 3's words name no tool; its banked recipe is
+# the build run's calls.  The model called get_user_id and wrote nothing:
+#
+#   03:47:31,022  [COMPLETION-RECEIPT] action 3 in 10202_358: no written
+#                 answer and no send of its output in its window
+#   03:47:31,023  [REUSE-VERIFY] action 3 passed the fabrication gate but has
+#                 no canonical receipt in its dispatch window; recording
+#                 GAVE_UP for retry
+#
+# No "[FABRICATED-COMPLETE]" line: the text rule exempted the step for its
+# banked tools, while the tool check and the receipt finder read only its
+# words (the 10-21 rule, lifecycle_hooks.action_own_text).  Step 4, the one
+# whose words ask for the links, never ran.
+
+PICK_STEP = 'Select the top 3 stories from the combined list of both feeds'
+BUILD_RUN = [{'steps': f'{t}()', 'tool_name': t} for t in (
+    'send_message_to_user', 'get_user_id', 'save_data_in_memory', 'get_user_id',
+    'get_chat_history', 'ask_person')]
+PICKS = ('Top 3 stories:\n'
+         '1. First pick - https://www.bbc.com/news/articles/cj5y12ge4rd3o\n'
+         '2. Second pick - https://www.bbc.com/news/articles/cqpv9dyxm4e3o\n'
+         '3. Third pick - https://www.bbc.com/news/articles/cmlywr43871do')
+
+
+def _pick_window(*written):
+    return [_dispatch(2, PICK_STEP), _call('u1', 'get_user_id', {}),
+            _result('u1', '10202'), *written, _verdict(2)]
+
+
+def test_a_step_whose_words_name_no_tool_is_steered_for_its_output_though_it_banked_tools(walk):
+    """News 358 step 3: banked tools, words naming none, nothing written.  It
+    is asked for its output (the no-output steer), not given up at once."""
+    run = walk(_pick_window(), PICK_STEP, request_id='turn2_req', rounds=1,
+               recipe=BUILD_RUN)
+    assert run.pending[0] == [run.rr._REUSE_NO_OUTPUT_SENTINEL], vars(run)
+    assert not run.states and not run.commits and not run.waits, vars(run)
+
+
+def test_the_same_step_that_wrote_its_pick_completes_on_it(walk):
+    """The same step once the model wrote its pick: the written answer is its
+    receipt, and nothing steers it."""
+    run = walk(_pick_window(_written(PICKS)), PICK_STEP, request_id='turn2_req',
+               rounds=1, recipe=BUILD_RUN)
+    assert _no_text_steer(run), run.pending
+    assert len(run.commits) == 1 and not run.states and not run.waits, vars(run)
+    assert run.commits[0]['kind'] == 'user_visible_result', run.commits
+
+
+def test_the_same_step_gives_up_once_its_steers_are_spent(walk):
+    """Still nothing written after the three steers (_REUSE_FAB_STEER_MAX):
+    GAVE_UP for retry, as any text step."""
+    import hartos.reuse_recipe as rr
+    steer_max = rr._REUSE_FAB_STEER_MAX
+    run = walk(_pick_window(), PICK_STEP, request_id='turn2_req',
+               rounds=steer_max + 1, recipe=BUILD_RUN)
+    assert run.pending[:steer_max] == [[run.rr._REUSE_NO_OUTPUT_SENTINEL]] * steer_max, \
+        run.pending
+    assert len(run.steers) == steer_max, run.steers
+    assert run.states == ['GAVE_UP'] and not run.commits, vars(run)

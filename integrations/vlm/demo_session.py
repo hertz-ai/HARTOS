@@ -51,6 +51,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.tool_refusal import RETRY_LATER, ToolRefused
 from integrations.vlm.activity_stream import show_ribbon
 
 logger = logging.getLogger('hevolve.vlm.demo')
@@ -80,13 +81,15 @@ _NO_RIBBON = ('the ribbon is not available in this build, so a recording cannot 
 _SETTLE = '__settle__'
 
 
-class DemoRefused(Exception):
+class DemoRefused(ToolRefused):
     """A recording that cannot start: what is wrong and what to do (owner rule
-    11-09: every refusal says both)."""
+    11-09: every refusal says both).  A core.tool_refusal.ToolRefused of
+    start_demonstration, so it reaches the agent through the executor's one
+    catch as that tool's refusal (D2, commit B); nothing the agent can
+    change in its call starts it, so its retry is RETRY_LATER."""
 
     def __init__(self, problem: str, fix: str):
-        super().__init__(f'{problem}. {fix}')
-        self.problem, self.fix = problem, fix
+        super().__init__('start_demonstration', problem, fix, retry=RETRY_LATER)
 
 
 # ── The operating system, kept small and replaceable ─────────────────────
@@ -429,8 +432,9 @@ class DemoSession:
             raise DemoRefused(
                 "this computer's input monitor is not available, so a recording "
                 'cannot watch your mouse and keyboard',
-                'Run Nunba as a normal desktop app on Windows and try again; '
-                'nothing was recorded')
+                'A recording needs Nunba running as a normal desktop app on '
+                'Windows; until then the person can tell the agent the steps '
+                'in words. Nothing was recorded')
         if not show_ribbon(True, self._ribbon_text()):
             raise DemoRefused(
                 _NO_RIBBON,
@@ -441,13 +445,16 @@ class DemoSession:
         if self._stop_event is None:
             show_ribbon(False)
             raise DemoRefused('this recording could not be made stoppable',
-                              'Try again; nothing was recorded')
+                              'The person can tell the agent the steps in '
+                              'words instead. Nothing was recorded')
         if not rg.attach_physical_input_sink(self._sink):
             local_loop.unregister_stop_session(self.user_id, self.id)
             show_ribbon(False)
             raise DemoRefused(
                 'another part of this app is already listening to your input',
-                'Wait a moment and try again; nothing was recorded')
+                'A recording can start once that part has stopped listening; '
+                'until then the person can tell the agent the steps in words. '
+                'Nothing was recorded')
         for name, target in (('consume', self._consume), ('watch', self._watch)):
             thread = threading.Thread(target=target, daemon=True,
                                       name=f'hart-demo-{name}')

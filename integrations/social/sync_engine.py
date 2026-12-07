@@ -810,7 +810,8 @@ class SyncEngine:
         cloud id, a central's origin, a node that is not central), and the
         account is then tried again on a later tick.  Off this loop's
         thread: each agent is up to three calls to central."""
-        owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+        from integrations.agent_engine.capability_setup import setup_owner
+        owner = setup_owner()
         if not owner or owner in self._agents_resent_for:
             return
         if not central_login_for(owner, target_url):
@@ -1104,17 +1105,105 @@ def list_agent_on_central(record, user_id, login):
 #: id (11-13 digits, list_agent_on_central), never one of central's rows.
 _CENTRAL_PROMPT_ID_MAX = 2147483647
 
+#: The largest id a phone that reads 64-bit ids holds (a Java/Kotlin Long).
+_PHONE_LONG_ID_MAX = 2 ** 63 - 1
+
+
+def _prompt_id_up_to(prompt_id, most) -> Optional[int]:
+    """``prompt_id`` as an int from 1 to ``most``, else None: no number at
+    all (an agent saved under a UUID), or past what the reader holds."""
+    try:
+        pid = int(str(prompt_id))
+    except (TypeError, ValueError):
+        return None
+    return pid if 0 < pid <= most else None
+
+
+def central_prompt_id(prompt_id) -> Optional[int]:
+    """``prompt_id`` as an int when it can be one of central's ids (1 ..
+    _CENTRAL_PROMPT_ID_MAX), else None: a desktop id, or no number at all.
+    A phone reads prompt_id as that same 32-bit int (Android
+    CustomChatViewResponse), so its list is held to it too (get_prompts)."""
+    return _prompt_id_up_to(prompt_id, _CENTRAL_PROMPT_ID_MAX)
+
+
+def phone_reads_big_ids(device_public_key) -> bool:
+    """Whether the phone holding ``device_public_key`` said, in the signed
+    HELLO its device link was opened with, that it reads agent ids as 64-bit
+    numbers (link.capabilities['prompt_id_bits'] == 64, #346).
+
+    The link is the one that key opened: its peer_id is the key's
+    consent_service.device_fingerprint, the key the API gate verified for
+    the request (g.device_public_key).  So a call over the LAN with the
+    device token reads the same as a call over the link.  Nothing the
+    request itself says counts.  No key, no link, any other value, or a
+    lookup that fails: False, the 32-bit list."""
+    if not device_public_key:
+        return False
+    try:
+        from core.peer_link.link_manager import get_link_manager
+        from integrations.social.consent_service import device_fingerprint
+        link = get_link_manager().get_device_link(device_fingerprint(device_public_key))
+        capabilities = getattr(link, 'capabilities', None)
+        return isinstance(capabilities, dict) and capabilities.get('prompt_id_bits') == 64
+    except Exception:
+        logger.debug("agent list: the phone's device link was not read", exc_info=True)
+        return False
+
+
+def one_card_per_agent(prompts) -> list:
+    """``prompts`` with each agent once, under this node's own id.
+
+    An agent made on this node keeps its own id here, and central lists it
+    under the row central numbered for it (list_agent_on_central): two rows,
+    one agent.  The row sync recorded as an agent's central copy
+    (core.recipe_sync.recorded_central_ids, kept by push_recipe) is left
+    out when that agent is listed too; a row whose recorded id is its own
+    id stays.  Nothing is matched by name.  Every list a reader of big ids
+    gets passes here: the page's /prompts and /prompts/public, Nunba's
+    /agents/sync (the page merges it into its list by prompt_id), and a
+    phone that said it reads 64-bit ids (agents_for_phone)."""
+    from core.recipe_sync import recorded_central_ids
+    recorded = recorded_central_ids()
+    if not recorded:
+        return prompts
+    listed = {str(p.get('prompt_id')) for p in prompts}
+    copies = {central for own, central in recorded.items()
+              if own in listed and central != own}
+    return [p for p in prompts if str(p.get('prompt_id')) not in copies]
+
+
+def agents_for_phone(prompts, device_public_key) -> list:
+    """The agent list a person's phone gets (get_prompts' device branch):
+    the rows whose id the phone can hold, by the width its HELLO declared.
+
+    A phone that reads 64-bit ids (phone_reads_big_ids) gets each agent once
+    (one_card_per_agent), up to a Long.  Any other phone gets the rows a
+    32-bit int holds (central_prompt_id): one desktop id failed its whole
+    list (review of 07a6d6307, F1).  An id that is no number (an agent saved
+    under a UUID) fails either phone's list, so neither gets it."""
+    if not phone_reads_big_ids(device_public_key):
+        return [p for p in prompts if central_prompt_id(p.get('prompt_id')) is not None]
+    return [p for p in one_card_per_agent(prompts)
+            if _prompt_id_up_to(p.get('prompt_id'), _PHONE_LONG_ID_MAX) is not None]
+
+
+def _central_copy_unrecorded(prompt_id) -> bool:
+    """A desktop agent (an id past central's INT) whose central row was not
+    kept by its last push: pushes before #346 kept none.  Sent once more by
+    resend_unsettled_agents, which records it."""
+    from core.recipe_sync import recorded_central_ids
+    return (central_prompt_id(prompt_id) is None
+            and str(prompt_id) not in recorded_central_ids())
+
 
 def _central_row_of(prompt_id, account, login):
     """``prompt_id`` as an int when central's prompt list already holds it
     as ``account``'s row (core.recipe_sync.central_prompt_row), else None.
     A desktop id is not asked about; a row of another account, no row, or a
     store that cannot be read is None, and the agent is listed as before."""
-    try:
-        pid = int(str(prompt_id))
-    except (TypeError, ValueError):
-        return None
-    if not 0 < pid <= _CENTRAL_PROMPT_ID_MAX:
+    pid = central_prompt_id(prompt_id)
+    if pid is None:
         return None
     from core.recipe_sync import central_prompt_row
     row = central_prompt_row(pid, bearer=login)
@@ -1248,7 +1337,8 @@ def resend_unsettled_agents(prompts_dir, user_id):
         if not flows or not all(recipe_exists(prompt_id, flow, prompts_dir)
                                 for flow in range(len(flows))):
             continue
-        if settled_since_last_push(prompts_dir, prompt_id):
+        if (settled_since_last_push(prompts_dir, prompt_id)
+                and not _central_copy_unrecorded(prompt_id)):
             continue
         try:
             stored = sync_agent_to_parent(prompts_dir, prompt_id, record,
@@ -1288,7 +1378,8 @@ def adopt_agent(prompts_dir, prompt_id):
     import re
     from core.file_cache import atomic_json_write
     from core.prompt_files import agent_account
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     pid = str(prompt_id or '')
     if not owner:
         return (f"agent {pid} is not adopted: nobody is signed in on this "

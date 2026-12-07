@@ -44,7 +44,7 @@ class WireTrimTruncatesOversizedAnchor(unittest.TestCase):
         if max_tokens is not None:
             body['max_tokens'] = max_tokens
         with patch.object(lol, '_get_budget_per_slot', lambda: 900):
-            return lol._trim_to_budget(body)
+            return lol.ContextFit.trim_to_budget(body)
 
     def test_missing_max_tokens_is_pinned_to_the_budgeted_default(self):
         """The budget math reserves max_tokens (default 2048) out of every
@@ -74,7 +74,7 @@ class WireTrimTruncatesOversizedAnchor(unittest.TestCase):
         self.assertEqual(trimmed.get('max_tokens'), 64)
 
     def test_pin_reaches_the_wire_on_the_under_budget_path(self):
-        """181e7415 pinned max_tokens inside _trim_to_budget, but
+        """181e7415 pinned max_tokens inside ContextFit.trim_to_budget, but
         _apply_trim_to_request discarded the returned body whenever
         n_dropped == n_truncated == 0 — so under-budget calls (small
         prompts, the exact runaway case) still went out unpinned.
@@ -141,8 +141,11 @@ class WireTrimTruncatesOversizedAnchor(unittest.TestCase):
             'out doomed (measured 95x live on 2026-08-30)')
         roles = [m.get('role') for m in trimmed['messages']]
         self.assertIn('user', roles, 'anchor must survive as a user message')
+        # By its own head: the note that explains a pointer is a user turn
+        # too, and stands right before the first message the trim changed.
         a_text = next(m['content'] for m in trimmed['messages']
-                      if m.get('role') == 'user')
+                      if m.get('role') == 'user'
+                      and str(m['content']).startswith('TASK HEAD.'))
         self.assertIn(WIRE_TRIM_MARKER, a_text,
                         'truncated anchor must carry the wire-trim marker')
         self.assertIn('TASK TAIL.', a_text,
@@ -201,11 +204,10 @@ class WireTrimTruncatesOversizedAnchor(unittest.TestCase):
             {'role': 'user', 'content': 'HEAD. ' + ('data ' * 4000) + ' TAIL.'},
         ]
         trimmed, *_ = self._trim(messages)
-        # A cut message carries a pointer, and the pointer explanation is
-        # appended to the system message (test_wire_trim_elided_pointers.py);
-        # the system prompt's own text is untouched.
-        self.assertEqual(trimmed['messages'][0]['content'].split(
-            lol.ELIDED_POINTER_EXPLANATION)[0], 'small system prompt')
+        # A cut message carries a pointer, and the note that explains it is
+        # a message of its own (test_wire_trim_elided_pointers.py): the
+        # system message is the caller's, byte for byte.
+        self.assertEqual(trimmed['messages'][0]['content'], 'small system prompt')
 
     def test_anchor_as_last_message_is_not_double_truncated(self):
         """When the anchor IS messages[-1], the existing last-message step

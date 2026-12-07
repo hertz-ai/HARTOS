@@ -291,3 +291,31 @@ def test_secrets_in_extra_fields_are_hidden_too(tmp_path):
     assert extra['api_token'] == '[REDACTED]'
     assert '4111 1111 1111 1111' not in extra['names']['file']
     assert extra['state'] == 'COMPLETED'
+
+
+def test_a_secret_under_a_protocol_label_key_is_hidden_too(tmp_path):
+    # 'status' is a protocol label key: the egress walk lets a label-shaped
+    # value under it through unchanged so routing still matches.  The trail
+    # routes nothing and keeps every line for good, so a key-shaped value
+    # there is hidden like any other string.
+    groq = 'gsk_' + 'c' * 24
+    t = _trail(tmp_path)
+    t.record('action', user_id='u1', status=groq, state='COMPLETED')
+    t.drain()
+    extra = t.read()[0]['extra']
+    assert groq not in json.dumps(extra)
+    assert extra['state'] == 'COMPLETED'
+
+
+def test_an_unreadable_manifest_is_never_reported_intact(tmp_path):
+    t = _trail(tmp_path)
+    t.record('message', text='day one', user_id='u1')
+    t.drain()
+    t._close()
+    manifest = os.path.join(t.root, 'manifest.jsonl')
+    os.remove(manifest)
+    os.mkdir(manifest)  # there, and not readable as the list of days
+    report = t.verify()
+    assert report['ok'] is False, 'no day was checked for being missing'
+    assert report['manifest_unreadable'] in ('IsADirectoryError', 'PermissionError')
+    assert report['segments'][0]['ok'] is True

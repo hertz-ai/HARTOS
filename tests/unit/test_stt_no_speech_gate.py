@@ -7,9 +7,10 @@ later ones got missed for months.
 GATE 1, probabilistic (#159).  A noise/silence window must NOT surface as a
 (hallucinated) phrase, and its auto-detected language must NOT leak to the
 caller as if a human had spoken it (the live "さて、さて、もみ" → Japanese reply
-incident).  vad_filter=True strips silent audio regions but a short noise burst
-still decodes to a hallucinated segment; the post-decode
-no_speech_prob/avg_logprob gate is what catches it.
+incident).  When this was written vad_filter=True stripped silent audio
+regions, but a short noise burst still decoded to a hallucinated segment; the
+post-decode no_speech_prob/avg_logprob gate is what catches it (the detector
+is off since 12-04, see below).
 
 GATE 2, textual (#604).  Whisper is TRAINED to emit bracketed annotations for
 non-speech audio — "[Music]", "(applause)" — and it emits them confidently, so
@@ -28,19 +29,33 @@ we're here." and two more.  Nobody said them.  The real STT inputs from that
 window measured 0-173 peak RMS against a threshold of 400.  The question that
 separates these cases is "was anyone speaking?", which is energy, not text.
 
-Diarization would answer it too, and integrations/audio/diarization_service.py
-exists — but whisperx and pyannote.audio are not installed, so
-_is_whisperx_available() is False and the service never starts.  A gate built
-on it could not fire.  Energy needs no dependency.
+Diarization would answer it too, but whisperx and pyannote.audio were never
+installed, so the pyannote sidecar never started (it is deleted since 12-02).
+A gate built on it could not fire.  Energy needs no dependency.
 
-Gates 2 and 3 sit at `_transcribe_impl`, the one point every engine returns
+Gates 2 and 3 sat at `_transcribe_impl`, the one point every engine returns
 through, because gate 1 is applied INSIDE two of the three engines and
 `_sherpa_transcribe` has never had it — exactly the bypass this placement makes
 impossible.
 
-Behavioural: real _filter_speech_text / _drop_non_speech_text /
-_audio_is_silent / _faster_whisper_transcribe / _legacy_transcribe; mock ONLY
-the model boundary; assert observable text + language.
+Gates 2 and 3 are gone: their decisions on 2026-11-30 (owner: "remove all the
+frigging hand crafted filters which fails"; they dropped real speech), their
+code on 2026-12-01.  Gate 1 went on 2026-12-02 and is BACK on 2026-12-04:
+owner, "on Nov 30th I meant we remove our loudness filter etc", so Whisper's
+own checks were never meant to go.  Without it room sound became turns
+(Japanese "thank you for watching", Korean, Chinese).  Its known cost: it
+drops a word like build #20's "Mama" (no_speech 0.75, logprob -0.3).
+Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
+~22:35 IST picked "Line only" after a bench of the real decode where the
+detector lost 14 of 48 words on the room clips and gate 1 alone lost none.
+Gates 2 and 3 (ours) stay out;
+on an open mic the speaker-turns labels also decide which words are speech
+(whisper_tool _HeardSpeech,
+test_a_final_keeps_whispers_words_inside_labelled_speech.py).
+
+Behavioural: real _segments_text / _faster_whisper_transcribe /
+_legacy_transcribe / _transcribe_impl; mock ONLY the model boundary; assert
+observable text + language.
 
     python -m pytest tests/unit/test_stt_no_speech_gate.py --noconftest -q
 """
@@ -64,46 +79,74 @@ def _seg(text, no_speech_prob, avg_logprob):
                            avg_logprob=avg_logprob)
 
 
-# ── the pure gate ─────────────────────────────────────────────────────────
-def test_filter_drops_high_no_speech_prob():
-    # A confident-looking hallucination (good logprob) but high no_speech_prob
-    # is still dropped — the "さて、さて、もみ on near-silence" case.
-    assert wt._filter_speech_text([("さて、さて、もみ", 0.92, -0.3)]) == ""
+# ── the join: the texts it is handed ─────────────────────────────────────────
+def test_the_join_keeps_every_text_it_is_handed():
+    # Whisper's line is applied before the join (_segment_is_speech).
+    assert wt._segments_text(["hello there", " Mama ", "garbled"]) == \
+        "hello there Mama garbled"
 
 
-def test_filter_drops_low_logprob():
-    assert wt._filter_speech_text([("garbled", 0.1, -2.5)]) == ""
+def test_empty_segments_add_nothing():
+    assert wt._segments_text(["", "  ", "hi"]) == "hi"
+    assert wt._segments_text([]) == ""
 
 
-def test_filter_keeps_real_speech():
-    assert wt._filter_speech_text([("hello there", 0.05, -0.4)]) == "hello there"
+# ── Whisper's own line, at its own defaults ─────────────────────────────────
+def test_whispers_own_line_is_back_at_its_defaults():
+    # RED before 2026-12-04: the names were gone.
+    assert wt.NO_SPEECH_PROB_MAX == 0.6
+    assert wt.AVG_LOGPROB_MIN == -1.0
+    assert wt._segment_is_speech(0.6, -1.0)
+    assert wt._segment_is_speech(0.05, -0.4)
+    assert not wt._segment_is_speech(0.61, -0.3)
+    assert not wt._segment_is_speech(0.85, -0.15)
+    assert not wt._segment_is_speech(0.2, -1.01)
+    assert wt._segment_is_speech(None, None)
 
 
-def test_filter_missing_signals_treated_as_speech():
-    # A backend that doesn't report the signals must not be over-dropped.
-    assert wt._filter_speech_text([("hi", None, None)]) == "hi"
-
-
-def test_filter_mixed_keeps_only_speech():
-    text = wt._filter_speech_text([
-        ("real words", 0.10, -0.5),
-        ("ご視聴ありがとう", 0.95, -0.2),   # hallucination on noise
-    ])
-    assert text == "real words"
-
-
-# ── faster-whisper path: noise → empty text + 'unknown' language ───────────
-def test_faster_whisper_noise_returns_empty_unknown():
+# ── faster-whisper path: what Whisper's own checks keep ────────────────────
+def test_faster_whisper_drops_a_segment_over_whispers_no_speech_line():
+    # The known cost (build #20 "Mama" at 0.75); room noise scored the same
+    # way (12-04, no_speech 0.81-0.88) is what this stops.
     fake_model = SimpleNamespace(transcribe=lambda path, **kw: (
-        [_seg("さて、さて、もみ", 0.93, -0.25)],
-        SimpleNamespace(language="ja", language_probability=0.4),
+        [_seg("Mama", 0.75, -0.3)],
+        SimpleNamespace(language="en", language_probability=0.4),
     ))
     with patch.object(wt, '_whisper_load_breaker', None), \
          patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
          patch.object(wt, '_record_whisper_success'):
         out = json.loads(wt._faster_whisper_transcribe("/tmp/x.wav"))
     assert out["text"] == ""
-    assert out["language"] == "unknown"   # NOT 'ja' hallucinated from noise
+    assert out["language"] == "unknown"
+
+
+def test_faster_whisper_leaves_whispers_built_in_detector_off():
+    # RED on a055b18a1 (it turned the detector on, and the bench lost 14 of 48
+    # words); owner 12-04 picked "Line only".
+    seen = {}
+
+    def _transcribe(path, **kw):
+        seen.update(kw)
+        return [_seg("hello", 0.05, -0.4)], SimpleNamespace(language="en")
+    fake_model = SimpleNamespace(transcribe=_transcribe)
+    with patch.object(wt, '_whisper_load_breaker', None), \
+         patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
+         patch.object(wt, '_record_whisper_success'):
+        wt._faster_whisper_transcribe("/tmp/x.wav")
+    assert seen.get("vad_filter") is False
+
+
+def test_faster_whisper_no_segments_returns_empty_unknown():
+    # Whisper dropped everything (its own both-signals rule): no words, and
+    # NOT the language it detected in a window with nothing said.
+    fake_model = SimpleNamespace(transcribe=lambda path, **kw: (
+        [], SimpleNamespace(language="ja", language_probability=0.4)))
+    with patch.object(wt, '_whisper_load_breaker', None), \
+         patch.object(wt, '_get_faster_whisper_model', return_value=fake_model), \
+         patch.object(wt, '_record_whisper_success'):
+        out = json.loads(wt._faster_whisper_transcribe("/tmp/x.wav"))
+    assert out["text"] == ""
+    assert out["language"] == "unknown"
 
 
 def test_faster_whisper_speech_returns_text_and_language():
@@ -119,14 +162,24 @@ def test_faster_whisper_speech_returns_text_and_language():
     assert out["language"] == "en"
 
 
-# ── legacy openai-whisper path uses the SAME gate (no parallel filter) ─────
-def test_legacy_noise_returns_empty_unknown():
+# ── legacy openai-whisper path: the SAME line (no parallel rule) ───────────
+def test_legacy_drops_a_segment_over_whispers_no_speech_line():
     fake_model = SimpleNamespace(transcribe=lambda path, **kw: {
-        "text": "Thank you for watching",
+        "text": "Thank you",
         "language": "en",
-        "segments": [{"text": "Thank you for watching",
+        "segments": [{"text": "Thank you",
                       "no_speech_prob": 0.90, "avg_logprob": -0.3}],
     })
+    with patch.object(wt, '_select_legacy_model', return_value='base'), \
+         patch.object(wt, '_get_whisper_model', return_value=fake_model):
+        out = json.loads(wt._legacy_transcribe("/tmp/x.wav"))
+    assert out["text"] == ""
+    assert out["language"] == "unknown"
+
+
+def test_legacy_no_words_returns_empty_unknown():
+    fake_model = SimpleNamespace(transcribe=lambda path, **kw: {
+        "text": "", "language": "ja", "segments": []})
     with patch.object(wt, '_select_legacy_model', return_value='base'), \
          patch.object(wt, '_get_whisper_model', return_value=fake_model):
         out = json.loads(wt._legacy_transcribe("/tmp/x.wav"))
@@ -201,9 +254,7 @@ def test_no_engine_can_bypass_the_gate():
         'is only meaningful if it wraps the whole engine ladder')
 
 
-# ── gate 3: energy ────────────────────────────────────────────────────────
-# The sparse-speech cases are the regression guards that matter here: a gate
-# that drops real quiet speech is worse than the bug it fixes.
+# ── real speech in a real WAV passes the way out untouched ───────────────
 
 def _wav_path(samples, rate=16000, channels=1):
     with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as f:
@@ -220,70 +271,6 @@ def _tone(n, amp):
     return [int(amp * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(n)]
 
 
-def test_peak_rms_finds_speech_in_a_mostly_silent_file():
-    """2s of speech inside 30s of silence is SPEECH.
-
-    A single RMS over the whole file averages this below the threshold and
-    would discard a real utterance.  _pcm_rms is also wrong here — it reads
-    only the trailing ~100ms, so speech ending quietly reads as silence.
-    """
-    pcm = array.array('h', [0] * (16000 * 28) + _tone(16000 * 2, 6000)).tobytes()
-    peak = wt._pcm_peak_rms(pcm)
-    assert peak > wt.STREAM_VAD_RMS_THRESHOLD, (
-        f'peak RMS {peak:.0f} — real speech in a long file scored as silence; '
-        f'this would drop genuine utterances')
-
-
-def test_peak_rms_speech_at_the_very_start_survives():
-    pcm = array.array('h', _tone(16000 * 2, 6000) + [0] * (16000 * 20)).tobytes()
-    assert wt._pcm_peak_rms(pcm) > wt.STREAM_VAD_RMS_THRESHOLD
-
-
-def test_peak_rms_true_silence_is_silence():
-    assert wt._pcm_peak_rms(array.array('h', [0] * 16000 * 6).tobytes()) \
-        < wt.STREAM_VAD_RMS_THRESHOLD
-
-
-def test_peak_rms_low_level_noise_is_silence():
-    """The live shape: 6s at peak ~173, well under 400, produced a sentence."""
-    pcm = array.array('h', [80 if i % 2 else -80 for i in range(16000 * 6)]).tobytes()
-    assert wt._pcm_peak_rms(pcm) < wt.STREAM_VAD_RMS_THRESHOLD
-
-
-def test_peak_rms_empty_and_odd_length_are_safe():
-    assert wt._pcm_peak_rms(b'') == 0.0
-    assert wt._pcm_peak_rms(b'\x01') == 0.0
-
-
-def test_silent_wav_is_reported_as_silence():
-    assert wt._audio_is_silent(_wav_path([0] * 16000 * 6)) is True
-
-
-def test_speech_wav_is_not_silence():
-    assert wt._audio_is_silent(_wav_path(_tone(16000 * 2, 6000))) is False
-
-
-def test_stereo_wav_handled():
-    mono = _tone(16000, 6000)
-    inter = []
-    for s in mono:
-        inter.extend((s, s))
-    assert wt._audio_is_silent(_wav_path(inter, channels=2)) is False
-
-
-def test_unreadable_format_fails_open():
-    """whisper_transcribe accepts WebM/MP3 too.  Calling an undecodable
-    container "silent" would swallow real speech, so the gate abstains."""
-    with tempfile.NamedTemporaryFile(suffix='.webm', delete=False) as f:
-        f.write(b'\x1a\x45\xdf\xa3 not really webm')
-        p = f.name
-    assert wt._audio_is_silent(p) is False
-
-
-def test_missing_file_fails_open():
-    assert wt._audio_is_silent(r'C:\nope\does\not\exist.wav') is False
-
-
 def test_transcribe_impl_keeps_text_from_real_speech():
     """Zero-regression: real speech passes through untouched."""
     p = _wav_path(_tone(16000 * 2, 6000))
@@ -296,57 +283,13 @@ def test_transcribe_impl_keeps_text_from_real_speech():
     assert out['language'] == 'en'
 
 
-# ── the gate asks the VAD, not the loudness ─────────────────────────────
-# Review of Nunba 713d4658 (rv_stt1, C2): "ball" said at RMS about 297 came
-# back '' because the gate called anything under RMS 400 silence.  Speech is
-# judged by models (owner, 2026-11-26): the gate now reads the bundled VAD.
-
-def _impl_with_vad(path, text, vad):
-    """_transcribe_impl on ``path`` with an engine that answers ``text``
-    and a VAD that answers ``vad`` (seconds of speech, or an exception)."""
-    asked = []
-
-    def _vad(p):
-        asked.append(p)
-        if isinstance(vad, Exception):
-            raise vad
-        return object(), vad
-    wt._vad_said = (None, None)
-    with patch.object(wt, '_speech_in', side_effect=_vad), \
-         patch.object(wt, '_run_engine_chain',
-                      return_value=json.dumps({'text': text, 'language': 'en'})):
-        return json.loads(wt._transcribe_impl(path)), asked
-
-
-def test_a_quiet_word_the_vad_hears_is_kept():
+def test_a_quiet_word_is_kept():
+    # Review of Nunba 713d4658 (rv_stt1, C2): "ball" said at RMS about 297
+    # came back '' from a loudness line; later a VAD read it.  Neither is
+    # asked now: the model's words leave as written.
     quiet = _wav_path(_tone(16000 * 2, 297))
-    assert wt._audio_is_silent(quiet) is True, 'the old line would cut it'
-    out, _ = _impl_with_vad(quiet, 'ball', 0.4)
+    with patch.object(wt, '_run_engine_chain',
+                      return_value=json.dumps({'text': 'ball', 'language': 'en'})):
+        out = json.loads(wt._transcribe_impl(quiet))
     assert out == {'text': 'ball', 'language': 'en'}
-
-
-def test_the_vad_is_not_asked_twice_about_one_clip():
-    p = _wav_path(_tone(16000 * 2, 6000))
-    wt._vad_said = (p, 1.1)      # what the decode's own check left
-    with patch.object(wt, '_speech_in',
-                      side_effect=AssertionError('asked again')), \
-         patch.object(wt, '_run_engine_chain',
-                      return_value=json.dumps({'text': 'say ball', 'language': 'en'})):
-        out = json.loads(wt._transcribe_impl(p))
-    assert out['text'] == 'say ball'
-    wt._vad_said = (None, None)
-
-
-def test_what_the_vad_said_of_another_clip_is_not_used():
-    p = _wav_path(_tone(16000 * 2, 6000))
-    wt._vad_said = ('some other clip.wav', 0.0)
-    out, asked = _impl_with_vad(p, 'say ball', 0.9)
-    wt._vad_said = (None, None)
-    assert out['text'] == 'say ball'
-
-
-def test_a_vad_that_cannot_read_the_clip_drops_nothing():
-    p = _wav_path([0] * 16000 * 2)
-    out, _ = _impl_with_vad(p, 'say ball', RuntimeError('undecodable'))
-    assert out['text'] == 'say ball', 'fails open, as the line it replaces'
 

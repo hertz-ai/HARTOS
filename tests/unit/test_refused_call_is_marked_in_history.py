@@ -255,7 +255,7 @@ class GroupChatSeesTheMark(unittest.TestCase):
 
 def _production_transforms(peers):
     """The chain every production pipeline attaches to its seats
-    (create_recipe / reuse_recipe: history_limiter + token_limiter +
+    (create_recipe / reuse_recipe: ContextFit.seat_window's two limiters +
     ToolMessageHandler).  autogen's TransformMessages hook deep-copies the
     history before any reply function runs, so the executor is handed a COPY
     of the stored call, never the stored dict itself."""
@@ -263,13 +263,13 @@ def _production_transforms(peers):
     from core.constants import (AUTOGEN_HISTORY_LIMIT,
                                 AUTOGEN_MESSAGE_TOKEN_BUDGET,
                                 AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE)
-    from hartos.helper import history_limiter, token_limiter
+    from core.llm_outbound_logger import ContextFit
     return transform_messages.TransformMessages(transforms=[
-        history_limiter(max_messages=AUTOGEN_HISTORY_LIMIT,
-                        keep_first_message=True),
-        token_limiter(max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
-                      max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
-                      min_tokens=0),
+        *ContextFit.seat_window(
+            max_messages=AUTOGEN_HISTORY_LIMIT, keep_first_message=True,
+            max_tokens=AUTOGEN_MESSAGE_TOKEN_BUDGET,
+            max_tokens_per_message=AUTOGEN_MESSAGE_TOKENS_PER_MESSAGE,
+            min_tokens=0),
         ToolMessageHandler(peer_agents=peers),
     ], verbose=False)
 

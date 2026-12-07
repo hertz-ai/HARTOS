@@ -189,8 +189,19 @@ def _synthesize(state, req: dict) -> dict:
         from transformers import VitsTokenizer, VitsModel
         repo = f'facebook/mms-tts-{iso3}'
         try:
-            tokenizer = VitsTokenizer.from_pretrained(repo)
-            model = VitsModel.from_pretrained(repo)
+            try:
+                # A voice on disk loads from there, with no Hub request (live
+                # 12-03: the cached Tamil voice sent 9 of them, 2 to 4 s).
+                tokenizer = VitsTokenizer.from_pretrained(repo, local_files_only=True)
+                model = VitsModel.from_pretrained(repo, local_files_only=True)
+            except Exception:
+                # Not on disk, or only partly (a download cut short): fetch
+                # it, as before.  Any error, not only OSError: transformers
+                # raises different types for a missing cached file (5.1.0:
+                # the tokenizer a TypeError, the model an OSError).  A corrupt
+                # cache fails online too, with the same answer.
+                tokenizer = VitsTokenizer.from_pretrained(repo)
+                model = VitsModel.from_pretrained(repo)
             if state.device == 'cuda':
                 try:
                     model = model.to('cuda')

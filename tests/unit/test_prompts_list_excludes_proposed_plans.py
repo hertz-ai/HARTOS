@@ -102,8 +102,10 @@ def _routes_client(prompts_dir):
              if isinstance(n, ast.FunctionDef) and n.name in wanted]
     assert {n.name for n in nodes} == wanted
     app = flask.Flask('prompts_routes_test')
+    # `g`: get_prompts reads g.auth_source for a phone's call over the device
+    # link (07a6d6307); this test's calls are the page's own, with none set.
     ns = {'app': app, 'request': flask.request, 'jsonify': flask.jsonify,
-          'os': os, 'json': json, 'PROMPTS_DIR': prompts_dir,
+          'g': flask.g, 'os': os, 'json': json, 'PROMPTS_DIR': prompts_dir,
           'CENTRAL_DB_URL': None}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), _ENTRY, 'exec'), ns)
     return app.test_client()

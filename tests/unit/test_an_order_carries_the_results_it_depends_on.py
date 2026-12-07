@@ -421,7 +421,7 @@ def test_the_wire_keeps_as_much_system_prompt_as_before(order, monkeypatch):
         body = {'model': 'local', 'max_tokens': 2048, 'messages': [
             {'role': 'system', 'content': system},
             {'role': 'user', 'name': 'User', 'content': order_text}]}
-        out = lol._trim_to_budget(body)[0]
+        out = lol.ContextFit.trim_to_budget(body)[0]
         return out['messages'][0]['content']
 
     assert len(kept(before)) < len(system), 'fixture: the system prompt must overflow'

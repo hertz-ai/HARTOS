@@ -139,14 +139,14 @@ def _trim(msgs, budget, monkeypatch):
     # No question to a running model server: with the app up, the trim asks
     # it how it counts the body (_measured_margin) and the budget moves.
     monkeypatch.setattr(lol, '_server_prompt_tokens', lambda body: None)
-    out, _, n_cut, _, est_after, got = lol._trim_to_budget(
+    out, _, n_cut, _, est_after, got = lol.ContextFit.trim_to_budget(
         {'model': 'llama', 'messages': msgs, 'max_tokens': _MAX_TOKENS})
     assert n_cut > 0, 'fixture failed to force a cut'
     return out['messages'], est_after, got
 
 
 def _text(msg):
-    return str(msg.get('content') or '').split(lol.ELIDED_POINTER_EXPLANATION)[0]
+    return str(msg.get('content') or '')
 
 
 def _need(msgs):
@@ -212,7 +212,7 @@ def test_a_long_title_with_no_facts_covers_nothing(monkeypatch):
                   'that the next action will combine with the first feed',
         'action_id': 2,
         'message': 'Fetched the feed successfully; it has many stories.'})
-    assert lol.report_message_chars(wordy) < 60 < len(wordy)
+    assert lol.ContextFit.report_message_chars(wordy) < 60 < len(wordy)
     pad = ', ' + ', '.join("{'step': %d}" % i for i in range(400))
     msgs = _row9(second_verdict=wordy, a1_steps_pad=pad)
     feed_tokens = _need([msgs[3]])
@@ -223,8 +223,8 @@ def test_a_long_title_with_no_facts_covers_nothing(monkeypatch):
 
 
 def test_a_report_that_cannot_be_read_carries_nothing():
-    assert lol.report_message_chars('{"status": "completed", oops}') == 0
-    assert lol.report_message_chars(R1) > 300
+    assert lol.ContextFit.report_message_chars('{"status": "completed", oops}') == 0
+    assert lol.ContextFit.report_message_chars(R1) > 300
 
 
 def test_a_result_not_yet_reported_is_not_cut_first(monkeypatch):
@@ -264,9 +264,9 @@ def _turn(report=R1):
 def test_a_turn_with_a_report_gives_its_spare_room_to_its_end():
     msg = _turn()
     text = msg['content']
-    keep = lol.must_keep_head(text, 'user')
+    keep = lol.ContextFit.must_keep_head(text, 'user')
     target = keep + len(text) - text.index(R1)          # head + report + order
-    cut, _ = lol._truncate_msg_content(
+    cut, _ = lol.ContextFit.truncate_msg_content(
         msg, target, WIRE_TRIM_MARKER, lambda c: str(c or ''))
     assert cut['content'] == text[:keep] + WIRE_TRIM_MARKER + text[text.index(R1):]
     assert 'x' * 50 not in cut['content'], "action 1's steps are what goes"
@@ -277,9 +277,9 @@ def test_a_turn_with_no_report_is_cut_as_before():
     msg = _turn(report='Some note about the feed.')
     text = msg['content']
     target = 900
-    cut, _ = lol._truncate_msg_content(
+    cut, _ = lol.ContextFit.truncate_msg_content(
         msg, target, WIRE_TRIM_MARKER, lambda c: str(c or ''))
-    assert cut['content'] == lol.keep_head_cut(
+    assert cut['content'] == lol.ContextFit.keep_head_cut(
         text, target - target // 2, target // 2, WIRE_TRIM_MARKER)
     assert 'x' * 50 in cut['content']
 
@@ -287,27 +287,27 @@ def test_a_turn_with_no_report_is_cut_as_before():
 def test_a_message_that_is_not_a_dispatch_turn_is_cut_as_before():
     text = 'A note. ' + 'y' * 2000 + ' ' + R1 + '\n\n' + A2
     msg = {'role': 'assistant', 'content': text}
-    cut, _ = lol._truncate_msg_content(
+    cut, _ = lol.ContextFit.truncate_msg_content(
         msg, 900, WIRE_TRIM_MARKER, lambda c: str(c or ''))
-    assert cut['content'] == lol._middle_cut(text, 450, 450, WIRE_TRIM_MARKER)
+    assert cut['content'] == lol.ContextFit.middle_cut(text, 450, 450, WIRE_TRIM_MARKER)
 
 
 # ── what counts as a report ─────────────────────────────────────────────
 
 def test_a_verdict_right_before_an_order_is_a_report():
     text = R1 + '\n\n' + A2
-    assert [text[s:e] for s, e in lol.reports_in(text)] == [R1]
+    assert [text[s:e] for s, e in lol.ContextFit.reports_in(text)] == [R1]
 
 
 def test_a_verdict_followed_by_other_text_is_not():
-    assert lol.reports_in(R1 + '\n\nAction 1 is NOT complete: try again.') == []
-    assert lol.reports_in(R1 + '\n\nNote.\n\n' + A2) == []
+    assert lol.ContextFit.reports_in(R1 + '\n\nAction 1 is NOT complete: try again.') == []
+    assert lol.ContextFit.reports_in(R1 + '\n\nNote.\n\n' + A2) == []
 
 
 def test_a_report_never_spans_an_order():
     text = R1 + '\n\n' + A2 + '\n\n' + R2 + '\n\n' + A3
-    assert [text[s:e] for s, e in lol.reports_in(text)] == [R1, R2]
-    assert lol.reports_in(None) == [] and lol.reports_in('') == []
+    assert [text[s:e] for s, e in lol.ContextFit.reports_in(text)] == [R1, R2]
+    assert lol.ContextFit.reports_in(None) == [] and lol.ContextFit.reports_in('') == []
 
 
 # ── room the cut pass left over ─────────────────────────────────────────
@@ -320,7 +320,7 @@ def test_a_result_cut_to_its_floor_gets_the_spare_room_back(monkeypatch):
     msgs = _row9()
     out, est_after, got = _trim(msgs, _tight(msgs), monkeypatch)
     feed = _text(next(m for m in out if m.get('role') == 'tool'))
-    floor = lol._chars_for_tokens(_feed(), 64, 'llama')
+    floor = lol.ContextFit.chars_for_tokens(_feed(), 64, 'llama')
     assert len(feed) > 2 * floor, (
         'the feed stayed at its floor (%d chars) with room to spare: %d '
         'of %d tokens used' % (len(feed), est_after, got))
@@ -351,7 +351,7 @@ def test_a_report_with_an_unescaped_quote_is_read_as_the_pipeline_reads_it():
         raise AssertionError('the fixture must be invalid strict JSON')
     except ValueError:
         pass
-    assert lol.report_message_chars(said) > 100
+    assert lol.ContextFit.report_message_chars(said) > 100
 
 
 # ── a report in a turn of its own ───────────────────────────────────────
@@ -432,17 +432,17 @@ def test_a_long_report_keeps_its_first_items_when_it_is_cut(monkeypatch):
 
 def test_a_report_ahead_of_an_order_is_not_part_of_the_protected_head():
     turn = _R1_LONG + '\n\n' + A2
-    assert lol.report_lead(turn) == turn.index(A2_HEAD)
+    assert lol.ContextFit.report_lead(turn) == turn.index(A2_HEAD)
     # Where the order leads the turn there is no report ahead of it.
-    assert lol.report_lead(A1 + '\n\n' + R1 + '\n\n' + A2) == 0
-    assert lol.report_lead('some words\n\n' + turn) == 0
-    assert lol.report_lead(turn, role='system') == 0
+    assert lol.ContextFit.report_lead(A1 + '\n\n' + R1 + '\n\n' + A2) == 0
+    assert lol.ContextFit.report_lead('some words\n\n' + turn) == 0
+    assert lol.ContextFit.report_lead(turn, role='system') == 0
 
 
 def test_cutting_a_report_led_turn_keeps_the_order_and_the_words_whole():
     turn = {'role': 'user', 'name': 'StatusVerifier',
             'content': _R1_LONG + '\n\n' + A2}
-    cut, n = lol._truncate_msg_content(turn, 600, '[cut]',
+    cut, n = lol.ContextFit.truncate_msg_content(turn, 600, '[cut]',
                                        lambda c: str(c or ''))
     assert n > 0
     assert A2_HEAD in cut['content']
