@@ -182,8 +182,10 @@ def _agent_record(prompts_dir, prompt_id):
     """Agent ``prompt_id``'s record in ``prompts_dir``, or None: no id, no such file, or one that
     cannot be read.  No such file is a debug line.  One that cannot be read is a warning with its
     traceback, paced per file (core.failure_log_pace): every listing and send of the agent reads it
-    again, and it then reads as no record, so as an agent that is not private.  After a good read
-    its next failure is warned in full again."""
+    again, and it then reads as no record, so as an agent that is not private and with no face of
+    its own (agent_face: the turn speaks as the avatar its client names).  One warning names both,
+    because whichever caller fails first writes it for all of them.  After a good read its next
+    failure is warned in full again."""
     if prompt_id in (None, ''):
         return None
     path = os.path.join(prompts_dir, f'{prompt_id}.json')
@@ -196,7 +198,8 @@ def _agent_record(prompts_dir, prompt_id):
     except (OSError, ValueError) as e:
         log_repeated_failure(logger, ('agent_record', path), e,
                              f'Agent record {path} could not be read',
-                             'it is read as no record, so as an agent that is not private')
+                             'it is read as no record, so as an agent that is not private '
+                             'and with no face of its own')
         return None
     failure_cleared(('agent_record', path))
     return record
@@ -207,15 +210,9 @@ def agent_face(prompts_dir, prompt_id):
     stamped from its creation turn by hart_intelligence_entry._stamp_agent_face), or None: no such
     record, one that names no face, or one that cannot be read.  The one read wherever a turn to an
     agent should speak as the agent's own face rather than the avatar its client names
-    (core.phone_chat.custom_gpt_turn)."""
-    if prompt_id in (None, ''):
-        return None
-    try:
-        with open(os.path.join(prompts_dir, f'{prompt_id}.json'),
-                  'r', encoding='utf-8') as f:
-            record = json.load(f)
-    except (OSError, ValueError):
-        return None
+    (core.phone_chat.custom_gpt_turn).  The record is read by _agent_record, which says why there is
+    none: a missing record at debug, one that cannot be read as a paced warning."""
+    record = _agent_record(prompts_dir, prompt_id)
     if not isinstance(record, dict):
         return None
     from core.teacher_avatar import avatar_id_from
