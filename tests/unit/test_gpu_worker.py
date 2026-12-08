@@ -1109,9 +1109,12 @@ def test_toolworker_waits_on_a_slow_cold_start_instead_of_respawning(monkeypatch
         request_timeout=5.0,
         idle_timeout=0,
     )
+    events = []
+    t.add_observer(lambda name, ev: events.append((name, ev)))
     try:
         r1 = t.call({'op': 'echo', 'n': 1})
         assert 'still starting' in r1.get('error', '')
+        assert events == []  # nothing is running yet
         first = t._worker
         pid = first._proc.pid
         deadline = time.monotonic() + 30
@@ -1122,6 +1125,10 @@ def test_toolworker_waits_on_a_slow_cold_start_instead_of_respawning(monkeypatch
             assert 'still starting' in r['error'] and time.monotonic() < deadline
         assert r['echo']['n'] == 2
         assert t._worker is first and t._worker._proc.pid == pid
+        # Observers hear of the new process once, when it is READY (review
+        # of #141, 8 Dec: they never heard of it, so speaker_turns kept
+        # counting the old process's runs as this one's).
+        assert events == [('slow_tool', 'spawned')]
     finally:
         t.stop()
 
@@ -1181,6 +1188,8 @@ def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
     )
     released = []
     monkeypatch.setattr(t, '_release_vram', lambda: released.append(1))
+    events = []
+    t.add_observer(lambda name, ev: events.append((name, ev)))
     try:
         assert 'still starting' in t.call({'op': 'echo', 'n': 1}).get('error', '')
         worker = t._worker
@@ -1194,7 +1203,12 @@ def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
         assert worker._ready, 'the timer did not read the READY it was sent'
         assert t._worker is worker and worker._proc.pid == pid
         assert released == []
+        # The timer told observers of the new process (it is told after
+        # _ready is set, so give it a moment).
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.1)
         assert t.call({'op': 'echo', 'n': 2})['echo']['n'] == 2
+        assert events == [('late_ready_tool', 'spawned')]
     finally:
         t.stop()
 

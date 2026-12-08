@@ -2012,6 +2012,10 @@ class ToolWorker:
                 # loading.  Wait on it -- a second GPUWorker would orphan
                 # this process and start a new import from zero.
                 self._start_worker(self._worker)
+                # It is READY now (a start still loading raises): a new
+                # process, as far as observers are concerned -- the call that
+                # spawned it timed out and told them nothing.
+                spawned = True
             elif self._worker is None or not self._worker.is_alive():
                 # A worker the orchestrator put off the GPU (run_mode) books
                 # no VRAM, stops no other worker, and its child sees no GPU
@@ -2118,8 +2122,10 @@ class ToolWorker:
             became_ready = worker.poll_ready()
         if became_ready:
             # It finished loading with no call since: it is now an idle
-            # worker like any other, under the idle timer.
+            # worker like any other, under the idle timer, and a new process
+            # observers have not heard of (the start that spawned it timed out).
             self._touch_idle()
+            self._notify('spawned')
             return
         with self._lock:
             if self._worker is not worker or not worker.is_starting():
