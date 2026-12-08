@@ -997,8 +997,9 @@ class Qwen08BBackend(VisionBackend):
         folder.  Folders, first hit wins: the one the row's local_path names
         (where the loader that fetched the weights put them); the LLM models
         folder by Nunba's one storage rule, LlamaInstaller.resolve_models_dir
-        (llama_installer.py ~:446), where Nunba is importable, else that
-        rule's default ~/.nunba/models; then ~/.trueflow/models.
+        (llama_installer.py ~:446), where Nunba is importable; that rule's
+        default ~/.nunba/models, also when the rule names another folder
+        (Nunba's launch walk looks there too); then ~/.trueflow/models.
 
         The weights count only when whole, by the one completeness rule
         Nunba's get_model_path asks too: model_catalog.gguf_complete at
@@ -1016,14 +1017,20 @@ class Qwen08BBackend(VisionBackend):
             return None, None
         files = entry.files or {}
         home = os.path.expanduser('~')
+        # The rule's default folder is searched even when the rule names
+        # another: a moved models folder (12-05, F:\NunbaModels) left the 0.8B
+        # here, Nunba's launch walk still found it, and this lookup alone
+        # called it absent, so the camera got the 4 GB MiniCPM (12-07, 5 of 6
+        # starts).
+        default_dir = os.path.join(home, '.nunba', 'models')
         try:
             from llama.llama_installer import LlamaInstaller   # Nunba, when present
             models_dir = str(LlamaInstaller.resolve_models_dir())
         except Exception as e:
             logger.debug(f"Qwen3.5-0.8B: Nunba's models folder rule not here ({e})")
-            models_dir = os.path.join(home, '.nunba', 'models')
+            models_dir = default_dir
         dirs = [os.path.dirname(entry.local_path)] if entry.local_path else []
-        dirs += [models_dir, os.path.join(home, '.trueflow', 'models')]
+        dirs += [models_dir, default_dir, os.path.join(home, '.trueflow', 'models')]
 
         def first(*parts, usable=os.path.isfile):
             if not all(parts):

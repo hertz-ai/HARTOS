@@ -595,6 +595,27 @@ def test_nunbas_models_folder_rule_decides_when_its_installer_is_importable(box)
     assert ok is True
 
 
+def test_weights_left_in_the_default_folder_are_found_after_the_folder_moved(box):
+    """Live on the installed Nunba (gui_app.log 12-07): the catalog selected
+    vlm-qwen08b and the camera still went to the 4 GB MiniCPM in 5 of 6 starts.
+    ~/.nunba/llama_config.json names F:\\NunbaModels (the 12-05 move of the
+    model store to F:), the 0.8B weights stayed in ~/.nunba/models, and
+    Nunba's own launch found them there (its walk covers ~/.nunba).  This
+    lookup asked only the saved folder, so is_available() said no; the one
+    start that chose the 0.8B was while F: was locked and the rule fell back
+    to its default.  Selection and launch find the 0.8B in the same places."""
+    moved = box.tmp / 'moved_models'
+    moved.mkdir()
+    model, proj = _files_in(box.models)
+    _nunbas_models_dir_is(box, moved)
+    with _the_box(box):
+        assert lvb.Qwen08BBackend(port=PORT).is_available() is True
+    ok, _ = _ensure(box)
+    cmd = box.port.spawned[0]
+    assert (_arg(cmd, '--model'), _arg(cmd, '--mmproj')) == (str(model), str(proj))
+    assert ok is True
+
+
 def test_no_projector_on_disk_means_no_spawn(box):
     _weights(box.models / MODEL)
     _put(box.models / 'mmproj-F16.gguf')        # a projector of unknown model: not taken
