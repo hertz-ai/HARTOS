@@ -20,7 +20,6 @@ Categories:
 """
 
 from core.constants import latency_budget
-import json
 import os
 import sys
 import time
@@ -38,7 +37,6 @@ from integrations.service_tools.gpu_worker import (  # noqa: E402
     GPUWorker,
     ToolWorker,
     WorkerCrash,
-    WorkerError,
     WorkerNotReady,
     WorkerTimeout,
 )
@@ -516,8 +514,6 @@ def test_ft16_observer_fires_on_spawn_crash_stop():
             pass
 
 
-import pytest
-
 def test_ft19_try_free_vram_stops_lru_workers():
     """try_free_vram() should stop live workers oldest-idle-first until
     the VRAM budget is met.  Mocks the vram_manager singleton to avoid
@@ -661,7 +657,9 @@ def test_ft18_set_idle_timeout_updates_threshold():
 def test_ft17_observer_remove():
     """remove_observer() unregisters cleanly; no events after removal."""
     events = []
-    cb = lambda name, evt: events.append((name, evt))
+
+    def cb(name, evt):
+        events.append((name, evt))
 
     t = ToolWorker(
         tool_name='observer_remove_test',
@@ -874,7 +872,7 @@ def test_ft22_toolworker_python_exe_forwarded_to_gpu_worker():
     """ToolWorker(python_exe=...) sets the field; _get_or_start passes
     that field through to GPUWorker so the dispatch subprocess runs
     under the chosen interpreter (e.g. a per-engine venv python)."""
-    from unittest.mock import patch, MagicMock
+    from unittest.mock import patch
     from integrations.service_tools import gpu_worker as gw
 
     custom_python = r'C:\fake\venvs\indic_parler\Scripts\python.exe'
@@ -977,7 +975,8 @@ def test_ft23_pythonpath_propagates_library_zip():
     through to the child PYTHONPATH so frozen-build workers can import
     application packages bundled inside the archive."""
     from unittest.mock import patch, MagicMock
-    import tempfile, zipfile
+    import tempfile
+    import zipfile
 
     # Build a real, openable zip file so os.path.isfile() returns True
     tmp_zip = os.path.join(
@@ -1115,9 +1114,10 @@ def test_ft25_freeing_vram_never_stops_a_worker_off_the_gpu():
             return free['gb']
 
     class _Live:
-        # The real worker's name for its lifecycle row, so the eviction's
-        # in-use read asks the manager as it does for a real worker.
+        # The real worker's name for its lifecycle row and its own in-use
+        # read, so the eviction asks the manager as it does for a real worker.
         _lifecycle_name = gw.ToolWorker._lifecycle_name
+        _pinned_or_in_use = gw.ToolWorker._pinned_or_in_use
 
         def __init__(self, name, run_mode, last_used):
             self.tool_name, self.run_mode, self._last_used = name, run_mode, last_used

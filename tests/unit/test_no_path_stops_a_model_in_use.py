@@ -164,6 +164,34 @@ def test_the_cpu_offload_refuses_a_model_in_use():
     mlm._offload_via_restart.assert_not_called()
 
 
+def test_the_unload_itself_refuses_a_model_in_use(monkeypatch):
+    """_do_unload, the act every stopping path above ends in, refuses a record
+    in use when it would act: nothing is asked to stop it and the record
+    stays.  The same call on a free record reaches the stop, so the stop is
+    where this test watches."""
+    from integrations.service_tools import model_orchestrator, runtime_manager
+    mlm = _mgr()
+    del mlm._do_unload                     # the real act, not _mgr's stub
+    _record(mlm, 'in_use')
+    _record(mlm, 'free')
+    _hold(mlm, 'in_use')
+    orch = MagicMock()
+    orch._catalog.get.return_value = None  # no loader row: the runtime-tool stop
+    rtm = MagicMock()
+    monkeypatch.setattr(model_orchestrator, '_orchestrator_instance', orch,
+                        raising=False)
+    monkeypatch.setattr(runtime_manager, 'runtime_tool_manager', rtm)
+
+    assert mlm._do_unload('in_use') is False
+    assert mlm._models['in_use'].device == ModelDevice.GPU
+    orch._catalog.get.assert_not_called()
+    orch.unload.assert_not_called()
+    rtm.stop_tool.assert_not_called()
+
+    assert mlm._do_unload('free') is True
+    rtm.stop_tool.assert_called_once_with('free')
+
+
 # ── the answer by name, and a rebuilt record ───────────────────────────
 
 def test_pinned_or_in_use_by_name_counts_a_mark_taken_before_the_model_was_tracked():

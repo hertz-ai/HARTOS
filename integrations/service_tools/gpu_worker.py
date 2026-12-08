@@ -372,21 +372,6 @@ def _live_tool_workers() -> "List[ToolWorker]":
         return out
 
 
-def _held(tw: "ToolWorker") -> bool:
-    """tw's model is pinned or in use (ModelLifecycleManager.pinned_or_in_use:
-    its record answers, by the rule every lifecycle eviction path reads), so no
-    make-room eviction stops it.  An answer that cannot be read counts as not
-    held, as before this check."""
-    try:
-        from integrations.service_tools.model_lifecycle import (
-            get_model_lifecycle_manager)
-        return bool(get_model_lifecycle_manager().pinned_or_in_use(tw._lifecycle_name()))
-    except Exception:
-        logger.exception(f"VRAM eviction: could not read whether {tw.tool_name} "
-                         f"is in use; it may be stopped")
-        return False
-
-
 def try_free_vram(needed_gb: float, exclude_tool: Optional[str] = None) -> bool:
     """Stop LRU workers until `needed_gb` GB of GPU VRAM is free.
 
@@ -410,9 +395,8 @@ def try_free_vram(needed_gb: float, exclude_tool: Optional[str] = None) -> bool:
     # Sort LRU first (smallest _last_used = longest idle).  A worker the
     # orchestrator put off the GPU (run_mode) holds no VRAM to free.  A worker
     # whose model is pinned or in use (an open mic holds its speech model:
-    # ModelLifecycleManager.pinned_or_in_use, the rule every lifecycle
-    # eviction path reads) is not
-    # stopped either: on 2026-12-08 at 10:17 IST this path stopped Whisper under
+    # ToolWorker._pinned_or_in_use, which asks the rule every lifecycle
+    # eviction path reads) is not stopped either: on 2026-12-08 at 10:17 IST this path stopped Whisper under
     # an open mic to make room for the Tamil voice, and every later final was
     # decoded on the CPU.  A voice kept only through idle time (J214) may still
     # go.  When nothing else can go, the new worker is not booked
@@ -422,7 +406,7 @@ def try_free_vram(needed_gb: float, exclude_tool: Optional[str] = None) -> bool:
     candidates = sorted(
         (tw for tw in _live_tool_workers()
          if tw.tool_name != exclude_tool and tw.run_mode in (None, 'gpu')
-         and not _held(tw)),
+         and not tw._pinned_or_in_use()),
         key=lambda w: w._last_used or 0.0,
     )
 
@@ -1878,9 +1862,10 @@ class ToolWorker:
                 # Its model is held (ModelLifecycleManager.holds: pinned, the
                 # active voice or a voice on the CPU, with no pressure on the
                 # memory it sits in): look again after another idle period.
-                # _last_used is left as it is,
-                # so LRU eviction (try_free_vram) still sees it idle, and an
-                # explicit stop() still stops it.  This timer used to stop
+                # _last_used is left as it is: a voice kept only through idle
+                # time stays an LRU candidate (try_free_vram), while a pinned
+                # or in-use one is skipped there too (_pinned_or_in_use), and
+                # an explicit stop() still stops it.  This timer used to stop
                 # the pinned voice after 300 s (walk 2026-11-23, mms_tts).
                 self._idle_timer = threading.Timer(self.idle_timeout, self._on_idle)
                 self._idle_timer.daemon = True
@@ -1919,6 +1904,22 @@ class ToolWorker:
         from integrations.service_tools.model_lifecycle import (
             get_model_lifecycle_manager)
         return get_model_lifecycle_manager().holds(self._lifecycle_name())
+
+    def _pinned_or_in_use(self) -> bool:
+        """This worker's model is pinned or in use
+        (ModelLifecycleManager.pinned_or_in_use: its record answers, by the
+        rule every lifecycle eviction path reads), so no make-room eviction
+        stops it.  An answer that cannot be read counts as not held, as
+        before this check."""
+        try:
+            from integrations.service_tools.model_lifecycle import (
+                get_model_lifecycle_manager)
+            return bool(get_model_lifecycle_manager().pinned_or_in_use(
+                self._lifecycle_name()))
+        except Exception:
+            logger.exception(f"VRAM eviction: could not read whether "
+                             f"{self.tool_name} is in use; it may be stopped")
+            return False
 
     def _note_device(self, result: Dict[str, Any]) -> None:
         """For a voice: tell the lifecycle, once per start, the device its

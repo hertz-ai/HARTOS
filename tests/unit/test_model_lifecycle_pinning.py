@@ -19,6 +19,7 @@ Default-flag models keep the legacy passive idle eviction behavior.
 """
 import time
 import unittest
+from unittest.mock import MagicMock
 
 from integrations.service_tools.model_lifecycle import (
     ModelDevice,
@@ -60,39 +61,48 @@ class TestPinnedModelEvictionPolicy(unittest.TestCase):
             f"pinned model was demoted to {state.priority} — pinning broken",
         )
 
+    def _stopped_by(self, mlm, path):
+        """Run one real eviction path with the unload and offload acts
+        stubbed; answer the names it stopped or moved, in order."""
+        mlm._do_unload = MagicMock(return_value=True)
+        mlm._do_offload_to_cpu = MagicMock()
+        mlm._emit_event = MagicMock()
+        path()
+        return ([c.args[0] for c in mlm._do_unload.call_args_list]
+                + [c.args[0] for c in mlm._do_offload_to_cpu.call_args_list])
+
     def test_pinned_model_excluded_from_evict_candidates(self):
+        """The idle sweep (_evict_idle_models) never unloads a pinned model,
+        even one forced to EVICTABLE by hand; an unpinned one beside it
+        goes, so the sweep did run."""
         mlm = self._fresh_manager()
-        mlm._models['pinned-thing'] = ModelState(
-            name='pinned-thing', model_type='tts',
-            device=ModelDevice.GPU,
-            priority=ModelPriority.EVICTABLE,  # manually forced EVICTABLE
-            last_access_time=self._long_idle(),
-            idle_timeout_s=300.0,
-            pinned=True,
-        )
+        for name, pinned in (('pinned-thing', True), ('idle-thing', False)):
+            mlm._models[name] = ModelState(
+                name=name, model_type='tts',
+                device=ModelDevice.GPU,
+                priority=ModelPriority.EVICTABLE,  # manually forced EVICTABLE
+                last_access_time=self._long_idle(),
+                idle_timeout_s=300.0,
+                pinned=pinned,
+            )
 
-        with mlm._lock:
-            candidates = [
-                s.name for s in mlm._models.values()
-                if s.priority == ModelPriority.EVICTABLE
-                and s.device != ModelDevice.UNLOADED
-                and s.active_inference_count == 0
-                and not s.pinned
-            ]
+        stopped = self._stopped_by(mlm, mlm._evict_idle_models)
 
-        self.assertNotIn(
-            'pinned-thing', candidates,
-            "pinned model appeared in idle eviction candidates — "
-            "the belt-and-suspenders guard in _evict_idle_models is broken",
+        self.assertEqual(
+            stopped, ['idle-thing'],
+            "the idle sweep unloaded a pinned model (or none at all)",
         )
 
     def test_pinned_model_excluded_from_vram_pressure_candidates(self):
-        """Pinned models must survive even VRAM pressure responses."""
+        """Pinned models must survive even VRAM pressure responses
+        (_respond_to_vram_pressure, pressure that never clears).  The
+        pinned one can offload, so only the pin keeps it on the GPU."""
         mlm = self._fresh_manager()
         mlm._models['pinned'] = ModelState(
             name='pinned', model_type='tts',
             device=ModelDevice.GPU,
             priority=ModelPriority.WARM,
+            supports_cpu_offload=True,
             pinned=True,
         )
         mlm._models['normal'] = ModelState(
@@ -100,17 +110,12 @@ class TestPinnedModelEvictionPolicy(unittest.TestCase):
             device=ModelDevice.GPU,
             priority=ModelPriority.IDLE,
         )
+        mlm._detect_vram_pressure = lambda: True
 
-        with mlm._lock:
-            candidates = [
-                s.name for s in mlm._models.values()
-                if s.device in (ModelDevice.GPU, ModelDevice.CPU_OFFLOAD)
-                and s.priority != ModelPriority.ACTIVE
-                and not s.pinned
-            ]
+        stopped = self._stopped_by(mlm, mlm._respond_to_vram_pressure)
 
-        self.assertNotIn('pinned', candidates)
-        self.assertIn('normal', candidates)
+        self.assertNotIn('pinned', stopped)
+        self.assertIn('normal', stopped)
 
 
 class TestPressureEvictOnlyPolicy(unittest.TestCase):
@@ -227,17 +232,13 @@ class TestDefaultEvictionPolicyUnchanged(unittest.TestCase):
         )
 
         mlm._update_priorities()
+        mlm._do_unload = MagicMock(return_value=True)
+        mlm._emit_event = MagicMock()
 
-        with mlm._lock:
-            candidates = [
-                s.name for s in mlm._models.values()
-                if s.priority == ModelPriority.EVICTABLE
-                and s.device != ModelDevice.UNLOADED
-                and s.active_inference_count == 0
-                and not s.pinned
-            ]
+        mlm._evict_idle_models()
 
-        self.assertIn('whisper', candidates)
+        self.assertEqual(
+            [c.args[0] for c in mlm._do_unload.call_args_list], ['whisper'])
 
 
 class TestActiveInferenceGuardStillWins(unittest.TestCase):
