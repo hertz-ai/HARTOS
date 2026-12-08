@@ -2674,11 +2674,17 @@ class LiquidUIService:
             uid = record.get('user_id') if isinstance(record, dict) else None
             if uid:
                 return str(uid)
-        except (OSError, ValueError) as e:
-            # Absent or unreadable (OSError) or not JSON (ValueError, which
-            # covers JSONDecodeError and UnicodeDecodeError): nobody signed in.
+        except FileNotFoundError as e:
+            # Absent: nobody has signed in on this desktop yet, which is expected.
             logger.debug("shell chat: no owner read from Nunba's user_data.json, "
                          "trying its guest id: %s", e, exc_info=True)
+        except (OSError, ValueError) as e:
+            # There but unreadable (OSError, e.g. a directory at the path) or not
+            # JSON (ValueError covers JSONDecodeError and UnicodeDecodeError): a
+            # signed-in owner would be served as the guest, so it is a WARNING
+            # (HART OS keeps INFO and above, so a DEBUG line went unseen).
+            logger.warning("shell chat: Nunba's user_data.json could not be read, so a signed-in "
+                           "owner cannot be seen; trying Nunba's guest id: %s", e, exc_info=True)
         cached = getattr(self, '_nunba_guest_id', None)
         if cached:
             return cached

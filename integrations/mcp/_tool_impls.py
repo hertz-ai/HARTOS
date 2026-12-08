@@ -101,10 +101,14 @@ def list_agents(category: Optional[str] = None, query: Optional[str] = None) -> 
 
     # Also include this node's agents from the prompts dir, through the one
     # agent reader: a glob of every JSON listed staged plans, recipes, action
-    # and personality files as agents too.
+    # and personality files as agents too.  Each agent once
+    # (one_card_per_agent, #346): central's copy of an agent made here is the
+    # same agent.
     from core.prompt_files import local_agent_prompts
+    from integrations.social.sync_engine import one_card_per_agent
     dynamic = []
-    for stem, data in local_agent_prompts(get_recipe_prompts_dir()):
+    for stem, data in one_card_per_agent(local_agent_prompts(get_recipe_prompts_dir()),
+                                         id_of=lambda row: row[0]):
         dynamic.append({
             "agent_id": data.get("prompt_id", stem),
             "name": data.get("agent_name", stem),

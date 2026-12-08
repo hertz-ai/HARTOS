@@ -608,11 +608,12 @@ def test_a_storage_limit_line_lost_at_the_flush_takes_its_switch_with_it(
 
 def test_a_manifest_row_the_full_disk_cuts_short_is_written_whole_later(
         trail, vault, monkeypatch):
-    """A segment is listed in the manifest exactly when a full disk closes it.
-    A row cut short is kept and written whole once the disk has room, on a
-    line of its own, so it never swallows the row after it and a deleted
-    segment is still caught (rv_d9ed, finding 2: the torn row and the next
-    merged, and verify() missed the deleted segment)."""
+    """A full disk closes a segment, and the disk may cut short the row that
+    closes it (its line count and last hash).  That row is kept and written
+    whole once the disk has room, on a line of its own, so it never swallows
+    the row after it and a deleted segment is still caught, and named once
+    (rv_d9ed, finding 2: the torn row and the next merged, and verify()
+    missed the deleted segment)."""
     trail.record('action', direction='out', agent_id='54', text='kept')
     trail.drain()
     first = trail._file_name
@@ -628,14 +629,16 @@ def test_a_manifest_row_the_full_disk_cuts_short_is_written_whole_later(
     trail.drain()
     trail.close()
 
-    listed = []
+    closing = []
     with open(os.path.join(trail.root, 'manifest.jsonl'), encoding='utf-8') as f:
         for raw in f:
             try:
-                listed.append(json.loads(raw)['segment'])
+                row = json.loads(raw)
             except ValueError:
-                pass   # the torn row: unreadable, and alone on its line
-    assert listed.count(first) == 1 and len(listed) == 2
+                continue   # the torn row: unreadable, and alone on its line
+            if 'closed' in row:
+                closing.append(row['segment'])
+    assert closing.count(first) == 1 and len(closing) == 2
     os.remove(os.path.join(trail.root, first))
     report = trail.verify()
     assert report['missing'] == [first] and report['ok'] is False

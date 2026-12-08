@@ -295,6 +295,9 @@ def build_identity_prompt(agent_config: Optional[dict] = None,
         try:
             _saved = load_personality(_aid) if _aid else None
         except Exception:
+            logger.warning("agent %s: its saved personality could not be read; "
+                           "its identity is built from its settings", _aid,
+                           exc_info=True)
             _saved = None
         if _saved is not None:
             _who = _saved

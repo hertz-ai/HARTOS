@@ -10500,6 +10500,9 @@ def _reuse_park_for_its_person(user_prompt, action_id, question, request_id,
     try:
         action_text = action_own_text(user_tasks[user_prompt].get_action(int(action_id) - 1))
     except Exception:
+        current_app.logger.warning(
+            f"[REUSE-WAIT] action {action_id} of {user_prompt}: its words could "
+            f"not be read for the hand-off; it goes without them", exc_info=True)
         action_text = ''
     stage = hand_goal_to_its_person(goal_id, user_prompt, prompt_id, action_id,
                                     action_text, reason,
@@ -11370,8 +11373,8 @@ def _recipe_section_for_action(system_message, individual_recipe, action_id,
 
     Returns ``system_message`` unchanged for an out-of-range or non-integer
     action_id, a missing recipe block, an empty recipe list, or any
-    exception: this runs on every reuse turn and must not be able to kill
-    one.
+    exception (logged with its traceback): this runs on every reuse turn
+    and must not be able to kill one.
     """
     try:
         if not system_message:
@@ -11398,6 +11401,9 @@ def _recipe_section_for_action(system_message, individual_recipe, action_id,
                 out = out[:i0 + len(OPEN)] + str(kept) + out[i1:]
         return out
     except Exception:
+        logger.warning("REUSE action %s: the recipe section could not be "
+                       "narrowed to it; the whole prompt goes", action_id,
+                       exc_info=True)
         return system_message
 
 

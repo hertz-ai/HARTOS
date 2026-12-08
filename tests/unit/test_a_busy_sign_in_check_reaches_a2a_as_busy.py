@@ -109,6 +109,8 @@ def test_the_gates_busy_answer_is_a_response_and_a_status(monkeypatch):
     assert resp.headers.get('Retry-After') == '20'
     sentence = kong_identity.KongBusy(20).message
     # `message` too: the phone's custom-bot chat shows `message` from the
-    # body (CustomBotChatScreen.js), and showed "OK" without it.
-    assert resp.get_json() == {'error': sentence, 'message': sentence,
-                               'code': 'login_check_busy'}
+    # body (CustomBotChatScreen.js), and showed "OK" without it.  The one
+    # busy answer every door gives (auth.login_check_busy) carries the
+    # social API's `success` beside them.
+    assert resp.get_json() == {'success': False, 'error': sentence,
+                               'message': sentence, 'code': 'login_check_busy'}
