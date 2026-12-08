@@ -24,8 +24,8 @@ the open-mic and long-cut harnesses of the tests next to this one):
   * what the mic heard while the agent's voice played (#361 P0, a page's
     {"control":"agent_voice","pcm":...} message) goes to its own clip,
     agent-voice-NNN.wav, written as it arrives, one clip per span, only while
-    the switch is on; never to stream.wav, the buffer, the labels or a decode,
-    and a bad message never reaches the stream.
+    the switch is on; never to stream.wav, the buffer, the stream's position
+    or a decode, and a bad message never reaches the stream.
 """
 import array
 import asyncio
@@ -455,8 +455,8 @@ class TheMicWhileTheAgentSpeaks(_Base):
     F1-F3 and bargein_review_aec.md): the page sends what its mic heard while
     the agent's voice played as {"control":"agent_voice","pcm":<base64>}.  It
     is recorded, only while the owner's switch is on, into its own clip written
-    as it arrives; it never enters stream.wav, the buffer, the labels or any
-    decode, so nothing anyone hears changes."""
+    as it arrives; it never enters stream.wav, the buffer, the stream's
+    position or any decode, so nothing anyone hears changes."""
 
     VOICE = _audio(0.5, level=1200)
 
@@ -519,12 +519,17 @@ class TheMicWhileTheAgentSpeaks(_Base):
         self.assertEqual(os.listdir(self.root), [])
 
     def test_a_half_sample_is_never_written(self):
+        # A second message after the odd one: a written half sample would
+        # shift every sample after it (the wav reader hides a lone trailing
+        # byte, so one message alone could not show it; rv_34a2 F1).
         self.switch('5')
         rec = self.record()
         rec.agent_voice(self.VOICE + b'\x01', 0)
+        rec.agent_voice(self.VOICE, 0)
         rec.close()
         (folder,) = self.recordings()
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')),
+                         self.VOICE + self.VOICE)
 
     def test_through_the_stream_it_is_recorded_and_never_decoded(self):
         self.switch('5')
@@ -544,6 +549,10 @@ class TheMicWhileTheAgentSpeaks(_Base):
         self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
         (line,) = [x for x in _index(folder) if x['event'] == 'agent_voice']
         self.assertEqual(line['after'], round(half / float(RATE * WIDTH), 3))
+        # The voice never moved the stream's position: the final covers
+        # exactly the 3 s of mic audio (rv_34a2 F2).
+        (final,) = [x for x in _index(folder) if x['event'] == 'final']
+        self.assertEqual((final['start'], final['end']), (0.0, 3.0))
 
     def test_through_the_stream_off_it_is_dropped_and_never_decoded(self):
         data = _audio(2)
