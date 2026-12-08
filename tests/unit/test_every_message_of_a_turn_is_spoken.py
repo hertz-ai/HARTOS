@@ -684,14 +684,16 @@ class TheReviewOfThePerSendVoice(_VoicedTurn):
             TURN)
 
     def test_sends_and_the_turns_end_share_one_speech_bound(self):
-        """F4: past the bound a send is not spoken nor marked 'voiced'; the
-        turn's end says only what still fits, and always the reply."""
+        """F4: past the bound a send is not spoken; the turn's end says only
+        what still fits, and always the reply.  #383: the send is marked
+        voiced 'at_end', so the page shows it and does not say it in its own
+        voice (live 12-08 19:53, the words heard twice in two voices)."""
         with patch.object(cp, '_TURN_SPEECH_MAX_CHARS', 30):
             self.chat()
             self.send('a' * 20, n=1)
             self.send('b' * 20, n=2)
             self.assertEqual([c[0] for c in self.clips], ['a' * 20])
-            self.assertNotIn('voiced', self.published[-1])
+            self.assertEqual(self.published[-1].get('voiced'), 'at_end')
             self.assertEqual(self.spoken('ok'), ['ok'])
 
     def test_after_one_send_is_over_the_bound_no_later_send_is_voiced(self):
@@ -704,7 +706,11 @@ class TheReviewOfThePerSendVoice(_VoicedTurn):
             self.send('b' * 30, n=2)
             self.send('c' * 10, n=3)
             self.assertEqual([c[0] for c in self.clips], ['a' * 40])
-            self.assertNotIn('voiced', self.published[-1])
+            # #383: both the send that crosses the bound and every later
+            # send of the cut turn (the live 12-08 19:53:26 send 2) are left
+            # to the turn's end, and say so.
+            self.assertEqual(self.published[-2].get('voiced'), 'at_end')
+            self.assertEqual(self.published[-1].get('voiced'), 'at_end')
             self.assertEqual(self.spoken('ok'), [f"{'c' * 10}\n\nok"])
             self.assertNotIn(TURN, cp._turn_cut)
 
