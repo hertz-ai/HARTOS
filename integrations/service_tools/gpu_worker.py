@@ -372,6 +372,16 @@ def _live_tool_workers() -> "List[ToolWorker]":
         return out
 
 
+def _held(tw: "ToolWorker") -> bool:
+    """tw's model is kept by the lifecycle (ToolWorker._held_by_its_pin).  An
+    answer that cannot be read counts as not held, as before this check."""
+    try:
+        return bool(tw._held_by_its_pin())
+    except Exception:
+        logger.debug("VRAM eviction: could not read %s's hold", tw.tool_name, exc_info=True)
+        return False
+
+
 def try_free_vram(needed_gb: float, exclude_tool: Optional[str] = None) -> bool:
     """Stop LRU workers until `needed_gb` GB of GPU VRAM is free.
 
@@ -393,10 +403,17 @@ def try_free_vram(needed_gb: float, exclude_tool: Optional[str] = None) -> bool:
         return True
 
     # Sort LRU first (smallest _last_used = longest idle).  A worker the
-    # orchestrator put off the GPU (run_mode) holds no VRAM to free.
+    # orchestrator put off the GPU (run_mode) holds no VRAM to free.  A worker
+    # the lifecycle holds (an open mic holds Whisper: ModelLifecycleManager.holds,
+    # the same rule its idle timer asks) is not stopped either: on 2026-12-08 at
+    # 10:17 IST this path stopped Whisper under an open mic to make room for the
+    # Tamil voice, and every later final was decoded on the CPU.  When nothing
+    # else can go, the new worker is refused the GPU (_allocate_vram) and starts
+    # on the CPU.
     candidates = sorted(
         (tw for tw in _live_tool_workers()
-         if tw.tool_name != exclude_tool and tw.run_mode in (None, 'gpu')),
+         if tw.tool_name != exclude_tool and tw.run_mode in (None, 'gpu')
+         and not _held(tw)),
         key=lambda w: w._last_used or 0.0,
     )
 

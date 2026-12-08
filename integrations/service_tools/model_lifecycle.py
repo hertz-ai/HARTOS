@@ -3099,7 +3099,8 @@ class ModelLifecycleManager:
         A model in use (inference_guard held: an open mic holds Whisper) is kept
         whatever the pressure, as the lifecycle's own eviction paths skip it; a mark
         taken before the model was tracked counts too.  gpu_worker.try_free_vram
-        does not ask: it picks by its own least-recently-used order.  The STT worker's timer stopped Whisper
+        asks this too (12-08: it stopped Whisper under an open mic for the Tamil
+        voice before it did).  The STT worker's timer stopped Whisper
         under an open, quiet mic (12-07 16:24:59), and the next words were decoded
         on the CPU.
 

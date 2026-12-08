@@ -3859,9 +3859,9 @@ async def _stt_stream_handler(websocket):
     # listens while its switch is on (owner 12-07: "I want a robust Speech to
     # text"; "all ways are always listening, there is a switch to control the
     # mic listens or not that's it").  The STT worker's idle timer asks holds()
-    # (ToolWorker._held_by_its_pin), and the lifecycle's eviction paths skip a
-    # model in use (gpu_worker.try_free_vram does not ask; it picks by its own
-    # order).  On 12-07 at 16:24:59 the timer stopped Whisper under an open,
+    # (ToolWorker._held_by_its_pin), and the eviction paths skip a model in use
+    # (the lifecycle's own, and gpu_worker.try_free_vram since 12-08, when it
+    # stopped Whisper for the Tamil voice).  On 12-07 at 16:24:59 the timer stopped Whisper under an open,
     # quiet mic, and the next words were decoded on the CPU.  The hold is taken
     # when the stream opens and released first thing in its finally.
     mic_hold = None

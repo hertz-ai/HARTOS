@@ -319,5 +319,84 @@ class AnOpenMicHoldsWhisper(unittest.TestCase):
         self.assertNotIn(self.name, self.m._persisted_hints)
 
 
+class TheWorkerEvictionSkipsAModelInUse(unittest.TestCase):
+    """Live on the installed Nunba 2026-12-08 10:17 IST: the Tamil voice
+    (mms_tts) started with 0.2 GB free against the 0.7 GB it books, and
+    gpu_worker.try_free_vram stopped Whisper, the least recently used worker,
+    under an open mic.  Whisper came back on the CPU and stayed there: that
+    day's finals took p90 31 s, max 139 s, against 0.8 s on the GPU the day
+    before.  Every other eviction path skips a model in use; this one picked by
+    its own order and never asked.
+
+    Through the real try_free_vram and the real STT worker's hold check; only
+    the card's free memory and the workers' stop() are stood in for."""
+
+    def setUp(self):
+        from integrations.service_tools import gpu_worker as gw
+        # The package rebinds the name vram_manager to the singleton, so the
+        # module comes from sys.modules (as test_gpu_worker's eviction test does).
+        vm = sys.modules['integrations.service_tools.vram_manager']
+        self.gw = gw
+        self.m = _fresh_manager()
+        p = mock.patch.object(ml, 'get_model_lifecycle_manager', return_value=self.m)
+        p.start()
+        self.addCleanup(p.stop)
+        self.stt = wt._stt_tool
+        self.voice = gw.ToolWorker(tool_name='evict_skip_voice', tool_module='json',
+                                   vram_budget='tts_f5', output_subdir='evict_skip_voice',
+                                   engine='test', idle_timeout=0)
+        self.free = [0.2]
+        p2 = mock.patch.object(vm.vram_manager, 'get_free_vram', side_effect=lambda: self.free[0])
+        p2.start()
+        self.addCleanup(p2.stop)
+
+    def _workers(self, *workers):
+        """Whisper used longest ago, so least-recently-used order picks it first."""
+        stopped = []
+        for age, w in enumerate(reversed(workers)):
+            w._last_used = 1000.0 - age * 100.0
+
+        def _stop_for(w):
+            def _stop():
+                stopped.append(w.tool_name)
+                self.free[0] = 1.0
+            return _stop
+        for w in workers:
+            p = mock.patch.object(w, 'stop', side_effect=_stop_for(w))
+            p.start()
+            self.addCleanup(p.stop)
+            p = mock.patch.object(w, 'run_mode', None)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(self.gw, '_live_tool_workers', return_value=list(workers))
+        p.start()
+        self.addCleanup(p.stop)
+        return stopped
+
+    def _open_mic(self):
+        guard = self.m.inference_guard(self.stt._lifecycle_name(), counts_as_use=False)
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+
+    def test_an_open_mic_keeps_whisper_when_a_voice_needs_room(self):
+        stopped = self._workers(self.stt, self.voice)
+        self._open_mic()
+        self.assertTrue(self.gw.try_free_vram(needed_gb=0.7, exclude_tool='mms_tts'))
+        self.assertEqual(stopped, ['evict_skip_voice'])
+
+    def test_with_only_whisper_to_stop_nothing_is_stopped(self):
+        # The voice is refused the GPU and starts on the CPU (_allocate_vram:
+        # "False means won't fit"); the person's words keep their GPU decode.
+        stopped = self._workers(self.stt)
+        self._open_mic()
+        self.assertFalse(self.gw.try_free_vram(needed_gb=0.7, exclude_tool='mms_tts'))
+        self.assertEqual(stopped, [])
+
+    def test_a_closed_mic_leaves_whisper_to_the_eviction_as_before(self):
+        stopped = self._workers(self.stt, self.voice)
+        self.assertTrue(self.gw.try_free_vram(needed_gb=0.7, exclude_tool='mms_tts'))
+        self.assertEqual(stopped, [self.stt.tool_name])
+
+
 if __name__ == '__main__':
     unittest.main()
