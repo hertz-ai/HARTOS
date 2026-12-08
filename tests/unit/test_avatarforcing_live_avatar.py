@@ -158,6 +158,12 @@ def test_a_slow_face_never_holds_the_audio_past_the_budget(bundle, running, audi
         assert 'generated_video_url' not in bundle
     finally:
         release.set()  # the shared worker is free for the next test whatever happened
+        # ...once the released lookup has finished: it caches its miss for avatar 7
+        # (_portrait), and finishing after this test's end it landed in the NEXT test's fresh
+        # _portraits, which then read avatar 7 as having no portrait (CI on 92243eaa4,
+        # 2026-12-06 19:01Z: test_bundle_without_a_phone_link_gets_none got False).  The
+        # worker is one thread, so a no-op submitted now runs only after the released lookup.
+        _drain()
 
 
 def test_bundle_without_a_phone_link_gets_none(running, audio):

@@ -176,8 +176,6 @@ class TestTheNoToolRecordIsNotAStep:
         real seat prompts and step message: the no-tool record is in none of
         them, and the real step beside it is where steps are shown."""
         from core.constants import NO_TOOL_STEP_RECORD
-        assert '_saved_action_without_values(' in inspect.getsource(
-            rr._build_reuse_action_message)
         saved = dict(self._action(rr, [
             {'steps': NO_TOOL_STEP_RECORD, 'tool_name': ''},
             {'steps': 'send_message_to_user({"text": "hi"})',

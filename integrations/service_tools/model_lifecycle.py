@@ -854,15 +854,21 @@ class ModelLifecycleManager:
     # ── Access tracking (called by tool wrappers) ─────────────
 
     @contextmanager
-    def inference_guard(self, tool_name: str):
-        """Context manager — prevents eviction during active inference."""
+    def inference_guard(self, tool_name: str, counts_as_use: bool = True):
+        """Context manager — prevents eviction during active inference.
+
+        ``counts_as_use`` False holds the model without stamping it used: work a model does for
+        itself (avatarforcing_idle's idle clip) is never evicted from under it while it runs, and
+        leaves the idle timer where the last real use put it, so that work never keeps the model
+        loaded on its own account (review of #170, 2026-12-07)."""
         with self._lock:
             state = self._models.get(tool_name)
             if state:
                 state.active_inference_count += 1
-                state.last_access_time = time.time()
-                state.access_count += 1
-                state.access_count_session += 1
+                if counts_as_use:
+                    state.last_access_time = time.time()
+                    state.access_count += 1
+                    state.access_count_session += 1
         try:
             yield
         finally:

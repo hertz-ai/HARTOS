@@ -917,7 +917,10 @@ def _not_a_completion(response, status) -> Optional[str]:
             said = said[:_RESP_ERROR_CAP] + '...[cut]'
         return said
     except Exception:
-        # A hook that cannot read the reply returns it as it came.
+        # A hook that cannot read the reply returns it as it came.  Every
+        # expected miss returned above, so this one is unexpected: say why.
+        logger.warning("a 2xx reply could not be read for its completion; "
+                       "it goes on as it came", exc_info=True)
         return None
 
 
@@ -1926,13 +1929,28 @@ def _keep_elided(item: str, record: dict) -> bool:
     written under another HEVOLVE_DATA_KEY (or none) is written again:
     touched, it stayed unreadable under the new key, or plaintext after a
     key was set.  The key is known here by its fingerprint only
-    (security.crypto.data_key_fingerprint), which is never logged."""
+    (security.crypto.data_key_fingerprint), which is never logged.  When the
+    fingerprint cannot be imported (security.crypto is HARTOS's own module,
+    so that is a broken install or a core file newer than its security
+    folder), that is a warning with its traceback, paced
+    (core.failure_log_pace): every elided item of every call asks."""
     from core.cache_loaders import AGENT_DATA_DIR, save_agent_data
+    from core.failure_log_pace import failure_cleared, log_repeated_failure
+    pace = ('wire-trim', 'data_key_fingerprint')
     try:
         from security.crypto import data_key_fingerprint
         key_state = data_key_fingerprint()
-    except ImportError:
+    except ImportError as e:
+        log_repeated_failure(
+            logger, pace, e,
+            'wire-trim: security.crypto.data_key_fingerprint could not be '
+            'imported',
+            'elided items are remembered as written under no data key, so an '
+            'item already on disk is not written again when HEVOLVE_DATA_KEY '
+            'changes')
         key_state = ''   # save_agent_data writes plaintext then too
+    else:
+        failure_cleared(pace)
     path = os.path.join(AGENT_DATA_DIR, item + _AGENT_DATA_SUFFIX)
     text = record.get('text')
     what = ((_elided_digest(text), record.get('kind'), key_state)

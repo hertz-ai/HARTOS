@@ -154,6 +154,13 @@ _faster_whisper_model_loaded_size = None
 # (ctranslate2 resolves cuBLAS lazily, at the first encode, so a model can
 # load on cuda and still be unable to decode there).
 _faster_whisper_cuda_error: Optional[str] = None
+# True only inside the STT worker: _load sets it, and gpu_worker calls _load
+# there, once, before the first request; nothing calls it in the parent.  The
+# worker leaves model bookings to the parent, which booked the model when it
+# spawned the worker, as the phone worker does (phonetic_tool.py: "Never
+# builds an orchestrator: lifecycle registration is the parent's").  Building
+# one here only to book cost about 10 s of the cold first word (rv_stt, 12-07).
+_in_stt_worker = False
 
 # Backoff + circuit-breaker for the model-load retry storm.
 # Symptom #10 (Stage-A, 2026-04-16): frozen_debug.log showed ~2Hz
@@ -511,13 +518,15 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
     # Register with the orchestrator, which books the VRAM from the catalog
     # entry's own budget row (notify_loaded -> _register_vram -> _vram_key);
     # its device vocabulary is 'gpu' | 'cpu', not ctranslate2's 'cuda'.
-    try:
-        from .model_orchestrator import get_orchestrator
-        get_orchestrator().notify_loaded(
-            'stt', f'whisper-{loaded_size}',
-            device='gpu' if device == 'cuda' else 'cpu')
-    except Exception:
-        logger.exception("_get_faster_whisper_model: swallowed Exception")
+    # Not in the STT worker (_in_stt_worker): the parent holds that booking.
+    if not _in_stt_worker:
+        try:
+            from .model_orchestrator import get_orchestrator
+            get_orchestrator().notify_loaded(
+                'stt', f'whisper-{loaded_size}',
+                device='gpu' if device == 'cuda' else 'cpu')
+        except Exception:
+            logger.exception("_get_faster_whisper_model: swallowed Exception")
 
     return _faster_whisper_model
 
@@ -536,7 +545,9 @@ def _drop_faster_whisper_model() -> None:
     _faster_whisper_model_size = None
     _faster_whisper_model_device = None
     _faster_whisper_model_loaded_size = None
-    if device == 'cuda':
+    # Not in the STT worker (_in_stt_worker): the parent holds that booking,
+    # and every worker exit comes through here (stop_all -> unload_whisper).
+    if device == 'cuda' and not _in_stt_worker:
         try:
             from .model_orchestrator import get_orchestrator
             get_orchestrator().notify_unloaded('stt', f'whisper-{loaded}')
@@ -4771,11 +4782,17 @@ class WhisperTool:
 # The STT worker has no upfront load — each transcribe call lazy-
 # initializes the appropriate engine (faster-whisper / sherpa / legacy)
 # inside the subprocess (or in the parent, where no worker could be
-# started: _stt_call). `_load` is a no-op; `_synthesize` dispatches
-# on the request op so one worker handles transcribe + detect_language.
+# started: _stt_call). `_load` only marks the process as the STT worker;
+# `_synthesize` dispatches on the request op so one worker handles
+# transcribe + detect_language.
 
 def _load():
-    """No upfront load — engines lazy-initialize per request."""
+    """No upfront load — engines lazy-initialize per request.  Marks this
+    process as the STT worker (_in_stt_worker): gpu_worker calls _load here
+    only, once, before the first request (run_worker), and from then on the
+    model is booked by the parent alone."""
+    global _in_stt_worker
+    _in_stt_worker = True
     return None
 
 

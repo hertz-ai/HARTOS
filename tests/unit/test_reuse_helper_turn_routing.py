@@ -76,6 +76,9 @@ def route():
         return select(agents[speaker], group)
     run.agents = agents
     run.says = says
+    # The names the selector reads: a test may swap one in (the verdict
+    # test in test_reuse_verdict_parse_robust puts in the real retrieve_json).
+    run.ns = ns
     return run
 
 

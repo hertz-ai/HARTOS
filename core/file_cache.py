@@ -169,6 +169,22 @@ def _atomic_replace(filepath: str, fill, binary: bool) -> None:
         raise
 
 
+def set_aside_unreadable(filepath: str) -> str:
+    """Move a file that cannot be read out of the way, beside itself, as
+    ``<stem>.corrupt.<hex8><ext>``, and return where it went.  It is never
+    written over: it stays for a person to look at, and the caller's next
+    write starts a new file in its place.  One os.replace; a move that fails
+    raises OSError and leaves the file where it was.  The caller says why
+    in its own log lines (core.user_file_store's index, the outreach
+    prospect store)."""
+    import uuid
+    stem, ext = os.path.splitext(os.path.basename(filepath))
+    aside = os.path.join(os.path.dirname(filepath),
+                         f'{stem}.corrupt.{uuid.uuid4().hex[:8]}{ext}')
+    os.replace(filepath, aside)
+    return aside
+
+
 def migration_marker_path(new_path: str) -> str:
     """Where adopt_legacy_json_once records that ``new_path`` took over:
     ``<dir>/<stem>.migrated.json`` beside it."""
