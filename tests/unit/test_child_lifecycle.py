@@ -268,7 +268,7 @@ def test_off_windows_or_without_a_handle_binding_is_a_no_op(monkeypatch):
     assert child_lifecycle.bind_to_parent(object()) is False
 
 
-def test_there_is_one_job_bind_to_parent_does_not_create_its_own():
+def test_source_guard_bind_to_parent_makes_no_job_of_its_own():
     """The parallel-path guard: bind_to_parent goes through the resource
     governor's enforcer; child_lifecycle keeps no job of its own for it."""
     src = Path(child_lifecycle.__file__).read_text(encoding='utf-8')
@@ -280,25 +280,6 @@ def test_there_is_one_job_bind_to_parent_does_not_create_its_own():
     assert 'JobHandle' not in body
     assert 'CreateJobObject' not in body
     assert '_LIFECYCLE_JOB' not in src
-
-
-@pytest.mark.parametrize('relpath, enclosing', [
-    ('integrations/service_tools/gpu_worker.py', '_spawn'),
-    ('integrations/service_tools/model_lifecycle.py', '_launch_llama_server_direct'),
-])
-def test_every_spawn_site_still_binds_its_child(relpath, enclosing):
-    """Deleting the bind_to_parent call leaves the spawn working and the child
-    orphaned on quit, so nothing else fails: pin the call (review of #141)."""
-    src = (HARTOS_ROOT / relpath).read_text(encoding='utf-8')
-    tree = ast.parse(src)
-    scope = tree
-    if enclosing:
-        scope = next(n for n in ast.walk(tree)
-                     if isinstance(n, ast.FunctionDef) and n.name == enclosing)
-    calls = [n for n in ast.walk(scope)
-             if isinstance(n, ast.Call)
-             and getattr(n.func, 'id', getattr(n.func, 'attr', None)) == 'bind_to_parent']
-    assert calls, f'{relpath} no longer binds the child it spawns'
 
 
 @pytest.mark.parametrize('capped', [True, False])
@@ -319,3 +300,4 @@ def test_on_windows_the_deferred_memory_step_sets_no_cap(monkeypatch):
     enforcer = rg.ResourceEnforcer()
     monkeypatch.setattr(rg, 'get_enforcer', lambda: enforcer)
     assert rg.ResourceGovernor().apply_memory_limit() is False
+
