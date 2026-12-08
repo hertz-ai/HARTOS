@@ -844,6 +844,10 @@ def _publish_instagram_feed(user_id, media_url, caption='', *, _consent=None):
         res = asyncio.run_coroutine_threadsafe(coro, loop).result(
             timeout=CHANNEL_SEND_WAIT_S)
     except concurrent.futures.TimeoutError:
+        # As post_to_channel's own unconfirmed send says it.  No traceback (a
+        # wait's timeout says nothing) and no media URL (it may be signed).
+        logger.warning("publish_to_instagram_feed: the %s was not confirmed "
+                       "after %ds; it may still go out", kind, CHANNEL_SEND_WAIT_S)
         return json.dumps({
             'success': None, 'sent': None, 'pending': True,
             'channel': 'instagram',

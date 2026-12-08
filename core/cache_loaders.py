@@ -46,14 +46,20 @@ def is_safe_store_id(store_id) -> bool:
     return bool(safe_id) and safe_id.replace('_', '').replace('-', '').isalnum()
 
 
-def load_agent_data(prompt_id):
-    """Load agent_data from disk. Key is prompt_id (int or str)."""
-    # Sanitize to prevent path traversal
-    safe_id = str(prompt_id)
+def _agent_data_path(store_id):
+    """The file load_agent_data reads and save_agent_data writes for
+    ``store_id``; None for an id that is_safe_store_id refuses (path
+    traversal)."""
+    safe_id = str(store_id)
     if not is_safe_store_id(safe_id):
         return None
-    file_path = os.path.join(AGENT_DATA_DIR, f"{safe_id}_agent_data.json")
-    if not os.path.exists(file_path):
+    return os.path.join(AGENT_DATA_DIR, f"{safe_id}_agent_data.json")
+
+
+def load_agent_data(prompt_id):
+    """Load agent_data from disk. Key is prompt_id (int or str)."""
+    file_path = _agent_data_path(prompt_id)
+    if file_path is None or not os.path.exists(file_path):
         return None
 
     try:
@@ -88,14 +94,13 @@ def save_agent_data(prompt_id, data) -> bool:
     For core code that cannot import hartos.helper (core must not depend on
     the app package): the wire trim's ``elided`` namespace is written here and
     only here.  Never raises; False when nothing was written."""
-    safe_id = str(prompt_id)
-    if not is_safe_store_id(safe_id):
+    file_path = _agent_data_path(prompt_id)
+    if file_path is None:
         return False
     try:
         from datetime import datetime
         os.makedirs(AGENT_DATA_DIR, exist_ok=True)
-        file_path = os.path.join(AGENT_DATA_DIR, f"{safe_id}_agent_data.json")
-        record = {'prompt_id': safe_id,
+        record = {'prompt_id': str(prompt_id),
                   'saved_at': datetime.now().isoformat(),
                   'data': data}
         payload = json.dumps(record, ensure_ascii=False).encode('utf-8')
@@ -137,6 +142,40 @@ def forget_cached_store(store_id) -> int:
     if str(store_id).isdigit():
         keys.add(int(store_id))
     return sum(TTLCache.forget_everywhere(key, load_agent_data) for key in keys)
+
+
+def set_agent_data_key(store_id, key, value) -> bool:
+    """Set one key in ``store_id``'s agent_data and keep every other key:
+    load, set, save, then forget_cached_store, the way the game-sound card
+    saves a person's verdict.
+
+    A store file that exists but did not load (half-written, zero bytes,
+    written under another key) is left as it is and said: saving over it
+    would replace everything the agent kept there with this one key, and,
+    under encryption, for good (review of #348, F-C).  So is a store that
+    loaded as something other than a dict.  True when the key holds
+    ``value`` afterwards; False when nothing was written."""
+    file_path = _agent_data_path(store_id)
+    if file_path is None:
+        return False
+    store = load_agent_data(store_id)
+    if store is None and os.path.exists(file_path):
+        logger.warning("agent_data %s exists but could not be read; it is left as it is "
+                       "and %r is not set", file_path, key)
+        return False
+    if store is None:
+        store = {}
+    if not isinstance(store, dict):
+        logger.warning("agent_data %s holds a %s, not keys; it is left as it is and %r "
+                       "is not set", file_path, type(store).__name__, key)
+        return False
+    if key in store and store[key] == value:
+        return True
+    store[key] = value
+    if not save_agent_data(store_id, store):
+        return False
+    forget_cached_store(store_id)
+    return True
 
 
 def load_user_ledger(user_prompt):

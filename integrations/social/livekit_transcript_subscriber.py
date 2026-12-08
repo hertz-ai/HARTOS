@@ -396,7 +396,8 @@ class LiveKitTranscriptSubscriber(_LiveKitRoomThread):
         A hand-off that fails is logged at the one pace, per call
         (core.failure_log_pace.log_repeated_failure): the first in full,
         then a count.  After stop() a failure is the frame that met the
-        call's end, and is not logged."""
+        call's end: one DEBUG line, and no paced entry (_on_stop has
+        cleared the call's)."""
         try:
             from integrations.agent_engine.world_model_bridge import (
                 get_world_model_bridge)
@@ -415,7 +416,12 @@ class LiveKitTranscriptSubscriber(_LiveKitRoomThread):
             failure_cleared(self._video_failure_key)
         except Exception as e:
             if self._stop_evt.is_set():
-                return   # the frame that met the call's end
+                # The frame that met the call's end: expected, so DEBUG.
+                logger.debug(
+                    'livekit_transcript_subscriber: peer video hand-off ended '
+                    'with the call (call=%s, %s): %s',
+                    self.call_id, participant_identity, e)
+                return
             log_repeated_failure(
                 logger, self._video_failure_key, e,
                 f"Peer video hand-off of call {self.call_id} failed",

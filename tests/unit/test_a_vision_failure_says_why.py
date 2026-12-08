@@ -19,6 +19,11 @@ REPEATED_FAILURE_SUMMARY_S while it keeps failing, until one works:
 - handing the frame to the world model;
 - announcing the caption on the event bus.
 
+Nothing in this service starts the MiniCPM sidecar any more, so it is often
+absent: a health probe or a describe it does not answer logs one debug line
+naming its port and the reason (never a warning, never nothing), and still
+counts toward the circuit.
+
 A call that works logs nothing.
 
     python -m pytest tests/unit/test_a_vision_failure_says_why.py -q
@@ -339,4 +344,48 @@ def test_the_side_steps_that_work_do_their_work(monkeypatch, caplog):
     assert vs._frame_forward_executor.submitted == [('10202', b'jpeg', 'camera', 1.0)]
     assert [(t, d['content']) for t, d in emitted] == [
         ('perception.vision.present', 'a red ball')]
+    assert _warnings(caplog) == []
+
+
+# ── The MiniCPM sidecar that does not answer ────────────────────────────
+
+def _debugs(caplog):
+    return [r for r in caplog.records
+            if r.name == vsmod.logger.name and r.levelno == logging.DEBUG]
+
+
+def _refused(*_a, **_k):
+    raise requests.ConnectionError('connection refused')
+
+
+def _absent_sidecar():
+    return _service(_minicpm_port=9891, _consecutive_failures=0,
+                    _max_failures=5, _circuit_open=False)
+
+
+def test_a_sidecar_health_probe_that_gets_no_answer_logs_one_debug_line(
+        monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger=vsmod.logger.name)
+    monkeypatch.setattr(vsmod, 'pooled_get', _refused)
+    vs = _absent_sidecar()
+
+    assert vs._check_minicpm_health() is False
+
+    said = [r.getMessage() for r in _debugs(caplog)]
+    assert len(said) == 1 and '9891' in said[0] and 'connection refused' in said[0], said
+    assert vs._consecutive_failures == 1
+    assert _warnings(caplog) == []
+
+
+def test_a_sidecar_describe_that_gets_no_answer_logs_one_debug_line(
+        monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger=vsmod.logger.name)
+    monkeypatch.setattr(vsmod, 'pooled_post', _refused)
+    vs = _absent_sidecar()
+
+    assert vs._describe_frame('10202', b'jpeg') is None
+
+    said = [r.getMessage() for r in _debugs(caplog)]
+    assert len(said) == 1 and '9891' in said[0] and 'connection refused' in said[0], said
+    assert vs._consecutive_failures == 1
     assert _warnings(caplog) == []

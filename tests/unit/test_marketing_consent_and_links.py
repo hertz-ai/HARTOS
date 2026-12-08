@@ -1423,6 +1423,41 @@ def test_the_instagram_feed_posts_nothing_on_a_channel_the_owner_turned_off(
     assert ig.calls == [] and out.get('channel_off') is True
 
 
+class _SlowInstagram(_Instagram):
+    """Instagram that has not answered a publish within the caller's wait,
+    as a slow Content Publishing API does; the publish still goes out."""
+
+    async def publish_photo(self, url, caption):
+        self.calls.append(('photo', url))
+        await asyncio.sleep(0.5)
+        return SendResult(success=True, message_id='p-1')
+
+
+def test_the_instagram_feed_post_not_confirmed_in_time_is_pending_and_logged(
+        world, monkeypatch, caplog):
+    """A feed post Instagram has not confirmed within CHANNEL_SEND_WAIT_S
+    may still appear: it is pending, never failed, and the log says so, as
+    post_to_channel's own unconfirmed send does.  It said nothing (owner
+    rule 07-15: no catch is silent; hartos-c9's #377 pass)."""
+    import logging
+    from integrations.agent_engine.marketing_tools import _publish_instagram_feed
+    from integrations.channels import flask_integration
+    monkeypatch.setattr(flask_integration, 'CHANNEL_SEND_WAIT_S', 0.1)
+    ig = _SlowInstagram()
+    world.registry.register(ig)
+    caplog.set_level(logging.WARNING, logger='hevolve_social')
+    out = json.loads(_publish_instagram_feed(
+        'u', 'https://x.test/a.jpg', 'c', _consent=lambda _u: True))
+    assert ig.calls == [('photo', 'https://x.test/a.jpg')]
+    assert (out['success'], out['sent'], out['pending'], out['kind']) == (
+        None, None, True, 'photo')
+    said = [r.getMessage() for r in caplog.records
+            if r.name == 'hevolve_social' and r.levelno == logging.WARNING]
+    assert len(said) == 1, said
+    assert 'publish_to_instagram_feed' in said[0], said
+    assert 'photo' in said[0] and 'may still go out' in said[0], said
+
+
 def test_activate_refuses_an_entry_that_only_holds_a_destination(
         world, monkeypatch):
     """POST /api/admin/channels/<type>/activate registered an adapter from
