@@ -20,7 +20,12 @@ the open-mic and long-cut harnesses of the tests next to this one):
   * a call stream (other people's voices) is never recorded;
   * an error inside it, the close's too, turns it off for the stream, never
     into the stream;
-  * the mic a page says it opened is logged once and kept.
+  * the mic a page says it opened is logged once and kept;
+  * what the mic heard while the agent's voice played (#361 P0, a page's
+    {"control":"agent_voice","pcm":...} message) goes to its own clip,
+    agent-voice-NNN.wav, written as it arrives, one clip per span, only while
+    the switch is on; never to stream.wav, the buffer, the labels or a decode,
+    and a bad message never reaches the stream.
 """
 import array
 import asyncio
@@ -443,6 +448,130 @@ class ThroughALongCut(_Base):
         self.assertGreater(first['carried_s'], 0)
         # What went on is the front of the next final's audio.
         self.assertAlmostEqual(second['start'], first['end'] - first['carried_s'], places=2)
+
+
+class TheMicWhileTheAgentSpeaks(_Base):
+    """#361 P0 (design slot_1207/bargein_design.md, reviews bargein_review.md
+    F1-F3 and bargein_review_aec.md): the page sends what its mic heard while
+    the agent's voice played as {"control":"agent_voice","pcm":<base64>}.  It
+    is recorded, only while the owner's switch is on, into its own clip written
+    as it arrives; it never enters stream.wav, the buffer, the labels or any
+    decode, so nothing anyone hears changes."""
+
+    VOICE = _audio(0.5, level=1200)
+
+    @staticmethod
+    def _voice_message(pcm):
+        import base64
+        return json.dumps({'control': 'agent_voice', 'pcm': base64.b64encode(pcm).decode('ascii')})
+
+    def test_the_voice_goes_to_its_own_clip_as_it_arrives_never_to_the_stream(self):
+        self.switch('5')
+        rec = self.record()
+        before, after = _audio(1), _audio(1, level=2000)
+        rec.frames(before, 0)
+        half = len(self.VOICE) // 2
+        rec.agent_voice(self.VOICE[:half], len(before))
+        rec.agent_voice(self.VOICE[half:], len(before))
+        (folder,) = self.recordings()
+        clip = os.path.join(folder, 'agent-voice-001.wav')
+        # Written as it arrives: readable whole before the clip is closed.
+        self.assertEqual(_wav_bytes(clip), self.VOICE)
+        rec.frames(after, len(before))      # a normal frame ends the clip
+        rec.close()
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), before + after)
+        self.assertEqual(_wav_bytes(clip), self.VOICE)
+        lines = _index(folder)
+        start = [x for x in lines if x['event'] == 'agent_voice']
+        end = [x for x in lines if x['event'] == 'agent_voice_end']
+        self.assertEqual([(x['n'], x['file'], x['after']) for x in start],
+                         [(1, 'agent-voice-001.wav', 1.0)])
+        self.assertEqual([(x['n'], x['seconds']) for x in end], [(1, 0.5)])
+        self.assertLess(lines.index(end[0]), [x['event'] for x in lines].index('stop'))
+
+    def test_the_voice_first_opens_the_recording(self):
+        self.switch('5')
+        rec = self.record()
+        rec.agent_voice(self.VOICE, 0)
+        rec.close()
+        (folder,) = self.recordings()
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), b'')
+        events = [x['event'] for x in _index(folder)]
+        self.assertEqual(events, ['open', 'agent_voice', 'agent_voice_end', 'stop'])
+
+    def test_each_span_of_the_voice_is_its_own_clip(self):
+        self.switch('5')
+        rec = self.record()
+        rec.agent_voice(self.VOICE, 0)
+        rec.frames(_audio(0.25), 0)
+        rec.agent_voice(self.VOICE, 8000)
+        rec.close()
+        (folder,) = self.recordings()
+        starts = [x for x in _index(folder) if x['event'] == 'agent_voice']
+        self.assertEqual([(x['n'], x['file'], x['after']) for x in starts],
+                         [(1, 'agent-voice-001.wav', 0.0), (2, 'agent-voice-002.wav', 0.25)])
+
+    def test_off_nothing_is_written(self):
+        rec = self.record()
+        rec.agent_voice(self.VOICE, 0)
+        rec.close()
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_half_sample_is_never_written(self):
+        self.switch('5')
+        rec = self.record()
+        rec.agent_voice(self.VOICE + b'\x01', 0)
+        rec.close()
+        (folder,) = self.recordings()
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
+
+    def test_through_the_stream_it_is_recorded_and_never_decoded(self):
+        self.switch('5')
+        data = _audio(3)
+        half = len(data) // 2
+        stream = ThroughTheStream()
+        stream.root = self.root
+        decoded = []
+        socket = _Socket([json.dumps({'type': 'config'})] + _chunks(data[:half])
+                         + [self._voice_message(self.VOICE)] + _chunks(data[half:])
+                         + [json.dumps({'control': 'final'})])
+        stream._serve(socket, decoded)
+        self.assertEqual(decoded, [data])
+        self.assertEqual(ThroughTheStream._page(socket), ThroughTheStream.PAGE)
+        (folder,) = self.recordings()
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), data)
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
+        (line,) = [x for x in _index(folder) if x['event'] == 'agent_voice']
+        self.assertEqual(line['after'], round(half / float(RATE * WIDTH), 3))
+
+    def test_through_the_stream_off_it_is_dropped_and_never_decoded(self):
+        data = _audio(2)
+        stream = ThroughTheStream()
+        stream.root = self.root
+        decoded = []
+        socket = _Socket(_chunks(data) + [self._voice_message(self.VOICE),
+                                          json.dumps({'control': 'final'})])
+        stream._serve(socket, decoded)
+        self.assertEqual(decoded, [data])
+        self.assertEqual(ThroughTheStream._page(socket), ThroughTheStream.PAGE)
+        self.assertEqual(self.recordings(), [])
+
+    def test_a_bad_voice_message_never_reaches_the_stream(self):
+        self.switch('5')
+        data = _audio(2)
+        stream = ThroughTheStream()
+        stream.root = self.root
+        decoded = []
+        bad = [json.dumps({'control': 'agent_voice', 'pcm': 'not base64 !!'}),
+               json.dumps({'control': 'agent_voice', 'pcm': 5}),
+               json.dumps({'control': 'agent_voice'})]
+        socket = _Socket(_chunks(data) + bad + [json.dumps({'control': 'final'})])
+        stream._serve(socket, decoded)
+        self.assertEqual(decoded, [data])
+        self.assertEqual(ThroughTheStream._page(socket), ThroughTheStream.PAGE)
+        (folder,) = self.recordings()
+        self.assertFalse(glob.glob(os.path.join(folder, 'agent-voice-*.wav')))
 
 
 class TheMicLine(unittest.TestCase):
