@@ -75,6 +75,7 @@ class ARealtimeReplyNeverWaitsForACloner(unittest.TestCase):
                 patch.object(hie, '_tts_executor', _InlineExecutor()), \
                 patch.object(tn, 'normalize_for_tts', MagicMock(side_effect=lambda t, *a, **k: t)), \
                 patch('core.teacher_avatar.voice_reference', return_value=os.path.join(self.tmp, 'voice.wav')), \
+                patch('core.teacher_avatar.lookup_avatar', return_value={'gender': None}), \
                 patch('integrations.channels.media.tts_router.get_tts_router', return_value=router), \
                 patch.object(hie, 'publish_async', lambda topic, payload: seen['published'].append(payload)), \
                 patch.object(hie, '_offer_voice_clone_setup', lambda lang: seen['offers'].append(lang)):

@@ -24,9 +24,12 @@ Public API (parent side):
   unload_kokoro() → None
 """
 
+import logging
 from typing import Optional
 
 from integrations.service_tools.gpu_worker import ToolWorker
+
+logger = logging.getLogger(__name__)
 
 
 # ── Worker callbacks (run in subprocess) ──────────────────────────
@@ -38,6 +41,8 @@ from integrations.service_tools.gpu_worker import ToolWorker
 # model, so the fallback ladder stays tonally consistent when Kokoro
 # takes over from chatterbox_turbo.
 _DEFAULT_VOICE = 'af_bella'
+# A male avatar's voice (#123); Kokoro's ids carry the gender (af_ female, am_ male).
+_MALE_VOICE = 'am_adam'
 
 
 def _load():
@@ -66,7 +71,21 @@ def _load():
     # The worker is registered once with lang_code='a'; multi-accent
     # support would spawn a second worker — out of scope for MVP.
     pipeline = KPipeline(lang_code='a', device=device)
-    return {'pipeline': pipeline, 'device': device}
+    # The male preset is fetched here, at the warm-up, never at a male line: offline and
+    # not cached, that line would fail and count against kokoro (rv_f37).  Not there, a
+    # male avatar speaks in the default voice.
+    # utils: the path both 0.15 (this repo's venv) and 2.x (kokoro's venv) export it from;
+    # its LocalEntryNotFoundError is the offline-and-not-cached case.
+    from huggingface_hub.utils import EntryNotFoundError
+    male_voice = None
+    try:
+        pipeline.load_voice(_MALE_VOICE)
+        male_voice = _MALE_VOICE
+    except EntryNotFoundError:
+        logger.debug(
+            "kokoro: %s not available (offline, not cached); male avatars speak in %s",
+            _MALE_VOICE, _DEFAULT_VOICE, exc_info=True)
+    return {'pipeline': pipeline, 'device': device, 'male_voice': male_voice}
 
 
 def _synthesize(model, req: dict) -> dict:
@@ -84,7 +103,10 @@ def _synthesize(model, req: dict) -> dict:
     if not output_path:
         return {'error': 'output_path is required'}
 
-    voice = req.get('voice') or _DEFAULT_VOICE
+    # No voice named: the avatar's gender picks the preset (#123: Einstein spoke as a woman),
+    # the male one only if _load fetched it; unknown keeps the default.
+    voice = req.get('voice') or ((model.get('male_voice') if req.get('voice_gender') == 'male'
+                                  else None) or _DEFAULT_VOICE)
     # Kokoro's `speed` arg is a multiplier on phoneme duration: 1.0 is
     # natural speed, >1 speeds up, <1 slows down. Forward from the
     # parent so synthesize_text(..., speed=0.9) reaches Kokoro.
@@ -143,6 +165,7 @@ def kokoro_synthesize(
     voice: Optional[str] = None,
     output_path: Optional[str] = None,
     speed: float = 1.0,
+    voice_gender: Optional[str] = None,
 ) -> str:
     """Synthesize speech using Kokoro 82M (CPU or GPU subprocess).
 
@@ -154,17 +177,22 @@ def kokoro_synthesize(
                Defaults to 'af_bella'.
         output_path: Where to write the WAV.
         speed: Speed multiplier passed through to KPipeline.
+        voice_gender: The avatar's gender ('female' | 'male'); with no
+                      ``voice``, 'male' speaks am_adam.
 
     Returns JSON. On subprocess crash the response contains
     `{"error": ..., "transient": true}` so the caller can fall back
     to the next engine in the English chain (piper).
     """
+    extra = {'speed': speed} if speed != 1.0 else {}
+    if voice_gender:
+        extra['voice_gender'] = voice_gender
     return _tool.synthesize(
         text=text,
         language=language,
         voice=voice,
         output_path=output_path,
-        extra_request={'speed': speed} if speed != 1.0 else None,
+        extra_request=extra or None,
     )
 
 
