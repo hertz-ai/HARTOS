@@ -2136,6 +2136,15 @@ class AgentDaemon:
         except ImportError:
             pass
 
+        # Jobs tools left running settle through their ledger and tell their
+        # person (#186); before the yield gate, so a person who is active
+        # still hears that their song is ready.
+        try:
+            from hartos.lifecycle_hooks import settle_tool_jobs
+            settle_tool_jobs()
+        except ImportError:
+            pass
+
         from integrations.social.models import get_db, AgentGoal, Product
         from integrations.coding_agent.idle_detection import IdleDetectionService
         from .goal_manager import GoalManager, CODING_GOAL_TYPES

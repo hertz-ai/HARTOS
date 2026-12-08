@@ -410,6 +410,7 @@ from hartos.lifecycle_hooks import (
     is_terminal_state,
     record_user_answer, credited_early_send, get_registered_groupchat,
     held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
+    ready_tool_jobs,
 )
 from hartos.cultural_wisdom import get_cultural_prompt
 
@@ -10937,7 +10938,11 @@ def _reuse_seed_message(user_prompt, message):
                     f"[REUSE-SEED] {user_prompt}: the sing line could not be "
                     f"read; this spoken turn is seeded without it", exc_info=True)
                 _sing = ''
-        _seen = '\n\n'.join(w for w in (_camera, _voices, _sing) if w)
+        # A job a tool finished since then (a song made after its turn), from
+        # this session's ledger (#186): the person's own turn only, once.
+        _ready = (ready_tool_jobs(user_prompt, _rid)
+                  if _reuse_request_is_a_person(_rid) else '')
+        _seen = '\n\n'.join(w for w in (_camera, _voices, _sing, _ready) if w)
         seeded = _build_reuse_action_message(
             user_prompt, current_action_id,
             user_words=f"{words}\n\n{_seen}" if _seen else words)

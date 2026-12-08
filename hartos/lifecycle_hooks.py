@@ -727,6 +727,154 @@ def ledger_holds_no_block(user_prompt: str, action_id: int) -> bool:
             and task.status != _get_ledger_task_status().BLOCKED)
 
 
+#: The context key of a ledger task that is a job a tool left running (#186):
+#: the tool, its job id, its poll tool and the session it belongs to.
+TOOL_JOB_KEY = 'tool_job'
+
+
+def record_tool_job(tool: str, content, function_map) -> Optional[str]:
+    """A tool answer that leaves a job running becomes a task in this
+    session's ledger, DELEGATED to the tool, naming the step that called it
+    (#186, owner 12-08: "async task completion notification all canonicalised
+    to framework").  The answer names its job and poll tool, as
+    media_agent.generate_media does: {"status": "pending", "task_id",
+    "poll_tool"}, or "partial" with "pending_task_id".  Not the step's child:
+    the ledger reads a child as "wait for it", and the conversation must not
+    wait for a song.  Returns the task id, or None when
+    the answer names no job, its poll tool is not a module function, or no
+    ledger holds the session."""
+    try:
+        answer = json.loads(content) if isinstance(content, str) else content
+    except ValueError:
+        return None
+    if not isinstance(answer, dict) or not answer.get('poll_tool'):
+        return None
+    job_id = answer.get('task_id' if answer.get('status') == 'pending'
+                        else 'pending_task_id')
+    poll = (function_map or {}).get(answer['poll_tool'])
+    poll = getattr(poll, '_origin', poll)
+    if not job_id or poll is None or '<' in getattr(poll, '__qualname__', '<'):
+        return None
+    from hartos.threadlocal import thread_local_data
+    user_id = thread_local_data.get_user_id()
+    prompt_id = thread_local_data.get_prompt_id()
+    user_prompt = f'{user_id}_{prompt_id}'
+    ledger = _ledger_registry.get(user_prompt) if user_id and prompt_id else None
+    if ledger is None:
+        return None
+    task_id = f'tool_job_{job_id}'
+    if task_id in ledger.tasks:
+        return task_id
+    step = action_in_progress(user_prompt)
+    from agent_ledger.core import Task, TaskType
+    # The step is named in the context, not as parent_task_id: the ledger's
+    # _check_and_unblock_parent counts every task under a parent, so a song
+    # still composing would hold a step BLOCKED on its split forever.
+    task = Task(task_id, f'{tool} job {job_id}', TaskType.INTERMEDIATE,
+                context={TOOL_JOB_KEY: {
+                    'tool': tool, 'job_id': str(job_id),
+                    'step': f'action_{step}' if step is not None else None,
+                    'poll_tool': answer['poll_tool'],
+                    'poll': f'{poll.__module__}:{poll.__qualname__}',
+                    'user_id': str(user_id), 'prompt_id': str(prompt_id)}})
+    if not (ledger.add_task(task, defer_save=True)
+            and ledger.delegate_task(task_id, tool, 'tool_job')):
+        return None
+    return task_id
+
+
+def settle_tool_jobs() -> int:
+    """Ask each open tool job its own poll tool once (a status read, no LLM)
+    and settle it through the ledger's delegation edge (#186).  A finished
+    job completes (complete_delegation: the ledger saves, then emits
+    task_completed) and its person is told by the existing notification; a
+    failed one fails; one still running, or whose service is out of reach,
+    waits.  Returns how many were settled.  The daemon tick calls it."""
+    import importlib
+    from integrations.service_tools.media_agent import MEDIA_FAILED_STATUSES
+    delegated = _get_ledger_task_status().DELEGATED
+    settled = 0
+    for user_prompt, ledger in _ledger_registry.items():
+        for task in list(ledger.tasks.values()):
+            job = (task.context or {}).get(TOOL_JOB_KEY)
+            if not job or task.status != delegated:
+                continue
+            try:
+                module, _, name = job['poll'].partition(':')
+                answer = json.loads(getattr(importlib.import_module(module),
+                                            name)(job['job_id']))
+                if answer.get('status') == 'completed':
+                    if ledger.complete_delegation(
+                            task.task_id, answer, reason='its tool finished it'):
+                        settled += 1
+                        _tell_the_person_a_tool_job_is_ready(task.task_id, job)
+                elif (answer.get('status') in MEDIA_FAILED_STATUSES
+                      and not answer.get('unreachable')):
+                    if ledger.fail_task(task.task_id,
+                                        str(answer.get('error') or 'failed')):
+                        settled += 1
+            except Exception:
+                # One job's poll or push must not stop the others; it is
+                # asked again next tick if it is still open.
+                logger.warning(f"[TOOL-JOB] {user_prompt}: {task.task_id} "
+                               f"could not be settled", exc_info=True)
+    return settled
+
+
+def _tell_the_person_a_tool_job_is_ready(task_id: str, job: dict) -> None:
+    """The existing notification for a finished tool job: a bell row whose
+    deeplink opens the agent's chat (NotificationBell's generic deeplink
+    contract) and its Firebase push with the phone contract's prompt_id and
+    node keys (as person_ask.ask_push)."""
+    from integrations.social.fleet_command import self_node_keys
+    from integrations.social.models import Notification, db_session
+    from integrations.social.services import NotificationService, UserService
+    prompt_id = job['prompt_id']
+    title = Notification.TITLES['agent_task_ready']
+    body = 'I have this ready for you.'
+    with db_session() as db:
+        # A goal or daemon turn runs as an agent account: tell the person
+        # who owns it, or nobody (as task_coordinator's goal contribution).
+        user_id = UserService.person_to_notify(db, job['user_id'])
+        if user_id is None:
+            return
+        user_id = str(user_id)
+        NotificationService.create(
+            db, user_id, 'agent_task_ready', source_user_id=prompt_id,
+            target_type='agent', target_id=prompt_id,
+            message=json.dumps({
+                'text': body, 'task_id': task_id,
+                'deeplink': f'/social/agent/{prompt_id}/chat?prompt_id={prompt_id}'}),
+            push={'title': title, 'body': body, 'data': {
+                'type': 'agent_task_ready', 'user_id': user_id,
+                'prompt_id': prompt_id, 'title': title, 'body': body,
+                **self_node_keys()}})
+
+
+def ready_tool_jobs(user_prompt: str, request_id) -> str:
+    """The tool jobs of this session that finished and no turn has seen yet,
+    from its ledger, for the person's next turn (#186); each is marked handed
+    to ``request_id`` so it rides one turn only.  '' when there are none."""
+    ledger = _ledger_registry.get(user_prompt)
+    if ledger is None:
+        return ''
+    completed = _get_ledger_task_status().COMPLETED
+    lines = []
+    for task in list(ledger.tasks.values()):
+        job = (task.context or {}).get(TOOL_JOB_KEY)
+        if not job or task.status != completed or job.get('handed_to'):
+            continue
+        lines.append(f"- {job['tool']} finished job {job['job_id']}: "
+                     f"{json.dumps(task.result, default=str)[:1000]}")
+        context = copy.deepcopy(task.context)
+        context[TOOL_JOB_KEY]['handed_to'] = str(request_id)
+        ledger.update_task_context(task.task_id, context)
+    if not lines:
+        return ''
+    return ("(from your task ledger, not their words) Finished since they "
+            "last spoke:\n" + '\n'.join(lines))
+
+
 #: The key under which the person's answer is recorded on the ledger task's
 #: context (record_user_answer, for CREATE's reply and REUSE's user_reply
 #: alike): the one durable record that a step stopped for the person and was
