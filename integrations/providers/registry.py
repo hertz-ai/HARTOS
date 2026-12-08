@@ -118,7 +118,6 @@ class Provider:
 
     # ── State ────────────────────────────────────────────────────────
     enabled: bool = True
-    api_key_set: bool = False       # Whether user has configured API key
 
     # ── Tags ─────────────────────────────────────────────────────────
     tags: List[str] = field(default_factory=list)
@@ -127,8 +126,6 @@ class Provider:
     def to_dict(self) -> dict:
         d = asdict(self)
         d['models'] = {k: asdict(v) for k, v in self.models.items()}
-        # api_key_set is runtime-only (has_api_key reads the vault), never persist
-        d.pop('api_key_set', None)
         return d
 
     @classmethod

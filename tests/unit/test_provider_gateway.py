@@ -753,17 +753,17 @@ class TestGatewayResultModelType(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# Provider to_dict excludes api_key_set (C3 fix verification)
+# Whether a key is set is never saved (C3): has_api_key reads the vault
 # ═══════════════════════════════════════════════════════════════════════
 
 class TestProviderApiKeyPersistence(unittest.TestCase):
-    """Verify C3 fix: api_key_set not persisted to JSON."""
+    """Verify C3 fix: whether a key is set is never persisted to JSON."""
 
-    def test_to_dict_excludes_api_key_set(self):
+    def test_an_old_saved_api_key_set_is_not_written_back(self):
         from integrations.providers.registry import Provider
-        p = Provider(id='test', name='Test', api_key_set=True)
-        d = p.to_dict()
-        self.assertNotIn('api_key_set', d)
+        old_row = {'id': 'test', 'name': 'Test', 'api_key_set': True,
+                   'models': {}}
+        self.assertNotIn('api_key_set', Provider.from_dict(old_row).to_dict())
 
     def test_from_dict_does_not_mutate_input(self):
         from integrations.providers.registry import Provider
