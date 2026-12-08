@@ -83,6 +83,16 @@ ALIASES: tuple = (
     # the avatar here as the phone's user and replies with the "response" the phone reads and
     # the teacher_avatar_id the agent speaks as.
     Alias('POST', CLOUD, '/makeit/upload_image/', '/upload/image'),
+    # The same create screens' voice step (Android Audio_upload_api: multipart audio, user_id,
+    # request_id to central's MakeItTalk).  Its recording went to central while the photo above
+    # came here, so the avatar of that upload never spoke with it (#169).  The desktop's
+    # /upload/audio records it here and links it to the avatar of the same request_id, as a WAV.
+    Alias('POST', CLOUD, '/makeit/upload_audio/', '/upload/audio'),
+    # The Persona screen's list (Android VirtualTeacherApi: GET azurekong /db/get_all_images/{id},
+    # through RetrofitManager's route client).  The avatars the phone makes go to this desktop (the
+    # row above) and central never lists them: live 2026-12-06 a persona made on the Pad never
+    # appeared (#169).  Nunba's /get_all_images lists central's avatars, then this node's.
+    Alias('GET', CLOUD, '/db/get_all_images/', '/get_all_images/'),
     # The answer to a consent ask this desktop filed (Android
     # ConsentOverlayService / ConsentAnswer: POST /api/social/consent with
     # the ask's request_id, /consent/decline for a no), and the read of that

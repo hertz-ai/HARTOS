@@ -14,14 +14,16 @@ ever written" (see commit ef674b7).
 
 This module owns BOTH sides:
 
-  get_preferred_lang(request_override=None) -> str
-      Precedence: request > hart_language.json > env > node_identity > 'en'
-      Cached by mtime — ~1µs per call when file unchanged.
+  get_preferred_lang(request_override=None, *, user_id=None, prompt_id=None) -> str
+      Narrowest scope first, like a CSS cascade (owner 2026-12-06, #348):
+      the person in the agent > request > hart_language.json > env >
+      node_identity > 'en'.  The file read is cached by mtime.
 
-  set_preferred_lang(lang) -> bool
-      Atomic tmp+os.replace+fsync.  Idempotent (skips write if current
-      value matches).  No `!= 'en'` guard, no `not_exists` guard — just
-      "if different, write it, fire listeners".
+  set_preferred_lang(lang, *, user_id=None, prompt_id=None, if_unset=False) -> bool
+      With both ids: the person's store for that agent, and the device
+      only when it has no language yet.  Without: the device, atomic
+      tmp+os.replace+fsync; with ``if_unset`` only when it has none.
+      Idempotent (skips write if current value matches).
 
   on_lang_change(callback) -> None
       Subscribe to transition events.  Callback receives (old, new).
@@ -147,34 +149,67 @@ def _load_from_node_identity() -> Optional[str]:
     return None
 
 
-def get_preferred_lang(request_override: Optional[str] = None) -> str:
-    """Resolve the user's preferred language.
+def _global_lang() -> Optional[str]:
+    """The device's language: hart_language.json, then HART_USER_LANGUAGE,
+    then the onboarding answer, the order get_preferred_lang reads them in.
+    None when none of the three holds one: only then is the device's
+    language unset (review of #348, F1)."""
+    return _load_from_file() or _load_from_env() or _load_from_node_identity()
+
+
+def _person_lang(user_id, prompt_id) -> Optional[str]:
+    """The language chosen for this person in this agent: `preferred_language`
+    in their store for it (person_store_for), the narrowest scope (#348).
+    Only that key: a language being learned, or a home language saved
+    earlier, is not the reply language (review of #348, F2); stt_languages
+    still hears them all.  None without both ids, without a value that
+    names a language, or when the store cannot be read (logged)."""
+    if not (user_id and prompt_id):
+        return None
+    try:
+        from core.agent_tools import person_store_for
+        from core.cache_loaders import load_agent_data
+        store = load_agent_data(person_store_for(user_id, prompt_id))
+    except Exception:
+        logger.warning("The language chosen for this person in this agent could not be "
+                       "read; the wider scopes apply", exc_info=True)
+        return None
+    value = store.get('preferred_language') if isinstance(store, dict) else None
+    # language_codes gives base codes, so each is looked up whole: a
+    # two-letter prefix test drops 'doi', 'mni', 'mai' and 'brx' (review of
+    # #348, F-F).
+    codes = [code for code in language_codes(value) if code in SUPPORTED_LANG_DICT]
+    return codes[0] if codes else None
+
+
+def get_preferred_lang(request_override: Optional[str] = None, *,
+                       user_id=None, prompt_id=None) -> str:
+    """Resolve the user's preferred language, narrowest scope first, like a
+    CSS cascade (owner 2026-12-06, #348).
 
     Precedence (first match wins):
-      1. `request_override` — the /chat handler passes `data.get('preferred_lang')`
-         here so per-turn UI selections always win.
-      2. `hart_language.json` on disk — persisted across boots.
-      3. `HART_USER_LANGUAGE` env var — headless / CI override.
-      4. hart_onboarding node identity — first-run onboarding answer.
-      5. Hard default `'en'`.
+      1. The person in this agent: `preferred_language` in their store for
+         ``prompt_id`` (_person_lang), when both ids are given.
+      2. `request_override`: the language the client sends with the turn
+         (/chat passes `data.get('preferred_lang')`).  It is the client's
+         own language, so a choice made for this person in this agent
+         outranks it (review of #348, F3).
+      3. `hart_language.json` on disk — persisted across boots.
+      4. `HART_USER_LANGUAGE` env var — headless / CI override.
+      5. hart_onboarding node identity — first-run onboarding answer.
+      6. Hard default `'en'`.
 
     Never raises — always returns a valid ISO 639-1 from
     SUPPORTED_LANG_DICT.
     """
+    v = _person_lang(user_id, prompt_id)
+    if v:
+        return v
     if request_override:
         code = request_override[:2] if len(request_override) >= 2 else request_override
         if code in SUPPORTED_LANG_DICT:
             return request_override
-    v = _load_from_file()
-    if v:
-        return v
-    v = _load_from_env()
-    if v:
-        return v
-    v = _load_from_node_identity()
-    if v:
-        return v
-    return 'en'
+    return _global_lang() or 'en'
 
 
 # ── The languages speech is heard in ────────────────────────────────
@@ -322,9 +357,38 @@ def _fire_listeners(old: Optional[str], new: str) -> None:
     ).start()
 
 
-def set_preferred_lang(lang: Optional[str]) -> bool:
-    """Persist the user's language choice to `hart_language.json`
-    atomically AND fire `on_lang_change` listeners on transition.
+def _save_person_lang(lang: str, user_id, prompt_id) -> bool:
+    """Save ``lang`` as `preferred_language` in the person's store for this
+    agent (person_store_for), the narrowest scope (#348), keeping every
+    other key there (cache_loaders.set_agent_data_key, which also leaves a
+    store it cannot read as it is: review of #348, F-C).  False when it was
+    not saved (logged)."""
+    try:
+        from core.agent_tools import person_store_for
+        from core.cache_loaders import set_agent_data_key
+        return set_agent_data_key(person_store_for(user_id, prompt_id),
+                                  'preferred_language', lang)
+    except Exception:
+        logger.warning("The language chosen for this person in this agent could not be "
+                       "saved", exc_info=True)
+        return False
+
+
+def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
+                       if_unset: bool = False) -> bool:
+    """Persist a language choice at the scope the caller names, like a CSS
+    cascade (owner 2026-12-06, #348: "set it globally when nothing was set
+    earlier").
+
+      * With ``user_id`` and ``prompt_id`` (a turn): `preferred_language` in
+        the person's store for that agent, and `hart_language.json` only
+        when the device has no language yet (_global_lang None).
+      * Without them (the settings page, onboarding): `hart_language.json`;
+        with ``if_unset`` (the language a client sends with a turn) only
+        when the device has no language yet.
+
+    The device write is atomic and fires the `on_lang_change` listeners on
+    a transition; a write to the person's store fires none.
 
     Idempotent — if the current on-disk value equals `lang`, no write
     occurs, no listeners fire, returns True.
@@ -333,6 +397,7 @@ def set_preferred_lang(lang: Optional[str]) -> bool:
       * invalid `lang` (not in SUPPORTED_LANG_DICT)
       * write failure (disk full, permission denied) — original file
         stays intact because we write to .tmp then atomically replace.
+    True otherwise, including when the device kept the language it has.
     """
     if not lang:
         return False
@@ -340,10 +405,15 @@ def set_preferred_lang(lang: Optional[str]) -> bool:
     if code not in SUPPORTED_LANG_DICT:
         return False
 
+    scoped = bool(user_id and prompt_id)
+    saved = _save_person_lang(lang, user_id, prompt_id) if scoped else True
+    if (scoped or if_unset) and _global_lang():
+        return saved  # the device keeps the language it has
+
     # Read current (skip if unchanged)
     current = _load_from_file()
     if current == lang:
-        return True  # idempotent — no write, no listener fire
+        return saved  # idempotent — no write, no listener fire
 
     tmp = _HART_LANG_PATH + '.tmp'
     try:
@@ -375,7 +445,7 @@ def set_preferred_lang(lang: Optional[str]) -> bool:
             _cache['mtime'] = 0
 
     _fire_listeners(current, lang)
-    return True
+    return saved
 
 
 __all__ = [

@@ -34,7 +34,8 @@ def test_l1_dispatcher_post_block_intact():
     src = _read('hart_intelligence_entry.py')
     assert "result.get('is_create_agent')" in src
     assert "preferred_lang = _lang_change" in src
-    assert "_persist_language(_lang_change)" in src
+    # #348: the switch is kept with the person in the agent (the turn's ids).
+    assert "_persist_language(_lang_change, user_id=user_id," in src
 
 
 def test_dispatcher_has_no_parallel_classifier():
