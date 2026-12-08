@@ -110,7 +110,9 @@ def test_the_reply_reads_the_persons_memory_as_the_agent_does(stores):
     assert user_lang.get_preferred_lang('en', user_id='u2', prompt_id='p1') == 'ta'
 
 
-def test_the_person_in_the_agent_is_heard_in_the_switched_language(stores):
+def test_the_person_in_the_agent_is_heard_in_the_switched_language(stores, monkeypatch):
+    # No agent definition: the real prompts/ folder is not read (rv_langcode F1).
+    monkeypatch.setattr(cache_loaders, 'load_agent_config', lambda pid: None)
     user_lang.set_preferred_lang('en')
     user_lang.set_preferred_lang('ta', user_id='u1', prompt_id='p1')
     assert user_lang.stt_languages('u1', 'p1') == ['ta', 'en']

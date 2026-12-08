@@ -436,8 +436,8 @@ def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
         the person's store for that agent, and `hart_language.json` only
         when the device has no language yet (_global_lang None).
       * Without them (the settings page, onboarding): `hart_language.json`;
-        with ``if_unset`` (the language a client sends with a turn) only
-        when the device has no language yet.
+        with ``if_unset`` only when the device has no language yet.  A
+        client's own saved language comes as ``from_client`` (below).
       * ``from_client``: the value is the client's own saved language (the
         desktop page's localStorage, sent with /chat and /api/ai/bootstrap),
         not a choice made here.  It only fills a device with no language

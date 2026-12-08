@@ -51,8 +51,11 @@ class ASavedAnswerNamesItsLanguages(unittest.TestCase):
 
 class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
 
+    # The agent's own definition is stubbed to none: these pin the saved and the
+    # preferred language, and must not read the real prompts/ folder (rv_langcode F1).
     def _set(self, store, preferred='en', prompt_id='95568353503'):
-        with mock.patch('core.cache_loaders.load_agent_data', lambda store_id: store), \
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
+                mock.patch('core.cache_loaders.load_agent_data', lambda store_id: store), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: preferred):
             return user_lang.stt_languages('10202', prompt_id)
 
@@ -61,8 +64,9 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
 
     def test_it_is_read_from_the_persons_own_store_for_that_agent(self):
         ids = []
-        with mock.patch('core.cache_loaders.load_agent_data',
-                        lambda store_id: ids.append(store_id) or {'home_language': 'Tamil'}), \
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
+                mock.patch('core.cache_loaders.load_agent_data',
+                           lambda store_id: ids.append(store_id) or {'home_language': 'Tamil'}), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: 'en'):
             user_lang.stt_languages('10202', '95568353503')
         from core.agent_tools import person_store_for
@@ -107,7 +111,8 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
         def broken(store_id):
             raise OSError('locked')
 
-        with mock.patch('core.cache_loaders.load_agent_data', broken), \
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
+                mock.patch('core.cache_loaders.load_agent_data', broken), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: 'ta'):
             self.assertEqual(user_lang.stt_languages('10202', '95568353503'), ['ta', 'en'])
 
