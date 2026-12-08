@@ -121,6 +121,27 @@ class TestModelLifecycleManager:
             pass
         assert manager._models['whisper'].active_inference_count == 0
 
+    def test_a_guard_that_is_not_a_use_holds_without_stamping(self, manager):
+        """Work a model does for itself (an idle face clip, #170) holds it from eviction while it
+        runs and leaves its idle timer and use counts where the last real use put them, so that work
+        never keeps the model loaded on its own account (review of #170, 2026-12-07)."""
+        from integrations.service_tools.model_lifecycle import ModelPriority
+        manager._on_tool_started('avatarforcing', device='gpu')
+        state = manager._models['avatarforcing']
+        state.last_access_time = time.time() - 3600  # its last real use, long past the timeout
+        stamped, counted = state.last_access_time, state.access_count
+
+        with manager.inference_guard('avatarforcing', counts_as_use=False):
+            assert state.active_inference_count == 1
+            manager._update_priorities()
+            assert state.priority == ModelPriority.ACTIVE  # no eviction while it runs
+            assert (state.last_access_time, state.access_count) == (stamped, counted)
+
+        assert state.active_inference_count == 0
+        assert (state.last_access_time, state.access_count) == (stamped, counted)
+        manager._update_priorities()
+        assert state.priority != ModelPriority.ACTIVE
+
 
 # ─── Priority Update Tests ───
 

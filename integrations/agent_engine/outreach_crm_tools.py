@@ -33,6 +33,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Annotated, Optional, Dict, List, NamedTuple
 
+from core.cache_loaders import AGENT_DATA_DIR
+
 logger = logging.getLogger('hevolve_outreach')
 
 # ── Configuration ──
@@ -612,43 +614,98 @@ def verify_outgoing_email(to_email: str, subject: str, html: str) -> Optional[Di
 _prospect_lock = threading.Lock()
 
 # ── Local prospect store (file-backed, works without Erxes) ──
-_PROSPECT_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    '..', '..', 'agent_data', 'outreach_prospects.json'
-)
+# In the node's agent-data folder, where its ledgers are, never the code
+# folder: a reinstall replaces that, and on NixOS it is read-only (#386).
+_PROSPECT_FILE = os.path.join(AGENT_DATA_DIR, 'outreach_prospects.json')
 
 
 def _load_prospects() -> Dict:
-    """Load prospect data from local JSON store. Thread-safe."""
+    """Load prospect data from local JSON store. Thread-safe.
+
+    No store yet reads as the empty store (said at debug).  A store that
+    cannot be read reads as empty too, and the next save sets it aside and
+    never writes over it (_save_prospects): that is a warning with its
+    traceback, paced by core.failure_log_pace, since every outreach tool
+    call, follow-up check and journey tick loads the store; after a good
+    read its next failure is logged in full again."""
+    from core.failure_log_pace import failure_cleared, log_repeated_failure
+    pace = ('outreach_prospects', 'unreadable')
     with _prospect_lock:
         try:
             with open(_PROSPECT_FILE, 'r') as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {'prospects': {}, 'sequences': {}, 'sent_log': []}
+                data = json.load(f)
+        except FileNotFoundError:
+            logger.debug('No prospect store yet at %s; it reads as empty',
+                         _PROSPECT_FILE)
+        except json.JSONDecodeError as e:
+            log_repeated_failure(
+                logger, pace, e,
+                f'The prospect store {_PROSPECT_FILE} could not be read',
+                'it is read as empty; the next save sets it aside and never '
+                'writes over it')
+        else:
+            failure_cleared(pace)
+            return data
+        return {'prospects': {}, 'sequences': {}, 'sent_log': []}
 
 
 def _save_prospects(data: Dict):
     """Save prospect data to local JSON store. Thread-safe.
 
+    Written through core.file_cache.atomic_json_write, the one atomic JSON
+    writer, so a save cut off part way never cuts the store: a failed save
+    (a full disk) leaves the store as it was, removes its temp file and
+    raises; a crash or kill leaves the store as it was, with at most a
+    hidden temp file beside it.  The in-place write it replaces left a
+    cut-off store, which reads as empty (#384a).
+
+    Every save reads the store first (#384b).  No store yet is said at
+    debug, and the save makes it.  A store that cannot be read is never
+    written over: core.file_cache.set_aside_unreadable moves it beside
+    itself as outreach_prospects.corrupt.<hex8>.json, a warning with its
+    traceback says where, and the save writes the new store.  When it
+    cannot be moved the save raises and the store stays as it is; that
+    warning is paced by core.failure_log_pace, since every later save
+    would say it again, and a save that gets past the read clears it.
+    Any other error on the read raises.
+
     Safety: refuses to overwrite non-empty data with empty data.
     """
+    from core.failure_log_pace import failure_cleared, log_repeated_failure
+    from core.file_cache import atomic_json_write, set_aside_unreadable
+    pace = ('outreach_prospects', 'not set aside')
     with _prospect_lock:
-        prospects = data.get('prospects', {})
-        # Guard: never overwrite existing data with empty
-        if not prospects:
+        try:
+            with open(_PROSPECT_FILE, 'r') as f:
+                existing = json.load(f)
+        except FileNotFoundError:
+            existing = None
+            logger.debug('No prospect store yet at %s; this save makes it',
+                         _PROSPECT_FILE)
+        except json.JSONDecodeError as e:
+            existing = None
             try:
-                with open(_PROSPECT_FILE, 'r') as f:
-                    existing = json.load(f)
-                if existing.get('prospects'):
-                    logger.warning('_save_prospects: refusing to overwrite %d prospects with empty data',
-                                   len(existing['prospects']))
-                    return
-            except (FileNotFoundError, json.JSONDecodeError):
-                pass
-        os.makedirs(os.path.dirname(_PROSPECT_FILE), exist_ok=True)
-        with open(_PROSPECT_FILE, 'w') as f:
-            json.dump(data, f, indent=2, default=str)
+                aside = set_aside_unreadable(_PROSPECT_FILE)
+            except OSError as moved:
+                log_repeated_failure(
+                    logger, pace, moved,
+                    f'The prospect store {_PROSPECT_FILE} could not be read '
+                    f'({type(e).__name__}: {e}) nor set aside',
+                    'the save is refused and the store stays as it is')
+                raise
+            logger.warning('The prospect store %s could not be read before a '
+                           'save (%s: %s); it is kept as %s, never written '
+                           'over, and this save starts a new store',
+                           _PROSPECT_FILE, type(e).__name__, e, aside,
+                           exc_info=True)
+        failure_cleared(pace)
+        # Guard: never overwrite existing data with empty
+        if (not data.get('prospects') and existing
+                and existing.get('prospects')):
+            logger.warning('_save_prospects: refusing to overwrite %d prospects with empty data',
+                           len(existing['prospects']))
+            return
+        atomic_json_write(_PROSPECT_FILE, data, indent=2)
 
 
 def _get_erxes():
@@ -1160,13 +1217,25 @@ def stage_for_move(prospect: Dict, crm_stage: str) -> str:
 
 
 def retry_due(planned: Dict, now: datetime) -> bool:
-    """May a planned email that was refused before be tried again now?"""
+    """May a planned email that was refused before be tried again now?
+
+    A retry time it cannot read (not ISO, or zoned against the checker's
+    naive UTC clock) is no wait: the email is tried now, and that is logged
+    once per value with its traceback, paced by core.failure_log_pace, since
+    the sales prompt reads the same value again on every goal turn
+    (journey_engine._build_sales_prompt -> next_followup)."""
     after = planned.get('retry_after')
     if not after:
         return True
     try:
         return now >= datetime.fromisoformat(after)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as e:
+        from core.failure_log_pace import log_repeated_failure
+        shown = str(after)[:40]
+        log_repeated_failure(
+            logger, ('outreach_retry_after', shown), e,
+            f'Outreach retry_after {shown!r} could not be read as a retry time',
+            'the email is tried again now')
         return True
 
 
@@ -1355,16 +1424,15 @@ def _read_held(path: str) -> Dict:
 @contextmanager
 def _held_drafts():
     """The held drafts (a dict by draft id), locked for the caller's
-    read-modify-write and saved when the block ends without raising."""
+    read-modify-write and saved when the block ends without raising,
+    through core.file_cache.atomic_json_write: a failed save (a full disk)
+    leaves the file as it was, removes its temp file and raises (#384a)."""
+    from core.file_cache import atomic_json_write
     with _held_lock:
         path = _held_file()
         data = _read_held(path)
         yield data['drafts']
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, default=str)
-        os.replace(tmp, path)
+        atomic_json_write(path, data, indent=2)
 
 
 def _goalless_email_is_held() -> bool:

@@ -713,3 +713,30 @@ def test_on_hartos_alone_the_row_runs_on_the_one_app_once(monkeypatch, phone):
 def test_only_the_agent_list_row_runs_on_hartos_own_app():
     hartos_rows = [(r.method, r.host, r.path) for r in aliases.ALIASES if r.app == aliases.HARTOS]
     assert hartos_rows == [('GET', aliases.MAILER, '/getprompt_userid/')]
+
+
+def test_the_persona_list_goes_to_the_desktops_own_list():
+    """Live 2026-12-06 (#169): a persona made on the linked tablet stored its photo on the desktop
+    (the upload_image row) and never appeared on the Persona screen, which read central's list
+    (Android VirtualTeacherApi: GET azurekong /db/get_all_images/{user_id}).  That call goes to
+    Nunba's own /get_all_images/<user_id> (central's avatars, then this node's), on the host app
+    where the avatars live, not HARTOS's."""
+    url = f'https://{aliases.CLOUD}/db/get_all_images/4242'
+    assert aliases.resolve('GET', url) == '/get_all_images/4242'
+    row, _route = aliases.match('GET', url)
+    assert row.app != aliases.HARTOS
+    assert aliases.resolve('POST', url) is None
+
+
+def test_the_voice_step_upload_goes_where_the_photo_went():
+    """#169 (live 2026-12-06): the create screens' photo went to the desktop (the upload_image row)
+    and their voice step's recording to central (Android Audio_upload_api: POST multipart audio,
+    user_id, request_id to https://azurekong.hertzai.com/makeit/upload_audio/), where no avatar of
+    that upload exists, so a tablet-made agent or persona never spoke with its recording.  Nunba's
+    /upload/audio is MakeItTalk's canonical equivalent (routes/upload_routes.py: "replaces
+    MakeItTalk /upload_audio"), and links the recording to the avatar of the same request_id."""
+    url = f'https://{aliases.CLOUD}/makeit/upload_audio/'
+    assert aliases.resolve('POST', url) == '/upload/audio'
+    row, _route = aliases.match('POST', url)
+    assert row.app != aliases.HARTOS
+    assert aliases.resolve('GET', url) is None

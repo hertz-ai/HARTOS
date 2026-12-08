@@ -245,13 +245,15 @@ def get_engine_stats():
 @agent_engine_bp.route('/api/agent-engine/guardrails', methods=['GET'])
 @require_auth
 def get_guardrail_status():
-    """Get guardrail system status."""
+    """Get guardrail system status.
+
+    The two tables are read-only views (MappingProxyType), which jsonify
+    cannot write, so the answer carries plain copies; the views stay
+    read-only (tests/unit/test_the_guardrail_status_route_answers.py)."""
     from security.hive_guardrails import (
         HiveCircuitBreaker, CONSTITUTIONAL_RULES, COMPUTE_CAPS,
         WORLD_MODEL_BOUNDS,
     )
-    # Both are read-only MappingProxyType views (3d468794); JSON cannot encode
-    # one, so the reply sends plain copies and the guardrails stay frozen.
     return jsonify({
         'success': True,
         'circuit_breaker': HiveCircuitBreaker.get_status(),

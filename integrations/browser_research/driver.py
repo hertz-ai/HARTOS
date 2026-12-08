@@ -153,6 +153,8 @@ def _read_ports() -> dict:
         with open(path, encoding='utf-8') as f:
             data = json.load(f)
     except FileNotFoundError:
+        logger.debug('agent port record %s does not exist yet; starting a new one',
+                     path)
         return {}
     except (OSError, ValueError) as exc:
         logger.warning('agent port record %s is unreadable (%s); starting a '
@@ -258,15 +260,29 @@ def find_chrome() -> Optional[str]:
     if sys.platform == 'win32':
         try:
             import winreg
-            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for name, hive in (('HKEY_CURRENT_USER', winreg.HKEY_CURRENT_USER),
+                               ('HKEY_LOCAL_MACHINE', winreg.HKEY_LOCAL_MACHINE)):
                 try:
                     with winreg.OpenKey(hive, r'SOFTWARE\Microsoft\Windows'
                                         r'\CurrentVersion\App Paths\chrome.exe') as key:
                         candidates.append(winreg.QueryValueEx(key, None)[0])
-                except OSError:
+                except OSError as exc:
+                    # A miss in one hive is normal: both are looked in
+                    # because Chrome may be registered in either.
+                    logger.debug('find_chrome: no Chrome under App Paths in %s '
+                                 '(%s: %s); the other places are checked',
+                                 name, type(exc).__name__, exc)
                     continue
-        except ImportError:
-            pass
+        except ImportError as exc:
+            # winreg is part of Python on Windows: its absence is unexpected.
+            # find_chrome runs on every look for an agent's Chrome processes
+            # (_agent_processes), which the start wait can repeat every
+            # 0.25 s, so the warning is paced.
+            from core.failure_log_pace import log_repeated_failure
+            log_repeated_failure(logger, ('find_chrome', 'winreg'), exc,
+                                 'find_chrome: the winreg module could not be '
+                                 'imported',
+                                 'only the usual install folders are checked')
         for var in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA'):
             base = os.environ.get(var)
             if base:
@@ -320,7 +336,10 @@ def agent_browser_state(port: int) -> Optional[str]:
                 f'http://{CDP_HOST_DEFAULT}:{port}/json/version',
                 timeout=CDP_PROBE_TIMEOUT_S) as resp:
             info = json.loads(resp.read().decode('utf-8', 'replace'))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # The answer the waits poll for while a Chrome starts or after it ends.
+        logger.debug('no Chrome answered on port %d (%s: %s)',
+                     port, type(exc).__name__, exc)
         return None
     agent = str(info.get('User-Agent', ''))
     return 'headless' if 'HeadlessChrome' in agent else 'headed'
