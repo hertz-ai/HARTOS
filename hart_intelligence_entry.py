@@ -11772,8 +11772,11 @@ def _chat_view():
     #
     # `_persist_language` now read-first-skips-if-unchanged internally,
     # so calling it every request is cheap (~10us stat call).
+    # It is the client's saved language, so the file marks it and speech is
+    # not heard in it (from_client; owner 2026-12-08, "browser language isn't
+    # a speech pref").
     if _req_lang:
-        _persist_language(_req_lang, if_unset=True)
+        _persist_language(_req_lang, if_unset=True, from_client=True)
     # request_id may arrive as a multipart/urlencoded FORM field (Android OkHttp)
     # rather than in the JSON body — read both so the thread-local id (and every
     # downstream foreground/yield + log correlation) is never silently empty.

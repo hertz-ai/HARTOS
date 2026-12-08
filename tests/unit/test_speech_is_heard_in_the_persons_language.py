@@ -53,7 +53,7 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
 
     def _set(self, store, preferred='en', prompt_id='95568353503'):
         with mock.patch('core.cache_loaders.load_agent_data', lambda store_id: store), \
-                mock.patch.object(user_lang, 'get_preferred_lang', lambda: preferred):
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: preferred):
             return user_lang.stt_languages('10202', prompt_id)
 
     def test_the_agents_saved_language_comes_first(self):
@@ -63,7 +63,7 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
         ids = []
         with mock.patch('core.cache_loaders.load_agent_data',
                         lambda store_id: ids.append(store_id) or {'home_language': 'Tamil'}), \
-                mock.patch.object(user_lang, 'get_preferred_lang', lambda: 'en'):
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: 'en'):
             user_lang.stt_languages('10202', '95568353503')
         from core.agent_tools import person_store_for
         self.assertEqual(ids, [person_store_for('10202', '95568353503')])
@@ -108,8 +108,83 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
             raise OSError('locked')
 
         with mock.patch('core.cache_loaders.load_agent_data', broken), \
-                mock.patch.object(user_lang, 'get_preferred_lang', lambda: 'ta'):
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: 'ta'):
             self.assertEqual(user_lang.stt_languages('10202', '95568353503'), ['ta', 'en'])
+
+
+class AnAgentsStatedLanguageIsHeard(unittest.TestCase):
+    """Owner 2026-12-08 ~20:05 IST, "an agent's stated language counts": a
+    language the agent's own definition names is heard in, after the languages
+    it saved for the person and before the device's.  Rumi's fields below are
+    the installed prompts/368.json's, word for word (desktop session 10202_368,
+    where 104 of 239 Tamil guesses were decoded as English).  The definition is
+    read through core.cache_loaders.load_agent_config; the device's language is
+    _global_lang's."""
+
+    RUMI = {
+        'name': 'Rumi',
+        'goal': ('To be a cute, friendly Tamil-speaking companion for a young child, '
+                 'listening warmly and answering with kind, playful, short sentences.'),
+        'personality': {'identity': ('A gentle Tamil-speaking companion who makes every '
+                                     'child feel safe and heard.')},
+        'personas': [{'name': 'GentleFriend',
+                      'description': ('A warm, Tamil-speaking companion who listens to '
+                                      'children and replies with 2-3 short, simple, kind, '
+                                      'and playful sentences.')}],
+    }
+
+    def _set(self, agent, saved=None, device='en', prompt_id='368'):
+        asked = []
+
+        def definition(pid):
+            asked.append(pid)
+            return agent
+
+        with mock.patch('core.cache_loaders.load_agent_config', definition), \
+                mock.patch('core.cache_loaders.load_agent_data', lambda store_id: saved), \
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: device):
+            heard = user_lang.stt_languages('10202', prompt_id)
+        return heard, asked
+
+    def test_rumi_a_tamil_speaking_companion_is_heard_in_tamil(self):
+        heard, asked = self._set(self.RUMI)
+        self.assertEqual(heard, ['ta', 'en'])
+        self.assertEqual(asked, ['368'])
+
+    def test_it_comes_after_the_saved_languages_and_before_the_devices(self):
+        heard, _ = self._set(self.RUMI, saved={'home_language': 'Hindi'}, device='fr')
+        self.assertEqual(heard, ['hi', 'ta', 'fr', 'en'])
+
+    def test_a_language_key_on_the_definition_counts(self):
+        heard, _ = self._set({'name': 'Kutty', 'language': 'Malayalam'})
+        self.assertEqual(heard, ['ml', 'en'])
+
+    def test_a_native_name_counts(self):
+        heard, _ = self._set({'name': 'Kutty', 'personality': {'identity': 'தமிழ் பேசும் தோழி'}})
+        self.assertEqual(heard, ['ta', 'en'])
+
+    def test_a_word_that_is_only_a_language_code_is_not_a_language(self):
+        # 'hi', 'it', 'as', 'is', 'or', 'my', 'he' and 'id' are language codes,
+        # also before a hyphen (rv_langc N1).
+        heard, _ = self._set({'name': 'Kutty', 'goal': 'Say hi to it as it is, or my way.',
+                              'personality': {'identity': 'He gives a hi-five to my-friend; '
+                                                          'his id is safe.'}})
+        self.assertEqual(heard, ['en'])
+
+    def test_the_flows_are_the_tasks_not_the_agent(self):
+        heard, _ = self._set({'name': 'Kutty', 'flows': [{'sub_goal': 'Speak Tamil with the child'}]})
+        self.assertEqual(heard, ['en'])
+
+    def test_a_malformed_definition_keeps_the_saved_languages(self):
+        # rv_langc N3: load_agent_config returns any dict.
+        heard, _ = self._set({'goal': 5, 'personality': 'Tamil', 'personas': 'Tamil'},
+                             saved={'home_language': 'Hindi'})
+        self.assertEqual(heard, ['hi', 'en'])
+
+    def test_no_agent_reads_no_definition(self):
+        heard, asked = self._set(self.RUMI, prompt_id=None)
+        self.assertEqual(heard, ['en'])
+        self.assertEqual(asked, [])
 
 
 if __name__ == '__main__':

@@ -19,10 +19,13 @@ This module owns BOTH sides:
       the person in the agent > request > hart_language.json > env >
       node_identity > 'en'.  The file read is cached by mtime.
 
-  set_preferred_lang(lang, *, user_id=None, prompt_id=None, if_unset=False) -> bool
+  set_preferred_lang(lang, *, user_id=None, prompt_id=None, if_unset=False,
+                     from_client=False) -> bool
       With both ids: the person's store for that agent, and the device
       only when it has no language yet.  Without: the device, atomic
       tmp+os.replace+fsync; with ``if_unset`` only when it has none.
+      ``from_client`` (a client's saved language): only when it has none,
+      marked so speech is not heard in it.
       Idempotent (skips write if current value matches).
 
   on_lang_change(callback) -> None
@@ -95,7 +98,9 @@ def _adopt_legacy_file() -> None:
 
 # ── Read-side cache (mtime-invalidated) ─────────────────────────────
 
-_cache: dict = {'value': None, 'mtime': 0}
+# 'from_client': the file's value came from a client's turn (set_preferred_lang
+# from_client), read with the value; _global_lang(chosen=True) skips it.
+_cache: dict = {'value': None, 'mtime': 0, 'from_client': False}
 _cache_lock = threading.Lock()
 
 
@@ -122,6 +127,7 @@ def _load_from_file() -> Optional[str]:
         with _cache_lock:
             _cache['value'] = lang
             _cache['mtime'] = st.st_mtime_ns
+            _cache['from_client'] = data.get('from_client') is True
         return lang
     except Exception:
         return None
@@ -148,12 +154,22 @@ def _load_from_node_identity() -> Optional[str]:
     return None
 
 
-def _global_lang() -> Optional[str]:
+def _global_lang(*, chosen: bool = False) -> Optional[str]:
     """The device's language: hart_language.json, then HART_USER_LANGUAGE,
     then the onboarding answer, the order get_preferred_lang reads them in.
     None when none of the three holds one: only then is the device's
-    language unset (review of #348, F1)."""
-    return _load_from_file() or _load_from_env() or _load_from_node_identity()
+    language unset (review of #348, F1).
+
+    ``chosen``: only a language chosen on purpose.  A file value a client's
+    turn filled in (set_preferred_lang from_client) is skipped; the
+    environment and the onboarding answer still count (owner 2026-12-08
+    ~20:05 IST, "browser language isn't a speech pref"; stt_languages)."""
+    lang = _load_from_file()
+    if chosen and lang is not None:
+        with _cache_lock:
+            if _cache.get('value') == lang and _cache.get('from_client') is True:
+                lang = None
+    return lang or _load_from_env() or _load_from_node_identity()
 
 
 def _person_lang(user_id, prompt_id) -> Optional[str]:
@@ -250,6 +266,33 @@ def _agent_set_languages(store) -> List[str]:
     return codes
 
 
+def _agent_stated_languages(prompt_id) -> List[str]:
+    """The languages the agent's own definition states (owner 2026-12-08 ~20:05
+    IST, "an agent's stated language counts"; Rumi: "a warm, Tamil-speaking
+    companion"): a key that says language, read as saved answers are
+    (_agent_set_languages), then the language names in what it says it is: its
+    goal, its personality's identity and its personas' descriptions, not its
+    flows (its tasks).  The text is split on white space and each piece is
+    looked up as a name only: a code is an English word too ('hi', 'it', 'or',
+    'my'), also before a hyphen ('hi-five')."""
+    from core.cache_loaders import load_agent_config
+    config = load_agent_config(prompt_id) if prompt_id else None
+    if not isinstance(config, dict):
+        return []
+    personality, personas = config.get('personality'), config.get('personas')
+    texts = [config.get('goal'), personality.get('identity') if isinstance(personality, dict) else None]
+    texts += [p.get('description') for p in personas if isinstance(p, dict)] if isinstance(personas, list) else []
+    code_keys = {key.lower() for key in SUPPORTED_LANG_DICT} | {key.split('-', 1)[0].lower() for key in SUPPORTED_LANG_DICT}
+    names = {key: code for key, code in _language_names().items() if key not in code_keys}
+    codes = _agent_set_languages(config)
+    for piece in (p for text in texts if isinstance(text, str) for p in text.split()):
+        key = piece.strip('.,;:!?"\'()[]{}').lower()
+        code = names.get(key) or names.get(key.split('(', 1)[0]) or names.get(key.split('-', 1)[0])
+        if code and code not in codes:
+            codes.append(code)
+    return codes
+
+
 _language_names_cache: Optional[dict] = None
 
 
@@ -308,14 +351,18 @@ def stt_languages(user_id, prompt_id=None) -> List[str]:
     control over this (the agent set preferred language I already
     mentioned)"): the language its own ask saved, a mid-conversation change,
     and a language the person is learning all count, under whatever key the
-    agent named for it (_agent_set_languages).  The preferred language
-    (get_preferred_lang: hart_language.json, env, onboarding) is always in,
+    agent named for it (_agent_set_languages).  The device's language
+    (hart_language.json, env, onboarding) is always in when chosen on purpose,
     so a language being learned never pushes out the one the person already
     speaks, and the learned one is never narrowed away (owner, same hour:
     "the language narrower shd not penalise the new language the user is
     learning while biased towards the language he already speaks as well").
     A saved answer that names no language is skipped.  The agent's languages
-    first, 'en' last.  Never raises: a store that cannot be read leaves the
+    first, then the languages its own definition states
+    (_agent_stated_languages, owner 2026-12-08), then the device's language
+    when it was chosen on purpose (_global_lang(chosen=True): a language a
+    client's turn filled in is not a speech language, owner 2026-12-08),
+    'en' last.  Never raises: a store that cannot be read leaves the
     preferred language and English."""
     codes: List[str] = []
     if user_id and prompt_id:
@@ -326,7 +373,7 @@ def stt_languages(user_id, prompt_id=None) -> List[str]:
         except Exception:
             logger.warning("stt_languages: the languages the person's agent saved could "
                            "not be read; the preferred language applies", exc_info=True)
-    for code in language_codes(get_preferred_lang()):
+    for code in _agent_stated_languages(prompt_id) + language_codes(_global_lang(chosen=True)):
         if code not in codes:
             codes.append(code)
     return [code for code in codes if code != 'en'] + ['en']
@@ -380,7 +427,7 @@ def _save_person_lang(lang: str, user_id, prompt_id) -> bool:
 
 
 def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
-                       if_unset: bool = False) -> bool:
+                       if_unset: bool = False, from_client: bool = False) -> bool:
     """Persist a language choice at the scope the caller names, like a CSS
     cascade (owner 2026-12-06, #348: "set it globally when nothing was set
     earlier").
@@ -391,12 +438,21 @@ def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
       * Without them (the settings page, onboarding): `hart_language.json`;
         with ``if_unset`` (the language a client sends with a turn) only
         when the device has no language yet.
+      * ``from_client``: the value is the client's own saved language (the
+        desktop page's localStorage, sent with /chat and /api/ai/bootstrap),
+        not a choice made here.  It only fills a device with no language
+        (#348 F3), and the file records it ('from_client': true), so speech
+        is not heard in it (_global_lang(chosen=True); owner 2026-12-08
+        ~20:05 IST, "browser language isn't a speech pref").  Any other
+        device write leaves no mark.
 
     The device write is atomic and fires the `on_lang_change` listeners on
     a transition; a write to the person's store fires none.
 
-    Idempotent — if the current on-disk value equals `lang`, no write
-    occurs, no listeners fire, returns True.
+    Idempotent — if the current on-disk value equals `lang`, with the same
+    mark, no write occurs, no listeners fire, returns True.  A choice made
+    on purpose of the language a client filled in rewrites it unmarked,
+    firing nothing: the language did not change.
 
     Returns False on:
       * invalid `lang` (not in SUPPORTED_LANG_DICT)
@@ -412,19 +468,22 @@ def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
 
     scoped = bool(user_id and prompt_id)
     saved = _save_person_lang(lang, user_id, prompt_id) if scoped else True
-    if (scoped or if_unset) and _global_lang():
+    if (scoped or if_unset or from_client) and _global_lang():
         return saved  # the device keeps the language it has
 
     # Read current (skip if unchanged)
     current = _load_from_file()
-    if current == lang:
+    with _cache_lock:
+        current_from_client = current is not None and _cache.get('from_client') is True
+    if current == lang and current_from_client == from_client:
         return saved  # idempotent — no write, no listener fire
 
     tmp = _HART_LANG_PATH + '.tmp'
     try:
         os.makedirs(os.path.dirname(_HART_LANG_PATH), exist_ok=True)
         with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'language': lang}, f)
+            json.dump({'language': lang, 'from_client': True} if from_client
+                      else {'language': lang}, f)
             f.flush()
             try:
                 os.fsync(f.fileno())
@@ -444,12 +503,14 @@ def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
     # Invalidate cache so next get_preferred_lang sees the new value
     with _cache_lock:
         _cache['value'] = lang
+        _cache['from_client'] = from_client
         try:
             _cache['mtime'] = os.stat(_HART_LANG_PATH).st_mtime_ns
         except OSError:
             _cache['mtime'] = 0
 
-    _fire_listeners(current, lang)
+    if current != lang:
+        _fire_listeners(current, lang)
     return saved
 
 
