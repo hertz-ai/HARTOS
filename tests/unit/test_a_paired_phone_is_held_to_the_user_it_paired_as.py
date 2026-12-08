@@ -293,6 +293,15 @@ def test_the_card_shows_an_unknown_account_by_its_id_not_a_name():
     assert '"Giri"' in reason                     # the label, said as its claim
 
 
+def test_the_card_says_the_phone_gets_no_admin_tools():
+    """A yes lets the phone act as the account, never with platform powers
+    (_phone_refusal): the owner is told so before allowing (review of
+    #147, 11-20 section 5)."""
+    _, reason = _card(OWNER)
+    assert reason.endswith(auth.DEVICE_ASK_GRANTS)
+    assert 'without admin tools' in auth.DEVICE_ASK_GRANTS
+
+
 def test_the_card_for_a_phone_allowed_before_v60_asks_to_confirm_it():
     """rv_2c18: a phone allowed before this desktop kept its account is no
     new phone: its card says it was allowed before and the owner is asked

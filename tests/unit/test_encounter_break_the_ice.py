@@ -143,6 +143,19 @@ def test_gps_match_gets_a_draft(env):
     assert data['conversation_id'] is None  # nothing sent yet
 
 
+def test_a_draft_names_the_chat_but_not_the_other_persons_id(env):
+    """The draft route takes the other person from the draft itself (one
+    match lookup) and does not hand their user id to the app."""
+    mid = _gps_match(env)
+    _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
+                           'text': 'Hi there'})
+    d = _post(env, 'draft', {'match_id': mid, 'kind': 'proximity'})
+    data = d.get_json()['data']
+    conv_id, _ = _dm_messages(env)
+    assert data['conversation_id'] == conv_id
+    assert 'peer_user_id' not in data
+
+
 def test_pending_gps_match_has_no_icebreaker(env):
     # Until both reveal, the match names nobody.
     mid = _gps_match(env, status='revealed_a')

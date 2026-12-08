@@ -942,13 +942,9 @@ def icebreaker_draft():
         )
         return _err('draft_failed', 500)
     # Already broke the ice with this person: say where the chat is so
-    # the app opens it instead of drafting a second opener.
-    from .icebreaker_service import find_icebreaker_match
-    match = find_icebreaker_match(g.db, match_id, kind)
-    side = _icebreaker_side_for(match, uid) if match else None
-    peer_uid = None
-    if side is not None:
-        peer_uid = match.user_b_id if side == 'a' else match.user_a_id
+    # the app opens it instead of drafting a second opener.  The draft
+    # already found the other person; the app is not sent their id here.
+    peer_uid = out.pop('peer_user_id', None)
     out['conversation_id'] = (
         _icebreaker_dm(uid, peer_uid) if peer_uid else None)
     return _ok(out)

@@ -337,6 +337,9 @@ def draft_icebreaker(
         'length': len(primary),
         'shared_tag': shared,
         'source': source,
+        # The other person: the route names their chat from it without
+        # looking the match up a second time (review of #147).
+        'peer_user_id': peer_uid,
     }
 
 

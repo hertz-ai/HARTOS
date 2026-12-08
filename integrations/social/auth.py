@@ -392,6 +392,13 @@ def file_device_access_ask(db, owner_id: str, public_key: str, claims: dict) -> 
         reconfirm=reconfirm)
 
 
+# What a yes on any phone card grants (review of #147, 11-20 section 5): the
+# phone acts as that account on this computer, never with platform powers
+# (_phone_refusal, holds_admin).
+DEVICE_ASK_GRANTS = ("Once allowed, it uses this computer's agents and Social "
+                     "as that account, without admin tools.")
+
+
 def _device_ask_reason(db, owner_id: str, name: str, account: str,
                        switch_from=None, reconfirm=False) -> str:
     """What the owner's card says about a phone's ask: the name the phone
@@ -408,12 +415,13 @@ def _device_ask_reason(db, owner_id: str, name: str, account: str,
                 "It now says it is signed in as "
                 f"{_account_words(db, owner_id, account)} and asks to switch. "
                 "Allow only if this is your own phone: once allowed, "
-                f"{was} stops working on this phone.")
+                f"{was} stops working on this phone. {DEVICE_ASK_GRANTS}")
     if reconfirm:
         return (f"This phone{named} was allowed on this computer before. It "
                 "says it is signed in as "
                 f"{_account_words(db, owner_id, account)}; confirm it as that "
-                "account. Allow only if this is your own phone.")
+                "account. Allow only if this is your own phone. "
+                f"{DEVICE_ASK_GRANTS}")
     known = _account_words(db, owner_id, account, known_only=True)
     if known:
         claim = (f"This phone says it is signed in as {known}. "
@@ -421,7 +429,8 @@ def _device_ask_reason(db, owner_id: str, name: str, account: str,
     else:
         claim = (f"This phone says it is signed in as account {account}. "
                  "Allow it only if the phone is yours.")
-    return f"A phone{named} wants to use this computer's agents. {claim}"
+    return (f"A phone{named} wants to use this computer's agents. {claim} "
+            f"{DEVICE_ASK_GRANTS}")
 
 
 def _account_words(db, owner_id: str, account: str, known_only=False):
@@ -714,7 +723,8 @@ def _owner_from_device(db, token: str):
     form); ``(None, None)`` otherwise.  The checks are the API gate's own
     (check_device_token, device_verdict_refusal, device_user_naming_refusal).
     """
-    owner = (os.environ.get('HEVOLVE_OWNER_USER_ID') or '').strip()
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
     if not token or not owner or not _device_may_act_as_owner():
         return None, None
     try:
