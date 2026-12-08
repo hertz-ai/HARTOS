@@ -1205,15 +1205,6 @@ def agents_for_phone(prompts, device_public_key) -> list:
             if _prompt_id_up_to(p.get('prompt_id'), _PHONE_LONG_ID_MAX) is not None]
 
 
-def _central_copy_unrecorded(prompt_id) -> bool:
-    """A desktop agent (an id past central's INT) whose central row was not
-    kept by its last push: pushes before #346 kept none.  Sent once more by
-    resend_unsettled_agents, which records it."""
-    from core.recipe_sync import recorded_central_ids
-    return (central_prompt_id(prompt_id) is None
-            and str(prompt_id) not in recorded_central_ids())
-
-
 def _central_row_of(prompt_id, account, login):
     """``prompt_id`` as an int when central's prompt list already holds it
     as ``account``'s row (core.recipe_sync.central_prompt_row), else None.
@@ -1354,8 +1345,7 @@ def resend_unsettled_agents(prompts_dir, user_id):
         if not flows or not all(recipe_exists(prompt_id, flow, prompts_dir)
                                 for flow in range(len(flows))):
             continue
-        if (settled_since_last_push(prompts_dir, prompt_id)
-                and not _central_copy_unrecorded(prompt_id)):
+        if settled_since_last_push(prompts_dir, prompt_id):
             continue
         try:
             stored = sync_agent_to_parent(prompts_dir, prompt_id, record,
