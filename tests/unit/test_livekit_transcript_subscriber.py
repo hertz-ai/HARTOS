@@ -212,7 +212,8 @@ class CrossProducerInvariantTest(unittest.TestCase):
 # (owner 2026-07-15: no exception is gulped silently).  A call hands the
 # world model one frame a second, so a failure is logged at the camera's
 # pace (core.failure_log_pace): the first with its traceback, then a count.
-# A frame that meets the call's end is not a failure.
+# A frame that meets the call's end is not a failure: one DEBUG line,
+# and no paced entry.
 
 class _Bridge:
     """The world-model bridge, for a peer who said yes to sharing."""
@@ -252,7 +253,10 @@ def peer_video(monkeypatch, caplog):
         call_id='call-LK-9', livekit_url='wss://x', token='t')
     return SimpleNamespace(sub=sub, pace=pace, warnings=lambda: [
         r for r in caplog.records
-        if r.name == mod.logger.name and r.levelno >= logging.WARNING])
+        if r.name == mod.logger.name and r.levelno >= logging.WARNING],
+        debugs=lambda: [
+            r for r in caplog.records
+            if r.name == mod.logger.name and r.levelno == logging.DEBUG])
 
 
 def test_a_frame_hand_off_that_keeps_failing_is_logged_once_then_counted(peer_video):
@@ -277,7 +281,7 @@ def test_a_frame_hand_off_that_keeps_failing_is_logged_once_then_counted(peer_vi
     assert "can't start new thread" in logged[1].getMessage()
 
 
-def test_at_the_calls_end_a_frame_is_dropped_silently_and_the_call_forgotten(peer_video):
+def test_at_the_calls_end_a_frame_is_logged_at_debug_and_the_call_forgotten(peer_video):
     import core.failure_log_pace as pace
     sub = peer_video.sub
     sub._video_executor = _Executor(RuntimeError("can't start new thread"))
@@ -288,6 +292,9 @@ def test_at_the_calls_end_a_frame_is_dropped_silently_and_the_call_forgotten(pee
 
     assert len(peer_video.warnings()) == 1, [r.getMessage() for r in peer_video.warnings()]
     assert pace._failing == {}, "an ended call's failure is kept for the process's life"
+    ended = [r.getMessage() for r in peer_video.debugs()
+             if 'cannot schedule new futures after shutdown' in r.getMessage()]
+    assert len(ended) == 1 and 'call-LK-9' in ended[0], ended
 
 
 if __name__ == '__main__':

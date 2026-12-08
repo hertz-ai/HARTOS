@@ -851,8 +851,8 @@ def user_refusal(user):
 
     The ONE "may this person act here" rule.  Every door that admits a
     person by their account, or mints them a token for one, asks it: the
-    Bearer doors through _get_user_from_token (JWT, api_token and the Kong
-    fallback), user_id_for_token, the steering caller (dashboard_service
+    Bearer doors through _get_user_from_token (JWT, api_token, the Hevolve
+    login and the Kong fallback), user_id_for_token, the steering caller (dashboard_service
     .steering_caller), the phone's device-link door
     (phone_call._person_refusal), central's gate for a phone's Hevolve
     login (security.middleware._admit_hevolve_login), and the five
@@ -902,11 +902,17 @@ def _get_user_from_token(token: str):
     secret), so we fall through to the API token lookup. Cross-node hive
     verification should use verify_hive_jwt() explicitly in the endpoint.
 
-    Sets Flask g.token_scope to 'local', 'hive', or 'api_token' for callers.
-    Also sets g.token_tenant_id to the JWT 'tid' claim (None for legacy
-    tokens or API-token auth — flat/regional pass-through).
+    Sets Flask g.token_scope to 'local', 'hive', 'api_token', 'hevolve' (a
+    Hevolve login Kong vouched for) or 'kong' (the gateway's headers) for
+    callers.  Also sets g.token_tenant_id to the JWT 'tid' claim (None for
+    legacy tokens or API-token auth — flat/regional pass-through).  When Kong
+    could not be asked about a Hevolve login, the KongBusy is left on
+    g.token_busy (require_auth answers it with login_check_busy).
     """
     from .models import get_db, User
+
+    if has_app_context():
+        g.pop('token_busy', None)
 
     # Try JWT first (works for local tokens and hive tokens issued by THIS node)
     payload = decode_jwt(token)
@@ -945,6 +951,29 @@ def _get_user_from_token(token: str):
         except RuntimeError:
             pass
         return user, db
+    refusal = 'api_token_user_banned' if user else 'unknown_token'
+
+    # ── The central account's own login (2026-12-07) ──────────────────
+    # An opaque bearer that no JWT and no stored api_token matched may be
+    # the OAuth2 token a Hevolve login (phone code or Google; the hevolve.ai
+    # site and the apps) returned.  Kong is asked whose it is through
+    # user_for_hevolve_token, the ONE rule central's /chat gate
+    # (security.middleware._admit_hevolve_login) and link-hevolve already
+    # ask, so whoever /chat admits is admitted at every Bearer door.
+    # Measured 2026-12-07 on central's nginx log: every hevolve.ai sign-in
+    # followed by an /api/social call got 401 here, and the site signs the
+    # person out on any 401.  A node without KONG_ADMIN_URL (a desktop)
+    # proves nothing and asks nobody (kong_identity._admin_url).
+    if token and user is None:
+        login_user, refusal = _hevolve_login_user(db, token, refusal)
+        if login_user is not None:
+            try:
+                g.token_scope = 'hevolve'
+                g.token_node_id = ''
+                g.token_tenant_id = None
+            except RuntimeError:
+                pass
+            return login_user, db
 
     # ── Kong gateway fallback (2026-06-20) ────────────────────────────
     # If both JWT decode + api_token lookup failed AND the request was
@@ -1002,8 +1031,58 @@ def _get_user_from_token(token: str):
             # Kong fallback must never raise — auth still 401s the same way.
             logger.warning(f"Kong fallback auth failed: {e}")
     if token:
-        _note_refusal('api_token_user_banned' if user else 'unknown_token')
+        _note_refusal(refusal)
     return None, db
+
+
+def _hevolve_login_user(db, token, refusal):
+    """``(account, refusal)`` for a Hevolve login ``token``: the account Kong
+    proves (user_for_hevolve_token) when the ONE rule lets it act, else None
+    with why it is refused (``refusal`` when Kong proves nobody).
+
+    When Kong was not asked (kong_identity.KongBusy) nothing is known about
+    the token, so it is not refused: the KongBusy is left on g.token_busy
+    for require_auth's answer, and the reason is 'login_check_busy'.  A first
+    login's account is made by user_for_hevolve_token; the site sends its
+    social calls together on load, so a request that loses the race to make
+    it (IntegrityError) rolls back and reads back the account the winner
+    made, once.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from .kong_identity import KongBusy
+    try:
+        try:
+            user, _created = user_for_hevolve_token(db, token)
+        except IntegrityError:
+            db.rollback()
+            user, _created = user_for_hevolve_token(db, token)
+    except KongBusy as busy:
+        if has_app_context():
+            g.token_busy = busy
+        return None, 'login_check_busy'
+    if user is None:
+        return None, refusal
+    why = user_refusal(user)
+    if why is not None:
+        return None, 'hevolve_login_' + why
+    return user, refusal
+
+
+def login_check_busy(busy):
+    """The ONE answer when Kong was not asked about a Hevolve login
+    (kong_identity.KongBusy): 503 with Retry-After, never a 401, because
+    nothing is known about the token and a 401 signs the person out (the
+    hevolve.ai site deletes its sign-in on any 401).  KongBusy's sentence is
+    ``error`` (installed apps show ``error`` as it is) and ``message`` (the
+    phone's custom-bot chat shows ``message``); its code is ``code``.  Every
+    door answers busy with this: require_auth, central's API gate
+    (security.middleware._admit_hevolve_login) and link-hevolve.  Returns the
+    (response, status) pair the gate's callers unpack (A2A, review rv_4e62).
+    """
+    resp = jsonify({'success': False, 'error': busy.message,
+                    'message': busy.message, 'code': busy.code})
+    resp.headers['Retry-After'] = str(busy.retry_after)
+    return resp, 503
 
 
 def user_id_for_token(token):
@@ -1060,7 +1139,7 @@ def user_for_hevolve_token(db, token, email=None, name='', phone_number=''):
     (security.middleware), so the two can never disagree about who a token
     is.  Whether the account may act is the caller's question (user_refusal).
     kong_identity.KongBusy passes through: Kong was not asked, so nothing
-    is proven or refused, and each caller answers it in its own shape.
+    is proven or refused, and each caller answers it with login_check_busy.
 
     An account whose email was never proven (email_never_proven) is never
     the answer: binding the login Kong proves for that email to it would
@@ -1182,6 +1261,10 @@ def require_auth(f):
         if user is None:
             if db:
                 db.close()
+            busy = g.get('token_busy')
+            if busy is not None:
+                # Kong was not asked: no refusal of the token, so no 401.
+                return login_check_busy(busy)
             log_refused_credential(token)
             return _sign_in_required('Invalid or expired token')
 

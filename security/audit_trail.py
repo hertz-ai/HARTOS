@@ -45,10 +45,12 @@ deleted to make room.
 
 Tamper evidence: every line carries ``prev`` and ``hash``; ``verify()``
 recomputes them, so an edited, removed or reordered line breaks the chain.
-Each closed day is listed in ``manifest.jsonl`` with its line count and last
-hash, so a whole file deleted inside the retention period is caught too.  A
-row the disk refuses is kept and written once there is room, on a line of its
-own.
+Each day file is listed in ``manifest.jsonl`` once it holds a whole line, and
+again with its line count and last hash when it is closed, so a whole file
+deleted inside the retention period is caught too, even when its process
+never closed it (Nunba quits by os._exit, which skips atexit; a kill or a
+crash does the same).  A row the disk refuses is kept and written once there
+is room, on a line of its own.
 
 Roles: a person's role (account kind, tier, admin) and an agent's role (its
 persona or step) are separate fields and never stand in for each other
@@ -417,6 +419,8 @@ class AuditTrail:
         self._pending = (0, 0)
         # Manifest rows the disk has not taken yet (_manifest).
         self._manifest_pending: List[dict] = []
+        # Whether the open segment has its 'opened' row yet (_write_batch_locked).
+        self._listed = False
         self._contexts: Dict[str, dict] = {}
         self._ctx_lock = threading.Lock()
         self._roles: Dict[str, Tuple[float, Optional[dict]]] = {}
@@ -553,7 +557,14 @@ class AuditTrail:
                 if self._file is not None:
                     self._file.flush()
                     self._mark_flushed()
-                    if self._manifest_pending:
+                    if not self._listed and self._flushed_lines:
+                        # Listed once it holds a whole line, not only at
+                        # close(): a process that ends by os._exit, a kill or
+                        # a crash never closes its file (#341).  _manifest
+                        # writes any row still pending with it.
+                        self._listed = True
+                        self._manifest(self._file_name, 'opened')
+                    elif self._manifest_pending:
                         self._write_manifest()
                     now = self._clock()
                     if now - self._last_fsync >= 1.0:
@@ -686,7 +697,8 @@ class AuditTrail:
                 logger.warning('audit_trail: the empty segment %s could not be removed; '
                                'it is listed instead', self._file_name, exc_info=True)
         if listed:
-            self._manifest(self._file_name, self._flushed_lines, self._flushed_prev)
+            self._manifest(self._file_name, 'closed', lines=self._flushed_lines,
+                           last=self._flushed_prev)
         self._file_name = None
         self._file_day = None
 
@@ -786,6 +798,7 @@ class AuditTrail:
 
     def _open(self, day: str) -> None:
         self._close()
+        self._listed = False
         os.makedirs(self.root, exist_ok=True)
         # A record that arrives after close() (daemon threads still running
         # at exit) reopens today's file.  Its chain starts at genesis, so it
@@ -827,7 +840,7 @@ class AuditTrail:
                          exc_info=True)
         self._file.close()
         self._file = None
-        self._manifest(self._file_name, self._lines, self._prev)
+        self._manifest(self._file_name, 'closed', lines=self._lines, last=self._prev)
 
     def close(self) -> None:
         """Write what is queued and close today's file (process exit)."""
@@ -840,17 +853,20 @@ class AuditTrail:
 
     # ── storage ───────────────────────────────────────────────────
 
-    def _manifest(self, name: str, lines: int, last: str) -> None:
-        """List a closed segment in manifest.jsonl.
+    def _manifest(self, name: str, event: str, **counts) -> None:
+        """List a segment in manifest.jsonl: an 'opened' row once it holds a
+        whole line (_write_batch_locked), and a 'closed' row with its line
+        count and last hash when it is closed (_close, _abandon_file).
+        verify() reads only the name, so either row lists it.
 
-        A segment is closed exactly when a full disk abandons it, so the disk
-        may refuse its row or cut it short.  The row is kept and written with
-        the next row, or after the next batch that reaches the disk, never
-        dropped; and a row cut short is ended before the next one starts, so
-        it cannot swallow the row after it (rv_d9ed, finding 2: the torn row
-        and the next merged, and verify() missed a deleted segment)."""
-        self._manifest_pending.append({'segment': name, 'lines': lines, 'last': last,
-                                       'closed': _iso(self._clock())})
+        A full disk can close a segment, so the disk may refuse its row or cut
+        it short.  The row is kept and written with the next row, or after the
+        next batch that reaches the disk, never dropped; and a row cut short
+        is ended before the next one starts, so it cannot swallow the row
+        after it (rv_d9ed, finding 2: the torn row and the next merged, and
+        verify() missed a deleted segment)."""
+        self._manifest_pending.append({'segment': name, **counts,
+                                       event: _iso(self._clock())})
         self._write_manifest()
 
     def _write_manifest(self) -> None:
@@ -871,8 +887,8 @@ class AuditTrail:
             with open(path, 'a', encoding='utf-8') as f:
                 f.write(text)
         except OSError:
-            logger.warning('audit_trail: the manifest could not list %d closed '
-                           'segment(s); kept for the next write',
+            logger.warning('audit_trail: the manifest could not take %d row(s); '
+                           'kept for the next write',
                            len(self._manifest_pending), exc_info=True)
             return
         self._manifest_pending.clear()
@@ -1005,8 +1021,9 @@ class AuditTrail:
         """Recompute every line's hash and check the manifest.
 
         {'ok': bool, 'segments': [{segment, lines, ok, reason}], 'missing': [...]},
+        each missing segment named once (a closed segment has two rows),
         plus 'manifest_unreadable': <error type name> when the manifest exists
-        but cannot be read: no closed day was checked for being missing, so
+        but cannot be read: no listed day was checked for being missing, so
         'ok' is False."""
         if self._thread is None:
             self.drain()
@@ -1036,7 +1053,7 @@ class AuditTrail:
                     except ValueError:
                         continue
                     seg = row.get('segment') or ''
-                    if seg[:10] >= cutoff and seg not in present:
+                    if seg[:10] >= cutoff and seg not in present and seg not in missing:
                         missing.append(seg)
         except FileNotFoundError:
             # A fresh trail has none yet; a deleted one looks the same here.

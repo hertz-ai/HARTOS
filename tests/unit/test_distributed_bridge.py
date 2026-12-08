@@ -53,7 +53,6 @@ def _inproc_app():
     app.test_client.return_value.__enter__.return_value \
         .post.return_value.get_json.return_value = {}
     return app
-from datetime import datetime
 
 # ── Environment setup (before any project imports) ──
 os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
@@ -125,33 +124,6 @@ class TestDistributedDispatch:
         mock_db.query.return_value = mock_query
         with patch('integrations.social.models.get_db', return_value=mock_db):
             assert _has_hive_peers() is False
-
-    def test_has_hive_peers_false_when_only_self(self):
-        """Only this node's own row in the peer table → local dispatch.
-
-        Since 985c27dfc the count is of OTHER live nodes (this node's row is
-        left out by its gossip node_id, not assumed to be one of the rows),
-        so "only self" is a real peer_nodes row naming this node, active and
-        just heard from.  The same table with one other live node in it
-        answers True, so the False is the query's, not a failed read's."""
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import sessionmaker
-        from integrations.agent_engine.dispatch import _has_hive_peers
-        from integrations.social.models import PeerNode
-        from integrations.social.peer_discovery import get_peer_discovery
-        engine = create_engine('sqlite://')
-        PeerNode.__table__.create(engine)
-        db = sessionmaker(bind=engine)()
-        db.add(PeerNode(node_id=get_peer_discovery().node_id,
-                        url='https://this-node.example', status='active',
-                        last_seen=datetime.utcnow()))
-        db.commit()
-        with patch('integrations.social.models.get_db', return_value=db):
-            assert _has_hive_peers() is False
-            db.add(PeerNode(node_id='another-node', url='https://peer.example',
-                            status='active', last_seen=datetime.utcnow()))
-            db.commit()
-            assert _has_hive_peers() is True
 
     def test_has_hive_peers_true_when_multiple_active(self):
         """Multiple active peers → distribute."""

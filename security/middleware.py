@@ -504,7 +504,7 @@ def _apply_api_auth(app: Flask, register: bool = True):
         token = auth_header[7:].strip()
         try:
             from integrations.social.auth import (
-                user_for_hevolve_token, user_refusal)
+                login_check_busy, user_for_hevolve_token, user_refusal)
             from integrations.social.kong_identity import KongBusy
             from integrations.social.models import db_session
         except Exception:
@@ -520,17 +520,13 @@ def _apply_api_auth(app: Flask, register: bool = True):
                            'scope': 'hevolve'}
         except KongBusy as busy:
             # Kong was not asked: nothing is known about the token, so
-            # this is no refusal of it.  `error` is the sentence an app
-            # shows as it is; the machine code is its own field.  The
-            # sentence is also `message`: the phone's custom-bot chat
-            # (CustomBotChatScreen.js) shows `message` from the body, and
-            # showed "OK" without it (review rv_5local of 224e10f3f).  The
-            # (response, status) pair every refusal here is: A2A's
-            # admission unpacks it as two (review rv_4e62).
-            resp = jsonify({'error': busy.message, 'message': busy.message,
-                            'code': busy.code})
-            resp.headers['Retry-After'] = str(busy.retry_after)
-            return resp, 503
+            # this is no refusal of it.  The one busy answer every door
+            # gives (auth.login_check_busy): the sentence as `error` and
+            # `message` (the phone's custom-bot chat shows `message`,
+            # review rv_5local of 224e10f3f), the code as `code`, and the
+            # (response, status) pair A2A's admission unpacks (review
+            # rv_4e62).
+            return login_check_busy(busy)
         except Exception:
             logger.warning("Hevolve login check failed; refusing", exc_info=True)
             return refused
