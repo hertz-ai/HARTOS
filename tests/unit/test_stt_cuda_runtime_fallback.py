@@ -194,6 +194,31 @@ def test_the_dropped_cuda_model_gives_back_its_booking(orch):
     ]
 
 
+def test_the_stt_worker_leaves_the_booking_to_the_parent(monkeypatch):
+    # Live 12-07 (rv_stt): the STT worker built a whole ModelOrchestrator on
+    # its first load, about 10.4 s of the cold first word, only to book the
+    # model in its own memory, which nothing reads: the parent booked it when
+    # it spawned the worker.  Its exit unbooked through that same orchestrator;
+    # with the load's build gone, an exit would build one, so the drop skips too.
+    # gpu_worker calls _load once, inside the worker only, before the first
+    # request; after that neither a load nor a drop asks for the orchestrator.
+    # The in-process booking stays with the test above, which never calls
+    # _load.
+    built = []
+    monkeypatch.setattr(
+        'integrations.service_tools.model_orchestrator.get_orchestrator',
+        lambda: built.append('orchestrator') or _Orch())
+    monkeypatch.setattr(wt, '_in_stt_worker', False, raising=False)
+    wt._load()
+    eng = _Engine()
+    with _modules(eng):
+        out = wt._faster_whisper_transcribe('a.wav', None, model_size='medium')
+    wt._drop_faster_whisper_model()
+    assert json.loads(out)['text'] == 'hello from cuda'
+    assert eng.loads() == [('medium', 'cuda')]
+    assert built == []
+
+
 def test_a_failure_on_the_cpu_rung_too_is_recorded_and_returns_none(orch):
     eng = _Engine(cuda_decode_fails=1, cpu_decode_fails=1)
     with _modules(eng):

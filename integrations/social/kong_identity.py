@@ -23,7 +23,9 @@ caller says "try again", never "not proven".
 
 Kong is asked as little as the answer allows.  Central's API gate asks this
 for every Bearer its own JWT check refuses (security.middleware
-_admit_hevolve_login), and a phone's turn passes that gate twice, the
+_admit_hevolve_login), every Bearer door asks it for an opaque bearer that
+no HARTOS JWT or stored api_token matched (auth._get_user_from_token, so a
+web page's burst of calls asks once per token), and a phone's turn passes that gate twice, the
 phone's path and then /chat in the same process: measured by review rv_e97b
 of f5e4358e2 and 0e8a7ef5a, a login cost 3 Kong Admin calls per request and
 6 per phone turn, 5 junk Bearers cost 5 lookups, and nothing paced them.  So:
