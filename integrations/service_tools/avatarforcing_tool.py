@@ -27,6 +27,7 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
+from threading import Timer
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -600,6 +601,52 @@ def _begin_load() -> Future:
     return future
 
 
+#: The keep's quiet period (#181): its one timer and that timer's number.  _keep_lock only guards
+#: these and the flag write, never the module's _lock.
+_keep_lock = threading.Lock()
+_keep_period = {'timer': None, 'n': 0}
+
+
+def _keep_face(on: bool, why: str = '', period=None) -> None:
+    """Keep the face loaded through idle time while a video agent is in use (#181; owner 12-08: "a
+    video agent usage shd pin the model"), or end that keep (``why`` is logged): the lifecycle's own
+    runtime keep, set_pressure_evict_only.  The idle sweep never takes a kept face; VRAM pressure
+    still may, so speech can have the room on a small card.  Not saved: a restart ends it.  Staged
+    when the face is not tracked yet, and taken by its record when it starts.  Never raises.
+
+    Each keep (a video turn, the face's start, an agent's open) restarts the quiet period; once
+    the person has been silent that long the keep ends, as an open of an agent with no face ends it
+    (owner's #181 direction: "after a quiet period using an existing idle constant").  The period is
+    voiceprint.IDLE_S, the silence after which a person starts a fresh set of voices; it is longer
+    than the face's own idle timeout, so the keep outlasts it.  ``period``: the timer's own number;
+    a timer a later keep replaced ends nothing."""
+    with _keep_lock:
+        if period is not None and period != _keep_period['n']:
+            return
+        if _keep_period['timer'] is not None:
+            _keep_period['timer'].cancel()
+        _keep_period['n'] += 1
+        _keep_period['timer'] = None
+        try:  # the keep first: a quiet period that cannot start never leaves it unset
+            from .model_lifecycle import get_model_lifecycle_manager
+            get_model_lifecycle_manager().set_pressure_evict_only(TOOL, on)
+        except Exception as e:
+            logger.warning(f"{TOOL}: the face's keep was not {'set' if on else 'ended'}: {e}")
+            return
+        if on:
+            try:
+                from integrations.audio.voiceprint import IDLE_S
+                timer = Timer(IDLE_S, _keep_face, args=(False,), kwargs={
+                    'why': f"no use for {IDLE_S:.0f} s", 'period': _keep_period['n']})
+                timer.daemon = True
+                timer.start()
+                _keep_period['timer'] = timer
+            except Exception as e:
+                logger.warning(f"{TOOL}: the face is kept with no quiet period to end it: {e}")
+    if why:
+        logger.info(f"{TOOL}: the face is no longer kept: {why}")
+
+
 def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
     """Set the model up in the background for the video turns after this one (_begin_load: the
     orchestrator's load, which makes room on a short GPU), and not again within SETUP_RETRY_S of
@@ -638,6 +685,7 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
             # /health says ready (_warm_when_ready); a server that dies first is a failed setup.
             port = rtm.get_tool_port(TOOL)
             logger.info(f"{TOOL}: started on port {port}; loading its model")
+            _keep_face(True)  # #181: started for a video agent in use
             threading.Thread(target=_warm_when_ready, args=(rtm, port, avatar_id),
                              name='avatar-warm', daemon=True).start()
 
@@ -646,6 +694,81 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
     with _lock:
         _setup['future'] = future
     future.add_done_callback(_done)
+
+
+#: agent_face's answer for an agent this node holds no record of: not known, so never "no face".
+_NO_RECORD = object()
+
+
+def agent_opened(prompt_id) -> None:
+    """The desktop page opened agent ``prompt_id`` (#195; owner 12-08: "when the video agent is
+    loaded it shd be auto loaded isn;t").  An agent whose record names a face keeps the face
+    (_keep_face) and counts as a use; running, the face warms that avatar
+    (avatarforcing_idle.warm_session); not running, it is set up (_start_setup, whose ready step
+    warms the avatar), behind the start gate a video turn passes (_start_refused).  An agent with
+    no face of its own ends the keep; one this node holds no record of changes nothing.  Returns at
+    once: the work runs on its own thread, so the caller never waits for it.
+
+    The caller is the desktop page's history load (Nunba GET /conversation, from
+    serverChatHistory.restoreServerHistory).  The Android app never makes that request, so an
+    agent opened on a phone sends no open (its video turns still keep the face).  The page reopens
+    the last agent at startup, so a face agent left open loads the face at every app start."""
+    def _open():
+        try:
+            from core.platform_paths import get_recipe_prompts_dir
+            from core.prompt_files import agent_face
+            avatar = agent_face(get_recipe_prompts_dir(), prompt_id, no_record=_NO_RECORD)
+            if avatar is _NO_RECORD:
+                logger.debug(f"{TOOL}: agent {prompt_id} opened: no record of it here; the face "
+                             f"is left as it is")
+                return
+            if avatar is None:
+                _keep_face(False, f"agent {prompt_id} opened, which has no face")
+                return
+            from .runtime_manager import runtime_tool_manager as rtm
+            if not rtm.tool_enabled(TOOL):
+                return
+            port = rtm.get_tool_port(TOOL)
+            why, _ = _start_refused(rtm, port, f"agent {prompt_id} opened")
+            if why:
+                logger.info(f"{TOOL}: agent {prompt_id} opened: the face cannot start: {why}")
+                return
+            if port:
+                _keep_face(True)
+                from .model_lifecycle import get_model_lifecycle_manager
+                get_model_lifecycle_manager().notify_access(TOOL, proves_health=False)
+                from .avatarforcing_idle import warm_session
+                warm_session(avatar, port)
+                return
+            if not _portrait(avatar):
+                logger.info(f"{TOOL}: agent {prompt_id} opened: avatar {avatar} has no portrait here")
+                return
+            _keep_face(True)
+            _start_setup(rtm, f"(agent {prompt_id} opened)", avatar)
+        except Exception:
+            logger.exception(f"{TOOL}: agent {prompt_id} opened: the face was not set up")
+    threading.Thread(target=_open, name='avatar-agent-opened', daemon=True).start()
+
+
+def _start_refused(rtm, port, label: str) -> tuple:
+    """(why, holder): why the face cannot be started now for a video agent, and the model it gives
+    the GPU up to, or (None, None) when it runs (``port``) or may be started.  The one start gate
+    of a video turn (live_session) and an agent's open (agent_opened; review rv_a37 N1).
+
+    With room the face runs beside a model it gives the GPU up to; short of room it never takes it
+    from one (the catalog row's gpu_yields_to, the orchestrator's rule; owner 2026-11-29), and on a
+    node with no CUDA GPU it can never run: nothing to set up and no portrait lookup.  Any other GPU
+    short of room goes on to the setup, whose orchestrator load makes room (F-D3-1); that is logged
+    with the figures the swap is asked to fix, under ``label``."""
+    if port or _can_run_here(rtm):
+        return None, None
+    holder = _gpu_given_up_to()
+    if holder or not _has_cuda(rtm):
+        return (f"{holder} is loaded and there is no room for the face beside it" if holder
+                else f"not running, and it cannot run here ({_room_report(rtm)})"), holder
+    logger.info(f"{TOOL}: {label}: short of room now ({_room_report(rtm)}); "
+                f"the setup's orchestrator load makes room")
+    return None, None
 
 
 def _not_a_video_turn(media_mode, audio_path, avatar_id) -> Optional[str]:
@@ -682,22 +805,12 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
         _say(request_id, f"the {TOOL} row is switched off on this node")
         return None
     port = rtm.get_tool_port(TOOL)
-    if not port and not _can_run_here(rtm):
-        # With room the face runs beside a model it gives the GPU up to; short of room it never
-        # takes it from one (the catalog row's gpu_yields_to, the orchestrator's rule; owner
-        # 2026-11-29), and on a node with no CUDA GPU it can never run: nothing to set up and no
-        # portrait lookup.  Any other GPU short of room goes on to the setup, whose orchestrator
-        # load makes room (F-D3-1).
-        holder = _gpu_given_up_to()
-        if holder or not _has_cuda(rtm):
-            _say(request_id, f"{holder} is loaded and there is no room for the face beside it"
-                 if holder else f"not running, and it cannot run here ({_room_report(rtm)})")
-            if holder:
-                _tell_face_off(holder, user_id)
-            return None
-        # the figures the swap is asked to fix, beside the turn's own reason line
-        logger.info(f"{TOOL}: request {request_id}: short of room now ({_room_report(rtm)}); "
-                    f"the setup's orchestrator load makes room")
+    why, holder = _start_refused(rtm, port, f"request {request_id}")
+    if why:
+        _say(request_id, why)
+        if holder:
+            _tell_face_off(holder, user_id)
+        return None
     face = _portrait(avatar_id)
     if not face:
         _say(request_id, f"avatar {avatar_id} has no portrait here")
@@ -740,6 +853,7 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
         get_model_lifecycle_manager().notify_access(TOOL)
     except Exception as e:
         logger.debug(f"{TOOL}: lifecycle access not marked: {e}")
+    _keep_face(True)  # #181: each video turn keeps the face through idle time
     frames, fps = int(s.get('frames') or 0), int(s.get('fps') or 25)
     # A reply still being spoken: the hold watches its view until it closes.  A whole reply's
     # session is started and answered exactly as before.

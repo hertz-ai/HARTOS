@@ -205,16 +205,20 @@ def _agent_record(prompts_dir, prompt_id):
     return record
 
 
-def agent_face(prompts_dir, prompt_id):
+def agent_face(prompts_dir, prompt_id, no_record=None):
     """The avatar agent ``prompt_id``'s record on this node names as its face (teacher_avatar_id,
     stamped from its creation turn by hart_intelligence_entry._stamp_agent_face), or None: no such
     record, one that names no face, or one that cannot be read.  The one read wherever a turn to an
     agent should speak as the agent's own face rather than the avatar its client names
     (core.phone_chat.custom_gpt_turn).  The record is read by _agent_record, which says why there is
-    none: a missing record at debug, one that cannot be read as a paced warning."""
+    none: a missing record at debug, one that cannot be read as a paced warning.
+
+    ``no_record``: returned instead of None when there is no record to read (none here, or one
+    that cannot be read), for a caller that must not take "not known" as "no face" (#195:
+    opening an agent this node holds no record of never ends the face's keep)."""
     record = _agent_record(prompts_dir, prompt_id)
     if not isinstance(record, dict):
-        return None
+        return no_record
     from core.teacher_avatar import avatar_id_from
     return avatar_id_from(record.get('teacher_avatar_id'))
 
