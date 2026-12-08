@@ -301,3 +301,20 @@ def test_on_windows_the_deferred_memory_step_sets_no_cap(monkeypatch):
     monkeypatch.setattr(rg, 'get_enforcer', lambda: enforcer)
     assert rg.ResourceGovernor().apply_memory_limit() is False
 
+
+def test_source_guard_one_job_struct_and_one_kernel32():
+    """The governor's job and JobHandle share child_lifecycle's
+    EXTENDED_LIMIT_INFORMATION and prototyped kernel32: a second copy of
+    either drifted from the first once already (review of #141, 8 Dec)."""
+    from core import resource_governor as rg
+    assert rg.JobExtendedLimitInformation is child_lifecycle.JobExtendedLimitInformation
+    assert rg.job_kernel32 is child_lifecycle.job_kernel32
+    for mod in (rg, child_lifecycle):
+        src = Path(mod.__file__).read_text(encoding='utf-8')
+        structs = [n.name for n in ast.walk(ast.parse(src))
+                   if isinstance(n, ast.ClassDef)
+                   and any(getattr(b, 'attr', getattr(b, 'id', '')) == 'Structure'
+                           for b in n.bases)
+                   and 'JobMemoryLimit' in ast.get_source_segment(src, n)]
+        expected = ['JobExtendedLimitInformation'] if mod is child_lifecycle else []
+        assert structs == expected, (mod.__name__, structs)

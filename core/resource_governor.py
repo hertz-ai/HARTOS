@@ -213,9 +213,10 @@ def _find_llm_pids() -> set:
 # with nothing telling the person why: on a 12 GB laptop the SLEEP cap is
 # 1.0 GB, below Nunba alone.  Review of HARTOS #141, 20 Nov, measured.
 
-# The Job Object constants JobHandle also uses live in core.child_lifecycle
-# (one home; child_lifecycle imports this module only inside a function, so
-# there is no import cycle).  Only the governor's own flags are defined here.
+# The Job Object constants, the EXTENDED_LIMIT_INFORMATION struct and the
+# prototyped kernel32 JobHandle also uses live in core.child_lifecycle (one
+# home; child_lifecycle imports this module only inside a function, so there
+# is no import cycle).  Only the governor's own flag is defined here.
 from core.child_lifecycle import (
     JOB_OBJECT_LIMIT_BREAKAWAY_OK as _JOB_OBJECT_LIMIT_BREAKAWAY_OK,
 )
@@ -225,64 +226,9 @@ from core.child_lifecycle import (
 from core.child_lifecycle import (
     JOBOBJECT_EXTENDED_LIMIT_INFO_CLS as _JOB_EXTENDED_LIMIT_INFO_CLASS,
 )
+from core.child_lifecycle import JobExtendedLimitInformation, job_kernel32
 
 _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
-
-
-class _IoCounters(ctypes.Structure):
-    _fields_ = [('_' + str(i), ctypes.c_ulonglong) for i in range(6)]
-
-
-class _JobBasicLimitInformation(ctypes.Structure):
-    _fields_ = [
-        ('PerProcessUserTimeLimit', ctypes.c_longlong),
-        ('PerJobUserTimeLimit', ctypes.c_longlong),
-        ('LimitFlags', ctypes.c_ulong),
-        ('MinimumWorkingSetSize', ctypes.c_size_t),
-        ('MaximumWorkingSetSize', ctypes.c_size_t),
-        ('ActiveProcessLimit', ctypes.c_ulong),
-        ('Affinity', ctypes.c_size_t),
-        ('PriorityClass', ctypes.c_ulong),
-        ('SchedulingClass', ctypes.c_ulong),
-    ]
-
-
-class _JobExtendedLimitInformation(ctypes.Structure):
-    _fields_ = [
-        ('BasicLimitInformation', _JobBasicLimitInformation),
-        ('IoInfo', _IoCounters),
-        ('ProcessMemoryLimit', ctypes.c_size_t),
-        ('JobMemoryLimit', ctypes.c_size_t),
-        ('PeakProcessMemoryUsed', ctypes.c_size_t),
-        ('PeakJobMemoryUsed', ctypes.c_size_t),
-    ]
-
-
-_job_kernel32_cache = None
-
-
-def _job_kernel32():
-    """kernel32 with the Job Object prototypes declared.
-
-    A private WinDLL, not ctypes.windll.kernel32: setting argtypes/restype on
-    the shared one would change every other caller's prototypes.  Without them
-    ctypes treats a HANDLE as a 32-bit int and a 64-bit handle is truncated,
-    which silently breaks the binding.  use_last_error=True so the logged
-    Win32 error code is the failing call's, not a stale one.
-    """
-    global _job_kernel32_cache
-    if _job_kernel32_cache is None:
-        k = ctypes.WinDLL('kernel32', use_last_error=True)  # type: ignore[attr-defined]
-        k.CreateJobObjectW.restype = ctypes.c_void_p
-        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-        k.SetInformationJobObject.restype = ctypes.c_bool
-        k.SetInformationJobObject.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
-        k.AssignProcessToJobObject.restype = ctypes.c_bool
-        k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        k.GetCurrentProcess.restype = ctypes.c_void_p
-        _job_kernel32_cache = k
-    return _job_kernel32_cache
 
 
 def _set_job_limits(job) -> bool:
@@ -293,12 +239,12 @@ def _set_job_limits(job) -> bool:
     keeps only explicitly bound children in the job; there is deliberately no
     memory limit (see the note above).
     """
-    info = _JobExtendedLimitInformation()
+    info = JobExtendedLimitInformation()
     info.BasicLimitInformation.LimitFlags = (
         _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
         | _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
-    return bool(_job_kernel32().SetInformationJobObject(
+    return bool(job_kernel32().SetInformationJobObject(
         job, _JOB_EXTENDED_LIMIT_INFO_CLASS, ctypes.byref(info),
         ctypes.sizeof(info)))
 
@@ -466,7 +412,7 @@ class ResourceEnforcer:
             if self._job_handle:
                 return
             try:
-                kernel32 = _job_kernel32()
+                kernel32 = job_kernel32()
                 job = kernel32.CreateJobObjectW(None, None)
                 if not job:
                     logger.warning(
@@ -512,7 +458,7 @@ class ResourceEnforcer:
             self._ensure_job_windows()
             if not self._job_handle:
                 return False
-            ok = _job_kernel32().AssignProcessToJobObject(
+            ok = job_kernel32().AssignProcessToJobObject(
                 self._job_handle, int(handle))
             if not ok:
                 logger.warning(

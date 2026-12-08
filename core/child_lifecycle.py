@@ -52,6 +52,65 @@ JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x4
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
+# JOBOBJECT_EXTENDED_LIMIT_INFORMATION and the kernel32 prototypes: the one
+# copy, used by JobHandle here and by the governor's job
+# (core.resource_governor), so the two never disagree on the layout.
+class IoCounters(ctypes.Structure):
+    _fields_ = [('_' + str(i), ctypes.c_ulonglong) for i in range(6)]
+
+
+class JobBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ('PerProcessUserTimeLimit', ctypes.c_longlong),
+        ('PerJobUserTimeLimit', ctypes.c_longlong),
+        ('LimitFlags', ctypes.c_ulong),
+        ('MinimumWorkingSetSize', ctypes.c_size_t),
+        ('MaximumWorkingSetSize', ctypes.c_size_t),
+        ('ActiveProcessLimit', ctypes.c_ulong),
+        ('Affinity', ctypes.c_size_t),
+        ('PriorityClass', ctypes.c_ulong),
+        ('SchedulingClass', ctypes.c_ulong),
+    ]
+
+
+class JobExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ('BasicLimitInformation', JobBasicLimitInformation),
+        ('IoInfo', IoCounters),
+        ('ProcessMemoryLimit', ctypes.c_size_t),
+        ('JobMemoryLimit', ctypes.c_size_t),
+        ('PeakProcessMemoryUsed', ctypes.c_size_t),
+        ('PeakJobMemoryUsed', ctypes.c_size_t),
+    ]
+
+
+_job_kernel32_cache = None
+
+
+def job_kernel32():
+    """kernel32 with the Job Object prototypes declared (Windows only).
+
+    A private WinDLL, not ctypes.windll.kernel32: setting argtypes/restype on
+    the shared one would change every other caller's prototypes.  Without them
+    ctypes treats a HANDLE as a 32-bit int and a 64-bit handle is truncated,
+    which silently breaks the kill-on-close binding.  use_last_error=True so
+    the logged Win32 error code is the failing call's, not a stale one.
+    """
+    global _job_kernel32_cache
+    if _job_kernel32_cache is None:
+        k = ctypes.WinDLL('kernel32', use_last_error=True)  # type: ignore[attr-defined]
+        k.CreateJobObjectW.restype = ctypes.c_void_p
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        k.SetInformationJobObject.restype = ctypes.c_bool
+        k.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        k.AssignProcessToJobObject.restype = ctypes.c_bool
+        k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        _job_kernel32_cache = k
+    return _job_kernel32_cache
+
+
 class JobHandle:
     """Owns a Windows Job Object handle with KILL_ON_JOB_CLOSE set.
 
@@ -82,22 +141,8 @@ class JobHandle:
         if sys.platform != 'win32':
             return None
         try:
-            # use_last_error=True so ctypes captures the per-call Win32
-            # error into get_last_error() (windll.kernel32 does NOT, so
-            # the error code logged on Assign failure would be stale).
-            self._kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)  # type: ignore[attr-defined]
-            # Declare argtypes/restype so 64-bit HANDLEs round-trip without
-            # truncation. Without this, ctypes treats the HANDLE return as a
-            # 32-bit int and a handle above 0x7FFFFFFF gets sign-corrupted,
-            # silently breaking the kill-on-close binding.
-            k = self._kernel32
-            k.CreateJobObjectW.restype = ctypes.c_void_p
-            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-            k.SetInformationJobObject.restype = ctypes.c_bool
-            k.SetInformationJobObject.argtypes = [
-                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
-            k.AssignProcessToJobObject.restype = ctypes.c_bool
-            k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            # The shared, prototyped kernel32 (job_kernel32 says why).
+            self._kernel32 = job_kernel32()
             self.handle = self._kernel32.CreateJobObjectW(None, None)
             if not self.handle:
                 logger.warning(
@@ -120,34 +165,7 @@ class JobHandle:
     def _set_limits(self) -> bool:
         """Apply KILL_ON_JOB_CLOSE + BREAKAWAY_OK to the job, and the
         ``memory_limit`` ceiling (JOB_MEMORY) when one is given."""
-        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION (matches resource_governor.py)
-        class _IO_COUNTERS(ctypes.Structure):
-            _fields_ = [('_' + str(i), ctypes.c_ulonglong) for i in range(6)]
-
-        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ('PerProcessUserTimeLimit', ctypes.c_longlong),
-                ('PerJobUserTimeLimit', ctypes.c_longlong),
-                ('LimitFlags', ctypes.c_ulong),
-                ('MinimumWorkingSetSize', ctypes.c_size_t),
-                ('MaximumWorkingSetSize', ctypes.c_size_t),
-                ('ActiveProcessLimit', ctypes.c_ulong),
-                ('Affinity', ctypes.c_size_t),
-                ('PriorityClass', ctypes.c_ulong),
-                ('SchedulingClass', ctypes.c_ulong),
-            ]
-
-        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ('BasicLimitInformation', _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ('IoInfo', _IO_COUNTERS),
-                ('ProcessMemoryLimit', ctypes.c_size_t),
-                ('JobMemoryLimit', ctypes.c_size_t),
-                ('PeakProcessMemoryUsed', ctypes.c_size_t),
-                ('PeakJobMemoryUsed', ctypes.c_size_t),
-            ]
-
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info = JobExtendedLimitInformation()
         info.BasicLimitInformation.LimitFlags = (
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_BREAKAWAY_OK
