@@ -17,6 +17,7 @@ prospect store is a file in the test's own folder.
 """
 import asyncio
 import json
+import logging
 import threading
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -251,6 +252,39 @@ def test_a_refused_follow_up_waits_before_it_is_tried_again(channels, store, no_
     store._save_prospects(data)
     store.check_pending_followups_daemon()
     assert len(email.emails) == 2
+
+
+@pytest.mark.parametrize('bad, reason', [
+    ('soon', 'ValueError'),                         # not a time at all
+    ('2026-12-07T10:00:00+00:00', 'TypeError'),     # zoned; the checker's clock is not
+])
+def test_a_retry_time_that_cannot_be_read_is_logged_once_and_the_email_goes_now(
+        channels, store, no_mailer, caplog, monkeypatch, bad, reason):
+    """retry_due reads a retry time it cannot read as no wait: the step goes
+    now, as before, and that is said (owner rule 07-15: no catch is silent).
+    The sales prompt reads the same time on every goal turn
+    (journey_engine._build_sales_prompt -> next_followup), so the line is
+    paced by core.failure_log_pace: a second read adds none."""
+    from core import failure_log_pace
+    monkeypatch.setattr(failure_log_pace, '_failing', {})
+    email = _EmailChannel(ok=True)
+    channels.registry.register(email)
+    data = _due_sequence(store)
+    data['sequences']['s1']['steps'][0].update(
+        attempts=1, last_error='451 try later', retry_after=bad)
+    store._save_prospects(data)
+    caplog.set_level(logging.WARNING, logger=store.logger.name)
+
+    store.check_pending_followups_daemon()
+    assert store.retry_due({'retry_after': bad}, datetime.utcnow()) is True
+
+    assert [s for _, s in email.emails] == ['bump 2']
+    said = [r for r in caplog.records
+            if r.name == store.logger.name and r.levelno == logging.WARNING]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+    line = said[0].getMessage()
+    assert repr(bad) in line and reason in line and 'tried again now' in line, line
+    assert said[0].exc_info
 
 
 def test_a_step_waiting_to_be_tried_again_is_not_overtaken_by_the_next(channels, store, no_mailer):

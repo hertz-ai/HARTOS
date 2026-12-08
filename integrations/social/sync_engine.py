@@ -11,6 +11,7 @@ import threading
 import requests
 from datetime import datetime
 
+from core.failure_log_pace import failure_cleared, log_repeated_failure
 from core.http_pool import pooled_get, pooled_post
 from dataclasses import dataclass
 from typing import Dict, Optional, Callable
@@ -1145,13 +1146,21 @@ def phone_reads_big_ids(device_public_key) -> bool:
         from integrations.social.consent_service import device_fingerprint
         link = get_link_manager().get_device_link(device_fingerprint(device_public_key))
         capabilities = getattr(link, 'capabilities', None)
-        return isinstance(capabilities, dict) and capabilities.get('prompt_id_bits') == 64
-    except Exception:
-        logger.debug("agent list: the phone's device link was not read", exc_info=True)
+    except Exception as e:
+        # A failed lookup is a real failure (the phone gets the 32-bit list),
+        # so it is seen, as mobile_adapter's lookup failure is (rv_346 F1).
+        # Every agent list a phone asks for looks it up, so a lookup that
+        # keeps failing warns once, with its traceback, and is then counted
+        # until one works (rv_346b Finding A).
+        log_repeated_failure(logger, ('phone_link_lookup',), e,
+                             "agent list: the phone's device link was not read",
+                             'it gets the 32-bit list')
         return False
+    failure_cleared(('phone_link_lookup',))
+    return isinstance(capabilities, dict) and capabilities.get('prompt_id_bits') == 64
 
 
-def one_card_per_agent(prompts) -> list:
+def one_card_per_agent(prompts, id_of=lambda row: row.get('prompt_id')) -> list:
     """``prompts`` with each agent once, under this node's own id.
 
     An agent made on this node keeps its own id here, and central lists it
@@ -1159,18 +1168,26 @@ def one_card_per_agent(prompts) -> list:
     one agent.  The row sync recorded as an agent's central copy
     (core.recipe_sync.recorded_central_ids, kept by push_recipe) is left
     out when that agent is listed too; a row whose recorded id is its own
-    id stays.  Nothing is matched by name.  Every list a reader of big ids
-    gets passes here: the page's /prompts and /prompts/public, Nunba's
-    /agents/sync (the page merges it into its list by prompt_id), and a
-    phone that said it reads 64-bit ids (agents_for_phone)."""
+    id stays.  Nothing is matched by name.  ``id_of`` reads a row's id: a
+    page row's ``prompt_id`` by default, ``lambda row: row[0]`` for the
+    ``(prompt_id, record)`` pairs of core.prompt_files.local_agent_prompts.
+
+    The lists that pass here: the page's /prompts and /prompts/public,
+    Nunba's /agents/sync (the page merges it into its list by prompt_id), a
+    phone that said it reads 64-bit ids (agents_for_phone), the agents an
+    agent may ask (agentic_router._agents_a_person_may_ask), the router's
+    agent catalogue (agentic_router._build_agent_catalog) and MCP
+    list_agents (#346 forward fix, rv_346).  A2A discovery
+    (google_a2a.dynamic_agent_registry) does not: peers know central's id,
+    so leaving it out there is the owner's decision."""
     from core.recipe_sync import recorded_central_ids
     recorded = recorded_central_ids()
     if not recorded:
         return prompts
-    listed = {str(p.get('prompt_id')) for p in prompts}
+    listed = {str(id_of(p)) for p in prompts}
     copies = {central for own, central in recorded.items()
               if own in listed and central != own}
-    return [p for p in prompts if str(p.get('prompt_id')) not in copies]
+    return [p for p in prompts if str(id_of(p)) not in copies]
 
 
 def agents_for_phone(prompts, device_public_key) -> list:

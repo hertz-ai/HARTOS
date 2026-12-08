@@ -36,7 +36,10 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import logging
 from typing import Any, Callable, List, Optional
+
+logger = logging.getLogger(__name__)
 
 # Tokens per OpenAI message envelope (role + separator).  Matches
 # OpenAI's published tokenizer accounting for chat completions.
@@ -63,6 +66,10 @@ def _get_encoding(model: Optional[str] = None):
     (GPT-4 / GPT-3.5 turbo's encoding) when no model name is supplied
     or the model is unknown to tiktoken — that's the closest commonly-
     available BPE to what Qwen and Llama use.
+
+    When tiktoken cannot load, that is said once, with its traceback, and
+    every count in the process is the approximation from then on.  A model
+    name tiktoken does not map logs one debug line, once per name.
     """
     global _TIKTOKEN_OK
     if _TIKTOKEN_OK is False:
@@ -75,13 +82,20 @@ def _get_encoding(model: Optional[str] = None):
         _TIKTOKEN_OK = True
         try:
             enc = tiktoken.encoding_for_model(model) if model else None
-        except Exception:
+        except Exception as e:
+            # Expected: tiktoken maps OpenAI's model names only, so any other
+            # model is counted as cl100k_base.  Once per name: the encoding
+            # is cached under it.
+            logger.debug("token count: tiktoken has no encoding for model %r "
+                         "(%s); cl100k_base counts it", model, type(e).__name__)
             enc = None
         if enc is None:
             enc = tiktoken.get_encoding('cl100k_base')
         _ENC_CACHE[cache_key] = enc
         return enc
     except Exception:
+        logger.warning("token count: tiktoken could not load; every count in "
+                       "this process is an approximation", exc_info=True)
         _TIKTOKEN_OK = False
         return None
 
@@ -141,8 +155,12 @@ def _encoded_tokens(enc, s: str) -> int:
     if enc is not None:
         try:
             return len(enc.encode(s))
-        except Exception:
-            pass  # fall through to approximation
+        except Exception as e:
+            # Expected: tiktoken refuses a text that holds a special-token
+            # string.  The length and the error only, never the text.
+            logger.debug("token count: the encoder refused a %d-char text "
+                         "(%s); the approximation counts it",
+                         len(s), type(e).__name__)
     return max(0, int(len(s) / _CHARS_PER_TOKEN_FALLBACK))
 
 
@@ -230,8 +248,10 @@ def truncate_text_to_tokens(text: str, max_tokens: int,
         try:
             ids = enc.encode(text)
             return text if len(ids) <= max_tokens else enc.decode(ids[:max_tokens])
-        except Exception:
-            pass  # fall through to approximation
+        except Exception as e:
+            logger.debug("token cut: the encoder refused a %d-char text "
+                         "(%s); the approximation cuts it",
+                         len(text), type(e).__name__)
     return text[:int(max_tokens * _CHARS_PER_TOKEN_FALLBACK)]
 
 

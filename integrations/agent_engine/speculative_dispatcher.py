@@ -1853,6 +1853,10 @@ class SpeculativeDispatcher:
             from hartos.threadlocal import thread_local_data as _tl
             _tl.set_request_id(request_id=request_id or None)
         except Exception:
+            logger.warning("expert task %s: its turn's request id could not "
+                           "be bound on this worker; its calls may run under "
+                           "the previous task's id", speculation_id,
+                           exc_info=True)
             _tl = None
         try:
             # GUARDRAIL: circuit breaker (check again — may have been halted)

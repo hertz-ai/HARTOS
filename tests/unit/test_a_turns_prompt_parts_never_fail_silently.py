@@ -17,6 +17,13 @@ Its review (rv_4bf1) found one more in REUSE, the StatusVerifier's date line,
 and CREATE's copy of the resonance catch (create_recipe.create_agents), which
 still passed over a missing module.
 
+hartos-c9's audit of its own lane (12-06) found two more:
+- the identity prompt's saved personality (agent_identity.build_identity_prompt);
+- REUSE's recipe section, narrowed to the current action
+  (reuse_recipe._recipe_section_for_action).
+That audit's silent catches outside the prompt are covered in
+test_a_fallback_says_why_it_fell_back.py.
+
 Each case breaks one part and checks that the turn is still built without it
 and that a warning carrying the traceback says why.  The resonance profile is
 optional tuning: its absence logs at debug, in CREATE and REUSE alike.
@@ -263,3 +270,45 @@ def test_a_create_turn_without_the_resonance_module_builds_its_agents_and_says_s
                                PROMPT_ID)
     assert out[6]['assistant'] is not None
     assert _warning_calls(debug, 'Resonance profile loading skipped'), debug.call_args_list[-10:]
+
+
+# 5. hartos-c9's audit of its own lane (12-06) --------------------------------
+
+def test_an_identity_whose_saved_personality_cannot_be_read_is_built_from_its_settings_and_says_why(
+        monkeypatch, caplog):
+    """build_identity_prompt read the agent's saved personality inside a
+    catch that fell back to the config's own and logged nothing.
+    load_personality already answers None for a missing file and warns on its
+    own load errors, so a raise that reaches this catch is unexpected."""
+    from core import agent_personality
+    from hartos.agent_identity import build_identity_prompt
+    monkeypatch.setattr(agent_personality, 'load_personality',
+                        Mock(side_effect=RuntimeError('personality file unreadable')))
+    with caplog.at_level(logging.WARNING):
+        prompt = build_identity_prompt({'prompt_id': '90210', 'name': 'Story Spinner',
+                                        'goal': 'tell stories',
+                                        'personality': {'tone': 'warm-casual'}})
+    assert 'Your purpose: tell stories.' in prompt, prompt[:600]
+    _warned_with_traceback(caplog.records, 'saved personality could not be read')
+
+
+class _RecipeThatCannotBeMeasured:
+    """A recipe list that is present but cannot be measured."""
+
+    def __bool__(self):
+        return True
+
+    def __len__(self):
+        raise RuntimeError('recipe list unreadable')
+
+
+def test_a_reuse_turn_whose_recipe_section_cannot_be_narrowed_sends_the_whole_prompt_and_says_why(
+        caplog):
+    """_recipe_section_for_action (the D6 trim) hands back the whole prompt
+    when narrowing fails, so it can never kill a turn.  It now also says why."""
+    import hartos.reuse_recipe as rr
+    msg = ('You carry out one action.<recipeStart><generalized_functionsStart>'
+           '[1, 2, 3]<generalized_functionsEnd><recipeEnd>')
+    with caplog.at_level(logging.WARNING):
+        assert rr._recipe_section_for_action(msg, _RecipeThatCannotBeMeasured(), 2) == msg
+    _warned_with_traceback(caplog.records, 'recipe section could not be narrowed')

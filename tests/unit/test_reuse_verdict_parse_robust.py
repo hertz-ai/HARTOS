@@ -1,60 +1,37 @@
-"""Guard: the reuse main-group selector parses the StatusVerifier verdict with
-the canonical retrieve_json (json / repair_json / ast / regex), NOT the naive
-replace("'", '"') + \\{.*?\\} + json.loads.
+"""A StatusVerifier verdict that says 'completed' hands the turn to the
+ChatInstructor: the reuse main-group selector reads the verdict with the
+canonical retrieve_json (json / repair_json / ast / regex).
 
 Live root cause 2026-09-05 (Auto Research reuse 18088688973, installed build):
 the verdict JSON carried an apostrophe (e.g. "the developer's tools").  The
-naive replace("'", '"') turned it into a stray quote ("developer"s"), json.loads
-died with "Expecting ',' delimiter", the 'completed' status was never read, and
-the action looped 21x without advancing.  repair_json survives both apostrophes
-and Python single-quote dicts; the sibling parse site in the same selector was
-already migrated to retrieve_json (#95 Gate-1) — this is the missed twin.
+selector turned every single quote into a double quote before json.loads, so
+the apostrophe became a stray quote ("developer"s"), json.loads died with
+"Expecting ',' delimiter", the 'completed' status was never read, and the
+action looped 21x without advancing.  retrieve_json reads both an apostrophe
+inside a string and a Python-style dict in single quotes.
 
-AST guard (no live llama needed): the state_transition that parses the
-StatusVerifier verdict must reference retrieve_json and must NOT re-introduce the
-corrupting quote-swap.
+Rewritten 2026-12-06 (review of cf95ce43f).  These were checks on the
+selector's source text; they broke whenever a line moved (4d5850bdb) while the
+rule held, and they never ran the selector.  Now the REAL main-group selector
+runs (the route fixture of test_reuse_helper_turn_routing compiles it out of
+reuse_recipe.py) with the REAL retrieve_json, on the verdicts that break each
+wrong parser: a quote swap breaks the first, plain json.loads the second.
+The selector hands the turn to the ChatInstructor only on a verdict it read
+as 'completed' (reuse_recipe.py, the "GOT COMPLETED FOR ACTION" branch).
 """
-import ast
-import os
-import unittest
+import pytest
+
+from hartos.helper import retrieve_json
+from tests.unit.test_reuse_helper_turn_routing import route  # noqa: F401  (fixture)
 
 
-SRC = os.path.join(os.path.dirname(__file__), '..', '..', 'hartos', 'reuse_recipe.py')
-
-
-def _verdict_selector_body():
-    src = open(SRC, encoding='utf-8').read()
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == 'state_transition':
-            body = ast.get_source_segment(src, node)
-            if body and 'Process JSON responses from StatusVerifier' in body:
-                return body
-    return ''
-
-
-class ReuseVerdictParseRobust(unittest.TestCase):
-    def setUp(self):
-        self.body = _verdict_selector_body()
-        self.assertTrue(self.body, "verdict-parsing state_transition not found")
-
-    def test_uses_retrieve_json(self):
-        # Re-pointed 2026-12-06.  The anchor was
-        # `retrieve_json(messages[-1]["content"])`.  4d5850bdb (the selector
-        # reads the last message's text once, so no rule raises on none) has
-        # the selector read that text once into `_last_text`, and the verdict
-        # is parsed from it, so the old line is gone while the property holds.
-        self.assertIn('_last_text = messages[-1].get("content")', self.body,
-                      "the selector must read the last message's text")
-        self.assertIn('last_json = retrieve_json(_last_text)', self.body,
-                      "the verdict must be parsed with the canonical "
-                      "retrieve_json, not bare json.loads")
-
-    def test_no_naive_quote_swap(self):
-        self.assertNotIn('replace("\'", \'"\')', self.body,
-                         "the naive single->double quote swap corrupts "
-                         "apostrophes in the verdict and must not return")
-
-
-if __name__ == '__main__':
-    unittest.main()
+@pytest.mark.parametrize('verdict', [
+    # The live 2026-09-05 shape: an apostrophe inside a string.
+    '{"status": "completed", "action_id": 1, '
+    '"message": "the developer\'s tools are set"}',
+    # A Python-style dict in single quotes.
+    "{'status': 'completed', 'action_id': 1, 'message': 'the tools are set'}",
+], ids=['apostrophe_in_a_string', 'python_style_dict'])
+def test_a_completed_verdict_hands_the_turn_to_the_chat_instructor(route, verdict):
+    route.ns['retrieve_json'] = retrieve_json
+    assert route('StatusVerifier', verdict) is route.agents['ChatInstructor']
