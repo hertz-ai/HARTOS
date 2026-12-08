@@ -134,6 +134,12 @@ _SHERPA_MODELS = {
 # prescribed adding onnxruntime, which was already installed. Successive
 # sessions chased that message into the environment (torn ctranslate2, torn
 # numpy, torn torch) while the message was never contingent on any of it.
+#
+# The speech catalog rows carry these names as their backend
+# (populate_stt_catalog: 'faster_whisper', 'sherpa_onnx'; 'whisper', the legacy
+# fallback, names no row), and Nunba's STTLoader downloads and validates a row
+# only when its backend is one of them (owner 2026-12-08: "whisper is not the
+# only STT").  model_catalog.BACKENDS lists them.
 STT_ENGINE_IMPORTS = ('sherpa_onnx', 'faster_whisper', 'whisper')
 
 _sherpa_recognizer = None
@@ -1417,7 +1423,8 @@ def populate_stt_catalog(catalog) -> int:
             source='github' if 'sherpa' in mid else 'huggingface',
             vram_gb=vram, ram_gb=ram, disk_gb=disk,
             min_capability_tier=min_tier,
-            backend='onnx' if 'sherpa' in mid else 'torch',
+            # The engine that runs the row, by its STT_ENGINE_IMPORTS name.
+            backend='sherpa_onnx' if 'sherpa' in mid else 'faster_whisper',
             supports_gpu=(vram > 0),
             # faster-whisper medium/large (CTranslate2, >=1 GB VRAM) are
             # GPU-oriented: on CPU int8 they're too slow for interactive STT,
@@ -1466,15 +1473,6 @@ _CATALOG_ID_TO_FASTER_WHISPER_SIZE = {
     'stt-faster-whisper-large':  'large-v3',
 }
 
-
-def stt_row_runs_here(entry_id) -> bool:
-    """True when this computer's speech path can run the catalog row: a
-    faster-whisper size or a sherpa-onnx model, the two maps above that
-    select_whisper_model and the engine chain pick and load by.  Any other
-    speech row, such as a Hugging Face repo added from Model Management, has
-    nothing here that runs it yet."""
-    return (entry_id in _CATALOG_ID_TO_FASTER_WHISPER_SIZE
-            or entry_id in _CATALOG_ID_TO_SHERPA)
 
 #: Sizes whose CTranslate2 weights are not under Systran's name.  Systran never
 #: published large-v3-turbo; faster-whisper's own size map (1.2.1) loads it from
