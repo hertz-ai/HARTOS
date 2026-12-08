@@ -63,6 +63,10 @@ class TestCurrentGpuTier:
         ({'total_gb': 12.0, 'cuda_available': True}, 'full'),
         ({'total_gb': 24.0, 'cuda_available': True}, 'ultra'),
         ({}, 'none'),
+        # A Mac: Metal, unified memory as total_gb, no CUDA (detect_gpu's
+        # darwin branch).  Its GPU is a GPU here (review of HARTOS #165).
+        ({'total_gb': 16.0, 'cuda_available': False, 'metal_available': True}, 'full'),
+        ({'total_gb': 8.0, 'cuda_available': False, 'metal_available': True}, 'standard'),
     ])
     def test_tier_comes_from_the_vram_manager_reading(self, monkeypatch, gpu, expected):
         vm = _vram_manager_module()

@@ -25,6 +25,8 @@ WHO CONSUMES IT
 - main.py /backend/health → classify(vram_gb, cuda_available)
 - main.py /api/v1/system/tiers → tier_table() (frontend bootstrap)
 - landing-page/src/components/chat/GpuTierBadge.jsx → fetches /tiers
+- integrations.agent_engine.speculative_dispatcher → draft_call_timeout()
+  on vram_manager.current_gpu_tier() (CUDA or Metal counts as a GPU there)
 
 THRESHOLD RATIONALE
 ───────────────────
