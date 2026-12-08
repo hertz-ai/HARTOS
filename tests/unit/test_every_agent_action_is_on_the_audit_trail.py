@@ -319,3 +319,22 @@ def test_an_unreadable_manifest_is_never_reported_intact(tmp_path):
     assert report['ok'] is False, 'no day was checked for being missing'
     assert report['manifest_unreadable'] in ('IsADirectoryError', 'PermissionError')
     assert report['segments'][0]['ok'] is True
+
+
+# ── #341: a day file is listed whatever ends its process ─────────────
+
+def test_a_day_file_is_listed_before_its_process_ends(tmp_path):
+    """Nunba quits by os._exit(0) (desktop/tray_handler.py quit_app), and a
+    kill or a crash ends a process the same way: atexit never runs, so
+    close() never lists the day's file.  On the owner's desktop on
+    2026-12-06, 96 of the 121 day files belonged to processes that had
+    ended and were never listed, so deleting one was never reported.  A
+    file is listed once it holds a whole line."""
+    t = _trail(tmp_path)
+    t.record('message', text='said before the quit', user_id='u1')
+    t.drain()
+    seg = t._file_name
+    t._file.close()  # the process ends here: no close(), no atexit
+    os.remove(os.path.join(t.root, seg))
+    report = _trail(tmp_path).verify()  # the next start
+    assert report['missing'] == [seg] and report['ok'] is False

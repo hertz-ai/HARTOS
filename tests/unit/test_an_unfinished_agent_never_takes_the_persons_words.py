@@ -39,8 +39,10 @@ import ast
 import functools
 import io
 import json
+import logging
 import os
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -502,16 +504,21 @@ class TestAPartlyBuiltAgentResumesOnItsOwnInput:
 
 # ── The ladder with no step built yet, on a request's create flag ───────────
 
-def _flagged(tmp_path, mid_build=False, create_agent=True, autonomous=False):
+def _flagged(tmp_path, mid_build=False, create_agent=True, autonomous=False,
+             config_text=None, **extra):
     """The REAL `if create_agent or autonomous:` block of the flow ladder: the
     agent's config exists and no flow-0 recipe does.  Review of 49eee800d,
     must-fix 1: a request carrying create_agent handed the person's words to
-    recipe() here, unlike the partly built branch."""
+    recipe() here, unlike the partly built branch.  `config_text` is the
+    saved file's text (the speech config when None); `extra` overrides names
+    the block reads."""
     pdir = tmp_path / 'prompts'
     pdir.mkdir()
-    (pdir / f'{_PID}.json').write_text(json.dumps(_speech_config()), encoding='utf-8')
+    (pdir / f'{_PID}.json').write_text(
+        json.dumps(_speech_config()) if config_text is None else config_text,
+        encoding='utf-8')
     ns = _names(_BUILD_CHATTER, [], os=os, json=json, PROMPTS_DIR=str(pdir),
-                create_agent=create_agent, autonomous=autonomous)
+                create_agent=create_agent, autonomous=autonomous, **extra)
     if mid_build:
         ns['review_agents'][f'u1_{_PID}'] = True
     exec(_block('create_agent or autonomous', '_flagged_turn', tail='return None'), ns)
@@ -535,6 +542,28 @@ class TestARequestsCreateFlagDoesNotMakeItsWordsTheBuilds:
         ns = _flagged(tmp_path, mid_build=True)
         assert ns['resume_build_input'] == {}
         assert ns['review_agents'][f'u1_{_PID}'] is True
+
+    def test_a_saved_file_that_cannot_be_read_still_resumes_and_says_why(
+            self, tmp_path, caplog):
+        """Owner rule 07-15: "no exceptions shd be gulped silently" (#378 site
+        C).  The block runs only after the agent's file was found, so a read
+        that fails is unexpected: one warning with its traceback.  The build
+        still resumes as before, on what an empty config gives: no goal and
+        no name."""
+        log = logging.getLogger('unfinished_agent.chat')
+        with caplog.at_level(logging.WARNING, logger=log.name):
+            ns = _flagged(tmp_path, config_text='{not json',
+                          app=SimpleNamespace(logger=log))
+        assert ns['resume_build_input'][f'u1_{_PID}'] == {
+            'input': ns['_own_build_input']({}),
+            'label': ns['_unfinished_agent_label']({}, _PID)}
+        assert ns['review_agents'][f'u1_{_PID}'] is True
+        said = [r for r in caplog.records
+                if r.name == log.name and r.levelno == logging.WARNING]
+        assert len(said) == 1, [r.getMessage() for r in caplog.records]
+        line = said[0].getMessage()
+        assert _PID in line and 'could not be read' in line, line
+        assert said[0].exc_info
 
 
 # ── The create loop's gate: a resumed build's text answers no step ─────────

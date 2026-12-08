@@ -104,10 +104,13 @@ def _build_agent_catalog(prompts_dir: str = None) -> List[Dict]:
     if prompts_dir:
         # The one agent reader (core.prompt_files): skipping only '_recipe'
         # names here offered every staged plan, action and personality file
-        # to the matcher as an agent.
+        # to the matcher as an agent.  Each agent once (one_card_per_agent,
+        # #346): central's copy of an agent made here is the same agent.
         try:
             from core.prompt_files import local_agent_prompts
-            for prompt_id, record in local_agent_prompts(prompts_dir):
+            from integrations.social.sync_engine import one_card_per_agent
+            for prompt_id, record in one_card_per_agent(
+                    local_agent_prompts(prompts_dir), id_of=lambda row: row[0]):
                 catalog.append({
                     'id': prompt_id,
                     'name': record.get('name', f'{prompt_id}.json'),
@@ -469,14 +472,18 @@ def _agents_a_person_may_ask(person_id: str, asker_id: str) -> List[tuple]:
     agent ``asker_id`` may ask, newest record first: every agent not hidden
     from the person (core.prompt_files.hidden_from, the one private rule,
     read from the record already in hand: the person's own and every agent
-    its creator did not make private), never the asking agent itself.  Read
-    from the folder recipes are saved to and /chat reads
-    (core.platform_paths.get_recipe_prompts_dir)."""
+    its creator did not make private), never the asking agent itself, each
+    agent once (integrations.social.sync_engine.one_card_per_agent: central's
+    copy of an agent made here, pulled beside it, was offered first as the
+    newest file and picked, rv_346).  Read from the folder recipes are saved
+    to and /chat reads (core.platform_paths.get_recipe_prompts_dir)."""
     from core.platform_paths import get_recipe_prompts_dir
     from core.prompt_files import hidden_from, local_agent_prompts
+    from integrations.social.sync_engine import one_card_per_agent
     folder = get_recipe_prompts_dir()
     found = []
-    for pid, record in local_agent_prompts(folder):
+    for pid, record in one_card_per_agent(local_agent_prompts(folder),
+                                          id_of=lambda row: row[0]):
         if pid == asker_id:
             continue
         if hidden_from(record, person_id):

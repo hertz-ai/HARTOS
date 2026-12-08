@@ -805,8 +805,9 @@ class VisionService:
                 self._consecutive_failures = 0
                 self._circuit_open = False
                 return True
-        except requests.RequestException:
-            pass
+        except requests.RequestException as e:
+            logger.debug('The MiniCPM sidecar on port %s did not answer: %s',
+                         self._minicpm_port, e)
         self._consecutive_failures += 1
         if self._consecutive_failures >= self._max_failures:
             self._circuit_open = True
@@ -1150,7 +1151,9 @@ class VisionService:
             )
             if r.status_code == 200:
                 return r.json().get('result')
-        except requests.RequestException:
+        except requests.RequestException as e:
+            logger.debug('The MiniCPM sidecar on port %s did not describe the '
+                         'frame: %s', self._minicpm_port, e)
             self._consecutive_failures += 1
             if self._consecutive_failures >= self._max_failures:
                 self._circuit_open = True
