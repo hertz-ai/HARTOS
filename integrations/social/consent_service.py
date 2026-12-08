@@ -447,9 +447,13 @@ def _emit(topic: str, data: dict, msg_id: str = None):
             # with the key's fingerprint beside the self-asserted name.
             # agent_asker is that name as the card says it ("Agent <name>",
             # agent_as_asker), so no surface words it a second way.
+            # no_is_for_this_request: the card says its plain No is for the
+            # asking request only (no_is_for_one_request), so no client keeps
+            # a copy of that rule (rv_cam2 N1).
             for name_key in ('agent_name', 'agent_asker', 'requester_name',
                              'requester_fingerprint', 'requester_switch_from',
-                             'requester_reconfirm', 'items'):
+                             'requester_reconfirm', 'items',
+                             'no_is_for_this_request'):
                 if data.get(name_key):
                     note[name_key] = data[name_key]
             if msg_id:
@@ -806,6 +810,18 @@ def tell_a_no_was_put_back(user_id: str, consent_type: str, reason: str) -> None
 _CONSENT_FEED = {'camera_capture': 'camera', 'screen_capture': 'screen'}
 
 
+def no_is_for_one_request(consent_type: str, agent_id) -> bool:
+    """Whether a plain No on an ask of ``consent_type`` that names
+    ``agent_id`` is for the asking request only (owner 2026-12-08): a feed an
+    agent's task asks for (_CONSENT_FEED), on an ask that names its agent.
+    The one statement of that rule: decline writes the No by it, and
+    request_consent puts its answer on the card (no_is_for_this_request), so
+    every client words the card from the card and keeps no copy (rv_cam2
+    N1).  A polling gate's ask, the screen loop's unnamed one, a phone, a
+    join and a credential keep a standing No."""
+    return consent_type in _CONSENT_FEED and agent_id is not None
+
+
 def _embodied_feed_from_consent(consent_type: str, granted: bool) -> None:
     """The owner's answer to a camera or screen ask acts on the feed itself.
 
@@ -1073,6 +1089,8 @@ class ConsentService:
             ask['requester_switch_from'] = str(switch_from)
         if reconfirm:
             ask['requester_reconfirm'] = True
+        if no_is_for_one_request(consent_type, agent_id):
+            ask['no_is_for_this_request'] = True
 
         existing = ConsentService.ask_on_file(db, user_id, consent_type,
                                               scope=scope, agent_id=agent_id)
@@ -1347,8 +1365,8 @@ class ConsentService:
             db, user_id, consent_type, scope, agent_id)]
         # Read before the no is written: "nothing allows the agent now".
         for_one_request = bool(
-            not never_ask_again and asked and consent_type in _CONSENT_FEED
-            and agent_id is not None
+            not never_ask_again and asked
+            and no_is_for_one_request(consent_type, agent_id)
             and not ConsentService.check_consent(db, user_id, consent_type,
                                                  scope, agent_id))
         row = ConsentService.revoke_consent(db, user_id, consent_type,
@@ -2238,38 +2256,44 @@ def no_for_this_task(consent_type: str, prompt_id, db=None) -> bool:
     second card on it (NO_FOR_THIS_TASK), and the camera tools refuse on it
     at once (hartos.helper.camera_off_for_this_agent), before the frame wait
     and before the camera service is started.  A request whose card was not
-    sent by ask_owner reads False without touching the store.  ``db``: the
-    caller's session (ask_owner's), else one is opened.  Reads only; never
-    raises: a failure is logged and reads False."""
+    sent by ask_owner reads False without touching the store.  Reads only.
+
+    ``db``: the caller's session (ask_owner's); then nothing is caught here,
+    and the caller's own handler reports a failure.  Without it a session is
+    opened, and only the store's own failures (SQLAlchemyError,
+    ConsentSchemaStale) are logged and read False; any other error raises
+    to the caller's one catch (rv_cam2 N2: a fault of the build must not
+    read as "no No in this request")."""
+    from integrations.agent_engine.capability_setup import setup_owner
+    from core.agent_tools import camera_task_id
+    owner = setup_owner()
+    if not owner:
+        return False
+    agent = known_agent_id(prompt_id)
+    with _ASK_SENT_FOR_LOCK:
+        sent = _ASK_SENT_FOR.get((owner, consent_type, agent))
+    if sent is None or sent[1] != camera_task_id():
+        return False
+    row_id, _task, no_when_sent = sent
+
+    def said_no_since_it_was_sent(session):
+        row = ConsentService.ask_on_file(session, owner, consent_type,
+                                         agent_id=agent)
+        return (row is not None and row.id == row_id
+                and row.revoked_at is not None
+                and row.revoked_at != no_when_sent
+                and not _says_no(session, row)
+                and not ConsentService.check_consent(
+                    session, owner, consent_type, agent_id=agent))
+
+    if db is not None:
+        return said_no_since_it_was_sent(db)
+    from sqlalchemy.exc import SQLAlchemyError
+    from .models import db_session
     try:
-        from integrations.agent_engine.capability_setup import setup_owner
-        from core.agent_tools import camera_task_id
-        owner = setup_owner()
-        if not owner:
-            return False
-        agent = known_agent_id(prompt_id)
-        with _ASK_SENT_FOR_LOCK:
-            sent = _ASK_SENT_FOR.get((owner, consent_type, agent))
-        if sent is None or sent[1] != camera_task_id():
-            return False
-        row_id, _task, no_when_sent = sent
-
-        def said_no_since_it_was_sent(session):
-            row = ConsentService.ask_on_file(session, owner, consent_type,
-                                             agent_id=agent)
-            return (row is not None and row.id == row_id
-                    and row.revoked_at is not None
-                    and row.revoked_at != no_when_sent
-                    and not _says_no(session, row)
-                    and not ConsentService.check_consent(
-                        session, owner, consent_type, agent_id=agent))
-
-        if db is not None:
-            return said_no_since_it_was_sent(db)
-        from .models import db_session
         with db_session(commit=False) as session:
             return said_no_since_it_was_sent(session)
-    except Exception:
+    except (SQLAlchemyError, ConsentSchemaStale):
         _logger.warning("%s: could not read whether this request got a no",
                         consent_type, exc_info=True)
         return False

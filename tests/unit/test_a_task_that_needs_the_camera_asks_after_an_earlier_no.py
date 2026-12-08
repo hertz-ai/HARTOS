@@ -419,3 +419,130 @@ def test_a_no_to_a_polling_gates_card_still_stands(world, consent_type, agent):
                                                agent_id=agent) is False
         assert ConsentService.declined(db, OWNER, consent_type, agent_id=agent)
     assert _all_asks(world.sent) == [], world.sent
+
+
+# ---------------------------------------------------------------------------
+# rv_cam2 N1: the card says whether its plain No is for this request
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('consent_type', FEEDS)
+def test_the_card_says_its_plain_no_is_for_this_request(world, consent_type):
+    """HARTOS answers "is a plain No on this card for one request?" once
+    (decline), so the card carries that answer (no_is_for_this_request) and
+    no client keeps a copy of the rule (rv_cam2 N1)."""
+    from integrations.social import consent_service as cs
+    with _task('req-t1'):
+        assert cs.ask_owner(consent_type, 'to look', AGENT) == cs.OWNER_ASKED
+    asks = _asks(world.sent, consent_type)
+    assert len(asks) == 1 and asks[0].get('no_is_for_this_request') is True, world.sent
+
+
+@pytest.mark.parametrize('consent_type, agent', [('computer_control', AGENT),
+                                                 ('screen_capture', None)])
+def test_a_card_whose_no_stands_does_not_say_so(world, consent_type, agent):
+    """A polling gate's card keeps its standing No, so it carries no such
+    field (rv_cam2 N1)."""
+    from integrations.social.consent_service import ConsentService
+    with db_session(commit=True) as db:
+        ConsentService.check_or_request(db, OWNER, consent_type, agent_id=agent)
+    asks = _all_asks(world.sent)
+    assert len(asks) == 1 and 'no_is_for_this_request' not in asks[0], world.sent
+
+
+def test_the_desktop_card_is_given_the_field(monkeypatch):
+    """The desktop card, the chat card and the floating companion are drawn
+    from the notification _emit sends, which copies only the card keys it
+    names (rv_cam2 N1)."""
+    import core.platform.events as events
+    from integrations.social import consent_service as cs
+    from integrations.social import fleet_command, realtime
+    notes = []
+    monkeypatch.setattr(realtime, 'on_notification',
+                        lambda user_id, note, push=None: notes.append(note))
+    monkeypatch.setattr(fleet_command, 'self_node_keys', lambda: {})
+    monkeypatch.setattr(events, 'emit_event', lambda *a, **k: None)
+    cs._emit('consent.request', {
+        'user_id': OWNER, 'consent_type': 'camera_capture', 'scope': '*',
+        'agent_id': AGENT, 'no_is_for_this_request': True},
+        msg_id='consent.request:row-1')
+    assert len(notes) == 1 and notes[0].get('no_is_for_this_request') is True, notes
+
+
+# ---------------------------------------------------------------------------
+# rv_cam2 N2: the request reader lets every failure but the store's through
+# ---------------------------------------------------------------------------
+
+class _ProgrammingErrorSession:
+    """A session whose every read is a fault of the build, not of the store."""
+
+    def query(self, *a, **k):
+        raise AttributeError('a name this build lost')
+
+
+def test_a_fault_in_the_request_reader_is_not_swallowed_with_a_session(world):
+    """With the caller's session (ask_owner's), nothing is caught: ask_owner's
+    own handler reports it (ASK_FAILED, with the traceback)."""
+    from integrations.social import consent_service as cs
+    with _task('req-n2'):
+        assert cs.ask_owner('camera_capture', 'to look', AGENT) == cs.OWNER_ASKED
+        with pytest.raises(AttributeError):
+            cs.no_for_this_task('camera_capture', AGENT, db=_ProgrammingErrorSession())
+
+
+def test_without_a_session_only_the_stores_failure_reads_as_no_no(world, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from integrations.social import consent_service as cs
+    from integrations.social import models
+    with _task('req-n2'):
+        assert cs.ask_owner('camera_capture', 'to look', AGENT) == cs.OWNER_ASKED
+
+        def locked(*a, **k):
+            raise OperationalError('SELECT 1', {}, Exception('database is locked'))
+        monkeypatch.setattr(models, 'db_session', locked)
+        assert cs.no_for_this_task('camera_capture', AGENT) is False
+
+        def faulty(*a, **k):
+            raise AttributeError('a name this build lost')
+        monkeypatch.setattr(models, 'db_session', faulty)
+        with pytest.raises(AttributeError):
+            cs.no_for_this_task('camera_capture', AGENT)
+
+
+def test_a_fault_in_the_request_reader_fails_closed(world, monkeypatch):
+    """Once a fault that is not the store's is no longer swallowed, the
+    camera still fails closed: it is raised before the frame wait (no look
+    at the store, nothing wakes the camera), and the one catch every tool
+    path answers with (core.tool_logging.refusal_for: the autogen
+    executor's and LangChain's wrapper's) makes it an error reply naming
+    the tool, never a crashed turn."""
+    import sys
+    import core.safe_hartos_attr as safe_attr
+    from core.tool_logging import refusal_for
+    from integrations.social import models
+    looks = []
+
+    class _NoNewFrame:
+        def latest(self, uid):
+            looks.append(uid)
+
+        def phone_camera_live(self, uid):
+            return False
+
+    store = _NoNewFrame()
+    monkeypatch.setattr(safe_attr, 'safe_hartos_attr',
+                        lambda name: (lambda: store) if name == 'get_frame_store' else None)
+    monkeypatch.setattr(world.helper, 'CAMERA_FRAME_WAIT_S', 0.3)
+    monkeypatch.setitem(sys.modules, 'hartos.reuse_recipe', None)
+    with _task('req-n2-closed'):
+        _camera(world)
+        del looks[:]
+
+        def faulty(*a, **k):
+            raise RuntimeError('a fault that is not the store')
+        monkeypatch.setattr(models, 'db_session', faulty)
+        with pytest.raises(RuntimeError) as raised:
+            world.helper.get_user_camera_inp(QUESTION, OWNER, 'r-1')
+    assert looks == [], 'the camera was looked at after the fault'
+    reply = refusal_for('get_user_camera_inp', raised.value)
+    assert reply.startswith('Error: the get_user_camera_inp call could not be done'), reply
+    assert 'RuntimeError' in reply, reply

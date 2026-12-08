@@ -245,7 +245,10 @@ def test_a_numeric_user_id_is_the_owners_turn(helper, emitted):
 
 
 def _broken_store(*a, **k):
-    raise RuntimeError('database is locked')
+    """A store that cannot be opened, as SQLAlchemy says it (a locked SQLite
+    file): the failure the readers take as "not read" (rv_cam2 N2)."""
+    from sqlalchemy.exc import OperationalError
+    raise OperationalError('SELECT 1', {}, Exception('database is locked'))
 
 
 def test_a_consent_store_failure_still_says_no_frame(helper, emitted, monkeypatch):

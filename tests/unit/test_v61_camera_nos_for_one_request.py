@@ -10,8 +10,8 @@ does not stand.  The Nos written before were all standing, so without this
 step every agent once told "Don't allow" would never be asked again.
 
 Only a card's No is taken back: one naming an agent, on an ask never
-granted, with nothing allowing the agent now and no "Allow ALL agents"
-standing when it was given.  A No under allow-all is the deliberate off for
+granted, with no "Allow ALL agents" standing when it was given (one given
+later, standing or not, does not make it an off).  A No under allow-all is the deliberate off for
 one agent (Admin's Off, the chat's Turn_Off_Permission) and stands, and so
 do every other type's Nos, an unnamed agent's, and a turned-off grant.
 
@@ -79,6 +79,11 @@ ROWS = [
     # all agents later, and revoked that too.  Nothing stood at the No.
     (('cam-no-before-all', 'owner-5', '57', 'camera_capture', None, _at(5), None), True),
     (('cam-all-5', 'owner-5', None, 'camera_capture', _at(40), _at(50), None), False),
+    # The same, with that later allow-all still standing (rv_cam2 N3): no
+    # allow-all stood at the No, so it is a card's No.  Left standing, the
+    # agent would be refused for good once the allow-all is revoked.
+    (('cam-no-before-standing-all', 'owner-10', '61', 'camera_capture', None, _at(5), None), True),
+    (('cam-all-10', 'owner-10', None, 'camera_capture', _at(40), None, None), False),
     # Another type's No stands: a polling gate's card would ask every tick.
     (('cc-no', OWNER, '54', 'computer_control', None, _at(10), None), False),
     # The screen loop's ask names no agent: its No stands.

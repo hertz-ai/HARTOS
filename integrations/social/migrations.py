@@ -237,11 +237,12 @@ def _v61_feed_nos_for_one_request(engine) -> bool:
     written out so this step keeps its meaning if that map grows.
 
     Only a No that names an agent, on an ask row never granted, standing
-    now, with nothing allowing that agent now and no "Allow ALL agents" of
-    its owner standing when it was given: a No under allow-all is the
-    deliberate off for one agent (Admin's Off, the chat's Turn_Off_Permission)
-    and keeps standing, and a No on a grant that was given (granted_at set)
-    turned off what was allowed.  On disk a card's No cannot be told from
+    now, with no "Allow ALL agents" of its owner standing when it was given
+    (granted at or before it and not revoked before it): a No under
+    allow-all is the deliberate off for one agent (Admin's Off, the chat's
+    Turn_Off_Permission) and keeps standing, and a No on a grant that was
+    given (granted_at set) turned off what was allowed.  An allow-all given
+    after the No, standing or not, does not make it an off (rv_cam2 N3).  On disk a card's No cannot be told from
     those otherwise.  The rows are read with a plain SELECT and written one
     by one: MySQL refuses an UPDATE that reads its own table."""
     from sqlalchemy import inspect as sa_inspect
@@ -260,9 +261,9 @@ def _v61_feed_nos_for_one_request(engine) -> bool:
                 "AND a.consent_type = n.consent_type "
                 "AND a.agent_id IS NULL AND a.scope = '*' "
                 "AND a.granted_at IS NOT NULL "
+                "AND a.granted_at <= n.revoked_at "
                 "AND (a.revoked_at IS NULL "
-                "OR (a.granted_at <= n.revoked_at "
-                "AND a.revoked_at >= n.revoked_at)))")).fetchall()]
+                "OR a.revoked_at >= n.revoked_at))")).fetchall()]
             for rid in ids:
                 conn.execute(text(
                     "UPDATE user_consents SET reopened_at = revoked_at "
