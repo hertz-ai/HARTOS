@@ -43,8 +43,7 @@ import json
 import logging
 import os
 import threading
-from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 
 from core.constants import SUPPORTED_LANG_DICT
 from core.platform_paths import get_db_path, legacy_documents_db_path
@@ -159,22 +158,28 @@ def _global_lang() -> Optional[str]:
 
 def _person_lang(user_id, prompt_id) -> Optional[str]:
     """The language chosen for this person in this agent: `preferred_language`
-    in their store for it (person_store_for), the narrowest scope (#348).
+    as the agent reads this person's memory (core.agent_tools.memory_view:
+    their own store for it, person_store_for, over the agent's store, which
+    a creator's for_everyone save and anything saved before the per-person
+    ruling live in), the narrowest scope (#348).  Their own value wins.
     Only that key: a language being learned, or a home language saved
     earlier, is not the reply language (review of #348, F2); stt_languages
     still hears them all.  None without both ids, without a value that
-    names a language, or when the store cannot be read (logged)."""
+    names a language, or when the stores cannot be read (logged)."""
     if not (user_id and prompt_id):
         return None
     try:
-        from core.agent_tools import person_store_for
+        from core.agent_tools import memory_view, person_store_for
         from core.cache_loaders import load_agent_data
-        store = load_agent_data(person_store_for(user_id, prompt_id))
+        own_key = person_store_for(user_id, prompt_id)
+        stores = {prompt_id: load_agent_data(prompt_id) or {},
+                  own_key: load_agent_data(own_key) or {}}
+        value = memory_view(stores, prompt_id, f'{user_id}_{prompt_id}').get(
+            'preferred_language')
     except Exception:
         logger.warning("The language chosen for this person in this agent could not be "
                        "read; the wider scopes apply", exc_info=True)
         return None
-    value = store.get('preferred_language') if isinstance(store, dict) else None
     # language_codes gives base codes, so each is looked up whole: a
     # two-letter prefix test drops 'doi', 'mni', 'mai' and 'brx' (review of
     # #348, F-F).

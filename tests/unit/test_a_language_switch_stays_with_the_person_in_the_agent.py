@@ -97,6 +97,19 @@ def test_the_reply_reads_preferred_language_not_another_language_key(stores):
     assert user_lang.get_preferred_lang('en', user_id='u1', prompt_id='p1') == 'hi'
 
 
+def test_the_reply_reads_the_persons_memory_as_the_agent_does(stores):
+    """Review rv_back F3: a preferred_language the agent keeps for everyone (its own store, a
+    creator's for_everyone save) is what the agent reads for a person with none of their own
+    (core.agent_tools.memory_view), so the reply reads it too; the person's own value still
+    wins."""
+    from core.agent_tools import person_store_for
+    user_lang.set_preferred_lang('en')
+    cache_loaders.save_agent_data('p1', {'preferred_language': 'hi'})
+    cache_loaders.save_agent_data(person_store_for('u2', 'p1'), {'preferred_language': 'ta'})
+    assert user_lang.get_preferred_lang('en', user_id='u1', prompt_id='p1') == 'hi'
+    assert user_lang.get_preferred_lang('en', user_id='u2', prompt_id='p1') == 'ta'
+
+
 def test_the_person_in_the_agent_is_heard_in_the_switched_language(stores):
     user_lang.set_preferred_lang('en')
     user_lang.set_preferred_lang('ta', user_id='u1', prompt_id='p1')
