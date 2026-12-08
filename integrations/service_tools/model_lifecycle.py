@@ -1063,6 +1063,25 @@ class ModelLifecycleManager:
         except Exception:
             return False
 
+    def load_crosses_vram_line(self, name: str, need_gb: float) -> bool:
+        """True when a load of ``need_gb`` now would leave the card at or over the pressure line
+        (_detect_vram_pressure's), for a model pressure could take (not pinned, not in use).
+        False for an unknown card, as before (#181, hartos-c9 verdict 12-08)."""
+        if self.pinned_or_in_use(name):
+            return False
+        try:
+            from .vram_manager import vram_manager
+        except ImportError:
+            logger.debug("load_crosses_vram_line: card not read for %s", name, exc_info=True)
+            return False
+        # The total first: a card with no total is an unknown card, answered before its free
+        # VRAM is read (hartos-c9 verdict F3; slot 1208c: free read first failed a face start).
+        total = vram_manager.get_total_vram()
+        if total <= 0:
+            return False
+        free = vram_manager.get_free_vram()
+        return (total - (free - need_gb)) / total * 100 >= self._vram_pressure_pct
+
     def _detect_ram_pressure(self) -> bool:
         """True if system RAM usage exceeds threshold."""
         try:

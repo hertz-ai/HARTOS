@@ -347,6 +347,22 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+        # Any swap made for this load (Step 1 just below, the yield, or the generic one further
+        # down) is given back on every exit where the load does not end on the GPU (review
+        # rv_face5 G1).
+        undo_owed = False
+        # #181: a row with no CPU arm (the face, media_agent.py) that fits the card but would leave
+        # it over the lifecycle's pressure line is unloaded by pressure once idle (live 12-08:
+        # replies heard, not seen).  Its load asks Step 1 first (the 4B's projector to the CPU,
+        # owner 12-02 "projector first"); a row with a CPU arm loads as before.
+        if (fit == 'gpu' and entry.supports_gpu and entry.vram_gb > 0
+                and entry.model_type != 'llm' and not entry.pinned
+                and not (entry.supports_cpu or entry.supports_cpu_offload)):
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            if (get_model_lifecycle_manager().load_crosses_vram_line(
+                    self._lifecycle_name(entry), entry.vram_gb)
+                    and self._step_chat_model_down(entry)):
+                undo_owed = True
         # A row gives the GPU up to the model types it lists (ModelEntry.gpu_yields_to, data on the
         # rows) only when the two do not fit on it together: with room, both run (owner 2026-11-29:
         # "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH MORE VRAM WE
@@ -361,9 +377,6 @@ class ModelOrchestrator:
         # fit or the load fails (undo_swap); and the person is told once the load is on the GPU
         # (review rv_face5 M1: never before the outcome).
         moved = []
-        # Any swap made for this load (the yield above or the generic one below) is given back on
-        # every exit where the load does not end on the GPU (review rv_face5 G1).
-        undo_owed = False
         if fit != 'gpu' and cs['gpu_available'] and entry.supports_gpu and entry.vram_gb > 0:
             yielders = self.rows_yielding_to(entry)
             freed = sum(o.vram_gb or 0.0 for o in yielders)
