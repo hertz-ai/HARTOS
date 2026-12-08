@@ -1466,6 +1466,16 @@ _CATALOG_ID_TO_FASTER_WHISPER_SIZE = {
     'stt-faster-whisper-large':  'large-v3',
 }
 
+
+def stt_row_runs_here(entry_id) -> bool:
+    """True when this computer's speech path can run the catalog row: a
+    faster-whisper size or a sherpa-onnx model, the two maps above that
+    select_whisper_model and the engine chain pick and load by.  Any other
+    speech row, such as a Hugging Face repo added from Model Management, has
+    nothing here that runs it yet."""
+    return (entry_id in _CATALOG_ID_TO_FASTER_WHISPER_SIZE
+            or entry_id in _CATALOG_ID_TO_SHERPA)
+
 #: Sizes whose CTranslate2 weights are not under Systran's name.  Systran never
 #: published large-v3-turbo; faster-whisper's own size map (1.2.1) loads it from
 #: this repo, so the fetch and the on-disk check must look there too.  Kept in
