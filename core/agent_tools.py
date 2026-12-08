@@ -390,6 +390,19 @@ def camera_turn_id() -> str:
     return str(turn_request_id() or '')
 
 
+def camera_task_id() -> str:
+    """The person's request a camera or screen tool runs in: the bound turn
+    (camera_turn_id), else the request id /chat set on this thread (the
+    LangChain chat path binds no turn: get_ans runs its tools on the /chat
+    thread), '' when neither.  The bound id first, for the reason
+    recall_runs_on_a_background_turn gives (review of efd223acf, finding 5).
+    The one spelling of that pair: the background-turn refusal names it, and
+    consent_service.ask_owner keys the owner's No for one request by it
+    (owner 2026-12-08: a No stops repeat cards within that request only)."""
+    from hartos.threadlocal import thread_local_data
+    return camera_turn_id() or str(thread_local_data.get_request_id() or '')
+
+
 def turn_may_see_the_camera() -> bool:
     """True only inside a person's own turn: the one turn that may read what
     that person's camera and screen show (the live frame, the caption window,
@@ -588,9 +601,7 @@ def camera_refusal_on_a_background_turn(tool_name: str):
     here, as that check reads them.  The refusal names the id the check read."""
     if not recall_runs_on_a_background_turn():
         return None
-    from hartos.threadlocal import thread_local_data
-    return camera_refusal(
-        tool_name, camera_turn_id() or thread_local_data.get_request_id())
+    return camera_refusal(tool_name, camera_task_id())
 
 
 def waiting_for_person_reply(action_id) -> str:

@@ -3397,10 +3397,13 @@ def _request_consent(action: str, label: str, input_text: str) -> str:
     prompt id, not the capability label the tool wrapper passes.
     """
     # The ask itself is consent_service.ask_owner, shared with the camera
-    # tool's own ask (hartos.helper), so the two cannot drift apart.
+    # tool's own ask (hartos.helper), so the two cannot drift apart: one
+    # card per request that needs the part, even after an earlier No (owner
+    # 2026-12-08), and none once the owner turned it off for this agent.
     from integrations.social.consent_service import (
-        ASK_FAILED, NO_OWNER, NOT_HERE, OWNER_ALLOWED, OWNER_SAID_NO,
-        ask_owner, central_lacks, consent_type_for_action)
+        ASK_FAILED, NO_FOR_THIS_TASK, NO_OWNER, NOT_HERE, NOT_THE_OWNER,
+        OWNER_ALLOWED, OWNER_SAID_NO, ask_owner, central_lacks,
+        consent_type_for_action, way_back_on)
 
     log = logging.getLogger(__name__)
     consent_type = consent_type_for_action(action)
@@ -3408,8 +3411,12 @@ def _request_consent(action: str, label: str, input_text: str) -> str:
         log.error('_request_consent: %r maps to no consent type', action)
         return (f"Could not request {label.lower()} access — this computer "
                 f"records no permission for '{action}'.")
+    # The turn's own user, as the camera tool's ask passes it: only the
+    # owner's turn can be served by this computer's camera or screen, so
+    # another person's turn asks nobody (rv_cam F9).
     outcome = ask_owner(consent_type, f'{label} access needed: {input_text}'.strip(),
-                        thread_local_data.get_prompt_id())
+                        thread_local_data.get_prompt_id(),
+                        turn_user=thread_local_data.get_user_id())
     if outcome == NOT_HERE:
         return f"Not asked: central has no {central_lacks(consent_type)}."
     if outcome == NO_OWNER:
@@ -3417,11 +3424,20 @@ def _request_consent(action: str, label: str, input_text: str) -> str:
                     '(HEVOLVE_OWNER_USER_ID is not set)', label)
         return (f"Not asked: nobody is signed in on this computer who could "
                 f"allow {label.lower()} access.")
+    if outcome == NOT_THE_OWNER:
+        return (f"Not asked: {label.lower()} access on this computer is its "
+                f"owner's to allow, and this chat is not the owner's, so no "
+                f"answer could serve it.")
     if outcome == OWNER_ALLOWED:
         return f"{label} access is already allowed — go ahead."
+    if outcome == NO_FOR_THIS_TASK:
+        return (f"The owner of this computer said no to {label.lower()} "
+                f"access for this request; a later request that needs it "
+                f"asks again.")
     if outcome == OWNER_SAID_NO:
-        return (f"The owner of this computer said no to "
-                f"{label.lower()} access.")
+        return (f"The owner of this computer turned {label.lower()} access "
+                f"off for this agent. "
+                f"{way_back_on(consent_type, f'{label.lower()} access')}.")
     if outcome == ASK_FAILED:
         return (f"Could not request {label.lower()} access — the permission "
                 f"system is unavailable.")
@@ -10581,8 +10597,15 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             _voice = None
             if avatar_id is not None:
                 try:
-                    from core.teacher_avatar import voice_reference
+                    from core.teacher_avatar import lookup_avatar, voice_reference
                     _voice = voice_reference(avatar_id)
+                    # The avatar's gender goes with the line (#123; the same cached row):
+                    # kokoro picks a preset for it; Piper and MMS have none and ignore it.
+                    # Unknown: nothing is passed, never 'male'.
+                    _gender = lookup_avatar(avatar_id).get('gender')
+                    if _gender:
+                        from functools import partial
+                        synthesize_text = partial(synthesize_text, voice_gender=_gender)
                 except Exception as _ve:
                     app.logger.debug(
                         f"TTS: voice of avatar {avatar_id} skipped: {_ve}")

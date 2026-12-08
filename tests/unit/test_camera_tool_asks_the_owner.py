@@ -179,10 +179,12 @@ def _as_agent(prompt_id):
     return thread_local_data.turn_of(prompt_id)
 
 
-def test_a_no_to_one_agent_stops_the_next_agents_automatic_ask(helper, emitted):
-    """F2.  The camera is one device and the owner's last answer about it
-    stands (consent_service.feed_said_no).  Pre-fix: a "Don't allow" on
-    agent 54's card, and agent 55's next no-frame call filed a new card."""
+def test_a_no_to_one_agent_leaves_the_next_agents_ask(helper, emitted):
+    """Owner 2026-12-08: "every new task that needs the camera sends one
+    card, even after an earlier No".  A "Don't allow" on agent 54's card
+    is 54's, for that request: agent 55's no-frame call files its own card.
+    Before, stop_at_last_no read the owner's last No (feed_said_no) as
+    every agent's and 55 asked nobody (review F2 of 7f281204b)."""
     from integrations.social.consent_service import ConsentService
     with _as_agent('54'):
         _call(helper, OWNER)
@@ -191,14 +193,18 @@ def test_a_no_to_one_agent_stops_the_next_agents_automatic_ask(helper, emitted):
     emitted.clear()
     with _as_agent('55'):
         text = _call(helper, OWNER)
-    assert _asks(emitted) == [], emitted
-    assert _camera_rows() == [(False, True, '54')], _camera_rows()
-    assert 'said no' in text.lower(), text
+    asks = _asks(emitted)
+    assert len(asks) == 1 and asks[0]['agent_id'] == '55', emitted
+    assert sorted(_camera_rows(), key=lambda r: r[2]) == [
+        (False, True, '54'), (False, False, '55')], _camera_rows()
+    assert 'asked' in text.lower() and 'said no' not in text.lower(), text
 
 
-def test_a_revoked_camera_is_not_asked_for_again(helper, emitted):
-    """F2.  Allowed for all agents, then revoked on the privacy page: the
-    next agent's no-frame call files nothing.  Pre-fix it filed a card."""
+def test_a_revoked_camera_is_asked_for_in_the_next_task(helper, emitted):
+    """Allowed for all agents, then revoked on the privacy page: the next
+    request that needs the camera files one card (owner 2026-12-08: "even
+    after an earlier No").  Before, the revoke stopped every automatic ask
+    (stop_at_last_no)."""
     from integrations.social.consent_service import ConsentService
     with db_session(commit=True) as db:
         ConsentService.grant_consent(db, OWNER, 'camera_capture')
@@ -207,9 +213,11 @@ def test_a_revoked_camera_is_not_asked_for_again(helper, emitted):
     emitted.clear()
     with _as_agent('54'):
         text = _call(helper, OWNER)
-    assert _asks(emitted) == [], emitted
-    assert _camera_rows() == [(False, True, None)], _camera_rows()
-    assert 'said no' in text.lower(), text
+    asks = _asks(emitted)
+    assert len(asks) == 1 and asks[0]['agent_id'] == '54', emitted
+    assert sorted(_camera_rows(), key=lambda r: r[2] or '') == [
+        (False, True, None), (False, False, '54')], _camera_rows()
+    assert 'asked' in text.lower() and 'said no' not in text.lower(), text
 
 
 def test_an_agents_ask_answered_for_all_agents_is_not_asked_again(helper, emitted):
@@ -347,14 +355,14 @@ def test_ask_owner_never_lets_a_store_error_out(monkeypatch):
     monkeypatch.setenv('HEVOLVE_OWNER_USER_ID', OWNER)
     monkeypatch.setattr(models, 'db_session', _broken_store)
     assert cs.ask_owner('camera_capture', 'look', '54') == cs.ASK_FAILED
-    assert cs.ask_owner('camera_capture', 'look', '54',
-                        stop_at_last_no=True) == cs.ASK_FAILED
 
 
 def test_the_deliberate_ask_keeps_a_no_to_one_agent_that_agents():
-    """F2's other half.  Request_Camera_Access is the agent asking in so many
-    words, and the card's "Don't allow this agent" is per agent: a No to
-    agent 54 leaves agent 55's own ask open."""
+    """F2's other half.  The card's "Don't allow this agent" is per agent and,
+    for the camera, per request (owner 2026-12-08): agent 54 is not asked
+    again in the request that got the No (NO_FOR_THIS_TASK), and agents 55
+    and 56 each ask in their own.  No request is bound here, so all the
+    calls are one request ('')."""
     from integrations.social import consent_service as cs
     from integrations.social.consent_service import ConsentService
     with patch.dict(os.environ, {'HEVOLVE_OWNER_USER_ID': OWNER}), \
@@ -363,11 +371,10 @@ def test_the_deliberate_ask_keeps_a_no_to_one_agent_that_agents():
         assert cs.ask_owner('camera_capture', 'look', '54') == cs.OWNER_ASKED
         with db_session(commit=True) as db:
             ConsentService.decline(db, OWNER, 'camera_capture', agent_id='54')
-        assert cs.ask_owner('camera_capture', 'look', '54') == cs.OWNER_SAID_NO
+        assert cs.ask_owner('camera_capture', 'look', '54') == cs.NO_FOR_THIS_TASK
         assert cs.ask_owner('camera_capture', 'look', '55') == cs.OWNER_ASKED
-        assert cs.ask_owner('camera_capture', 'look', '56',
-                            stop_at_last_no=True) == cs.OWNER_SAID_NO
-    assert sorted(a or '' for _, _, a in _camera_rows()) == ['54', '55']
+        assert cs.ask_owner('camera_capture', 'look', '56') == cs.OWNER_ASKED
+    assert sorted(a or '' for _, _, a in _camera_rows()) == ['54', '55', '56']
 
 
 def test_source_guard_the_two_camera_asks_are_one_ask():

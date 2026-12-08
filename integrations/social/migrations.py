@@ -11,7 +11,7 @@ from .models import get_engine, Base
 
 logger = logging.getLogger('hevolve_social')
 
-SCHEMA_VERSION = 60
+SCHEMA_VERSION = 61
 
 
 # Tables that hold tenant-scoped user content. v40 adds a nullable
@@ -225,6 +225,55 @@ def _v60_consent_paired_user_id(engine) -> bool:
             logger.warning("v60 migration: ADD COLUMN user_consents."
                            "paired_user_id failed: %s", e)
     return _has()
+
+
+def _v61_feed_nos_for_one_request(engine) -> bool:
+    """Give each camera or screen No already on disk that a card's plain
+    "Don't allow" wrote the meaning that answer has now: a No for one
+    request (consent_service.ConsentService.decline's stamp, reopened_at =
+    revoked_at).  Owner 2026-12-08: "every new task that needs the camera
+    sends one card, even after an earlier No".  True when done.  The two
+    types are the feeds as they stand at v61 (consent_service._CONSENT_FEED),
+    written out so this step keeps its meaning if that map grows.
+
+    Only a No that names an agent, on an ask row never granted, standing
+    now, with nothing allowing that agent now and no "Allow ALL agents" of
+    its owner standing when it was given: a No under allow-all is the
+    deliberate off for one agent (Admin's Off, the chat's Turn_Off_Permission)
+    and keeps standing, and a No on a grant that was given (granted_at set)
+    turned off what was allowed.  On disk a card's No cannot be told from
+    those otherwise.  The rows are read with a plain SELECT and written one
+    by one: MySQL refuses an UPDATE that reads its own table."""
+    from sqlalchemy import inspect as sa_inspect
+    if 'user_consents' not in sa_inspect(engine).get_table_names():
+        return True
+    try:
+        with engine.connect() as conn:
+            ids = [r[0] for r in conn.execute(text(
+                "SELECT n.id FROM user_consents n "
+                "WHERE n.consent_type IN ('camera_capture', 'screen_capture') "
+                "AND n.agent_id IS NOT NULL AND n.granted_at IS NULL "
+                "AND n.revoked_at IS NOT NULL "
+                "AND (n.reopened_at IS NULL OR n.reopened_at < n.revoked_at) "
+                "AND NOT EXISTS (SELECT 1 FROM user_consents a "
+                "WHERE a.user_id = n.user_id "
+                "AND a.consent_type = n.consent_type "
+                "AND a.agent_id IS NULL AND a.scope = '*' "
+                "AND a.granted_at IS NOT NULL "
+                "AND (a.revoked_at IS NULL "
+                "OR (a.granted_at <= n.revoked_at "
+                "AND a.revoked_at >= n.revoked_at)))")).fetchall()]
+            for rid in ids:
+                conn.execute(text(
+                    "UPDATE user_consents SET reopened_at = revoked_at "
+                    "WHERE id = :id"), {'id': rid})
+            conn.commit()
+    except Exception as e:
+        logger.warning("v61 migration: camera and screen nos not rewritten: %s", e)
+        return False
+    logger.info("v61 migration: %d camera or screen no(s) for one agent's card "
+                "now ask again in the next request", len(ids))
+    return True
 
 
 def _v58_consent_reopened_at(engine) -> bool:
@@ -2253,6 +2302,23 @@ def run_migrations():
         else:
             logger.warning("v60 migration: user_consents.paired_user_id is "
                            "still missing; retrying on the next boot")
+
+    if current < 61:
+        # v61 (2026-12-08): a plain "Don't allow" on an agent's camera or
+        # screen card is a No for that request only (owner 2026-12-08), and
+        # the Nos those cards wrote before are given that meaning
+        # (_v61_feed_nos_for_one_request).  Their card had said the No
+        # "lasts until you allow it again in Privacy settings"; the ruling
+        # retires that.  DATA, behind the version like v58's column: stamped
+        # only once the rows are written, on an unbroken ladder.
+        logger.info("HevolveSocial: migrating to v61 (camera and screen nos "
+                    "for one request)")
+        if (_v61_feed_nos_for_one_request(engine)
+                and get_schema_version(engine) >= 60):
+            set_schema_version(engine, 61)
+        else:
+            logger.warning("v61 migration: not stamped; retrying on the next "
+                           "boot")
 
     # v56's DATA repair, deliberately OUTSIDE the version gate above.
     #

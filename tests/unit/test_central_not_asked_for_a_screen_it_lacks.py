@@ -256,33 +256,94 @@ def test_visual_agent_on_a_hive_node_with_no_screen_asks_the_owner(
 # ── Request_Camera_Access: the agent asking in so many words ──────────────
 # (review of HARTOS f40e02e1a, F3: _request_consent had no behaviour test.)
 
-def _camera_no_for_agent(monkeypatch, agent):
-    """The owner pressed "Don't allow this agent" on ``agent``'s camera card."""
+def _owners_turn(monkeypatch):
+    """The turn is the owner's own (the user /chat sets on the thread):
+    only that turn's ask is filed (rv_cam F9), and a thread keeps what an
+    earlier test set on it."""
+    from hartos.threadlocal import thread_local_data
+    monkeypatch.setattr(thread_local_data, 'get_user_id', lambda: OWNER)
+
+
+def _camera_no_for_agent(monkeypatch, agent, **how):
+    """The owner pressed "Don't allow this agent" on ``agent``'s camera card
+    (``how``: never_ask_again=True for "Never ask again for this agent")."""
     from integrations.social import consent_service, models
     from integrations.social.consent_service import ConsentService
     monkeypatch.setattr(consent_service, '_embodied_feed_from_consent',
                         lambda *a, **k: None)
     with models.db_session() as db:
         ConsentService.request_consent(db, OWNER, 'camera_capture', agent_id=agent)
-        ConsentService.decline(db, OWNER, 'camera_capture', agent_id=agent)
+        ConsentService.decline(db, OWNER, 'camera_capture', agent_id=agent, **how)
 
 
-def test_request_camera_access_after_a_no_says_so(consents, monkeypatch):
+def test_request_camera_access_after_a_no_says_so_for_that_request(consents,
+                                                                   monkeypatch):
+    """Owner 2026-12-08: a No on an agent's camera card is for the request
+    that asked; a later request that needs the camera asks again.  So the
+    same request is told so, with no second card, and the next one sends
+    the card again (its one row)."""
+    import hart_intelligence_entry as hie  # noqa: TID251 -- the tool under test lives here
+    from core.llm_outbound_logger import request_id_context
+    from hartos.threadlocal import thread_local_data
+    _owners_turn(monkeypatch)
+    with thread_local_data.turn_of('54'):
+        with request_id_context('req-1'):
+            assert 'request sent' in hie._request_capability_consent('look at me')
+            _camera_no_for_agent(monkeypatch, '54')
+            del consents[:]
+            reply = hie._request_capability_consent('look at me')
+            assert reply == ('The owner of this computer said no to camera '
+                             'access for this request; a later request that '
+                             'needs it asks again.')
+            assert consents == []
+        with request_id_context('req-2'):
+            reply = hie._request_capability_consent('look at me')
+    assert 'request sent' in reply, reply
+    assert [a['agent_id'] for a in consents] == ['54']
+    assert _rows('camera_capture') == 1
+
+
+def test_request_camera_access_after_never_ask_again_says_the_way_back(
+        consents, monkeypatch):
+    """The card's "Never ask again for this agent" is the per-agent off: no
+    request asks again, and the reply says where the owner turns it back on
+    (consent_service.way_back_on)."""
     import hart_intelligence_entry as hie  # noqa: TID251 -- the tool under test lives here
     from hartos.threadlocal import thread_local_data
-    _camera_no_for_agent(monkeypatch, '54')
+    from integrations.social.consent_service import way_back_on
+    _owners_turn(monkeypatch)
+    _camera_no_for_agent(monkeypatch, '54', never_ask_again=True)
+    del consents[:]
     with thread_local_data.turn_of('54'):
         reply = hie._request_capability_consent('look at me')
-    assert reply == 'The owner of this computer said no to camera access.'
+    assert reply == ('The owner of this computer turned camera access off for '
+                     'this agent. '
+                     + way_back_on('camera_capture', 'camera access') + '.')
+    assert consents == []
+
+
+def test_request_camera_access_for_another_persons_turn_asks_nobody(
+        consents, monkeypatch):
+    """rv_cam F9: the frames are keyed by the owner's own window, so a turn
+    of another person can never be served; nobody is asked, as the camera
+    tool's own ask already does (turn_user)."""
+    import hart_intelligence_entry as hie  # noqa: TID251 -- the tool under test lives here
+    from hartos.threadlocal import thread_local_data
+    monkeypatch.setattr(thread_local_data, 'get_user_id', lambda: 'someone-else')
+    with thread_local_data.turn_of('54'):
+        reply = hie._request_capability_consent('look at me')
+    assert reply.startswith('Not asked:'), reply
+    assert consents == [] and _rows('camera_capture') == 0
 
 
 def test_request_camera_access_from_another_agent_still_asks(consents,
                                                              monkeypatch):
     """The card's "Don't allow this agent" is per agent: another agent that
-    asks in so many words is asked (the camera tool's own ask stops at the
-    owner's last No; this one does not)."""
+    asks in so many words is asked, as the camera tool's own ask is (owner
+    2026-12-08: a No only stops repeat cards in the request that got it)."""
     import hart_intelligence_entry as hie  # noqa: TID251 -- the tool under test lives here
     from hartos.threadlocal import thread_local_data
+    _owners_turn(monkeypatch)
     _camera_no_for_agent(monkeypatch, '54')
     del consents[:]
     with thread_local_data.turn_of('55'):
