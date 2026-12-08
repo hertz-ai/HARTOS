@@ -9859,16 +9859,19 @@ _tts_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='tts_async'
 
 # --- Language persistence (DRY: one write path, core.user_lang) ---
 
-def _persist_language(lang: str) -> bool:
+def _persist_language(lang: str, **scope) -> bool:
     """Thin shim for backward compatibility.  Real implementation is in
-    core.user_lang.set_preferred_lang — atomic write + on_lang_change
-    subscriber bus (for draft eviction etc.).
+    core.user_lang.set_preferred_lang — the scoped write of the CSS-like
+    cascade (#348: a turn's user_id + prompt_id keep its language with the
+    person in that agent; ``if_unset`` writes the device only when it has
+    no language yet), atomic write + on_lang_change subscriber bus (for
+    draft eviction etc.).
 
     Kept as a named function here because older code in this file +
     downstream refs import it; new code should call the core API
     directly."""
     from core.user_lang import set_preferred_lang
-    return set_preferred_lang(lang)
+    return set_preferred_lang(lang, **scope)
 
 
 def _vision_keyword_override(prompt: str) -> bool:
@@ -11720,23 +11723,27 @@ def _chat_view():
             'response': None,
         }), 413
 
-    # Fall back to the canonical hart_language.json when frontend omits
-    # preferred_lang.  Previously defaulted to 'en' which bypassed the
-    # draft skip-gate for Tamil (hart_language.json says 'ta' but /chat
-    # never read it).  Single source of truth: core.user_lang.
-    _req_lang = data.get('preferred_lang') or data.get('language')
-    if _req_lang and _req_lang.strip():
-        preferred_lang = _req_lang.strip()
-    else:
-        try:
-            from core.user_lang import get_preferred_lang
-            preferred_lang = get_preferred_lang()
-        except Exception:
-            preferred_lang = 'en'
+    # The turn's language, narrowest scope first (core.user_lang, #348):
+    # what was chosen for this person in this agent, then the language the
+    # client sends, then the device's (hart_language.json, env, onboarding).
+    # Previously defaulted to 'en' which bypassed the draft skip-gate for
+    # Tamil (hart_language.json says 'ta' but /chat never read it).
+    # Single source of truth: core.user_lang.
+    _req_lang = (data.get('preferred_lang') or data.get('language') or '').strip()
+    try:
+        from core.user_lang import get_preferred_lang
+        preferred_lang = get_preferred_lang(_req_lang or None, user_id=user_id,
+                                            prompt_id=data.get('prompt_id'))
+    except Exception:
+        app.logger.warning("chat: the turn's language could not be read; it takes the "
+                           "client's or English", exc_info=True)
+        preferred_lang = _req_lang or 'en'
 
-    # Persist language preference so next startup warm-up loads the right
+    # Persist the client's language so next startup warm-up loads the right
     # TTS + right draft-boot decision (see llama_config.should_boot_draft
-    # cohort gate, commit 12c9304).
+    # cohort gate, commit 12c9304), only while the device has no language
+    # yet (#348, review F3): the desktop page sends its language on every
+    # turn, and writing it every time overwrote a language set on purpose.
     #
     # PREVIOUS BUGGY LOGIC (removed 2026-04-15):
     #   if preferred_lang != 'en' and not _lang_persisted and not file_exists:
@@ -11753,8 +11760,8 @@ def _chat_view():
     #
     # `_persist_language` now read-first-skips-if-unchanged internally,
     # so calling it every request is cheap (~10us stat call).
-    if preferred_lang:
-        _persist_language(preferred_lang)
+    if _req_lang:
+        _persist_language(_req_lang, if_unset=True)
     # request_id may arrive as a multipart/urlencoded FORM field (Android OkHttp)
     # rather than in the JSON body — read both so the thread-local id (and every
     # downstream foreground/yield + log correlation) is never silently empty.
@@ -12347,6 +12354,17 @@ def _chat_view():
                                           'r', encoding='utf-8') as _bf:
                                     _bdata = json.load(_bf)
                             except Exception:
+                                # This branch runs only after the elif above
+                                # found the file, so a read that fails is
+                                # unexpected: the build still resumes, on no
+                                # goal and no name, and says why (owner
+                                # 07-15: no exception gulped silently).  Once
+                                # per person and agent: review_agents is set
+                                # just below.
+                                app.logger.warning(
+                                    "#485: the saved file of agent %r could not "
+                                    "be read, so its build resumes without its "
+                                    "goal and name", prompt_id, exc_info=True)
                                 _bdata = {}
                             resume_build_input[_ak] = {
                                 'input': _own_build_input(_bdata),
@@ -12454,8 +12472,13 @@ def _chat_view():
                         f'draft classifier: language_change={_lang_change} '
                         f'— overriding preferred_lang for this request'
                     )
-                    # Persist so next requests also use the new language
-                    _persist_language(_lang_change)
+                    # The switch stays with this person in this agent; the
+                    # device's language changes only if it has none (#348).
+                    # The draft branch runs only without a prompt_id, so the
+                    # agent here is the system agent whose id was set aside
+                    # above (review of #348, F-A); a casual turn has none.
+                    _persist_language(_lang_change, user_id=user_id,
+                                      prompt_id=_system_agent_pid, if_unset=True)
 
                 # ONE predicate for "the draft's create-intent is real
                 # enough to route on".  Both the CREATE branch below and

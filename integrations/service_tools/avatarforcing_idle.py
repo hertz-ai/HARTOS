@@ -16,7 +16,9 @@ How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
     predicate, with no stored queue, so a restart loses nothing.
   * The job runs only while the face model is already running (it never starts the model: a video turn
     does that through the lifecycle's own decision, and it never stamps the face as used, so it never
-    keeps a 4.8 GB model loaded for itself), and only when it is quiet (_quiet_enough): no turn
+    keeps a 4.8 GB model loaded for itself; while a clip renders it holds the model in use WITHOUT
+    stamping it, _in_use_hold, so no eviction takes the model from under the clip: live 6 Dec
+    23:24:39 the idle sweep unloaded it mid-clip, #170), and only when it is quiet (_quiet_enough): no turn
     being served (core.foreground.foreground_active: /chat's mark_view), nobody at the computer
     (dispatch.person_using_the_machine, the yield gate's one definition), no chat in the last
     IDLE_QUIET_S (the reply's voice and face are still being made after the handler returns; read
@@ -24,9 +26,12 @@ How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
     face being made (avatarforcing_tool.live_face_open).  It does NOT wait for the 10-minute chat
     cooldown: the face is evicted 600 s after its last live reply, so that window would almost never
     open (review hartos-17, 27 Nov).  The turn signal is polled while the clip is read, and any turn
-    -- voice or video -- stops it at once.  A clip a turn interrupted stays wanted, and each retry
-    waits twice as long (IDLE_RETRY_S up to IDLE_BACKOFF_MAX_S) until one completes.  It is the
-    lowest-priority GPU work.
+    -- voice or video -- stops the read at once; the sidecar's save after the last byte
+    (_wait_until_kept, at most SAVE_WAIT_S) is not interrupted and stays held.  A clip a turn
+    interrupted stays wanted, and each retry waits twice as long (IDLE_RETRY_S up to
+    IDLE_BACKOFF_MAX_S) until one completes.  It is the lowest-priority GPU work: it starts only when
+    quiet, never keeps the model loaded and yields to every turn; only while one clip renders is the
+    model held from eviction.
   * It is a normal sidecar session: POST /session with the idle sound and the portrait, then this module
     reads GET /live.mp4?sid (a viewer is what starts generation) and discards the bytes.  The sidecar's
     save_stream keeps every COMPLETE stream as <sid>.mp4, so when the read ends the file is there; it
@@ -46,6 +51,7 @@ gate (the person just asked for this face) and keeps nothing; it still yields to
 served or a reply's face, and cancel_idle stops it.  One session at a time goes through this
 module, warm or clip.
 """
+import contextlib
 import logging
 import os
 import threading
@@ -242,6 +248,25 @@ def _stop_session(port, sid) -> None:
         logger.debug(f"{TOOL} idle: stop of {sid} not delivered: {e}")
 
 
+def _in_use_hold():
+    """The lifecycle's own in-use hold on the face model for an idle clip being made
+    (model_lifecycle.inference_guard, the hold a reply's face takes in
+    avatarforcing_tool._hold_while_streaming), taken WITHOUT stamping the model used
+    (counts_as_use=False): no eviction takes the model from under the clip, and its idle timer stays
+    where the last live reply put it, so idle work never keeps the model loaded for itself (the rule
+    above; review of #170).  Live 6 Dec 23:24:39 (#170): with no hold the idle sweep unloaded the
+    model in the middle of a clip, 600 s after the last reply.  When the lifecycle cannot be reached
+    the clip is made without the hold, as before, and says so."""
+    try:
+        from .model_lifecycle import get_model_lifecycle_manager
+        return get_model_lifecycle_manager().inference_guard(TOOL, counts_as_use=False)
+    except Exception:
+        logger.warning(f"{TOOL} idle: the model's in-use hold could not be taken; the clip is "
+                       "made without it, and the idle sweep may unload the model under it",
+                       exc_info=True)
+        return contextlib.nullcontext()
+
+
 def _sidecar_port() -> Optional[int]:
     from .runtime_manager import runtime_tool_manager
     return runtime_tool_manager.get_tool_port(TOOL)
@@ -258,6 +283,8 @@ def _turn_in_flight() -> bool:
             return True
         return bool(foreground.foreground_active())
     except Exception:
+        logger.warning(f"{TOOL} idle: could not tell whether a turn is being served; "
+                       "taking one as served, so no idle clip is made now", exc_info=True)
         return True
 
 
@@ -269,6 +296,8 @@ def _seconds_since_user_chat() -> Optional[float]:
         from integrations.agent_engine.dispatch import seconds_since_user_chat
         return seconds_since_user_chat()
     except Exception:
+        logger.warning(f"{TOOL} idle: could not read when the person last chatted; "
+                       "taking it as just now, so no idle clip is made yet", exc_info=True)
         return 0.0
 
 
@@ -287,6 +316,8 @@ def _person_at_the_machine() -> bool:
         from integrations.agent_engine.dispatch import person_using_the_machine
         return person_using_the_machine() is not None
     except Exception:
+        logger.warning(f"{TOOL} idle: could not tell whether a person is at the computer; "
+                       "taking someone as there, so no idle clip is made yet", exc_info=True)
         return True
 
 
@@ -303,6 +334,8 @@ def _quiet_enough() -> bool:
         from .avatarforcing_tool import live_face_open
         return not live_face_open()
     except Exception:
+        logger.warning(f"{TOOL} idle: could not tell whether a reply's face is being made; "
+                       "taking one as made, so no idle clip is made now", exc_info=True)
         return False
 
 
@@ -396,24 +429,29 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
         with _lock:
             _job.update(sid=None, port=None, cancel=False)
         return None
-    try:
-        with requests.get(f'http://127.0.0.1:{port}/live.mp4', params={'sid': sid}, stream=True,
-                          timeout=(5, IDLE_READ_TIMEOUT_S)) as resp:
-            looked = time.monotonic()
-            for _chunk in resp.iter_content(65536):
-                now = time.monotonic()
-                if now - looked < TURN_POLL_S:
-                    continue
-                looked = now
-                if _turn_in_flight():  # any turn, voice or video, takes the GPU back at once
-                    cancel_idle('a turn started')
-                    break
-    finally:
-        with _lock:
-            _job.update(sid=None, port=None)
-            stopped = _job.get('stopped') or _job['cancel']
-    if not stopped:
-        _wait_until_kept(port)
+    # An idle clip holds the model in use, unstamped, while it is made (_in_use_hold); a warm
+    # session takes no hold (warm_session: the model is not kept loaded on its account).  A turn
+    # seen while the clip is read stops the read (below) and the hold goes after it; the save wait
+    # after the last byte (_wait_until_kept, at most SAVE_WAIT_S) stays held.
+    with (_in_use_hold() if not warm_seconds else contextlib.nullcontext()):
+        try:
+            with requests.get(f'http://127.0.0.1:{port}/live.mp4', params={'sid': sid}, stream=True,
+                              timeout=(5, IDLE_READ_TIMEOUT_S)) as resp:
+                looked = time.monotonic()
+                for _chunk in resp.iter_content(65536):
+                    now = time.monotonic()
+                    if now - looked < TURN_POLL_S:
+                        continue
+                    looked = now
+                    if _turn_in_flight():  # any turn, voice or video, takes the GPU back at once
+                        cancel_idle('a turn started')
+                        break
+        finally:
+            with _lock:
+                _job.update(sid=None, port=None)
+                stopped = _job.get('stopped') or _job['cancel']
+        if not stopped:
+            _wait_until_kept(port)
     kept = out / f'{sid}.mp4'
     if not kept.is_file():  # stopped (a live reply) or incomplete: nothing kept, asked again later
         logger.info(f"{TOOL} idle: avatar {avatar_id}'s "
@@ -460,6 +498,8 @@ def warm_session(avatar_id, port) -> bool:
             logger.info(f"{TOOL} idle: no warm session for avatar {avatar_id}: a reply's face is open")
             return False
     except Exception:
+        logger.warning(f"{TOOL} idle: could not tell whether a reply's face is open; "
+                       f"no warm session for avatar {avatar_id}", exc_info=True)
         return False
     try:
         return make_clip(avatar_id, port, warm_seconds=WARM_SECONDS) is not None

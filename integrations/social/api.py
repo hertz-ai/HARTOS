@@ -184,8 +184,8 @@ def link_hevolve():
     (kong_identity.KongBusy) nothing is proven or refused yet, and the
     answer is 503 with Retry-After.
     """
-    from .auth import (generate_jwt, user_for_hevolve_token, user_refusal,
-                       user_refusal_words)
+    from .auth import (generate_jwt, login_check_busy, user_for_hevolve_token,
+                       user_refusal, user_refusal_words)
     from .kong_identity import KongBusy
 
     data = _get_json()
@@ -224,9 +224,7 @@ def link_hevolve():
         return _ok({'user': user.to_dict(), 'token': token},
                    status=201 if created else 200)
     except KongBusy as busy:
-        resp, status = _err(busy.message, 503, code=busy.code)
-        resp.headers['Retry-After'] = str(busy.retry_after)
-        return resp, status
+        return login_check_busy(busy)
     except Exception as e:
         db.rollback()
         logger.error(f"Hevolve link failed: {e}")
