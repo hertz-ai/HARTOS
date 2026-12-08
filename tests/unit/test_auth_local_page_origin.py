@@ -1,0 +1,107 @@
+"""core.auth_local.is_this_servers_page: the page this server served, or a
+non-browser client on this machine, and nothing else.
+
+The stricter sibling of is_safe_csrf_origin, for routes that hand out a
+secret rather than change state (Nunba's /clipboard/latest).
+is_safe_csrf_origin accepts any loopback host on any port, so a page another
+program serves on this machine (a dev server on :3000, Jupyter on :8888)
+passes it; this check wants the exact origin: scheme, host and port.  And the
+Host must be one core.serve.local_server_names gives for the served port, the
+DNS-rebinding barrier for a server with no server_names list of its own.
+
+Nunba's routes.auth.require_this_machines_page imports it rather than
+keeping its own copy (review of Nunba #102).
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+PAGE = 'http://localhost:5000'
+
+
+@pytest.fixture
+def app():
+    from flask import Flask
+    return Flask(__name__)
+
+
+def _check(app, base_url=PAGE, headers=None):
+    """is_this_servers_page for a request to a server listening on 5000.
+    SERVER_PORT is set rather than derived: werkzeug's test environ gives
+    80 for an IPv6 base_url, where a real server gives its bound port."""
+    from core.auth_local import is_this_servers_page
+    with app.test_request_context('/secret', base_url=base_url,
+                                  headers=headers or {},
+                                  environ_overrides={'SERVER_PORT': '5000'}):
+        return is_this_servers_page()
+
+
+@pytest.mark.parametrize('base_url,headers', [
+    (PAGE, {}),
+    (PAGE, {'Origin': PAGE}),
+    (PAGE, {'Referer': f'{PAGE}/local'}),
+    (PAGE, {'Origin': 'HTTP://LOCALHOST:5000'}),
+    ('http://127.0.0.1:5000', {'Origin': 'http://127.0.0.1:5000'}),
+    ('http://[::1]:5000', {'Referer': 'http://[::1]:5000/local'}),
+], ids=['no-browser-headers', 'own-origin', 'own-referer', 'own-origin-case',
+        'own-127-origin', 'own-ipv6-referer'])
+def test_its_own_page_and_a_non_browser_client_pass(app, base_url, headers):
+    assert _check(app, base_url, headers) is True
+
+
+@pytest.mark.parametrize('base_url,headers', [
+    (PAGE, {'Origin': 'http://localhost:8888'}),
+    (PAGE, {'Origin': 'http://127.0.0.1:5000'}),
+    (PAGE, {'Origin': 'http://127.0.0.1:3000'}),
+    (PAGE, {'Referer': 'http://localhost:8888/notebook'}),
+    (PAGE, {'Origin': 'https://localhost:5000'}),
+    (PAGE, {'Origin': 'https://evil.example'}),
+    (PAGE, {'Origin': 'null'}),
+    (PAGE, {'Origin': 'not a url'}),
+    ('http://evil.example:5000', {'Referer': 'http://evil.example:5000/x'}),
+    ('http://evil.example:5000', {}),
+], ids=['other-localhost-port', 'other-loopback-spelling', 'other-127-port',
+        'other-port-referer', 'other-scheme', 'foreign-site', 'opaque-origin',
+        'malformed-origin', 'rebound-host-referer', 'rebound-host-no-referer'])
+def test_any_other_origin_or_host_is_refused(app, base_url, headers):
+    assert _check(app, base_url, headers) is False
+
+
+def test_origin_is_read_before_referer(app):
+    """A cross-origin fetch always sends Origin; a Referer naming this page
+    must not outvote it."""
+    assert _check(app, headers={'Origin': 'http://localhost:8888',
+                                'Referer': f'{PAGE}/local'}) is False
+
+
+def test_the_unix_socket_name_is_not_a_tcp_page(app):
+    """core.serve.UNIX_SOCKET_SERVER_NAME is in local_server_names for every
+    bind; with a port it is no name a TCP client of this port sends."""
+    from core.serve import UNIX_SOCKET_SERVER_NAME
+    assert _check(app, f'http://{UNIX_SOCKET_SERVER_NAME}:5000') is False
+
+
+def test_is_safe_csrf_origin_still_accepts_another_loopback_port(app):
+    """The two checks differ on purpose: state-changing routes keep the
+    looser rule (any loopback page), secrets get this one."""
+    from core.auth_local import is_safe_csrf_origin
+    with app.test_request_context('/x', base_url=PAGE,
+                                  headers={'Origin': 'http://localhost:8888'}):
+        assert is_safe_csrf_origin() is True
+
+
+def test_origin_of_parser():
+    from core.auth_local import _origin_of
+    assert _origin_of('http://localhost:5000/local?q=1') == 'http://localhost:5000'
+    assert _origin_of('HTTP://LocalHost:5000') == 'http://localhost:5000'
+    assert _origin_of('http://[::1]:5000/x') == 'http://[::1]:5000'
+    assert _origin_of('null') == ''
+    assert _origin_of('') == ''
+    assert _origin_of('not a url') == ''
