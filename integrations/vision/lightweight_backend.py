@@ -1289,6 +1289,9 @@ class Qwen08BBackend(VisionBackend):
                 if os.name == 'nt':
                     _kw['creationflags'] = subprocess.CREATE_NO_WINDOW
                 self._server_proc = subprocess.Popen(cmd, **_kw)
+                # Die with this process (core.child_lifecycle).
+                from core.child_lifecycle import bind_to_parent
+                bind_to_parent(self._server_proc)
                 self._log_fh = log_fh
                 # A launch is a use: VisionService's check_idle (on this same
                 # backend) must not unload the server while it loads because
