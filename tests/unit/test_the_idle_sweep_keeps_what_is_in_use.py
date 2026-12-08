@@ -34,7 +34,7 @@ from integrations.service_tools import model_lifecycle as ml
 from integrations.service_tools import model_orchestrator as mo
 
 SPEAKER = 'speaker-campplus-zh-en'
-PHONETIC = 'phonetic-pasketti'
+PHONETIC = 'phonetic-xlsr53'
 WHISPER = 'stt-faster-whisper-small'
 T0 = 1_000_000.0
 

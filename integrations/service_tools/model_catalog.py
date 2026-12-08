@@ -117,6 +117,10 @@ BACKENDS = {
     'api':        'Remote API endpoint',
     'sidecar':    'Subprocess sidecar',
     'in_process': 'In-process Python module',
+    # Speech-to-text engines, by the import names whisper_tool drives
+    # (whisper_tool.STT_ENGINE_IMPORTS): an STT row names the one that runs it.
+    'faster_whisper': 'faster-whisper (CTranslate2) speech-to-text',
+    'sherpa_onnx':    'sherpa-onnx speech-to-text (ONNX Runtime)',
 }
 
 # Backends whose runtime is positively known NOT to be PyTorch.  Anything else
@@ -134,7 +138,8 @@ BACKENDS = {
 # deny-list of torch ones: an unclassified backend keeps today's behaviour
 # (install), so this can never under-install and break an engine at load time.
 # Over-installing wastes minutes; under-installing breaks the feature.
-TORCHLESS_BACKENDS = frozenset({'onnx', 'piper', 'llama.cpp', 'api'})
+# 'sherpa_onnx' is that Moonshine row's backend since 2026-12-08 (it said 'onnx').
+TORCHLESS_BACKENDS = frozenset({'onnx', 'piper', 'llama.cpp', 'api', 'sherpa_onnx'})
 
 
 def backend_requires_torch(backend) -> bool:
@@ -2385,10 +2390,13 @@ class ModelCatalog:
         person made, beside multilingual Whisper).  Model setup fetches it on
         need through the orchestrator's 'phonetic' loader
         (integrations/service_tools/phonetic_tool.py, PhoneticLoader), from one
-        repo at one pinned revision (the row's version).  Pasketti: WavLM Large
-        with a CTC head, fp32 only, IPA out, trained on English-speaking
-        children, so 'en' and never multilingual; its own type keeps every
-        speech-to-text pick off it.  It runs on the CPU while the CPU keeps up
+        repo at one pinned revision (the row's version).  Since 2026-12-08
+        (owner: "phonetic engine shd be language agnotic", "Swap to XLSR-53"):
+        wav2vec2 XLSR-53 with a CTC head over eSpeak phonemes, so the sounds of
+        any language and 'multilingual'; its own type keeps every speech-to-text
+        pick off it.  The row it replaced ('phonetic-pasketti', English only)
+        is retired here when an installed catalog still holds it, so one
+        phonetic model is ever registered.  It runs on the CPU while the CPU keeps up
         live here, measured (tag 'cpu-when-live', matches_compute; owner 11-30);
         the GPU decides once the CPU is measured slow.  A tag, not a capability:
         capabilities are printed into the chat model's prompt (rv_6e20 F2).  The room it runs in is its
@@ -2398,14 +2406,18 @@ class ModelCatalog:
         from integrations.audio.voiceprint import IDLE_S
         from integrations.service_tools.phonetic_tool import (
             PHONETIC_FILES, PHONETIC_LICENSE, PHONETIC_MODEL_ID, PHONETIC_REPO,
-            PHONETIC_REVISION, PHONETIC_WEIGHTS)
+            PHONETIC_REVISION, PHONETIC_WEIGHTS, RETIRED_MODEL_ID)
         from integrations.service_tools.vram_manager import VRAM_BUDGETS
+        if RETIRED_MODEL_ID in self._entries:
+            self.unregister(RETIRED_MODEL_ID, persist=False)
+            logger.info("Retired phonetic row %s (replaced by %s)",
+                        RETIRED_MODEL_ID, PHONETIC_MODEL_ID)
         placement = ['cpu-when-live']
         if self.already_registered(PHONETIC_MODEL_ID, placement_tags=placement):
             return 0
         room_gb = VRAM_BUDGETS[PHONETIC_MODEL_ID][0]
         self.register(ModelEntry(
-            id=PHONETIC_MODEL_ID, name='Phonetic transcriber (Pasketti, IPA)',
+            id=PHONETIC_MODEL_ID, name='Phonetic transcriber (XLSR-53, IPA, any language)',
             model_type=ModelType.PHONETIC, version=PHONETIC_REVISION,
             source='huggingface', repo_id=PHONETIC_REPO,
             files={'model': PHONETIC_WEIGHTS},
@@ -2414,7 +2426,7 @@ class ModelCatalog:
             backend='torch', supports_gpu=True, supports_cpu=True,
             idle_timeout_s=IDLE_S,
             capabilities={'phonetic_ipa': True},
-            languages=['en'],
+            languages=['multilingual'],
             tags=['local', 'phonetic', *placement, f'license:{PHONETIC_LICENSE}'],
         ), persist=False)
         return 1

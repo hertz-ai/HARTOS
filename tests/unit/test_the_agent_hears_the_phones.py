@@ -2,10 +2,12 @@
 
 Owner 2026-11-25: "a catalog entry, a tool that runs it alongside
 multilingual Whisper, and lifecycle registration so it can borrow GPU memory
-and give it back", the On Top of Pasketti phonetic model
-(drivendata/pasketti-phonetic: WavLM Large with a CTC head, fp32 only, 16 kHz
-mono in, IPA out, trained on English-speaking children).  Design note
-design_1125, section C as amended by v3 (N1).
+and give it back".  The model since 2026-12-08 (owner: "phonetic engine shd
+be language agnotic", then "Swap to XLSR-53") is
+facebook/wav2vec2-xlsr-53-espeak-cv-ft: wav2vec2 XLSR-53 with a CTC head,
+16 kHz mono in, eSpeak IPA out for any language, one space between sounds.
+It replaced the On Top of Pasketti model (English-speaking children).
+Design note design_1125, section C as amended by v3 (N1).
 
 The contract:
   * the model is a catalog row of its own type ('phonetic'), set up on need
@@ -182,7 +184,7 @@ class TestThePhonesSitBesideTheVoiceLetter:
         assert model.calls == [] and asks == []
 
     def test_a_worker_error_leaves_the_letter_without_phones(self, vp, model):
-        model.said = {'error': 'phonetic-pasketti crashed', 'transient': True}
+        model.said = {'error': 'phonetic-xlsr53 crashed', 'transient': True}
         _wanted()
         assert _hear(vp, 'child', 'amma')['voice'] == 'A'
         _hear(vp, 'parent', 'say it again')
@@ -295,10 +297,28 @@ class TestModelSetupOnNeed:
             return folder
         monkeypatch.setattr(model_storage, 'download_hf_model', fetch)
         assert pt.PhoneticLoader().download(None) is True
-        assert fetched == [(pt.PHONETIC_MODEL_ID, 'drivendata/pasketti-phonetic',
+        assert fetched == [(pt.PHONETIC_MODEL_ID, 'facebook/wav2vec2-xlsr-53-espeak-cv-ft',
                             {'revision': pt.PHONETIC_REVISION,
                              'allow_patterns': sorted(files)})]
         assert re.fullmatch(r'[0-9a-f]{40}', pt.PHONETIC_REVISION), 'not a pinned commit'
+
+    def test_only_the_safetensors_files_are_fetched_never_a_pickle(self):
+        """The pinned commit (the hub's refs/pr/7 safetensors conversion) also
+        holds pytorch_model.bin, a pickle; the fetch names exactly the six files
+        it needs, at their sizes in the hub's listing of that commit (12-08), and
+        no weights file of a pickle kind (rv_design M4)."""
+        from integrations.service_tools import phonetic_tool as pt
+        assert pt.PHONETIC_FILES == {
+            'model.safetensors': 1263414648,
+            'config.json': 1856,
+            'preprocessor_config.json': 212,
+            'vocab.json': 4637,
+            'tokenizer_config.json': 412,
+            'special_tokens_map.json': 85,
+        }
+        assert pt.PHONETIC_WEIGHTS == 'model.safetensors'
+        assert not [n for n in pt.PHONETIC_FILES
+                    if n.endswith(('.bin', '.pt', '.pth', '.ckpt', '.pkl', '.pickle'))]
 
     def test_a_fetch_bigger_than_its_share_of_the_free_disk_is_not_started(
             self, pinned, monkeypatch):
@@ -397,6 +417,20 @@ class TestModelSetupOnNeed:
         monkeypatch.setattr(pt, '_tool', on_gpu)
         assert pt.PhoneticLoader().load(SimpleNamespace(idle_timeout_s=1), 'gpu') is True
         assert released == [] and on_gpu.run_mode == 'gpu'
+
+
+class TestTheAgentIsToldWhatThePhonesAre:
+    """rv_design M2 (12-08): the voice window's one line about the phones is the
+    agent's only description of them.  With the language-agnostic model it must
+    not say English: the sounds are eSpeak IPA of any language, one space between
+    sounds, no word breaks."""
+
+    def test_the_description_names_any_language_and_the_spacing(self):
+        from integrations.audio import voiceprint as vp
+        text = vp.VOICE_WINDOW_PHONES
+        assert 'English' not in text
+        assert 'any language' in text
+        assert 'space' in text and 'word' in text
 
 
 class _Catalog:
@@ -577,21 +611,22 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
             def to(self, device, dtype=None):
                 return self
 
-        class _Processor:
+        class _Extractor:
             def __call__(self, samples, sampling_rate, return_tensors):
                 return _Inputs()
 
-            def batch_decode(self, ids):
-                return [' b ɔ l ']
-
         class _Model:
+            # Frames b, blank, ɔ, ɔ, l: the argmax ids _load's vocab table reads.
             def __call__(self, values):
-                return SimpleNamespace(logits=torch.zeros(1, 3, 4))
+                ids = torch.tensor([[1, 0, 2, 2, 3]])
+                return SimpleNamespace(logits=torch.nn.functional.one_hot(ids, 4).float())
         monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda *a, **k: int(1.66 * 2 ** 30))
         req = {'op': 'phones', 'pcm16': base64.b64encode(b'\x10\x00' * 1600).decode('ascii')}
         on = lambda device: pt._synthesize(  # noqa: E731
-            SimpleNamespace(processor=_Processor(), model=_Model(), device=device,
-                            dtype=torch.float16 if device == 'cuda' else torch.float32), req)
+            SimpleNamespace(extractor=_Extractor(), model=_Model(), device=device,
+                            dtype=torch.float16 if device == 'cuda' else torch.float32,
+                            tokens={0: '<pad>', 1: 'b', 2: 'ɔ', 3: 'l'}, skip=frozenset({0})),
+            req)
         assert on('cuda') == {'phones': 'b ɔ l', 'device': 'cuda', 'cuda_peak_gb': 1.66}
         assert on('cpu') == {'phones': 'b ɔ l', 'device': 'cpu'}
 

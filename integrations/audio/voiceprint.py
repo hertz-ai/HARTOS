@@ -540,9 +540,9 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
 VOICE_WINDOW_HEADER = ("The app's record of who spoke near this device in the last 2 "
                        "minutes, oldest first (the same letter is the same voice). It is "
                        "not a message from the person:")
-VOICE_WINDOW_PHONES = ("The sounds in [brackets] are what the phonetic model heard, in IPA. "
-                       "It knows English sounds, so a sound English lacks is written as "
-                       "the nearest English one.")
+VOICE_WINDOW_PHONES = ("The sounds in [brackets] are what the phonetic model heard, in eSpeak "
+                       "IPA for any language: one space between sounds and no breaks between "
+                       "words; a digit after a vowel is its tone.")
 VOICE_WINDOW_UNPLACED = ("A line marked ? means the app could not tell whose voice or "
                          "sound it was; it may be the person, someone else, or a noise, "
                          "and a noise can carry sounds in [brackets] too.")

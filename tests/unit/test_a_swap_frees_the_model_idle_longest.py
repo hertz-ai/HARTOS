@@ -255,8 +255,8 @@ def test_a_swap_that_takes_the_phonetic_model_stops_it_and_not_whisper(monkeypat
     through its loader, which stops its worker; Whisper, used more recently,
     keeps running and no runtime tool is stopped."""
     import integrations.service_tools.model_orchestrator as mo
-    rows = {'phonetic-pasketti': types.SimpleNamespace(
-        id='phonetic-pasketti', model_type='phonetic')}
+    rows = {'phonetic-xlsr53': types.SimpleNamespace(
+        id='phonetic-xlsr53', model_type='phonetic')}
     unloaded = []
     monkeypatch.setattr(mo, '_orchestrator_instance', types.SimpleNamespace(
         _catalog=types.SimpleNamespace(get=rows.get),
@@ -269,11 +269,11 @@ def test_a_swap_that_takes_the_phonetic_model_stops_it_and_not_whisper(monkeypat
     mlm._persist_state_to_disk = MagicMock()
     mlm._get_model_capabilities = MagicMock(return_value={})
     _gpu(mlm, 'whisper', 'stt', ModelPriority.EVICTABLE, 30)
-    _gpu(mlm, 'phonetic-pasketti', 'phonetic', ModelPriority.EVICTABLE, 900)
+    _gpu(mlm, 'phonetic-xlsr53', 'phonetic', ModelPriority.EVICTABLE, 900)
 
     assert mlm.request_swap('caption') is True
 
-    assert unloaded == ['phonetic-pasketti']
+    assert unloaded == ['phonetic-xlsr53']
     rtm.stop_tool.assert_not_called()
-    assert mlm._models['phonetic-pasketti'].device == ModelDevice.UNLOADED
+    assert mlm._models['phonetic-xlsr53'].device == ModelDevice.UNLOADED
     assert mlm._models['whisper'].device == ModelDevice.GPU

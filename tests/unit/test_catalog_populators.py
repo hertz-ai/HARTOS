@@ -618,7 +618,7 @@ class TestPopulateFromSubsystems:
         Embodied :  3  (Qwen-RobotSuite: RobotManip/RobotWorld/RobotNav)
         VideoGen :  3  (wan2gp, ltx2, avatarforcing)
         AudioGen :  2  (acestep, diffrhythm)
-        Phonetic :  1  (phonetic-pasketti, design 1125 C1)
+        Phonetic :  1  (phonetic-xlsr53, design 1125 C1; Pasketti retired 12-08)
 
     The per-type counts are deliberate CONTRACT PINS: the populators are
     themselves the single source of truth (nothing external to derive
@@ -633,7 +633,7 @@ class TestPopulateFromSubsystems:
     EXPECTED_EMBODIED_COUNT = 3  # Qwen-RobotSuite foundation models
     EXPECTED_VIDEOGEN_COUNT = 3  # +1: avatarforcing, the live talking avatar
     EXPECTED_AUDIOGEN_COUNT = 2  # acestep + diffrhythm
-    EXPECTED_PHONETIC_COUNT = 1  # phonetic-pasketti (design 1125 C1)
+    EXPECTED_PHONETIC_COUNT = 1  # phonetic-xlsr53 (owner 12-08 "Swap to XLSR-53")
     # The speaker-voiceprint row (CAM++, 19 Nov) was never added to this sum,
     # so the total below read 50 against 51 rows until 30 Nov.
     EXPECTED_SPEAKER_COUNT = 1
@@ -935,33 +935,61 @@ class TestLlmSeedLadder:
 
 class TestPopulatePhoneticCatalog:
     """The phonetic row: its own type, so it is never picked as the
-    transcriber, fetched by its own loader from one repo at one revision."""
+    transcriber, fetched by its own loader from one repo at one revision.
+    Owner 2026-12-08, "Swap to XLSR-53": the phone model is the language-
+    agnostic wav2vec2 XLSR-53 eSpeak model; Pasketti (English children) is
+    retired."""
+
+    ROW = 'phonetic-xlsr53'
 
     def test_one_row_of_its_own_type(self):
         from integrations.service_tools import phonetic_tool as pt
         cat = fresh_catalog()
         assert cat._populate_phonetic_models() == 1
         assert cat._populate_phonetic_models() == 0
-        row = cat.get('phonetic-pasketti')
+        assert pt.PHONETIC_MODEL_ID == self.ROW
+        row = cat.get(self.ROW)
         assert row.model_type == ModelType.PHONETIC == 'phonetic'
         assert row.source == 'huggingface'
-        assert row.repo_id == 'drivendata/pasketti-phonetic' == pt.PHONETIC_REPO
-        assert row.version == pt.PHONETIC_REVISION
+        assert row.repo_id == 'facebook/wav2vec2-xlsr-53-espeak-cv-ft' == pt.PHONETIC_REPO
+        # The hub's own safetensors conversion of that repo (refs/pr/7, opened by
+        # SFconvertbot): its main branch holds only a pickle (pytorch_model.bin).
+        assert row.version == '3e836924cfd3b858a0bbdbc1f7ef412105d00446' == pt.PHONETIC_REVISION
         assert row.files == {'model': 'model.safetensors'}
         assert row.backend == 'torch' and row.supports_cpu and row.supports_gpu
         assert row.disk_gb == 1.26
 
-    def test_it_writes_english_sounds_not_words_in_every_language(self):
+    def test_it_writes_the_sounds_of_any_language_not_words(self):
         cat = fresh_catalog()
         cat._populate_phonetic_models()
-        row = cat.get('phonetic-pasketti')
+        row = cat.get(self.ROW)
         assert row.capabilities == {'phonetic_ipa': True}
         # On the CPU while the CPU keeps up here (owner 11-30; matches_compute). A placement
         # tag beside 'cpu-friendly', not a capability: capabilities are printed into the chat
         # model's prompt and the hive registry (rv_6e20 F2).
         assert 'cpu-when-live' in row.tags
-        assert row.languages == ['en']
-        assert 'license:bigcode-openrail-m' in row.tags
+        assert row.languages == ['multilingual']
+        assert 'license:apache-2.0' in row.tags
+
+    def test_a_saved_pasketti_row_is_retired(self):
+        """rv_design M1 (12-08): an installed catalog saved before the swap holds
+        'phonetic-pasketti'.  The stale sweep has no 'phonetic-' prefix and the
+        row's tags read as owner-edited, so it stayed, scored the same as the
+        new row for a phonetic pick, and came first: the lifecycle then tracked
+        the old id while phones() stamped the new one, and the idle sweep
+        stopped the worker mid-session.  The populator retires it, as the LLM
+        populator retires its unloadable gemma rows."""
+        import dataclasses
+        cat = fresh_catalog()
+        cat._populate_phonetic_models()
+        old = dataclasses.replace(
+            cat.get(self.ROW), id='phonetic-pasketti', repo_id='drivendata/pasketti-phonetic',
+            languages=['en'], tags=['local', 'phonetic', 'cpu-when-live',
+                                    'license:bigcode-openrail-m', 'owner-note'])
+        cat.register(old, persist=False)
+        cat._populate_phonetic_models()
+        assert cat.get('phonetic-pasketti') is None
+        assert [e.id for e in cat.list_by_type('phonetic')] == [self.ROW]
 
     def test_a_row_saved_before_the_tag_existed_carries_it_after_the_next_start(self):
         """rv_6e20 F3 on 793adb9f8: the owner's installed catalog (saved 11-29) holds this row
@@ -971,24 +999,24 @@ class TestPopulatePhoneticCatalog:
         import dataclasses
         cat = fresh_catalog()
         cat._populate_phonetic_models()
-        fresh = cat.get('phonetic-pasketti')
+        fresh = cat.get(self.ROW)
         saved = dataclasses.replace(
             fresh, enabled=False, idle_timeout_s=7,
             tags=[t for t in fresh.tags if t != 'cpu-when-live'] + ['owner-note'])
         cat.register(saved, persist=False)
         assert cat._populate_phonetic_models() == 0
-        row = cat.get('phonetic-pasketti')
+        row = cat.get(self.ROW)
         assert 'cpu-when-live' in row.tags
         assert 'owner-note' in row.tags and row.enabled is False and row.idle_timeout_s == 7
         assert row.tags.count('cpu-when-live') == 1
         assert cat._populate_phonetic_models() == 0
-        assert cat.get('phonetic-pasketti').tags == row.tags
+        assert cat.get(self.ROW).tags == row.tags
 
     def test_its_idle_timeout_is_the_speaker_session_window(self):
         from integrations.audio.voiceprint import IDLE_S
         cat = fresh_catalog()
         cat._populate_phonetic_models()
-        assert cat.get('phonetic-pasketti').idle_timeout_s == IDLE_S
+        assert cat.get(self.ROW).idle_timeout_s == IDLE_S
 
     def test_the_type_is_listed_with_its_label(self):
         from integrations.service_tools.model_catalog import MODEL_TYPES

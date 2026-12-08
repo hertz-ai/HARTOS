@@ -176,15 +176,17 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_melotts":          (1.5,  1.0),    # en/es/fr/zh/ja/ko, neural CPU/GPU
     "tts_xtts_v2":          (2.5,  1.8),    # 17 langs, voice cloning (Coqui)
     "tts_mms_tts":          (1.0,  0.7),    # ~50+ langs (per-lang VITS, Meta)
-    # Phonetic transcriber (drivendata/pasketti-phonetic, WavLM Large CTC,
-    # design 1125 C1), keyed by its catalog id, which is also its worker's
-    # tool name.  On the GPU it loads in fp16 (phonetic_tool._load): its card
-    # names fp32, but fp16 heard the same IPA on 44/44 bench clips (2026-12-01,
-    # build14 near-miss + stt_run2 room clips) with a 0.74 GB peak (fp32: 1.44)
-    # and 0.62 GB of weights; the floor adds its worker's own CUDA context
-    # (~0.45 GB, as the face process measured; see MODE_HEADROOM_GB).  On the
-    # CPU it stays fp32.  Auto-tightens via record_actual_usage.
-    "phonetic-pasketti":    (1.2,  0.65),
+    # Phonetic transcriber (facebook/wav2vec2-xlsr-53-espeak-cv-ft, wav2vec2
+    # XLSR-53 CTC over eSpeak phonemes, any language; owner 2026-12-08 "Swap to
+    # XLSR-53"), keyed by its catalog id, which is also its worker's tool name.
+    # On the GPU it loads in fp16 (phonetic_tool._load), on the CPU fp32.  The
+    # numbers are the ones measured 2026-12-01 for the model it replaced
+    # (Pasketti, WavLM Large CTC): the same size class, 1.26 GB of fp32 weights
+    # (0.63 in fp16) against 1.26, which in fp16 peaked at 0.74 GB on the bench
+    # clips; the floor adds the worker's own CUDA context (~0.45 GB, as the face
+    # process measured; see MODE_HEADROOM_GB).  Not yet measured for XLSR-53
+    # on the GPU; auto-tightens via record_actual_usage.
+    "phonetic-xlsr53":      (1.2,  0.65),
 }
 
 

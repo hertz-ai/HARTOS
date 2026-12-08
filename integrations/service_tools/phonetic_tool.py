@@ -2,27 +2,36 @@
 
 Owner 2026-11-25: "a catalog entry, a tool that runs it alongside multilingual
 Whisper, and lifecycle registration so it can borrow GPU memory and give it
-back", the On Top of Pasketti model.  Design note design_1125, section C:
+back".  Design note design_1125, section C:
 
   * the weights are a model-catalog row (PHONETIC_MODEL_ID, its own
     model_type 'phonetic', so no speech-to-text pick can take it) that model
     setup fetches on need through the orchestrator's 'phonetic' loader
     (PhoneticLoader below), from one repo at one pinned revision;
-  * it runs in its own worker subprocess (gpu_worker), always in fp32 (its
-    card: WavLM's relative position bias gives NaNs in fp16 and bf16), on the
-    device the orchestrator decided;
+  * it runs in its own worker subprocess (gpu_worker), on the device the
+    orchestrator decided;
   * an agent that works on how speech sounds (needs_phones) asks for it on
     its person's turn; while it is loaded, each utterance heard on the
     person's device gets its phones in the voice window
-    (integrations/audio/voiceprint.py);
-  * it was trained on English-speaking children, so a sound English lacks
-    (Tamil's retroflex consonants, for example) comes out as the nearest
-    English sound.  A hint for the agent, never a gate.
+    (integrations/audio/voiceprint.py).  A hint for the agent, never a gate.
+
+The model since 2026-12-08 (owner: "phonetic engine shd be language agnotic
+if we are using one", then "Swap to XLSR-53"): facebook/wav2vec2-xlsr-53-
+espeak-cv-ft, wav2vec2 XLSR-53 fine-tuned on CommonVoice for eSpeak phonemes,
+so it writes the sounds of any language (Tamil's retroflex consonants as
+themselves), one space between sounds and no breaks between words.  Measured
+on the owner's own Tamil and English speech: 5.0 phones a second, where the
+English-only On Top of Pasketti model it replaced heard 0.2.  The cost he was
+shown: on 20 known English room lines it got 2 lines exactly right, Pasketti 8
+(phone errors 24% vs 28%).  Design and review:
+claude_scratch\\66e67cad\\phonetic_xlsr_1208 (design.md, rv_design.md).
 """
 import base64
+import json
 import logging
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from integrations.audio.voiceprint import IDLE_S
@@ -31,26 +40,35 @@ from integrations.service_tools.model_orchestrator import ModelLoader
 
 logger = logging.getLogger(__name__)
 
-PHONETIC_MODEL_ID = 'phonetic-pasketti'
-PHONETIC_REPO = 'drivendata/pasketti-phonetic'
-#: The one revision fetched: the hub's commit for the files below, read from
-#: the hub's model API on 2026-11-25.
-PHONETIC_REVISION = '675dfe392a2af7050f1374eeab4458cb1f003b3e'
+PHONETIC_MODEL_ID = 'phonetic-xlsr53'
+#: The row the Pasketti model had until 2026-12-08: an installed catalog may
+#: still hold it, and the populator retires it (model_catalog).
+RETIRED_MODEL_ID = 'phonetic-pasketti'
+PHONETIC_REPO = 'facebook/wav2vec2-xlsr-53-espeak-cv-ft'
+#: The one revision fetched: the hub's own safetensors conversion of this
+#: repo (refs/pr/7, opened by SFconvertbot 2023-03-19), read from the hub's
+#: model API on 2026-12-08.  The repo's main branch holds only
+#: pytorch_model.bin, a pickle; this commit holds model.safetensors beside it,
+#: and only the files below are ever fetched.
+PHONETIC_REVISION = '3e836924cfd3b858a0bbdbc1f7ef412105d00446'
 PHONETIC_WEIGHTS = 'model.safetensors'
 #: The files model setup fetches at that revision, with their sizes in bytes
 #: from the same listing.  A file is on disk only at exactly its size.
 PHONETIC_FILES = {
-    PHONETIC_WEIGHTS: 1262097724,
-    'config.json': 2396,
-    'preprocessor_config.json': 256,
-    'vocab.json': 634,
-    'tokenizer_config.json': 794,
-    'special_tokens_map.json': 53,
-    'added_tokens.json': 18,
+    PHONETIC_WEIGHTS: 1263414648,
+    'config.json': 1856,
+    'preprocessor_config.json': 212,
+    'vocab.json': 4637,
+    'tokenizer_config.json': 412,
+    'special_tokens_map.json': 85,
 }
-PHONETIC_LICENSE = 'bigcode-openrail-m'
+#: The weights' licence as the model card names it.  The repo's tokenizer
+#: class (Wav2Vec2PhonemeCTCTokenizer) would start the phonemizer package and
+#: its espeak-ng backend (GPL-3); it is never built here (_load).
+PHONETIC_LICENSE = 'apache-2.0'
 SAMPLE_RATE = 16000
-#: The card's input limit: clips of 60 s or less.
+#: The longest clip one call hears: 60 s (the worker holds one clip's
+#: activations at once; a longer utterance gets no phones).
 MAX_SECONDS = 60
 #: A fetch starts only when what it still needs is at most this share of the
 #: free disk where it lands: an older hub writes a cache copy beside the
@@ -84,23 +102,56 @@ def _load():
     """Load the pinned model: fp16 on the GPU, fp32 on the CPU.  The device is
     the orchestrator's: the parent hides the GPU from a worker it put on the CPU
     (ToolWorker.run_mode), so a GPU seen here is one the orchestrator chose, and a
-    worker moved to the CPU because the GPU was full loads fp32.  fp16 heard the
-    same IPA as fp32 on 44/44 bench clips at half the GPU (2026-12-01: peak 738 vs
-    1440 MiB, RTF 0.06); fp16 on the CPU was not benched.  Never builds an
-    orchestrator: lifecycle registration is the parent's."""
+    worker moved to the CPU because the GPU was full loads fp32.  Never builds an
+    orchestrator: lifecycle registration is the parent's.
+
+    Only the safetensors weights are read (use_safetensors=True): the pinned
+    commit also holds pytorch_model.bin, a pickle, which is never fetched
+    (PHONETIC_FILES) and never loaded.
+
+    The decode table is the model's own: vocab.json (token id to phone), the
+    blank (config.pad_token_id) and special_tokens_map.json.  Not the repo's
+    Wav2Vec2PhonemeCTCTokenizer: its constructor starts the phonemizer package
+    with the espeak-ng backend (text to phones, GPL-3), which reading phones out
+    never needs; and its decode, when told to skip special tokens, drops the
+    blank before it groups repeats, so 'a <blank> a' would come out as one 'a'
+    (rv_design S2).  _phones_of decodes instead."""
     import torch
-    from transformers import Wav2Vec2Processor, WavLMForCTC
+    from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2ForCTC
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     dtype = torch.float16 if device == 'cuda' else torch.float32
-    path = str(model_dir())
-    processor = Wav2Vec2Processor.from_pretrained(path)
-    model = WavLMForCTC.from_pretrained(path).to(device=device, dtype=dtype).eval()
-    return SimpleNamespace(processor=processor, model=model, device=device, dtype=dtype)
+    folder = Path(model_dir())
+    extractor = Wav2Vec2FeatureExtractor.from_pretrained(str(folder))
+    model = Wav2Vec2ForCTC.from_pretrained(str(folder), use_safetensors=True)
+    model = model.to(device=device, dtype=dtype).eval()
+    vocab = json.loads((folder / 'vocab.json').read_text(encoding='utf-8'))
+    specials = json.loads((folder / 'special_tokens_map.json').read_text(encoding='utf-8'))
+    skip = {vocab[name] for name in specials.values() if isinstance(name, str) and name in vocab}
+    blank = getattr(model.config, 'pad_token_id', None)
+    if blank is not None:
+        skip.add(int(blank))
+    return SimpleNamespace(extractor=extractor, model=model, device=device, dtype=dtype,
+                           tokens={int(i): t for t, i in vocab.items()}, skip=frozenset(skip))
+
+
+def _phones_of(ids, tokens, skip) -> str:
+    """Greedy CTC: one phone per run of the same token id, the blank and the
+    special tokens dropped, the phones joined by one space (one phone is often
+    the start of another, 'ɑ' and 'ɑː', so they are never run together).  The
+    same phone on both sides of a blank is two phones."""
+    phones, last = [], None
+    for token in ids:
+        if token != last and token not in skip:
+            phone = tokens.get(token)
+            if phone:
+                phones.append(phone)
+        last = token
+    return ' '.join(phones)
 
 
 def _synthesize(state, req: dict) -> dict:
-    """op 'phones': the IPA of one clip ('pcm16': base64 of 16-bit
-    little-endian mono samples at SAMPLE_RATE)."""
+    """op 'phones': the eSpeak IPA of one clip ('pcm16': base64 of 16-bit
+    little-endian mono samples at SAMPLE_RATE), one space between sounds."""
     if req.get('op') != 'phones':
         return {'error': f"Unknown op: {req.get('op')}"}
     import numpy as np
@@ -109,11 +160,11 @@ def _synthesize(state, req: dict) -> dict:
     samples = np.frombuffer(raw[:len(raw) - len(raw) % 2], dtype='<i2').astype('float32') / 32768.0
     if not len(samples):
         return {'phones': '', 'device': state.device}
-    inputs = state.processor(samples, sampling_rate=SAMPLE_RATE, return_tensors='pt')
+    inputs = state.extractor(samples, sampling_rate=SAMPLE_RATE, return_tensors='pt')
     with torch.no_grad():
         logits = state.model(inputs.input_values.to(state.device, dtype=state.dtype)).logits
-    said = state.processor.batch_decode(torch.argmax(logits, dim=-1))[0]
-    out = {'phones': said.strip(), 'device': state.device}
+    ids = torch.argmax(logits, dim=-1)[0].tolist()
+    out = {'phones': _phones_of(ids, state.tokens, state.skip), 'device': state.device}
     if state.device == 'cuda':
         # The run's CUDA peak in the load-time marker's unit (gpu_worker: torch's allocator,
         # GiB), so the parent books what a clip really takes (vram_manager.get_effective_budget).
@@ -128,7 +179,7 @@ _tool = ToolWorker(
     tool_module='integrations.service_tools.phonetic_tool',
     vram_budget=PHONETIC_MODEL_ID,
     output_subdir=PHONETIC_MODEL_ID,   # not used: phones are answered, not written
-    engine='pasketti',
+    engine='xlsr53',
     startup_timeout=120.0,   # 1.26 GB of fp32 weights read from disk
     request_timeout=120.0,   # a 60 s clip on a slow CPU
 )
