@@ -13,7 +13,7 @@ The fix adds two orthogonal policy flags:
     RAM / CPU pressure but NEVER by the passive idle sweep. Used
     for the active voice (J214) and set on main chat LLMs (2B / 4B),
     whose records no eviction path unloads at all (llama-server owns
-    their memory; ``_is_language_model``).
+    their memory; ``ModelState.is_language_model``).
 
 Default-flag models keep the legacy passive idle eviction behavior.
 """

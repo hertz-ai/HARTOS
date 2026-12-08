@@ -976,7 +976,7 @@ class ModelOrchestrator:
             True``.  Survive passive idle sweep (phase 7).  No
             pressure path unloads them either: the lifecycle never
             unloads a language-model record (llama-server owns that
-            memory; model_lifecycle._is_language_model), so the flag
+            memory; ModelState.is_language_model), so the flag
             only caps the record's priority at IDLE.
             Before this distinction, the 2026-04-11 incident showed
             the 4B being killed every 5 minutes mid-session because
@@ -990,8 +990,7 @@ class ModelOrchestrator:
         """
         try:
             from integrations.service_tools.model_lifecycle import (
-                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority,
-                carry_crash_state)
+                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority)
             mlm = get_model_lifecycle_manager()
             device = (ModelDevice.GPU if entry.device == 'gpu'
                       else ModelDevice.CPU if entry.device in ('cpu', 'cpu_offload')
@@ -1063,12 +1062,10 @@ class ModelOrchestrator:
                 # got a flat 300 s, whatever its row said (review of
                 # 5ecf725e8).  A row that names none keeps the default.
                 # A (re)start is not recovery: the crash record stays (review rv_58b).
-                carry_crash_state(_was, mlm._models[offload_name])
+                mlm._models[offload_name].carry_crash_state_from(_was)
                 # Nor does it end a use: the in-use mark (inference_guard) stays,
                 # and one taken before the model was tracked is applied.
-                mlm._models[offload_name].active_inference_count = (
-                    (_was.active_inference_count if _was is not None else 0)
-                    + int(_staged.pop('active_inference_count', 0) or 0))
+                mlm._models[offload_name].carry_in_use_from(_was, _staged)
                 if not _staged:
                     mlm._persisted_hints.pop(offload_name, None)
                 _idle_s = getattr(entry, 'idle_timeout_s', None)

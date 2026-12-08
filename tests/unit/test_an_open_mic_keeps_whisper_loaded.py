@@ -328,8 +328,11 @@ class TheWorkerEvictionSkipsAModelInUse(unittest.TestCase):
     before.  Every other eviction path skips a model in use; this one picked by
     its own order and never asked.
 
-    Through the real try_free_vram and the real STT worker's hold check; only
-    the card's free memory and the workers' stop() are stood in for."""
+    Through the real try_free_vram and the real lifecycle answer
+    (ModelLifecycleManager.pinned_or_in_use); only the card's free memory and the
+    workers' stop() are stood in for.  A voice kept only through idle time is
+    still stopped for room (test_the_last_spoken_voice_outlives_its_idle_timer::
+    test_lru_eviction_still_stops_a_pinned_voice)."""
 
     def setUp(self):
         from integrations.service_tools import gpu_worker as gw
@@ -354,7 +357,10 @@ class TheWorkerEvictionSkipsAModelInUse(unittest.TestCase):
         """Whisper used longest ago, so least-recently-used order picks it first."""
         stopped = []
         for age, w in enumerate(reversed(workers)):
-            w._last_used = 1000.0 - age * 100.0
+            # Patched, not set: Whisper's tool is the module's one instance.
+            p = mock.patch.object(w, '_last_used', 1000.0 - age * 100.0)
+            p.start()
+            self.addCleanup(p.stop)
 
         def _stop_for(w):
             def _stop():
@@ -385,8 +391,8 @@ class TheWorkerEvictionSkipsAModelInUse(unittest.TestCase):
         self.assertEqual(stopped, ['evict_skip_voice'])
 
     def test_with_only_whisper_to_stop_nothing_is_stopped(self):
-        # The voice is refused the GPU and starts on the CPU (_allocate_vram:
-        # "False means won't fit"); the person's words keep their GPU decode.
+        # The voice is not booked and its child places itself (mms_tts takes
+        # the CPU: gpu_preferred_device); the person's words keep their GPU decode.
         stopped = self._workers(self.stt)
         self._open_mic()
         self.assertFalse(self.gw.try_free_vram(needed_gb=0.7, exclude_tool='mms_tts'))

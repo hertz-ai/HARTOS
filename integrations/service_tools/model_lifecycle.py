@@ -89,28 +89,6 @@ def _eviction_order(states):
                                          s.last_access_time))
 
 
-def _is_language_model(state) -> bool:
-    """A language model's record: llama-server owns its memory, so unloading
-    the record frees nothing and only marks the main model unloaded.  Every
-    eviction path (swap, VRAM, RAM and CPU pressure, the idle sweep) skips
-    it, whatever its pinned / pressure_evict_only flags say."""
-    return state.name.startswith('llm-') or state.model_type == ModelType.LLM
-
-
-def _kept_through_idle(state) -> bool:
-    """Idle time alone never unloads this record: it is ``pressure_evict_only``
-    (J214: the active voice), or it is a voice on the CPU.  A voice on the CPU
-    holds no VRAM, so unloading it frees nothing on the GPU and its next reply
-    pays a cold start (live 2026-12-04 08:43: mms_tts on the CPU idled out and
-    the next reply's first sentence took 19.5 s).  RAM pressure (phase 4)
-    still takes it.  Where a voice sits is its record's device, which its
-    worker tells from its first reply (gpu_worker.ToolWorker._note_device).
-    The passive sweep (_update_priorities) and a worker's own idle timer
-    (holds) both read this, so the two give one answer."""
-    return state.pressure_evict_only or (
-        state.model_type == ModelType.TTS and state.device == ModelDevice.CPU)
-
-
 @dataclass
 class ModelState:
     """Per-model lifecycle state."""
@@ -169,7 +147,7 @@ class ModelState:
     #: (phases 3-4 of _tick), never by passive idle timeout (phase 7).
     #: Used for the active voice (J214, TTSEngine.set_language).  It is
     #: also set on main-tier chat LLMs (2B / 4B), but no eviction path
-    #: unloads a language-model record at all (_is_language_model:
+    #: unloads a language-model record at all (is_language_model():
     #: llama-server owns that memory), so for them it only caps the
     #: priority at IDLE.  Passive idle eviction is intended for STT /
     #: TTS / VLM one-shot models where a cold start is cheap and the
@@ -182,6 +160,68 @@ class ModelState:
     last_exit_code: Optional[int] = None  # Last process exit code (137/9=OOM kill)
     restart_backoff_s: float = 0.0    # Current backoff delay (exponential)
     downgraded: bool = False          # True if restarted on lower resource tier
+
+    # ── What this record answers about itself.  Every path that loads, ranks
+    # or stops models asks the record; none keeps a copy of these rules. ──
+
+    def is_language_model(self) -> bool:
+        """llama-server owns this model's memory, so unloading the record frees
+        nothing and only marks the main model unloaded.  Every eviction path
+        (swap, VRAM, RAM and CPU pressure, the idle sweep) skips it, whatever
+        its pinned / pressure_evict_only flags say."""
+        return self.name.startswith('llm-') or self.model_type == ModelType.LLM
+
+    def kept_through_idle(self) -> bool:
+        """Idle time alone never unloads this record: it is ``pressure_evict_only``
+        (J214: the active voice), or a voice on the CPU.  A voice on the CPU
+        holds no VRAM, so unloading it frees nothing on the GPU and its next
+        reply pays a cold start (live 2026-12-04 08:43: the next reply's first
+        sentence took 19.5 s).  RAM pressure (phase 4) still takes it.  Where a
+        voice sits is this record's device, which its worker tells from its
+        first reply (gpu_worker.ToolWorker._note_device).  The passive sweep
+        (_update_priorities) and a worker's own idle timer (holds) both read
+        this, so the two give one answer."""
+        return self.pressure_evict_only or (
+            self.model_type == ModelType.TTS and self.device == ModelDevice.CPU)
+
+    def in_use(self) -> bool:
+        """A holder is inside inference_guard for this record (a stream, a
+        streamed reply), so nothing stops it from under them, whoever asks:
+        _do_unload and _do_offload_to_cpu refuse it at the moment they act."""
+        return self.active_inference_count > 0
+
+    def pinned_or_in_use(self) -> bool:
+        """No path that picks a model by itself takes this record: request_swap's
+        own pick, the VRAM, RAM and CPU pressure responses, the idle sweep,
+        _update_priorities (ACTIVE) and gpu_worker.try_free_vram (through the
+        manager's pinned_or_in_use).  A record only kept_through_idle is not
+        covered: a pressure or make-room path may still take it.  A caller that
+        names the model (request_swap's evict_target) is refused only while it
+        is in_use."""
+        return self.pinned or self.in_use()
+
+    # ── What a rebuilt record (a (re)start, a re-register) takes over from the
+    # one it replaces.  Both builders (_on_tool_started, the orchestrator's
+    # _register_lifecycle) call these, under the manager's lock. ──
+
+    def carry_crash_state_from(self, previous: Optional['ModelState']) -> None:
+        """Keep ``previous``'s crash record (CRASH_STATE_FIELDS); nothing when there is none."""
+        if previous is None:
+            return
+        for field_name in CRASH_STATE_FIELDS:
+            setattr(self, field_name, getattr(previous, field_name))
+
+    def carry_in_use_from(self, standing: Optional['ModelState'], staged: dict) -> None:
+        """A (re)start does not end a use: keep the in-use count of the record
+        ``standing`` now (holders still inside inference_guard), plus a mark
+        taken before the model was tracked, popped from ``staged`` (its
+        persisted hint).  ``standing`` is read under the manager's lock, not a
+        copy from before it: a holder may have left or stayed in between
+        (review of fbcdcb882; a stale copy held a model forever or dropped a
+        live hold)."""
+        self.active_inference_count = (
+            (standing.active_inference_count if standing is not None else 0)
+            + int(staged.pop('active_inference_count', 0) or 0))
 
     def to_dict(self) -> dict:
         now = time.time()
@@ -212,14 +252,6 @@ class ModelState:
 #: does, its port before its model load) restarted forever (review rv_58b of a21ac349a).
 CRASH_STATE_FIELDS = ('crash_count', 'last_crash_time', 'last_exit_code', 'restart_backoff_s',
                       'downgraded')
-
-
-def carry_crash_state(previous: Optional['ModelState'], state: 'ModelState') -> None:
-    """Copy ``previous``'s crash record onto the rebuilt ``state`` (nothing when there is none)."""
-    if previous is None:
-        return
-    for field_name in CRASH_STATE_FIELDS:
-        setattr(state, field_name, getattr(previous, field_name))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -681,20 +713,14 @@ class ModelLifecycleManager:
                 vram_gb=vram_gb,
                 ram_gb=ram_gb,
             )
-            carry_crash_state(previous, state)
-            # A (re)start does not end a use: the mark (inference_guard) stays
-            # until its holder leaves, as an open mic's does when it closes.
-            # Read from the record standing now, under this lock, not from
-            # `previous`: between the two lock blocks the orchestrator may have
-            # rebuilt the record and a holder may have left or stayed (review of
-            # fbcdcb882; a stale copy held a model forever or dropped a live hold).
-            standing = self._models.get(tool_name)
-            if standing is not None:
-                state.active_inference_count = standing.active_inference_count
+            state.carry_crash_state_from(previous)
             # Apply persisted-from-previous-boot hints so warm-start
             # preference survives restart.  This is the J211 fix for
             # the cold-load penalty after Nunba is killed + relaunched.
             hint = self._persisted_hints.pop(tool_name, None)
+            # From the record standing now, not `previous`: the orchestrator may
+            # have rebuilt it between the two lock blocks.
+            state.carry_in_use_from(self._models.get(tool_name), hint or {})
             if hint:
                 try:
                     state.access_count = int(hint.get('access_count', 0) or 0)
@@ -718,11 +744,6 @@ class ModelLifecycleManager:
                     if 'pressure_evict_only' in hint:
                         state.pressure_evict_only = bool(
                             hint['pressure_evict_only'])
-                    # A mark taken before the model was tracked
-                    # (inference_guard): an open mic that holds Whisper
-                    # from boot, before its worker's first start.
-                    state.active_inference_count += int(
-                        hint.get('active_inference_count', 0) or 0)
                 except Exception:
                     logger.exception("_on_tool_started: swallowed Exception")
             self._models[tool_name] = state
@@ -988,9 +1009,9 @@ class ModelLifecycleManager:
             VRAM / RAM / CPU pressure responses at IDLE.  The active
             voice (J214) carries it.  Main-tier chat LLMs carry it
             too, but no eviction path unloads a language-model record
-            (``_is_language_model``), so for them it only caps the
-            priority.  A voice on the CPU is kept the same way
-            (``_kept_through_idle``).
+            (``ModelState.is_language_model``), so for them it only caps
+            the priority.  A voice on the CPU is kept the same way
+            (``ModelState.kept_through_idle``).
         """
         now = time.time()
         with self._lock:
@@ -998,13 +1019,8 @@ class ModelLifecycleManager:
                 if state.device == ModelDevice.UNLOADED:
                     continue
 
-                # Pinned models are permanently ACTIVE. They stay loaded
-                # for the life of the process and never feel eviction.
-                if state.pinned:
-                    state.priority = ModelPriority.ACTIVE
-                    continue
-
-                if state.active_inference_count > 0:
+                # Pinned or in use: ACTIVE, the class no picker takes.
+                if state.pinned_or_in_use():
                     state.priority = ModelPriority.ACTIVE
                     continue
 
@@ -1033,7 +1049,7 @@ class ModelLifecycleManager:
                     # voice on the CPU, is capped at IDLE so it survives
                     # the passive sweep and only gets unloaded when
                     # memory pressure forces the hand (phases 3 and 4).
-                    if _kept_through_idle(state):
+                    if state.kept_through_idle():
                         state.priority = ModelPriority.IDLE
                     else:
                         state.priority = ModelPriority.EVICTABLE
@@ -1115,20 +1131,18 @@ class ModelLifecycleManager:
         is unloaded; any other model that can offload is offloaded to CPU;
         an IDLE model that cannot offload is unloaded; WARM and unknown ones
         that cannot offload are left.  Never touches ACTIVE models or
-        language-model records (llama-server owns that memory).  Never
-        touches pinned models — the
-        ``pinned`` guard is a second safety net on top of the
-        ``_update_priorities`` rule that forces pinned models into
-        ACTIVE priority. It catches out-of-band callers that might
-        invoke this method between priority-update phases.
+        language-model records (llama-server owns that memory), nor a
+        model pinned or in use (ModelState.pinned_or_in_use), read from the
+        record now: ACTIVE is refreshed once per tick, so a hold taken since
+        the last tick was unloaded here.
         """
         with self._lock:
             candidates = _eviction_order(
                 [s for s in self._models.values()
                  if s.device in (ModelDevice.GPU, ModelDevice.CPU_OFFLOAD)
                  and s.priority != ModelPriority.ACTIVE
-                 and not s.pinned
-                 and not _is_language_model(s)])
+                 and not s.pinned_or_in_use()
+                 and not s.is_language_model()])
             # Work on a copy of names to avoid modifying dict during iteration
             candidate_names = [(s.name, s.priority, s.supports_cpu_offload)
                                for s in candidates]
@@ -1148,18 +1162,19 @@ class ModelLifecycleManager:
         """Unload CPU models under RAM pressure, in _eviction_order (the
         most evictable class first, idle longest first in each).
 
-        Pinned models are excluded as a second safety net — the
-        ``pinned`` guard ensures a draft classifier that was
-        offloaded to CPU for any reason still survives RAM pressure.
-        Language-model records are skipped: llama-server owns that memory.
+        A model pinned or in use is never taken (ModelState.pinned_or_in_use,
+        read from the record now, not through the once-per-tick ACTIVE), so
+        a draft classifier offloaded to CPU for any reason still survives RAM
+        pressure.  Language-model records are skipped: llama-server owns that
+        memory.
         """
         with self._lock:
             candidates = _eviction_order(
                 [s for s in self._models.values()
                  if s.device == ModelDevice.CPU
                  and s.priority != ModelPriority.ACTIVE
-                 and not s.pinned
-                 and not _is_language_model(s)])
+                 and not s.pinned_or_in_use()
+                 and not s.is_language_model()])
             names = [s.name for s in candidates]
 
         for name in names:
@@ -1181,9 +1196,8 @@ class ModelLifecycleManager:
                 s.name for s in self._models.values()
                 if s.priority in (ModelPriority.EVICTABLE, ModelPriority.IDLE)
                 and s.device != ModelDevice.UNLOADED
-                and s.active_inference_count == 0
-                and not s.pinned
-                and not _is_language_model(s)
+                and not s.pinned_or_in_use()
+                and not s.is_language_model()
             ]
         for name in evictable:
             logger.info(f"Lifecycle: evicting '{name}' due to CPU pressure")
@@ -1195,11 +1209,13 @@ class ModelLifecycleManager:
         Belt-and-suspenders: the ``pinned`` and ``pressure_evict_only``
         guards live in :meth:`_update_priorities` which never demotes
         those models to EVICTABLE, so they don't appear in the
-        candidate list below. We still check ``pinned`` explicitly
-        here as a second safety net — if a future code path assigns
-        EVICTABLE directly (e.g. manual admin eviction), pinning
-        should still beat it.  A language-model record is skipped even
-        then (_is_language_model): llama-server owns that memory.
+        candidate list below.  The record is asked again here
+        (ModelState.pinned_or_in_use), when the list is built and again
+        before each unload: a direct EVICTABLE (e.g. manual admin
+        eviction), a pin, or a hold taken while an earlier candidate was
+        unloading still keeps the model.  A language-model record is
+        skipped even then (ModelState.is_language_model): llama-server
+        owns that memory.
         """
         now = time.time()
         with self._lock:
@@ -1207,16 +1223,16 @@ class ModelLifecycleManager:
                 s.name for s in self._models.values()
                 if s.priority == ModelPriority.EVICTABLE
                 and s.device != ModelDevice.UNLOADED
-                and s.active_inference_count == 0
-                and not s.pinned
-                and not _is_language_model(s)
+                and not s.pinned_or_in_use()
+                and not s.is_language_model()
                 and s.idle_timeout_s > 0     # 0: no idle sweep
             ]
 
         for name in evictable:
             with self._lock:
                 state = self._models.get(name)
-            if not state or state.pinned:
+                kept = state is None or state.pinned_or_in_use()
+            if kept:
                 continue
             idle_s = now - state.last_access_time if state.last_access_time else float('inf')
             if idle_s > state.idle_timeout_s:
@@ -1247,9 +1263,17 @@ class ModelLifecycleManager:
         design 1125 M5).  Every other loader's row still goes to stop_tool:
         through its loader, Nunba's STT row stopped Whisper (review of 5ecf725e8).
 
-        Returns False only when such a row is still running after its loader's
-        stop: its record is then left as it was, so nothing reads a running
-        model as gone.  Otherwise True (before 2026-11-30 it answered nothing)."""
+        Returns False when nothing is stopped: the model is in use
+        (ModelState.in_use, read now, so a hold taken after an eviction path
+        listed it still keeps it), or such a row is still running after its
+        loader's stop; its record is then left as it was, so nothing reads a
+        running model as gone.  Otherwise True (before 2026-11-30 it answered
+        nothing)."""
+        with self._lock:
+            state = self._models.get(tool_name)
+            if state is not None and state.in_use():
+                logger.info(f"Lifecycle: '{tool_name}' is in use; not unloaded")
+                return False
         try:
             from . import model_orchestrator
             # The live orchestrator only: with none in this process no loader
@@ -1294,7 +1318,7 @@ class ModelLifecycleManager:
             state = self._models.get(tool_name)
             if not state or state.device == ModelDevice.CPU:
                 return False
-            if state.active_inference_count > 0:
+            if state.in_use():
                 return False
 
         _, cpu_ram_gb, method = offload_info
@@ -2444,13 +2468,14 @@ class ModelLifecycleManager:
         The evicted model is queued for restoration when the new model idles.
 
         Returns True if swap was initiated, False if nothing can be evicted or
-        the model it picked is still running after its stop.
+        the model it picked was not stopped (in use by then, or still running
+        after its stop).
         """
         with self._lock:
             # Find eviction candidate: lowest priority, non-ACTIVE GPU model
             if evict_target:
                 target = self._models.get(evict_target)
-                if target is not None and target.active_inference_count > 0:
+                if target is not None and target.in_use():
                     # A running inference holds it (the face holds one for a whole streamed
                     # reply): never cut it, whoever asks (review rv_face2 F2 / rv_face5 S2).
                     logger.info(f"Swap for {needed_model} refused: '{evict_target}' is in use")
@@ -2465,10 +2490,9 @@ class ModelLifecycleManager:
                     [s for s in self._models.values()
                      if s.device == ModelDevice.GPU
                      and s.priority != ModelPriority.ACTIVE
-                     and s.active_inference_count == 0
-                     and not s.pinned
+                     and not s.pinned_or_in_use()
                      and s.name != needed_model
-                     and not _is_language_model(s)])
+                     and not s.is_language_model()])
                 candidates = [s.name for s in gpu_models]
 
         if not candidates:
@@ -2496,7 +2520,8 @@ class ModelLifecycleManager:
                 self._swap_queue.remove(queued)
             except ValueError:
                 logger.debug(f"Swap queue: the entry for '{evicted}' was already gone")
-            logger.warning(f"Swap for {needed_model} failed: '{evicted}' is still running")
+            logger.warning(f"Swap for {needed_model} failed: '{evicted}' was not stopped "
+                           f"(in use, or still running after its stop)")
             return False
 
         self._emit_event('model.swapped', {
@@ -3083,9 +3108,25 @@ class ModelLifecycleManager:
             'tracked': True,
         }
 
+    def pinned_or_in_use(self, model_name: str) -> bool:
+        """``model_name``'s record answers (ModelState.pinned_or_in_use), for a
+        caller outside this manager that knows the model only by name.  A model
+        not tracked yet is in use while a mark staged for it is held (an open
+        mic holds its speech model from boot, before the worker's first start).
+
+        gpu_worker.try_free_vram asks this: on 2026-12-08 at 10:17 IST it
+        stopped the speech model under an open mic to make room for a voice,
+        and every later final was decoded on the CPU.  holds() asks it first."""
+        with self._lock:
+            state = self._models.get(model_name)
+            if state is not None:
+                return state.pinned_or_in_use()
+            staged = self._persisted_hints.get(model_name) or {}
+            return bool(staged.get('active_inference_count'))
+
     def holds(self, model_name: str) -> bool:
         """True while ``model_name`` is kept through idle time: it is
-        ``pinned``, or kept by ``_kept_through_idle`` (J214: the active
+        ``pinned``, or ModelState.kept_through_idle (J214: the active
         voice; a voice on the CPU) and the memory it sits in is not under
         pressure (VRAM for a model on the GPU, RAM for one on the CPU, as
         phases 3 and 4 choose).  A pin staged before the model was tracked
@@ -3096,23 +3137,20 @@ class ModelLifecycleManager:
         voice the VRAM-pressure phase had let go was kept under that
         pressure by its worker's timer.
 
-        A model in use (inference_guard held: an open mic holds Whisper) is kept
-        whatever the pressure, as the lifecycle's own eviction paths skip it; a mark
-        taken before the model was tracked counts too.  gpu_worker.try_free_vram
-        asks this too (12-08: it stopped Whisper under an open mic for the Tamil
-        voice before it did).  The STT worker's timer stopped Whisper
-        under an open, quiet mic (12-07 16:24:59), and the next words were decoded
-        on the CPU.
+        A model pinned or in use (pinned_or_in_use) is kept whatever the
+        pressure, as the lifecycle's own eviction paths skip it.  The STT
+        worker's timer stopped its model under an open, quiet mic (12-07
+        16:24:59), and the next words were decoded on the CPU.
 
         For a loader that stops its own idle model (gpu_worker.ToolWorker's
         idle timer); the passive sweep here reads the same rule.
         """
+        if self.pinned_or_in_use(model_name):
+            return True
         with self._lock:
             state = self._models.get(model_name)
             if state is not None:
-                if state.pinned or state.active_inference_count > 0:
-                    return True
-                if not _kept_through_idle(state):
+                if not state.kept_through_idle():
                     return False
                 on_gpu = state.device in (ModelDevice.GPU, ModelDevice.CPU_OFFLOAD)
                 on_cpu = state.device == ModelDevice.CPU
@@ -3120,8 +3158,6 @@ class ModelLifecycleManager:
                     on_gpu = on_cpu = True
             else:
                 staged = self._persisted_hints.get(model_name) or {}
-                if staged.get('active_inference_count'):
-                    return True
                 if not staged.get('pressure_evict_only'):
                     return False
                 on_gpu = on_cpu = True

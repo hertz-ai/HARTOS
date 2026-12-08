@@ -1115,6 +1115,10 @@ def test_ft25_freeing_vram_never_stops_a_worker_off_the_gpu():
             return free['gb']
 
     class _Live:
+        # The real worker's name for its lifecycle row, so the eviction's
+        # in-use read asks the manager as it does for a real worker.
+        _lifecycle_name = gw.ToolWorker._lifecycle_name
+
         def __init__(self, name, run_mode, last_used):
             self.tool_name, self.run_mode, self._last_used = name, run_mode, last_used
             self.stopped = False
@@ -1127,7 +1131,7 @@ def test_ft25_freeing_vram_never_stops_a_worker_off_the_gpu():
             if self.run_mode != 'cpu':
                 free['gb'] = 4.0
 
-    on_cpu = _Live('phonetic-pasketti', 'cpu', last_used=1.0)    # idle longest
+    on_cpu = _Live('phonetic-xlsr53', 'cpu', last_used=1.0)    # idle longest
     on_gpu = _Live('f5_tts', None, last_used=2.0)
     with patch('integrations.service_tools.vram_manager.vram_manager', _Vram()), \
          patch.object(gw, '_live_tool_workers', lambda: [on_cpu, on_gpu]):
