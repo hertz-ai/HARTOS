@@ -103,7 +103,7 @@ from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from core.file_cache import atomic_json_write
+from core.file_cache import atomic_json_write, set_aside_unreadable
 from core.platform_paths import get_data_dir
 
 logger = logging.getLogger(__name__)
@@ -683,14 +683,15 @@ class UserFileStore:
         return doc
 
     def _set_aside(self, user_dir: str, uid: Optional[str], why: str) -> Dict[str, Any]:
-        """Move an unreadable index out of the way and start an empty one.
+        """Move an unreadable index out of the way, as
+        index.corrupt.<hex8>.json beside it (core.file_cache.
+        set_aside_unreadable), and start an empty one.
 
         Its files become unreferenced and the GC removes them once they are
         older than part_ttl_s; the phone uploads again."""
         path = os.path.join(user_dir, 'index.json')
-        aside = os.path.join(user_dir, 'index.corrupt.%s.json' % uuid.uuid4().hex[:8])
         try:
-            os.replace(path, aside)
+            aside = set_aside_unreadable(path)
         except OSError as e:
             logger.error('user_file_store: index %s is unreadable (%s) and could not be '
                          'moved aside: %s', path, why, e)
