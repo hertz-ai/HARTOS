@@ -57,6 +57,19 @@ def test_a_dist_packages_tree_in_any_case_is_not_hashed(tmp_path):
     assert set(manifest) == {"pkg/a.py"}
 
 
+def test_is_virtualenv_dir_is_the_pyvenv_cfg_rule(tmp_path):
+    """core.venv_paths.is_virtualenv_dir is the one "is this a virtualenv"
+    rule the walk asks (and #165's ratchet walk is to ask)."""
+    from core.venv_paths import is_virtualenv_dir
+
+    _write(tmp_path / "env-any-name" / "pyvenv.cfg", "home = C:/Python311\n")
+    _write(tmp_path / "plain" / "a.py")
+
+    assert is_virtualenv_dir(str(tmp_path / "env-any-name")) is True
+    assert is_virtualenv_dir(str(tmp_path / "plain")) is False
+    assert is_virtualenv_dir(str(tmp_path / "missing")) is False
+
+
 def test_the_named_excludes_still_apply(tmp_path):
     _write(tmp_path / "pkg" / "a.py")
     _write(tmp_path / ".venv" / "lib" / "x.py")

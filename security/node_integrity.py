@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Optional, Tuple, Dict
 
-from core.venv_paths import _is_distribution_dir
+from core.venv_paths import _is_distribution_dir, is_virtualenv_dir
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey, Ed25519PublicKey,
@@ -714,7 +714,8 @@ def _is_foreign_tree(entry: Path) -> bool:
     what they ARE rather than by name, because the name list is an
     allowlist that a new directory silently falls outside of:
 
-      * a virtualenv, under any name -- it carries ``pyvenv.cfg``
+      * a virtualenv, under any name -- it carries ``pyvenv.cfg``:
+        core.venv_paths.is_virtualenv_dir, the one rule for that question
         (measured 2026-10-21: an untracked ``venv-hart/`` in a dev
         checkout was walked in full, and two boot threads sat in
         ``compute_code_hash`` for 12+ minutes while ``init_social``
@@ -723,14 +724,11 @@ def _is_foreign_tree(entry: Path) -> bool:
         ``dist-packages`` directory, in any case, wherever its parent sits:
         core.venv_paths._is_distribution_dir, the one rule for that question
         (review of #142, 29 Nov; HARTOS #165's ratchet walk, still open,
-        asks the same function).
+        asks the same two functions).
     """
-    if entry.name in _EXCLUDE_DIRS or _is_distribution_dir(str(entry)):
-        return True
-    try:
-        return (entry / 'pyvenv.cfg').is_file()
-    except OSError:
-        return False
+    return (entry.name in _EXCLUDE_DIRS
+            or _is_distribution_dir(str(entry))
+            or is_virtualenv_dir(str(entry)))
 
 
 def _collect_py_files(directory: Path, root: Path):
