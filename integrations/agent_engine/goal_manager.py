@@ -606,6 +606,9 @@ class GoalManager:
             return {'success': False,
                     'error': f'cannot pause a {goal.status} goal'}
         prior = goal.config_json
+        # Read while the row is loaded: a failed flush below expires every
+        # attribute, and reading one then raises PendingRollbackError.
+        goal_id = goal.id
         cfg = dict(config if config is not None else (prior or {}))
         cfg.pop('pause_signature', None)
         if extra:
@@ -624,7 +627,7 @@ class GoalManager:
             try:
                 db.flush()
             except Exception as e:
-                logger.warning("Goal %s: pause record not flushed: %s", goal.id, e)
+                logger.warning("Goal %s: pause record not flushed: %s", goal_id, e)
         return {'success': True, 'config': cfg}
 
     _PERSONA_FIELDS = frozenset({'description', 'title'})

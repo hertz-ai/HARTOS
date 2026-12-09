@@ -87,6 +87,38 @@ def test_pause_goal_renews_an_already_paused_goals_record_without_a_status_write
     assert _record(goal) == ('needs_help', 'daemon', True, 'Needs help: action 3')
 
 
+def test_a_renewed_pause_whose_flush_fails_says_so_and_still_returns(tmp_path, caplog):
+    """rv_c3's M1 on 212b19054: the new WARNING read ``goal.id`` after the
+    failed flush, but a failed flush expires every loaded attribute, so the
+    read raised PendingRollbackError inside the handler.  pause_goal raised
+    where it used to return, and the WARNING was never written.  Here the
+    desktop's 'database is locked' is a second connection holding SQLite's
+    write lock while an already-paused goal's record is renewed."""
+    import logging
+    import sqlite3
+    path = tmp_path / 'goals.sqlite'
+    engine = create_engine(f'sqlite:///{path.as_posix()}', connect_args={'timeout': 0.2})
+    AgentGoal.__table__.create(engine)
+    session = sessionmaker(bind=engine)()
+    goal = _goal(session, 'lk1', {'pause_cause': 'person', 'paused_by': 'person:a',
+                                  'pause_reason': 'r', 'paused_at': 'x'}, status='paused')
+    blocker = sqlite3.connect(str(path), timeout=0.1, isolation_level=None)
+    blocker.execute('BEGIN EXCLUSIVE')
+    try:
+        with caplog.at_level(logging.WARNING, logger=gm.logger.name):
+            result = GoalManager.pause_goal(session, goal, cause='needs_help',
+                                            by='daemon', reason='Needs help: action 2')
+    finally:
+        blocker.execute('ROLLBACK')
+        blocker.close()
+        session.close()
+        engine.dispose()
+    assert result['success'] and result['config']['pause_cause'] == 'needs_help'
+    warned = [r.getMessage() for r in caplog.records
+              if 'pause record not flushed' in r.getMessage()]
+    assert len(warned) == 1 and 'lk1' in warned[0], caplog.text
+
+
 def test_pause_goal_refuses_a_finished_goal_and_keeps_a_refused_write_as_it_was(db):
     done = _goal(db, 'g3', {'completed_at': 'x'}, status='completed')
     assert not GoalManager.pause_goal(db, done, cause='person', by='person:a', reason='r')['success']

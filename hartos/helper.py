@@ -2191,12 +2191,9 @@ def yield_between_rounds(messages=None):
     except Exception:
         return False
     _turn_pause.requested = True
-    try:
-        current_app.logger.info(
-            '[YIELD-TO-USER] a person is using this computer: ending this '
-            'chat round; the turn resumes when they are idle')
-    except Exception as e:
-        _fallback_logger.debug("yield note not logged: %s", e, exc_info=False)
+    _safe_log('info',
+              '[YIELD-TO-USER] a person is using this computer: ending this '
+              'chat round; the turn resumes when they are idle')
     return True
 
 
@@ -2230,12 +2227,9 @@ def answer_the_pause(session, action_id, where):
     DeferredForRetry) and never count as a result or a failure.  The caller
     has touched no action or ledger state, so the goal's next dispatch
     resumes the session where it stopped."""
-    try:
-        current_app.logger.info(
-            f"[YIELD-TO-USER] {where}: action {action_id} of {session} paused "
-            f"for the person; it resumes on the next dispatch")
-    except Exception as e:
-        _fallback_logger.debug("pause note not logged: %s", e, exc_info=False)
+    _safe_log('info',
+              f"[YIELD-TO-USER] {where}: action {action_id} of {session} paused "
+              f"for the person; it resumes on the next dispatch")
     from core.agent_tools import user_pause_reply
     return user_pause_reply(action_id)
 

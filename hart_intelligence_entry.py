@@ -10047,11 +10047,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             from flask import request as _req
             _body = _req.get_json(silent=True) or {}
         except RuntimeError as no_request:
-            # Outside a request: keep speaking, as before.  Local import, for
-            # the same isolated namespace as above (no module globals there).
-            import logging as _logging
-            _logging.getLogger(__name__).debug(
-                'chat reply outside a request, no voice fields read: %s', no_request)
+            # Outside a request: keep speaking, as before.
+            app.logger.debug(f"_chat_reply: outside a request, no voice fields read: {no_request}")
         _voice = {}
         try:
             from core.peer_link.crossbar_publish import turn_voice
