@@ -74,7 +74,7 @@ def avatar_id_from(value) -> Optional[int]:
     return number if 0 < number <= MAX_AVATAR_ID else None
 
 
-def lookup_avatar(avatar_id, database_url: Optional[str] = None) -> dict:
+def lookup_avatar(avatar_id, database_url: Optional[str] = None, stale_ok: bool = False) -> dict:
     """An avatar's image and voice sample. Never raises.
 
     Returns ``{'image_url', 'voice_id', 'audio_sample_url', 'openvoice', 'gender'}``.
@@ -99,6 +99,10 @@ def lookup_avatar(avatar_id, database_url: Optional[str] = None) -> dict:
     its voice come from where it was found.  A caller that names its
     ``database_url`` (Generate_video) is answered from that one store, as
     before.  On central itself the two are the same store and it is asked once.
+
+    ``stale_ok`` (lookup_avatars only): a face found before whose memory time
+    has passed is answered from memory at once and asked for again behind the
+    caller (#141 #160).
     """
     if database_url:
         return _lookup_avatar_at(avatar_id, database_url)
@@ -117,6 +121,15 @@ def lookup_avatar(avatar_id, database_url: Optional[str] = None) -> dict:
         answer, at = hit
         ttl = LOOKUP_TTL_S if answer['image_url'] is not None else LOOKUP_MISS_TTL_S
         if now - at < ttl:
+            return dict(answer)
+        if stale_ok and answer['image_url'] is not None:
+            # A listing shows a face it found before and asks the store again behind it.  It used to
+            # wait for the store, at most LISTING_BUDGET_S, and a busy node listed agents with no face
+            # (#141 #160, owner 12-06 "faces flip stock<->own between refreshes").
+            try:
+                _listing_pool.submit(lookup_avatar, avatar_id)
+            except RuntimeError:  # the pool is shut down (interpreter exit)
+                pass
             return dict(answer)
     answer = _lookup_default(avatar_id)
     with _lookups_lock:
@@ -147,8 +160,10 @@ def lookup_avatars(avatar_ids, budget_s: Optional[float] = None) -> dict:
     lookup_avatar (its cache is the one cache), and the answers back within
     ``budget_s`` (default LISTING_BUDGET_S) are returned.  A lookup still
     running then is left out of this answer; it finishes on the pool and its
-    answer is in lookup_avatar's cache for the next caller.  What is no avatar
-    id (avatar_id_from) is not asked."""
+    answer is in lookup_avatar's cache for the next caller.  A face found
+    before is answered from that cache at once, even past its memory time, and
+    asked for again behind the listing (stale_ok, #141 #160).  What is no
+    avatar id (avatar_id_from) is not asked."""
     budget = LISTING_BUDGET_S if budget_s is None else budget_s
     ids = []
     for value in avatar_ids or ():
@@ -160,7 +175,7 @@ def lookup_avatars(avatar_ids, budget_s: Optional[float] = None) -> dict:
     asked = {}
     for number in ids:
         try:
-            asked[_listing_pool.submit(lookup_avatar, number)] = number
+            asked[_listing_pool.submit(lookup_avatar, number, stale_ok=True)] = number
         except RuntimeError:  # the pool is shut down (interpreter exit)
             break
     done, _ = wait(asked, timeout=budget)
