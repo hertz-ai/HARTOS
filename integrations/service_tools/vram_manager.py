@@ -664,6 +664,10 @@ class VRAMManager:
         # the chat model's server last started in (llm_mode).  None: no start said one.
         self._llm_start_mode: Optional[str] = None
         self._llm_mode: Optional[str] = None
+        # The free VRAM the chat model's server was spawned onto (its own fresh read) and the
+        # other ledger rows then (llm_spawn_began).  None: no spawn said, the whole room is held.
+        self._llm_spawn_free: Optional[float] = None
+        self._llm_spawn_rows: Dict[str, float] = {}
 
         # Measured VRAM usage telemetry: tool → actual model_size_gb seen
         # after a successful load.  Populated via record_actual_usage() —
@@ -1493,6 +1497,8 @@ class VRAMManager:
                                        or LLM_PLACEMENT_UNKNOWN)
                 self._llm_start_outcome = None
                 self._llm_start_mode = None
+                self._llm_spawn_free = None
+                self._llm_spawn_rows = {}
 
     def llm_placement(self) -> str:
         return self._llm_placement
@@ -1503,16 +1509,26 @@ class VRAMManager:
         process said one (a server started elsewhere and adopted)."""
         return self._llm_mode
 
-    def llm_reserve_gb(self) -> float:
-        """GB held back for a chat model that is on its way to the GPU: the
-        need of the mode its start said (mode_need_gb), else the llm_main
-        budget's min_vram, as before modes.
+    def llm_spawn_began(self, free_before_gb: float) -> None:
+        """The chat model's server is being spawned onto the GPU, with
+        ``free_before_gb`` free: the spawn's own fresh reading, taken the
+        instant before it (Nunba llama_config).  From here llm_reserve_gb
+        counts what the server has already put on the card once.  A respawn
+        says it again and measures from its own reading; the last
+        llm_start_ended forgets it."""
+        with self._alloc_lock:
+            self._llm_spawn_free = float(free_before_gb)
+            self._llm_spawn_rows = {
+                k: v for k, v in self.get_allocations().items()
+                if k not in (LLM_LEDGER_KEY, LLM_BUDGET_KEY)}
 
-        The one reader for can_fit and ModelOrchestrator.select_best.  Zero
-        unless the placement is PENDING_GPU and the server has not booked
-        its row: once it has, measured free VRAM already excludes it and
-        subtracting again is a double count (measured 2026-09-16: free 3.11
-        GB with the server holding 4.83 GB gave every selection 0.00)."""
+    def llm_whole_room_gb(self) -> float:
+        """The whole room of a chat model that is on its way to the GPU: the
+        need of the mode its start said (mode_need_gb), else the llm_main
+        budget's min_vram, as before modes; zero when llm_reserve_gb's two
+        rules say nothing is held.  For a reader that asks what the card can
+        ever give beside it (Nunba's voice gate, _a_swap_could_make_room),
+        not what measured free does not show yet (llm_reserve_gb)."""
         if self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
             return 0.0
         if (self._allocations.get(LLM_LEDGER_KEY) or 0.0) > 0:
@@ -1524,6 +1540,36 @@ class VRAMManager:
                 return float(need)
         effective = self.get_effective_budget(LLM_BUDGET_KEY)
         return float(effective[0]) if effective else 0.0
+
+    def llm_reserve_gb(self) -> float:
+        """GB held back for a chat model that is on its way to the GPU: what
+        measured free VRAM does not show of it yet.  Its whole room
+        (llm_whole_room_gb) until its spawn has said its baseline
+        (llm_spawn_began); from then, less what the spawn has put on the card
+        since: the spawn's free, less free now, less what other rows booked
+        or grew by since (#215; hevolve-66e6's #333, verdict R1-R3).  Live
+        5 Dec 12:06 IST, 8 GB card: 2.84 GB of the 4B was on the card, the
+        whole 4.3 GB was still held, 4.99 - 4.3 = 0.69 GB was under
+        whisper_small's 1.0 and speech went to the CPU for the session;
+        counted once it is 3.36 GB.  While the 4B loads the figure is the
+        spawn's free less the new bookings less the need, so it is only as
+        right as the need; memory taken in the window by anything that books
+        nothing (the 0.8B books 0.0, another app) is counted as the 4B's.
+
+        The one reader for can_fit and ModelOrchestrator.select_best.  Zero
+        unless the placement is PENDING_GPU and the server has not booked
+        its row: once it has, measured free VRAM already excludes it and
+        subtracting again is a double count (measured 2026-09-16: free 3.11
+        GB with the server holding 4.83 GB gave every selection 0.00)."""
+        whole = self.llm_whole_room_gb()
+        spawn_free, spawn_rows = self._llm_spawn_free, self._llm_spawn_rows
+        if not whole or spawn_free is None:
+            return whole
+        added = sum(max(0.0, gb - spawn_rows.get(k, 0.0))
+                    for k, gb in self.get_allocations().items()
+                    if k not in (LLM_LEDGER_KEY, LLM_BUDGET_KEY))
+        loaded = max(0.0, spawn_free - self.get_free_vram() - added)
+        return max(0.0, whole - loaded)
 
     def free_vram_for(self, tool_name: str) -> float:
         """Free VRAM ``tool_name`` may count on: what is measured free, less
