@@ -483,16 +483,20 @@ class APersonThePageNamesLater(unittest.TestCase):
     decode is given and the voice window it is heard for."""
 
     def setUp(self):
+        # The learner's own record of whose speech a final is (call_id,
+        # user_id, pcm, text, lang): a call's speaker shows here.
         p = mock.patch.object(wt, '_maybe_ingest_audio_sensor')
-        p.start()
+        self.ingest = p.start()
         self.addCleanup(p.stop)
 
     def _serve_finals(self, path, messages, finals):
         heard = mock.Mock()
         given, narrowed_for = [], []   # each final decode's languages; who they were read for
+        self.captions = []             # each caption decode's languages
 
         def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
             if keep_buffer:
+                self.captions.append(languages)
                 return ('hel', 'en')
             given.append(languages)
             return (SAID, 'en')
@@ -529,6 +533,10 @@ class APersonThePageNamesLater(unittest.TestCase):
             '/', [_naming('u1'), utterance, FINAL], finals=1)
         self.assertEqual(languages, [['ta', 'en']])
         heard.assert_called_once_with('u1', utterance, SAID)
+        # The captions shown while the person speaks are read in their
+        # languages too, not only the final (rv_345 code review m1).
+        self.assertTrue(self.captions)
+        self.assertEqual([c for c in self.captions if c != ['ta', 'en']], [])
 
     def test_a_mic_nobody_named_is_neither_narrowed_nor_heard(self):
         heard, languages, narrowed_for = self._serve_finals(
@@ -543,6 +551,21 @@ class APersonThePageNamesLater(unittest.TestCase):
         self.assertEqual(languages, [None])
         self.assertEqual(narrowed_for, [])
         heard.assert_not_called()
+        # Narrowing and voices skip a call on their own, so they cannot show
+        # an overwrite; whose speech the call's final is can (rv_345 code
+        # review M1): still the speaker its URL named.
+        self.assertTrue(self.ingest.called)
+        self.assertEqual({c.args[:2] for c in self.ingest.call_args_list}, {('7', '42')})
+
+    def test_a_person_named_on_an_open_labelled_mic_turns_its_voices_on(self):
+        # A continuous mic has speech labels; naming its person afterwards
+        # must turn their voices on, which asks for the speaker model once
+        # (rv_345 F2 through the handler, code review M2).
+        with mock.patch.object(wt._SpeechLabels, 'hear_voices') as hear_voices:
+            self._serve_finals(
+                '/', [CONTINUOUS, *_frames(1.0, VOICE), _naming('u1'),
+                      *_frames(1.0, VOICE), FINAL], finals=1)
+        self.assertEqual(hear_voices.call_count, 1)
 
     def test_an_empty_or_non_text_name_leaves_the_person_as_it_was(self):
         utterance = _audio(2.0, VOICE)
