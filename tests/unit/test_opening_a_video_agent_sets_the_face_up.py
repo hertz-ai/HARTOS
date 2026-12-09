@@ -65,7 +65,8 @@ def node(tmp_path, monkeypatch):
         for t in started:
             t.join(timeout=5)
     return types.SimpleNamespace(mlm=m, warmed=warmed, setups=setups, open=open_agent,
-                                 kept=lambda: m._models[af.TOOL].kept_through_idle())
+                                 # the keep is the face's temporary pin (#220, owner 12-08)
+                                 kept=lambda: m._models[af.TOOL].pinned)
 
 
 def test_a_face_agent_opened_with_the_face_running_keeps_and_warms_it(node, monkeypatch):
@@ -104,7 +105,7 @@ def test_an_agent_with_no_face_ends_the_keep(node, monkeypatch):
     """Switching to an agent with no face of its own ends the keep a face agent set.
     Red today: agent_opened does not exist."""
     monkeypatch.setattr(rm.runtime_tool_manager, 'get_tool_port', lambda t: 4321)
-    node.mlm.set_pressure_evict_only(af.TOOL, True)
+    node.mlm.set_pinned(af.TOOL, True)
     node.open('12')
     assert not node.kept()
     assert node.warmed == [] and node.setups == []
@@ -114,7 +115,7 @@ def test_an_agent_with_no_face_ends_the_keep(node, monkeypatch):
 def test_an_agent_this_node_holds_no_record_of_changes_nothing(node, monkeypatch, prompt_id):
     """Unknown is not "no face": the keep stays, nothing starts.  Red today: no agent_opened."""
     monkeypatch.setattr(rm.runtime_tool_manager, 'get_tool_port', lambda t: 4321)
-    node.mlm.set_pressure_evict_only(af.TOOL, True)
+    node.mlm.set_pinned(af.TOOL, True)
     node.open(prompt_id)
     assert node.kept()
     assert node.warmed == [] and node.setups == []

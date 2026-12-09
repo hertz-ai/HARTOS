@@ -143,6 +143,12 @@ class ModelState:
     #: cost always outweighs the freed VRAM.
     pinned: bool = False
 
+    #: True ⇒ ``pinned`` is a temporary pin, set at run time for a model in use and cleared when
+    #: that use ends (set_pinned; owner 12-08: "a video agent in use pins the face; every model
+    #: start/swap sets its priority and a temporary or permanent pin via the lifecycle").  It is
+    #: not saved, so a restart ends it; clearing it never clears a permanent pin.
+    pin_temporary: bool = False
+
     #: True ⇒ the model is evicted ONLY under memory pressure
     #: (phases 3-4 of _tick), never by passive idle timeout (phase 7).
     #: Used for the active voice (J214, TTSEngine.set_language).  It is
@@ -222,6 +228,16 @@ class ModelState:
         self.active_inference_count = (
             (standing.active_inference_count if standing is not None else 0)
             + int(staged.pop('active_inference_count', 0) or 0))
+
+    def carry_temporary_pin_from(self, standing: Optional['ModelState'], staged: dict) -> None:
+        """Nor does a (re)start end a temporary pin (set_pinned: a video agent in use, #220):
+        keep the one the record ``standing`` now holds, or take one staged before the model was
+        tracked, popped from ``staged``.  Never over a permanent pin this record already has: that
+        one stays permanent, so the keep's end cannot clear it."""
+        temporary = bool(staged.pop('pin_temporary', False)) or (
+            standing is not None and standing.pin_temporary)
+        if temporary and not self.pinned:
+            self.pinned = self.pin_temporary = True
 
     def to_dict(self) -> dict:
         now = time.time()
@@ -746,6 +762,8 @@ class ModelLifecycleManager:
                             hint['pressure_evict_only'])
                 except Exception:
                     logger.exception("_on_tool_started: swallowed Exception")
+            # The orchestrator's registration may have taken the staged pin before this rebuild.
+            state.carry_temporary_pin_from(self._models.get(tool_name), hint or {})
             self._models[tool_name] = state
 
         # Notify UI: model loaded — include capabilities from catalog
@@ -868,7 +886,9 @@ class ModelLifecycleManager:
                     name: {
                         'last_access_time': s.last_access_time,
                         'access_count': s.access_count,
-                        'pinned': bool(s.pinned),
+                        # A temporary pin (set_pinned) ends with a restart: saved, it came
+                        # back as a permanent one at the next boot.
+                        'pinned': bool(s.pinned and not s.pin_temporary),
                     }
                     for name, s in self._models.items()
                     if s.last_access_time > 0
@@ -1170,11 +1190,16 @@ class ModelLifecycleManager:
             if not self._detect_vram_pressure():
                 break  # Pressure relieved
 
+            # Named like the CPU-pressure and idle paths: unnamed, the face this took on #37
+            # (8 Dec 22:26:48 IST) read as a crash with no error (#220).
             if priority == ModelPriority.EVICTABLE:
+                logger.info(f"Lifecycle: evicting '{name}' due to VRAM pressure")
                 self._do_unload(name)
             elif can_offload:
+                logger.info(f"Lifecycle: offloading '{name}' to the CPU due to VRAM pressure")
                 self._do_offload_to_cpu(name)
             elif priority in (ModelPriority.IDLE, ModelPriority.EVICTABLE):
+                logger.info(f"Lifecycle: evicting '{name}' due to VRAM pressure")
                 self._do_unload(name)
 
     def _respond_to_ram_pressure(self):
@@ -3126,6 +3151,34 @@ class ModelLifecycleManager:
             'pressure_evict_only': bool(value),
             'tracked': True,
         }
+
+    def set_pinned(self, model_name: str, value: bool) -> dict:
+        """Set or clear a temporary pin on ``model_name`` (``pinned``, marked ``pin_temporary``):
+        owner 12-08, "a video agent in use pins the face; every model start/swap sets its priority
+        and a temporary or permanent pin via the lifecycle".  A pinned record is skipped by every
+        path that picks a model by itself (ModelState.pinned_or_in_use), VRAM pressure included;
+        pressure_evict_only was not, and the open mic's Whisper took the kept face that way on
+        build #37, 8 Dec 22:26:48 IST (#220).
+
+        Clearing ends only a temporary pin: a permanent one (the row's own, ModelEntry.pinned, or
+        one restored from the state file) stays.  Not saved (_persist_state_to_disk), so a restart
+        ends it.  A model not tracked yet gets it staged, as set_pressure_evict_only stages its
+        flag; its start (_on_tool_started) or registration (_register_lifecycle) takes it."""
+        with self._lock:
+            state = self._models.get(model_name)
+            if state is None:
+                staged = self._persisted_hints.setdefault(model_name, {})
+                if value:
+                    staged['pin_temporary'] = True
+                else:
+                    staged.pop('pin_temporary', None)
+                return {'model': model_name, 'pinned': bool(value), 'tracked': False,
+                        'staged_as_hint': True}
+            if value and not state.pinned:
+                state.pinned = state.pin_temporary = True
+            elif not value and state.pin_temporary:
+                state.pinned = state.pin_temporary = False
+            return {'model': model_name, 'pinned': state.pinned, 'tracked': True}
 
     def pinned_or_in_use(self, model_name: str) -> bool:
         """``model_name``'s record answers (ModelState.pinned_or_in_use), for a

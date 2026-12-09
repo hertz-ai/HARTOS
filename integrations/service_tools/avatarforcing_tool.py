@@ -608,11 +608,14 @@ _keep_period = {'timer': None, 'n': 0}
 
 
 def _keep_face(on: bool, why: str = '', period=None) -> None:
-    """Keep the face loaded through idle time while a video agent is in use (#181; owner 12-08: "a
-    video agent usage shd pin the model"), or end that keep (``why`` is logged): the lifecycle's own
-    runtime keep, set_pressure_evict_only.  The idle sweep never takes a kept face; VRAM pressure
-    still may, so speech can have the room on a small card.  Not saved: a restart ends it.  Staged
-    when the face is not tracked yet, and taken by its record when it starts.  Never raises.
+    """Keep the face loaded while a video agent is in use (#181; owner 12-08: "a video agent in use
+    pins the face; every model start/swap sets its priority and a temporary or permanent pin via
+    the lifecycle"), or end that keep (``why`` is logged): the lifecycle's own pin, set temporary
+    (set_pinned).  Neither the idle sweep nor VRAM pressure takes a pinned face; the keep was
+    set_pressure_evict_only, and the open mic's Whisper took the kept face that way (#220, 8 Dec
+    22:26:48 IST).  Speech still starts: the placement ladder puts Whisper on the CPU when the
+    card is short (whisper_tool._stt_placement).  Not saved: a restart ends it.  Staged when the
+    face is not tracked yet, and taken by its record when it starts.  Never raises.
 
     Each keep (a video turn, the face's start, an agent's open) restarts the quiet period; once
     the person has been silent that long the keep ends, as an open of an agent with no face ends it
@@ -629,7 +632,7 @@ def _keep_face(on: bool, why: str = '', period=None) -> None:
         _keep_period['timer'] = None
         try:  # the keep first: a quiet period that cannot start never leaves it unset
             from .model_lifecycle import get_model_lifecycle_manager
-            get_model_lifecycle_manager().set_pressure_evict_only(TOOL, on)
+            get_model_lifecycle_manager().set_pinned(TOOL, on)
         except Exception as e:
             logger.warning(f"{TOOL}: the face's keep was not {'set' if on else 'ended'}: {e}")
             return

@@ -1056,7 +1056,8 @@ class ModelOrchestrator:
                 # evicted the pinned voice (walk 2026-11-23, tts-mms-tts).
                 _was = mlm._models.get(offload_name)
                 if _was is not None:
-                    _pinned = _pinned or _was.pinned
+                    # A temporary pin (set_pinned, #220) is carried as one, below.
+                    _pinned = _pinned or (_was.pinned and not _was.pin_temporary)
                     _pressure_evict_only = (_pressure_evict_only
                                             or _was.pressure_evict_only)
                 _staged = mlm._persisted_hints.get(offload_name) or {}
@@ -1079,6 +1080,9 @@ class ModelOrchestrator:
                 # Nor does it end a use: the in-use mark (inference_guard) stays,
                 # and one taken before the model was tracked is applied.
                 mlm._models[offload_name].carry_in_use_from(_was, _staged)
+                # Nor a temporary pin: the keep's end still clears it (#220).
+                mlm._models[offload_name].carry_temporary_pin_from(_was, _staged)
+                _pin_temporary = mlm._models[offload_name].pin_temporary
                 if not _staged:
                     mlm._persisted_hints.pop(offload_name, None)
                 _idle_s = getattr(entry, 'idle_timeout_s', None)
@@ -1087,6 +1091,7 @@ class ModelOrchestrator:
             if hasattr(mlm, 'notify_access'):
                 mlm.notify_access(offload_name, proves_health=False)
             _policy = ('pinned' if _pinned
+                       else 'pinned (temporary)' if _pin_temporary
                        else 'pressure_evict_only' if _pressure_evict_only
                        else 'default_idle_evict')
             logger.info(

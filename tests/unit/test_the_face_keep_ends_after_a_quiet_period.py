@@ -52,7 +52,9 @@ def mlm(tmp_path, monkeypatch):
 
 
 def _kept(m) -> bool:
-    return m._models[af.TOOL].kept_through_idle()
+    """The keep is the record's temporary pin (#220, owner 12-08: "a video agent in use pins the
+    face"); it was kept_through_idle, which VRAM pressure ignored."""
+    return m._models[af.TOOL].pinned
 
 
 def test_the_quiet_period_ends_the_keep(mlm):
