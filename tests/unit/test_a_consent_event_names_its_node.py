@@ -302,6 +302,21 @@ def test_a_central_asks_push_carries_its_url(node):
     assert push['data']['node_tier'] == 'central'
 
 
+def test_the_phones_push_says_when_its_plain_no_is_for_this_request(node):
+    """#211: the phone's card offers "Never ask again for this agent" where
+    HARTOS says the card's plain No is for this request only, as the desktop
+    card does (rv_cam2 N1: the card carries the answer, no client keeps the
+    rule).  With the app closed the card is drawn from the push alone, so the
+    push carries the field; a push's data values are strings."""
+    from integrations.social.consent_service import consent_prompt_push
+    per_request = consent_prompt_push({'user_id': OWNER, 'consent_type': 'camera_capture',
+                                       'agent_id': '42', 'no_is_for_this_request': True}, 'r1')
+    assert per_request['data']['no_is_for_this_request'] == 'true'
+    standing = consent_prompt_push({'user_id': OWNER, 'consent_type': 'computer_control',
+                                    'agent_id': '42'}, 'r2')
+    assert 'no_is_for_this_request' not in standing['data']
+
+
 def test_the_name_passes_the_egress_scrub(node):
     from security import edge_privacy
     seen = []

@@ -371,6 +371,12 @@ def consent_prompt_push(data: dict, request_id) -> dict:
                      'consent_type': str(data.get('consent_type') or ''),
                      'title': title, 'body': body,
                      **node}}
+    # #211: the card's own answer to "is its plain No for this request?"
+    # (rv_cam2 N1), which _emit gives the desktop and WAMP cards too: the
+    # phone's card, drawn from this push alone when the app is closed, then
+    # offers "Never ask again for this agent".  Data values are strings.
+    if data.get('no_is_for_this_request'):
+        push['data']['no_is_for_this_request'] = 'true'
     # A channel's one ask for several values (agent_tools.setup_fields)
     # names them, so the card shows one input per value: a JSON string, as
     # every value of a push's data is a string.  Names, labels and whether
