@@ -21,20 +21,11 @@ One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
                           auto gain (L0).  On an open (continuous) mic this is
                           what the speech-turns model was fed; a push-to-talk
                           stream has no labels.  Its seconds are connection
-                          seconds: what the mic heard while the agent's voice
-                          played is not in it (a page muted it, or sends it
-                          marked as the agent's voice, below), so those gaps
-                          are not in it (each index line's 'at' is the wall
+                          seconds, so a span the page did not send (an older
+                          page muted its mic while the agent's voice played)
+                          is not in it (each index line's 'at' is the wall
                           time)
-  agent-voice-NNN.wav     what the mic heard, after the browser's echo
-                          cancelling, while the agent's voice played (#361
-                          P0): a page that sends it marks each chunk
-                          {"control":"agent_voice"}, and it is kept here only,
-                          never in stream.wav, the labels or any decode.  One
-                          clip per span, written as it arrives; its index
-                          lines 'agent_voice' (n, file, 'after': where in
-                          stream.wav it fell) and 'agent_voice_end' (seconds)
-  final-NNN.wav           the bytes Whisper decoded for final NNN (L2).  Less
+  final-NNN.wav          the bytes Whisper decoded for final NNN (L2).  Less
                           its 'carried_s' tail, it is the voiceprint's 'whole'
                           input and, on a final with one voice, what the
                           phones heard; HevolveAI's learner got it too when
@@ -46,8 +37,7 @@ One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
                           final or caption that began before the recording
                           opened has negative ones): open, config, interim (a
                           caption decode), cut (audio the labels called
-                          silent, cut before the final's decode), final,
-                          agent_voice and agent_voice_end, stop.
+                          silent, cut before the final's decode), final, stop.
                           A final's 'voiceprint' says what the voice hearing
                           got (L3): 'voices' (each voice's file), 'whole'
                           (final-NNN.wav), 'speech' (the speech file) or
@@ -130,12 +120,16 @@ def recording_until(folder: str) -> Optional[float]:
 def mic_line(mic) -> str:
     """One line naming the mic a page said it opened: the device's name and
     how the browser processes it ('Microphone Array (...) agc=on ns=on
-    aec=on 16000 Hz 1 ch').  '' when it said nothing usable."""
+    aec=on 16000 Hz 1 ch').  A mode the browser granted by name is said by
+    that name (echoCancellation 'all' reads aec=all).  '' when it said
+    nothing usable."""
     if not isinstance(mic, dict):
         return ''
     settings = mic.get('settings') if isinstance(mic.get('settings'), dict) else {}
 
     def onoff(v):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
         return 'on' if v is True else 'off' if v is False else '?'
 
     parts = [str(mic.get('label') or 'unnamed mic')[:200]]
@@ -184,18 +178,12 @@ class Record:
         self._finals = 0         # finals written to it
         self._config = None      # the stream's config, as kept
         self._dead = False       # an error turned it off for this stream
-        self._voice = None       # the open agent-voice clip's writer
-        self._voices = 0         # agent-voice clips written to it
-        self._voice_bytes = 0    # bytes in the open agent-voice clip
 
     # ---- the stream's events ------------------------------------------------
 
     def frames(self, pcm: bytes, at: int) -> None:
-        """A chunk the stream got, starting at connection byte ``at``.  It
-        ends an open agent-voice clip: the page is sending the mic as the
-        person's again."""
+        """A chunk the stream got, starting at connection byte ``at``."""
         try:
-            self._end_voice()
             if not pcm or not self._on(len(pcm)):
                 return
             if self.dir is None and not self._open(at):
@@ -203,30 +191,6 @@ class Record:
             self._wav.writeframes(pcm)
         except Exception:
             self._fail('a chunk')
-
-    def agent_voice(self, pcm: bytes, at: int) -> None:
-        """What the mic heard while the agent's voice played (#361 P0), sent
-        by the page at connection byte ``at`` (where the stream stands: these
-        bytes are not part of it).  Into its own clip, agent-voice-NNN.wav,
-        written as it arrives, so a stuck voice state or a crash never holds
-        it in memory; a normal chunk or the end of the recording closes it.
-        A trailing half sample is not written."""
-        try:
-            pcm = pcm[:len(pcm) - len(pcm) % self.width] if pcm else b''
-            if not pcm or not self._on(len(pcm)):
-                return
-            if self.dir is None and not self._open(at):
-                return
-            if self._voice is None:
-                self._voices += 1
-                name = 'agent-voice-%03d.wav' % self._voices
-                self._voice = self._writer(os.path.join(self.dir, name))
-                self._voice_bytes = 0
-                self._line('agent_voice', n=self._voices, file=name, after=self._s(at))
-            self._voice.writeframes(pcm)
-            self._voice_bytes += len(pcm)
-        except Exception:
-            self._fail("the agent's voice")
 
     def config(self, message: dict) -> None:
         """The stream's config message (language, continuous, mic)."""
@@ -344,7 +308,7 @@ class Record:
             k += 1
             path = os.path.join(base, '%s_%s_%d' % (stamp, self.kind, k))
         os.makedirs(path)
-        self.dir, self._first, self._finals, self._voices = path, at, 0, 0
+        self.dir, self._first, self._finals = path, at, 0
         if _switch['floor'] is None:
             _switch['floor'] = free * (1 - DISK_SHARE)
         self._floor = _switch['floor']
@@ -386,23 +350,7 @@ class Record:
                                       'event': event, **fields}) + '\n')
         self._index.flush()
 
-    def _end_voice(self) -> None:
-        """Close the open agent-voice clip, if any, with its length."""
-        voice, self._voice = self._voice, None
-        if voice is None:
-            return
-        try:
-            if self._index is not None:
-                self._line('agent_voice_end', n=self._voices,
-                           seconds=round(self._voice_bytes / float(self.bps), 3))
-        finally:
-            voice.close()
-
     def _stop(self, why: str) -> None:
-        try:
-            self._end_voice()
-        except Exception:
-            logger.debug("hearing record: the agent's voice clip did not close", exc_info=True)
         path, wav, index = self.dir, self._wav, self._index
         self.dir, self._wav, self._index = None, None, None
         try:

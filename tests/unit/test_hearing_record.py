@@ -20,12 +20,12 @@ the open-mic and long-cut harnesses of the tests next to this one):
   * a call stream (other people's voices) is never recorded;
   * an error inside it, the close's too, turns it off for the stream, never
     into the stream;
-  * the mic a page says it opened is logged once and kept;
-  * what the mic heard while the agent's voice played (#361 P0, a page's
-    {"control":"agent_voice","pcm":...} message) goes to its own clip,
-    agent-voice-NNN.wav, written as it arrives, one clip per span, only while
-    the switch is on; never to stream.wav, the buffer, the stream's position
-    or a decode, and a bad message never reaches the stream.
+  * the mic a page says it opened is logged once and kept, with the echo
+    cancelling mode it was granted by name ('aec=all');
+  * an older page's {"control":"agent_voice","pcm":...} message (what its
+    mic heard while the agent's voice played, from before the always-on
+    mic) is skipped: never decoded, never in stream.wav, never recorded,
+    and the stream's position does not move.
 """
 import array
 import asyncio
@@ -384,6 +384,37 @@ class ThroughTheStream(_Base):
             self._serve(socket, decoded)
         self.assertEqual(self.recordings(), [])
 
+    def test_an_older_pages_agent_voice_message_is_skipped(self):
+        """Mixed versions (mic always-on design rev 2, review Q4): a page from
+        before the always-on mic still sends what its mic heard while the
+        agent's voice played as {"control":"agent_voice","pcm":...}, well
+        formed or not.  The server skips it: never decoded, never in
+        stream.wav, never recorded in a file or an index line, and the
+        stream's position does not move."""
+        import base64
+        self.switch('5')
+        data = _audio(3)
+        half = len(data) // 2
+        voice = _audio(0.5, level=1200)
+        old = [json.dumps({'control': 'agent_voice',
+                           'pcm': base64.b64encode(voice).decode('ascii')}),
+               json.dumps({'control': 'agent_voice', 'pcm': 'not base64 !!'}),
+               json.dumps({'control': 'agent_voice', 'pcm': 5}),
+               json.dumps({'control': 'agent_voice'})]
+        decoded = []
+        socket = _Socket([json.dumps({'type': 'config'})] + _chunks(data[:half]) + old
+                         + _chunks(data[half:]) + [json.dumps({'control': 'final'})])
+        self._serve(socket, decoded)
+        self.assertEqual(decoded, [data])
+        self.assertEqual(self._page(socket), self.PAGE)
+        (folder,) = self.recordings()
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), data)
+        self.assertEqual(glob.glob(os.path.join(folder, 'agent-voice-*.wav')), [])
+        lines = _index(folder)
+        self.assertEqual([x for x in lines if x['event'].startswith('agent_voice')], [])
+        (final,) = [x for x in lines if x['event'] == 'final']
+        self.assertEqual((final['start'], final['end']), (0.0, 3.0))
+
 
 class ThroughTheOpenMic(_Base):
     """The open mic of test_each_voice_of_a_final_reaches_the_voice_window
@@ -450,139 +481,6 @@ class ThroughALongCut(_Base):
         self.assertAlmostEqual(second['start'], first['end'] - first['carried_s'], places=2)
 
 
-class TheMicWhileTheAgentSpeaks(_Base):
-    """#361 P0 (design slot_1207/bargein_design.md, reviews bargein_review.md
-    F1-F3 and bargein_review_aec.md): the page sends what its mic heard while
-    the agent's voice played as {"control":"agent_voice","pcm":<base64>}.  It
-    is recorded, only while the owner's switch is on, into its own clip written
-    as it arrives; it never enters stream.wav, the buffer, the stream's
-    position or any decode, so nothing anyone hears changes."""
-
-    VOICE = _audio(0.5, level=1200)
-
-    @staticmethod
-    def _voice_message(pcm):
-        import base64
-        return json.dumps({'control': 'agent_voice', 'pcm': base64.b64encode(pcm).decode('ascii')})
-
-    def test_the_voice_goes_to_its_own_clip_as_it_arrives_never_to_the_stream(self):
-        self.switch('5')
-        rec = self.record()
-        before, after = _audio(1), _audio(1, level=2000)
-        rec.frames(before, 0)
-        half = len(self.VOICE) // 2
-        rec.agent_voice(self.VOICE[:half], len(before))
-        rec.agent_voice(self.VOICE[half:], len(before))
-        (folder,) = self.recordings()
-        clip = os.path.join(folder, 'agent-voice-001.wav')
-        # Written as it arrives: readable whole before the clip is closed.
-        self.assertEqual(_wav_bytes(clip), self.VOICE)
-        rec.frames(after, len(before))      # a normal frame ends the clip
-        rec.close()
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), before + after)
-        self.assertEqual(_wav_bytes(clip), self.VOICE)
-        lines = _index(folder)
-        start = [x for x in lines if x['event'] == 'agent_voice']
-        end = [x for x in lines if x['event'] == 'agent_voice_end']
-        self.assertEqual([(x['n'], x['file'], x['after']) for x in start],
-                         [(1, 'agent-voice-001.wav', 1.0)])
-        self.assertEqual([(x['n'], x['seconds']) for x in end], [(1, 0.5)])
-        self.assertLess(lines.index(end[0]), [x['event'] for x in lines].index('stop'))
-
-    def test_the_voice_first_opens_the_recording(self):
-        self.switch('5')
-        rec = self.record()
-        rec.agent_voice(self.VOICE, 0)
-        rec.close()
-        (folder,) = self.recordings()
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), b'')
-        events = [x['event'] for x in _index(folder)]
-        self.assertEqual(events, ['open', 'agent_voice', 'agent_voice_end', 'stop'])
-
-    def test_each_span_of_the_voice_is_its_own_clip(self):
-        self.switch('5')
-        rec = self.record()
-        rec.agent_voice(self.VOICE, 0)
-        rec.frames(_audio(0.25), 0)
-        rec.agent_voice(self.VOICE, 8000)
-        rec.close()
-        (folder,) = self.recordings()
-        starts = [x for x in _index(folder) if x['event'] == 'agent_voice']
-        self.assertEqual([(x['n'], x['file'], x['after']) for x in starts],
-                         [(1, 'agent-voice-001.wav', 0.0), (2, 'agent-voice-002.wav', 0.25)])
-
-    def test_off_nothing_is_written(self):
-        rec = self.record()
-        rec.agent_voice(self.VOICE, 0)
-        rec.close()
-        self.assertEqual(os.listdir(self.root), [])
-
-    def test_a_half_sample_is_never_written(self):
-        # A second message after the odd one: a written half sample would
-        # shift every sample after it (the wav reader hides a lone trailing
-        # byte, so one message alone could not show it; rv_34a2 F1).
-        self.switch('5')
-        rec = self.record()
-        rec.agent_voice(self.VOICE + b'\x01', 0)
-        rec.agent_voice(self.VOICE, 0)
-        rec.close()
-        (folder,) = self.recordings()
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')),
-                         self.VOICE + self.VOICE)
-
-    def test_through_the_stream_it_is_recorded_and_never_decoded(self):
-        self.switch('5')
-        data = _audio(3)
-        half = len(data) // 2
-        stream = ThroughTheStream()
-        stream.root = self.root
-        decoded = []
-        socket = _Socket([json.dumps({'type': 'config'})] + _chunks(data[:half])
-                         + [self._voice_message(self.VOICE)] + _chunks(data[half:])
-                         + [json.dumps({'control': 'final'})])
-        stream._serve(socket, decoded)
-        self.assertEqual(decoded, [data])
-        self.assertEqual(ThroughTheStream._page(socket), ThroughTheStream.PAGE)
-        (folder,) = self.recordings()
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), data)
-        self.assertEqual(_wav_bytes(os.path.join(folder, 'agent-voice-001.wav')), self.VOICE)
-        (line,) = [x for x in _index(folder) if x['event'] == 'agent_voice']
-        self.assertEqual(line['after'], round(half / float(RATE * WIDTH), 3))
-        # The voice never moved the stream's position: the final covers
-        # exactly the 3 s of mic audio (rv_34a2 F2).
-        (final,) = [x for x in _index(folder) if x['event'] == 'final']
-        self.assertEqual((final['start'], final['end']), (0.0, 3.0))
-
-    def test_through_the_stream_off_it_is_dropped_and_never_decoded(self):
-        data = _audio(2)
-        stream = ThroughTheStream()
-        stream.root = self.root
-        decoded = []
-        socket = _Socket(_chunks(data) + [self._voice_message(self.VOICE),
-                                          json.dumps({'control': 'final'})])
-        stream._serve(socket, decoded)
-        self.assertEqual(decoded, [data])
-        self.assertEqual(ThroughTheStream._page(socket), ThroughTheStream.PAGE)
-        self.assertEqual(self.recordings(), [])
-
-    def test_a_bad_voice_message_never_reaches_the_stream(self):
-        self.switch('5')
-        data = _audio(2)
-        stream = ThroughTheStream()
-        stream.root = self.root
-        decoded = []
-        bad = [json.dumps({'control': 'agent_voice', 'pcm': 'not base64 !!'}),
-               json.dumps({'control': 'agent_voice', 'pcm': 5}),
-               json.dumps({'control': 'agent_voice'})]
-        socket = _Socket(_chunks(data) + bad + [json.dumps({'control': 'final'})])
-        stream._serve(socket, decoded)
-        self.assertEqual(decoded, [data])
-        self.assertEqual(ThroughTheStream._page(socket), ThroughTheStream.PAGE)
-        (folder,) = self.recordings()
-        self.assertFalse(glob.glob(os.path.join(folder, 'agent-voice-*.wav')))
-
-
 class TheMicLine(unittest.TestCase):
 
     def test_names_the_device_and_its_processing(self):
@@ -595,6 +493,21 @@ class TheMicLine(unittest.TestCase):
     def test_says_nothing_for_nothing(self):
         self.assertEqual(hr.mic_line(None), '')
         self.assertEqual(hr.mic_line({}), 'unnamed mic agc=? ns=? aec=?')
+
+    def test_a_mode_the_browser_granted_by_name_is_said_by_that_name(self):
+        """The always-on mic asks for echoCancellation 'all' (the system's
+        own sound, the agent's voice too, taken off the line), and the page
+        reports the mode it was granted as that string.  The line says
+        which mode it got, so a live session shows whether 'all' held
+        (mic always-on design rev 2, change 5)."""
+        self.assertEqual(
+            hr.mic_line({'label': 'Microphone Array', 'settings': {
+                'autoGainControl': True, 'noiseSuppression': True,
+                'echoCancellation': 'all'}}),
+            'Microphone Array agc=on ns=on aec=all')
+        self.assertEqual(
+            hr.mic_line({'settings': {'echoCancellation': 'remote-only'}}),
+            'unnamed mic agc=? ns=? aec=remote-only')
 
 
 if __name__ == '__main__':

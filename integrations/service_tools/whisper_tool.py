@@ -18,7 +18,6 @@ Models downloaded lazily on first use to ~/.hevolve/models/stt/
 100% local, zero cloud costs — Nunba is forever free.
 """
 
-import base64
 import json
 import logging
 import os
@@ -3761,9 +3760,6 @@ async def _stt_stream_handler(websocket):
       - WebM/Opus blobs (auto-converted to PCM via temp file + faster-whisper)
       - JSON {"control": "reset"} to clear buffer
       - JSON {"control": "final"} to force final transcription
-      - JSON {"control": "agent_voice", "pcm": "<base64 PCM16>"}: what the mic
-        heard while the agent's voice played (#361 P0); recorded by the
-        hearing record only, never buffered, labelled or decoded
 
     Sends back:
       - {"text": "...", "language": "en", "is_final": false} for interim
@@ -4002,19 +3998,6 @@ async def _stt_stream_handler(websocket):
                         _finalize(audio_buffer, 'client')
                         audio_buffer = io.BytesIO()
                         last_transcribe_size = 0
-                        continue
-                    if ctrl.get('control') == 'agent_voice':
-                        # #361 P0: what this mic heard while the agent's voice
-                        # played, which a page sends as base64 PCM16 instead
-                        # of muting it.  Only the hearing record keeps it,
-                        # while its switch is on; it never enters the buffer,
-                        # the labels, `received` or any decode, so what is
-                        # heard and answered is as before.  An older server
-                        # skips this message at the fall-through below.  A bad
-                        # base64 is a ValueError, caught below.
-                        pcm = ctrl.get('pcm')
-                        if record is not None and isinstance(pcm, str):
-                            record.agent_voice(base64.b64decode(pcm, validate=True), received)
                         continue
                     if ctrl.get('type') == 'config':
                         # Honour the documented {type:config, language} message:
