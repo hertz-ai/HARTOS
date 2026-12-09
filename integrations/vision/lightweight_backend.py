@@ -799,8 +799,8 @@ class Qwen08BBackend(VisionBackend):
         "Selectable", not "serving": the launch path asks _is_serving().
 
         The weights are looked for by the launch's own lookup, _model_files
-        (the catalog row's file name; the folder it recorded, Nunba's
-        models-folder rule, ~/.trueflow/models).  It was a second lookup, a
+        (the catalog row's file name; the folders its docstring lists, in
+        order).  It was a second lookup, a
         literal name in ~/.nunba/models and ~/.trueflow/models only, so
         weights the launch would start (a custom NUNBA_MODELS_DIR, a saved
         models_dir, the catalog's folder) were never selected (review of

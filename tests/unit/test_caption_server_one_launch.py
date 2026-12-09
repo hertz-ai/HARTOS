@@ -22,7 +22,7 @@ HARTOS-only node (no subscriber, no lock) keeps the standalone launch, and
 that launch finds the 0.8B's weights and projector by the catalog row's file
 names (model_catalog 'llm-qwen3.5-0.8b'): in the folder the row recorded, in
 Nunba's models folder (LlamaInstaller.resolve_models_dir) when that is
-importable, else its default ~/.nunba/models, and ~/.trueflow/models; the
+importable, its default ~/.nunba/models either way, and ~/.trueflow/models; the
 projector under the installer's name (mmproj-Qwen3.5-0.8B-F16.gguf) or where
 scripts/setup_vlm.py puts it (qwen08b/mmproj-F16.gguf).  Selection
 (is_available, which get_vision_backend asks) finds the weights by that same
