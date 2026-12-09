@@ -158,15 +158,22 @@ def test_turbo_books_its_own_budget_and_has_a_ladder_row():
 # ── the parent's one call site ─────────────────────────────────────────────
 
 class _FakeTool:
-    """ToolWorker double: alive-ness is scripted, requests are recorded."""
+    """ToolWorker double: alive-ness is scripted, requests are recorded.  It
+    carries ToolWorker's run_mode (where the next start runs) and stop(), so a
+    test sees where the parent placed it and whether the parent stopped it."""
 
-    def __init__(self, alive):
+    def __init__(self, alive, run_mode=None):
         self._alive = list(alive)
         self.vram_budget = 'whisper_base'
         self.requests = []
+        self.run_mode = run_mode
+        self.stops = 0
 
     def is_alive(self):
         return self._alive.pop(0) if self._alive else True
+
+    def stop(self):
+        self.stops += 1
 
     def call(self, req):
         self.requests.append(dict(req))
@@ -202,6 +209,80 @@ def test_a_respawn_decides_again(monkeypatch):
     wt._stt_call({'op': 'transcribe', 'audio_path': 'b.wav'})
     assert [r['model_size'] for r in tool.requests] == ['medium', 'small']
     assert tool.vram_budget == 'whisper_small'
+
+
+# ── a worker on the CPU goes back to the GPU when room returns (#333) ───────
+# Build #36, 8 Dec: free VRAM fell to 0.7 GB at 10:17 IST, the worker
+# restarted at 10:18:59 on the CPU, and it stayed there until 16:56 (decode p50
+# 5.3-21.8 s against 0.4-0.8 s on the GPU).  The ladder was asked only when the
+# worker was not alive, and the open mic kept it alive all day.  _stt_call now
+# asks the ladder on every request while the worker runs on the CPU, and on a
+# 'gpu' answer only sets run_mode: the worker's own lock decides the restart
+# (gpu_worker.ToolWorker._get_or_start; design rev 3, R1).
+
+@pytest.fixture
+def ladder(monkeypatch):
+    """The one placement ladder (vram_manager.suggest_offload_mode, which
+    _stt_placement asks), answering what the test sets; every ask is kept, so
+    a test sees whether the parent asked.  The card is never read."""
+    import importlib
+    vm = importlib.import_module('integrations.service_tools.vram_manager').vram_manager
+    state = {'answer': 'cpu', 'asked': []}
+
+    def _ask(tool_name, need=None, running=False, below=None, leave_gb=0.0):
+        state['asked'].append((tool_name, need))
+        if isinstance(state['answer'], Exception):
+            raise state['answer']
+        return state['answer']
+    monkeypatch.setattr(vm, 'suggest_offload_mode', _ask)
+    return state
+
+
+def _live_worker(monkeypatch, run_mode):
+    """A worker that is running, spawned at 'small', placed in ``run_mode``."""
+    tool = _FakeTool(alive=[], run_mode=run_mode)
+    tool.vram_budget = 'whisper_small'
+    monkeypatch.setattr(wt, '_stt_tool', tool)
+    monkeypatch.setattr(wt, '_stt_worker_size', 'small')
+    monkeypatch.setattr(wt, '_stt_worker_cannot_start', None)
+    return tool
+
+
+def test_a_worker_on_the_cpu_is_sent_to_the_gpu_when_the_ladder_says_gpu(monkeypatch, ladder):
+    """T1: the parent asks once and only sets run_mode; it never stops the
+    worker itself (two requests in flight would both stop it, rv_333 R1)."""
+    tool = _live_worker(monkeypatch, 'cpu')
+    ladder['answer'] = 'gpu'
+    out = wt._stt_call({'op': 'transcribe', 'audio_path': 'a.wav'})
+    assert tool.run_mode == 'gpu', 'the worker stays on the CPU with room on the card'
+    assert tool.stops == 0, 'the parent stopped the worker outside its lock'
+    assert ladder['asked'] == [('whisper_small', 'live')]
+    assert out['text'] == 'ok' and len(tool.requests) == 1
+
+
+@pytest.mark.parametrize('answer', ['cpu', 'cpu_only', RuntimeError('ladder unreadable')],
+                         ids=['cpu', 'cpu_only', 'ladder_raises'])
+def test_a_worker_on_the_cpu_stays_there_while_the_ladder_says_cpu(monkeypatch, ladder, answer):
+    """T3: no churn.  A 'cpu' answer, or no answer at all, changes nothing
+    across five requests."""
+    tool = _live_worker(monkeypatch, 'cpu')
+    ladder['answer'] = answer
+    for n in range(5):
+        wt._stt_call({'op': 'transcribe', 'audio_path': f'{n}.wav'})
+        assert tool.run_mode == 'cpu', n
+    assert tool.stops == 0 and len(tool.requests) == 5
+
+
+@pytest.mark.parametrize('run_mode', ['gpu', None])
+def test_a_worker_not_on_the_cpu_never_asks_the_ladder(monkeypatch, ladder, run_mode):
+    """T4: the ask runs only while the worker is on the CPU.  A worker on the
+    GPU, or one started before the ladder could be asked, is left alone."""
+    tool = _live_worker(monkeypatch, run_mode)
+    ladder['answer'] = 'cpu'
+    wt._stt_call({'op': 'transcribe', 'audio_path': 'a.wav'})
+    wt._stt_call({'op': 'transcribe', 'audio_path': 'b.wav'})
+    assert ladder['asked'] == []
+    assert tool.run_mode == run_mode and tool.stops == 0
 
 
 def test_all_three_public_producers_go_through_stt_call(monkeypatch):

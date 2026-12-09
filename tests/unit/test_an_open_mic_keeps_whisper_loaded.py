@@ -404,5 +404,87 @@ class TheWorkerEvictionSkipsAModelInUse(unittest.TestCase):
         self.assertEqual(stopped, [self.stt.tool_name])
 
 
+class TheMicsHoldDoesNotKeepWhisperOnTheCPU(unittest.TestCase):
+    """#333 (design rev 3): build #36, 8 Dec, Whisper ran on the CPU from 10:18
+    to 16:56 IST under an open mic, at 5.3-21.8 s a decode.  The hold above
+    keeps every eviction off Whisper.  A move to the GPU is not an eviction: the
+    worker comes back within the same request, on the faster device, so the
+    hold must not block it (nothing pins 'whisper' at runtime, rv_333 R3).
+
+    Through the real _stt_call and the real ToolWorker; only the worker
+    process, the ladder's answer and the booking are stood in for."""
+
+    class _Process:
+        """The worker process, as GPUWorker: it keeps the env its start gave it."""
+
+        def __init__(self, name, module, startup_timeout=60.0, request_timeout=120.0,
+                     python_exe=None, env=None, args=None):
+            self.env = env or {}
+            self.alive = False
+            self.stops = 0
+
+        def start(self):
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def stop(self, timeout=5.0):
+            self.stops += 1
+            self.alive = False
+
+        def call(self, request):
+            return {'text': 'ok', 'language': 'en'}
+
+    def setUp(self):
+        from integrations.service_tools import gpu_worker as gw
+        vm = sys.modules['integrations.service_tools.vram_manager']
+        self.m = _fresh_manager()
+        self.made = []
+        self.ladder = ['cpu']
+        made, base = self.made, self._Process
+
+        class _Made(base):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                made.append(self)
+
+        self.tool = gw.ToolWorker(tool_name='whisper',
+                                  tool_module='integrations.service_tools.whisper_tool',
+                                  vram_budget='whisper_base', output_subdir='stt',
+                                  engine='whisper', idle_timeout=0)
+        for target, name, value in (
+                (ml, 'get_model_lifecycle_manager', lambda: self.m),
+                (vm.vram_manager, 'suggest_offload_mode', lambda *a, **k: self.ladder[0]),
+                (gw, 'GPUWorker', _Made),
+                (gw, '_resolve_backend_venv_python', lambda name: None),
+                (self.tool, '_allocate_vram', lambda: True),
+                (self.tool, '_ensure_vram_headroom', lambda: None),
+                (wt, '_stt_tool', self.tool),
+                (wt, '_stt_worker_size', None),
+                (wt, '_stt_worker_cannot_start', None),
+                (wt, 'faster_whisper_model_size', lambda: 'small')):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_whisper_moves_to_the_gpu_under_the_mics_hold(self):
+        from core.subprocess_safe import NO_GPU
+        wt._stt_call({'op': 'transcribe', 'audio_path': 'a.wav'})   # the ladder said 'cpu'
+        cpu, = self.made
+        self.assertEqual(cpu.env.get('CUDA_VISIBLE_DEVICES'), NO_GPU)
+        guard = self.m.inference_guard(self.tool._lifecycle_name(), counts_as_use=False)
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+
+        self.ladder[0] = 'gpu'
+        out = wt._stt_call({'op': 'transcribe', 'audio_path': 'b.wav'})
+
+        self.assertEqual(cpu.stops, 1, 'the open mic kept Whisper on the CPU')
+        self.assertEqual(len(self.made), 2)
+        self.assertNotIn('CUDA_VISIBLE_DEVICES', self.made[-1].env)
+        self.assertEqual(out.get('text'), 'ok')
+
+
 if __name__ == '__main__':
     unittest.main()

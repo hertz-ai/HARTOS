@@ -1959,28 +1959,59 @@ class ToolWorker:
         target tool module (+ optional variant) as CLI args. Tool modules
         do NOT need their own `if __name__ == '__main__':` blocks — the
         dispatcher imports them and picks up `_load` / `_synthesize`.
+
+        Also moves a running worker onto the GPU: one started off the GPU
+        while run_mode now says 'gpu' (whisper_tool._stt_call sets it when
+        room returns, #333).
         """
         spawned = False
+        moving = False
         with self._lock:
+            live = self._worker
+            if (self.run_mode == 'gpu' and live is not None and live.is_alive()
+                    and (getattr(live, 'env', None) or {}).get(
+                        'CUDA_VISIBLE_DEVICES') == NO_GPU):
+                # Its start hid the GPU from it (the env below), and its
+                # owner now says 'gpu'.  Decided here, under the lock that
+                # owns the worker, so two requests in flight restart it once.
+                # Booked first: the owner's reading of the card can be two
+                # minutes old, and another model may have taken the room
+                # since.  A refused booking keeps the running worker and
+                # frees nothing, so no other model is pushed out for it.
+                if not self._allocate_vram():
+                    self.run_mode = 'cpu'
+                else:
+                    logger.info(f"{self.tool_name}: room on the GPU again; "
+                                f"the worker moves there from the CPU")
+                    # Its stop waits for the request in flight: GPUWorker's
+                    # call holds the same lock for the whole request.
+                    try:
+                        live.stop()
+                    except Exception:
+                        logger.exception("_get_or_start: swallowed Exception")
+                    self._worker = None
+                    moving = True
             if self._worker is None or not self._worker.is_alive():
                 # A worker the orchestrator put off the GPU (run_mode) books
                 # no VRAM, stops no other worker, and its child sees no GPU
                 # (design 1125 H2).
                 on_gpu = self.run_mode in (None, 'gpu')
+                # A move above is booked already and takes only that room:
+                # it books nothing twice and stops no other worker.
                 # Allocate VRAM INSIDE the lock so concurrent call()
                 # invocations don't double-count. T138 fix (c).
                 # If allocate() returns False (GPU full), try evicting
                 # LRU workers first, then retry. If still False after
                 # eviction, the spawn will proceed but on CPU fallback
                 # path (subprocess self-detects VRAM at _load time).
-                allocated = self._allocate_vram() if on_gpu else True
+                allocated = self._allocate_vram() if on_gpu and not moving else True
 
                 # Cross-worker VRAM eviction: if our budget won't fit
                 # in current free VRAM, stop LRU other workers to make
                 # room BEFORE spawning. Prevents a predictable OOM in
                 # the new subprocess while older idle workers hold
                 # memory they're not actively using.
-                if on_gpu:
+                if on_gpu and not moving:
                     self._ensure_vram_headroom()
 
                 # Retry allocate after eviction so the budget is tracked.

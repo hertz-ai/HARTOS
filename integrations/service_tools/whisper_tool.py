@@ -1958,16 +1958,18 @@ def _stt_placement(vram_key: str) -> Optional[str]:
     no other worker, and its child sees no CUDA, so the model loads on the CPU.  Build #20
     (12-02): with run_mode left unset, a refused booking still started Whisper on a full card;
     it hung 180 s twice and every open mic behind it got nothing.  None (the start as before)
-    only when the ladder cannot be asked."""
+    only when the ladder cannot be asked.
+
+    _stt_call asks it at each start, and on every request while the worker runs on the CPU
+    (#333), so an answer logs nothing here: the start is logged where it is decided
+    (_stt_call), and a move where it happens (gpu_worker.ToolWorker._get_or_start)."""
     try:
         from .vram_manager import vram_manager
         mode = vram_manager.suggest_offload_mode(vram_key, need='live')
     except Exception:
         logger.warning("STT: the placement ladder could not be asked for %s; the worker "
-                       "starts as before", vram_key, exc_info=True)
+                       "is placed as before", vram_key, exc_info=True)
         return None
-    logger.info("STT: the worker starts on %s (%s; the ladder said %s)",
-                'the GPU' if mode == 'gpu' else 'the CPU', vram_key, mode)
     return 'gpu' if mode == 'gpu' else 'cpu'
 
 
@@ -2000,6 +2002,20 @@ def _stt_call(req: dict) -> dict:
             _stt_tool.vram_budget = _vram_key_for_size(_stt_worker_size)
         if not alive:
             _stt_tool.run_mode = _stt_placement(_stt_tool.vram_budget)
+            if _stt_tool.run_mode is not None:
+                logger.info("STT: the worker starts on %s (%s)",
+                            'the GPU' if _stt_tool.run_mode == 'gpu' else 'the CPU',
+                            _stt_tool.vram_budget)
+        elif (_stt_tool.run_mode == 'cpu'
+              and _stt_placement(_stt_tool.vram_budget) == 'gpu'):
+            # The card has room for this worker again.  Under an open mic the worker is in use
+            # all day, so the idle stop that would have asked the ladder at the next start never
+            # comes: build #36 (8 Dec) stayed on the CPU from 10:18 to 16:56 IST, decoding at
+            # 5.3-21.8 s against 0.4-0.8 s on the GPU (#333).  Only the place is said here: the
+            # worker's own lock decides the restart and books the room first, so two requests in
+            # flight restart it once (ToolWorker._get_or_start).  A 'cpu' or no answer changes
+            # nothing.
+            _stt_tool.run_mode = 'gpu'
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
