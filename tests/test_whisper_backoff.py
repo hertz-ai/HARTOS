@@ -123,5 +123,54 @@ class WhisperBreakerTests(unittest.TestCase):
         self.assertEqual(wt._whisper_load_backoff.maximum, 300.0)
 
 
+class WhisperRetriesAfterTheCooldownTests(unittest.TestCase):
+    """#388, live 2026-12-09: F: was locked when the app started, Whisper
+    failed to load five times, the breaker opened, and Whisper was never
+    tried again after F: came back -- whisper-tiny decoded every final all
+    day.  The breaker allows ONE retry after its cooldown; a check that does
+    not go on to load must not spend it (core/circuit_breaker.py, the
+    PeerBackoff.state rule: an upstream check reads state and refuses only
+    on OPEN)."""
+
+    def setUp(self):
+        import sys
+        from integrations.service_tools import whisper_tool as wt
+        from tests.unit.test_stt_cuda_runtime_fallback import _Engine
+        _reset_whisper_module()
+        self.engine = _Engine()
+        self.engine.ct.get_cuda_device_count = lambda: 0   # a CPU-only box
+        patches = [
+            patch.dict(sys.modules, {'faster_whisper': self.engine.fw,
+                                     'ctranslate2': self.engine.ct}),
+            # the parent's orchestrator booking is not this test's business
+            patch.object(wt, '_in_stt_worker', True),
+            patch.object(wt, '_faster_whisper_cuda_error', None),
+            patch.object(wt, '_faster_whisper_model', None),
+            patch.object(wt, '_faster_whisper_model_size', None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(_reset_whisper_module)
+
+    def test_a_load_after_the_cooldown_is_tried(self):
+        from integrations.service_tools import whisper_tool as wt
+        for i in range(5):
+            wt._record_whisper_failure(f"attempt {i}: [WinError 3] path not found")
+        breaker = wt._whisper_load_breaker
+        breaker._opened_at -= breaker.cooldown + 1.0   # the cooldown ended
+        wt._whisper_load_backoff._entries.clear()      # so did the backoff
+
+        result = wt._faster_whisper_transcribe('clip.wav', language='en',
+                                               model_size='base')
+
+        self.assertEqual(self.engine.loads(), [('base', 'cpu')],
+                         "after the cooldown the next request must try the load")
+        self.assertIsNotNone(result, "the retried load decodes the request")
+        self.assertIn('hello from cpu', result)
+        self.assertFalse(wt._whisper_load_breaker.is_open(),
+                         "a load that worked closes the breaker")
+
+
 if __name__ == "__main__":
     unittest.main()

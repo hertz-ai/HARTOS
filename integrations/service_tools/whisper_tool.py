@@ -178,7 +178,7 @@ _in_stt_worker = False
 # The breaker is a process-wide single instance (one faster-whisper
 # model at a time in this module).
 try:
-    from core.circuit_breaker import CircuitBreaker, PeerBackoff
+    from core.circuit_breaker import CircuitBreaker, CircuitState, PeerBackoff
     _whisper_load_backoff = PeerBackoff(initial=1.0, maximum=300.0)
     _whisper_load_breaker = CircuitBreaker(
         name='faster_whisper_load', threshold=5, cooldown=300.0,
@@ -801,8 +801,17 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     backoff is shared with _get_faster_whisper_model so a model-load
     refusal here shortcircuits the full transcribe path too.
     """
-    # Fast-path refusal: if breaker is OPEN, skip the whole try block.
-    if _whisper_load_breaker is not None and _whisper_load_breaker.is_open():
+    # Fast-path refusal: while the breaker is OPEN (its cooldown running),
+    # skip the whole try block.  Read the state, never is_open(): is_open()
+    # hands out the breaker's one retry after the cooldown, and this check
+    # does not go on to load, so it would spend the retry and leave the
+    # breaker HALF_OPEN for the life of the worker (#388, live 2026-12-09:
+    # Whisper never tried again after F: came back).  The one is_open() is
+    # in _get_faster_whisper_model, the last check before the load, where
+    # every path records success or failure (core/circuit_breaker.py, the
+    # PeerBackoff.state rule).
+    if (_whisper_load_breaker is not None
+            and _whisper_load_breaker.state is CircuitState.OPEN):
         return None
 
     # Decode params:
