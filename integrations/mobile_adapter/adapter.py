@@ -45,6 +45,11 @@ _CARRIED_HEADERS = ('Content-Type', 'Accept', 'Accept-Language')
 #: HTTP.
 REMOTE_ADDR = 'peerlink-device'
 
+#: The WSGI environ key under which an adapted call names the device link it
+#: came over (carried_link).  Its own key, so a reader never parses the caller
+#: address: core.auth_local is that address's one reader, and it folds case.
+LINK_ENVIRON = 'hartos.device_link'
+
 _NOT_HERE = {'type': API_REPLY, 'not_here': True}
 
 _HOST_APP = None
@@ -96,6 +101,20 @@ def _request_id(body: bytes) -> str:
     return str(rid) if rid else f'device-{uuid.uuid4().hex[:12]}'
 
 
+def adapted_environ(peer_id: str) -> dict:
+    """The environ an adapted call from device link ``peer_id`` runs with:
+    its caller address (REMOTE_ADDR) and the link it came over
+    (LINK_ENVIRON)."""
+    return {'REMOTE_ADDR': f'{REMOTE_ADDR}/{peer_id}', LINK_ENVIRON: peer_id}
+
+
+def carried_link(environ) -> Optional[str]:
+    """The peer id of the device link this adapter carried the request over,
+    or None for any other request."""
+    peer = environ.get(LINK_ENVIRON)
+    return peer if isinstance(peer, str) and peer else None
+
+
 def _reply(status: int, body: bytes, content_type: str = 'application/json') -> dict:
     return {'type': API_REPLY, 'status': status, 'content_type': content_type,
             'body_b64': base64.b64encode(body).decode('ascii')}
@@ -135,7 +154,7 @@ def answer(link, frame: dict) -> dict:
     headers['X-HARTOS-Request-ID'] = _request_id(body)
     with target_app.test_client() as client:
         resp = client.open(route, method=method, data=body or None, headers=headers,
-                           environ_base={'REMOTE_ADDR': f'{REMOTE_ADDR}/{link.peer_id}'})
+                           environ_base=adapted_environ(link.peer_id))
     data = resp.get_data()
     if len(data) > MAX_BODY_BYTES:
         return _NOT_HERE

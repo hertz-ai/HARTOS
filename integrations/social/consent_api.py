@@ -336,16 +336,16 @@ def _answer_record(uid: str, ask: UserConsent) -> dict:
     Names and ids only.  Nothing of the value is ever in it: not the value,
     not its length, not a hash."""
     from core.auth_local import _is_local_request
-    from integrations.mobile_adapter.adapter import REMOTE_ADDR as DEVICE_LINK
+    from integrations.mobile_adapter.adapter import carried_link
     from .fleet_command import self_node_id
     record = {'answered_by': uid, 'node_id': self_node_id(), 'ask': ask.id}
-    via = str(request.remote_addr or '')
-    peer = via[len(DEVICE_LINK) + 1:] if via.startswith(DEVICE_LINK + '/') else None
+    peer = carried_link(request.environ)
     if getattr(g, 'auth_source', None) == 'device' or peer is not None:
         key = getattr(g, 'device_public_key', None)
         if not key and peer:
-            # The mobile adapter names the link's peer in REMOTE_ADDR; the
-            # link holds the key its handshake checked the HELLO against.
+            # The mobile adapter names the link's peer on the request
+            # (carried_link); the link holds the key its handshake checked
+            # the HELLO against.
             try:
                 from core.peer_link.link_manager import get_link_manager
                 link = get_link_manager().get_device_link(peer)

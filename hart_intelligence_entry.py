@@ -450,7 +450,8 @@ def hevolve_verify_boot():
 
 from core.http_pool import LLM_COMPLETION_TIMEOUT, pooled_get, pooled_post
 from core.auth_local import (
-    _is_local_request, require_local_or_token, require_local_or_token_csrf_safe,
+    _is_local_request, peer_address, require_local_or_token,
+    require_local_or_token_csrf_safe,
 )
 from datetime import datetime, timezone
 from typing import List, Union, Optional, Mapping, Any, Dict
@@ -11307,14 +11308,14 @@ def _kept_request(data, request_id, words, *, open_mic=False):
     its body, its id, its words, the headers its replay carries, where it
     came from, and whether it is a final the open mic heard.
 
-    The headers (Host, X-Forwarded-For, the credential) and ``remote_addr``
-    are what the API gate judged the request by, so the replay meets the
-    gate exactly as the request did and is verified again, revocation and
-    all; nothing it decided then is carried past it (review rv_303 MUST-4
-    and round 3)."""
+    The headers (Host, X-Forwarded-For, the credential) and the socket peer
+    (``peer``, core.auth_local.peer_address) are what the API gate judged
+    the request by, so the replay meets the gate exactly as the request did
+    and is verified again, revocation and all; nothing it decided then is
+    carried past it (review rv_303 MUST-4 and round 3)."""
     return {'body': dict(data), 'request_id': request_id, 'words': words,
             'open_mic': open_mic,
-            'remote_addr': request.remote_addr,
+            'peer': peer_address(),
             'headers': {k: v for k, v in request.headers.items()
                         if k.lower() not in _NOT_REPLAYED_HEADERS}}
 
@@ -11476,7 +11477,7 @@ def _read_kept_messages(user_id, prompt_id, kept):
     body.update(prompt='\n'.join(words), request_id=newest['request_id'])
     headers = {k: (newest['request_id'] if k.lower() == 'x-hartos-request-id' else v)
                for k, v in first['headers'].items()}
-    status, reply = _replay_chat(body, headers, first.get('remote_addr'))
+    status, reply = _replay_chat(body, headers, first.get('peer'))
     from core.agent_tools import kept_messages_not_read_reply
     not_read = kept_messages_not_read_reply(status, reply.get('message'))
     if not_read is not None:
@@ -13843,7 +13844,7 @@ def _phone_turn_here(turn):
     try:
         with app.test_client() as client:
             resp = client.post('/chat', json=payload, headers=headers,
-                               environ_base={'REMOTE_ADDR': request.remote_addr or ''})
+                               environ_base={'REMOTE_ADDR': peer_address()})
         body, status = resp.get_json(silent=True) or {}, resp.status_code
     except Exception:
         app.logger.exception('phone turn failed: request_id=%s',

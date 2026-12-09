@@ -414,10 +414,10 @@ def test_the_kept_turns_answer_is_published_not_returned(hie):
     kept = [{'body': {'user_id': '10202', 'prompt_id': '95568353503', 'prompt': 'a',
                       'open_mic': False, 'media_mode': 'audio'},
              'request_id': 'msg_1', 'words': 'I already uploaded all photos',
-             'headers': {'Authorization': 'Bearer t1'}, 'remote_addr': '192.168.0.40'},
+             'headers': {'Authorization': 'Bearer t1'}, 'peer': '192.168.0.40'},
             {'body': {'user_id': '10202', 'prompt_id': '95568353503', 'prompt': 'b'},
              'request_id': 'msg_2', 'words': 'mom and dad too',
-             'headers': {'Authorization': 'Bearer t2'}, 'remote_addr': '192.168.0.41'}]
+             'headers': {'Authorization': 'Bearer t2'}, 'peer': '192.168.0.41'}]
     with patch.object(hie, '_replay_chat',
                       side_effect=lambda b, h, a=None: sent.append((b, h, a)) or (
                           200, {'response': 'I see the five photos you sent.'})), \
@@ -468,7 +468,7 @@ def test_the_replay_meets_the_gate_as_the_request_did(hie, seam):
                                       headers={'Host': 'hartos.sock'},
                                       environ_base={'REMOTE_ADDR': '192.168.0.40'}):
         kept = hie._kept_request({}, 'msg_1795671200001_oooooo', 'hello')
-    assert kept['remote_addr'] == '192.168.0.40'
+    assert kept['peer'] == '192.168.0.40'
     assert kept['headers'].get('Host') == 'hartos.sock', 'Host was not kept for the gate'
     assert 'verified' not in kept, 'a gate verdict is carried past the gate'
 
@@ -506,7 +506,7 @@ def test_kept_words_not_read_tell_the_person_why(hie, status, reply, says):
     published = []
     kept = [{'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x'},
              'request_id': 'msg_1795671200014_ffffff', 'words': 'are you there',
-             'headers': {'Authorization': 'Bearer old'}, 'remote_addr': '192.168.0.40'}]
+             'headers': {'Authorization': 'Bearer old'}, 'peer': '192.168.0.40'}]
     with patch.object(hie, '_replay_chat', return_value=(status, reply)), \
             patch('core.peer_link.crossbar_publish.publish_agent_message',
                   side_effect=lambda **k: published.append(k) or True):
@@ -527,7 +527,7 @@ def test_a_read_reply_that_carries_a_message_is_still_the_answer(hie):
     published = []
     kept = [{'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x'},
              'request_id': 'msg_1795671200016_hhhhhh', 'words': 'hi',
-             'headers': {}, 'remote_addr': '127.0.0.1'}]
+             'headers': {}, 'peer': '127.0.0.1'}]
     with patch.object(hie, '_replay_chat',
                       return_value=(200, {'response': 'Hello!', 'message': 'ok'})), \
             patch('core.peer_link.crossbar_publish.publish_agent_message',
@@ -856,10 +856,10 @@ def test_a_kept_final_under_an_open_question_is_read_with_the_typed_ones(hie):
     replayed = []
     kept = [{'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x', 'open_mic': True},
              'request_id': 'msg_1795671200012_uuuuuu', 'words': 'Bravo, guys',
-             'open_mic': True, 'headers': {}, 'remote_addr': '127.0.0.1'},
+             'open_mic': True, 'headers': {}, 'peer': '127.0.0.1'},
             {'body': {'user_id': 'u1', 'prompt_id': 'p1', 'prompt': 'x'},
              'request_id': 'msg_1795671200013_vvvvvv', 'words': 'ball',
-             'headers': {}, 'remote_addr': '127.0.0.1'}]
+             'headers': {}, 'peer': '127.0.0.1'}]
     with patch('core.llm_json.ask_model_json',
                side_effect=AssertionError('a model judged the final')), \
             patch.object(hie, '_replay_chat',
