@@ -152,16 +152,16 @@ def _llm_listen_rows() -> list:
         try:
             from core.port_registry import get_port
             found.add(int(get_port('llm')))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("llm port not read from the port registry: %s", e)
         try:
             from core.port_registry import get_local_llm_url
             import re
             m = re.search(r':(\d+)', get_local_llm_url() or '')
             if m:
                 found.add(int(m.group(1)))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("local LLM URL's port not read: %s", e)
         found.update((8082, 8080))  # common llama-server defaults
         return found
     return _listen_rows(ports)
@@ -2034,8 +2034,8 @@ def _safe_key_detail(detail):
                 hwnd = focus
             if flag is True or flag is False:
                 native = flag
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("key detail not read, kept as 'char' (%s)", type(e).__name__)
     return token, hwnd, native
 
 
@@ -2343,8 +2343,8 @@ class _LinuxPhysicalInputMonitor(_PhysicalInputMonitor):
                         try:
                             while os.read(fd, events.size * 64):
                                 pass
-                        except BlockingIOError:
-                            pass
+                        except BlockingIOError as e:
+                            logger.debug("queued input events discarded: %s", e)
                         descriptors[path] = fd
                         self.record_activity()  # includes hot-plug during a run
                     except OSError:

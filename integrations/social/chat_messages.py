@@ -411,15 +411,15 @@ def record_question_outcome(user_id: str, ask_id: str, outcome: str) -> bool:
         if db is not None:
             try:
                 db.rollback()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as rollback_err:  # noqa: BLE001
+                logger.debug("question outcome: rollback failed: %s", rollback_err)
         return False
     finally:
         if db is not None:
             try:
                 db.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as close_err:  # noqa: BLE001
+                logger.debug("question outcome: db close failed: %s", close_err)
 
 
 def persist_and_publish_async(

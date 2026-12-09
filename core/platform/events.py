@@ -318,12 +318,12 @@ def close_wamp_loop(loop) -> None:
         if pending:
             loop.run_until_complete(
                 asyncio.gather(*pending, return_exceptions=True))
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("WAMP loop's pending tasks not drained: %s", e)
     try:
         loop.close()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("WAMP loop not closed: %s", e)
 
 
 class EventBus:

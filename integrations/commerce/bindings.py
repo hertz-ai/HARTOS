@@ -73,8 +73,8 @@ class CommerceBindings:
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 self._rows = dict(json.load(f).get('bindings') or {})
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as e:
+            logger.debug('no commerce bindings saved yet: %s', e)
         except Exception as e:
             logger.warning(f'commerce bindings unreadable ({path}): {e}')
 

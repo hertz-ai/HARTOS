@@ -19,6 +19,7 @@ plan files beside 852 agents.
 import json
 import logging
 import os
+import pathlib
 import re
 
 from core.failure_log_pace import failure_cleared, log_repeated_failure
@@ -92,10 +93,7 @@ def held_plan(user_id):
 
 
 def clear_held_plan(user_id):
-    try:
-        os.remove(_hold_path(user_id))
-    except FileNotFoundError:
-        pass
+    pathlib.Path(_hold_path(user_id)).unlink(missing_ok=True)
 
 
 def is_proposed_plan_filename(fname):

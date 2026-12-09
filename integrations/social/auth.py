@@ -672,8 +672,8 @@ def _get_user_from_token(token: str):
                 g.token_scope = 'hevolve'
                 g.token_node_id = ''
                 g.token_tenant_id = None
-            except RuntimeError:
-                pass
+            except RuntimeError as e:
+                logger.debug("hevolve login scope not recorded: %s", e)
             return login_user, db
 
     # ── Kong gateway fallback (2026-06-20) ────────────────────────────

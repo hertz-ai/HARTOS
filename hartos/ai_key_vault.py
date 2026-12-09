@@ -474,8 +474,8 @@ class AIKeyVault:
                 changes[name] = held
             try:
                 sm.set_secrets(changes)
-            except RuntimeError:
-                pass        # no vault key: nothing of it was ever on disk
+            except RuntimeError as e:
+                logger.debug("credential %s: no vault key (%s)", name, type(e).__name__)
             except Exception as e:
                 # set_secrets changes the cache before it writes the file,
                 # so what a tool reads is put back all the same.  What the

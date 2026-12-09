@@ -710,14 +710,14 @@ def _auto_pause_for_dispatch_failures(db, goal, goal_key, failure_count, why):
     pending = dict(goal.config_json or {})
     try:
         db.refresh(goal, ['config_json', 'status'])
-    except Exception:
+    except Exception as e:
         # refresh() expired both attributes before it failed, so the staged
         # copy is already gone from the instance: the next read of either
         # attribute re-selects the row (or raises, for a row deleted during
         # the turn, as the parent's arm did).  The carry-over below re-applies
         # the tick's own key from ``pending``; nothing else of the staged copy
         # is wanted (review of d73463359, finding 1).
-        pass
+        logger.debug("Goal %s: re-read before the pause failed: %s", goal_key, e)
     with _module_lock:
         _dispatch_backoff.pop(goal_key, None)
     if goal.status != 'active':
@@ -2142,8 +2142,8 @@ class AgentDaemon:
         try:
             from hartos.lifecycle_hooks import settle_tool_jobs
             settle_tool_jobs()
-        except ImportError:
-            pass
+        except ImportError as e:
+            logger.debug("tool jobs not settled, lifecycle hooks not importable: %s", e)
 
         from integrations.social.models import get_db, AgentGoal, Product
         from integrations.coding_agent.idle_detection import IdleDetectionService
@@ -2223,8 +2223,8 @@ class AgentDaemon:
         try:
             from .budget_gate import retry_unreleased_reservations
             retry_unreleased_reservations()
-        except ImportError:
-            pass
+        except ImportError as e:
+            logger.debug("held spark not retried, budget gate not importable: %s", e)
 
         db = get_db()
         try:
@@ -2692,8 +2692,8 @@ class AgentDaemon:
                         _speculate = dispatcher.should_speculate(
                             str(agent['user_id']), prompt_id, prompt,
                             dict(goal.to_dict(), spark_spent=_spark_now))
-                    except ImportError:
-                        pass
+                    except ImportError as e:
+                        logger.debug("Goal %s: no speculative dispatcher: %s", goal_key, e)
                     except Exception as e:
                         # The goal is then dispatched the ordinary way below;
                         # a raise here used to end the tick, and the tick's

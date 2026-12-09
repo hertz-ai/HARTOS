@@ -62,6 +62,8 @@ import os
 import sys
 import time
 
+logger = logging.getLogger(__name__)
+
 #: The longest credentials line read from stdin.
 MAX_CREDENTIALS_LINE = 4096
 
@@ -271,8 +273,8 @@ def _write_json(path, data, mode=0o644):
     except BaseException:
         try:
             os.unlink(tmp)
-        except OSError:
-            pass
+        except OSError as e:
+            logger.debug('temp file not removed: %s', type(e).__name__)
         raise
 
 
@@ -305,8 +307,8 @@ def _save_session(client, path):
         sys.stderr.write('session not saved: %s\n' % type(e).__name__)
         try:
             os.unlink(tmp)
-        except OSError:
-            pass
+        except OSError as unlink_err:
+            logger.debug('session temp file not removed: %s', type(unlink_err).__name__)
 
 
 def main(argv=None) -> int:

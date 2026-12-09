@@ -31,8 +31,8 @@ SKIP = {'.git', '__pycache__', 'venv', '.venv', 'node_modules', 'claw_native',
 # ── BUDGETS — measured 2026-08-17. RATCHET DOWN ONLY. ────────────────────────
 # Raising a number here to make CI pass is the failure mode this guard exists to
 # prevent: it converts a regression into a silently accepted new normal.
-MAX_BARE_SWALLOWS = 1517        # `except ...: pass` (was 1533 -> 1528 -> 1521
-                                # -> 1517;
+MAX_BARE_SWALLOWS = 1462        # `except ...: pass` (was 1533 -> 1528 -> 1521
+                                # -> 1517 -> 1462;
                                 # 2026-08-30: world_model_bridge.py's 24 silent
                                 # swallows converted to logged debug/warning
                                 # excepts — security-control absences now WARN
@@ -46,6 +46,12 @@ MAX_BARE_SWALLOWS = 1517        # `except ...: pass` (was 1533 -> 1528 -> 1521
                                 # includes 6 swallows in git-ignored root
                                 # scratch files (/_*.py, /_drops_ready/); a clean
                                 # checkout (CI) measures 1511.
+                                # 2026-12-09: grown back to 1538 (77 swallows
+                                # added since 2026-09-27); 76 converted to
+                                # logged excepts or the non-catching idiom
+                                # (P0.7 C3).  1462 on the dev box, the same 6
+                                # git-ignored scratch swallows included; a
+                                # clean checkout measures 1456.
 
 #: security/ gets its OWN, TIGHTER budget. A swallow here is worst: a control that
 #: fails without saying so still reports green, so the system cannot tell a working

@@ -1326,8 +1326,9 @@ def _reuse_spoke(user_prompt, said_by=None):
             else:
                 record.pop('said_by', None)
             record['said'] = True
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("session %s: said-mark not recorded, its greeting may repeat: %s",
+                       user_prompt, e)
 
 
 def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_delay=50,
@@ -7137,15 +7138,15 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                     f"question went out this turn; the question is the reply, "
                     f"no steer posted (session: {user_prompt}, "
                     f"via={_ask.get('via')}, head={_question[:120]!r})")
-            except Exception:
-                pass
+            except Exception as _log_err:
+                logger.debug("held-step log line not written: %s", _log_err, exc_info=False)
             return False
     except Exception as _held_err:
         try:
             _ctx_safe_log('warning', f"[SYNTHESIS] held-step read failed: "
                                      f"{_held_err!r}; going on as before")
-        except Exception:
-            pass
+        except Exception as _log_err:
+            logger.debug("held-step warning not written: %s", _log_err, exc_info=False)
 
     if not _reuse_needs_synthesis(group_chat):
         # The tail reads as an answer, but when the turn ended on steps that
@@ -7174,8 +7175,8 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                 try:
                     _ctx_safe_log('warning', f"[SYNTHESIS] turn-reply append "
                                              f"failed: {_tr_err!r}")
-                except Exception:
-                    pass
+                except Exception as _log_err:
+                    logger.debug("turn-reply warning not written: %s", _log_err, exc_info=False)
         return False
     _before = len(getattr(group_chat, 'messages', None) or [])
 
@@ -10270,8 +10271,8 @@ def _reuse_ask_only_step(user_prompt, action_id, group_chat, returned_text=None)
             if text:
                 referenced = (set(referenced)
                               - set(service_named_functions(text, referenced)))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("action %s: service-named tools not read: %s", action_id, e)
     if not _reuse_names_only_the_ask_tool(referenced):
         return False
     if _reuse_asked_this_run(user_prompt, action_id, group_chat):
@@ -11876,8 +11877,9 @@ def _attach_named_tools_for_action(user_prompt):
         if _late_fit is not None:
             try:
                 _late_fit(locals().get('_named') or ())
-            except Exception:
-                pass
+            except Exception as _fit_err:
+                logger.warning("session %s: schema fit after the failed attach did not run: %s",
+                               user_prompt, _fit_err)
         return False
 
 

@@ -33,12 +33,15 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Optional
 
 from integrations.service_tools.gpu_worker import ToolWorker
+
+logger = logging.getLogger(__name__)
 
 TOOL_NAME = 'dvitts_nano'
 NANO_REPO = 'prakharkhatri/dvitts-nano'
@@ -112,8 +115,8 @@ def _voice_index(root) -> dict:
         index = json.loads(Path(root, 'voices', 'index.json').read_text(encoding='utf-8'))
         if isinstance(index, dict) and index:
             return index
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as e:
+        logger.debug('voices/index.json not read, listing the .npz presets: %s', e)
     return {p.stem: {} for p in sorted(Path(root, 'voices').glob('*.npz'))}
 
 

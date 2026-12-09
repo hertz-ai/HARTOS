@@ -3738,8 +3738,8 @@ def action_named_tools(agents, action_text, where=''):
     for ag in (agents or []):
         try:
             names.update((getattr(ag, '_function_map', None) or {}).keys())
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("tool names not read from an agent's function map: %s", e)
         cfg = getattr(ag, 'llm_config', None)
         if isinstance(cfg, dict):
             for t in (cfg.get('tools') or []):
@@ -3854,8 +3854,8 @@ def _tool_spellings(name):
                                     or {}).items():
             if tool_name != name and sole_endpoint_function(tool_name, tool) == name:
                 out.append(str(tool_name))
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("service tool spellings not read: %s", e)
     return out
 
 

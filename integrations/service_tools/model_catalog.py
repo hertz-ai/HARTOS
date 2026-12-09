@@ -1062,8 +1062,8 @@ class ModelEntry:
                 from hartos.ai_key_vault import get_ai_key_vault
                 if key and get_ai_key_vault().get_tool_key(key):
                     return False
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("key vault not read for %s (%s)", key, type(e).__name__)
         return True
 
     # Backends whose models are FETCHED as weight files.  Only these need

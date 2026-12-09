@@ -193,8 +193,8 @@ def _missing() -> dict:
         try:
             if (folder / name).stat().st_size == size:
                 continue
-        except OSError:
-            pass
+        except OSError as e:
+            logger.debug('phonetic file %s not on disk: %s', name, e)
         missing[name] = size
     return missing
 

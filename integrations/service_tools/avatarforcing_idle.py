@@ -129,8 +129,8 @@ def _idle_sound(seconds: int = IDLE_SECONDS) -> Path:
         with wave.open(str(path), 'rb') as w:
             if w.getnframes() == want and w.getframerate() == AUDIO_RATE:
                 return path
-    except (OSError, wave.Error, EOFError):
-        pass
+    except (OSError, wave.Error, EOFError) as e:
+        logger.debug(f"{TOOL} idle: the idle sound is written again: {e}")
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + '.part')
     with wave.open(str(part), 'wb') as w:
@@ -470,8 +470,8 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
         if old != final:
             try:
                 old.unlink()
-            except OSError:
-                pass
+            except OSError as e:
+                logger.debug(f"{TOOL} idle: older idle clip {old.name} not removed: {e}")
     logger.info(f"{TOOL} idle: avatar {avatar_id}'s idle clip kept: {final.name}")
     return final
 

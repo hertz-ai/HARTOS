@@ -32,9 +32,12 @@ for two commits with no caller once the payments path required a
 reachable host; the review of f08ff3e4c found it orphaned.)
 """
 import ipaddress
+import logging
 import os
 import socket
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 PUBLIC_URL_VAR = 'HARTOS_PUBLIC_URL'
 ALLOWED_HOSTS_VAR = 'ALLOWED_HOSTS'
@@ -110,8 +113,8 @@ def _ip_literal(h: str):
     '0x7f.1') ipaddress refuses; None when ``h`` names no address."""
     try:
         return ipaddress.ip_address(h)
-    except ValueError:
-        pass
+    except ValueError as e:
+        logger.debug('%s from ipaddress; trying socket spellings', type(e).__name__)
     try:
         return ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(h)))
     except (OSError, ValueError):

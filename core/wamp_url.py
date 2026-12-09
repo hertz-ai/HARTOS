@@ -28,8 +28,11 @@ See memory/feedback_one_name_two_vocabularies.md -- ``WAMP_URL`` is the
 worked example there.  Bucket producers vs consumers before "just passing
 it through."
 """
+import logging
 import os
 from urllib.parse import urlsplit, urlunsplit
+
+logger = logging.getLogger(__name__)
 
 # Same literal both consumers used before this module existed; kept so the
 # no-env behaviour is byte-identical to what shipped -- OFF a container.
@@ -266,8 +269,8 @@ def publish_client(url=None, timeout=2.0):
             import crossbarhttp as _found
             found = f" ({getattr(_found, '__file__', None) or _found.__path__} is " \
                     f"not it: a stub, or a broken install)"
-        except ImportError:
-            pass
+        except ImportError as missing:
+            logger.debug('no crossbarhttp package at all: %s', missing)
         raise ImportError(
             "the Crossbar HTTP publisher needs the crossbarhttp3 distribution, "
             "installed as the package 'crossbarhttp' with its "

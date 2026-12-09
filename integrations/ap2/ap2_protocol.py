@@ -1744,8 +1744,8 @@ class PaymentLedger:
         try:
             with open(marker, 'w') as f:
                 f.write(f'merged {added} from {legacy}\n')
-        except OSError:
-            pass
+        except OSError as e:
+            logger.warning(f"Payment ledger: merge marker not written, the merge repeats: {e}")
         if added:
             logger.info(f"Payment ledger: merged {added} legacy payment(s) from {legacy}")
 

@@ -128,8 +128,8 @@ def lookup_avatar(avatar_id, database_url: Optional[str] = None, stale_ok: bool 
             # (#141 #160, owner 12-06 "faces flip stock<->own between refreshes").
             try:
                 _listing_pool.submit(lookup_avatar, avatar_id)
-            except RuntimeError:  # the pool is shut down (interpreter exit)
-                pass
+            except RuntimeError as e:  # the pool is shut down (interpreter exit)
+                logger.debug("background avatar refresh skipped: %s", e)
             return dict(answer)
     answer = _lookup_default(avatar_id)
     with _lookups_lock:

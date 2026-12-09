@@ -16,11 +16,14 @@ Usage:
 """
 
 import json
+import logging
 import os
 import threading
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional, List
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 
 class StorageBackend(ABC):
@@ -142,8 +145,8 @@ class JSONBackend(StorageBackend):
         if not on:
             try:
                 path.unlink()
-            except FileNotFoundError:
-                pass
+            except FileNotFoundError as e:
+                logger.debug("in-progress mark already cleared: %s", e)
             return
         try:
             os.close(os.open(path, os.O_CREAT | os.O_WRONLY))

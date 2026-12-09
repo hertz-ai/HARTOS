@@ -10046,8 +10046,12 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # (including the flask request proxy) do not exist.
             from flask import request as _req
             _body = _req.get_json(silent=True) or {}
-        except RuntimeError:
-            pass  # outside a request — keep speaking, as before
+        except RuntimeError as no_request:
+            # Outside a request: keep speaking, as before.  Local import, for
+            # the same isolated namespace as above (no module globals there).
+            import logging as _logging
+            _logging.getLogger(__name__).debug(
+                'chat reply outside a request, no voice fields read: %s', no_request)
         _voice = {}
         try:
             from core.peer_link.crossbar_publish import turn_voice
@@ -10416,8 +10420,8 @@ def _speak_by_sentence(clean, language, synthesize_text, publish, failed=None):
     def _synth(sentence, scratch):
         try:
             os.unlink(scratch)  # the pipeline's file; the engine writes its own, as before
-        except OSError:
-            pass
+        except OSError as unlink_err:
+            logger.debug('sentence audio scratch not removed before synthesis: %s', unlink_err)
         if nothing_to_say(sentence):
             return None
         _release(final=False)  # a sentence after it: it is not the last

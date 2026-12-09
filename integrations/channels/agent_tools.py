@@ -1135,8 +1135,8 @@ def build_channel_tool_closures(ctx):
                             lines.append(f"- {b.channel_type}: {b.channel_sender_id or 'linked'}{pref}")
                 finally:
                     db.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("list_channels: channel bindings not read: %s", e)
 
         ctx = _get_channel_context()
         if ctx:
@@ -1192,8 +1192,8 @@ def build_channel_tool_closures(ctx):
                         connected.add(b.channel_type)
                 finally:
                     db.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("suggest_channels: channel bindings not read: %s", e)
 
         suggestions = sorted(detected - connected)
         if not suggestions:

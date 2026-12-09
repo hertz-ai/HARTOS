@@ -325,16 +325,16 @@ class _Tunnel:
                 _tunnels.pop((self.link.peer_id, self.tid), None)
         try:
             self._out.put_nowait(None)
-        except queue.Full:
-            pass
+        except queue.Full as e:
+            logger.debug("LiveKit tunnel %s: outbox full: %r", self.tid[:8], e)
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        except OSError as e:
+            logger.debug("LiveKit tunnel %s: socket shutdown skipped: %s", self.tid[:8], e)
         try:
             self.sock.close()
-        except OSError:
-            pass
+        except OSError as e:
+            logger.debug("LiveKit tunnel %s: socket close failed: %s", self.tid[:8], e)
         if tell_phone and self.link.is_connected:
             self.link.send(CHANNEL, {'type': TUNNEL_CLOSE, 'id': self.tid, 'reason': reason})
         logger.info("LiveKit tunnel %s for %s closed (%s)", self.tid[:8],

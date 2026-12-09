@@ -7,6 +7,7 @@ video up to frame t+10. With pace=True those inputs appear in wall-clock time, t
 call delivers them. With grow, the avatar's speech itself is still arriving (a reply spoken
 sentence by sentence): each block waits for its audio, and the reply's length grows with it.
 """
+import logging
 import queue
 import threading
 import time
@@ -15,6 +16,8 @@ import numpy as np
 import torch
 
 from .engine import RunningNorm
+
+logger = logging.getLogger(__name__)
 
 FPS, SPF = 25, 640
 
@@ -184,5 +187,5 @@ def stream_blocks(eng, avatar_audio, user_audio, user_frame, T, *, pace=False, l
         try:  # a camera thread blocked on a full queue (the caller stopped early) wakes and exits
             while True:
                 frame_q.get_nowait()
-        except queue.Empty:
-            pass
+        except queue.Empty as e:
+            logger.debug("camera frame queue drained: %r", e)

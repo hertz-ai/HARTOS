@@ -2195,8 +2195,8 @@ def yield_between_rounds(messages=None):
         current_app.logger.info(
             '[YIELD-TO-USER] a person is using this computer: ending this '
             'chat round; the turn resumes when they are idle')
-    except Exception:
-        pass
+    except Exception as e:
+        _fallback_logger.debug("yield note not logged: %s", e, exc_info=False)
     return True
 
 
@@ -2234,8 +2234,8 @@ def answer_the_pause(session, action_id, where):
         current_app.logger.info(
             f"[YIELD-TO-USER] {where}: action {action_id} of {session} paused "
             f"for the person; it resumes on the next dispatch")
-    except Exception:
-        pass
+    except Exception as e:
+        _fallback_logger.debug("pause note not logged: %s", e, exc_info=False)
     from core.agent_tools import user_pause_reply
     return user_pause_reply(action_id)
 
@@ -3839,14 +3839,14 @@ def gated_run_code(agent, code, lang='python', filename=None, work_dir=None,
         if script:
             try:
                 os.remove(script)
-            except OSError:
-                pass
+            except OSError as e:
+                _fallback_logger.debug("temporary code file not removed: %s", e)
     head, _, body = reply.partition('\n')
     if head.startswith(CODE_EXECUTION_REPLY_PREFIX):
         try:
             return int(head[len(CODE_EXECUTION_REPLY_PREFIX):]), body, None
-        except ValueError:
-            pass
+        except ValueError as e:
+            _fallback_logger.debug("exit code not read from the reply (%s)", type(e).__name__)
     return 1, reply, None
 
 

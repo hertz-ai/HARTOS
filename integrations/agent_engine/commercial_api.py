@@ -2497,8 +2497,8 @@ def complete_upgrade_checkout():
     finally:
         try:
             db.close()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("db session not closed: %s", e)
 
 
 @commercial_api_bp.route('/api/v1/intelligence/stripe/webhook', methods=['POST'])

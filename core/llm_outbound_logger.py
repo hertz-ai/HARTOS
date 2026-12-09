@@ -1101,8 +1101,8 @@ def _configured_endpoints() -> frozenset:
                     found.add(hp)
             except Exception:
                 continue
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("configured LLM backends not read: %s", e)
     # The three keys the deploy check names (HEVOLVE_LLM_ENDPOINT_URL,
     # OPENAI_BASE_URL, HEVOLVE_LOCAL_LLM_URL) are read directly too: a node
     # that names an endpoint has configured it, whatever its tier resolves to.
@@ -2723,8 +2723,8 @@ class ContextFit:
         nothing a later step can use; a report that cannot be read carries 0."""
         try:
             return len(str(json.loads(report).get('message') or ''))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("report is not strict JSON, reading it with json_repair: %s", e)
         # A verdict that carries headlines often holds a quote that is not
         # escaped ('... says "no deal" ...'): strict JSON refuses it, and the
         # report then counted for nothing while the pipeline read it whole

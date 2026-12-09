@@ -315,8 +315,8 @@ def _disk_free_now(error) -> Optional[Dict[str, int]]:
     for root in roots:
         try:
             free[root] = shutil.disk_usage(root).free
-        except OSError:
-            pass
+        except OSError as usage_err:
+            logger.debug('disk %s free space not readable: %s', root, usage_err)
     return free
 
 
@@ -330,8 +330,8 @@ def _disk_has_room_again(was_free: Optional[Dict[str, int]]) -> bool:
         try:
             if shutil.disk_usage(root).free - before >= _DISK_FREED_BYTES:
                 return True
-        except OSError:
-            pass
+        except OSError as usage_err:
+            logger.debug('disk %s free space not readable: %s', root, usage_err)
     return False
 
 

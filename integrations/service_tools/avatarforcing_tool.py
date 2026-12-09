@@ -564,8 +564,8 @@ def _refused(error) -> bool:
             return False
         if isinstance(error, requests.exceptions.ConnectionError):
             return True
-    except ImportError:
-        pass
+    except ImportError as e:
+        logger.debug(f"{TOOL}: no requests module, the builtin ConnectionError decides: {e}")
     return isinstance(error, ConnectionError)
 
 
@@ -956,8 +956,8 @@ def _wav_seconds(path) -> float:
     try:
         import soundfile
         return float(soundfile.info(str(path)).duration)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"{TOOL}: soundfile did not read the clip's length, trying wave: {e}")
     try:
         import wave
         with wave.open(str(path), 'rb') as w:

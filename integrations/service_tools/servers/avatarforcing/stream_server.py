@@ -28,6 +28,7 @@ cross-origin page cannot send one without the preflight it never gets).
 import argparse
 import hashlib
 import json
+import logging
 import os
 import queue
 import sys
@@ -59,6 +60,8 @@ os.chdir(ROOT)
 from lowvram.engine import LowVRAMAvatar  # noqa: E402
 from lowvram.session import stream_blocks  # noqa: E402
 from realtime_lowvram import FPS, SR, SPF, FaceCropper, load_audio, load_video_25fps, to_tensor  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 STATE = {"session": 0, "blocks": [], "running": False, "started": None}
 GEN_LOCK = threading.Lock()
@@ -134,8 +137,8 @@ def save_stream(sid, chunks):
         sys.stderr.write(f"[live] s{sid} not kept for replay: {type(e).__name__}: {e}" + chr(10))
         try:
             os.remove(part)
-        except OSError:
-            pass
+        except OSError as rm_err:
+            logger.debug("[live] s%s partial file not removed: %s", sid, rm_err)
         return None
 
 
@@ -154,8 +157,8 @@ def keep_replay(sid, key, chunks):
             os.link(prior, final)
             os.utime(final)  # a link shares the old face's mtime; a replay is fresh (review rv_face2)
             return final
-        except OSError:
-            pass
+        except OSError as e:
+            logger.debug("[live] s%s replay not linked, writing a copy: %s", sid, e)
     path = save_stream(sid, chunks)
     if path and key is not None:
         _KEPT_BY_MEMO[key] = path

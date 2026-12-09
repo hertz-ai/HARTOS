@@ -447,8 +447,8 @@ class _RatingCache:
                 if os.path.getmtime(path) < horizon:
                     os.remove(path)
                     removed += 1
-            except OSError:
-                pass
+            except OSError as e:
+                logger.debug('moments: cache entry not pruned (%s)', e)
         return removed
 
 

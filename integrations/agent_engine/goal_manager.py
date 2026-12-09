@@ -623,8 +623,8 @@ class GoalManager:
         elif db is not None:
             try:
                 db.flush()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Goal %s: pause record not flushed: %s", goal.id, e)
         return {'success': True, 'config': cfg}
 
     _PERSONA_FIELDS = frozenset({'description', 'title'})

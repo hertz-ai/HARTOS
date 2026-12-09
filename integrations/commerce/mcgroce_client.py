@@ -129,8 +129,8 @@ def _error_parts(resp):
         key = next((m.get('messageKey') for m in msgs if m.get('messageKey')), None)
         if text:
             return text, key
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug('McGroce error body not an ErrorWrapper: %s', e)
     return f'McGroce answered HTTP {resp.status_code}', None
 
 
