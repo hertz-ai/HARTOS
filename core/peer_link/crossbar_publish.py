@@ -206,18 +206,6 @@ def publish_chat_stage(stage: str, *, user_id: str, request_id: str = '', text: 
 # bounded number of turns: a background turn's sends are never collected.
 _TURN_SEND_MARK = '-intermediate'
 _TURN_SENDS_KEPT = 256
-# The most a turn's speech holds when it says the turn's sends with its
-# reply: a little over two minutes of speech.  The one TTS worker
-# (hart_intelligence_entry._tts_executor) speaks one clip at a time, so a
-# turn that sent without end would hold the next turn's voice back.  Over
-# it, the OLDEST whole messages are left out; a message is never cut, so a
-# rhyme is never stopped mid-line.  The reply alone is spoken as before
-# whatever its length.
-_TURN_SPEECH_MAX_CHARS = 2000
-# The 'voiced' value of a send past that bound (#383): not spoken as it is
-# sent, left to the turn's end (which may still leave it out), so a client
-# shows it and does not say it in a voice of its own.
-_VOICED_AT_END = 'at_end'
 _turn_sends: 'dict[str, list]' = {}
 _turn_sends_lock = threading.Lock()
 
@@ -294,9 +282,6 @@ def send_request_id(session_turn) -> str:
 # the device you used"), so a mid-turn send of a phone turn was spoken by no
 # device until the turn ended.
 _turn_spoken: 'dict[str, list]' = {}
-# Turns whose sends went over the speech bound: their later sends are left
-# to the turn's end too, so the turn is heard in order (_send_voice).
-_turn_cut: 'dict[str, bool]' = {}
 
 
 def turn_voice(body, request_id):
@@ -351,11 +336,10 @@ def turn_voice(body, request_id):
 def _send_voice(request_id, text: str):
     """The voice a mid-turn send of ``request_id`` is spoken in when it is
     sent (_speak_send), or None when it is not: no send mark, nothing to
-    say, or not the turn this thread is serving (see _speak_send).
-    _VOICED_AT_END when the turn's speech bound leaves it to the turn's end:
-    the send that crosses the bound and every later send of that turn
-    (#383: live 12-08 19:53, an unmarked later send was said by the page and
-    again at the turn's end, in two voices)."""
+    say, or not the turn this thread is serving (see _speak_send).  A send
+    of any length is voiced (#386, owner 12-09: "we just need a new synth
+    for beyond the limit"): it is said one clip at a time
+    (_tts_synthesize_and_publish), so no one clip is long."""
     turn, mark, _ = str(request_id or '').partition(_TURN_SEND_MARK)
     if not (turn and mark) or not text.strip():
         return None
@@ -370,23 +354,6 @@ def _send_voice(request_id, text: str):
     from core.safe_hartos_attr import safe_hartos_attr
     if safe_hartos_attr('_tts_synthesize_and_publish') is None:
         return None             # no speech here (HARTOS not loaded)
-    # The turn's one speech bound (see _speak_send), decided here, before
-    # the message is published marked 'voiced': a client told a clip is
-    # coming waits for it.  Once one send is over it, no later send of the
-    # turn is voiced either: a shorter one that still fitted would be heard
-    # before the one left to the turn's end (rv_voice N1).
-    with _turn_sends_lock:
-        if turn in _turn_cut:
-            return _VOICED_AT_END
-        said = sum(len(t) for t in _turn_spoken.get(turn, ()))
-        if said + len(text) > _TURN_SPEECH_MAX_CHARS:
-            _turn_cut[turn] = True
-            while len(_turn_cut) > _TURN_SENDS_KEPT:
-                _turn_cut.pop(next(iter(_turn_cut)))
-            logger.info("_send_voice: turn %s has spoken %d chars; this send "
-                        "and the turn's later ones are left to its end, "
-                        "which may leave them out", turn, said)
-            return _VOICED_AT_END
     return voice
 
 
@@ -404,12 +371,14 @@ def _speak_send(request_id, text: str, user_id, voice=None) -> bool:
     it is spoken (llm_rewrite=False): that rewrite is one more call on the
     one local model the turn itself is waiting for (hartos-17, cost note).
 
-    A turn's speech is bounded once: the sends spoken as they are sent and
-    what its end says share _TURN_SPEECH_MAX_CHARS.  A send that would take
-    the turn past it is not spoken here (_send_voice says no, before it is
-    published); the turn's end says what still fits (turn_speech_text).  A
-    looping flow sends without end, and the one TTS worker would speak every
-    send before the next turn's voice (rv_voice F4).
+    Every send is spoken, however long (#386): a 2,000-char bound used to
+    leave a long turn's later sends to the turn's end, which left them out,
+    shown and never heard.  It is said one clip at a time, so no one clip
+    holds the TTS worker long.  The trade (rv_386d M1): the one worker
+    (hart_intelligence_entry._tts_executor) makes a turn's clips in order,
+    and nothing here cancels them, so the next turn's first clip waits for
+    the clips still to be made.  The page stops playing them when the person
+    speaks (Nunba ttsClipPlayer).
 
     A send is spoken the way the turn speaks: on a video turn of an agent
     with a face it carries its own talking face, attached by the one place
@@ -430,7 +399,7 @@ def _speak_send(request_id, text: str, user_id, voice=None) -> bool:
     12.4 s on a loaded CPU, both faces dropped).
     True when a clip was asked for."""
     voice = voice or _send_voice(request_id, text)
-    if not isinstance(voice, Mapping):     # none, or left to the turn's end
+    if not voice:
         return False
     turn = voice['turn']
     from core.safe_hartos_attr import safe_hartos_attr
@@ -458,7 +427,6 @@ def turn_spoken(request_id) -> list:
     sent, oldest first; the record is emptied (a turn's reply is made
     once)."""
     with _turn_sends_lock:
-        _turn_cut.pop(str(request_id or ''), None)
         return _turn_spoken.pop(str(request_id or ''), [])
 
 
@@ -483,10 +451,9 @@ def turn_speech_text(request_id, reply) -> str:
     are said once, where they were said last.  A message is never left out
     because an earlier one holds its words: after "Say 'ba'." the reply
     "Ba!" is the child's cue to repeat, and is said (review of a6dbff622).
-    "Ok" after "Look, a book!" is said too: "ok" is not a word of it.  Over
-    _TURN_SPEECH_MAX_CHARS, the oldest whole messages are left out; the
-    reply, the newest, never is, and a reply longer than that alone is
-    spoken alone, as before.
+    "Ok" after "Look, a book!" is said too: "ok" is not a word of it.  No
+    message is left out for its length (#386): a long turn is said whole,
+    one clip at a time.
 
     A send that was spoken when it was sent (_speak_send, owner 2026-11-24)
     is not said again here, and a reply whose words are EXACTLY the NEWEST
@@ -495,8 +462,7 @@ def turn_speech_text(request_id, reply) -> str:
     reply equal to an OLDER spoken send is said: "Say 'ba'!", "Good try!",
     then the reply "Say ba." is the cue again, after other speech (rv_voice
     F2).  A reply that only holds a spoken send's words with more is said
-    ("Ba!" after "Say 'ba'.", hartos-17 build note 2).  What was spoken as
-    it was sent counts against _TURN_SPEECH_MAX_CHARS here (rv_voice F4)."""
+    ("Ba!" after "Say 'ba'.", hartos-17 build note 2)."""
     sent = turn_sends(request_id)
     spoken = turn_spoken(request_id)
     if not (sent or spoken) or not reply:
@@ -504,7 +470,6 @@ def turn_speech_text(request_id, reply) -> str:
     reply = reply if isinstance(reply, str) else str(reply)
     newest_spoken = (spoken[-1] if spoken and sent and sent[-1] == spoken[-1]
                      else None)
-    budget = max(0, _TURN_SPEECH_MAX_CHARS - sum(len(t) for t in spoken))
     for text in spoken:
         if text in sent:
             sent.remove(text)       # one spoken send takes out one shown one
@@ -538,12 +503,6 @@ def turn_speech_text(request_id, reply) -> str:
         said = _words(text)
         if said:
             kept = [k for k in kept if k[0] not in said] + [[said, text]]
-
-    def _length(entries):
-        return sum(len(e[1]) for e in entries) + 2 * max(0, len(entries) - 1)
-
-    while kept and _length(kept) > budget:
-        kept.pop(0)
     return '\n\n'.join(e[1] for e in kept) if kept else reply
 
 
@@ -593,18 +552,12 @@ def publish_agent_message(
     (an older Nunba's, which takes (topic, message, timeout)) raises, and
     the push is reported undelivered rather than sent to the crossbar.
 
-    ``voiced`` (absent when this message is not the turn's to speak):
-      - True: this message's own speech clip follows under the same
-        request_id (_speak_send), so a client that speaks a pushed text
-        itself (Nunba's chat page) leaves it to the clip and the person
-        hears it once.  What of it is not said is told to that client in the
-        clip's place ({'voice_failed': True}, _speak_send), so the client
-        waits on no clock.
-      - 'at_end' (_VOICED_AT_END, #383): the turn's speech bound left it to
-        the turn's end, which says what still fits and may leave it out.  A
-        client shows it and neither says it nor waits for a clip of it: the
-        page said such a send in its own voice and the turn's end said it
-        again (live 12-08 19:53).
+    ``voiced`` (set only when true): this message's own speech clip follows
+    under the same request_id (_speak_send), so a client that speaks a
+    pushed text itself (Nunba's chat page) leaves it to the clip and the
+    person hears it once, in the turn's voice, however long it is (#386).
+    What of it is not said is told to that client in the clip's place
+    ({'voice_failed': True}, _speak_send), so the client waits on no clock.
 
     Returns True only when the publisher was resolved and returned without
     raising; False for empty text or user, an unresolvable publisher, or a
@@ -647,8 +600,7 @@ def publish_agent_message(
         payload['persona'] = persona
     voice = _send_voice(request_id, text_str)
     if voice:
-        payload['voiced'] = (True if isinstance(voice, Mapping)
-                             else _VOICED_AT_END)
+        payload['voiced'] = True
     items = [dict(m) for m in media if isinstance(m, Mapping)] \
         if isinstance(media, (list, tuple)) else []
     if items:
@@ -716,7 +668,7 @@ def publish_agent_message(
         # once it holds a text row under the clip's exact request id
         # (Android AbstractChatActivity.waitForTextResponse, per cointinue
         # 2026-11-27), and the clip carries this send's own id.
-        if isinstance(voice, Mapping):      # not a send left to the end
+        if voice:
             _speak_send(request_id, text_str, user_id, voice=voice)
         return True
     except Exception as e:

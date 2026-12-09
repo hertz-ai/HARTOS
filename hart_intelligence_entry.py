@@ -10609,17 +10609,6 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                 except Exception as _ve:
                     app.logger.debug(
                         f"TTS: voice of avatar {avatar_id} skipped: {_ve}")
-            # A voiced utterance goes through the canonical synth entry, which
-            # cuts and normalizes the text itself (source='chat_response'), so
-            # the reply goes in as written.  None -> the default voice below.
-            # A realtime reply never waits for a cloning engine to start: the
-            # router speaks it in the recorded voice only with one already
-            # running (or from memory), and otherwise brings one up for the
-            # turns after it while the engine that serves speaks this reply
-            # (TTSRouter.synthesize running_only).  Languages no cloner speaks
-            # keep the engine that serves them.
-            audio_path = _speak_in_voice(text, language, _voice, realtime=realtime)
-
             # ── Converge on the ONE normalizer (task #10 / 3.5) ──
             # The stripping above removes artifacts TTS cannot SAY. It does
             # NOT turn "Rs.200", "12.5%" or "2:30 PM" into words — that is
@@ -10660,7 +10649,9 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # normalization block speech" promise is about crashes; the
             # warn_over_ms below makes it also true of LATENCY, which is the
             # failure mode that actually bit us.
-            if not audio_path:
+            def _normalized(words, otherwise):
+                """``words`` as the default voice says them; ``otherwise`` when
+                normalization fails (it never blocks speech)."""
                 try:
                     from core.tool_logging import timed_stage
                     from integrations.channels.media.tts_router import (
@@ -10673,13 +10664,46 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     _use_llm = bool(llm_rewrite) and llm_rewrite_allowed(_urgency)
                     with timed_stage('tts.normalize', logger=app.logger,
                                      warn_over_ms=1500, use_llm=_use_llm,
-                                     chars=len(_clean), lang=language):
-                        _clean = normalize_for_tts(
-                            text, language, use_llm=_use_llm,
+                                     chars=len(words), lang=language):
+                        return normalize_for_tts(
+                            words, language, use_llm=_use_llm,
                             source=CHAT_REPLY_SOURCE,
                         )
                 except Exception as _ne:  # never let normalization block speech
                     app.logger.debug(f"TTS: normalization skipped ({_ne})")
+                    return otherwise
+
+            # A reply in the avatar's recorded voice is made clip by clip by
+            # the same sentence pipeline as the default voice, each clip
+            # through the canonical synth entry (_speak_in_voice says why), so
+            # a long reply never waits on one whole-text cloner call that the
+            # cloner's request timeout ends in the default voice (#386,
+            # rv_386d M4).  The router cuts and normalizes each clip itself
+            # (source='chat_response'), so such a reply is not normalized here.
+            # A realtime reply never waits for a cloning engine to start: the
+            # router says a clip in the recorded voice only with one already
+            # running (or from memory), and otherwise brings one up for the
+            # turns after it (TTSRouter.synthesize running_only).  From the
+            # first clip the recorded voice gives no audio for, the rest of the
+            # reply is said in the default voice, each clip normalized as a
+            # reply without a recorded voice is whole: one voice from there,
+            # never back and forth.  Languages no cloner speaks keep the engine
+            # that serves them.
+            _recorded = [bool(_voice)]
+
+            def _say(words, language=None):
+                if _recorded[0]:
+                    path = _speak_in_voice(words, language, _voice,
+                                           realtime=realtime)
+                    if path:
+                        return path
+                    _recorded[0] = False
+                if _voice:
+                    words = _normalized(words, words)
+                return synthesize_text(words, language=language)
+
+            if not _voice:
+                _clean = _normalized(text, _clean)
 
             def _publish(audio_path, words, part=None):
                 """One clip out.  ``words``: what it says.  ``part``: (index,
@@ -10785,22 +10809,21 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     app.logger.debug("TTS SSE: broadcast_sse_event unavailable (Nunba main not loaded)")
                 app.logger.info(f"TTS async: published successfully")
 
-            if not audio_path:
-                # The default voice: synthesize_text never receives a voice
-                # reference (_speak_in_voice says why).  Said one sentence at
-                # a time where the engine has its pipeline, each clip out as
-                # soon as it can be (_speak_by_sentence); else whole.
-                from core.tool_logging import timed_stage as _timed_stage
-                with _timed_stage('tts.synthesize', logger=app.logger,
-                                  warn_over_ms=3000, chars=len(_clean),
-                                  lang=language):
-                    if _speak_by_sentence(_clean, language, synthesize_text,
-                                          _publish,
-                                          failed=_not_said if voiced else None):
-                        return
-                    _raw = synthesize_text(_clean, language=language)
-                app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
-                audio_path = _synth_path(_raw)
+            # Said one sentence at a time where the engine has its pipeline,
+            # each clip out as soon as it can be (_speak_by_sentence); else
+            # whole.  Each clip by _say: the recorded voice while it gives
+            # audio, else the default voice, and synthesize_text never
+            # receives a voice reference (_speak_in_voice says why).
+            from core.tool_logging import timed_stage as _timed_stage
+            with _timed_stage('tts.synthesize', logger=app.logger,
+                              warn_over_ms=3000, chars=len(_clean),
+                              lang=language):
+                if _speak_by_sentence(_clean, language, _say, _publish,
+                                      failed=_not_said if voiced else None):
+                    return
+                _raw = _say(_clean, language=language)
+            app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
+            audio_path = _synth_path(_raw)
             if audio_path and os.path.isfile(audio_path):
                 _publish(audio_path, text)
             else:

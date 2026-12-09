@@ -111,7 +111,8 @@ def speak(monkeypatch, tmp_path):
                         lambda event, data, user_id=None:
                         seen['sse'].append(dict(data)) or True)
 
-    def run(text, pipeline=True, silent=None, same_words_same_file=False):
+    def run(text, pipeline=True, silent=None, same_words_same_file=False,
+            avatar_id=None):
         def synthesize_text(t, language=None, **kw):
             n = len(seen['said'])
             if same_words_same_file and t in seen['said']:
@@ -131,9 +132,63 @@ def speak(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, 'tts', types.ModuleType('tts'))
         monkeypatch.setitem(sys.modules, 'tts.tts_engine', fake)
         hie._tts_synthesize_and_publish(text, 'u1', TURN, language='en',
-                                        llm_rewrite=False)
+                                        llm_rewrite=False, avatar_id=avatar_id)
         return seen
     return run
+
+
+@pytest.fixture
+def recorded_voice(monkeypatch, tmp_path):
+    """An avatar with a recorded voice: voiced(gives=True) -> the calls the
+    recorded voice was asked for; gives=False is a cloner that gives no audio
+    (none running, or warming)."""
+    monkeypatch.setattr('core.teacher_avatar.voice_reference',
+                        lambda avatar_id: 'ref.wav')
+    monkeypatch.setattr('core.teacher_avatar.lookup_avatar',
+                        lambda avatar_id: {})
+
+    def voiced(gives=True):
+        calls = []
+
+        def speak_in_voice(text, language, voice, realtime=False):
+            calls.append((text, voice))
+            if not gives:
+                return None
+            return _wav(tmp_path / f'voiced{len(calls) - 1}.wav', 0.25)
+        monkeypatch.setattr('hart_intelligence_entry._speak_in_voice',
+                            speak_in_voice)
+        return calls
+    return voiced
+
+
+def test_a_reply_in_a_recorded_voice_is_said_one_clip_at_a_time(
+        speak, recorded_voice):
+    """#386 (rv_386d M4): a reply in an avatar's recorded voice was one
+    whole-text cloner call, so a long one held the one worker up to the
+    cloner's request timeout and then was said in the default voice.  It is
+    said by the same pipeline as the default voice, each clip in the
+    recorded voice, in order, with one final mark."""
+    calls = recorded_voice(gives=True)
+    seen = speak(THREE, avatar_id=7)
+    assert len(calls) == 3, calls
+    assert all(voice == 'ref.wav' for _, voice in calls)
+    assert seen['said'] == [], 'the default voice was not asked'
+    bundles = seen['wamp']
+    assert [b.get('sentence_index') for b in bundles] == [0, 1, 2], bundles
+    assert [b.get('sentence_final') for b in bundles] == [False, False, True]
+    assert [b['text'][0] for b in bundles] == [c[0] for c in calls]
+
+
+def test_once_the_recorded_voice_gives_no_audio_the_reply_keeps_the_default(
+        speak, recorded_voice):
+    """No cloner running: the recorded voice is asked once, and the reply is
+    said in the default voice from its first clip, so it never switches
+    voices back and forth."""
+    calls = recorded_voice(gives=False)
+    seen = speak(THREE, avatar_id=7)
+    assert len(calls) == 1, calls
+    assert len(seen['said']) == 3, seen['said']
+    assert [b.get('sentence_index') for b in seen['wamp']] == [0, 1, 2]
 
 
 def _spoken(text):

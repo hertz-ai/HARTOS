@@ -225,12 +225,6 @@ def _create_send(request_id_list):
     return ns['send_message_to_user1']
 
 
-def _bound(test):
-    cap = getattr(cp, '_TURN_SPEECH_MAX_CHARS', 0)
-    test.assertGreater(cap, 0, "a turn's joined speech has no bound")
-    return cap
-
-
 class TheReviewOfTheFirstFix(_Turn):
     """rv3w's shapes, measured on 5f3b2633c."""
 
@@ -293,52 +287,52 @@ class TheReviewOfTheFirstFix(_Turn):
         self.send(held)
         self.assertEqual(self.spoken(PRAISE), [f'{held}\n\n{PRAISE}'])
 
-    def test_a_long_turn_leaves_out_its_oldest_whole_messages(self):
-        """No message is cut, so a rhyme never stops mid-line."""
-        cap = _bound(self)
+    def test_a_long_turn_says_every_message(self):
+        """No length leaves a message out (#386, owner 12-09: "we just need
+        a new synth for beyond the limit").  A turn's speech went past
+        2,000 characters and its oldest messages were dropped; each message
+        is now said in order, and the speech is made one sentence at a time
+        (_speak_by_sentence), so no single synth call grows with the turn.
+        No message is cut, so a rhyme never stops mid-line."""
         verses = ['\n'.join(f'Line {k}.{i} of the verse, sung slowly.'
                             for i in range(8))
-                  for k in range(cap // 200 + 3)]
+                  for k in range(15)]
+        self.assertGreater(sum(len(v) for v in verses), 4000)
         for k, verse in enumerate(verses):
             self.send(verse, n=k)
-        said = self.spoken(PRAISE)
-        self.assertEqual(len(said), 1, said)
-        self.assertLessEqual(len(said[0]), cap)
-        parts = said[0].split('\n\n')
-        self.assertEqual(parts[-1], PRAISE)
-        kept = parts[:-1]
-        self.assertTrue(kept)
-        self.assertEqual(kept, verses[len(verses) - len(kept):])
-        one_more = verses[len(verses) - len(kept) - 1:] + [PRAISE]
-        self.assertGreater(len('\n\n'.join(one_more)), cap)
+        self.assertEqual(self.spoken(PRAISE),
+                         ['\n\n'.join(verses + [PRAISE])])
 
-    def test_a_turn_exactly_at_the_bound_is_said_whole(self):
-        cap = _bound(self)
-        filler = ('la ' * cap)[:cap - len(PRAISE) - 2]
-        self.send(filler)
-        self.assertEqual(self.spoken(PRAISE), [f'{filler}\n\n{PRAISE}'])
+    def test_a_turn_of_1500_600_and_50_chars_says_all_three(self):
+        """rv_383c finding 1: the 600 that crossed 2,000 was heard nowhere."""
+        first = ('One two three four five. ' * 60)[:1500]
+        second = ('Six seven eight nine ten. ' * 24)[:600]
+        third = ('Eleven twelve. ' * 4)[:50]
+        for n, text in enumerate((first, second, third), start=1):
+            self.send(text, n=n)
+        self.assertEqual(self.spoken(PRAISE),
+                         [f'{first}\n\n{second}\n\n{third}\n\n{PRAISE}'])
 
     def test_the_reply_is_never_left_out(self):
-        """Over the bound the oldest message goes, though it holds the
-        reply's words: the reply itself is said."""
-        cap = _bound(self)
+        """A long send after one that holds the reply's words: every message
+        is said, the reply last."""
         holder = f'{PRAISE} Now the moon rhyme.'
-        big = ('Hey diddle diddle, ' * cap)[:cap - len(holder)]
+        big = ('Hey diddle diddle, ' * 140).strip()
         self.send(holder, n=1)
         self.send(big, n=2)
-        self.assertEqual(self.spoken(PRAISE), [f'{big}\n\n{PRAISE}'])
+        self.assertEqual(self.spoken(PRAISE),
+                         [f'{holder}\n\n{big}\n\n{PRAISE}'])
 
-    def test_a_reply_longer_than_the_bound_is_said_alone_as_before(self):
-        cap = _bound(self)
-        reply = 'Once upon a time there was a star. ' * (cap // 30 + 2)
+    def test_a_long_reply_is_said_whole_after_the_sends(self):
+        reply = 'Once upon a time there was a star. ' * 70
         self.send(RHYME)
-        self.assertEqual(self.spoken(reply), [reply])
+        self.assertEqual(self.spoken(reply), [f'{RHYME}\n\n{reply}'])
 
-    def test_a_long_send_that_holds_the_reply_gives_the_reply_alone(self):
-        cap = _bound(self)
-        long_send = f"{PRAISE} {'Sing it again and again. ' * (cap // 20)}"
+    def test_a_long_send_that_holds_the_reply_is_said_before_it(self):
+        """The reply is never dropped because a send holds its words."""
+        long_send = f"{PRAISE} {'Sing it again and again. ' * 100}"
         self.send(long_send)
-        self.assertEqual(self.spoken(PRAISE), [PRAISE])
+        self.assertEqual(self.spoken(PRAISE), [f'{long_send}\n\n{PRAISE}'])
 
     def test_an_empty_reply_says_nothing_and_leaves_nothing_behind(self):
         self.send(RHYME)
@@ -443,15 +437,12 @@ class _VoicedTurn(_Turn):
         self._attr.start()
         self._spoken_kept = patch.dict(cp._turn_spoken, {}, clear=True)
         self._spoken_kept.start()
-        self._cut_kept = patch.dict(cp._turn_cut, {}, clear=True)
-        self._cut_kept.start()
         from hartos.threadlocal import thread_local_data
         self.tld = thread_local_data
 
     def tearDown(self):
         self.tld.set_turn_voice(None)
         self.tld.set_request_id(None)
-        self._cut_kept.stop()
         self._spoken_kept.stop()
         super().tearDown()
 
@@ -683,36 +674,34 @@ class TheReviewOfThePerSendVoice(_VoicedTurn):
             f'Message sent successfully to user with request_id: {TURN}'),
             TURN)
 
-    def test_sends_and_the_turns_end_share_one_speech_bound(self):
-        """F4: past the bound a send is not spoken; the turn's end says only
-        what still fits, and always the reply.  #383: the send is marked
-        voiced 'at_end', so the page shows it and does not say it in its own
-        voice (live 12-08 19:53, the words heard twice in two voices)."""
-        with patch.object(cp, '_TURN_SPEECH_MAX_CHARS', 30):
-            self.chat()
-            self.send('a' * 20, n=1)
-            self.send('b' * 20, n=2)
-            self.assertEqual([c[0] for c in self.clips], ['a' * 20])
-            self.assertEqual(self.published[-1].get('voiced'), 'at_end')
-            self.assertEqual(self.spoken('ok'), ['ok'])
+    def test_every_send_of_a_long_turn_is_spoken_as_it_is_sent(self):
+        """#386 (owner 12-09: "when cap exceed split and stitch is possible
+        why shd it fallback to browser"): no send is left to the turn's end
+        for its length.  A 2,500-char send, a 600-char send and a short cue
+        are each spoken as they are sent, in the turn's own voice, and the
+        page is told each is voiced.  The turn's end says only the reply."""
+        self.chat()
+        story = 'Once upon a time a star sang. ' * 84
+        middle = 'The moon listened and smiled. ' * 20
+        cue = 'Now you say star!'
+        for n, text in enumerate((story, middle, cue), start=1):
+            self.send(text, n=n)
+        self.assertGreater(len(story), 2000)
+        self.assertEqual([c[0] for c in self.clips], [story, middle, cue])
+        self.assertEqual([p.get('voiced') for p in self.published[-3:]],
+                         [True, True, True])
+        self.assertEqual(self.spoken('ok'), ['ok'])
 
-    def test_after_one_send_is_over_the_bound_no_later_send_is_voiced(self):
-        """N1: bound 60; 'A'x40 is spoken, 'B'x30 is over, and the shorter
-        'C'x10 that would still fit is not voiced either, so the turn's end
-        says it after B's place in order, not before."""
-        with patch.object(cp, '_TURN_SPEECH_MAX_CHARS', 60):
-            self.chat()
-            self.send('a' * 40, n=1)
-            self.send('b' * 30, n=2)
-            self.send('c' * 10, n=3)
-            self.assertEqual([c[0] for c in self.clips], ['a' * 40])
-            # #383: both the send that crosses the bound and every later
-            # send of the cut turn (the live 12-08 19:53:26 send 2) are left
-            # to the turn's end, and say so.
-            self.assertEqual(self.published[-2].get('voiced'), 'at_end')
-            self.assertEqual(self.published[-1].get('voiced'), 'at_end')
-            self.assertEqual(self.spoken('ok'), [f"{'c' * 10}\n\nok"])
-            self.assertNotIn(TURN, cp._turn_cut)
+    def test_a_cue_after_a_long_send_is_still_spoken(self):
+        """rv_voice N1 is gone with the bound: a cue after 1,990 spoken
+        characters is spoken in its place, and the reply after it."""
+        self.chat()
+        long_send = ('Say the sounds with me slowly. ' * 70)[:1990]
+        self.send(long_send, n=1)
+        self.send('Say ba, then ma.', n=2)
+        self.assertEqual([c[0] for c in self.clips],
+                         [long_send, 'Say ba, then ma.'])
+        self.assertEqual(self.spoken('Great!'), ['Great!'])
 
     def test_a_video_turns_send_is_spoken_with_its_face(self):
         """rv_voice R3-1: as audio only, a held turn whose question was its

@@ -365,9 +365,10 @@ class AChatReplyIsCutAsItAlwaysWas(_Cache):
                 patch.object(tn, 'normalize_for_tts', _spy):
             hie._tts_synthesize_and_publish(reply, 'user-1', 'req-1',
                                             language='en')
-        # the voiced branch (the router cuts for itself) gets the reply as
-        # written, and so does the default voice's normalizer call
-        self.assertEqual(voiced, [(reply, 'en', None)])
+        # no recorded voice: it is never asked (a voiced reply's clips go to
+        # the router, which cuts for itself), and the default voice's
+        # normalizer gets the reply as written
+        self.assertEqual(voiced, [])
         self.assertEqual(seen, [(reply, CHAT)])
         self.assertEqual(captured['text'], "We'll say this and `b` ok")
 

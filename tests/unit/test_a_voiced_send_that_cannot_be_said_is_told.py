@@ -134,7 +134,6 @@ def node(monkeypatch, tmp_path):
     monkeypatch.setattr('core.safe_hartos_attr.safe_hartos_attr',
                         lambda name, default=None: getattr(hie, name, default))
     monkeypatch.setattr(cp, '_turn_spoken', {})
-    monkeypatch.setattr(cp, '_turn_cut', {})
 
     def engine(fails=None, silent=None, pipeline=True, none=False, raises=None):
         def synthesize_text(t, language=None, **kw):
