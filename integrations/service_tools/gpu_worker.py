@@ -1530,12 +1530,21 @@ class ToolWorker:
         self.env: Dict[str, str] = dict(env or {})
         # The device the orchestrator decided ('gpu', 'cpu'), handed over by
         # the model's loader before the start and read at _get_or_start time.
-        # None (a tool started any other way) books VRAM as before.
+        # None (a tool started any other way) books VRAM as before.  'gpu' set
+        # over a live worker that was started off the GPU moves that worker
+        # onto the GPU at the next call (whisper_tool._stt_call, #333).
         self.run_mode: Optional[str] = None
         # The start (worker process) whose device the lifecycle was told
         # (_note_device): a voice picks its device in its child at load
         # (mms_tts, gpu_preferred_device) and names it only in its replies.
         self._device_told_for: Optional[GPUWorker] = None
+        # Why a move onto the GPU (_get_or_start) did not start, when that
+        # cause does not pass by itself (a start that ran out of its time, a
+        # child killed with no traceback): no move is tried again until the
+        # app restarts, and the worker it would have replaced keeps answering.
+        # Set only there and read only by the move; a cause that passes waits
+        # out the '<tool>:move' back-off in _start_backoff instead.
+        self._no_more_moves: Optional[str] = None
 
         self._worker: Optional[GPUWorker] = None
         self._lock = threading.Lock()
@@ -1962,10 +1971,13 @@ class ToolWorker:
 
         Also moves a running worker onto the GPU: one started off the GPU
         while run_mode now says 'gpu' (whisper_tool._stt_call sets it when
-        room returns, #333).
+        room returns, #333).  The GPU worker starts while the running one
+        still answers and takes its place only once it is READY; a move whose
+        start fails keeps the running worker.
         """
         spawned = False
         moving = False
+        move_key = f'{self.tool_name}:move'
         with self._lock:
             live = self._worker
             if (self.run_mode == 'gpu' and live is not None and live.is_alive()
@@ -1974,24 +1986,21 @@ class ToolWorker:
                 # Its start hid the GPU from it (the env below), and its
                 # owner now says 'gpu'.  Decided here, under the lock that
                 # owns the worker, so two requests in flight restart it once.
-                # Booked first: the owner's reading of the card can be two
+                # A move that failed before is held first: one whose cause
+                # passes waits out its back-off, any other is not tried again
+                # until the app restarts.  Asked before the booking, so
+                # nothing is booked while a hold is on.
+                # Then booked: the owner's reading of the card can be two
                 # minutes old, and another model may have taken the room
                 # since.  A refused booking keeps the running worker and
                 # frees nothing, so no other model is pushed out for it.
-                if not self._allocate_vram():
+                held = (self._no_more_moves is not None
+                        or self._start_backoff.seconds_left(move_key) > 0)
+                if held or not self._allocate_vram():
                     self.run_mode = 'cpu'
                 else:
-                    logger.info(f"{self.tool_name}: room on the GPU again; "
-                                f"the worker moves there from the CPU")
-                    # Its stop waits for the request in flight: GPUWorker's
-                    # call holds the same lock for the whole request.
-                    try:
-                        live.stop()
-                    except Exception:
-                        logger.exception("_get_or_start: swallowed Exception")
-                    self._worker = None
                     moving = True
-            if self._worker is None or not self._worker.is_alive():
+            if moving or self._worker is None or not self._worker.is_alive():
                 # A worker the orchestrator put off the GPU (run_mode) books
                 # no VRAM, stops no other worker, and its child sees no GPU
                 # (design 1125 H2).
@@ -2036,7 +2045,7 @@ class ToolWorker:
                 env = dict(self.env)
                 if not on_gpu:
                     env['CUDA_VISIBLE_DEVICES'] = NO_GPU
-                self._worker = GPUWorker(
+                started = GPUWorker(
                     name=self.tool_name,
                     module=self._DISPATCHER,
                     startup_timeout=self.startup_timeout,
@@ -2045,8 +2054,60 @@ class ToolWorker:
                     args=cli_args,
                     env=env or None,
                 )
-                self._worker.start()
-                spawned = True
+                # A start takes the slot before it runs, as it always has.  A
+                # move takes it only once READY: until then is_alive() reads
+                # the running worker, so a request in the gap decides nothing
+                # again, neither the size nor the booked key (rv_333c M1).
+                if not moving:
+                    self._worker = started
+                try:
+                    started.start()
+                except (WorkerError, OSError) as e:
+                    if not moving:
+                        raise
+                    # The move did not start, and the running worker never
+                    # stopped: it answers this request, so the person is still
+                    # heard.  What half-started is stopped and the booking is
+                    # given back.  OSError is a Popen that failed (Windows'
+                    # commit limit, error 1455), which is not a WorkerError.
+                    try:
+                        started.stop()
+                    except Exception:
+                        logger.exception("_get_or_start: swallowed Exception")
+                    self._release_vram()
+                    self.run_mode = 'cpu'
+                    cause = _start_cause(e)
+                    # The cold start's classifier.  The move's back-off has its
+                    # own key, so call()'s held-back gate, which reads the
+                    # tool's key, never holds a healthy running worker back.
+                    if _passing_start_failure(e):
+                        self._start_backoff.record_failure(move_key)
+                        logger.warning(
+                            f"{self.tool_name}: the move to the GPU did not "
+                            f"start ({cause}); the worker stays on the CPU and "
+                            f"the move is tried again in "
+                            f"{self._start_backoff.seconds_left(move_key):.0f} s")
+                    else:
+                        self._no_more_moves = cause
+                        logger.warning(
+                            f"{self.tool_name}: the move to the GPU did not "
+                            f"start ({cause}); the worker stays on the CPU, and "
+                            f"no move is tried again until the app restarts")
+                else:
+                    if moving:
+                        self._worker = started
+                        logger.info(f"{self.tool_name}: room on the GPU again; "
+                                    f"the worker moves there from the CPU")
+                        # Its stop waits for the request in flight: GPUWorker's
+                        # call holds the same lock for the whole request.
+                        try:
+                            live.stop()
+                        except Exception:
+                            logger.exception("_get_or_start: swallowed Exception")
+                        # Cleared, so a later failed move waits the first span
+                        # again and not a doubled one.
+                        self._start_backoff.record_success(move_key)
+                    spawned = True
             worker = self._worker
         if spawned:
             # Fire observer event OUTSIDE the lock so callbacks can
