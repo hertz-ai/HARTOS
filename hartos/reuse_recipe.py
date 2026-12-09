@@ -6311,6 +6311,101 @@ def _reuse_send_reply_text(user_prompt, messages, sent):
     return sent
 
 
+def _reuse_saved_answer(messages, answer):
+    """The words of the message whose save filed them, as a reply message,
+    when they are longer than ``answer``, the action's answer written right
+    after that save's result; else ``answer``.  The save twin of
+    _reuse_sending_message_words: words with a paragraph that IS a value
+    they saved are the answer the save filed (#223).
+
+    MEASURED live 2026-12-08 22:43 IST (installed build #37, agent 362 Story
+    Weaver, REUSE request msg_1796749957923_dugjm6): the Assistant wrote the
+    bedtime story as its message's words and, in the same message, saved the
+    story's sung lines with save_data_in_memory; nothing was sent.  After the
+    save's result it wrote "Goodnight, dear friend. I've saved your bedtime
+    story about the red kite. ...", the action's newest answer, and that note
+    was the whole reply (22:54 and 22:59 the same).  Words riding a call are
+    never an answer on their own (_reuse_message_is_user_answer, F1 on build
+    69), so the story was not a candidate.
+
+    Only when ``answer`` directly follows the result of a call whose message
+    made saves alone (_REUSE_SAVE_ONLY_TOOLS), and a paragraph of an
+    Assistant's or the Helper's words, media tags out and whitespace
+    collapsed, equals a string one of them saved (any string in its arguments
+    but the key).  The words through the last such paragraph are the filed
+    reply, if the answer rules take them without the call; then the longer of
+    that and ``answer``, a tie going to ``answer`` (longest_answer: the
+    lesson, not the one-line note after it).  In the outbound logs of 22 Nov -
+    9 Dec, 8 save calls carry words: in the 4 Story Weaver stories the <sing>
+    paragraph is the saved value, and the words through it are longer than
+    the note after the save; in the other 4 no paragraph is a saved value
+    (a name quoted in a sentence, "Perfect! The parent has shared ...
+    **Amma** ... **Appa**", request 1795337344; a hypothesis list; a name
+    read back), so their answer stands whatever its length.  The stories'
+    closing "I'll save this interaction and prepare any follow-up actions."
+    sits after the filed paragraph and is not told.  Never raises: it sits on
+    the reply path."""
+    try:
+        messages = list(messages or [])
+        at = next((i for i, m in enumerate(messages) if m is answer), None)
+        result = messages[at - 1] if at else None
+        if not isinstance(result, dict) or result.get('role') != 'tool':
+            return answer
+        from hartos.lifecycle_hooks import _tool_results
+        names = tool_call_names([messages])
+        call_ids = {c for c, _name, _body in _tool_results(result, names)}
+        maker = next((m for m in reversed(messages[:at - 1])
+                      if isinstance(m, dict)
+                      and any((tc or {}).get('id') in call_ids
+                              for tc in (m.get('tool_calls') or []))), None)
+        if maker is None or str(maker.get('name') or '') not in _REUSE_PROSE_SEATS:
+            return answer
+        words = maker.get('content')
+        if not isinstance(words, str) or not words.strip():
+            return answer
+        from hartos.lifecycle_hooks import _saved_leaves
+        saved = []
+        for call in maker.get('tool_calls') or []:
+            fn = (call or {}).get('function') or {}
+            if fn.get('name') not in _REUSE_SAVE_ONLY_TOOLS:
+                return answer
+            try:
+                args = json.loads(fn.get('arguments') or '{}')
+            except (TypeError, ValueError):
+                args = {}
+            if isinstance(args, dict):
+                # What save_data_in_memory stores, read the way it reads it
+                # (a '{' or '[' string is parsed): review rv_R223_F1.
+                saved += [' '.join(text.split()) for _path, text in _saved_leaves(
+                    '', {k: v for k, v in args.items() if k != 'key'})]
+        # The words the save filed: a paragraph of them IS a value it saved
+        # (its sung or plain words, tags aside).  A value quoted inside a
+        # sentence ("Mother **Amma**, Father **Appa**. I'll note that")
+        # is the narration's, not filed words (review rv_R231_223 F1).  The
+        # reply runs through the last such paragraph: what the words write
+        # after it narrates the call (F1, build 69), as the live stories'
+        # "I'll save this interaction and prepare any follow-up actions."
+        from integrations.channels.media.tts_text_normalizer import (
+            words_without_media_tags)
+        pieces = {piece for piece in saved if piece}
+        parts = re.split(r'(\n\s*\n)', words)
+        last = max((at for at in range(0, len(parts), 2)
+                    if ' '.join((words_without_media_tags(parts[at]) or '').split())
+                    in pieces), default=None)
+        if last is None:
+            return answer
+        filed = {'content': ''.join(parts[:last + 1]).strip(),
+                 'name': 'Assistant', 'role': 'assistant'}
+        if not _reuse_message_is_user_answer(filed):
+            return answer
+        return longest_answer([filed, answer],
+                              text_of=lambda m: (m or {}).get('content'))
+    except Exception as err:
+        _ctx_safe_log('warning', f"[SYNTHESIS] saved answer unreadable: "
+                                 f"{err!r}; the action's answer stands")
+        return answer
+
+
 def _reuse_card_question(messages, call_id, body, closed_asks):
     """The question the ask_person call ``call_id`` put on the person's
     card, when its result ``body`` says the card is on their devices and not
@@ -7320,6 +7415,13 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
         if _written is None:
             _written = _reuse_written_answer(group_chat)
             _picker = 'action'
+            # The note after a save is not the answer when the save's own
+            # message wrote the longer one and filed it (#223, the live
+            # 22:43 bedtime story: "I've saved your bedtime story" was the
+            # reply, the story never reached the person).
+            _filed = _reuse_saved_answer(group_chat.messages, _written)
+            if _filed is not _written:
+                _written, _picker = _filed, 'saved'
         if _written is not None:
             # A COPY: the extractor edits last_message['content'] in place
             # (strips '@user '), and that must not rewrite the history it
