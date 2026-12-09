@@ -44,6 +44,7 @@ import pytest
 
 from core.constants import tool_reply_failed, tool_reply_is_step_work
 from core.tool_refusal import nothing_recalled, refusal_lets_step_finish
+from tests.unit.module_swap import swap_modules
 
 GOAL_TURN = 'daemon_74416785-aaaa'
 PERSONS_TURN = 'nunba_req_42'
@@ -291,7 +292,7 @@ def test_old_strings_kept_off_goal_turns(sml, turn):
         assert _run(turn, dates=True) == json.dumps({'res_in_filter': []})
     with mock.patch.object(sml, 'HAS_SIMPLEMEM', False):
         assert _run(turn, dates=False) == json.dumps({'res_in_filter': []})
-    with mock.patch.dict(sys.modules, {SML: None}):
+    with swap_modules({SML: None}):
         assert _run(turn, dates=False) == json.dumps({'res': []})
 
 

@@ -36,7 +36,6 @@ import importlib.util
 import json
 import logging
 import os
-import sys
 import time
 import types
 from types import SimpleNamespace
@@ -48,6 +47,7 @@ from integrations.audio import speech_confidence as sc
 from integrations.service_tools import whisper_tool as wt
 from tests.unit.test_a_final_keeps_whispers_words_inside_labelled_speech import (
     _decode, _open_mic_with_a_blip, _segment)
+from tests.unit.module_swap import swap_modules
 
 _LEARNING = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))), 'hevolveai', 'src', 'hevolveai',
@@ -73,7 +73,7 @@ def _discriminator_module():
         spec = importlib.util.spec_from_file_location('_c13_learning.' + name, path)
         module = importlib.util.module_from_spec(spec)
         loaded['_c13_learning.' + name] = module
-        with mock.patch.dict(sys.modules, loaded):
+        with swap_modules(loaded):
             spec.loader.exec_module(module)
     return loaded['_c13_learning.reality_discriminator']
 

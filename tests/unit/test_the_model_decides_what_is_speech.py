@@ -36,6 +36,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 
 def _segment(text, no_speech_prob, avg_logprob=-0.3, ratio=None):
@@ -242,7 +243,7 @@ class AnUnsureWindowIsDecodedInThePersonsLanguage(unittest.TestCase):
 
     def _decode(self, model, seconds=6.0, **call):
         audio = [0.0] * int(16000 * seconds)
-        with mock.patch.dict(sys.modules, _fake_faster_whisper(audio)), \
+        with swap_modules(_fake_faster_whisper(audio)), \
                 mock.patch.object(wt, '_decode_on_faster_whisper',
                                   lambda size, decode: decode(model)), \
                 mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):

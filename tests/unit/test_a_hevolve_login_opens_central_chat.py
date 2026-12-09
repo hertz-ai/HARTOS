@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 from integrations.social import kong_identity  # noqa: E402
 from integrations.social.auth import generate_jwt  # noqa: E402
 from integrations.social.models import Base, User, db_session, get_engine  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 PHONE = {'REMOTE_ADDR': '172.21.0.2'}   # Kong's address on central
 OWNER = 'owner@example.com'
@@ -92,7 +93,7 @@ def _drive(hie, monkeypatch, body, token, proves=OWNER):
     monkeypatch.setitem(hie.app.config, 'PROPAGATE_EXCEPTIONS', True)
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
-    with patch.dict(sys.modules, secrets), \
+    with swap_modules(secrets), \
             patch.object(kong_identity, 'email_for_token',
                          return_value=proves) as asked, \
             patch.object(hie.thread_local_data, 'set_user_id', stop_at_user), \
@@ -215,7 +216,7 @@ def test_a_refused_jwt_never_reaches_kong(hie, monkeypatch):
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
     foreign = 'eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiMSJ9.c2ln'
-    with patch.dict(sys.modules, secrets), \
+    with swap_modules(secrets), \
             patch.object(kong_identity.requests, 'get') as get, \
             patch.object(hie, '_cleanup_stale_agents', lambda: None):
         resp = hie.app.test_client().post(
@@ -238,7 +239,7 @@ def test_a_paced_login_check_answers_busy_not_invalid(hie, monkeypatch, caplog):
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
     headers = {'Authorization': f'Bearer {TOKEN}'}
-    with (patch.dict(sys.modules, secrets),
+    with (swap_modules(secrets),
           patch.object(hie, '_cleanup_stale_agents', lambda: None),
           caplog.at_level(logging.WARNING)):
         with patch.object(kong_identity, 'email_for_token',

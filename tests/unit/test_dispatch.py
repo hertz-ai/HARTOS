@@ -21,6 +21,7 @@ from unittest import mock
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import pytest
+from tests.unit.module_swap import swap_modules
 
 # We need to mock heavy imports before importing the module
 # Patch the modules that dispatch.py imports at top level
@@ -639,7 +640,7 @@ class TestHasHivePeers:
 
     def test_has_peers_returns_true(self):
         """Returns True when another node is live."""
-        with patch.dict('sys.modules', self._modules(1)):
+        with swap_modules(self._modules(1)):
             result = dispatch_mod._has_hive_peers()
         assert result is True
 

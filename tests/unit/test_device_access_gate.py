@@ -855,6 +855,7 @@ _TEXT_LIMIT, _PARTS_LIMIT = 500_000, 1000
 #: Werkzeug holds a multipart text field to the text limit from 3.1 on;
 #: before that only a urlencoded form is held to it.
 from importlib.metadata import version as _version  # noqa: E402
+from tests.unit.module_swap import swap_modules
 _HOLDS_MULTIPART_TEXT = tuple(
     int(n) for n in _version('werkzeug').split('.')[:2]) >= (3, 1)
 
@@ -876,7 +877,7 @@ def _limited(size=_TEXT_LIMIT, parts=_PARTS_LIMIT):
 def limited():
     secrets = {'security.secrets_manager': types.SimpleNamespace(
         get_secret=lambda name: '')}
-    with patch.dict(sys.modules, secrets):
+    with swap_modules(secrets):
         yield _limited
 
 

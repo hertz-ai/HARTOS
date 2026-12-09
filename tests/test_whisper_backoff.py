@@ -23,10 +23,12 @@ Contract tested:
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 from unittest.mock import patch
 
 import pytest
+from tests.unit.module_swap import swap_modules
 
 
 def _reset_whisper_module():
@@ -133,15 +135,16 @@ class WhisperRetriesAfterTheCooldownTests(unittest.TestCase):
     refuses only on OPEN)."""
 
     def setUp(self):
-        import sys
         from integrations.service_tools import whisper_tool as wt
         from tests.unit.test_stt_cuda_runtime_fallback import _Engine
         _reset_whisper_module()
         self.engine = _Engine()
         self.engine.ct.get_cuda_device_count = lambda: 0   # a CPU-only box
+        modules = contextlib.ExitStack()
+        self.addCleanup(modules.close)
+        modules.enter_context(swap_modules({'faster_whisper': self.engine.fw,
+                                            'ctranslate2': self.engine.ct}))
         patches = [
-            patch.dict(sys.modules, {'faster_whisper': self.engine.fw,
-                                     'ctranslate2': self.engine.ct}),
             # the parent's orchestrator booking is not this test's business
             patch.object(wt, '_in_stt_worker', True),
             patch.object(wt, '_faster_whisper_cuda_error', None),

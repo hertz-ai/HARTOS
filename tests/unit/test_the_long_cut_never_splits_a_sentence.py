@@ -38,6 +38,7 @@ from integrations.service_tools import whisper_tool as wt  # noqa: E402
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
     FINAL, RATE, ROOM, SOFT, VOICE, _Socket, _audio, _serve)
 from tests.unit.test_the_model_decides_what_is_speech import _Model, _segment  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 FRAME_BYTES = 4096 * 2
 LEVEL = {'word': VOICE, 'sound': SOFT, 'room': ROOM}
@@ -310,7 +311,7 @@ class TheRealAnswerPath(unittest.TestCase):
         # Language is not this test's subject, and its stand-in model has no
         # language head: the window is decoded with no language set, as before
         # language narrowing (rv_L2 T1).
-        with mock.patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper')}), \
+        with swap_modules({'faster_whisper': types.ModuleType('faster_whisper')}), \
                 mock.patch.object(wt, '_narrowing_languages', lambda person, language=None: None), \
                 mock.patch.object(wt, '_stt_worker_cannot_start', 'test'), \
                 mock.patch.object(wt, '_stt_worker_size', 'small'), \

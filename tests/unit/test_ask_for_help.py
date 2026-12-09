@@ -22,6 +22,7 @@ import os
 import sys
 import types
 from unittest import mock
+from tests.unit.module_swap import swap_modules
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 if ROOT not in sys.path:
@@ -368,7 +369,7 @@ def test_a_step_whose_window_asked_hands_the_question_to_the_goals_person():
         if messages != window or action_id != 2 else (0, 'Which topic next?'))
     ns = _functions(names)
     asks = []
-    with mock.patch.dict(sys.modules, _modules(
+    with swap_modules(_modules(
             autonomous=True,
             escalate=lambda db, g, e: asks.append(e) or {'success': True})):
         ns['_ask_for_help']('7_1', 1, 2, 'Ask the learner the topic', 'it asked')
@@ -392,7 +393,7 @@ def _hand_off_reason(window, reason):
     names['get_registered_groupchat'] = lambda up: types.SimpleNamespace(messages=window)
     ns = _functions(names)
     asks = []
-    with mock.patch.dict(sys.modules, _modules(
+    with swap_modules(_modules(
             autonomous=True,
             escalate=lambda db, g, e: asks.append(e) or {'success': True})):
         ns['_ask_for_help']('7_1', 1, 2, 'Collect the sources', reason)
