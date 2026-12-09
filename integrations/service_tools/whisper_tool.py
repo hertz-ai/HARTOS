@@ -809,7 +809,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # Whisper never tried again after F: came back).  The one is_open() is
     # in _get_faster_whisper_model, the last check before the load, where
     # every path records success or failure (core/circuit_breaker.py, the
-    # PeerBackoff.state rule).
+    # KeyedCircuitBreaker.state rule).
     if (_whisper_load_breaker is not None
             and _whisper_load_breaker.state is CircuitState.OPEN):
         return None
@@ -3456,6 +3456,20 @@ class _SpeechLabels:
             self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
         return ok
 
+    def hear_voices(self) -> None:
+        """The stream has a person now: the page named them after it opened
+        (#345, the {type:config} user_id).  Its finals are heard for that
+        person's voice window from here on.  If the labels already went on,
+        the speaker model is asked for now, the same call on() makes when
+        they go on with a person (C7), so the first finals after sign-in do
+        not wait for its load; if they have not gone on yet, on() asks as
+        usual.  Once per stream: a second person name changes nothing here."""
+        if self.hears_voices:
+            return
+        self.hears_voices = True
+        if self._said and self.gate.done() and bool(self.gate.result()):
+            self._loop.run_in_executor(None, _ask_for_the_speaker_model)
+
     def hear(self, pcm: bytes) -> None:
         self.ring += pcm
         if len(self.ring) > self.ring_max:
@@ -4018,6 +4032,22 @@ async def _stt_stream_handler(websocket):
                             continuous = True
                         if ctrl.get('clip') is True:
                             clip = True
+                        # Whose mic this is, named by the page once it knows
+                        # (#345, live 2026-12-09: a stream opened before the
+                        # page knew who was signed in had no person for 2.5 h,
+                        # so nothing was narrowed to the person's languages and
+                        # room noise looped).  Same meaning and trust as the
+                        # URL's user_id: it labels whose voice window the audio
+                        # is, it authorizes nothing.  A call keeps the speaker
+                        # its URL named; only a non-empty text id counts.
+                        _named = ctrl.get('user_id')
+                        if (not call_id and isinstance(_named, str)
+                                and _named.strip() and _named.strip() != user_id):
+                            logger.info('STT stream: the page named the person (%s)',
+                                        'changed' if user_id else 'was none')
+                            user_id = _named.strip()
+                            if labels is not None:
+                                labels.hear_voices()
                         # Which mic the page opened, as it says (#336): the
                         # device's name and its echo, noise and gain processing.
                         if hearing_record is not None and isinstance(ctrl.get('mic'), dict):

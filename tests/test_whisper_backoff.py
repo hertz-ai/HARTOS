@@ -129,8 +129,8 @@ class WhisperRetriesAfterTheCooldownTests(unittest.TestCase):
     tried again after F: came back -- whisper-tiny decoded every final all
     day.  The breaker allows ONE retry after its cooldown; a check that does
     not go on to load must not spend it (core/circuit_breaker.py, the
-    PeerBackoff.state rule: an upstream check reads state and refuses only
-    on OPEN)."""
+    KeyedCircuitBreaker.state rule: an upstream check reads state and
+    refuses only on OPEN)."""
 
     def setUp(self):
         import sys

@@ -26,7 +26,11 @@ words stopping, and the gate's own tests went with it):
   * the stream's end is logged at INFO with its close code;
   * a final heard on a signed-in desktop mic is told apart for the voice
     window from the in-memory audio (a call's speakers are left to the
-    diarizer), and the voice reader takes those bytes without a file.
+    diarizer), and the voice reader takes those bytes without a file;
+  * a person the page names on the open stream ({type:config, user_id},
+    #345) has the next final narrowed to their languages and heard for their
+    voice window, and asks for the speaker model if the labels are already
+    on; a call keeps its URL's speaker, and an empty name changes nothing.
 """
 import array
 import asyncio
@@ -460,6 +464,141 @@ class TheDesktopMicReachesTheVoiceWindow(unittest.TestCase):
         from integrations.audio import voiceprint
         pcm = array.array('h', [16384, -16384, 0]).tobytes() + b'\x01'
         self.assertEqual(list(voiceprint.read_audio(pcm)), [0.5, -0.5, 0.0])
+
+
+def _naming(user_id):
+    """The page's config naming whose mic this is (#345)."""
+    return json.dumps({'type': 'config', 'user_id': user_id})
+
+
+class APersonThePageNamesLater(unittest.TestCase):
+    """#345, live 2026-12-09: the desktop mic opened at 14:42:45 before the
+    page knew who was signed in, so its URL carried no user_id.  For 2.5 h
+    nothing was narrowed to the person's languages (124 language detections,
+    0 narrowed; room noise decoded as 'nn' looped, decode p90 5.1 s) and no
+    final was heard for a voice.  The mic is always on, so the stream never
+    reopens: the page names the person on the open stream, in the same
+    {type:config} message it already sends, and the next final is the
+    person's.  Read through what a final visibly does: the languages its
+    decode is given and the voice window it is heard for."""
+
+    def setUp(self):
+        p = mock.patch.object(wt, '_maybe_ingest_audio_sensor')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _serve_finals(self, path, messages, finals):
+        heard = mock.Mock()
+        given, narrowed_for = [], []   # each final decode's languages; who they were read for
+
+        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
+            if keep_buffer:
+                return ('hel', 'en')
+            given.append(languages)
+            return (SAID, 'en')
+
+        def _narrowing(person, language=None):
+            if not person:
+                return None
+            narrowed_for.append(person)
+            return ['ta', 'en']
+
+        socket = _Socket(messages, path=path)
+        with mock.patch.object(wt, '_transcribe_buffer', _transcribe), \
+                mock.patch.object(wt, '_narrowing_languages', _narrowing), \
+                mock.patch.object(wt, '_hear_voice', heard):
+            _serve(socket)
+            deadline = time.time() + 2.0
+            while len(given) < finals and time.time() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.1)
+        return heard, given, narrowed_for
+
+    def test_a_person_named_after_the_mic_opened_is_heard_and_narrowed(self):
+        utterance = _audio(2.0, VOICE)
+        heard, languages, narrowed_for = self._serve_finals(
+            '/', [utterance, _naming('u1'), FINAL], finals=1)
+        self.assertEqual(languages, [['ta', 'en']])
+        # Asked for the interims as well as the final: who, not how often.
+        self.assertEqual(set(narrowed_for), {'u1'})
+        heard.assert_called_once_with('u1', utterance, SAID)
+
+    def test_a_person_named_before_any_audio_counts_from_the_first_final(self):
+        utterance = _audio(2.0, VOICE)
+        heard, languages, _ = self._serve_finals(
+            '/', [_naming('u1'), utterance, FINAL], finals=1)
+        self.assertEqual(languages, [['ta', 'en']])
+        heard.assert_called_once_with('u1', utterance, SAID)
+
+    def test_a_mic_nobody_named_is_neither_narrowed_nor_heard(self):
+        heard, languages, narrowed_for = self._serve_finals(
+            '/', [_audio(2.0, VOICE), FINAL], finals=1)
+        self.assertEqual(languages, [None])
+        self.assertEqual(narrowed_for, [])
+        heard.assert_not_called()
+
+    def test_a_call_keeps_the_speaker_its_url_named(self):
+        heard, languages, narrowed_for = self._serve_finals(
+            '/?call_id=7&user_id=42', [_audio(2.0, VOICE), _naming('u2'), FINAL], finals=1)
+        self.assertEqual(languages, [None])
+        self.assertEqual(narrowed_for, [])
+        heard.assert_not_called()
+
+    def test_an_empty_or_non_text_name_leaves_the_person_as_it_was(self):
+        utterance = _audio(2.0, VOICE)
+        heard, languages, narrowed_for = self._serve_finals(
+            '/?user_id=42',
+            [_naming(''), _naming('   '), _naming(5), _naming(None), utterance, FINAL],
+            finals=1)
+        self.assertEqual(set(narrowed_for), {'42'})
+        heard.assert_called_once_with('42', utterance, SAID)
+
+
+class APersonNamedLateGetsTheSpeakerModel(unittest.TestCase):
+    """rv_345 F2: the speaker model is asked for once, when a stream's labels
+    go on with a person (_SpeechLabels.on, C7, so the first labelled final
+    does not wait for its load: live 12-03).  A person the page names after
+    the labels went on must ask for it then, or the first finals after
+    sign-in wait for the load again."""
+
+    def _labels_scenario(self, steps):
+        asked = mock.Mock()
+
+        async def _run():
+            labels = wt._SpeechLabels(0, hears_voices=False)
+            await steps(labels)
+            await asyncio.sleep(0.2)
+            return asked.call_count
+
+        with mock.patch.object(wt, '_speech_labels_ready', return_value=True), \
+                mock.patch.object(wt, '_speech_labeller_loaded', return_value=False), \
+                mock.patch.object(wt, '_ask_for_the_speaker_model', asked):
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(_run())
+            finally:
+                loop.close()
+
+    def test_a_person_named_after_the_labels_went_on_asks_for_the_model_once(self):
+        async def steps(labels):
+            await labels.gate
+            self.assertTrue(labels.on())
+            labels.hear_voices()
+            labels.hear_voices()
+        self.assertEqual(self._labels_scenario(steps), 1)
+
+    def test_a_person_named_before_the_labels_went_on_is_asked_for_as_they_go_on(self):
+        async def steps(labels):
+            labels.hear_voices()
+            await labels.gate
+            self.assertTrue(labels.on())
+        self.assertEqual(self._labels_scenario(steps), 1)
+
+    def test_no_person_asks_for_no_model(self):
+        async def steps(labels):
+            await labels.gate
+            self.assertTrue(labels.on())
+        self.assertEqual(self._labels_scenario(steps), 0)
 
 
 if __name__ == '__main__':
