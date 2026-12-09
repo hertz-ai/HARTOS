@@ -118,7 +118,7 @@ LOAD_BACKOFF_CPU = 0.85
 LOAD_BACKOFF_MEM = 0.90
 
 
-def _listen_rows(ports) -> list:
+def listen_rows(ports) -> list:
     """The LISTEN sockets on ``ports``, as psutil lists them -- the one
     reader of this node's socket table.  ``ports`` is the port numbers, or a
     function returning them, called only once the table can be read (so
@@ -145,7 +145,7 @@ def _listen_rows(ports) -> list:
 def _llm_listen_rows() -> list:
     """The LISTEN sockets on the local LLM-server port(s) -- the llm port,
     the local LLM URL's port and the common llama-server defaults -- read by
-    _listen_rows, which RAISES when the table cannot be read.  The ports are
+    listen_rows, which RAISES when the table cannot be read.  The ports are
     looked up only once it can be."""
     def ports():
         found = set()
@@ -164,7 +164,7 @@ def _llm_listen_rows() -> list:
             logger.debug("local LLM URL's port not read: %s", e)
         found.update((8082, 8080))  # common llama-server defaults
         return found
-    return _listen_rows(ports)
+    return listen_rows(ports)
 
 
 def _find_llm_pids() -> set:

@@ -959,7 +959,7 @@ class Qwen08BBackend(VisionBackend):
         """Who already listens on this backend's port -- why it must not
         spawn a server there -- or '' when the OS shows nobody listening.
 
-        Read from the OS socket table (core.resource_governor._listen_rows,
+        Read from the OS socket table (core.resource_governor.listen_rows,
         the one reader of it), not from /health: _is_serving() calls a server
         down when it answers 503 while it loads, takes longer than 2 s, or
         cannot be reached by the caller (a test's network seal), and on
@@ -973,8 +973,8 @@ class Qwen08BBackend(VisionBackend):
         root) is '': the launch goes on as it did before it asked.
         """
         try:
-            from core.resource_governor import _listen_rows
-            rows = _listen_rows((self._port,))
+            from core.resource_governor import listen_rows
+            rows = listen_rows((self._port,))
         except Exception as e:
             logger.info(f"Qwen3.5-0.8B: the socket table could not be read ({e}); "
                         f"not known whether port {self._port} is held")

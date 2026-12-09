@@ -525,7 +525,7 @@ def test_a_socket_table_that_cannot_be_read_keeps_the_launch(box):
 
     def unreadable(ports):
         raise RuntimeError('the socket table cannot be read')
-    box.mp.setattr(rg, '_listen_rows', unreadable, raising=False)
+    box.mp.setattr(rg, 'listen_rows', unreadable)
     _files_in(box.models)
     ok, _ = _ensure(box)
     assert len(box.port.spawned) == 1, 'an unreadable socket table stopped the launch'

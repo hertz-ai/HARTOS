@@ -403,7 +403,7 @@ def _profile_debug_port(identity: str) -> Optional[int]:
     profile's Chrome answering on a recorded port is never taken for it.
 
     "Could not look" is not "not listening" (core.resource_governor
-    ._listen_rows keeps the same difference for the whole-machine table,
+    .listen_rows keeps the same difference for the whole-machine table,
     which needs root on macOS, so this reads the profile's own processes):
     when the browser's sockets cannot be read and no listener was seen,
     AgentBrowserUnavailable is raised and the browser is left running."""
