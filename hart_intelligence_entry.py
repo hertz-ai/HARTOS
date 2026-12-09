@@ -10582,7 +10582,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # marks, links, emoji) is cut by the one owner of that rule,
             # tts_text_normalizer.strip_for_speech.  Called here only to
             # learn whether anything is left to say: the text itself is cut
-            # once, inside normalize_for_tts, on both branches below.
+            # and normalized once, whole, inside normalize_for_tts below,
+            # before it is split into clips.
             from integrations.channels.media.tts_text_normalizer import (
                 CHAT_REPLY_SOURCE, nothing_to_say, strip_for_speech,
             )
@@ -10649,46 +10650,45 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # normalization block speech" promise is about crashes; the
             # warn_over_ms below makes it also true of LATENCY, which is the
             # failure mode that actually bit us.
-            def _normalized(words, otherwise):
-                """``words`` as the default voice says them; ``otherwise`` when
-                normalization fails (it never blocks speech)."""
-                try:
-                    from core.tool_logging import timed_stage
-                    from integrations.channels.media.tts_router import (
-                        SOURCE_URGENCY, llm_rewrite_allowed,
+            try:
+                from core.tool_logging import timed_stage
+                from integrations.channels.media.tts_router import (
+                    SOURCE_URGENCY, llm_rewrite_allowed,
+                )
+                from integrations.channels.media.tts_text_normalizer import (
+                    normalize_for_tts,
+                )
+                _urgency = SOURCE_URGENCY.get(CHAT_REPLY_SOURCE, 'normal')
+                _use_llm = bool(llm_rewrite) and llm_rewrite_allowed(_urgency)
+                with timed_stage('tts.normalize', logger=app.logger,
+                                 warn_over_ms=1500, use_llm=_use_llm,
+                                 chars=len(_clean), lang=language):
+                    _clean = normalize_for_tts(
+                        text, language, use_llm=_use_llm,
+                        source=CHAT_REPLY_SOURCE,
                     )
-                    from integrations.channels.media.tts_text_normalizer import (
-                        normalize_for_tts,
-                    )
-                    _urgency = SOURCE_URGENCY.get(CHAT_REPLY_SOURCE, 'normal')
-                    _use_llm = bool(llm_rewrite) and llm_rewrite_allowed(_urgency)
-                    with timed_stage('tts.normalize', logger=app.logger,
-                                     warn_over_ms=1500, use_llm=_use_llm,
-                                     chars=len(words), lang=language):
-                        return normalize_for_tts(
-                            words, language, use_llm=_use_llm,
-                            source=CHAT_REPLY_SOURCE,
-                        )
-                except Exception as _ne:  # never let normalization block speech
-                    app.logger.debug(f"TTS: normalization skipped ({_ne})")
-                    return otherwise
+            except Exception as _ne:  # never let normalization block speech
+                app.logger.debug(f"TTS: normalization skipped ({_ne})")
 
-            # A reply in the avatar's recorded voice is made clip by clip by
-            # the same sentence pipeline as the default voice, each clip
-            # through the canonical synth entry (_speak_in_voice says why), so
-            # a long reply never waits on one whole-text cloner call that the
-            # cloner's request timeout ends in the default voice (#386,
-            # rv_386d M4).  The router cuts and normalizes each clip itself
-            # (source='chat_response'), so such a reply is not normalized here.
+            # Every reply is normalized whole above, before the sentence
+            # pipeline splits it, in either voice: a sentence ends after any
+            # word ending in '.', so a reply split first could end a clip at
+            # "Rs." and be heard "R s" then "two hundred" (rv_386e M1).
+            # A reply in the avatar's recorded voice is then made clip by clip
+            # by the same pipeline, each clip through the canonical synth
+            # entry (_speak_in_voice says why), so a long reply never waits on
+            # one whole-text cloner call that the cloner's request timeout
+            # ends in the default voice (#386, rv_386d M4).  The router's own
+            # pass on each such clip (source='chat_response') finds the words
+            # already spoken, and asks the LLM only about a token still left.
             # A realtime reply never waits for a cloning engine to start: the
             # router says a clip in the recorded voice only with one already
             # running (or from memory), and otherwise brings one up for the
             # turns after it (TTSRouter.synthesize running_only).  From the
             # first clip the recorded voice gives no audio for, the rest of the
-            # reply is said in the default voice, each clip normalized as a
-            # reply without a recorded voice is whole: one voice from there,
-            # never back and forth.  Languages no cloner speaks keep the engine
-            # that serves them.
+            # reply is said in the default voice: one voice from there, never
+            # back and forth.  Languages no cloner speaks keep the engine that
+            # serves them.
             _recorded = [bool(_voice)]
 
             def _say(words, language=None):
@@ -10698,12 +10698,7 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     if path:
                         return path
                     _recorded[0] = False
-                if _voice:
-                    words = _normalized(words, words)
                 return synthesize_text(words, language=language)
-
-            if not _voice:
-                _clean = _normalized(text, _clean)
 
             def _publish(audio_path, words, part=None):
                 """One clip out.  ``words``: what it says.  ``part``: (index,

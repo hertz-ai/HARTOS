@@ -378,7 +378,10 @@ def _speak_send(request_id, text: str, user_id, voice=None) -> bool:
     (hart_intelligence_entry._tts_executor) makes a turn's clips in order,
     and nothing here cancels them, so the next turn's first clip waits for
     the clips still to be made.  The page stops playing them when the person
-    speaks (Nunba ttsClipPlayer).
+    speaks (Nunba ttsClipPlayer), but that only drops clips already made:
+    the worker still makes every clip queued, and a flow that loops on its
+    sends now has no upper bound on them (rv_386e m5).  Keeping that trade,
+    or bounding the queue per turn, is the owner's call.
 
     A send is spoken the way the turn speaks: on a video turn of an agent
     with a face it carries its own talking face, attached by the one place

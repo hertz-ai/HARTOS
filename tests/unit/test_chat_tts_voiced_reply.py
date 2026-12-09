@@ -148,8 +148,10 @@ class VoicedReplyGoesThroughTheRouter(unittest.TestCase):
         self.assertEqual(call.kwargs['source'], 'chat_response')
         self.assertEqual(seen['synthesize_text'], [])
         self.assertEqual(self._published_file(seen), 'cloned_reply.wav')
-        # the router normalizes the text itself; it is not normalized twice
-        seen['normalize'].assert_not_called()
+        # The reply is normalized once, whole, before it is split into clips
+        # (#386 rv_386e M1: a clip must never end at "Rs.").  The router's
+        # own pass on each clip then finds words already spoken.
+        seen['normalize'].assert_called_once()
 
     # ── the voice is not used: the default voice, with no reference ────
 

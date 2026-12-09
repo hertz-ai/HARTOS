@@ -107,9 +107,17 @@ def speak(monkeypatch, tmp_path):
         seen['timeline'].append(('publish', bundle.get('sentence_index'),
                                  time.perf_counter()))
     monkeypatch.setattr(hie, 'publish_async', _wamp)
-    monkeypatch.setattr('core.platform.events.broadcast_sse_safe',
-                        lambda event, data, user_id=None:
-                        seen['sse'].append(dict(data)) or True)
+
+    # Speech events only.  Importing hart_intelligence_entry starts the
+    # vision service on a thread; when it comes up during a test, the model
+    # orchestrator's sync broadcasts a 'capability_update' with no turn
+    # (model_orchestrator.py, broadcast_sse_safe), which this capture took
+    # as a clip (12-09: the three-sentence test, between clips 1 and 2).
+    def _sse(event, data, user_id=None):
+        if dict(data).get('action') == 'TTS':
+            seen['sse'].append(dict(data))
+        return True
+    monkeypatch.setattr('core.platform.events.broadcast_sse_safe', _sse)
 
     def run(text, pipeline=True, silent=None, same_words_same_file=False,
             avatar_id=None):
@@ -189,6 +197,34 @@ def test_once_the_recorded_voice_gives_no_audio_the_reply_keeps_the_default(
     assert len(calls) == 1, calls
     assert len(seen['said']) == 3, seen['said']
     assert [b.get('sentence_index') for b in seen['wamp']] == [0, 1, 2]
+
+
+# A sentence ends after any word ending in '.', so a reply split before it
+# is normalized can end a clip at "Rs." (rv_386e M1).
+PRICE = 'It costs Rs. 200 for 2 kg today. Pay at the desk.'
+
+
+def test_a_price_in_a_recorded_voice_is_said_as_the_default_voice_says_it(
+        speak, recorded_voice):
+    """#386 rv_386e M1: a reply in a recorded voice was split into clips
+    before it was normalized, so one clip ended at "Rs." and the person heard
+    "R s, two hundred".  The whole reply is normalized once, before the split,
+    as a reply in the default voice always was."""
+    calls = recorded_voice(gives=True)
+    speak(PRICE, avatar_id=7)
+    said = ' '.join(' '.join(words for words, _ in calls).split())
+    assert said == _spoken(PRICE), calls
+
+
+def test_once_the_recorded_voice_gives_no_audio_the_default_voice_says_the_price(
+        speak, recorded_voice):
+    """rv_386e m3: the fallback test above counts clips only.  This one checks
+    what the default voice said: every word once, in order, as the whole
+    reply normalized ("two hundred rupees", not "Rs." then "two hundred")."""
+    calls = recorded_voice(gives=False)
+    seen = speak(PRICE, avatar_id=7)
+    assert len(calls) == 1, calls
+    assert ' '.join(' '.join(seen['said']).split()) == _spoken(PRICE), seen['said']
 
 
 def _spoken(text):
