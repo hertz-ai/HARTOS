@@ -4915,9 +4915,12 @@ def _ask_for_help(user_prompt, prompt_id, action_id, action_text, reason):
         # with the step's own question, on its record or in its window (a
         # card's too), whatever kind the gate recorded (held_step_question);
         # a step the gate says asked, with no question found, gets
-        # held_step_reply's line.
+        # held_step_reply's line.  A question sent in this very turn is
+        # answered with that send, whole, so she sees and hears it once (#231).
+        from hartos.threadlocal import thread_local_data as _turn_data
         _flow = get_current_flow(user_prompt)
-        _asked = held_step_question(user_prompt, action_id, _flow)
+        _asked = held_step_question(user_prompt, action_id, _flow,
+                                    turn=_turn_data.get_request_id())
         if _asked:
             return _asked
         if _kind == USER_INPUT_GATE_AWAITING_REPLY or _question is not None:

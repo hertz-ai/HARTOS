@@ -112,7 +112,7 @@ def _names(state=IN_PROGRESS, task=None, tasks=None):
                             hold_replies.append((up, aid, flow)) or _QUESTION),
         # No question on the step's record or in its window unless a test
         # gives one (lifecycle_hooks.held_step_question).
-        'held_step_question': lambda up, aid, flow, messages=None: '',
+        'held_step_question': lambda up, aid, flow, messages=None, turn=None: '',
         'helper_fun': types.SimpleNamespace(
             strip_authored_tool_prefix=_strip_tool_prefix()),
         'HELP_PAUSED_REPLY_PREFIX': HELP_PAUSED_REPLY_PREFIX,

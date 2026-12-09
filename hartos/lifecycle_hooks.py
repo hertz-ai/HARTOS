@@ -3315,7 +3315,8 @@ HELD_STEP_FALLBACK_LINE = ("I'm waiting for your answer to my last question "
                            "before I go on.")
 
 
-def held_step_question(user_prompt: str, action_id: int, flow, messages=None) -> str:
+def held_step_question(user_prompt: str, action_id: int, flow, messages=None,
+                       turn=None) -> str:
     """The question held step ``action_id`` put to its person, in the agent's
     own words: the open ask record's 'asked' (ledger_open_ask), else the
     question part of its 'question' (asked_part); else the newest question
@@ -3324,8 +3325,24 @@ def held_step_question(user_prompt: str, action_id: int, flow, messages=None) ->
     question part) or a card put to the person with no answer
     (_open_card_question, its own title and description).  '' when there is
     none: CREATE's records carry no question, and after a restart its window
-    is empty.  Read-only; never raises."""
+    is empty.  Read-only; never raises.
+
+    ``turn``: the request of the person's turn being answered.  When the
+    open question is a send that went out in that very turn (its receipt
+    names the turn, _receipt_request_id), it is the send, whole: a held
+    turn's reply IS its newest send, the copy the clients drop and
+    crossbar_publish.turn_speech_text does not say again.  Its question part
+    alone was a new message, shown and spoken a second time (#231, live
+    2026-12-09 01:33 IST, agent 1796757290938)."""
     try:
+        if turn:
+            if messages is None:
+                group_chat = get_registered_groupchat(user_prompt)
+                messages = list(getattr(group_chat, 'messages', None) or [])
+            found = _step_window(user_prompt, action_id, messages)
+            if (found is not None and not found[2]
+                    and _receipt_request_id(messages[found[0]]) == str(turn)):
+                return found[1]
         ask = ledger_open_ask(user_prompt, action_id, flow) or {}
         words = str(ask.get('asked') or asked_part(ask.get('question')) or '').strip()
         if words:
