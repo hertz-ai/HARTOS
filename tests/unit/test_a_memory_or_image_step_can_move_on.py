@@ -220,6 +220,47 @@ def test_no_image_is_a_refusal_that_says_carry_on_without_it(nothing):
     helper.txt2img.assert_called_once_with('a warm kitchen scene')
 
 
+def test_no_image_says_to_get_the_picture_another_way_first():
+    """Live 2026-12-10 13:23 IST: the image service failed and the refusal
+    said only to carry on without the image, so the agent gave up while it
+    held web search and page-reading tools.  The owner: "the agent shd find
+    ways to get tha action done with tools at its disposal".  The refusal
+    names no tool (the agent looks up its own list), and the step can still
+    finish without a picture when no tool gives one."""
+    from core.constants import tool_reply_is_step_work
+    from core.tool_refusal import refusal_lets_step_finish
+    from hartos.lifecycle_hooks import receipt_finishes_without
+
+    helper = mock.Mock()
+    helper.txt2img.return_value = ''
+    out = _tools(helper_fun=helper)['text_2_image']('a warm kitchen scene')
+
+    # (a) another way with its own tools comes BEFORE finishing without
+    another_way = out.find('another way')
+    finish_as_text = out.find('as text')
+    assert another_way != -1 and finish_as_text != -1, out
+    assert another_way < finish_as_text, out
+    assert 'tools you hold or can request' in out, out
+    assert 'tool list' in out, out
+    for named in ('google_search', 'crawl', 'web search', 'browser'):
+        assert named not in out.lower(), (named, out)
+
+    # (b) the step can still finish: the real readers of the contract
+    assert tool_reply_failed(out), out
+    assert refusal_lets_step_finish(out, 'text_2_image'), out
+    assert tool_reply_is_step_work(out, 'text_2_image'), out
+    messages = [
+        {'role': 'assistant', 'content': None,
+         'tool_calls': [{'id': 'c1', 'type': 'function',
+                         'function': {'name': 'text_2_image',
+                                      'arguments': '{}'}}]},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': out}]
+    assert receipt_finishes_without((messages, 1, messages[1], 'Assistant'))
+
+    # (c) LangChain tool text: no braces; and no em dash
+    assert not set('{}—') & set(out), out
+
+
 def test_a_made_image_is_returned_as_is():
     helper = mock.Mock()
     helper.txt2img.return_value = 'https://img.example/k.png'
