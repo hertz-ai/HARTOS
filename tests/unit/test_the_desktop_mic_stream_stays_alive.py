@@ -557,6 +557,17 @@ class APersonThePageNamesLater(unittest.TestCase):
         self.assertTrue(self.ingest.called)
         self.assertEqual({c.args[:2] for c in self.ingest.call_args_list}, {('7', '42')})
 
+    def test_a_person_the_url_named_is_not_renamed_by_a_config(self):
+        # #253 rv_253a F1: a phone's stream reaches here over its link with
+        # the URL's user_id set by the desktop to the admitted link's user;
+        # a config naming another person must not move its audio to them.
+        utterance = _audio(2.0, VOICE)
+        heard, languages, narrowed_for = self._serve_finals(
+            '/?user_id=42', [_naming('u2'), utterance, _naming('u3'), FINAL], finals=1)
+        self.assertEqual(set(narrowed_for), {'42'})
+        heard.assert_called_once_with('42', utterance, SAID)
+        self.assertEqual({c.args[:2] for c in self.ingest.call_args_list}, {(None, '42')})
+
     def test_a_person_named_on_an_open_labelled_mic_turns_its_voices_on(self):
         # A continuous mic has speech labels; naming its person afterwards
         # must turn their voices on, which asks for the speaker model once

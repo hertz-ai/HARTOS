@@ -948,17 +948,18 @@ def _init_livekit_supervisor(cfg: dict) -> None:
                 info.get('reason') or info.get('mode'))
     except Exception as e:
         logger.warning(f"LiveKit supervisor init failed: {e}")
-        return
-    if not info.get('should_run'):
-        return
-    # A person's own phone reaches this SFU's signal port over its device
-    # link (integrations.social.livekit_link); only a node that hosts the SFU
-    # names tunnels in its handshake.
+    # A person's own phone reaches this SFU's signal port, and this node's
+    # speech-to-text socket, over its device link
+    # (integrations.social.livekit_link).  Installed whether or not the SFU
+    # runs (#253, owner 10 Dec: "streaming in all desktop paired mode ...
+    # everywhere"): install() offers LiveKit tunnels and calls only where the
+    # SFU is served, and the 'stt' tunnel where speech-to-text is served.
     try:
         from integrations.social.livekit_link import install as install_tunnel
         if not install_tunnel():
-            logger.warning("LiveKit tunnel not installed: a phone cannot reach this "
-                           "SFU over its link")
+            logger.info("Phone tunnel not offered at boot: no SFU here and no "
+                        "speech-to-text socket yet (it is offered if that "
+                        "socket starts)")
     except Exception as e:
         logger.warning(f"LiveKit tunnel not installed: {e}")
 

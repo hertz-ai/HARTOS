@@ -3844,6 +3844,10 @@ async def _stt_stream_handler(websocket):
     # _maybe_enqueue_call_segment helper degrades to a no-op so plain
     # transcription clients see ZERO behavior change.
     call_id, user_id = _parse_call_context(_ws_path(websocket))
+    # A person the URL named is final: a phone's stream arrives over its link
+    # with the URL's user_id set by this desktop to the admitted link's user
+    # (livekit_link, #253 rv_253a F1), so a config may not rename it.
+    url_named_user = user_id is not None
     import asyncio
     import functools
     # A mic that stays open (one the page opened by itself) is not
@@ -4054,10 +4058,11 @@ async def _stt_stream_handler(websocket):
                         # so nothing was narrowed to the person's languages and
                         # room noise looped).  Same meaning and trust as the
                         # URL's user_id: it labels whose voice window the audio
-                        # is, it authorizes nothing.  A call keeps the speaker
-                        # its URL named; only a non-empty text id counts.
+                        # is, it authorizes nothing.  A stream whose URL named
+                        # a person (a call's speaker, a phone's link user)
+                        # keeps it; only a non-empty text id counts.
                         _named = ctrl.get('user_id')
-                        if (not call_id and isinstance(_named, str)
+                        if (not call_id and not url_named_user and isinstance(_named, str)
                                 and _named.strip() and _named.strip() != user_id):
                             logger.info('STT stream: the page named the person (%s)',
                                         'changed' if user_id else 'was none')
@@ -4604,6 +4609,17 @@ def _start_stt_stream_server(port: int) -> Optional[int]:
                 _stt_ws_port = actual_port
                 bound.append(actual_port)
                 logger.info(f"Streaming STT WebSocket server on ws://127.0.0.1:{actual_port}")
+                # This node serves live speech now, so a person's own phone
+                # may stream to it over its link (#253, owner 10 Dec:
+                # "everywhere"): the one tunnel install, idempotent, which
+                # offers 'stt' only while this socket serves.  Never stops
+                # the server.
+                try:
+                    from integrations.social.livekit_link import install as install_tunnel
+                    install_tunnel()
+                except Exception:
+                    logger.warning("STT stream: the phone tunnel was not offered",
+                                   exc_info=True)
                 await asyncio.Future()  # run forever
 
             loop.run_until_complete(_serve())
