@@ -3793,7 +3793,14 @@ class ContextFit:
             # A budget this small cannot spare the explanation for the text it
             # needs: plain markers, as before pointers existed.
             live = {}
-        if live and not _reserve:
+        # A re-run reserved the size of the note the run before it built.  When
+        # it then drops one more tool result its own note names one more
+        # pointer and is bigger than that, so it runs again with the real
+        # size reserved (live 2026-12-10 13:13:57 IST: 174 reserved, the note
+        # cost 191, the body went out one token over).  The reserve only
+        # grows, and the note names a fixed number of results at most, so
+        # the re-runs end.
+        if live and _added > _reserve:
             if total + _added > full_budget:
                 return ContextFit.trim_to_budget(_entry_body, _reserve=_added,
                                                  _margin=_margin, _asked=True,
