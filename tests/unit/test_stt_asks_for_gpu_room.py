@@ -119,11 +119,7 @@ class _Lifecycle:
         self.stepped = []                   # (for_id, for_names, need_gb)
         self.swaps = []
         self.undone = []
-        self.marked = []                    # (name, proves_health)
         self.step_moves = True
-
-    def notify_access(self, tool_name, proves_health=True):
-        self.marked.append((tool_name, proves_health))
 
     def step_chat_model_down(self, for_id, for_names, for_label, need_gb):
         self.stepped.append((for_id, tuple(for_names), need_gb))
@@ -282,6 +278,14 @@ def _record(mgr, name='whisper'):
         return mgr._models.get(name)
 
 
+def _the_idle_time_stops_whisper(world):
+    """Whisper's own idle time passes and its worker stops."""
+    world.tool.idle_timeout = 300.0
+    world.tool._last_used = time.monotonic() - 301.0
+    world.tool._on_idle()
+    assert not world.tool.is_alive()
+
+
 # ── the request ──────────────────────────────────────────────────────
 
 def test_a_cpu_start_answers_before_the_ask_ends(stt):
@@ -425,8 +429,6 @@ def test_the_entry_is_the_chat_model_s_step_down(orchestrator):
     assert need >= orchestrator.row.vram_gb
     assert orchestrator.mlm.swaps == [], 'a model was evicted although the step made the room'
     assert orchestrator.mlm.undone == []
-    assert orchestrator.mlm.marked == [(mo.ModelOrchestrator._lifecycle_name(orchestrator.row), False)], (
-        'the room\'s holder was not marked as using it from the step on (rv_181c F1)')
 
 
 def test_a_step_that_still_does_not_fit_is_undone(orchestrator):
@@ -437,7 +439,6 @@ def test_a_step_that_still_does_not_fit_is_undone(orchestrator):
     assert made is False
     assert orchestrator.mlm.undone == [SMALL]
     assert orchestrator.mlm.swaps == []
-    assert orchestrator.mlm.marked == [], 'a room that was given back was marked as in use'
 
 
 @pytest.mark.parametrize('step_moves', [True, False])
@@ -560,6 +561,8 @@ def test_the_room_is_held_under_the_name_whisper_s_record_has(real):
         f"the step is held for {step['holder']!r} and the lifecycle has no record of that "
         f"name ({sorted(real.mgr._models)}): it reads as held for ever")
     assert real.mgr._chat_room_held(step) is True, 'a running Whisper does not hold its room'
+    assert record.last_access_time == step['timestamp'], (
+        'the step did not mark its running holder as using the room from the step on')
 
     real.tool.stop()
     real.mgr._refresh_memory_state()        # the tick's sync finds it not alive
@@ -582,10 +585,7 @@ def test_whisper_s_idle_stop_gives_the_chat_model_its_room_back(real):
     real.mgr._process_swap_queue()                                  # a tick while it runs
     assert real.lifecycle.restores == [], 'the room was taken back from a running Whisper'
 
-    real.tool.idle_timeout = 300.0                                  # its idle time passes
-    real.tool._last_used = time.monotonic() - 301.0
-    real.tool._on_idle()
-    assert not real.tool.is_alive()
+    _the_idle_time_stops_whisper(real)
 
     real.mgr._refresh_memory_state()                                # the tick's sync
     assert _record(real.mgr).device == ml.ModelDevice.UNLOADED
@@ -593,6 +593,74 @@ def test_whisper_s_idle_stop_gives_the_chat_model_its_room_back(real):
     real.mgr._process_swap_queue()                                  # the next tick
     assert real.lifecycle.restores == [False], 'the chat model was not moved back up'
     assert list(real.mgr._swap_queue) == []
+    assert real.lifecycle.swaps == [], 'a model was evicted for Whisper'
+
+
+def test_a_second_life_keeps_its_room_until_whisper_stops(real, monkeypatch):
+    """Whisper's second life on the full card.  Its first life left a record,
+    marked unloaded by the tick.  The second start is on the CPU again and asks
+    again; this time the step ends before the first reply is told (a slow CPU
+    decode), and a tick runs in between.  That old record is not a use of the
+    new room: the room stays Whisper's while it lives, and goes back when it
+    stops.  One step down and one move back up per life (review rv_five, F1 of
+    700a20544: the room was handed back at that tick, so Whisper stayed on the
+    CPU for the whole life and the chat model restarted twice for nothing)."""
+    assert wt._stt_call(dict(REQUEST)).get('device') == 'cpu'       # the first life, to its end
+    _settle()
+    assert wt._stt_call(dict(REQUEST)).get('device') == 'cuda'
+    _the_idle_time_stops_whisper(real)
+    real.mgr._refresh_memory_state()
+    real.mgr._process_swap_queue()
+    assert list(real.mgr._swap_queue) == []
+    assert _record(real.mgr).device == ml.ModelDevice.UNLOADED
+    restores_of_the_first_life = list(real.lifecycle.restores)
+    assert len(real.lifecycle.moves) == 1 and restores_of_the_first_life == [False]
+    real.ladder = 'cpu'                     # the chat model is back up: the card is full again
+    time.sleep(0.05)                        # the second life starts later than the first one's last use
+
+    seen = {}
+    plain_call = _Process.call
+
+    def _the_first_reply_comes_after_the_step(self, request):
+        if not seen:
+            _settle()                       # the ask's step ends first
+            step = _step(real.mgr)
+            record = _record(real.mgr)
+            seen['record'] = record.device
+            seen['used_after_the_step'] = record.last_access_time >= step['timestamp']
+            seen['held'] = real.mgr._chat_room_held(step)
+            real.mgr._process_swap_queue()  # a tick before the first reply
+            seen['queue'] = list(real.mgr._swap_queue)
+            seen['restores'] = list(real.lifecycle.restores)
+        return plain_call(self, request)
+
+    monkeypatch.setattr(_Process, 'call', _the_first_reply_comes_after_the_step)
+    assert wt._stt_call(dict(REQUEST)).get('device') == 'cpu'       # the second life starts
+    _settle()
+
+    assert seen['record'] == ml.ModelDevice.UNLOADED, (
+        f'not the order under test: the step ended with the record at {seen["record"]}')
+    assert seen['used_after_the_step'] is False, (
+        'the first life\'s unloaded record was marked as a use of the new room')
+    assert seen['held'] is True, 'a Whisper that is starting does not hold the room made for it'
+    assert seen['restores'] == restores_of_the_first_life and len(seen['queue']) == 1, (
+        f'the room was handed back while Whisper was starting: restores {seen["restores"]}, '
+        f'queue {seen["queue"]}')
+
+    step = _step(real.mgr)
+    assert wt._stt_call(dict(REQUEST)).get('device') == 'cuda'      # #333 moves it into the room
+    real.mgr._process_swap_queue()                                  # a tick while it runs
+    assert real.lifecycle.restores == restores_of_the_first_life, (
+        'the room was taken back from a running Whisper')
+    assert real.mgr._chat_room_held(step) is True
+
+    _the_idle_time_stops_whisper(real)
+    real.mgr._refresh_memory_state()
+    real.mgr._process_swap_queue()
+    assert list(real.mgr._swap_queue) == [], 'the second life\'s room was not handed back'
+    assert real.lifecycle.restores == restores_of_the_first_life + [False]
+    assert len(real.lifecycle.moves) == 2, (
+        f'the chat model stepped down more than once per life: {real.lifecycle.moves}')
     assert real.lifecycle.swaps == [], 'a model was evicted for Whisper'
 
 

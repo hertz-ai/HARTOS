@@ -1208,13 +1208,6 @@ class ModelOrchestrator:
         if not self._step_chat_model_down(entry):
             return False
         if fits_now():
-            # The room is in use from here: mark its holder, as _register_lifecycle marks a load
-            # that followed a swap.  The worker already runs, so with no more speech nothing
-            # else would use it after the step, and the room would read as held after it stops
-            # (_chat_room_held; review rv_181c F1).
-            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
-            get_model_lifecycle_manager().notify_access(self._lifecycle_name(entry),
-                                                        proves_health=False)
             return True
         self._undo_swap(entry, 'it still does not fit')
         return False

@@ -2745,10 +2745,19 @@ class ModelLifecycleManager:
                 return False
             logger.info(f"Chat model stepped down {current} -> {mode} for {for_id} "
                         f"({need_gb:.2f} GB left free for it)")
+            entry = {'name': 'llm', 'device': current, 'evicted_for': for_id,
+                     'holder': (list(for_names) or [for_id])[0], 'timestamp': time.time()}
             with self._lock:
-                self._swap_queue.append({
-                    'name': 'llm', 'device': current, 'evicted_for': for_id,
-                    'holder': (list(for_names) or [for_id])[0], 'timestamp': time.time()})
+                self._swap_queue.append(entry)
+                # A holder that already runs (the STT worker, on the CPU) uses the room from
+                # here.  With no more use after the step its record would read as from before
+                # the step for ever, and the room would stay held after it stops (review
+                # rv_181c F1).  A record left unloaded by an earlier life is not marked: the
+                # holder is starting again, and marking it would read as "used the room and
+                # stopped", so the next tick would hand the room back (review rv_five).
+                holder = self._models.get(entry['holder'])
+                if holder is not None and holder.device != ModelDevice.UNLOADED:
+                    holder.last_access_time = entry['timestamp']
             return True
         finally:
             self._chat_mode_lock.release()
