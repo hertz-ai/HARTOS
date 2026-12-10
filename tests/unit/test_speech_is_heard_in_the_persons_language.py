@@ -56,6 +56,7 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
     def _set(self, store, preferred='en', prompt_id='95568353503'):
         with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
                 mock.patch('core.cache_loaders.load_agent_data', lambda store_id: store), \
+                mock.patch('core.cache_loaders.person_store_ids', lambda user_id: [], create=True), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: preferred):
             return user_lang.stt_languages('10202', prompt_id)
 
@@ -67,6 +68,7 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
         with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
                 mock.patch('core.cache_loaders.load_agent_data',
                            lambda store_id: ids.append(store_id) or {'home_language': 'Tamil'}), \
+                mock.patch('core.cache_loaders.person_store_ids', lambda user_id: [], create=True), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: 'en'):
             user_lang.stt_languages('10202', '95568353503')
         from core.agent_tools import person_store_for
@@ -113,6 +115,7 @@ class TheSetIsThePersonsLanguageAndEnglish(unittest.TestCase):
 
         with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
                 mock.patch('core.cache_loaders.load_agent_data', broken), \
+                mock.patch('core.cache_loaders.person_store_ids', lambda user_id: [], create=True), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: 'ta'):
             self.assertEqual(user_lang.stt_languages('10202', '95568353503'), ['ta', 'en'])
 
@@ -147,6 +150,7 @@ class AnAgentsStatedLanguageIsHeard(unittest.TestCase):
 
         with mock.patch('core.cache_loaders.load_agent_config', definition), \
                 mock.patch('core.cache_loaders.load_agent_data', lambda store_id: saved), \
+                mock.patch('core.cache_loaders.person_store_ids', lambda user_id: [], create=True), \
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: device):
             heard = user_lang.stt_languages('10202', prompt_id)
         return heard, asked
@@ -190,6 +194,107 @@ class AnAgentsStatedLanguageIsHeard(unittest.TestCase):
         heard, asked = self._set(self.RUMI, prompt_id=None)
         self.assertEqual(heard, ['en'])
         self.assertEqual(asked, [])
+
+
+class TheLanguagesFollowThePersonAcrossTheirAgents(unittest.TestCase):
+    """Owner 2026-12-11 ~00:20 IST: "it's not a special feature ony for speech
+    herapy agent ... nothing is hardcoded to any agent", and "it's a requirement
+    for the engine to detect language ... why are we leaving that on the table
+    and saying english only".  Live, installed build #41, 00:21 IST: the owner
+    (10202) spoke one Tamil sentence to agent 365.  Whisper guessed 'ta' 0.42
+    over the whole utterance, the set for 10202 in 365 was ['en'] (the Tamil
+    two of their other agents saved for them sits in those agents' stores), so
+    the sentence was decoded in English (0.03) and nothing reached the agent.
+    A language any of a person's own agents saved for them is one they speak or
+    learn: it is heard in every agent of theirs (preferences cascade, owner
+    2026-12-06), after the current agent's and before the stated and the
+    device's.  RED on 4d40fd2d9: only the current agent's store is read."""
+
+    def _heard(self, stores, prompt_id='365', device='en'):
+        loaded = []
+
+        def load(store_id):
+            loaded.append(store_id)
+            return stores.get(store_id)
+
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
+                mock.patch('core.cache_loaders.load_agent_data', load), \
+                mock.patch('core.cache_loaders.person_store_ids',
+                           lambda user_id: sorted(stores), create=True), \
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: device):
+            return user_lang.stt_languages('10202', prompt_id), loaded
+
+    def test_a_language_another_of_the_persons_agents_saved_is_heard_here(self):
+        heard, _ = self._heard({'10202_355': {'home_language': 'Tamil'}})
+        self.assertEqual(heard, ['ta', 'en'])
+
+    def test_the_current_agents_languages_come_first(self):
+        heard, _ = self._heard({'10202_365': {'learning_language': 'French'},
+                                '10202_355': {'home_language': 'Tamil'}})
+        self.assertEqual(heard, ['fr', 'ta', 'en'])
+
+    def test_the_current_agents_store_is_read_once(self):
+        _, loaded = self._heard({'10202_365': {'learning_language': 'French'},
+                                 '10202_355': {'home_language': 'Tamil'}})
+        self.assertEqual(sorted(loaded), ['10202_355', '10202_365'])
+
+    def test_no_current_agent_still_hears_the_persons_saved_languages(self):
+        heard, _ = self._heard({'10202_355': {'home_language': 'Tamil'}}, prompt_id=None)
+        self.assertEqual(heard, ['ta', 'en'])
+
+    def test_one_store_that_cannot_be_read_keeps_the_others(self):
+        def load(store_id):
+            if store_id == '10202_355':
+                raise OSError('locked')
+            return {'home_language': 'Hindi'}
+
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
+                mock.patch('core.cache_loaders.load_agent_data', load), \
+                mock.patch('core.cache_loaders.person_store_ids',
+                           lambda user_id: ['10202_355', '10202_9'], create=True), \
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: 'en'):
+            self.assertEqual(user_lang.stt_languages('10202', '365'), ['hi', 'en'])
+
+
+class OnePersonsStoresAreListedAndNobodyElses(unittest.TestCase):
+    """core.cache_loaders.person_store_ids: the ids of the stores this person's
+    agents keep for them, "<user>_<agent>", read from the folder's file names.
+    Memory is sealed per account: 1020 and 102025 are other people, and a file
+    with more parts is not a person's store for one agent."""
+
+    def test_only_this_persons_own_agent_stores_are_listed(self):
+        import tempfile
+        from core import cache_loaders
+        names = ('10202_355_agent_data.json', '10202_95530004763_agent_data.json',
+                 '1020_7_agent_data.json', '102025_3_agent_data.json',
+                 '10202_agent_data.json', '10202_355_extra_agent_data.json',
+                 '355_agent_data.json', '10202_355_ledger.json')
+        folder = tempfile.mkdtemp()
+
+        def tidy():
+            for name in names:
+                os.remove(os.path.join(folder, name))
+            os.rmdir(folder)
+
+        for name in names:
+            open(os.path.join(folder, name), 'w').close()
+        self.addCleanup(tidy)
+        with mock.patch.object(cache_loaders, 'AGENT_DATA_DIR', folder):
+            self.assertEqual(sorted(cache_loaders.person_store_ids('10202')),
+                             ['10202_355', '10202_95530004763'])
+            self.assertEqual(cache_loaders.person_store_ids('1020'), ['1020_7'])
+
+    def test_an_unsafe_or_empty_user_lists_nothing(self):
+        from core import cache_loaders
+        for user in ('', None, '../x', '*', '10202*'):
+            with self.subTest(user=user):
+                self.assertEqual(cache_loaders.person_store_ids(user), [])
+
+    def test_a_missing_folder_lists_nothing(self):
+        from core import cache_loaders
+        with mock.patch.object(cache_loaders, 'AGENT_DATA_DIR',
+                               os.path.join(os.path.dirname(__file__), 'no_such_folder')):
+            self.assertEqual(cache_loaders.person_store_ids('10202'), [])
 
 
 if __name__ == '__main__':

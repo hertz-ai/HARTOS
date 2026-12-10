@@ -345,7 +345,8 @@ def language_codes(value) -> List[str]:
 def stt_languages(user_id, prompt_id=None) -> List[str]:
     """The languages a window of this person's own mic is decoded in when
     Whisper is unsure of its guess: every language their current agent
-    (``prompt_id``) saved for them, their preferred language, and English.
+    (``prompt_id``) saved for them, then every language their other agents
+    saved for them, their preferred language, and English.
 
     The agent has control (owner 2026-12-05 ~14:30 IST: "agents shd have
     control over this (the agent set preferred language I already
@@ -365,14 +366,33 @@ def stt_languages(user_id, prompt_id=None) -> List[str]:
     'en' last.  Never raises: a store that cannot be read leaves the
     preferred language and English."""
     codes: List[str] = []
-    if user_id and prompt_id:
+    if user_id:
+        # The current agent's store first, then the stores this person's other
+        # agents keep for them: a language any of their own agents saved is one
+        # they speak or learn, in every agent (owner 2026-12-11 ~00:20 IST,
+        # "nothing is hardcoded to any agent"; live on build #41 a Tamil
+        # sentence to an agent that had saved nothing was guessed 'ta' 0.42 and
+        # decoded in English, the only language in the set).  Each store is
+        # read on its own: one that cannot be read leaves the others.
+        from core.agent_tools import person_store_for
+        from core import cache_loaders
+        own = person_store_for(user_id, prompt_id) if prompt_id else None
         try:
-            from core.agent_tools import person_store_for
-            from core.cache_loaders import load_agent_data
-            codes = _agent_set_languages(load_agent_data(person_store_for(user_id, prompt_id)))
+            others = [sid for sid in cache_loaders.person_store_ids(user_id) if sid != own]
         except Exception:
-            logger.warning("stt_languages: the languages the person's agent saved could "
-                           "not be read; the preferred language applies", exc_info=True)
+            logger.warning("stt_languages: the person's other stores could not be "
+                           "listed; their current agent's languages apply", exc_info=True)
+            others = []
+        for store_id in ([own] if own else []) + others:
+            try:
+                saved = _agent_set_languages(cache_loaders.load_agent_data(store_id))
+            except Exception:
+                logger.warning("stt_languages: the languages one of the person's agents "
+                               "saved could not be read; the rest apply", exc_info=True)
+                continue
+            for code in saved:
+                if code not in codes:
+                    codes.append(code)
     for code in _agent_stated_languages(prompt_id) + language_codes(_global_lang(chosen=True)):
         if code not in codes:
             codes.append(code)
