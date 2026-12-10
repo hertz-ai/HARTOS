@@ -601,13 +601,15 @@ def _begin_load() -> Future:
     return future
 
 
-#: The keep's quiet period (#181): its one timer and that timer's number.  _keep_lock only guards
-#: these and the flag write, never the module's _lock.
+#: The keep's quiet period (#181): its one timer and that timer's number.  #261, read with
+#: setdefault/get: 'faces', when each avatar last kept the face (a video turn, its setup, an open),
+#: and 'opened', the avatar of the agent the desktop page has open (agent_opened).  _keep_lock only
+#: guards these and the flag write, never the module's _lock.
 _keep_lock = threading.Lock()
 _keep_period = {'timer': None, 'n': 0}
 
 
-def _keep_face(on: bool, why: str = '', period=None) -> None:
+def _keep_face(on: bool, why: str = '', period=None, face=None) -> None:
     """Keep the face loaded while a video agent is in use (#181; owner 12-08: "a video agent in use
     pins the face; every model start/swap sets its priority and a temporary or permanent pin via
     the lifecycle"), or end that keep (``why`` is logged): the lifecycle's own pin, set temporary
@@ -622,10 +624,18 @@ def _keep_face(on: bool, why: str = '', period=None) -> None:
     (owner's #181 direction: "after a quiet period using an existing idle constant").  The period is
     voiceprint.IDLE_S, the silence after which a person starts a fresh set of voices; it is longer
     than the face's own idle timeout, so the keep outlasts it.  ``period``: the timer's own number;
-    a timer a later keep replaced ends nothing."""
+    a timer a later keep replaced ends nothing.
+
+    ``face``: the avatar this keep is for (#261), so an open of an agent with no face ends the keep
+    only when no other avatar kept it within the quiet period (agent_opened).  An end clears them."""
     with _keep_lock:
         if period is not None and period != _keep_period['n']:
             return
+        faces = _keep_period.setdefault('faces', {})
+        if not on:
+            faces.clear()
+        elif face is not None:
+            faces[face] = time.time()
         if _keep_period['timer'] is not None:
             _keep_period['timer'].cancel()
         _keep_period['n'] += 1
@@ -688,7 +698,7 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
             # /health says ready (_warm_when_ready); a server that dies first is a failed setup.
             port = rtm.get_tool_port(TOOL)
             logger.info(f"{TOOL}: started on port {port}; loading its model")
-            _keep_face(True)  # #181: started for a video agent in use
+            _keep_face(True, face=avatar_id)  # #181: started for a video agent in use
             threading.Thread(target=_warm_when_ready, args=(rtm, port, avatar_id),
                              name='avatar-warm', daemon=True).start()
 
@@ -709,7 +719,11 @@ def agent_opened(prompt_id) -> None:
     (_keep_face) and counts as a use; running, the face warms that avatar
     (avatarforcing_idle.warm_session); not running, it is set up (_start_setup, whose ready step
     warms the avatar), behind the start gate a video turn passes (_start_refused).  An agent with
-    no face of its own ends the keep; one this node holds no record of changes nothing.  Returns at
+    no face of its own ends the keep, unless another avatar kept it within the quiet period: the
+    desktop page's own last open is not counted (#261, owner 10 Dec: the child's video agent on
+    the tablet and the desktop user's agent "share the same compute (desktop)"; the tablet speaks
+    as the owner's own account, so the person cannot tell them apart, the avatar can).  One this
+    node holds no record of changes nothing.  Returns at
     once: the work runs on its own thread, so the caller never waits for it.
 
     The caller is the desktop page's history load (Nunba GET /conversation, from
@@ -725,7 +739,21 @@ def agent_opened(prompt_id) -> None:
                 logger.debug(f"{TOOL}: agent {prompt_id} opened: no record of it here; the face "
                              f"is left as it is")
                 return
+            with _keep_lock:
+                faces = _keep_period.setdefault('faces', {})
+                # The page has one agent open: the one it leaves no longer keeps the face (a face
+                # agent opened puts its own avatar back below, _keep_face(True, face=avatar)).
+                faces.pop(_keep_period.get('opened'), None)
+                _keep_period['opened'] = avatar
+                in_use = []
+                if avatar is None and faces:
+                    from integrations.audio.voiceprint import IDLE_S
+                    in_use = [f for f, at in faces.items() if time.time() - at < IDLE_S]
             if avatar is None:
+                if in_use:
+                    logger.info(f"{TOOL}: agent {prompt_id} opened, which has no face; the face "
+                                f"stays kept: avatar(s) {in_use} in use within the quiet period")
+                    return
                 _keep_face(False, f"agent {prompt_id} opened, which has no face")
                 return
             from .runtime_manager import runtime_tool_manager as rtm
@@ -737,7 +765,7 @@ def agent_opened(prompt_id) -> None:
                 logger.info(f"{TOOL}: agent {prompt_id} opened: the face cannot start: {why}")
                 return
             if port:
-                _keep_face(True)
+                _keep_face(True, face=avatar)
                 from .model_lifecycle import get_model_lifecycle_manager
                 get_model_lifecycle_manager().notify_access(TOOL, proves_health=False)
                 from .avatarforcing_idle import warm_session
@@ -746,7 +774,7 @@ def agent_opened(prompt_id) -> None:
             if not _portrait(avatar):
                 logger.info(f"{TOOL}: agent {prompt_id} opened: avatar {avatar} has no portrait here")
                 return
-            _keep_face(True)
+            _keep_face(True, face=avatar)
             _start_setup(rtm, f"(agent {prompt_id} opened)", avatar)
         except Exception:
             logger.exception(f"{TOOL}: agent {prompt_id} opened: the face was not set up")
@@ -856,7 +884,7 @@ def live_session(audio_path, avatar_id, media_mode, request_id=None, user_id=Non
         get_model_lifecycle_manager().notify_access(TOOL)
     except Exception as e:
         logger.debug(f"{TOOL}: lifecycle access not marked: {e}")
-    _keep_face(True)  # #181: each video turn keeps the face through idle time
+    _keep_face(True, face=avatar_id)  # #181: each video turn keeps the face through idle time
     frames, fps = int(s.get('frames') or 0), int(s.get('fps') or 25)
     # A reply still being spoken: the hold watches its view until it closes.  A whole reply's
     # session is started and answered exactly as before.
