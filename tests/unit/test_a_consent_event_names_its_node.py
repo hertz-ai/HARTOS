@@ -450,7 +450,8 @@ def test_a_credential_push_says_who_where_and_which_credential(legs):
     who = title[:-len(' needs your OK')]
     assert title == who + ' needs your OK' and who
     assert body.startswith(who + SAYS_ON + 'Password for '), body
-    assert body == scrub_text(who + SAYS_ON + note['reason'])[:240]
+    from core.fcm_sync import fit_push_body
+    assert body == fit_push_body(scrub_text(who + SAYS_ON + note['reason']))
     assert 'sales@example.com' not in json.dumps([title, body, data])
     assert data['body'] == body
     assert 'scope' not in data and 'reason' not in data

@@ -26,6 +26,31 @@ import time
 
 logger = logging.getLogger('hevolve.fcm_sync')
 
+# The longest body a push may carry, in UTF-8 bytes.  Firebase refuses a
+# message over 4096 bytes, and central's relay carries the body four times
+# (the banner, data.body, response and notificationJson; chatbot_pipeline
+# confirmation.py).  A relayed consent push measured 1,901 characters with a
+# 240-character body (2026-12-10), so four 500-byte bodies and the rest fit
+# with room.  The old 240-character cut dropped the steps that say where to
+# get a token ("...Bots > Tokens > Copy ").
+PUSH_BODY_MAX_BYTES = 500
+
+
+def fit_push_body(text, max_bytes=PUSH_BODY_MAX_BYTES):
+    """``text`` cut to ``max_bytes`` of UTF-8, at the end of a word when one
+    ends in the last part, with an ellipsis so the cut shows; unchanged when
+    it fits.  Whole characters only, in any script."""
+    text = '' if text is None else str(text)
+    if len(text.encode('utf-8')) <= max_bytes:
+        return text
+    ellipsis = '…'
+    room = max_bytes - len(ellipsis.encode('utf-8'))
+    cut = text.encode('utf-8')[:room].decode('utf-8', 'ignore')
+    space = cut.rfind(' ')
+    if space > len(cut) * 0.6:
+        cut = cut[:space]
+    return cut.rstrip() + ellipsis
+
 # Central FCM-token registry (Hevolve_Database / mailer).  Env-overridable so a
 # regional/self-hosted registry can be pointed at without a code change.
 _FCM_REGISTRY = os.environ.get('HART_FCM_REGISTRY', 'https://mailer.hertzai.com').rstrip('/')

@@ -362,7 +362,11 @@ def consent_prompt_push(data: dict, request_id) -> dict:
         _logger.warning("consent ask push: egress scrub unavailable; the reason "
                         "stays on this node", exc_info=True)
         body = f"{who} asks for {what}."
-    title, body = title[:80], body[:240]
+    # The body is cut only where Firebase's size limit makes it, at a word
+    # and visibly (core.fcm_sync.fit_push_body); 240 characters cut a
+    # token's where-to-get-it steps mid-word (central log, 2026-12-10).
+    from core.fcm_sync import fit_push_body
+    title, body = title[:80], fit_push_body(body)
     push = {'title': title, 'body': body,
             'data': {'type': 'consent_prompt',
                      'request_id': str(request_id),

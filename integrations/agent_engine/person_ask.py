@@ -315,7 +315,8 @@ def ask_push(ask_id: str, user_id: str, ctype: str, title: str, body: str,
     agent_tools.offer_sound_for_review builds fold onto this one builder.
     """
     from integrations.social.fleet_command import self_node_keys
-    title, body = _scrub(title)[:80], _scrub(body)[:240]
+    from core.fcm_sync import fit_push_body
+    title, body = _scrub(title)[:80], fit_push_body(_scrub(body))
     data = {'type': 'ui_ask', 'request_id': ask_id, 'ask_id': ask_id,
             'user_id': str(user_id), 'component_type': ctype,
             'title': title, 'body': body, **self_node_keys()}
