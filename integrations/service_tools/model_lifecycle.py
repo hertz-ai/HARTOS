@@ -179,7 +179,7 @@ class ModelState:
 
     def kept_through_idle(self) -> bool:
         """Idle time alone never unloads this record: it is ``pressure_evict_only``
-        (J214: the active voice), or a voice on the CPU.  A voice on the CPU
+        (J214 set it on the active voice until #242 pinned it instead), or a voice on the CPU.  A voice on the CPU
         holds no VRAM, so unloading it frees nothing on the GPU and its next
         reply pays a cold start (live 2026-12-04 08:43: the next reply's first
         sentence took 19.5 s).  RAM pressure (phase 4) still takes it.  Where a
@@ -3198,12 +3198,13 @@ class ModelLifecycleManager:
 
     def holds(self, model_name: str) -> bool:
         """True while ``model_name`` is kept through idle time: it is
-        ``pinned``, or ModelState.kept_through_idle (J214: the active
-        voice; a voice on the CPU) and the memory it sits in is not under
+        ``pinned`` (Nunba's active voice since #242, J214), or
+        ModelState.kept_through_idle (a voice on the CPU) and the memory it sits in is not under
         pressure (VRAM for a model on the GPU, RAM for one on the CPU, as
         phases 3 and 4 choose).  A pin staged before the model was tracked
-        counts too; where that model sits is not known yet, so either
-        pressure ends it.  So does a record a lifecycle phase marked
+        counts too: a temporary one (set_pinned) whatever the pressure; a
+        pressure_evict_only one until either pressure, as where that model
+        sits is not known yet.  Either pressure also ends the hold of a record a lifecycle phase marked
         unloaded while its worker still runs (the unload of a voice row
         stops no worker): it says nowhere.  It read as on the CPU, so a GPU
         voice the VRAM-pressure phase had let go was kept under that
@@ -3230,6 +3231,10 @@ class ModelLifecycleManager:
                     on_gpu = on_cpu = True
             else:
                 staged = self._persisted_hints.get(model_name) or {}
+                # A temporary pin staged (set_pinned) holds it whatever the pressure, as on
+                # its record: Nunba's active voice is pinned before it is tracked (#242).
+                if staged.get('pin_temporary'):
+                    return True
                 if not staged.get('pressure_evict_only'):
                     return False
                 on_gpu = on_cpu = True
