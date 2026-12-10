@@ -1158,10 +1158,48 @@ class ModelOrchestrator:
     def _lifecycle_name(entry: ModelEntry) -> str:
         """The name ModelLifecycleManager tracks this row under: its offload-table key when it
         has one (e.g., 'stt-whisper-large' → 'whisper', 'video_gen-avatarforcing' →
-        'avatarforcing'), else its catalog id."""
+        'avatarforcing'), else its catalog id.
+
+        A faster-whisper row's second word is its engine ('stt-faster-whisper-small' gives
+        'faster'), so it read as its catalog id while its worker marks its use, its hold and its
+        open mic under 'whisper' (whisper_tool._stt_tool).  A swap made for it then named a holder
+        the lifecycle never finds, which reads as still holding, and the chat model's step down
+        would never be given back (#393).  Such a row is named by the first word of its budget
+        key instead ('whisper_small' gives 'whisper'), read from the orchestrator's own map: of
+        the rows it lists, only the faster-whisper ones get another name by this."""
         from integrations.service_tools.model_lifecycle import CPU_OFFLOAD_TABLE
         name = entry.id.split('-')[1] if '-' in entry.id else entry.id
+        if name not in CPU_OFFLOAD_TABLE:
+            name = ModelOrchestrator._CATALOG_TO_VRAM_KEY.get(entry.id, '').split('_')[0]
         return name if name in CPU_OFFLOAD_TABLE else entry.id
+
+    def make_gpu_room(self, model_id: str, fits_now: Callable[[], bool]) -> bool:
+        """The swap (_attempt_swap), for a model that already runs off the GPU and whose start
+        does not come through load(): the STT worker, which starts on the CPU at once when the
+        card is short and moves to the GPU by itself when room is there
+        (whisper_tool._stt_call, #333).  Build #40 (10 Dec 15:51 IST) it came back from its idle
+        stop on the CPU with 0.87 GB free and decoded at p90 26.8 s, because nothing asked for
+        room on its behalf (#393).
+
+        ``fits_now``: the caller's own placement question, asked after the swap.  When it still
+        says no, what the swap moved is given back at once (_undo_swap), as load() gives back a
+        swap whose load does not fit.  True when room was made and it fits.
+
+        The swap waits for the chat model's gap and restarts it, so the caller asks from a
+        thread of its own, never inside a request.  As in load(), nothing is asked on a box with
+        no GPU or for a row that needs none."""
+        entry = self._catalog.get(model_id)
+        if not entry:
+            return False
+        cs = self._get_compute_state()
+        if not (cs['gpu_available'] and entry.vram_gb > 0):
+            return False
+        if not self._attempt_swap(entry, cs):
+            return False
+        if fits_now():
+            return True
+        self._undo_swap(entry, 'it still does not fit')
+        return False
 
     def _attempt_swap(self, needed: ModelEntry, cs: dict,
                       evict_target: Optional[ModelEntry] = None) -> bool:

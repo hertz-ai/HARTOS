@@ -1973,6 +1973,51 @@ def _stt_placement(vram_key: str) -> Optional[str]:
     return 'gpu' if mode == 'gpu' else 'cpu'
 
 
+# Held from the start that asks until its ask ends, so two requests that find the worker dead
+# together, or a start that comes while an ask still waits for the chat model, ask once.
+_stt_room_ask = threading.Lock()
+
+
+def _ask_for_gpu_room(model_size: str, vram_key: str) -> None:
+    """A worker that starts on the CPU asks the existing swap for GPU room, once, on a thread
+    of its own (model_orchestrator.make_gpu_room: the chat model steps down one mode, then the
+    lifecycle's own swap).  Build #40 (10 Dec 15:51 IST): back from its idle stop with 0.87 GB
+    free, Whisper decoded on the CPU at p50 10.4 s, p90 26.8 s, and the room never came by
+    itself because nothing asked for it (#393).
+
+    Never inside the request: the swap waits for the chat model's gap and restarts it, which
+    here would be the 12-02 hang again for every open mic.  The start goes on at once on the
+    CPU, and nothing is restarted from here: when the swap made the room, the next request's
+    own question to the ladder moves the worker (#333, _stt_call).  When the ladder still says
+    'cpu' after the swap, the orchestrator gives back what it moved."""
+    if not _stt_room_ask.acquire(blocking=False):
+        return
+
+    def _ask():
+        try:
+            from .model_orchestrator import get_orchestrator
+            for catalog_id, size in _CATALOG_ID_TO_FASTER_WHISPER_SIZE.items():
+                if size == model_size:
+                    made = get_orchestrator().make_gpu_room(
+                        catalog_id, lambda: _stt_placement(vram_key) == 'gpu')
+                    logger.info("STT: GPU room asked for %s: %s", catalog_id,
+                                'made, the worker moves at its next request' if made
+                                else 'none made, the worker stays on the CPU')
+                    break
+        except Exception:
+            logger.warning("STT: GPU room could not be asked for %s; the worker stays on "
+                           "the CPU", vram_key, exc_info=True)
+        finally:
+            _stt_room_ask.release()
+
+    try:
+        threading.Thread(target=_ask, daemon=True, name='stt_gpu_room').start()
+    except Exception:
+        # No thread could be started: the request goes on, and a later start can ask.
+        _stt_room_ask.release()
+        logger.warning("STT: GPU room was not asked for %s", vram_key, exc_info=True)
+
+
 def _stt_call(req: dict) -> dict:
     """The ONE parent-side entry to the STT worker.
 
@@ -2006,6 +2051,8 @@ def _stt_call(req: dict) -> dict:
                 logger.info("STT: the worker starts on %s (%s)",
                             'the GPU' if _stt_tool.run_mode == 'gpu' else 'the CPU',
                             _stt_tool.vram_budget)
+            if _stt_tool.run_mode == 'cpu':
+                _ask_for_gpu_room(_stt_worker_size, _stt_tool.vram_budget)
         elif (_stt_tool.run_mode == 'cpu'
               and _stt_placement(_stt_tool.vram_budget) == 'gpu'):
             # The card has room for this worker again.  Under an open mic the worker is in use
