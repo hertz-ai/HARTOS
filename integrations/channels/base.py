@@ -60,6 +60,16 @@ class ChannelStatus(Enum):
     RATE_LIMITED = "rate_limited"
 
 
+# A channel in one of these is up, or a start of it is still under way
+# (Discord gives itself 30 s).  One set: api_channels' re-wire check reuses
+# such an adapter, and the chat turn's connect branch does not ask again.
+UP_STATUSES = frozenset({
+    ChannelStatus.CONNECTED,
+    ChannelStatus.CONNECTING,
+    ChannelStatus.RATE_LIMITED,
+})
+
+
 @dataclass
 class MediaAttachment:
     """Media attachment in a message."""

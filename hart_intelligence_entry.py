@@ -4769,12 +4769,14 @@ def _handle_connect_channel_tool(input_text: str) -> str:
     # fields, surface a floating form via agent_ui_update so the
     # existing AgentOverlay FormOverlay (case 'form' renderer)
     # collects the credentials inline in chat instead of forcing
-    # the user to navigate to the admin Channels page.  The text
-    # return is preserved unchanged so the LangChain agent can
-    # summarize it to the user — the form is the IMPERATIVE next
-    # step, the text is context.  Best-effort: never raise, never
-    # block the tool return.  Same emit pattern model_orchestrator
-    # already uses (see notify_loaded line ~872).
+    # the user to navigate to the admin Channels page.  When Liquid
+    # UI accepted the card, the text says so and names the fields to
+    # fill in; register_channel's own text ("... Complete setup in the
+    # Channels page.") sent the owner elsewhere beside the card.  A
+    # card not accepted keeps that text: nothing was sent to claim.
+    # Best-effort: never raise, never block the tool return.  Same
+    # emit pattern model_orchestrator already uses (see notify_loaded
+    # line ~872).
     try:
         if isinstance(result, str) and 'Missing:' in result:
             from integrations.channels.metadata import (
@@ -4859,8 +4861,7 @@ def _handle_connect_channel_tool(input_text: str) -> str:
                     is_secret_key as _is_secret_key,
                     secret_key_form as _secret_key_form)
                 _lui = get_registry().get_or_none('LiquidUIService')
-                if _lui:
-                    _lui.agent_ui_update(
+                if _lui and _lui.agent_ui_update(
                         thread_local_data.get_user_id() or 'system',
                         {
                             'type': 'form',
@@ -4901,7 +4902,14 @@ def _handle_connect_channel_tool(input_text: str) -> str:
                             'action': f'/api/social/channels/{channel_type}/connect',
                         },
                         user_id=thread_local_data.get_user_id() or None,
-                    )
+                ):
+                    _labels = [f.get('label') or f.get('key')
+                               for f in visible_fields]
+                    _asked = (_labels[0] if len(_labels) == 1 else
+                              f"{', '.join(_labels[:-1])} and {_labels[-1]}")
+                    result = (
+                        f"To connect {meta.get('display_name') or channel_type}, "
+                        f"enter the {_asked} on the card I just sent.")
     except Exception as e:
         logger.debug("Connect_Channel: liquid UI emit skipped: %s", e)
 
@@ -9923,6 +9931,38 @@ def _draft_delegates(result: dict) -> bool:
     return draft_delegates(result.get('delegate'))
 
 
+def _channel_to_connect(result: dict) -> str:
+    """The channel whose connect card this turn shows, from the draft's
+    channel_connect flag: a channel in the catalog that this node is not
+    running (no adapter, or one not in base.UP_STATUSES) and is not mid-start
+    (marketing_tools._connecting_now).  '' otherwise.
+
+    A channel already up is left to the normal turn: Connect_Channel calls
+    register_channel with no settings, which would overwrite its saved ones.
+    Whether the flag is trusted at all (confidence, agent_tools) is the
+    caller's call, as it is for is_create_agent.
+    """
+    channel = str(result.get('channel_connect') or '').strip().lower()
+    if not channel:
+        return ''
+    try:
+        from integrations.channels.metadata import get_channel_metadata
+        if not get_channel_metadata(channel):
+            return ''
+        from integrations.channels.base import UP_STATUSES
+        from integrations.channels.registry import get_registry
+        adapter = get_registry().get(channel)
+        if adapter is not None and adapter.get_status() in UP_STATUSES:
+            return ''
+        from integrations.agent_engine.marketing_tools import _connecting_now
+        if _connecting_now(channel):
+            return ''
+        return channel
+    except Exception as e:
+        logger.warning("draft channel_connect=%r not routed: %s", channel, e)
+        return ''
+
+
 def _chat_reply(user_id, request_id, response_text: str, **payload):
     """Return a /chat JSON response AND fire TTS synthesis in the background.
 
@@ -12539,6 +12579,14 @@ def _chat_view():
                     # node's env overrides the body's draft_first False and
                     # could bring a paid call here (read, not measured).
                     and agent_tools)
+                # The same trust for channel_connect: sure enough, and a
+                # turn that allows agent work.
+                _connect_channel = (
+                    _channel_to_connect(result)
+                    if (not _create_intent_actionable
+                        and _draft_conf >= _DRAFT_INTENT_CONFIDENCE
+                        and agent_tools)
+                    else '')
 
                 if _create_intent_actionable:
                     app.logger.info(
@@ -12549,6 +12597,28 @@ def _chat_view():
                     _is_agentic_orchestration = True
                     # Fall through — do NOT return the draft reply; the
                     # create_agent branch below runs in this same request.
+                elif _connect_channel:
+                    # The classifier's channel_connect "routes the turn to
+                    # the Connect_Channel tool" (its prompt in
+                    # speculative_dispatcher).  The route read only the
+                    # delegate, so a trusted flag went to get_ans, where the
+                    # 0.8B ran `start discord` on the desktop again and again
+                    # and no card reached any device (live 2026-12-10 12:31Z).
+                    # The handler sends the channel's card (form, sign-in or
+                    # pairing) to the owner's devices; its words are this
+                    # turn's final reply, so no background expert runs it
+                    # again.
+                    app.logger.info(
+                        f'draft classifier: channel_connect='
+                        f'{_connect_channel!r} (conf={_draft_conf:.2f}) '
+                        f'— running Connect_Channel')
+                    return _chat_reply(
+                        user_id, request_id,
+                        _handle_connect_channel_tool(_connect_channel),
+                        intent=['FINAL_ANSWER'], req_token_count=0,
+                        res_token_count=0, history_request_id=[],
+                        Agent_status='completed', user_prompt=prompt,
+                        preferred_lang=preferred_lang)
                 elif _vision_keyword_override(prompt):
                     # Vision safety-net: the 0.8B draft has no sight,
                     # so a `is_casual=True` draft reply to "can you see

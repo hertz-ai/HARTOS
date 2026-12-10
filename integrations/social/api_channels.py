@@ -117,7 +117,7 @@ def _wire_live_adapter(channel_type: str, credential, extras: dict = None) -> di
         return {'success': True, 'message': 'no credential to wire (binding-only channel)'}
     try:
         import asyncio as _aio
-        from integrations.channels.base import ChannelStatus
+        from integrations.channels.base import UP_STATUSES
         from integrations.channels.flask_integration import (
             FlaskChannelIntegration, get_channel_integration)
         integration = get_channel_integration()
@@ -146,11 +146,7 @@ def _wire_live_adapter(channel_type: str, credential, extras: dict = None) -> di
             # CONNECTING counts as healthy: an attempt started seconds ago
             # is still in flight (Discord gives itself 30s), and yanking it
             # would only restart the same wait.
-            healthy = status in (
-                ChannelStatus.CONNECTED,
-                ChannelStatus.CONNECTING,
-                ChannelStatus.RATE_LIMITED,
-            )
+            healthy = status in UP_STATUSES
             same_credential = getattr(existing.config, 'token', None) == credential
             if healthy and same_credential:
                 return {'success': True, 'message': 'adapter already registered'}
