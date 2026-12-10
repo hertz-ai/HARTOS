@@ -119,7 +119,11 @@ class _Lifecycle:
         self.stepped = []                   # (for_id, for_names, need_gb)
         self.swaps = []
         self.undone = []
+        self.marked = []                    # (name, proves_health)
         self.step_moves = True
+
+    def notify_access(self, tool_name, proves_health=True):
+        self.marked.append((tool_name, proves_health))
 
     def step_chat_model_down(self, for_id, for_names, for_label, need_gb):
         self.stepped.append((for_id, tuple(for_names), need_gb))
@@ -421,6 +425,8 @@ def test_the_entry_is_the_chat_model_s_step_down(orchestrator):
     assert need >= orchestrator.row.vram_gb
     assert orchestrator.mlm.swaps == [], 'a model was evicted although the step made the room'
     assert orchestrator.mlm.undone == []
+    assert orchestrator.mlm.marked == [(mo.ModelOrchestrator._lifecycle_name(orchestrator.row), False)], (
+        'the room\'s holder was not marked as using it from the step on (rv_181c F1)')
 
 
 def test_a_step_that_still_does_not_fit_is_undone(orchestrator):
@@ -431,6 +437,7 @@ def test_a_step_that_still_does_not_fit_is_undone(orchestrator):
     assert made is False
     assert orchestrator.mlm.undone == [SMALL]
     assert orchestrator.mlm.swaps == []
+    assert orchestrator.mlm.marked == [], 'a room that was given back was marked as in use'
 
 
 @pytest.mark.parametrize('step_moves', [True, False])
@@ -527,10 +534,23 @@ def test_the_room_is_held_under_the_name_whisper_s_record_has(real):
     (model_lifecycle._chat_room_held).  The step names its holder by the
     orchestrator's rule; the record is written by the worker's own telling.
     Both are the real code here, and they must meet in one name.  A stopped
-    worker's record is marked unloaded by the tick's own sync."""
+    worker's record is marked unloaded by the tick's own sync.
+
+    One utterance and no more speech: the step ends after Whisper's only reply
+    (it waits for the chat model's gap and restart), so nothing uses Whisper
+    after the step, and the room still goes back when it stops (rv_181c F1)."""
+    moved = real.lifecycle.on_move
+
+    def _the_move_ends_after_the_reply():
+        end = time.monotonic() + 10
+        while _record(real.mgr) is None and time.monotonic() < end:
+            time.sleep(0.01)                # the only reply tells the lifecycle first
+        time.sleep(0.05)                    # and the step is stamped later than it
+        moved()
+
+    real.lifecycle.on_move = _the_move_ends_after_the_reply
     wt._stt_call(dict(REQUEST))
     _settle()
-    wt._stt_call(dict(REQUEST))             # a reply after the step: the room is in use
 
     step = _step(real.mgr)
     assert step['evicted_for'] == SMALL

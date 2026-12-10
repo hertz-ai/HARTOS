@@ -263,9 +263,13 @@ class ModelOrchestrator:
                         f'on {entry.device} (type={model_type}, caller={caller})'
                     )
                 else:
+                    # Nothing fitted, or the row that fitted did not load: auto_load
+                    # answers None for both, and the line before this one says which
+                    # (and, for a worker whose start failed, what kind of failure).
+                    # It used to say "no fit" for a model that fitted and died.
                     logger.warning(
-                        f'ensure_loaded_async: no {model_type} fit '
-                        f'(caller={caller})'
+                        f'ensure_loaded_async: {model_type} is not loaded: nothing '
+                        f'fitted, or its load failed (caller={caller})'
                     )
             except Exception as e:
                 logger.error(f'ensure_loaded_async: worker crashed: {e}')
@@ -1204,6 +1208,13 @@ class ModelOrchestrator:
         if not self._step_chat_model_down(entry):
             return False
         if fits_now():
+            # The room is in use from here: mark its holder, as _register_lifecycle marks a load
+            # that followed a swap.  The worker already runs, so with no more speech nothing
+            # else would use it after the step, and the room would read as held after it stops
+            # (_chat_room_held; review rv_181c F1).
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            get_model_lifecycle_manager().notify_access(self._lifecycle_name(entry),
+                                                        proves_health=False)
             return True
         self._undo_swap(entry, 'it still does not fit')
         return False
