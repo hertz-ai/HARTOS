@@ -3783,24 +3783,36 @@ class ContextFit:
         sent = '\n'.join(_content_to_text(m.get('content')) + json.dumps(
             m.get('tool_calls') or '', ensure_ascii=False) for m in messages)
         listed = dropped_pointers[-_ELIDED_LISTED_DROPS:]
-        live = {pid: rec for pid, rec in elided.items()
-                if pid in sent or any(pid in lp for lp in listed)}
         note = ContextFit._pointer_note(listed)
         # The note is a message of its own: its cost is its text and its
         # message envelope (count_tokens_for_messages), all reserved.
-        _added = count_tokens_for_messages([note], model) if live else 0
-        if live and _added * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
+        _added = count_tokens_for_messages([note], model)
+        # THE RE-RUN'S NOTE NAMES ONLY THE POINTERS ITS RESERVE PAYS FOR.  A
+        # re-run reserved the size of the note the run before it built.  When
+        # it then drops one more tool result, its own note would name one more
+        # pointer and cost more than that (live 2026-12-10 13:13:57 IST: 174
+        # reserved, the note cost 191, the body went out one token over).
+        # There is no run after the re-run to pay for the difference: such a
+        # run, with nothing old left to drop, cut the person's own turn (review
+        # rv_five F1, probed: 911 tokens sent as 810 to pay for 19 of a
+        # pointer).  So the oldest pointers leave the note until it costs no
+        # more than was reserved or the body fits with it.  A result dropped
+        # in the re-run may then go without a read-back pointer, because the
+        # person's words come first.
+        while (_reserve and listed and _added > _reserve
+               and total + _added > full_budget):
+            listed = listed[1:]
+            note = ContextFit._pointer_note(listed)
+            _added = count_tokens_for_messages([note], model)
+        live = {pid: rec for pid, rec in elided.items()
+                if pid in sent or any(pid in lp for lp in listed)}
+        if not live:
+            _added = 0
+        elif _added * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
             # A budget this small cannot spare the explanation for the text it
             # needs: plain markers, as before pointers existed.
             live = {}
-        # A re-run reserved the size of the note the run before it built.  When
-        # it then drops one more tool result its own note names one more
-        # pointer and is bigger than that, so it runs again with the real
-        # size reserved (live 2026-12-10 13:13:57 IST: 174 reserved, the note
-        # cost 191, the body went out one token over).  The reserve only
-        # grows, and the note names a fixed number of results at most, so
-        # the re-runs end.
-        if live and _added > _reserve:
+        if live and not _reserve:
             if total + _added > full_budget:
                 return ContextFit.trim_to_budget(_entry_body, _reserve=_added,
                                                  _margin=_margin, _asked=True,
