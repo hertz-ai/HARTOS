@@ -1337,8 +1337,10 @@ def resend_unsettled_agents(prompts_dir, user_id):
     from core.prompt_files import agent_account, local_agent_prompts
     from core.recipe_sync import settled_since_last_push
     user_id = str(user_id or '')
+    agents = local_agent_prompts(prompts_dir)
+    faces_from_central_copies(agents, user_id)
     sent = []
-    for prompt_id, record in local_agent_prompts(prompts_dir):
+    for prompt_id, record in agents:
         if agent_account(record) != user_id:
             continue
         flows = record.get('flows') or []
@@ -1361,6 +1363,85 @@ def resend_unsettled_agents(prompts_dir, user_id):
                     "that were not on central's list; %d stored",
                     len(sent), user_id, sum(1 for _p, ok in sent if ok))
     return sent
+
+
+#: How long faces_from_central_copies waits for the face writer to be loaded
+#: (the entry module still importing at boot), and how often it looks.
+WRITER_WAIT_S = 300.0
+WRITER_POLL_S = 10.0
+
+
+def faces_from_central_copies(agents, user_id):
+    """Give each of account ``user_id``'s agents that has no face the face its
+    central copy here has, and return the ids given one.  ``agents`` is
+    local_agent_prompts' ``[(prompt_id, record)]``; a record given a face is
+    updated in it too.
+
+    The central copy is the row sync recorded for the agent
+    (core.recipe_sync.recorded_central_ids), pulled back beside the original.
+    The list shows the original only (one_card_per_agent, #346).  On 6 Dec
+    the faces were put on ten such copies (344, 347-355), and the list showed
+    their originals with the stock face (#219; owner 10 Dec: "sync not syncing
+    avatar and idle video?").
+
+    This covers only the case with no conflict: the copy has a face, the
+    original has none, and both are the account's.  A face the original
+    already has is never replaced here.  Which face wins when both have one
+    waits for the owner's answer: it needs a face change time, the person who
+    set it and an enforced flag, which no record holds yet.  The face is
+    written by the one writer of a face onto an agent's record already here
+    (hart_intelligence_entry._restamp_agent_face), reached through
+    core.safe_hartos_attr.  The pass runs once per account per process
+    (SyncEngine._resend_agents_of_signed_in_account), on its own thread, and
+    may start before the entry module has finished loading: it waits for the
+    writer up to WRITER_WAIT_S, and with none by then nothing is written until
+    the next start of this process (review of #219, finding 1)."""
+    from core.prompt_files import agent_account
+    from core.recipe_sync import recorded_central_ids
+    from core.teacher_avatar import avatar_id_from
+    user_id = str(user_id or '')
+    pairs = recorded_central_ids()
+    if not pairs:
+        return []
+    by_id = {str(pid): record for pid, record in agents}
+    given = []
+    restamp = None
+    for own, central in pairs.items():
+        original, copy = by_id.get(own), by_id.get(central)
+        if (original is None or copy is None or own == central
+                or agent_account(original) != user_id
+                or agent_account(copy) != user_id
+                or avatar_id_from(original.get('teacher_avatar_id')) is not None):
+            continue
+        face = avatar_id_from(copy.get('teacher_avatar_id'))
+        if face is None:
+            continue
+        if restamp is None:
+            from core.safe_hartos_attr import safe_hartos_attr
+            waited = 0.0
+            restamp = safe_hartos_attr('_restamp_agent_face')
+            while restamp is None and waited < WRITER_WAIT_S:
+                time.sleep(WRITER_POLL_S)
+                waited += WRITER_POLL_S
+                restamp = safe_hartos_attr('_restamp_agent_face')
+            if restamp is None:
+                logger.warning("agent faces: the face writer was not loaded "
+                               "after %.0f s; no face given from a central "
+                               "copy until the next start", waited)
+                return given
+        try:
+            if restamp(own, face):
+                original['teacher_avatar_id'] = face
+                given.append(own)
+        except Exception as e:
+            logger.warning("agent faces: agent %s was not given face %s from "
+                           "its central copy %s: %s", own, face, central,
+                           type(e).__name__)
+    if given:
+        logger.info("agent faces: %d agent(s) of account %s given the face "
+                    "their central copy has: %s", len(given), user_id,
+                    ', '.join(given))
+    return given
 
 
 def adopt_agent(prompts_dir, prompt_id):
