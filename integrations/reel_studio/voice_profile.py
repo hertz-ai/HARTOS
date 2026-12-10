@@ -430,9 +430,9 @@ def _write(key: str, fields: Mapping[str, Any]) -> None:
            'fields': dict(fields)}
     try:
         encrypt_json_file(tmp, doc)
-        # encrypt_json_file closes without an fsync: put the new profile on
-        # disk before it replaces the old one, as core.file_cache's
-        # atomic_json_write does for plain JSON.
+        # encrypt_json_file now writes through core.file_cache's
+        # atomic_bytes_write, which has already put these bytes on disk; this
+        # fsync and the replace below repeat that and are kept as they were.
         with open(tmp, 'rb+') as f:
             os.fsync(f.fileno())
         os.replace(tmp, path)

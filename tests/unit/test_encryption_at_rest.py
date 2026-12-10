@@ -232,6 +232,110 @@ class TestResonanceProfileEncryption:
         result = load_resonance_profile('ghost_user', base_dir=str(tmp_path))
         assert result is None
 
+    def test_a_save_that_fails_mid_write_keeps_the_previous_profile(
+            self, encrypted_env, tmp_path, monkeypatch):
+        """A full disk during a save: the open succeeds and the write fails.
+        The profile saved before stays on disk, byte for byte, and loads."""
+        import builtins
+        import io
+        from core.resonance_profile import (
+            UserResonanceProfile, save_resonance_profile,
+            load_resonance_profile,
+        )
+        # The vault's full-disk fake: a file whose every write fails.
+        from tests.unit.test_a_failed_vault_write_leaves_secrets_enc_whole import (
+            _NoSpace)
+        profile = UserResonanceProfile(user_id='full_disk_user')
+        profile.set_tuning('warmth_score', 0.9)
+        save_resonance_profile(profile, base_dir=str(tmp_path))
+        path = tmp_path / 'full_disk_user_resonance.json'
+        before = path.read_bytes()
+        assert before
+
+        real_open = io.open
+
+        def full_disk_open(file, mode='r', *args, **kwargs):
+            f = real_open(file, mode, *args, **kwargs)
+            return _NoSpace(f) if 'w' in mode and 'b' in mode else f
+
+        profile.set_tuning('warmth_score', 0.1)
+        with monkeypatch.context() as m:
+            # open() and os.fdopen() both end here, so the write fails
+            # whichever of them the save uses.
+            m.setattr(builtins, 'open', full_disk_open)
+            m.setattr(io, 'open', full_disk_open)
+            save_resonance_profile(profile, base_dir=str(tmp_path))
+
+        assert path.read_bytes() == before
+        assert [p.name for p in tmp_path.iterdir()] == [path.name]
+        loaded = load_resonance_profile('full_disk_user',
+                                        base_dir=str(tmp_path))
+        assert loaded is not None
+        assert loaded.get_tuning('warmth_score') == 0.9
+
+    def test_an_empty_profile_file_is_set_aside_once(
+            self, encrypted_env, tmp_path, caplog):
+        """A save cut short left a 0 byte profile.  The first load moves it
+        aside with one ERROR; later loads find no file and log nothing.  The
+        person gets the defaults both times and nothing is deleted."""
+        import logging
+        from core.resonance_profile import (
+            DEFAULT_TUNING, get_or_create_profile, load_resonance_profile,
+        )
+        path = tmp_path / 'cut_short_user_resonance.json'
+        path.write_bytes(b'')
+
+        def errors():
+            return [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+        with caplog.at_level(logging.DEBUG):
+            assert load_resonance_profile(
+                'cut_short_user', base_dir=str(tmp_path)) is None
+        assert len(errors()) == 1
+        assert not path.exists()
+        aside = list(tmp_path.iterdir())
+        assert len(aside) == 1
+        assert aside[0].name.startswith('cut_short_user_resonance.corrupt.')
+        assert aside[0].name in errors()[0].getMessage()
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            assert load_resonance_profile(
+                'cut_short_user', base_dir=str(tmp_path)) is None
+            again = get_or_create_profile(
+                'cut_short_user', base_dir=str(tmp_path))
+        assert errors() == []
+        assert again.tuning == DEFAULT_TUNING
+        assert list(tmp_path.iterdir()) == aside
+
+    def test_a_profile_under_another_key_stays_where_it_is(
+            self, encrypted_env, tmp_path, monkeypatch):
+        """A healthy profile read while the data key is wrong does not
+        load, and it is not moved, renamed or changed: once the right key
+        is back it loads as it was saved."""
+        from core.resonance_profile import (
+            UserResonanceProfile, save_resonance_profile,
+            load_resonance_profile,
+        )
+        profile = UserResonanceProfile(user_id='key_outage_user')
+        profile.set_tuning('warmth_score', 0.9)
+        save_resonance_profile(profile, base_dir=str(tmp_path))
+        path = tmp_path / 'key_outage_user_resonance.json'
+        before = path.read_bytes()
+        assert before
+
+        monkeypatch.setenv('HEVOLVE_DATA_KEY', Fernet.generate_key().decode())
+        assert load_resonance_profile(
+            'key_outage_user', base_dir=str(tmp_path)) is None
+        assert [p.name for p in tmp_path.iterdir()] == [path.name]
+        assert path.read_bytes() == before
+
+        monkeypatch.setenv('HEVOLVE_DATA_KEY', encrypted_env)
+        loaded = load_resonance_profile(
+            'key_outage_user', base_dir=str(tmp_path))
+        assert loaded is not None
+        assert loaded.get_tuning('warmth_score') == 0.9
+
 
 # ═══════════════════════════════════════════════════════════════
 # Instruction Queue Encryption Tests
