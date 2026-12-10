@@ -234,16 +234,29 @@ class PhoneticLoader(ModelLoader):
     def load(self, entry, run_mode: str = 'cpu') -> bool:
         """Start the worker on the device the orchestrator decided, then set
         the row's idle timeout (the session window), so its timer runs from
-        the start."""
+        the start.
+
+        The start is the worker's own request path (ToolWorker.call, with an
+        empty clip), never its private start: a start that fails is then
+        answered with what the child died of, and one the worker reads as
+        passing by itself is held back by the worker and not started again
+        at once.  Live, build #39, 2026-12-10 13:12 IST: the child died
+        while it loaded on the CPU (exit 3221225477, nothing on stderr) and
+        no such answer was made, because the start was called directly
+        here.  That death is not one the worker holds back today; what this
+        gives it is the cause in the log line."""
         if not self.is_downloaded(entry) and not self.download(entry):
             return False
         _tool.run_mode = run_mode
-        try:
-            _tool._get_or_start()
-        except Exception:
-            logger.warning('phonetic: the model did not start', exc_info=True)
+        started = _tool.call({'op': 'phones', 'pcm16': ''})
+        if started.get('error'):
+            # Any error: a start that failed, or a child that started and
+            # died on this first call (answered without start_failed).  The
+            # words are the worker's own cause, nothing read into it.
+            logger.warning("phonetic: the worker's start failed: %s",
+                           started.get('cause') or started.get('error'))
             return False
-        if run_mode == 'gpu' and _tool.call({'op': 'phones', 'pcm16': ''}).get('device') != 'cuda':
+        if run_mode == 'gpu' and started.get('device') != 'cuda':
             # The GPU was picked by free memory, but this torch has no CUDA
             # (the installed python-embed is a CPU build): the worker runs on
             # the CPU, so its booking is given back and a restart books none.
@@ -365,7 +378,13 @@ def phones(person, samples) -> str:
         get_model_lifecycle_manager().notify_access(PHONETIC_MODEL_ID)
     except Exception:
         logger.debug('phonetic: the use was not stamped', exc_info=True)
-    return str(got.get('phones') or '').strip()
+    heard = str(got.get('phones') or '').strip()
+    if heard:
+        # Counts only, so a live run can be read from the log: who, how many
+        # sounds, how long.  Never the sounds: they are what the person said.
+        logger.info('phonetic: phones for %s: %d sounds in %.0f ms',
+                    person, len(heard.split()), float(got.get('latency_ms') or 0.0))
+    return heard
 
 
 def needs_phones(stored_tags, goal_text) -> bool:

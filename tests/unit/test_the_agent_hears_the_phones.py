@@ -353,9 +353,11 @@ class TestModelSetupOnNeed:
             run_mode = None
             alive = False
 
-            def _get_or_start(self):
+            def call(self, request):
+                # The worker's own request path starts it (ToolWorker.call).
                 seen.append(('start', self.run_mode))
                 self.alive = True
+                return {'phones': '', 'device': 'cpu'}
 
             def set_idle_timeout(self, seconds):
                 seen.append(('idle', seconds, self.alive))
@@ -394,10 +396,8 @@ class TestModelSetupOnNeed:
             def __init__(self, device):
                 self.device = device
 
-            def _get_or_start(self):
-                self.alive = True
-
             def call(self, request):
+                self.alive = True
                 return {'phones': '', 'device': self.device}
 
             def set_idle_timeout(self, seconds):
@@ -417,6 +417,123 @@ class TestModelSetupOnNeed:
         monkeypatch.setattr(pt, '_tool', on_gpu)
         assert pt.PhoneticLoader().load(SimpleNamespace(idle_timeout_s=1), 'gpu') is True
         assert released == [] and on_gpu.run_mode == 'gpu'
+
+    @staticmethod
+    def _worker_whose_start_dies(pt, monkeypatch, error, stderr_tail=''):
+        """The real ToolWorker under the phonetic tool's name, with only the
+        child's start faked: it raises ``error`` as a dead child does
+        (gpu_worker: WorkerCrash with the child's stderr on stderr_tail).
+        ``starts`` counts the starts, ``answers`` keeps what call() answered."""
+        from integrations.service_tools import gpu_worker as gw
+        tool = gw.ToolWorker(tool_name=pt.PHONETIC_MODEL_ID, tool_module='x',
+                             vram_budget=pt.PHONETIC_MODEL_ID, output_subdir='t', engine='t')
+        error.stderr_tail = stderr_tail
+        tool.starts, tool.answers = 0, []
+
+        def _start():
+            tool.starts += 1
+            raise error
+        tool._get_or_start = _start
+        tool._touch_idle = lambda: None
+        real_call = tool.call
+
+        def call(request):
+            tool.answers.append(real_call(request))
+            return tool.answers[-1]
+        tool.call = call
+        monkeypatch.setattr(pt, '_tool', tool)
+        return tool
+
+    def test_a_start_that_dies_is_answered_by_the_workers_own_request_path(
+            self, pinned, monkeypatch, caplog):
+        """Live, build #39, 2026-12-10 13:12 IST: the worker died while it
+        started on the CPU (exit 3221225477, nothing on stderr).  The loader
+        had started it with the worker's private _get_or_start, so the start
+        failure answer (cause, start_failed, died_of, the back-off) was never
+        made, and the log said only "the model did not start".  The start now
+        goes through ToolWorker.call, and the log line carries what it said."""
+        import logging
+        from integrations.service_tools import gpu_worker as gw
+        pt, files, folder = pinned
+        _write(folder, files)
+        died = f'{pt.PHONETIC_MODEL_ID}: died during startup (exit=3221225477)'
+        tool = self._worker_whose_start_dies(pt, monkeypatch, gw.WorkerCrash(died))
+        with caplog.at_level(logging.WARNING, logger=pt.logger.name):
+            assert pt.PhoneticLoader().load(SimpleNamespace(idle_timeout_s=1), 'cpu') is False
+        assert tool.starts == 1
+        assert len(tool.answers) == 1, 'the start did not go through the worker\'s call()'
+        answer = tool.answers[0]
+        assert answer['start_failed'] is True
+        assert 'exit=3221225477' in answer['cause']
+        said = [r.getMessage() for r in caplog.records if r.name == pt.logger.name]
+        assert len(said) == 1, said
+        assert "the worker's start failed" in said[0]
+        assert 'exit=3221225477' in said[0]
+
+    def test_a_worker_that_dies_on_its_first_call_is_a_failed_load(
+            self, pinned, monkeypatch, caplog):
+        """The child started and then died on the empty first call.  The
+        worker's call() answers that with an error and no start_failed (the
+        start itself worked), so reading start_failed alone called it a good
+        start: load() answered True for a dead worker, and on 'gpu' it also
+        gave the booking back as if torch had no CUDA (review rv_367f F3)."""
+        import logging
+        from integrations.service_tools import gpu_worker as gw
+        from integrations.service_tools.vram_manager import vram_manager
+        pt, files, folder = pinned
+        _write(folder, files)
+        released = []
+        monkeypatch.setattr(vram_manager, 'release', lambda name: released.append(name))
+        tool = gw.ToolWorker(tool_name=pt.PHONETIC_MODEL_ID, tool_module='x',
+                             vram_budget=pt.PHONETIC_MODEL_ID, output_subdir='t', engine='t')
+
+        class _DiesOnItsCall:
+            def call(self, request):
+                raise gw.WorkerCrash(f'{pt.PHONETIC_MODEL_ID}: died mid-request (exit=3221225477)')
+        tool._get_or_start = lambda: _DiesOnItsCall()
+        tool._touch_idle = lambda: None
+        monkeypatch.setattr(pt, '_tool', tool)
+        entry = SimpleNamespace(idle_timeout_s=1)
+        with caplog.at_level(logging.INFO, logger=pt.logger.name):
+            assert pt.PhoneticLoader().load(entry, 'cpu') is False
+            assert pt.PhoneticLoader().load(entry, 'gpu') is False
+        assert released == [], 'a dead worker was read as a torch without CUDA'
+        assert tool.run_mode == 'gpu'
+        said = [r.getMessage() for r in caplog.records if r.name == pt.logger.name]
+        assert len(said) == 2, said
+        for line in said:
+            assert 'exit=3221225477' in line and 'no CUDA' not in line
+
+    def test_a_start_that_may_pass_is_held_back_and_not_started_again_at_once(
+            self, pinned, monkeypatch, caplog):
+        """A start that died of the machine's memory is one that passes by
+        itself (gpu_worker._passing_start_failure): the worker holds it back,
+        and a second load inside the wait starts no child.  Before, each load
+        called _get_or_start, so each one spawned."""
+        import logging
+        from integrations.service_tools import gpu_worker as gw
+        pt, files, folder = pinned
+        _write(folder, files)
+        tool = self._worker_whose_start_dies(
+            pt, monkeypatch,
+            gw.WorkerCrash(f'{pt.PHONETIC_MODEL_ID}: died during startup (exit=1)'),
+            stderr_tail='Traceback (most recent call last):\n  File "x.py", line 1, in <module>\n'
+                        'MemoryError: the weights did not fit in memory\n')
+        entry = SimpleNamespace(idle_timeout_s=1)
+        with caplog.at_level(logging.WARNING, logger=pt.logger.name):
+            assert pt.PhoneticLoader().load(entry, 'cpu') is False
+            assert pt.PhoneticLoader().load(entry, 'cpu') is False
+        assert tool.starts == 1, 'a held-back start was started again at once'
+        first, second = tool.answers
+        assert first['start_failed'] is True and first['transient'] is True
+        assert first['died_of'] == 'memoryerror'
+        assert second['start_failed'] is True and second['held_back'] is True
+        said = [r.getMessage() for r in caplog.records if r.name == pt.logger.name]
+        assert len(said) == 2, said
+        for line in said:
+            # The line says the start failed and the worker's own cause.
+            assert "the worker's start failed" in line
+            assert 'MemoryError' in line
 
 
 class TestTheAgentIsToldWhatThePhonesAre:
@@ -590,6 +707,41 @@ class TestThePhoneticModelRunsWhereItKeepsUp:
                       'cuda_peak_gb': 1.66}
         assert pt.phones(PERSON, [0.1] * (2 * pt.SAMPLE_RATE)) == 'b ɔ l'
         assert speeds.mode_measurement(pt.PHONETIC_MODEL_ID, 'gpu') == (1.66, 8.0)
+
+    def test_phones_made_for_a_clip_are_logged_as_counts_only(self, speeds, model, caplog):
+        """A live run has to be provable from the log: one INFO line per clip
+        that got phones, with who, how many sounds and how long.  Never the
+        sounds themselves (they are what the person said)."""
+        import logging
+        from integrations.service_tools import phonetic_tool as pt
+        _wanted()
+        heard = 'ʈ ɔ ɭ ʃ'
+        model.said = {'phones': heard, 'device': 'cpu', 'latency_ms': 500.0}
+        with caplog.at_level(logging.INFO, logger=pt.logger.name):
+            assert pt.phones(PERSON, [0.1] * (2 * pt.SAMPLE_RATE)) == heard
+        records = [r for r in caplog.records
+                   if r.name == pt.logger.name and r.levelno == logging.INFO]
+        assert len(records) == 1, [r.getMessage() for r in records]
+        record = records[0]
+        text = record.getMessage()
+        assert PERSON in text and '4 sounds' in text and '500 ms' in text
+        # Counts only: the person's id, then numbers.  No sound, no text.
+        assert record.args[0] == PERSON
+        assert all(isinstance(a, (int, float)) and not isinstance(a, bool)
+                   for a in record.args[1:]), record.args
+        for where in (text, record.msg, repr(record.args)):
+            assert heard not in where
+            assert not [sound for sound in heard.split() if sound in where]
+
+    def test_a_clip_that_got_no_phones_logs_no_count(self, speeds, model, caplog):
+        import logging
+        from integrations.service_tools import phonetic_tool as pt
+        _wanted()
+        model.said = {'error': 'worker died', 'latency_ms': 500.0}
+        with caplog.at_level(logging.INFO, logger=pt.logger.name):
+            assert pt.phones(PERSON, [0.1] * pt.SAMPLE_RATE) == ''
+        assert not [r for r in caplog.records
+                    if r.name == pt.logger.name and r.levelno == logging.INFO]
 
     def test_a_clip_not_heard_records_nothing(self, speeds, model):
         from integrations.service_tools import phonetic_tool as pt
