@@ -35,7 +35,7 @@ How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
   * It is a normal sidecar session: POST /session with the idle sound and the portrait, then this module
     reads GET /live.mp4?sid (a viewer is what starts generation) and discards the bytes.  The sidecar's
     save_stream keeps every COMPLETE stream as <sid>.mp4, so when the read ends the file is there; it
-    is renamed (same folder, no copy) to idle_<avatar>_<portrait mtime_ns>_<IDLE_SOUND>.mp4, and that
+    is renamed (same folder, no copy) to idle_<avatar>_<portrait mtime_ns>_<IDLE_SOUND>_<IDLE_RENDER>.mp4, and that
     avatar's older clips are removed.  The sound is in the name, so a clip made over another sound (every
     clip made over silence before 12-02) is made again, and served until the new one is kept.
   * cancel_idle() stops a clip being made, so a live reply never waits behind it -- also one whose
@@ -72,6 +72,13 @@ IDLE_SOUND = 'breath'
 #: The loudest the idle sound gets (a sigh), in dBFS: feeble, heard when listened for, never louder than
 #: a whisper.  A resting breath is about 8 dB under it.
 IDLE_PEAK_DBFS = -26.0
+#: #241 (owner 10 Dec: the breath was added "to avoid the drift for reanchoring with sound"): the
+#: engine remembers ~1.5 s of motion, so a 60 s clip drifted from its portrait (head turned, blur,
+#: an open mouth).  The render goes back to the portrait's pose at a breath pause about this often
+#: (stream_server reanchor_s -> lowvram.session.stream_blocks reanchor_every).
+REANCHOR_S = 6.0
+#: Named in the clip's file (clip_name) so a clip rendered before re-anchoring is made once more.
+IDLE_RENDER = 'anchored'
 #: While it is not quiet yet, a wanted clip is looked at again this often (a pause between turns is
 #: what a clip needs, so it is not waited out by minutes).
 IDLE_RETRY_S = 15.0
@@ -193,8 +200,9 @@ def _breathing(seconds: int, rate: int) -> bytes:
 
 
 def clip_name(avatar_id, portrait) -> str:
-    """The idle clip's file name for this portrait version and this idle sound."""
-    return f"{IDLE_PREFIX}{int(avatar_id)}_{os.stat(portrait).st_mtime_ns}_{IDLE_SOUND}.mp4"
+    """The idle clip's file name for this portrait version, this idle sound and this render."""
+    return (f"{IDLE_PREFIX}{int(avatar_id)}_{os.stat(portrait).st_mtime_ns}_{IDLE_SOUND}"
+            f"_{IDLE_RENDER}.mp4")
 
 
 def stored_clip(avatar_id) -> Optional[Path]:
@@ -409,9 +417,11 @@ def make_clip(avatar_id, port, warm_seconds: Optional[int] = None) -> Optional[P
         _job.update(posting=True, cancel=False, stopped=False)
     sid, r = None, None
     try:
-        r = pooled_post_once(f'http://127.0.0.1:{port}/session', timeout=POST_TIMEOUT_S, json={
-            'audio_url': _idle_sound(warm_seconds or IDLE_SECONDS).resolve().as_uri(),
-            'image_url': Path(face).resolve().as_uri()})
+        body = {'audio_url': _idle_sound(warm_seconds or IDLE_SECONDS).resolve().as_uri(),
+                'image_url': Path(face).resolve().as_uri()}
+        if not warm_seconds:  # a whole idle clip holds the portrait's pose (#241); a warm is 2 s
+            body['reanchor_s'] = REANCHOR_S
+        r = pooled_post_once(f'http://127.0.0.1:{port}/session', timeout=POST_TIMEOUT_S, json=body)
         sid = (r.json() or {}).get('sid') if r.status_code == 200 else None
     finally:
         with _lock:  # the sid is known in the same step, so cancel_idle never sees neither

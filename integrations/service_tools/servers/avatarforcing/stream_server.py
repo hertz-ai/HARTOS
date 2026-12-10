@@ -247,7 +247,14 @@ def _frames_of(audio):
     return int(np.ceil(len(audio) * FPS / SR))
 
 
-def new_session(ctx, audio_url, image_url, open_reply=False):
+def _reanchor_frames(seconds):
+    """An idle clip's re-anchor interval (#241) in frames, held to 2-60 s; None for a reply."""
+    if not seconds:
+        return None
+    return int(round(min(max(float(seconds), 2.0), 60.0) * FPS))
+
+
+def new_session(ctx, audio_url, image_url, open_reply=False, reanchor_s=None):
     """A spoken reply: its TTS audio (already in the avatar's voice) and the avatar's portrait.
 
     Answers at once (the audio decode is milliseconds); the portrait's face crop runs when the
@@ -256,7 +263,12 @@ def new_session(ctx, audio_url, image_url, open_reply=False):
     ``open_reply``: the reply is still being spoken, one sentence at a time; this is its first
     sentence, the next ones come through append_audio and the last closes it.  It is never
     answered from the memo (its first sentence alone may match a remembered short reply); its
-    memo key is named when it closes, over the whole reply."""
+    memo key is named when it closes, over the whole reply.
+
+    ``reanchor_s``: a whole render that must hold the portrait's pose (an idle clip, #241): its
+    face is re-anchored about this often (lowvram.session.stream_blocks reanchor_every).  That is
+    another picture of the same sound, so it has its own memo key (rv_241 F2)."""
+    reanchor = _reanchor_frames(reanchor_s)
     audio = load_audio(_local_path(audio_url))
     if audio is None or not len(audio):
         raise ValueError("no audio in the file")
@@ -264,16 +276,18 @@ def new_session(ctx, audio_url, image_url, open_reply=False):
     image = _local_path(image_url) if image_url else None
     sid = uuid.uuid4().hex[:12]
     if open_reply:
-        SESSIONS[sid] = {"sid": sid, "audio": audio, "image": image, "memo": None,
+        SESSIONS[sid] = {"sid": sid, "audio": audio, "image": image, "memo": None, "reanchor": None,
                          "T": _frames_of(audio), "buf": None, "open": True, "closed": False,
                          "cv": threading.Condition(), "heard_at": time.monotonic()}
         for old in list(SESSIONS)[:-KEEP_SESSIONS]:
             SESSIONS.pop(old, None)
         return SESSIONS[sid]
     key = _memo_key(image, audio)
+    if reanchor:
+        key += (reanchor,)
     buf = remembered_stream(key)  # heard before in this face: no generation
     SESSIONS[sid] = {"sid": sid, "audio": audio, "image": image, "memo": key,
-                     "T": _frames_of(audio), "buf": buf}
+                     "T": _frames_of(audio), "buf": buf, "reanchor": reanchor}
     if buf is not None:  # its face is complete already: kept under this sid too, like a made one,
         # off the request thread so a replay still answers at once (review rv_face2)
         threading.Thread(target=keep_replay, args=(sid, key, list(buf.chunks)), daemon=True,
@@ -385,7 +399,11 @@ def generate(ctx, buf, session, t_req, sess=None):
         # A reply still being spoken: its next sentences are waited for, in this one generation.
         grown = ({"grow": lambda need: wait_for_audio(sess, buf, need)}
                  if sess is not None and sess.get("open") else {})
-        _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, **grown)
+        # An idle clip holds the portrait's pose (#241); a reply's face ends on it (#129).
+        how = ({} if sess is None else {"reanchor_every": sess["reanchor"]} if sess.get("reanchor")
+               else {"settle": True})
+        _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, **grown,
+                         **how)
         if sess is not None:
             T = sess["T"]  # an open reply's whole length, once closed
         if (sess is not None and buf.complete and not buf.cancel.is_set()
@@ -405,7 +423,8 @@ def generate(ctx, buf, session, t_req, sess=None):
         GPU_RUN.release()
 
 
-def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, grow=None):
+def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, grow=None,
+                     reanchor_every=None, settle=False):
     """Encode on a thread of its own while the GPU makes the next block; stop when the viewers
     leave or the encoder dies.  ``grow``: the reply is still being spoken (wait_for_audio); its
     audio grows as its sentences come, and the encoder muxes each block's speech from it."""
@@ -472,7 +491,8 @@ def _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T,
     enc.start()
     STATE["frames_sent"] = 0
     blocks = stream_blocks(ctx["eng"], audio, user_audio, user_frame, T, pace=ctx["pace"] and demo,
-                           audio_window=50, guard=True, seed=ctx["seed"], grow=grow)
+                           audio_window=50, guard=True, seed=ctx["seed"], grow=grow,
+                           reanchor_every=reanchor_every, settle=settle)
     try:
         for blk in blocks:
             frames = blk.pop("frames")
@@ -636,7 +656,7 @@ def make_handler(ctx):
                         return self._json({"error": "no open reply with that sid"}, 404)
                     return self._json(out)
                 sess = new_session(ctx, req.get("audio_url"), req.get("image_url"),
-                                   open_reply=bool(req.get("open")))
+                                   open_reply=bool(req.get("open")), reanchor_s=req.get("reanchor_s"))
                 return self._json({"sid": sess["sid"], "stream": f"/live.mp4?sid={sess['sid']}",
                                    "frames": sess["T"], "fps": FPS})
             except Exception as e:

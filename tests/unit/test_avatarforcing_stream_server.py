@@ -108,6 +108,16 @@ def test_other_words_never_match(ss, reply, face, monkeypatch):
     assert _session(ss, reply, face)['buf'] is None
 
 
+def test_a_re_anchored_idle_render_never_replays_a_plain_one(ss, reply, face):
+    """#241 (rv_241 F2): an idle clip (~13 MB) is remembered like a reply.  A sidecar still up from
+    before re-anchoring would otherwise hand the drifted render back for the same sound and face."""
+    ss.remember_stream(_session(ss, reply, face)['memo'], [b'moov'])
+    anchored = ss.new_session({}, reply.as_uri(), face.as_uri(), reanchor_s=6.0)
+    assert anchored['buf'] is None and anchored['reanchor'] == 150  # 6 s at 25 fps
+    assert _session(ss, reply, face)['buf'] is not None  # a plain request still replays
+    assert _session(ss, reply, face)['reanchor'] is None
+
+
 def test_the_memory_is_bounded(ss, monkeypatch):
     monkeypatch.setattr(ss, 'STREAM_MEMO_BYTES', 400)
     for i in range(5):
@@ -123,7 +133,7 @@ class TestOnlyACompleteStreamIsRemembered:
         sess = _session(ss, reply, face)
         buf = ss.LiveBuffer()
 
-        def blocks(ctx, b, session, t_req, audio, user_audio, user_frame, T, demo):
+        def blocks(ctx, b, session, t_req, audio, user_audio, user_frame, T, demo, **how):  # how: #241/#129
             b.write(b'moov')
             b.write(b'frag')
             b.complete = complete
@@ -147,6 +157,23 @@ class TestOnlyACompleteStreamIsRemembered:
         assert ss.STREAM_MEMO == {}
 
 
+@pytest.mark.parametrize('reanchor_s, given', [(6.0, {'reanchor_every': 150}), (None, {'settle': True}),
+                                                ('demo', {})],
+                         ids=['an idle clip re-anchors (#241)', 'a reply ends on the portrait (#129)',
+                              'the /view demo is as it was'])
+def test_the_render_is_told_how_to_hold_and_end_the_face(ss, monkeypatch, reply, face, reanchor_s,
+                                                          given):
+    ctx = {'eng': MagicMock(), 'cur_ref': 'ref', 'ref': 'ref', 'avatar_audio': AUDIO,
+           'user_audio': AUDIO, 'user_frame': None, 'T': 25}
+    sess = (None if reanchor_s == 'demo'
+            else ss.new_session({}, reply.as_uri(), face.as_uri(), reanchor_s=reanchor_s))
+    seen = []
+    monkeypatch.setattr(ss, '_generate_blocks', lambda *a, **kw: seen.append(kw))
+    monkeypatch.setattr(ss, 'face_reference', lambda ctx, path: 'ref')
+    ss.generate(ctx, ss.LiveBuffer(), 1, 0.0, sess)
+    assert seen == [given]
+
+
 # ── over HTTP: a replay generates nothing; a stop waits for the last viewer ───
 
 @pytest.fixture
@@ -166,6 +193,16 @@ def _request(port, method, path, body=None):
     data = r.read()
     c.close()
     return r.status, data
+
+
+@pytest.mark.parametrize('extra, frames', [({'reanchor_s': 6}, 150), ({'reanchor_s': 0.5}, 50),
+                                           ({}, None)],
+                         ids=['idle clip', 'held to at least 2 s', 'a reply'])
+def test_a_session_request_carries_its_re_anchor_interval(ss, server, reply, face, extra, frames):
+    status, data = _request(server, 'POST', '/session',
+                            body={'audio_url': reply.as_uri(), 'image_url': face.as_uri(), **extra})
+    assert status == 200
+    assert ss.SESSIONS[json.loads(data)['sid']]['reanchor'] == frames
 
 
 def test_a_replayed_stream_is_served_without_generating(ss, server, reply, face, monkeypatch):
@@ -309,7 +346,7 @@ def test_an_open_reply_is_generated_once_and_remembered_whole(ss, monkeypatch, r
     buf = ss.LiveBuffer()
     seen = {}
 
-    def blocks(ctx, b, session, t_req, audio, user_audio, user_frame, T, demo, grow=None):
+    def blocks(ctx, b, session, t_req, audio, user_audio, user_frame, T, demo, grow=None, **how):
         seen['grow'] = grow
         ss.append_audio(sess['sid'], reply.as_uri(), final=True)
         assert grow(50)[1] == 50

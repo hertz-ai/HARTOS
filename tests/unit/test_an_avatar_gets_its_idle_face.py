@@ -83,9 +83,12 @@ def test_a_clip_is_made_kept_under_its_portrait_version_and_replaces_the_old_one
     old.write_bytes(b'old')
     posted = _sidecar(monkeypatch, out)
     got = idle.make_clip(7, 4321)
-    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}_breath.mp4' and got.read_bytes() == b'idle-face'
+    # #241: re-anchored at the breath pauses; the name tells it from a drifting render, so every
+    # agent's clip is made once more
+    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}_breath_anchored.mp4' and got.read_bytes() == b'idle-face'
     assert not old.exists() and not (out / 'abcdef012345.mp4').exists()
     assert posted[0]['audio_url'].endswith('idle_breath_60s.wav')
+    assert posted[0]['reanchor_s'] == idle.REANCHOR_S == 6.0
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
     assert idle.stored_clip(7) == got
 
@@ -214,6 +217,7 @@ def test_a_warm_session_runs_for_a_kept_clips_avatar_and_keeps_nothing(out, port
     assert idle.warm_session(7, 4321) is True
     assert posted[0]['audio_url'].endswith(f'idle_breath_{idle.WARM_SECONDS}s.wav')
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
+    assert 'reanchor_s' not in posted[0]  # a 2 s warm-up has nothing to drift (#241)
     assert not (out / 'abcdef012345.mp4').exists() and clip.read_bytes() == b'kept'
     assert list(out.glob('*.owner')) == [] and af._backoff == backoff
     assert idle._job['sid'] is None and idle._job['posting'] is False
