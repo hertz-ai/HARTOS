@@ -2854,10 +2854,13 @@ def create_agents(user_id: str,task,prompt_id, autonomous: bool = False) -> Tupl
                     f'[OWN-WORK] action {current_action_id}: every tool it '
                     f'names has returned its work -> StatusVerifier')
                 return verify
-            # A step whose named tool is the send: its question came back,
-            # and the verifier holds the step for the person's answer.  Back
-            # to the Assistant, it praised an attempt the child never made
-            # and sent the next word (live 2026-11-30, agent 361 action 1).
+            # A step that names a tool and asked its person: the question
+            # came back, and the verifier holds the step for the answer,
+            # whatever tools its words name.  A send-only step's delivered
+            # send goes the same way.  Back to the Assistant, it praised an
+            # attempt the child never made and sent the next word (live
+            # 2026-11-30, agent 361 action 1), or asked the same thing
+            # again 9 s later (live 2026-12-10, agent 95530004763 action 5).
             if send_result_is_action_work(user_prompt, current_action_id,
                                           at_its_result=True):
                 current_app.logger.info(

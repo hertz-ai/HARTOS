@@ -4631,17 +4631,24 @@ def tool_result_is_action_work(user_prompt: str, action_id: int,
 
 def send_result_is_action_work(user_prompt: str, action_id: int,
                                at_its_result: bool = False) -> bool:
-    """Whether a step that names no tool, or names only the send, has had its
-    send to its person come back, so CREATE's speaker selector hands it to
-    the StatusVerifier as it hands a tool step's own work
-    (tool_result_is_action_work): the question the step put to its person
-    (step_open_question; the step then waits for its answer,
-    _verdict_the_question_holds) or
-    the send that put its output in front of the person
-    (user_output_receipt).  A step that names another tool goes on to that
-    tool's work, whose result is judged as before; a send there is not its
-    work (send_is_ask counts an undeclared send as a question, so judging
-    it would hold the step before its tool ran).
+    """Whether a step's send to its person has come back, so CREATE's
+    speaker selector hands it to the StatusVerifier as it hands a tool
+    step's own work (tool_result_is_action_work): the question the step put
+    to its person (step_open_question; the step then waits for its answer,
+    _verdict_the_question_holds), whatever tools its words name, or, for a
+    step that names no tool or only the send, the send that put its output
+    in front of the person (user_output_receipt).  A step that names another
+    tool and has no question open goes on to that tool's work, whose result
+    is judged as before; a send there that only tells is not its work.
+
+    Live 2026-12-10 15:19-15:25 IST, agent 95530004763, flow 0 action 5
+    ("send_message_to_roles: parent_agent: request name details if
+    missing"): the step asked with the send, and because its words name
+    another tool each question went back to the Assistant, which asked
+    again 9 s later and on a later turn praised an attempt nobody made.
+    The verdict side already held such a step (_verdict_the_question_holds);
+    both sides now read the one rule.  Once the person answers, the question
+    is closed and the step goes on to its tool (tools_owed_after_reply).
 
     Live 2026-11-28 08:56 IST, agent 13, turn msg_1795836371079_28klty, the
     one step "Respond to user": the greeting's send came back to the
@@ -4651,9 +4658,9 @@ def send_result_is_action_work(user_prompt: str, action_id: int,
     in 14 s.
 
     ``at_its_result``: asked when a tool result comes back, not when the
-    Assistant turns to the person.  Only a step whose named tool is the send
-    is judged then: its send is its own work, and a question in it waits for
-    the person.  A no-tool step is not (False): its "Let me check that" may
+    Assistant turns to the person.  A step that names a tool is judged then:
+    a question it asked waits for the person, and a send-only step's send is
+    its own work.  A no-tool step is not (False): its "Let me check that" may
     come before the search or page read it goes on to (review of e15546f92).
     Live 2026-11-30 06:24 IST, agent 361 "Tamil Speech Practice" action 1
     ("send_message_to_user: Display one simple Tamil word ... and ask the
@@ -4663,12 +4670,12 @@ def send_result_is_action_work(user_prompt: str, action_id: int,
     raises: it sits on the speaker-selection path."""
     try:
         named = _tools_this_action_names(user_prompt, action_id)[1]
-        if any(not tool_name_in(name, (SEND_TOOL,)) for name in named):
-            return False
         if at_its_result and not named:
             return False
         if step_open_question(user_prompt, action_id) is not None:
             return True
+        if any(not tool_name_in(name, (SEND_TOOL,)) for name in named):
+            return False
         return user_output_receipt(
             user_prompt, action_id,
             get_registered_groupchat(user_prompt)) is not None
