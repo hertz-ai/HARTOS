@@ -25,6 +25,7 @@ import os
 import re
 import threading
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 
 from .models import UserConsent, after_commit
@@ -430,6 +431,70 @@ def ask_msg_id(row_id) -> str:
     push (_drop_ask) spell it here, and _emit takes the row id back out of
     it for the phone's push."""
     return f'consent.request:{row_id}'
+
+
+# The ask each open row last sent (request_consent), by row id, so a Later
+# can send it again when it ends (put_off_ask).  Bounded, oldest forgotten;
+# in memory: after a restart the agent's next ask sends it again.
+_SENT_ASKS: 'OrderedDict[str, dict]' = OrderedDict()
+_SENT_ASKS_MAX = 512
+_SENT_ASKS_LOCK = threading.Lock()
+
+
+def _send_ask(ask: dict, row_id) -> None:
+    """Send ask ``ask`` of row ``row_id`` to every surface (_emit, under the
+    row's one msg_id), and keep it to send again after a Later.  Not while
+    the person has it put off (put_off_ask): an agent's gate asks again
+    every few seconds, and the card would come back the moment Later took
+    it down."""
+    row_id = str(row_id)
+    with _SENT_ASKS_LOCK:
+        _SENT_ASKS[row_id] = dict(ask)
+        _SENT_ASKS.move_to_end(row_id)
+        while len(_SENT_ASKS) > _SENT_ASKS_MAX:
+            _SENT_ASKS.popitem(last=False)
+    from integrations.agent_engine.person_ask import put_off_until
+    if put_off_until(row_id):
+        return
+    _emit('consent.request', ask, msg_id=ask_msg_id(row_id))
+
+
+def _row_still_open(row_id) -> bool:
+    """Whether consent row ``row_id`` is an ask still waiting (open_ask),
+    read in a session of its own (a Later ends on a timer thread)."""
+    from .models import db_session
+    with db_session(commit=False) as db:
+        return db.query(UserConsent.id).filter(
+            UserConsent.id == str(row_id), open_ask()).first() is not None
+
+
+def _send_ask_again(row_id) -> None:
+    """The ask of row ``row_id`` goes out again as it last went, and may
+    ring the phone again (forget_push).  Nothing when this process never
+    sent it (a restart): the agent's next ask sends it."""
+    with _SENT_ASKS_LOCK:
+        ask = _SENT_ASKS.get(str(row_id))
+    if ask is None:
+        _logger.info("consent ask %s: its Later ended, but this process has not "
+                     "sent it; the agent's next ask sends it", row_id)
+        return
+    from integrations.social.realtime import forget_push
+    forget_push(ask_msg_id(row_id))
+    _emit('consent.request', ask, msg_id=ask_msg_id(row_id))
+
+
+def put_off_ask(user_id: str, row_id) -> int:
+    """The person puts consent ask ``row_id`` off, from any surface: the
+    card's Later / "Not now", the phone card's X.  The caller has read the
+    row as the person's own open ask (consent_api._open_ask).  It is put off
+    on every surface and comes back on every surface when the period ends
+    if it is still open (person_ask.put_off_everywhere, the one Later of
+    both kinds of ask); meanwhile _send_ask does not send it.  Returns when
+    the Later ends, epoch ms."""
+    from integrations.agent_engine.person_ask import put_off_everywhere
+    return put_off_everywhere(str(row_id), str(user_id),
+                              still_open=lambda: _row_still_open(row_id),
+                              send_again=lambda: _send_ask_again(row_id))
 
 
 def _emit(topic: str, data: dict, msg_id: str = None):
@@ -1130,7 +1195,7 @@ class ConsentService:
                                           and _still_open(db, existing)):
                     return existing
                 _resent(db, existing)
-                _emit('consent.request', ask, msg_id=ask_msg_id(existing.id))
+                _send_ask(ask, existing.id)
                 return existing
         if existing:
             # Idempotent RE-ASK: the old code returned silently here, so the
@@ -1163,8 +1228,7 @@ class ConsentService:
                 # (a value the site refused since) no longer does, so the
                 # card can be answered again (open_ask).
                 _resent(db, existing)
-                _emit('consent.request', ask,
-                      msg_id=ask_msg_id(existing.id))
+                _send_ask(ask, existing.id)
             return existing
 
         consent = UserConsent(
@@ -1183,7 +1247,7 @@ class ConsentService:
         # / announce_revocation all _emit, and _emit's own comment always
         # listed consent.request as a topic.  Stable msg_id (row id) so this
         # first ask and every re-ask above collapse to ONE card client-side.
-        _emit('consent.request', ask, msg_id=ask_msg_id(consent.id))
+        _send_ask(ask, consent.id)
         return consent
 
     @staticmethod

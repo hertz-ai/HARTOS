@@ -34,8 +34,14 @@ the ones that exist, in this order:
     read), and the asking agent reads ``dismissed`` (owner, 2026-11-03:
     "dismissing a request dismisses and answering in one client device clears
     everything").
+  * A Later, from whichever surface, goes through later_ask(): the same
+    door and rules.  The ask stays open, is put off on every surface for
+    LATER_S (put_off_everywhere: LATER_TYPE live and as a data-only push),
+    and goes out again on every surface when that ends if it is still open
+    (owner, 2026-12-10: "Later means at all places").  Consent asks are put
+    off the same way (consent_service.put_off_ask).
 
-The one door that calls answer_ask() and dismiss_ask() is
+The one door that calls answer_ask(), dismiss_ask() and later_ask() is
 /api/agent/approval with an ``ask_id`` (hart_intelligence_entry, and the
 shell's own route; ``"dismiss": true`` dismisses), always with the caller's
 verified Bearer identity (answer_from_request).  No reply topic
@@ -910,9 +916,164 @@ def drop_everywhere(ask_id: str, user_id: str, outcome: Optional[str] = None) ->
         logger.warning("person ask %s: the drop fan-out failed, so other "
                        "surfaces keep the card", ask_id, exc_info=True)
     _withdraw_card(ask_id)
+    with _lock:
+        _later.pop(str(ask_id), None)
     if outcome:
         from integrations.social.chat_messages import record_question_outcome
         record_question_outcome(user_id, ask_id, outcome)
+
+
+#: The event every surface puts an ask's card off on, and the data-only push
+#: that takes its banner down on a phone (Firebase keeps it for a phone that
+#: is offline, as it keeps ANSWERED_TYPE).  Owner, 2026-12-10: "Later means
+#: at all places".
+LATER_TYPE = 'ask.later'
+#: How long a Later puts an ask off on every surface: the period each surface
+#: used for its own Later before it was the node's (Nunba AgentOverlay
+#: ASK_LATER_MS, Android PersonAskSurface.LATER_MS).
+LATER_S = 5 * 60
+
+# Ask id (an agent's question, or a consent row: consent_service.put_off_ask)
+# -> (when its Later ends in epoch ms, which Later it is).  Under _lock.  Kept
+# in memory: after a restart nothing is put off and an open ask shows again,
+# which is the safe side of a lost Later.
+_later: Dict[str, Tuple[int, int]] = {}
+_later_seq = [0]
+
+
+def _after(seconds, fn) -> None:
+    """Run ``fn`` once, ``seconds`` from now, off the caller's thread."""
+    timer = threading.Timer(seconds, fn)
+    timer.daemon = True
+    timer.name = 'ask-later'
+    timer.start()
+
+
+def put_off_until(ask_id) -> Optional[int]:
+    """When the Later on ask ``ask_id`` ends (epoch ms), or None when it is
+    not put off: never put off, answered or dropped since, or its period
+    over."""
+    ask_id = str(ask_id or '')
+    with _lock:
+        held = _later.get(ask_id)
+        if held is None:
+            return None
+        if held[0] <= int(time.time() * 1000):
+            _later.pop(ask_id, None)
+            return None
+        return held[0]
+
+
+def put_off_everywhere(ask_id, user_id, still_open, send_again,
+                       later_s: float = LATER_S) -> int:
+    """Put ask ``ask_id`` off on every surface of ``user_id`` for ``later_s``
+    seconds, and return when that ends (epoch ms).
+
+    Every surface hears LATER_TYPE with ``until`` on the person's topic and
+    SSE, and the phone as a data-only push (request_id, as the drop's), so a
+    card and a banner go down wherever they are, and a phone that is offline
+    gets it when it is back.  When the period ends, the ask goes out again on
+    every surface (``send_again``) if ``still_open()`` says it is still
+    waiting; an ask answered, dismissed or dropped meanwhile does not come
+    back, and a Later pressed again ends only at its own time.  The caller
+    has checked whose ask it is.  Never raises for a fan-out that failed:
+    the Later is recorded either way and the ask comes back on time."""
+    ask_id = str(ask_id)
+    until = int((time.time() + later_s) * 1000)
+    with _lock:
+        _later_seq[0] += 1
+        mark = (until, _later_seq[0])
+        _later[ask_id] = mark
+    try:
+        from integrations.social.fleet_command import self_node_keys
+        from integrations.social.realtime import on_notification
+        node = self_node_keys()
+        on_notification(str(user_id), {'type': LATER_TYPE, 'ask_id': ask_id,
+                                       'until': until,
+                                       'msg_id': f'{ask_id}.later.{mark[1]}', **node},
+                        push={'data': {'type': LATER_TYPE, 'request_id': ask_id,
+                                       'ask_id': ask_id, 'until': str(until), **node}})
+    except Exception:
+        logger.warning("ask %s: the Later did not reach every surface; it is "
+                       "still put off here and comes back on time", ask_id,
+                       exc_info=True)
+    _after(later_s, lambda: _later_over(ask_id, mark, still_open, send_again))
+    logger.info("ask %s of user %s put off on every surface for %d s",
+                ask_id, user_id, int(later_s))
+    return until
+
+
+def _later_over(ask_id: str, mark, still_open, send_again) -> None:
+    """The Later ``mark`` on ``ask_id`` ended: the ask goes out again if it
+    is still open and this is still its Later.  Never raises."""
+    with _lock:
+        if _later.get(ask_id) != mark:
+            return
+        _later.pop(ask_id, None)
+    try:
+        if still_open():
+            send_again()
+            logger.info("ask %s: its Later ended; sent again on every surface", ask_id)
+    except Exception:
+        logger.warning("ask %s: its Later ended but it could not be sent again",
+                       ask_id, exc_info=True)
+
+
+def _send_again(a: '_Ask') -> None:
+    """Open ask ``a`` goes out again as it first went (ask()): its card to
+    every live surface under the same msg_id, and its row's note with its
+    push, which rings the phone again (forget_push lets the one push per
+    msg_id go a second time)."""
+    from integrations.agent_engine import liquid_ui_service as lui
+    from integrations.social.realtime import forget_push, on_notification
+    card = json.loads(json.dumps(a.card, default=str))
+    try:
+        lui.push_agent_ui(a.agent_id, card, user_id=a.user_id)
+    except Exception:
+        logger.warning("person ask %s: the card was not pushed again", a.ask_id,
+                       exc_info=True)
+    note = {'id': a.ask_id, 'type': ASK_TYPE, 'user_id': a.user_id}
+    try:
+        from integrations.social.models import Notification, db_session
+        with db_session(commit=False) as db:
+            row = db.query(Notification).filter_by(id=a.ask_id).first()
+            if row is not None:
+                note = row.to_dict()
+    except Exception:
+        logger.warning("person ask %s: its row could not be read to send it again",
+                       a.ask_id, exc_info=True)
+    forget_push(a.ask_id)
+    on_notification(a.user_id, {**note, 'msg_id': a.ask_id},
+                    push=ask_push(a.ask_id, a.user_id, a.ctype,
+                                  card.get('title') or '', card.get('description') or '',
+                                  prompt_id=a.prompt_id, asked_in=a.asked_in))
+
+
+def later_ask(ask_id, user_id) -> Tuple[dict, int]:
+    """The person puts ask ``ask_id`` off, from any surface: Later on its
+    card, or its banner's Later.  The same door and rules as dismiss_ask:
+    ``user_id`` is the caller's VERIFIED identity and only the person asked
+    may put it off, only while it is open.  It stays open (the agent still
+    waits on it) and is put off on every surface (put_off_everywhere).
+    Returns 200 with ``later_until`` (epoch ms); 403 'not_yours'; 404
+    'not_found'; 409 'already_answered' or 'dismissed'; 410 'expired' (the
+    card is dropped everywhere)."""
+    ask_id = str(ask_id or '')
+    with _lock:
+        a = _asks.get(ask_id)
+    if a is None:
+        return _expired_or_unknown(ask_id, user_id)
+    if not user_id or str(user_id) != a.user_id:
+        logger.warning("person ask %s: a Later from %r refused, the ask is for "
+                       "user %s", ask_id, user_id, a.user_id)
+        return {'status': 'error', 'reason': 'not_yours'}, 403
+    with _lock:
+        if a.answered_at is not None:
+            return _already_closed(a)
+    until = put_off_everywhere(ask_id, a.user_id,
+                               still_open=lambda: a.answered_at is None,
+                               send_again=lambda: _send_again(a))
+    return {'status': 'ok', 'ask_id': ask_id, 'later_until': until}, 200
 
 
 def _close(ask_id: str, user_id: str, outcome: Optional[str] = None) -> None:
@@ -1093,6 +1254,8 @@ def answer_from_request(req, data) -> Tuple[dict, int]:
     answerer = _caller(req)
     if (data or {}).get('dismiss') is True:
         return dismiss_ask((data or {}).get('ask_id'), answerer)
+    if (data or {}).get('later') is True:
+        return later_ask((data or {}).get('ask_id'), answerer)
     return answer_ask((data or {}).get('ask_id'), (data or {}).get('answer'), answerer)
 
 
@@ -1136,6 +1299,11 @@ def read_ask(ask_id, reader_id) -> Tuple[dict, int]:
     card['ask_id'] = ask_id
     if prompt_id and not card.get('prompt_id'):
         card['prompt_id'] = prompt_id
+    # Put off (later_ask): a phone that was offline when Later was pressed
+    # keeps it put off until the same moment.
+    until = put_off_until(ask_id)
+    if until:
+        card['later_until'] = until
     return card, 200
 
 

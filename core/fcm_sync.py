@@ -400,7 +400,10 @@ _PRIVACY_TIER_NOTICE = (
 ASK_KIND = 'ui_ask'
 CONSENT_KIND = 'consent_prompt'
 ANSWERED_KIND = 'ask.answered'
-PUSH_KINDS = (ASK_KIND, CONSENT_KIND, ANSWERED_KIND)
+# An ask put off on every surface (person_ask.LATER_TYPE): data-only, as the
+# drop is, with ``until`` (epoch ms) when it ends.
+LATER_KIND = 'ask.later'
+PUSH_KINDS = (ASK_KIND, CONSENT_KIND, ANSWERED_KIND, LATER_KIND)
 CLICK_ACTIONS = {
     ASK_KIND: 'com.hertzai.hevolve.OPEN_PERSON_ASK',
     CONSENT_KIND: 'com.hertzai.hevolve.OPEN_CONSENT_ASK',
@@ -576,9 +579,10 @@ _CENTRAL_OWNED_PUSH_KEYS = ('type', 'topic_reply', 'user_id', 'request_id', 'act
 
 def relay_carries(title, body, data=None) -> bool:
     """Whether central's relay can carry this push: every push with a title
-    or a body, a consent prompt, and the ask.answered drop, which central
-    sends data-only (chatbot_pipeline relay_push.DATA_ONLY_PUSH_TYPES) with
-    the request_id the phone takes the ask's banner down by.  Not a
+    or a body, a consent prompt, and the ask.answered drop and the ask.later
+    put-off, which central sends data-only (chatbot_pipeline relay_push
+    .DATA_ONLY_PUSH_TYPES) with the request_id the phone takes the ask's
+    banner down by.  Not a
     data-only push of any other kind: central would send it with a
     notification block titled 'Missed Notification From AI Buddy', ringing
     the phone for something meant to be silent.
@@ -586,7 +590,8 @@ def relay_carries(title, body, data=None) -> bool:
     The one statement of the rule: hand_push_to_central refuses on it, and
     a caller that logs a push that did not go out (realtime._send_push)
     says why from it."""
-    return bool(title or body) or push_kind(data) in (CONSENT_KIND, ANSWERED_KIND)
+    return bool(title or body) or push_kind(data) in (CONSENT_KIND, ANSWERED_KIND,
+                                                      LATER_KIND)
 
 
 def hand_push_to_central(user_id, title, body, data=None):

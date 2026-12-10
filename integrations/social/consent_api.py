@@ -146,9 +146,10 @@ def _row_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
 def _ask_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
     """An open ask as the client that will answer it reads it (GET
     /consent?request_id=): what is asked (consent_type, scope), by which
-    agent, and on which node (fleet_command.self_node_keys).  A credential
-    card is built from this and from nothing a push or an event carried, so
-    its label is the scope this node holds and its answer names this node.
+    agent, and on which node (fleet_command.self_node_keys), and, while the
+    person has it put off, when that ends (later_until).  A credential card
+    is built from this and from nothing a push or an event carried, so its
+    label is the scope this node holds and its answer names this node.
     Exactly these keys; a row holds no secret value and none is added."""
     from .fleet_command import self_node_keys
     node = self_node_keys()
@@ -161,7 +162,18 @@ def _ask_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
         'node_id': node.get('node_id'),
         'node_tier': node.get('node_tier'),
         'node_name': node.get('node_name'),
+        **_put_off(row.id),
     }
+
+
+def _put_off(row_id) -> dict[str, Any]:
+    """``{'later_until': epoch ms}`` while the person has ask ``row_id`` put
+    off on every surface (consent_service.put_off_ask), so a phone that was
+    offline when Later was pressed keeps it put off until the same moment;
+    else nothing."""
+    from integrations.agent_engine.person_ask import put_off_until
+    until = put_off_until(row_id)
+    return {'later_until': until} if until else {}
 
 
 # The longest credential value a card may send.  Generous for any password
@@ -781,6 +793,39 @@ def revoke_consent():
 # ──────────────────────────────────────────────────────────────────────
 # POST /api/social/consent/decline — say no to a pending ask
 # ──────────────────────────────────────────────────────────────────────
+
+@consent_bp.route('/consent/later', methods=['POST'])
+@require_auth
+def later_consent():
+    """Put an open ask off on every surface: the card's Later or "Not now",
+    the phone card's X (owner 2026-12-10: "Later means at all places").
+    Nothing is answered: the agent still waits, the ask is not sent again
+    meanwhile, and it comes back on every surface when the period ends if
+    it is still open (consent_service.put_off_ask).
+
+    Body: {request_id: str[, scope: str, node_id: str]}, the ask's row id as
+    its push carries it; ``scope`` and ``node_id`` are checked when given
+    (_answered_ask).
+    Returns: {later_until: epoch ms, id}
+    Errors:
+      400 — no request_id
+      404 — no such open ask of the caller's (neutral message)
+    """
+    uid = _user_id()
+    if uid is None:
+        return _err('unauthenticated', 401)
+    body = _json()
+    request_id = str(body.get('request_id') or '').strip()
+    if not request_id:
+        return _err('request_id required')
+    ask = _answered_ask(uid, request_id, body)
+    if ask is None:
+        return _err('no such ask', 404)
+    from .consent_service import put_off_ask
+    until = put_off_ask(uid, ask.id)
+    logger.info('consent.later user=%s type=%s id=%s', uid, ask.consent_type, ask.id)
+    return _ok({'later_until': until, 'id': ask.id})
+
 
 @consent_bp.route('/consent/decline', methods=['POST'])
 @require_auth
