@@ -1093,6 +1093,36 @@ def require_admin(f):
     return decorated
 
 
+def require_local_or_admin(f):
+    """Decorator: this machine's own page passes; anyone else needs central.
+
+    For node-maintenance routes that the desktop's admin pages offer to
+    whoever sits at the desktop, and that every node also serves to the
+    network (Agent Sync: Nunba's /admin/agents is a device-config page,
+    RoleGuard minRole 'guest').  A same-origin request from this machine
+    runs as it is (g.user = g.user_id = None, as require_local_or_auth
+    sets); any other caller -- another machine, or a foreign page in a
+    browser on this machine -- must pass require_admin.
+
+    Composes the canonical gates -- core.auth_local._is_local_request,
+    is_safe_csrf_origin (a cross-origin page carries no session, so the
+    loopback address alone must not let it in) and require_admin -- rather
+    than re-implementing any of them.
+    """
+    admin = require_admin(f)
+
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        from core.auth_local import _is_local_request, is_safe_csrf_origin
+        if _is_local_request() and is_safe_csrf_origin():
+            g.user = None
+            g.user_id = None
+            return f(*args, **kwargs)
+        return admin(*args, **kwargs)
+
+    return decorated
+
+
 def require_moderator(f):
     """Decorator: requires regional/central role, or is_admin/is_moderator flag."""
     @wraps(f)
