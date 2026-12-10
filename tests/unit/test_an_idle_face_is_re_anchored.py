@@ -11,7 +11,7 @@ GLIDE_FRAMES.  A reply (no ``reanchor_every``) keeps exactly today's schedule.
 
 Owner, 12-03 (#129): "make end frame gradually match the start frames".  The reply face used to end
 wherever its motion had drifted, so the page's fade onto the idle clip's frame 0 showed two faces.
-Now a reply (``settle``) ends with a 0.6 s tail that glides to the portrait's own motion code r_s,
+Now a reply (``settle``) ends with a GLIDE_FRAMES tail (1.08 s since #129 on build #40) that glides to the portrait's own motion code r_s,
 and an idle render opens on r_s: one picture at both ends.  r_s, never 0: 0 is LIA's canonical frame,
 not the portrait (rv_241A F1), so the fake engine's r_s, first block and drift are all different.
 Design D:/claude_scratch/60687043/design_241.md; reviews rv_241 (F1, F2) and rv_241A (F1-F4).
@@ -140,7 +140,7 @@ def test_an_idle_clip_opens_on_the_portrait(session):
 
 
 def test_a_reply_face_ends_on_the_portrait(session):
-    """Addendum A item 1: after the reply's last block, a 0.6 s tail glides from the last pose to r_s;
+    """Addendum A item 1: after the reply's last block, a GLIDE_FRAMES tail glides from the last pose to r_s;
     its last frame is r_s exactly.  The tail is a whole block for the encoder (same keys)."""
     eng = _Moving()
     audio = _speech(3.0)  # 75 frames: blocks to 80, then the tail
@@ -151,6 +151,34 @@ def test_a_reply_face_ends_on_the_portrait(session):
     assert len(tail) == glide and tail[-1] == R_S
     assert _rising([-x for x in [before] + tail])  # every tail frame moves toward the portrait
     assert set(blocks[-1]) == set(blocks[-2]) and blocks[-1]['frames'].shape[0] == glide
+
+
+def test_an_idle_clip_ends_on_its_own_frame_0(session):
+    """#259 (build #40, fixer O's frame read of idle_1000000043_..._anchored.mp4): the page loops the
+    idle clip, and its last frame (the generated pose) was 28.3 mae from frame 0 (the portrait r_s): a
+    jump at every loop.  Rendered as stream_server asks for an idle clip (re-anchored + settle), its
+    last frame is its first."""
+    eng = _Moving()
+    spans, _ = _run(session, eng, np.zeros(60 * SR, dtype=np.float32), T60, reanchor_every=150,
+                    settle=True)
+    frames = eng.frames()
+    assert frames[0] == R_S and frames[-1] == frames[0]
+    assert _covered(spans) == T60 + session.GLIDE_FRAMES  # the 60 s, then the glide home
+
+
+def test_a_reply_settles_on_the_portrait_gently(session):
+    """#129 on build #40 (walk W40, fixer-M's frame match 10 Dec): the page plays the whole tail, and the
+    walker still saw a jump: the generated face sits far from the portrait from its first block on
+    (stored reply 73fc3012b2c9 vs idle frame 0: mae 22 at frame 0, 25 at its end), and a 15-frame tail
+    moved it up to 8.8 per frame against ~1.8 for the idle face's own motion.  The tail now takes ~1 s:
+    no frame moves more than 6% of the way, and the face reaches idle at most 0.5 s later than before."""
+    eng = _Moving()
+    _run(session, eng, _speech(3.0), 75, settle=True)
+    tail, before = [float(x) for x in eng.decoded[-1]], float(eng.decoded[-2][-1])
+    path = [before] + tail
+    steps = [abs(b - a) / abs(R_S - before) for a, b in zip(path, path[1:])]
+    assert tail[-1] == R_S and max(steps) <= 0.06, max(steps)
+    assert len(tail) <= 15 + 12  # 0.6 s before, at most 0.5 s more
 
 
 def test_the_spoken_part_of_a_reply_is_unchanged_by_its_tail(session):

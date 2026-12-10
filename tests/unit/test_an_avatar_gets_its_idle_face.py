@@ -85,12 +85,30 @@ def test_a_clip_is_made_kept_under_its_portrait_version_and_replaces_the_old_one
     got = idle.make_clip(7, 4321)
     # #241: re-anchored at the breath pauses; the name tells it from a drifting render, so every
     # agent's clip is made once more
-    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}_breath_anchored.mp4' and got.read_bytes() == b'idle-face'
+    # #259: the render also ends on its frame 0 (a seamless loop), so every clip is made once more
+    assert got == out / f'idle_7_{os.stat(portrait).st_mtime_ns}_breath_anchored_looped.mp4' and got.read_bytes() == b'idle-face'
     assert not old.exists() and not (out / 'abcdef012345.mp4').exists()
     assert posted[0]['audio_url'].endswith('idle_breath_60s.wav')
     assert posted[0]['reanchor_s'] == idle.REANCHOR_S == 6.0
     assert posted[0]['image_url'] == Path(portrait).resolve().as_uri()
     assert idle.stored_clip(7) == got
+
+
+def test_a_clip_of_an_earlier_render_is_never_served(out, portrait, monkeypatch):
+    """Build #40 walk W40, 10 Dec 14:59 IST: a cold open played the pre-#241 clip (sharpness 117 -> ~25,
+    mouth wide open) because the newest clip of ANY render was served until the new one was made, at
+    15:18 when the desk went quiet.  Only a clip of this sound and this render is served; until it is
+    kept the agent lists no idle clip and /avatar/idle answers 404, so the page shows what it shows
+    with none."""
+    monkeypatch.setattr(idle, 'want_clip', lambda a: None)
+    mt = os.stat(portrait).st_mtime_ns
+    for name in (f'idle_7_{mt}.mp4', f'idle_7_{mt}_breath.mp4', f'idle_7_{mt}_breath_anchored.mp4'):
+        (out / name).write_bytes(b'drifting')
+    assert idle.stored_clip(7) is None
+    assert idle.with_idle_face([], 42, 7) == []
+    kept = out / idle.clip_name(7, portrait)
+    kept.write_bytes(b'held')
+    assert idle.stored_clip(7) == kept
 
 
 def test_an_incomplete_stream_keeps_nothing(out, portrait, monkeypatch):
@@ -432,7 +450,7 @@ def test_finding_a_clip_creates_nothing(tmp_path, monkeypatch):
 def test_a_kept_clip_is_the_agents_first_idle_filler_before_centrals(out, monkeypatch):
     """One link builder (rv_face2 A1): a phone gets an absolute link, the page a same-origin one."""
     monkeypatch.setattr(idle, 'want_clip', lambda a: None)
-    (out / 'idle_7_5.mp4').write_bytes(b'kept')
+    (out / f'idle_7_5_{idle.IDLE_SOUND}_{idle.IDLE_RENDER}.mp4').write_bytes(b'kept')
     central = {'type': 'idle', 'video_link': 'https://central.test/idle.mp4'}
     got = idle.with_idle_face([central], 42, 7, phone_base='http://192.168.0.10:5000/')
     assert got == [{'type': 'idle', 'video_link': 'http://192.168.0.10:5000/avatar/idle/42.mp4',
@@ -443,7 +461,7 @@ def test_no_address_for_a_phone_means_no_phone_link(out, monkeypatch):
     """hartos-17: with no advertisable base, the filler carries the page's link only, never a relative
     video_link a phone would read against whatever host it listed through."""
     monkeypatch.setattr(idle, 'want_clip', lambda a: None)
-    (out / 'idle_7_5.mp4').write_bytes(b'kept')
+    (out / f'idle_7_5_{idle.IDLE_SOUND}_{idle.IDLE_RENDER}.mp4').write_bytes(b'kept')
     got = idle.with_idle_face([], 42, 7, phone_base='')
     assert got == [{'type': 'idle', 'page_link': '/avatar/idle/42.mp4', 'source': 'local_face'}]
 

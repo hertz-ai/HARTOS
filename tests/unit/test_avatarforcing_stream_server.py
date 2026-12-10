@@ -157,9 +157,10 @@ class TestOnlyACompleteStreamIsRemembered:
         assert ss.STREAM_MEMO == {}
 
 
-@pytest.mark.parametrize('reanchor_s, given', [(6.0, {'reanchor_every': 150}), (None, {'settle': True}),
-                                                ('demo', {})],
-                         ids=['an idle clip re-anchors (#241)', 'a reply ends on the portrait (#129)',
+@pytest.mark.parametrize('reanchor_s, given', [(6.0, {'reanchor_every': 150, 'settle': True}),
+                                                (None, {'settle': True}), ('demo', {})],
+                         ids=['an idle clip re-anchors (#241) and ends on its frame 0 (#259 loop seam)',
+                              'a reply ends on the portrait (#129)',
                               'the /view demo is as it was'])
 def test_the_render_is_told_how_to_hold_and_end_the_face(ss, monkeypatch, reply, face, reanchor_s,
                                                           given):

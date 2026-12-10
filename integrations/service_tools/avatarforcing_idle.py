@@ -37,7 +37,9 @@ How a clip is made (design: review hartos-17 GO, MUSTs I1-I8):
     save_stream keeps every COMPLETE stream as <sid>.mp4, so when the read ends the file is there; it
     is renamed (same folder, no copy) to idle_<avatar>_<portrait mtime_ns>_<IDLE_SOUND>_<IDLE_RENDER>.mp4, and that
     avatar's older clips are removed.  The sound is in the name, so a clip made over another sound (every
-    clip made over silence before 12-02) is made again, and served until the new one is kept.
+    clip made over silence before 12-02) is made again.  A clip of an earlier sound or render is never
+    served (stored_clip; build #40 walk W40: a cold open played the drifting pre-#241 clip); until the
+    new one is kept the agent lists no idle clip, as an agent whose clip was never made.
   * cancel_idle() stops a clip being made, so a live reply never waits behind it -- also one whose
     session is still being opened (the POST in flight).  Its stream is then incomplete, nothing is
     kept, and the next listing asks again.
@@ -77,8 +79,9 @@ IDLE_PEAK_DBFS = -26.0
 #: an open mouth).  The render goes back to the portrait's pose at a breath pause about this often
 #: (stream_server reanchor_s -> lowvram.session.stream_blocks reanchor_every).
 REANCHOR_S = 6.0
-#: Named in the clip's file (clip_name) so a clip rendered before re-anchoring is made once more.
-IDLE_RENDER = 'anchored'
+#: Named in the clip's file (clip_name) so a clip rendered before re-anchoring is made once more, and
+#: (#259) one that does not end on its own frame 0 (the sidecar's settle tail) too: it jumped at every loop.
+IDLE_RENDER = 'anchored_looped'
 #: While it is not quiet yet, a wanted clip is looked at again this often (a pause between turns is
 #: what a clip needs, so it is not waited out by minutes).
 IDLE_RETRY_S = 15.0
@@ -206,10 +209,11 @@ def clip_name(avatar_id, portrait) -> str:
 
 
 def stored_clip(avatar_id) -> Optional[Path]:
-    """The newest idle clip kept for this avatar, or None.  Reads only; makes nothing."""
+    """The newest idle clip kept for this avatar over this sound and this render (clip_name), or None:
+    a clip of an earlier one drifts, so it is never served (W40).  Reads only; makes nothing."""
     try:
         aid = int(avatar_id)
-        found = list(face_output_dir().glob(f"{IDLE_PREFIX}{aid}_*.mp4"))
+        found = list(face_output_dir().glob(f"{IDLE_PREFIX}{aid}_*_{IDLE_SOUND}_{IDLE_RENDER}.mp4"))
         return max(found, key=lambda p: p.stat().st_mtime) if found else None
     except (OSError, TypeError, ValueError):
         return None

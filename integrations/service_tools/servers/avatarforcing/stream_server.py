@@ -399,9 +399,10 @@ def generate(ctx, buf, session, t_req, sess=None):
         # A reply still being spoken: its next sentences are waited for, in this one generation.
         grown = ({"grow": lambda need: wait_for_audio(sess, buf, need)}
                  if sess is not None and sess.get("open") else {})
-        # An idle clip holds the portrait's pose (#241); a reply's face ends on it (#129).
-        how = ({} if sess is None else {"reanchor_every": sess["reanchor"]} if sess.get("reanchor")
-               else {"settle": True})
+        # An idle clip holds the portrait's pose (#241); a reply's face ends on it (#129), and so does
+        # an idle clip, so its last frame is its frame 0 and the page's loop has no seam (#259).
+        how = ({} if sess is None else {"reanchor_every": sess["reanchor"], "settle": True}
+               if sess.get("reanchor") else {"settle": True})
         _generate_blocks(ctx, buf, session, t_req, audio, user_audio, user_frame, T, demo, **grown,
                          **how)
         if sess is not None:

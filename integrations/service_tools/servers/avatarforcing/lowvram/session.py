@@ -2,7 +2,7 @@
 stream_server.py (live fragmented-MP4 stream into a browser <video>).
 
 stream_blocks() yields every finished 10-frame block (the first block is 50 frames, and so is each
-re-anchor block of an idle clip; a reply ends with a 15-frame settle tail) as soon as it exists.
+re-anchor block of an idle clip; a reply and an idle clip end with a GLIDE_FRAMES settle tail) as soon as it exists.
 To output frames [t, t+10) it uses only audio up to frame t+10+lookahead and user
 video up to frame t+10. With pace=True those inputs appear in wall-clock time, the way a live
 call delivers them. With grow, the avatar's speech itself is still arriving (a reply spoken
@@ -22,8 +22,10 @@ logger = logging.getLogger(__name__)
 
 FPS, SPF = 25, 640
 #: #241 re-anchor (stream_blocks reanchor_every): the face glides from its last pose to the fresh
-#: block's over this many frames (0.6 s), in motion space, so it is one face that moves, not a cut.
-GLIDE_FRAMES = 15
+#: block's over this many frames (1.08 s), in motion space, so it is one face that moves, not a cut.
+#: #129 (build #40): the made face sits far from the portrait from its first block on, so a 15-frame
+#: settle moved it ~5x faster than the idle face moves and read as a jump; 27 frames, 0.48 s longer.
+GLIDE_FRAMES = 27
 #: A block whose audio never exceeds this is a breath pause (the idle breath is exact zeros there).
 QUIET_ABS = 1e-3
 
@@ -74,10 +76,11 @@ def stream_blocks(eng, avatar_audio, user_audio, user_frame, T, *, pace=False, l
     this far with no pause), and when a whole 50-frame block still fits, the session's own start
     runs again (reset + first block from the portrait) and the face glides there over GLIDE_FRAMES.
     Such a render also opens on the portrait's own pose (r_s), gliding into its first block.
-    settle: a reply (#129, owner 12-03 "make end frame gradually match the start frames"). After the
-    last block of a reply that ran to its end, one more block of GLIDE_FRAMES glides the face from
-    its last pose to the portrait's (no sampler call, decode only): its last frame is the idle
-    clip's first.  Never after a stop or when the viewers left.
+    settle: a reply (#129, owner 12-03 "make end frame gradually match the start frames"), and an
+    idle clip (#259, so its loop has no seam). After the last block of a render that ran to its end,
+    one more block of GLIDE_FRAMES glides the face from its last pose to the portrait's (no sampler
+    call, decode only): its last frame is the idle clip's first.  Never after a stop or when the
+    viewers left.
     Yields dicts: t, t_end, frames (n, R, R, 3) uint8, plus timings (``waited_ms``: this block's
     wait for its speech; ``gen_s``: wall time without those waits)."""
     dev = eng.device
@@ -240,8 +243,9 @@ def stream_blocks(eng, avatar_audio, user_audio, user_frame, T, *, pace=False, l
                    "waited_ms": waited_ms, "gen_s": done - start - cur["waited"]}
             prev_done = done
         if settle and pose is not None and prev_end >= cur["T"] and not cur["left"]:
-            # #129: the reply's face settles on the portrait after its voice (the encoder pads the
-            # audio past the reply with silence); a whole block for the caller, like any other
+            # #129: the reply's face settles on the portrait after its voice (#259: an idle clip's
+            # too, onto its own frame 0; the encoder pads the audio past the end with silence); a
+            # whole block for the caller, like any other
             g0 = time.perf_counter()
             t, t_end = prev_end, prev_end + GLIDE_FRAMES
             to = _portrait(eng).to(device=pose.device, dtype=pose.dtype).expand(1, GLIDE_FRAMES, -1)
