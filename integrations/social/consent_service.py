@@ -377,6 +377,15 @@ def consent_prompt_push(data: dict, request_id) -> dict:
     # offers "Never ask again for this agent".  Data values are strings.
     if data.get('no_is_for_this_request'):
         push['data']['no_is_for_this_request'] = 'true'
+    # The asking agent, when known: the phone's tap opens that agent's chat
+    # with the ask in it (prompt_id, PersonAskSurface.chatIntent) and the
+    # card names it as the asker (agent_id, ConsentOverlayService
+    # .EXTRA_AGENT_ID).  Owner 2026-12-10: "on clicking the notifications
+    # the deep link is working? I see only grid view activity".
+    agent = known_agent_id(data.get('agent_id'))
+    if agent:
+        push['data']['agent_id'] = agent
+        push['data']['prompt_id'] = agent
     # A channel's one ask for several values (agent_tools.setup_fields)
     # names them, so the card shows one input per value: a JSON string, as
     # every value of a push's data is a string.  Names, labels and whether
@@ -673,18 +682,11 @@ def _validate_consent_type(consent_type: str):
 
 _AGENT_ID_RE = re.compile(r'[A-Za-z0-9_-]+')
 
-def known_agent_id(agent_id):
-    """The asking agent's id for a consent row, or None when no agent is
-    known.
-
-    Callers pass the prompt id they hold: None or '' when there is none, and
-    hart_intelligence_entry._handle_computer_action_tool sends
-    str(prompt_id or 0), so '0' too.  An unknown agent is never guessed.
-    The one normaliser every ask uses (computer control, capability asks,
-    credential asks), so they file under the same agent_id.
-    """
-    text = '' if agent_id is None else str(agent_id).strip()
-    return None if text in ('', '0', 'None') else text
+# The asking agent's id for a consent row, or None when no agent is known:
+# the one rule, in core so the delivery tracker reads it too (core may not
+# import integrations).  Kept under this name for its callers here and in
+# consent_api, ai_key_vault, vlm.safety and hart_intelligence_entry.
+from core.constants import known_agent_id  # noqa: E402
 
 
 def _is_a_name(name, aid):

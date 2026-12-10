@@ -374,9 +374,12 @@ def test_the_asks_push_names_its_node_on_the_direct_leg(legs):
     [(title, body, data)] = legs.fcm
     row = _row(legs)
     assert title and body
+    # The asking agent (filed by agent 42) rides the push too: the phone's tap
+    # opens that agent's chat (test_a_tapped_notification_opens_its_agent).
     assert data == dict(NODE_KEYS, type='consent_prompt', request_id=row,
                         user_id=OWNER, topic_reply='com.hertzai.pupit.' + OWNER,
-                        consent_type='credential', title=title, body=body)
+                        consent_type='credential', title=title, body=body,
+                        agent_id='42', prompt_id='42')
 
 
 def test_the_asks_push_names_its_node_on_the_leg_through_central(legs):

@@ -1965,3 +1965,20 @@ HTML_ELEMENTS: frozenset = frozenset(
 # folds several missed runs of one job into a single run.  rv_e11c's review
 # of e11cc32d7.
 SCHEDULER_JOB_DEFAULTS = {'misfire_grace_time': None}
+
+
+def known_agent_id(agent_id):
+    """The agent an id names, or None when it names none.
+
+    Callers pass the prompt id they hold: None or '' when there is none, and
+    hart_intelligence_entry._handle_computer_action_tool sends
+    str(prompt_id or 0), so '0' too.  An unknown agent is never guessed.
+    The one normaliser every ask uses (computer control, capability asks,
+    credential asks), so they file under the same agent_id, and the one a
+    push reads to name the chat its tap opens (core.peer_link
+    .local_subscribers.DeliveryTracker, consent_service.consent_prompt_push).
+    It lives here, not in integrations, because core may not import
+    integrations; consent_service keeps the name for its callers.
+    """
+    text = '' if agent_id is None else str(agent_id).strip()
+    return None if text in ('', '0', 'None') else text
