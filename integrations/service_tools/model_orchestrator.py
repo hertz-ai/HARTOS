@@ -1174,18 +1174,25 @@ class ModelOrchestrator:
         return name if name in CPU_OFFLOAD_TABLE else entry.id
 
     def make_gpu_room(self, model_id: str, fits_now: Callable[[], bool]) -> bool:
-        """The swap (_attempt_swap), for a model that already runs off the GPU and whose start
-        does not come through load(): the STT worker, which starts on the CPU at once when the
-        card is short and moves to the GPU by itself when room is there
-        (whisper_tool._stt_call, #333).  Build #40 (10 Dec 15:51 IST) it came back from its idle
-        stop on the CPU with 0.87 GB free and decoded at p90 26.8 s, because nothing asked for
-        room on its behalf (#393).
+        """Step 1 of the swap and nothing after it (_step_chat_model_down), for a model that
+        already runs off the GPU and whose start does not come through load(): the STT worker,
+        which starts on the CPU at once when the card is short and moves to the GPU by itself
+        when room is there (whisper_tool._stt_call, #333).  Build #40 (10 Dec 15:51 IST) it came
+        back from its idle stop on the CPU with 0.87 GB free and decoded at p90 26.8 s, because
+        nothing asked for room on its behalf (#393).
 
-        ``fits_now``: the caller's own placement question, asked after the swap.  When it still
-        says no, what the swap moved is given back at once (_undo_swap), as load() gives back a
-        swap whose load does not fit.  True when room was made and it fits.
+        Only that step, never the swap's eviction (request_swap), which closes whichever other
+        model its own order picks.  Owner, 10 Dec: which model gives way "depends on what the
+        primary functionality or task is", "ideally no sensory loss", and it is the model's
+        choice from context, not a fixed order.  The chat model's step closes nothing: it keeps
+        answering, and reads pictures more slowly.  When the step cannot be made, no room is
+        made here and the worker stays on the CPU.
 
-        The swap waits for the chat model's gap and restarts it, so the caller asks from a
+        ``fits_now``: the caller's own placement question, asked after the step.  When it still
+        says no, the step is given back at once (_undo_swap), as load() gives back a swap whose
+        load does not fit.  True when room was made and it fits.
+
+        The step waits for the chat model's gap and restarts it, so the caller asks from a
         thread of its own, never inside a request.  As in load(), nothing is asked on a box with
         no GPU or for a row that needs none."""
         entry = self._catalog.get(model_id)
@@ -1194,7 +1201,7 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         if not (cs['gpu_available'] and entry.vram_gb > 0):
             return False
-        if not self._attempt_swap(entry, cs):
+        if not self._step_chat_model_down(entry):
             return False
         if fits_now():
             return True

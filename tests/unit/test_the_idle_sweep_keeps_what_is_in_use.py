@@ -110,8 +110,12 @@ def node(monkeypatch):
 def test_whisper_is_not_stopped_by_the_sweep(node):
     node.at(310)
     assert WHISPER not in node.unloaded, 'the idle sweep stopped Whisper through its loader'
-    # Its record goes to stop_tool as before, which stops no process for it.
-    node.rtm.stop_tool.assert_called_once_with(WHISPER)
+    # Its record goes to stop_tool under the name the record has, which is the
+    # real 'whisper' tool: this stop reaches the STT worker.  It is the stop
+    # the worker's own idle timer makes, and it comes only with no stream open
+    # and after the row's idle timeout.
+    node.rtm.stop_tool.assert_called_once_with(
+        mo.ModelOrchestrator._lifecycle_name(types.SimpleNamespace(id=WHISPER)))
 
 
 def test_a_row_with_no_idle_timeout_is_never_swept(node):

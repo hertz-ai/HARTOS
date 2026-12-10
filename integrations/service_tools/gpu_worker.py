@@ -1935,22 +1935,34 @@ class ToolWorker:
         reply names, as whisper_tool tells its own load (notify_loaded); and
         on every reply that it was used, as phonetic_tool marks its own.
         Its record (ModelState.device) is the one place holds(), the
-        pressure phases and the dashboard read where it sits.  Any other
-        tool: its own load registers it, and nothing is told here."""
+        pressure phases and the dashboard read where it sits.
+
+        The same for a runtime tool whose model this worker holds
+        (_runtime_tool_row: Whisper).  Its worker process leaves bookings
+        and records to the parent (whisper_tool._in_stt_worker), and its
+        start comes from its own tool, never through a load, so nothing
+        told the lifecycle of it: build #40 had no record of Whisper across
+        14 worker starts, and the chat model's step down made for it reads
+        a missing record as "still holding" (review of fad2c4f8e, #393).
+
+        Any other tool: its own load registers it, and nothing is told here."""
         from integrations.channels.media.tts_router import ENGINE_REGISTRY
-        if self.tool_name not in ENGINE_REGISTRY:
-            return
         said = result.get('device') if isinstance(result, dict) else None
         worker = self._worker
         try:
+            if self.tool_name in ENGINE_REGISTRY:
+                row = ('tts', self.tool_name)
+            else:
+                row = self._runtime_tool_row()
+                if row is None:
+                    return
             if said and worker is not None and self._device_told_for is not worker:
                 self._device_told_for = worker
                 from integrations.service_tools.model_orchestrator import (
                     get_orchestrator)
                 # The reply's own word ('cuda', 'cpu'): notify_loaded is the
                 # one place it is read as the catalog's 'gpu'.
-                get_orchestrator().notify_loaded('tts', self.tool_name,
-                                                 device=said)
+                get_orchestrator().notify_loaded(*row, device=said)
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
             get_model_lifecycle_manager().notify_access(self._lifecycle_name())
@@ -1958,6 +1970,25 @@ class ToolWorker:
             # The reply stands; only the lifecycle's record of it is missing.
             logger.exception(f"{self.tool_name}: the lifecycle was not told of "
                              f"this reply")
+
+    def _runtime_tool_row(self) -> Optional[tuple]:
+        """What notify_loaded is told for a runtime tool whose model this
+        worker holds: (its model type, the catalog row that books the key
+        this worker books).  None for a tool the runtime tool table does not
+        list, or one with no such row.  Both come from tables that exist:
+        the type as the lifecycle reads it for a runtime tool
+        (_tool_model_type), the row from the orchestrator's row-to-key map,
+        read the other way round from whisper_tool._vram_key_for_size.  Its
+        first match is the faster-whisper row, the engine the worker runs."""
+        from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+        if self.tool_name not in TOOL_CONFIGS:
+            return None
+        from integrations.service_tools.model_lifecycle import _tool_model_type
+        from integrations.service_tools.model_orchestrator import ModelOrchestrator
+        for catalog_id, key in ModelOrchestrator._CATALOG_TO_VRAM_KEY.items():
+            if key == self.vram_budget:
+                return _tool_model_type(self.tool_name), catalog_id
+        return None
 
     # ── Internals ─────────────────────────────────────────────────
 

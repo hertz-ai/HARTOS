@@ -1979,17 +1979,20 @@ _stt_room_ask = threading.Lock()
 
 
 def _ask_for_gpu_room(model_size: str, vram_key: str) -> None:
-    """A worker that starts on the CPU asks the existing swap for GPU room, once, on a thread
-    of its own (model_orchestrator.make_gpu_room: the chat model steps down one mode, then the
-    lifecycle's own swap).  Build #40 (10 Dec 15:51 IST): back from its idle stop with 0.87 GB
+    """A worker that starts on the CPU asks for GPU room, once, on a thread of its own
+    (model_orchestrator.make_gpu_room: the chat model steps down one mode, and no other model
+    is closed for it).  Build #40 (10 Dec 15:51 IST): back from its idle stop with 0.87 GB
     free, Whisper decoded on the CPU at p50 10.4 s, p90 26.8 s, and the room never came by
     itself because nothing asked for it (#393).
 
-    Never inside the request: the swap waits for the chat model's gap and restarts it, which
+    Never inside the request: the step waits for the chat model's gap and restarts it, which
     here would be the 12-02 hang again for every open mic.  The start goes on at once on the
-    CPU, and nothing is restarted from here: when the swap made the room, the next request's
+    CPU, and nothing is restarted from here: when the step made the room, the next request's
     own question to the ladder moves the worker (#333, _stt_call).  When the ladder still says
-    'cpu' after the swap, the orchestrator gives back what it moved."""
+    'cpu' after the step, the orchestrator gives it back.  The room is the worker's until it
+    stops: its ToolWorker tells the lifecycle where it runs (gpu_worker._note_device), the
+    lifecycle's tick finds a worker that is no longer alive and marks its record unloaded
+    (_refresh_memory_state), and the chat model then moves back up."""
     if not _stt_room_ask.acquire(blocking=False):
         return
 
@@ -4984,9 +4987,17 @@ def _synthesize(_model, req: dict) -> dict:
         return {'error': f'Unknown op: {op}'}
     # Return both the raw JSON (for pass-through) and parsed fields
     try:
-        return {'raw_json': raw, **json.loads(raw)}
+        out = {'raw_json': raw, **json.loads(raw)}
     except json.JSONDecodeError:
         return {'error': f'Invalid engine response: {raw[:200]}'}
+    # The worker's reply names the device its model sits on, as a voice's does: the parent
+    # holds this worker's booking and its lifecycle record, and this word is how it learns
+    # where the model went (gpu_worker.ToolWorker._note_device).  With no record the chat
+    # model's step down made for Whisper was never given back (#393).  Not where the app
+    # decodes itself: that load registers its own (_get_faster_whisper_model).
+    if _in_stt_worker and _faster_whisper_model_device:
+        out['device'] = _faster_whisper_model_device
+    return out
 
 # NOTE: no `if __name__ == '__main__':` block — the centralized
 # dispatcher at integrations.service_tools.gpu_worker imports this
