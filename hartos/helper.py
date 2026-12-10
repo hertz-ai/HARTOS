@@ -3966,6 +3966,10 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
             url, headers=headers, data=payload,
             timeout=_TXT2IMG_REQUEST_TIMEOUT,
         )
+        # An error status is a failed call whatever its body holds: the pool
+        # that re-sent used to raise on it, and read as a reply with no image
+        # it would close the breaker on a host that only answers errors.
+        response.raise_for_status()
         result = response.json().get('img_url', '')
     except Exception as exc:
         _TXT2IMG_BREAKER['consecutive_failures'] += 1

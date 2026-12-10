@@ -258,3 +258,30 @@ def test_a_silent_image_host_is_asked_once(monkeypatch):
     assert out == ''
     assert sends == [real_helper._TXT2IMG_REQUEST_TIMEOUT], sends
     assert real_helper._TXT2IMG_BREAKER['consecutive_failures'] == 1
+
+
+def test_an_error_status_from_the_image_host_is_a_failed_call(monkeypatch):
+    """Review of a97f5f0a7: the pool used to re-send a 502 and raise, so a
+    gateway error counted against the breaker.  Sent once, a 502 whose body
+    is JSON read as a success with no image and reset the breaker, so a
+    host that only answers errors was never left alone."""
+    import requests
+    from flask import Flask
+    import hartos.helper as real_helper
+    from core import http_pool
+
+    def bad_gateway(url, **kwargs):
+        reply = requests.Response()
+        reply.status_code = 502
+        reply._content = b'{"img_url": ""}'
+        return reply
+
+    monkeypatch.setattr(http_pool, 'pooled_post_once', bad_gateway)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'consecutive_failures', 1)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'open_until', 0.0)
+
+    with Flask(__name__).app_context():
+        out = real_helper.txt2img('a warm kitchen scene')
+
+    assert out == ''
+    assert real_helper._TXT2IMG_BREAKER['consecutive_failures'] == 2
