@@ -225,3 +225,36 @@ def test_a_made_image_is_returned_as_is():
     helper.txt2img.return_value = 'https://img.example/k.png'
     out = _tools(helper_fun=helper)['text_2_image']('a lightbulb')
     assert out == 'https://img.example/k.png'
+
+
+def test_a_silent_image_host_is_asked_once(monkeypatch):
+    """Live 2026-12-10, installed build: the image host accepted the
+    connection and never answered.  txt2img posted through the shared pool,
+    which re-sends a remote POST twice, so one picture call held a voice turn
+    for 31 s (three 10 s read timeouts).  The pool already has the path for a
+    POST the receiver acts on, core.http_pool.pooled_post_once: one send."""
+    import requests
+    from flask import Flask
+    import hartos.helper as real_helper
+    from core import http_pool
+
+    sends = []
+
+    def silent_host(url, **kwargs):
+        sends.append(kwargs.get('timeout'))
+        raise requests.exceptions.ReadTimeout('the image host never answered')
+
+    def resent(*args, **kwargs):
+        raise AssertionError('txt2img posted through the pool that re-sends')
+
+    monkeypatch.setattr(http_pool, 'pooled_post_once', silent_host)
+    monkeypatch.setattr(real_helper, 'pooled_post', resent)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'consecutive_failures', 0)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'open_until', 0.0)
+
+    with Flask(__name__).app_context():
+        out = real_helper.txt2img('a warm kitchen scene')
+
+    assert out == ''
+    assert sends == [real_helper._TXT2IMG_REQUEST_TIMEOUT], sends
+    assert real_helper._TXT2IMG_BREAKER['consecutive_failures'] == 1

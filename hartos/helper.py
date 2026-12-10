@@ -3956,7 +3956,13 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
     headers = {}
 
     try:
-        response = pooled_post(
+        # One send.  The shared pool re-sends a remote POST twice, and a host
+        # that took the connection and never answered held a voice turn for
+        # 31 s (three read timeouts; live 2026-12-10).  An image request is
+        # not safe to repeat either, so it goes the way every POST the
+        # receiver acts on goes.
+        from core import http_pool
+        response = http_pool.pooled_post_once(
             url, headers=headers, data=payload,
             timeout=_TXT2IMG_REQUEST_TIMEOUT,
         )
