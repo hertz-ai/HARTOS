@@ -224,6 +224,12 @@ class FrameStore:
         while the camera may not be sensed.  ``source`` says who sent it (the
         producer and its connection); see frame_source."""
         with self._lock:
+            now = time.monotonic()
+            if str(source or '').startswith('device:'):
+                # Stamped before the gate: a phone streaming here is the
+                # person's camera even while its frames are refused, so the
+                # person's turn can ask the owner (#251, #153).
+                self._phone_frame_at[str(user_id)] = now
             if not self._open('camera', self._frames):
                 return
             if user_id not in self._frames:
@@ -233,13 +239,10 @@ class FrameStore:
             # of A's frame was posted as B's when B's frame landed while A's
             # was being described (review of a7d79664d).  Monotonic time, so
             # a clock set back does not keep a stopped camera live.
-            now = time.monotonic()
             held = self._frames[user_id]
             held.append((now, frame_bytes, source or self.UNSTATED))
             while self._frame_ttl and now - held[0][0] > self._frame_ttl:
                 held.popleft()
-            if str(source or '').startswith('device:'):
-                self._phone_frame_at[str(user_id)] = now
 
     #: The source of a frame whose producer did not say who it is.
     UNSTATED = 'unstated'

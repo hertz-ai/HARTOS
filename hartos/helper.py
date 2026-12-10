@@ -4156,6 +4156,22 @@ def _camera_no_for_this_request(tool=None) -> ToolRefused:
         retry=RETRY_LATER)
 
 
+def camera_owner_asked(tool=None) -> ToolRefused:
+    """What a camera tool says when it had no frame and its ask was sent
+    (consent_service.OWNER_ASKED).  Nunba's chat turn that sends the same ask
+    for a phone refused by the feed's No gives the model these words too
+    (#251), so the reply says the camera is not shared yet instead of
+    answering blind."""
+    from core.tool_refusal import RETRY_LATER
+    return ToolRefused(
+        tool or _CAMERA_TOOL,
+        "no camera frame is shared yet: the owner of this computer has "
+        "been asked to allow the camera",
+        "The camera can be used once the person allows it on the card now "
+        "showing",
+        retry=RETRY_LATER)
+
+
 def _camera_frame_after_now(user_id):
     """The RGB array of a camera frame taken after this call began, or None
     after CAMERA_FRAME_WAIT_S.  The one wait both camera tools read through:
@@ -4343,13 +4359,7 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
         current_app.logger.exception('camera consent ask could not be made')
         return nothing
     if outcome == OWNER_ASKED:
-        return ToolRefused(
-            tool,
-            "no camera frame is shared yet: the owner of this computer has "
-            "been asked to allow the camera",
-            "The camera can be used once the person allows it on the card now "
-            "showing",
-            retry=RETRY_LATER)
+        return camera_owner_asked(tool)
     if outcome == OWNER_ALLOWED:
         # Not "open Nunba": the window may be open with its camera paused
         # (it is freed while no agent needs it, and this call asked for it

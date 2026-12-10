@@ -1643,3 +1643,26 @@ class TestTheFailureLogPace:
              'it is skipped', False),
             ('The step failed (OSError: after it worked); it is skipped', True),
         ]
+
+
+# ══ #251 review: a phone refused by the feed's No ═══════════════════════
+
+def test_a_phone_refused_by_the_feeds_no_does_not_put_off_the_vision_start(chat_tool, monkeypatch):
+    """A phone whose frames the owner's No refuses still counts as streaming
+    (FrameStore.phone_camera_live, so the person's turn can ask the owner), but
+    no frame of it can answer: the idle vision service is started before the
+    one wait, as with no phone, not after it (8 s, then 8 s more)."""
+    import core.ai_sensing as sensing
+    import integrations.vision as vision
+    monkeypatch.setattr(sensing, 'allowed', lambda sensor: sensor != 'camera')
+    chat_tool.store.put_frame(USER, _jpeg(), source='device:3f9a 1c02 77de b4e1')
+    assert chat_tool.store.phone_camera_live(USER) is True
+    clock = _Clock(monkeypatch)
+    started_after_sleeps = []
+    monkeypatch.setattr(vision, 'get_vision_service', lambda: types.SimpleNamespace(
+        is_running=lambda: False,
+        start=lambda mode=None: started_after_sleeps.append(clock.sleeps)))
+    _owner_answers(monkeypatch, 'OWNER_ASKED')
+    chat_tool.ask('do you see me?')
+    assert started_after_sleeps == [0], (
+        f'the vision service was started after {started_after_sleeps} waits')

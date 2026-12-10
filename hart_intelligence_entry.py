@@ -7664,7 +7664,10 @@ def parse_visual_context(inp: str):
         from core.safe_hartos_attr import safe_hartos_attr
         _store_of = safe_hartos_attr('get_frame_store')
         _store = _store_of() if _store_of is not None else None
-        if _store is not None and not _store.phone_camera_live(str(user_id)):
+        # A phone the owner's No refuses streams no frame here (#251).
+        from core.ai_sensing import allowed as _sense_allowed
+        if _store is not None and not (_store.phone_camera_live(str(user_id))
+                                       and _sense_allowed('camera')):
             started = _start_idle_vision_service()
     except Exception as _e:
         app.logger.debug(f'parse_visual_context: frame store not read: {_e}')
