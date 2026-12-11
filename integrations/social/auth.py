@@ -1124,8 +1124,10 @@ def holds_central_role(user) -> bool:
 #: is_moderator, what UserService.set_user_role writes), so
 #: holds_central_role refuses them, and listing regional here locked every
 #: regional operator out of their own channels (review of 91a211c9e); who
-#: operates a regional node is the owner's ruling, task #124.  The same env
-#: read the network gate uses (security/middleware.py, HEVOLVE_NODE_TIER).
+#: operates a regional node is the owner's ruling, task #124.  Read as the
+#: HEVOLVE_NODE_TIER claim alone; the network gate asks
+#: node_topology.central_standing (claim plus key proof), which is where a
+#: change to how central is decided belongs, not a new reader here.
 _OPERATOR_ONLY_TIERS = ('central',)
 
 
@@ -1146,7 +1148,10 @@ def may_configure_node(user) -> bool:
 def require_node_config(f):
     """Decorator: a signed-in account that may_configure_node.  For social
     routes the desktop's Admin page offers at its device-config tier, so
-    they answer every caller exactly as admin_bp's gate does."""
+    they apply the same rule as admin_bp's gate.  The sign-in step is
+    require_auth's, not admin_bp's own token parse, so a few setups differ
+    (Kong-stripped bearer on central, cloud mode with no tid, a stored LAN
+    api_token on a desktop; review rv_4213 F2)."""
     @wraps(f)
     @require_auth
     def decorated(*args, **kwargs):
