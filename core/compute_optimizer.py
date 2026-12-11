@@ -421,12 +421,17 @@ class ComputeOptimizer:
              for that long (live 12-11, build #42: 17 walks, 127 s held).  A
              yielding tick leaves the list empty and does not start the
              cooldown, so the first breach on which the gate is open walks
-             at once.  The gate is wider than "a person": it also yields
-             on a low governor throttle (which an idle box reaches when
-             another program holds the CPU), in sleep mode, on low battery
-             and under model pressure.  So on a box that is hot because of
-             another program the walk, and the suggestions made from it,
-             do not run either.
+             at once.  The gate is wider than "a person": it is the one
+             daemon gate (dispatch.should_yield_to_user), so it also closes
+             while a CREATE is running, when the model throttle has
+             collapsed, and when the governor's throttle is under the
+             gate's floor (a battery under the governor's level puts it in
+             sleep mode, which is one trigger, not two).  It does not spare
+             every unattended box that another program makes hot: past the
+             governor's back-off CPU level the governor turns ACTIVE, its
+             throttle sits above the floor, the gate stays open, and the
+             walk and the suggestions made from it run.  Only the narrow
+             band just under that level, in idle mode, closes it.
         The data is only read by ``_suggest_optimizations`` on a CPU breach;
         an empty list otherwise costs nothing downstream.
         """
