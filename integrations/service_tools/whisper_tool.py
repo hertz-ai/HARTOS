@@ -2706,6 +2706,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # voiceprint); None when nothing was heard.  Each voice's clip is kept
     # for the record, which writes after the send.
     handed, voices = None, []
+    # Each voice's print, for the record's row: its tag, its score against
+    # the voices known and whether it founded a new one.  Numbers only; the
+    # same-voice line is tuned from them (owner 2026-12-11, two people shown
+    # as voices A to F).
+    prints = []
     if text:
         # S4: who spoke when, before the send, only when a label window over
         # this utterance heard two or more voices (rv_1ab3 F2); a one-voice
@@ -2730,6 +2735,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                         ''.join(str(w[2]) for w in said).strip())
                     named.append((told, said))
                     tag = (told or {}).get('voice') or '?'
+                    prints.append(_print_row(tag, told))
                     if said and tag not in tags:
                         tags.append(tag)
                     if record is not None:
@@ -2774,6 +2780,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                     _hear_voice, user_id, pcm, text, voiced=voiced))
                 handed = 'whole' if voiced is None else 'speech' if voiced else 'none'
                 tags = [(told or {}).get('voice') or '?']
+                prints.append(_print_row(tags[0], told))
                 # C11: a voice no persona profile named, alone in its labels,
                 # may be bound by sight; bind_by_sight decides the rest (the
                 # agent, its personas, the camera, a frame in the span).
@@ -2847,7 +2854,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             if heard is not None and start_s is not None else None,
             voices=voices, kind=kind, decoded=decoded, sent=sent, language=lang,
             tags=tags, undecided=len(undecided), judged_out=judged_out,
-            tail=judged, voiceprint=handed, person=bool(user_id))
+            tail=judged, voiceprint=handed, person=bool(user_id),
+            **({'prints': prints} if prints else {}))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
@@ -2872,6 +2880,14 @@ def _phones_wanted(user_id) -> bool:
         logger.warning('STT stream: could not tell whether phones are wanted',
                        exc_info=True)
         return False
+
+
+def _print_row(tag, told) -> dict:
+    """One voice's print as the hearing record keeps it: its tag, its score
+    against the voices known (None for a voice with no score: unplaced, or
+    the first of its letter) and whether it founded a new voice."""
+    told = told or {}
+    return {'tag': str(tag), 'score': told.get('score'), 'new': bool(told.get('new'))}
 
 
 def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None):
