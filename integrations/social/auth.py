@@ -1093,36 +1093,6 @@ def require_admin(f):
     return decorated
 
 
-def require_local_or_admin(f):
-    """Decorator: this machine's own page passes; anyone else needs central.
-
-    For node-maintenance routes that the desktop's admin pages offer to
-    whoever sits at the desktop, and that every node also serves to the
-    network (Agent Sync: Nunba's /admin/agents is a device-config page,
-    RoleGuard minRole 'guest').  A same-origin request from this machine
-    runs as it is (g.user = g.user_id = None, as require_local_or_auth
-    sets); any other caller -- another machine, or a foreign page in a
-    browser on this machine -- must pass require_admin.
-
-    Composes the canonical gates -- core.auth_local._is_local_request,
-    is_safe_csrf_origin (a cross-origin page carries no session, so the
-    loopback address alone must not let it in) and require_admin -- rather
-    than re-implementing any of them.
-    """
-    admin = require_admin(f)
-
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        from core.auth_local import _is_local_request, is_safe_csrf_origin
-        if _is_local_request() and is_safe_csrf_origin():
-            g.user = None
-            g.user_id = None
-            return f(*args, **kwargs)
-        return admin(*args, **kwargs)
-
-    return decorated
-
-
 def require_moderator(f):
     """Decorator: requires regional/central role, or is_admin/is_moderator flag."""
     @wraps(f)
@@ -1144,6 +1114,47 @@ def holds_central_role(user) -> bool:
         return False
     return ((getattr(user, 'role', None) or 'flat') == 'central'
             or bool(getattr(user, 'is_admin', False)))
+
+
+#: Node tiers on which this node's own configuration is the operator's, not
+#: every registered user's.  Central only: it serves strangers over the
+#: public API host.  Regional is NOT listed: a regional node's own operator
+#: holds neither role 'central' nor is_admin (no code path grants either
+#: locally; the most such an account can carry is role 'regional' with
+#: is_moderator, what UserService.set_user_role writes), so
+#: holds_central_role refuses them, and listing regional here locked every
+#: regional operator out of their own channels (review of 91a211c9e); who
+#: operates a regional node is the owner's ruling, task #124.  The same env
+#: read the network gate uses (security/middleware.py, HEVOLVE_NODE_TIER).
+_OPERATOR_ONLY_TIERS = ('central',)
+
+
+def may_configure_node(user) -> bool:
+    """True when ``user`` may change this node's own configuration: the
+    Admin page's device-config tier (channels, settings, identity,
+    workflows, Agent Sync).  On central only the operator
+    (holds_central_role); on any other tier any signed-in account, the one
+    person using the device.  The ONE rule admin_bp's gate
+    (integrations/channels/admin/api.py) and require_node_config apply;
+    None never may."""
+    if user is None:
+        return False
+    tier = os.environ.get('HEVOLVE_NODE_TIER', 'flat').lower()
+    return tier not in _OPERATOR_ONLY_TIERS or holds_central_role(user)
+
+
+def require_node_config(f):
+    """Decorator: a signed-in account that may_configure_node.  For social
+    routes the desktop's Admin page offers at its device-config tier, so
+    they answer every caller exactly as admin_bp's gate does."""
+    @wraps(f)
+    @require_auth
+    def decorated(*args, **kwargs):
+        if not may_configure_node(g.user):
+            return jsonify({'success': False,
+                            'error': 'Operator access required on this node'}), 403
+        return f(*args, **kwargs)
+    return decorated
 
 
 def require_central(f):

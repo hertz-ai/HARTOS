@@ -8,7 +8,7 @@ import logging
 from flask import Blueprint, request, jsonify, g
 from core.auth_local import client_key as _client_key
 
-from .auth import (require_auth, optional_auth, require_admin, require_local_or_admin,
+from .auth import (require_auth, optional_auth, require_admin, require_node_config,
                    require_moderator, revoke_token)
 from .rate_limiter import rate_limit, get_limiter
 from .services import (
@@ -3135,7 +3135,7 @@ def admin_list_users():
 
 
 @social_bp.route('/admin/sync-agents', methods=['POST'])
-@require_local_or_admin
+@require_node_config
 def sync_agents():
     try:
         from .agent_bridge import sync_trained_agents
@@ -3191,7 +3191,7 @@ def admin_unban_user(user_id):
 
 
 @social_bp.route('/admin/agents/sync', methods=['POST'])
-@require_local_or_admin
+@require_node_config
 def admin_sync_agents_alias():
     """Alias for /admin/sync-agents (frontend compatibility)."""
     try:
