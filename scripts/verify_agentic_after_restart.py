@@ -29,9 +29,21 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = "http://127.0.0.1:5000"
-PROMPTS = os.path.join(os.path.expanduser("~"), "Documents", "Nunba", "data", "prompts")
-LOGS = os.path.join(os.path.expanduser("~"), "Documents", "Nunba", "logs")
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+from core.platform_paths import get_installed_log_dir, get_prompts_dir  # noqa: E402
+from core.port_registry import (  # noqa: E402
+    get_local_draft_url, get_local_llm_url, get_port)
+
+# Where this machine's app, recipes and logs are, asked of the resolvers the
+# app itself uses, so the check holds on every platform and port layout: the
+# app's flask port (HART_FLASK_PORT, OS mode), this platform's data root
+# (NUNBA_DATA_DIR), and the log folder the installed build writes
+# (NUNBA_LOG_DIR points it at a dev run's logs-dev).
+BASE = "http://127.0.0.1:%d" % get_port('flask')
+PROMPTS = get_prompts_dir()
+LOGS = get_installed_log_dir()
 
 
 class ProbeTimeout(Exception):
@@ -87,21 +99,35 @@ def log_since(offsets):
     return "\n".join(out)
 
 
-#: Why a run can need each llama port.  :8081 is this script's own gate from
-#: #720's era (reuse short-circuited on the busy guard without the draft).
-#: scripts/agent_tool_harness.py needs :8080 instead: #714 measured reuse
-#: dialing :8080, and VRAM tiering evicts the draft by design.
-_PORT_NOTES = {
-    8081: "reuse needs :8081 (see #720). Without it reuse short-circuits on "
-          "the busy guard and this run proves nothing.",
+#: The llama roles a run can need, each asked of the resolver the app uses, so
+#: a moved port or a remote endpoint is followed.  The draft role is
+#: HEVOLVE_DRAFT_LLM_URL, else the main server: the caption port is not a
+#: draft (get_local_draft_url's docstring, measured 2026-09-05).
+LLAMA_ROLES = {'main': get_local_llm_url, 'draft': get_local_draft_url}
+
+#: Why a run can need each role.  The draft is this script's own gate from
+#: #720 (reuse short-circuited on the busy guard without it).
+#: scripts/agent_tool_harness.py needs the main role instead: #714 measured
+#: reuse dialing the main server, and VRAM tiering evicts the draft by design.
+_ROLE_NOTES = {
+    'draft': "reuse needs the draft role answering (see #720). Without it "
+             "reuse short-circuits on the busy guard and this run proves "
+             "nothing.",
 }
 
 
-def preflight(required=(8081,)):
-    """The app and both llama servers answer.  `required` names the llama
-    ports this run cannot do without; the other port is reported only.
-    The one preflight for both live scripts (agent_tool_harness passes
-    required=(8080,))."""
+def _health_url(llm_url):
+    """llama-server's /health, beside the OpenAI-style /v1 the resolvers give."""
+    root = llm_url.rstrip('/')
+    if root.endswith('/v1'):
+        root = root[:-len('/v1')]
+    return root + '/health'
+
+
+def preflight(required=('draft',)):
+    """The app and both llama roles answer.  `required` names the roles this
+    run cannot do without; the other is reported only.  The one preflight for
+    both live scripts (agent_tool_harness passes required=('main',))."""
     print("== preflight ==")
     ok = True
     try:
@@ -110,17 +136,18 @@ def preflight(required=(8081,)):
     except Exception as e:
         print("  app        : UNREACHABLE", e)
         return False
-    for port in (8080, 8081):
+    for role, resolve in LLAMA_ROLES.items():
+        health = _health_url(resolve())
         try:
-            with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=8) as r:
-                print("  llama :%d : %s" % (port, r.status))
+            with urllib.request.urlopen(health, timeout=8) as r:
+                print("  llama %-5s: %s %s" % (role, health, r.status))
         except Exception:
-            if port not in required:
-                print("  llama :%d : DOWN (optional here)" % port)
+            if role not in required:
+                print("  llama %-5s: %s DOWN (optional here)" % (role, health))
                 continue
-            print("  llama :%d : DOWN" % port)
-            if port in _PORT_NOTES:
-                print("     ->", _PORT_NOTES[port])
+            print("  llama %-5s: %s DOWN" % (role, health))
+            if role in _ROLE_NOTES:
+                print("     ->", _ROLE_NOTES[role])
             ok = False
     return ok
 
@@ -249,7 +276,8 @@ def _check_reuse():
         print("  FAIL: /chat raised during this turn")
         return False
     if r.get("error") == "local_llm_starting":
-        print("  FAIL: never got past the busy guard - is :8081 up? (#720)")
+        print("  FAIL: never got past the busy guard - is the draft role "
+              "answering? (#720)")
         return False
 
     # Absence of a traceback is NOT an answer.  The dispatcher's documented

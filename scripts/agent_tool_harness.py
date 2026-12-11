@@ -27,7 +27,7 @@ MISS TAXONOMY the harness counts per turn window:
   executed_ok            tool ran clean
 
 Probes:
-  P0 protocol   :8080 direct - is `functions` rendered? is `tools` rendered?
+  P0 protocol   main llama direct - is `functions` rendered? is `tools` rendered?
   P1 visible    /chat reuse turn eliciting a read-only tools[] tool
   P2 invisible  /chat reuse turn eliciting a core functions[] tool
   P3 dynamic    create an agent (real actions), then reuse THAT agent and
@@ -141,7 +141,9 @@ def analyze_window(w):
 
 def probe_protocol():
     """P0: which schema field does the live llama server actually render?"""
-    print("\n== P0 protocol: does :8080 render `functions` / `tools`? ==")
+    url = base.LLAMA_ROLES['main']().rstrip('/') + "/chat/completions"
+    print("\n== P0 protocol: does the main llama render `functions` / `tools`? ==")
+    print("  ", url)
     fdef = {"name": "get_user_id", "description": "Return the user's id.",
             "parameters": {"type": "object", "properties": {}, "required": []}}
     msgs = [{"role": "user", "content":
@@ -149,7 +151,7 @@ def probe_protocol():
 
     def llama(body):
         req = urllib.request.Request(
-            "http://127.0.0.1:8080/v1/chat/completions",
+            url,
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=180) as r:
@@ -301,10 +303,10 @@ def main():
                     help="exit 1 on any miss (post-fix acceptance)")
     args = ap.parse_args()
 
-    # App + :8080 are required.  :8081 (draft) is OPTIONAL here: #714
-    # measured reuse dialing :8080, and live reuse traffic runs with the
-    # draft server down (VRAM tiering evicts it by design).
-    if not base.preflight(required=(8080,)):
+    # App + the main llama are required.  The draft is OPTIONAL here: #714
+    # measured reuse dialing the main server, and live reuse traffic runs
+    # with the draft server down (VRAM tiering evicts it by design).
+    if not base.preflight(required=('main',)):
         print("\nPREFLIGHT FAILED - results would be meaningless.")
         return 1
 
