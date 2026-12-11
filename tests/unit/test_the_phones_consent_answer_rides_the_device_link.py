@@ -161,9 +161,12 @@ def test_the_rows_that_were_there_are_still_there():
                 # HARTOS's own app since b49be9ffd) and its portraits
                 f'POST {CLOUD} /makeit/upload_image/ 15',
                 f'GET {aliases.MAILER} /getprompt_userid/ 15',
-                f'GET {CLOUD} /uploads/ 15'):
+                f'GET {CLOUD} /uploads/ 15',
+                # 70883ca02 (#169): the create screens' voice step and the Persona list
+                f'POST {CLOUD} /makeit/upload_audio/ 15',
+                f'GET {CLOUD} /db/get_all_images/ 15'):
         assert row in served
-    assert len(served) == 11   # the eight above and the three consent ROWS
+    assert len(served) == 13   # the ten above and the three consent ROWS
 
 
 def test_a_desktop_without_the_consent_route_claims_none_of_them():
