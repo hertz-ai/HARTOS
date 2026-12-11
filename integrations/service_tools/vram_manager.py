@@ -1944,6 +1944,23 @@ def detect_gpu() -> Dict:
     return vram_manager.detect_gpu()
 
 
+def current_gpu_tier():
+    """The GPU tier of this box for the draft call's budget: the VRAMManager's
+    reading through the one classifier (core.gpu_tier.classify).
+
+    A GPU here is CUDA or Apple Metal (``cuda_available or
+    metal_available``), as can_fit, get_free_vram and suggest_offload_mode
+    test it.  On a Mac detect_gpu reports Metal with the unified memory as
+    total_gb and cuda_available False; passing CUDA alone put every Mac in
+    NONE and gave it the no-GPU draft budget (review of HARTOS #165).
+    Nunba's /backend/health still classifies on CUDA alone; that is not
+    changed here."""
+    from core.gpu_tier import classify
+    gpu = vram_manager.detect_gpu() or {}
+    return classify(float(gpu.get('total_gb') or 0.0),
+                    bool(gpu.get('cuda_available') or gpu.get('metal_available')))
+
+
 def clear_cuda_cache() -> bool:
     """Clear GPU cache via the singleton VRAMManager. See VRAMManager.clear_cuda_cache."""
     return VRAMManager.clear_cuda_cache()
