@@ -435,6 +435,11 @@ class ThroughTheOpenMic(_Base):
         folder, line, heard = self._open(_two_voices())
         self.assertEqual(line['voiceprint'], 'voices')
         self.assertEqual([v['tag'] for v in line['voices']], ['A', 'B'])
+        # Each voice's print rides the same row (review of f9f5e7f4a: the
+        # who-spoke-when branch was unpinned): its tag, no score for a voice
+        # that founded its letter, and that it was new.
+        self.assertEqual(line['prints'], [{'tag': 'A', 'score': None, 'new': True},
+                                          {'tag': 'B', 'score': None, 'new': True}])
         self.assertEqual([_wav_bytes(os.path.join(folder, v['file'])) for v in line['voices']],
                          [pcm for _u, pcm, _w in heard])
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))
@@ -445,6 +450,7 @@ class ThroughTheOpenMic(_Base):
             [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM)])
         self.assertEqual(line['voiceprint'], 'speech')
         self.assertNotIn('voices', line)
+        self.assertEqual(line['prints'], [{'tag': 'A', 'score': None, 'new': True}])
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))
         self.assertEqual([v for _s, _e, v in _runs(speech)], [0])
         self.assertAlmostEqual(len(speech) / float(RATE * WIDTH), 1.5, places=1)
