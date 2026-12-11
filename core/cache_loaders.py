@@ -101,12 +101,15 @@ def load_agent_data(prompt_id):
             with open(file_path, 'r', encoding='utf-8') as f:
                 loaded_data = json.load(f)
 
-        # Extract actual data (skip metadata wrapper)
+        # Extract actual data (skip metadata wrapper).  A read is logged at
+        # DEBUG: speech narrowing reads every store a person has on each
+        # decode (core.user_lang.stt_languages), and at INFO that was 35
+        # lines a decode on the installed build (2026-12-11).
         if isinstance(loaded_data, dict) and 'data' in loaded_data:
-            logger.info(f"Restored agent_data for prompt_id={prompt_id} from disk")
+            logger.debug(f"Restored agent_data for prompt_id={prompt_id} from disk")
             return loaded_data['data']
         else:
-            logger.info(f"Restored agent_data (old format) for prompt_id={prompt_id} from disk")
+            logger.debug(f"Restored agent_data (old format) for prompt_id={prompt_id} from disk")
             return loaded_data
     except Exception as e:
         logger.debug(f"Failed to load agent_data for {prompt_id}: {e}")

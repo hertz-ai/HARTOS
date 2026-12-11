@@ -303,6 +303,34 @@ class OnePersonsStoresAreListedAndNobodyElses(unittest.TestCase):
             with self.subTest(user=user):
                 self.assertEqual(cache_loaders.person_store_ids(user), [])
 
+    def test_reading_a_store_is_not_an_info_line(self):
+        """Live on the installed build 2026-12-11 09:31-09:33 IST, after
+        792cb8b73: each speech decode reads every store the person has (35),
+        and each read wrote 'Restored agent_data ...' at INFO: 280 lines for
+        8 decodes, against 67 in the whole of the day before.  A read is not
+        an event worth a line each time; it stays at DEBUG."""
+        import json
+        import tempfile
+        from core import cache_loaders
+        folder = tempfile.mkdtemp()
+        try:
+            for name, body in (('10202_7_agent_data.json', {'data': {'home_language': 'Tamil'}}),
+                               ('10202_8_agent_data.json', {'home_language': 'Hindi'})):
+                with open(os.path.join(folder, name), 'w', encoding='utf-8') as f:
+                    json.dump(body, f)
+            with mock.patch.object(cache_loaders, 'AGENT_DATA_DIR', folder),                     mock.patch('security.crypto.decrypt_json_file',
+                               side_effect=ImportError('plain files in this test')):
+                with self.assertNoLogs(cache_loaders.logger, level='INFO'):
+                    self.assertEqual(cache_loaders.load_agent_data('10202_7'),
+                                     {'home_language': 'Tamil'})
+                    self.assertEqual(cache_loaders.load_agent_data('10202_8'),
+                                     {'home_language': 'Hindi'})
+        finally:
+            # by hand: this venv's shutil.rmtree raises on its own arguments
+            for name in os.listdir(folder):
+                os.remove(os.path.join(folder, name))
+            os.rmdir(folder)
+
     def test_a_missing_folder_lists_nothing(self):
         from core import cache_loaders
         with mock.patch.object(cache_loaders, 'AGENT_DATA_DIR',
