@@ -1413,6 +1413,23 @@ def _resolve_backend_venv_python(tool_name: Optional[str]) -> Optional[str]:
     return python_exe
 
 
+def worker_torch_device() -> str:
+    """The torch device a worker's ``_load`` should use: 'cuda' only when
+    the torch in THIS interpreter can use it, else 'cpu'.
+
+    Subprocess-side.  A host GPU does not mean the worker's torch has CUDA:
+    a venv's torch from PyPI on Windows is the CPU-only build.  Measured
+    2026-11-29: chatterbox_turbo's venv had torch 2.6.0 (CPU) and its
+    hard-coded device='cuda' killed the worker at startup ("Torch not
+    compiled with CUDA enabled"), so the engine was demoted and never spoke.
+    """
+    try:
+        import torch
+        return 'cuda' if torch.cuda.is_available() else 'cpu'
+    except Exception:
+        return 'cpu'
+
+
 # ═══════════════════════════════════════════════════════════════════
 # High-level helper: one-call tool wrapper
 # ═══════════════════════════════════════════════════════════════════
