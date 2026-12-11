@@ -1033,14 +1033,16 @@ class TestGetLatestSnapshot(unittest.TestCase):
                          "process_iter must not be invoked when caller "
                          "passes include_per_process=False")
 
+    @patch('core.compute_optimizer.should_yield_to_user', return_value=False)
     @patch('core.compute_optimizer._try_detect_gpu')
     @patch('core.compute_optimizer._try_import_psutil')
     def test_include_per_process_runs_walk_when_breached(
-            self, mock_import, mock_gpu):
+            self, mock_import, mock_gpu, _nobody_to_yield_to):
         """Inverse of the above — when caller explicitly requests
-        per-process AND the CPU threshold is breached (the walk's one
-        gate), the walk runs.  Locks in that the gate logic is preserved
-        end-to-end."""
+        per-process AND the CPU threshold is breached, the walk runs.
+        The yield gate is pinned: it is one per process and reads this
+        machine's real state, so a person at the desk would turn this red
+        once any earlier test has imported dispatch."""
         ps = self._mock_psutil()
         ps.cpu_percent.return_value = 90.0  # well over CPU_HIGH=80
         mock_import.return_value = ps

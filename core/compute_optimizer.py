@@ -420,7 +420,13 @@ class ComputeOptimizer:
              the GIL 4.7 to 13 s and a Video Mode reply's voice and face froze
              for that long (live 12-11, build #42: 17 walks, 127 s held).  A
              yielding tick leaves the list empty and does not start the
-             cooldown, so the first breach with nobody served walks at once.
+             cooldown, so the first breach on which the gate is open walks
+             at once.  The gate is wider than "a person": it also yields
+             on a low governor throttle (which an idle box reaches when
+             another program holds the CPU), in sleep mode, on low battery
+             and under model pressure.  So on a box that is hot because of
+             another program the walk, and the suggestions made from it,
+             do not run either.
         The data is only read by ``_suggest_optimizations`` on a CPU breach;
         an empty list otherwise costs nothing downstream.
         """
