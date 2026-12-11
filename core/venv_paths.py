@@ -35,6 +35,7 @@ Public API
     parent_package_roots()                 -> List[str]
     parent_package_root_of(module_name)    -> Optional[str]
     ensure_parent_packages_visible(backend) -> Optional[str]
+    is_virtualenv_dir(path)                -> bool
 """
 from __future__ import annotations
 
@@ -397,6 +398,17 @@ def _is_distribution_dir(path: str) -> bool:
     exists for would be gone, so such a directory is never written."""
     base = os.path.basename(os.path.normpath(path)).lower()
     return base in ("site-packages", "dist-packages")
+
+
+def is_virtualenv_dir(path: str) -> bool:
+    """Whether ``path`` is a virtualenv, under any name: it carries the
+    ``pyvenv.cfg`` that ``venv`` writes at its root (the file
+    ``_read_pyvenv_cfg`` reads).  The one rule for "is this a virtualenv"
+    for code that walks a tree and must skip one it finds."""
+    try:
+        return os.path.isfile(os.path.join(path, "pyvenv.cfg"))
+    except (OSError, ValueError):
+        return False
 
 
 def _holds_package(root: str, name: str) -> bool:
