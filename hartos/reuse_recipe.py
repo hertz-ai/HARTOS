@@ -11878,8 +11878,9 @@ def _attach_named_tools_for_action(user_prompt):
             try:
                 _late_fit(locals().get('_named') or ())
             except Exception as _fit_err:
-                logger.warning("session %s: schema fit after the failed attach did not run: %s",
-                               user_prompt, _fit_err)
+                _ctx_safe_log('warning',
+                              f"schema fit after the failed attach did not run: "
+                              f"{_fit_err} for session: {user_prompt}")
         return False
 
 
