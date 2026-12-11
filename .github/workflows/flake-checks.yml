@@ -206,6 +206,20 @@ jobs:
           # turn. Warm the cache here, like the nltk data above.
           python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
+      # Reel rendering draws its text with ffmpeg's drawtext filter.  The
+      # imageio-ffmpeg wheel's static Linux binary (7.0.2) is built without
+      # libharfbuzz, so drawtext is absent from it, and the runner image has
+      # no ffmpeg of its own: 13 reel and media tests failed here on every
+      # run from 11-28 to 12-11 (causes table, hartos-c9 ci_1211).  The
+      # distribution's ffmpeg carries drawtext; a runner without it fails
+      # here, by name, instead of in 13 tests.
+      - name: Install ffmpeg with drawtext
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -filters | grep -qw drawtext \
+            || { echo "::error::the runner's ffmpeg has no drawtext filter"; exit 1; }
+
       - name: Run unit + functional tests
         env:
           HEVOLVE_DB_PATH: ':memory:'
