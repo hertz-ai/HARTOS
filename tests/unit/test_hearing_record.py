@@ -436,10 +436,13 @@ class ThroughTheOpenMic(_Base):
         self.assertEqual(line['voiceprint'], 'voices')
         self.assertEqual([v['tag'] for v in line['voices']], ['A', 'B'])
         # Each voice's print rides the same row (review of f9f5e7f4a: the
-        # who-spoke-when branch was unpinned): its tag, no score for a voice
-        # that founded its letter, and that it was new.
+        # who-spoke-when branch was unpinned): its tag, its score against the
+        # nearest voice already known, and that it was new.  The first voice
+        # has nothing to be scored against; the second is scored against the
+        # first, under the same-voice line, which is the score the record
+        # exists to keep (review of e2fb41514).
         self.assertEqual(line['prints'], [{'tag': 'A', 'score': None, 'new': True},
-                                          {'tag': 'B', 'score': None, 'new': True}])
+                                          {'tag': 'B', 'score': 0.0, 'new': True}])
         self.assertEqual([_wav_bytes(os.path.join(folder, v['file'])) for v in line['voices']],
                          [pcm for _u, pcm, _w in heard])
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))

@@ -2884,8 +2884,10 @@ def _phones_wanted(user_id) -> bool:
 
 def _print_row(tag, told) -> dict:
     """One voice's print as the hearing record keeps it: its tag, its score
-    against the voices known (None for a voice with no score: unplaced, or
-    the first of its letter) and whether it founded a new voice."""
+    against the nearest voice already known (None for a voice with no score:
+    unplaced, or heard when no voice was known) and whether it founded a new
+    voice.  A new voice keeps its score too: it is the one under the
+    same-voice line."""
     told = told or {}
     return {'tag': str(tag), 'score': told.get('score'), 'new': bool(told.get('new'))}
 

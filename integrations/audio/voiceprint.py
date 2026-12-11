@@ -400,7 +400,9 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
           agent=None) -> Optional[dict]:
     """Which voice said ``words`` in ``audio_path`` on ``person``'s device:
     {'voice': 'A', 'score': 0.83, 'new': False}, or None (no voice placed: no
-    model yet, audio too short or unreadable, no person).  For a person whose
+    model yet, audio too short or unreadable, no person).  ``score`` is the
+    match against the nearest voice already known, also for a voice that is
+    new (then it is under SAME_VOICE); None only when none was known.  For a person whose
     current agent works on speech, while the phonetic model is loaded, the
     line also keeps the sounds heard (phonetic_tool.phones).  Memory only.
 
@@ -494,6 +496,9 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
             if s > best_score:
                 best, best_score = v, s
         new = best is None or best_score < SAME_VOICE
+        # The score against the nearest voice already known, read before a
+        # new voice takes ``best``: None only when no voice was known.
+        nearest = round(best_score, 2) if best is not None else None
         if not emb or (not spoken and new):
             # The voice is not placed: sounds with no voiceprint, or a line
             # with no words that matches no known voice.  Its sounds are kept
@@ -528,8 +533,7 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
         heard = _heard.setdefault(person, deque(maxlen=MAX_HEARD))
         heard.append((now, best['letter'], round(best_score if not new else 1.0, 2),
                       str(words or '')[:200], said))
-    return {'voice': best['letter'], 'score': round(best_score, 2) if not new else None,
-            'new': new}
+    return {'voice': best['letter'], 'score': nearest, 'new': new}
 
 
 #: Says what the lines are and no more.  Live 2026-11-28 12:37 the header
