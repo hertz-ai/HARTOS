@@ -339,6 +339,56 @@ def is_safe_csrf_origin() -> bool:
     return _host_allowed(_origin_host(referer_raw))
 
 
+def _origin_of(url_value: str) -> str:
+    """An Origin/Referer URL as its origin, ``scheme://host[:port]``,
+    lowercased.  Returns '' on malformed input (and for the opaque origin
+    'null').  _origin_host's sibling for checks that need the port too."""
+    if not url_value:
+        return ''
+    try:
+        parsed = urlparse(url_value)
+    except ValueError:
+        return ''
+    if not parsed.scheme or not parsed.netloc:
+        return ''
+    return f'{parsed.scheme}://{parsed.netloc}'.lower()
+
+
+def is_this_servers_page() -> bool:
+    """True when the request came from the page this server served, or from
+    a non-browser client, and from nothing else.
+
+    Stricter than is_safe_csrf_origin on purpose, for routes that hand out a
+    secret rather than change state (Nunba's /clipboard/latest).
+    is_safe_csrf_origin accepts any loopback host on any port, so a page
+    another program serves on this machine (a dev server, Jupyter) passes
+    it.  Two checks:
+
+      * Host must be a name core.serve.local_server_names gives for this
+        port.  That is the DNS-rebinding barrier: a page on evil.example that
+        re-resolves to 127.0.0.1 still sends Host: evil.example, and a server
+        with no server_names list (Nunba's desktop Hypercorn) does not
+        refuse it first.
+      * Origin, else Referer, when present, must be this exact origin:
+        scheme, host and port.  A cross-origin fetch always sends Origin.
+        No Origin and no Referer is a non-browser client: curl, a scheduler,
+        Cypress's cy.request.
+
+    It says nothing about WHO the caller is: compose it with
+    require_local_or_token (Nunba's routes.auth.require_this_machines_page).
+    """
+    from core.serve import local_server_names
+    port = str(request.environ.get('SERVER_PORT') or '80')
+    host = request.host
+    if host not in local_server_names([f'0.0.0.0:{port}']):
+        return False
+    claimed = (request.headers.get('Origin', '').strip()
+               or request.headers.get('Referer', '').strip())
+    if not claimed:
+        return True
+    return _origin_of(claimed) == f'{request.scheme}://{host}'.lower()
+
+
 def require_local_or_token(f):
     """Allow localhost callers; require Bearer token for remote callers.
 
