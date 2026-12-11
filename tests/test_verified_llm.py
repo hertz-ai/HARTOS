@@ -166,5 +166,39 @@ class VerifyLLMPayloadTests(unittest.TestCase):
         self.assertIn("max_tokens", body)
 
 
+class ElapsedTimeTests(unittest.TestCase):
+    """elapsed_ms is read from time.perf_counter, in fractional ms.
+
+    Windows' time.monotonic ticks every 15.6 ms (GetTickCount64) and the old
+    int() dropped anything under 1 ms, so a fast local round trip read 0
+    (Nunba tests/e2e/test_family_e_chat_roundtrip_e2e.py::test_e2e_4 on
+    windows-latest).  Nunba's forwarder timed the call itself instead
+    (review of Nunba #86: fix the producer, not the consumer).
+    """
+
+    def test_a_sub_millisecond_call_is_measured_on_perf_counter(self):
+        ok_body = {"choices": [{"message": {"content": "yes"}}]}
+        clock = MagicMock()
+        clock.perf_counter.side_effect = [10.0, 10.0004]
+        clock.monotonic.return_value = 5.0
+        with patch("core.verified_llm.time", clock), \
+                patch("urllib.request.urlopen", return_value=_fake_resp(200, ok_body)):
+            out = verify_llm()
+        self.assertTrue(out["ok"])
+        self.assertAlmostEqual(out["elapsed_ms"], 0.4, places=3)
+        clock.monotonic.assert_not_called()
+
+    def test_a_failure_is_timed_too(self):
+        import urllib.error
+        clock = MagicMock()
+        clock.perf_counter.side_effect = [1.0, 1.25]
+        with patch("core.verified_llm.time", clock), \
+                patch("urllib.request.urlopen",
+                      side_effect=urllib.error.URLError("refused")):
+            out = verify_llm()
+        self.assertFalse(out["ok"])
+        self.assertAlmostEqual(out["elapsed_ms"], 250.0, places=3)
+
+
 if __name__ == "__main__":
     unittest.main()
