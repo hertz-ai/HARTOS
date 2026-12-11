@@ -255,6 +255,19 @@ class TheLanguagesFollowThePersonAcrossTheirAgents(unittest.TestCase):
                 mock.patch.object(user_lang, '_global_lang', lambda **kw: 'en'):
             self.assertEqual(user_lang.stt_languages('10202', '365'), ['hi', 'en'])
 
+    def test_a_current_agent_whose_store_cannot_be_named_keeps_the_rest(self):
+        """Post-commit review of 792cb8b73: the store-id lookup had moved out
+        of the try, so a failure there raised out of a function that says it
+        never raises, and the caller then narrowed to nothing at all.  The
+        person's other agents' languages and the device's still apply."""
+        def unnamed(user_id, prompt_id):
+            raise RuntimeError('no store id')
+
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None),                 mock.patch('core.cache_loaders.load_agent_data',
+                           lambda store_id: {'home_language': 'Tamil'}),                 mock.patch('core.cache_loaders.person_store_ids',
+                           lambda user_id: ['10202_355'], create=True),                 mock.patch('core.agent_tools.person_store_for', unnamed),                 mock.patch.object(user_lang, '_global_lang', lambda **kw: 'hi'):
+            self.assertEqual(user_lang.stt_languages('10202', '365'), ['ta', 'hi', 'en'])
+
 
 class OnePersonsStoresAreListedAndNobodyElses(unittest.TestCase):
     """core.cache_loaders.person_store_ids: the ids of the stores this person's

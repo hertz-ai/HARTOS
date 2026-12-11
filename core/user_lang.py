@@ -374,9 +374,15 @@ def stt_languages(user_id, prompt_id=None) -> List[str]:
         # sentence to an agent that had saved nothing was guessed 'ta' 0.42 and
         # decoded in English, the only language in the set).  Each store is
         # read on its own: one that cannot be read leaves the others.
-        from core.agent_tools import person_store_for
         from core import cache_loaders
-        own = person_store_for(user_id, prompt_id) if prompt_id else None
+        try:
+            from core.agent_tools import person_store_for
+            own = person_store_for(user_id, prompt_id) if prompt_id else None
+        except Exception:
+            logger.warning("stt_languages: the current agent's store could not be "
+                           "named; the person's other agents' languages apply",
+                           exc_info=True)
+            own = None
         try:
             others = [sid for sid in cache_loaders.person_store_ids(user_id) if sid != own]
         except Exception:
