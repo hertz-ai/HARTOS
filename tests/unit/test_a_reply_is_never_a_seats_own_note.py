@@ -273,8 +273,7 @@ class TestTheReplyIsThisTurnsOwnWords:
         from unittest.mock import patch
         from flask import Flask
         user_prompt = f'{_F_USER}_{_F_PROMPT}'
-        action = {'action_id': 1, 'action': action_text,
-                  'can_perform_without_user_input': 'no', 'recipe': []}
+        action = {'action_id': 1, 'action': action_text, 'recipe': []}
         monkeypatch.setattr(rr, 'recipes', {user_prompt: {'actions': [action]}})
         monkeypatch.setattr(rr, 'user_tasks', {user_prompt: rr.Action([action])})
         monkeypatch.setattr(rr, 'user_ledgers', {})
@@ -437,8 +436,21 @@ class TestTheReplyIsThisTurnsOwnWords:
 
     def test_a_real_answer_of_this_turn_still_wins(self, rr, monkeypatch):
         """p4, build 72 through the finaliser: the Assistant's words, not the
-        Helper's note after them, and no steer."""
-        rnd = [_assistant(ASSISTANT_ANSWER), _msg('Helper', HELPER_NOTE), _PENDING]
+        Helper's note after them, and no steer.
+
+        The Assistant asks the child through the send tool.  Since D3
+        (dceb93196, owner 2026-12-02: whether a step waits for the person is
+        this run's own ask, lifecycle_hooks.send_is_ask, and nothing else),
+        that send is what makes the step wait; the saved
+        can_perform_without_user_input flag this test used to lean on is no
+        longer read, and without an ask the walk steers on."""
+        ask = _assistant('', tool_calls=[{
+            'id': 'a4', 'type': 'function',
+            'function': {'name': 'send_message_to_user',
+                         'arguments': '{"text": "%s"}' % ASSISTANT_ANSWER}}])
+        sent = {'role': 'tool', 'name': 'Helper', 'tool_call_id': 'a4',
+                'content': 'Message sent successfully to user with request_id: x'}
+        rnd = [ask, sent, _msg('Helper', HELPER_NOTE), _PENDING]
         reply, steers = self._turn(rr, monkeypatch, [rnd], history=_earlier_turn())
         assert reply == ASSISTANT_ANSWER, (reply, steers)
         assert steers == []
