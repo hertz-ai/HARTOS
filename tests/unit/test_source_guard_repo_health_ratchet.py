@@ -85,7 +85,7 @@ MAX_SECURITY_SWALLOWS = 60      # was 68 -> 63 -> 62 -> 61 -> 60.
                                 # tree is at 61 and the staleness check below will
                                 # say so on the next run -- which is the correct
                                 # way to find out, not a guess made here.
-MAX_GOD_MODULES = 9             # SOURCE files > 3000 lines (tests excluded —
+MAX_GOD_MODULES = 17            # SOURCE files > 3000 lines (tests excluded —
                                 # the first draft said 11 by counting
                                 # test_nixos_configs.py and test_agent_engine.py,
                                 # and this guard's own staleness check caught it)
@@ -93,6 +93,13 @@ MAX_GOD_MODULES = 9             # SOURCE files > 3000 lines (tests excluded —
                                 # (tool menu/attach -> core/agent_tool_menu.py)
                                 # and integrations/social/peer_discovery.py
                                 # (AutoDiscovery -> lan_discovery.py) were split.
+                                # 2026-12-10: RAISED 9 -> 17 by the OWNER'S
+                                # ruling (asked: split the 8 extra, raise to
+                                # today's count, or leave red; he chose to
+                                # raise).  17 is the tree on 2026-12-11, every
+                                # one of them tracked, so a clean checkout
+                                # measures the same.  The guard still stops an
+                                # 18th; lower this again when a file is split.
 MAX_DUP_PUBLIC_NAMES = 122      # one public name defined in >1 SOURCE module
 
 #: The core-pipeline helpers that are verbatim-duplicated across the CREATE/REUSE
