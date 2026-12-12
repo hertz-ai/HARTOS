@@ -1392,11 +1392,13 @@ class ConsentService:
         request alone, whatever the type: a credential card answered with
         the owner's words instead of the value ("I don't have it", or a
         reply), which is no refusal for good (consent_api decline_consent).
-        It is written as the camera's one-request No above, under the same
-        conditions (an open ask, nothing allowing the agent now), and it
-        leaves a saved value's grants as they are (below): the owner's words
-        on the card that came back after a rejected login ("it is right, the
-        site was down") do not say "stop using what I entered".
+        It answers the open asks only, each declined and taken back at once
+        as the camera's one-request No is, whatever allows the agent now,
+        and it leaves every grant as it is: the owner's words on the card
+        that came back after a rejected login ("it is right, the site was
+        down") do not say "stop using what I entered", for an ask that
+        names an agent or none.  With no open ask there is nothing to
+        answer (None).
 
         For a 'credential' ask the no also ends the saved value's grants
         (agent None, which the card's Accept writes): the owner saying no on
@@ -1447,13 +1449,35 @@ class ConsentService:
         # second no finds that row already declined: neither has a card to
         # drop or a phone to tell (review of 0be16584a: the second no sent a
         # phone drop for a card never shown).
-        asked = [ask.id for ask in _ask_rows(
-            db, user_id, consent_type, scope, agent_id)]
+        open_asks = _ask_rows(db, user_id, consent_type, scope, agent_id)
+        asked = [row.id for row in open_asks]
+        if this_request_only and not never_ask_again:
+            # The owner's words on the card answer its open asks and nothing
+            # else: each is declined and taken back in the same write
+            # (reopened_at = revoked_at), as the phone's no above declines
+            # its asks, so a grant on file stays and so does the value the
+            # vault holds for it.  Through revoke_consent an ask that names
+            # no agent shares the saved value's combination (agent None),
+            # so the words ended that grant and the vault took the value
+            # back (rv_cred F1 on 5eecf1493).  Announced as any no is: the
+            # desktop closes a consent card on consent.revoked for its ask,
+            # and the vault and mailbox hooks read the grants left, which
+            # this no does not touch.  No open ask: nothing to answer.
+            if not open_asks:
+                return None
+            now = datetime.utcnow()
+            for row in open_asks:
+                row.revoked_at = now
+                row.reopened_at = now
+            db.flush()
+            ConsentService.announce_revocation(user_id, consent_type, scope,
+                                               agent_id, db=db)
+            _drop_asks(db, user_id, asked)
+            return open_asks[0]
         # Read before the no is written: "nothing allows the agent now".
         for_one_request = bool(
             not never_ask_again and asked
-            and (this_request_only
-                 or no_is_for_one_request(consent_type, agent_id))
+            and no_is_for_one_request(consent_type, agent_id)
             and not ConsentService.check_consent(db, user_id, consent_type,
                                                  scope, agent_id))
         row = ConsentService.revoke_consent(db, user_id, consent_type,

@@ -155,33 +155,45 @@ def test_a_value_entered_after_the_words_wins(world, phone, turns):
     assert 'is stored' in told and WORDS not in told, told
 
 
+@pytest.mark.parametrize('agent', [AGENT, None])
 @pytest.mark.parametrize('answer, value_kept', [
     ({'reply': 'It is right, the site was down'}, True),
     ({'dont_have': True}, True),
     ({'consent_type': 'credential'}, False),
 ])
 def test_words_on_the_card_after_a_rejected_login_keep_the_saved_value(
-        world, phone, turns, answer, value_kept):
+        world, phone, turns, agent, answer, value_kept):
     """The card comes back when the site refused the saved value.  The
-    owner's words on it are no refusal of that value, so it stays granted;
-    Don't allow on the same card ends it for every agent (decline)."""
+    owner's words on it are no refusal of that value: it stays granted and
+    in the vault, whether the ask names an agent or none (a channel's own
+    login: marketing_tools post_to_channel, trends daily_job's research
+    account).  Don't allow on the same card ends it for every agent
+    (decline).  The value is the one typed on the phone card, which the
+    vault takes back when its grant ends (rv_cred F1 on 5eecf1493: on an
+    ask with no agent the words ended the grant and the vault took the
+    value back).  Either answer closes the card on every surface: the
+    desktop closes a consent card on consent.revoked for its ask."""
     import json
     from hartos.ai_key_vault import get_ai_key_vault, request_credential
     from integrations.social.consent_service import ConsentService
     from integrations.social.models import db_session
-    from tests.unit.test_the_phone_answers_a_credential_ask import SECRET
-    get_ai_key_vault().store_credential('site_password', SECRET)
-    assert phone('', {'consent_type': 'credential', 'scope': SCOPE}).status_code == 201
+    from tests.unit.test_the_phone_answers_a_credential_ask import NAME, SECRET
+    request_credential(ASK, agent_id=agent)
+    typed = phone('', {'request_id': _pushed_request_id(world), 'value': SECRET})
+    assert typed.status_code == 201, typed.get_json()
     world.clear()
     request_credential(json.dumps(dict(json.loads(ASK), rejected=True)),
-                       agent_id=AGENT)
+                       agent_id=agent)
 
     resp = phone('/decline', dict(answer, request_id=_pushed_request_id(world)))
 
     assert resp.status_code == 200, resp.get_json()
     with db_session() as db:
         kept = ConsentService.active_grant(db, OWNER, 'credential', SCOPE)
-        assert (kept is not None) is value_kept
+    stored = get_ai_key_vault().get_tool_key(NAME) == SECRET
+    assert (kept is not None, stored) == (value_kept, value_kept)
+    assert any(t == 'consent.revoked' and d['scope'] == SCOPE
+               and d['agent_id'] == agent for t, d, _ in world), world
 
 
 def test_a_plain_no_still_stands_and_sends_no_turn(world, phone, turns):
