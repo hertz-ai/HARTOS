@@ -459,6 +459,24 @@ def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
 #: The name an agent asks another agent by (ask_agent_tool).
 ASK_AGENT_TOOL = 'ask_agent'
 
+#: What an agent calls this computer's own assistant when it asks it
+#: (ask_agent_tool): agent_turn_reply with no prompt_id, HARTOS's casual
+#: companion turn.  A person's own agent of that name is asked instead.
+CASUAL_CHAT = 'Casual chat'
+
+#: The REUSE agent's rule for a message that is not for it (owner 2026-12-12,
+#: #363: "when the current user request does not concern this agent the agent
+#: shd be able to send that message to concerning agent or casual chat").  The
+#: tools it names already exist: request_tools hands over ask_agent (on need,
+#: core.agent_tool_menu.ON_NEED_TOOLS), and ask_agent returns the answer as
+#: "<name> answered:", so the person sees whose answer it is.
+PASS_IT_ON_RULE = (
+    "A message from the person that is not about your goal is not yours "
+    "to answer or do: pass their words on. Ask @Helper to call request_tools "
+    f"with need='{ASK_AGENT_TOOL}', then {ASK_AGENT_TOOL} with the agent it is "
+    f"for, or agent='{CASUAL_CHAT.lower()}' when it is for none of them. Send "
+    "the person its answer as it came back, with who answered.")
+
 #: (person, prompt_id) of each agent waiting on an ask_agent answer now, with
 #: how many of its asks are in flight.  An agent that is waiting is not asked
 #: back: the podcast asks the narrator, the narrator asks the podcast, and
@@ -502,13 +520,16 @@ ASK_AGENT_DESCRIPTION = (
     "answer back here, by its name: for example ask Story Narrator for a short "
     "story on the topic. Say what you need and what it needs to know. Use its "
     "answer in your own work. You may ask the person's own agents and the "
-    "shared ones.")
+    f"shared ones, and '{CASUAL_CHAT.lower()}', this computer's own assistant, "
+    "for what is for none of them.")
 
 
 def ask_agent_tool(user_id, prompt_id):
     """``(ASK_AGENT_TOOL, description, function)`` for core.agent_tools.
     build_core_tool_closures: agent ``prompt_id``, in a turn for ``user_id``,
-    asks another agent on this node and gets its answer back into the turn.
+    asks another agent on this node and gets its answer back into the turn;
+    CASUAL_CHAT names this node's own assistant (no prompt_id), for a message
+    that is for no agent (#363, PASS_IT_ON_RULE).
 
     Owner 2026-11-29: content agents compose ("everything composable"; the
     podcast uses Story Narrator).  The other agent's own turn runs as this
@@ -529,17 +550,25 @@ def ask_agent_tool(user_id, prompt_id):
         want = str(agent or '').strip().lower()
         named = [(pid, name) for pid, name in askable
                  if want and want in (pid, name.strip().lower())]
-        if not named:
+        if not named and want == CASUAL_CHAT.lower():
+            # This computer's own assistant (prompt_id None), always there.
+            pid, name = None, CASUAL_CHAT
+        elif not named:
             names = ', '.join(dict.fromkeys(name for _pid, name in askable[:12]))
             return (f"No agent named {agent!r} that you may ask is on this "
-                    f"computer. Agents you may ask: {names or 'none'}. Ask one "
-                    f"of them by its name, or do this part yourself.")
-        from integrations.google_a2a.dynamic_agent_registry import is_complete_here
-        ready = [(pid, name) for pid, name in named if is_complete_here(pid)]
-        if not ready:
-            return (f"{named[0][1]} is not finished being built on this "
-                    f"computer, so it cannot be asked yet. Do this part yourself.")
-        pid, name = ready[0]
+                    f"computer. Agents you may ask: {names or 'none'}, and "
+                    f"{CASUAL_CHAT.lower()} for what is for none of them. Ask "
+                    f"one of them by its name, or do this part yourself.")
+        else:
+            from integrations.google_a2a.dynamic_agent_registry import \
+                is_complete_here
+            ready = [(pid, name) for pid, name in named
+                     if is_complete_here(pid)]
+            if not ready:
+                return (f"{named[0][1]} is not finished being built on this "
+                        f"computer, so it cannot be asked yet. Do this part "
+                        f"yourself.")
+            pid, name = ready[0]
         with _waiting_lock:
             if _waiting_on_an_ask.get((person, pid)):
                 return (f"{name} is waiting on your answer already, so asking "

@@ -364,6 +364,9 @@ from integrations.expert_agents import (
     register_all_experts, get_expert_for_task,
     create_autogen_expert_wrapper, recommend_experts_for_dream
 )
+# A message not for this agent is passed on (rule 11.iii, #363): the rule has
+# one home, beside the ask_agent tool it names.
+from integrations.agentic_router import PASS_IT_ON_RULE
 
 # Add Smart Ledger for persistent task tracking in reuse mode - using agent_ledger package
 try:
@@ -2661,6 +2664,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         11. Calling Other Agents (Important):
             i. When you need to direct a question or route the conversation to a specific agent, use the @ tag followed by the agent's name. Examples include: @Executor or @Helper or @User
             ii. If you are responding to the user's request or need some clarification/information from user, just tag userproxy agent strictly via `@user {response_format}` or If you need to send data proactively (on your own) while continuing your current action use tools `send_message_to_user`  or `send_message_in_seconds` for sending message to user with delay,  Do not use both to convey the same. Recorded steps below may show `send_message_to_user` without expects_reply. {EXPECTS_REPLY_RULE}
+            iii. {PASS_IT_ON_RULE}
         12. All actions, recipes, and functions provided below have been reviewed and tested. Follow them exactly—do not make assumptions or modify them unless they fail or produce an error.
         13. Always request the next action from the @StatusVerifier agent—do not determine the next action on your own.
         14. the response of Generate_video tool will be conv_id you should save that conv_id along with the text you used to generate video so that the next you can use the conv_id to use the generated video.

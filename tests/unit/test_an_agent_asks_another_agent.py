@@ -217,6 +217,46 @@ def test_an_unknown_agent_is_refused_with_the_agents_it_may_ask(node):
     assert 'Story Narrator' in out
 
 
+def test_a_message_for_no_agent_goes_to_casual_chat(node):
+    """FAILS BEFORE #363 (owner 2026-12-12: "when the current user request
+    does not concern this agent the agent shd be able to send that message to
+    concerning agent or casual chat"; owner's pick: the agent passes it on,
+    the answer comes back in the same chat marked as the answerer's).  Casual
+    chat is this computer's own assistant: agent_turn_reply with no prompt_id,
+    run as the person, the answer marked as casual chat's."""
+    from integrations.agentic_router import CASUAL_CHAT
+    out = _ask('casual chat', request='what is the capital of France')
+    assert out == f'{CASUAL_CHAT} answered:\n{STORY}'
+    assert len(node['posts']) == 1
+    body = node['posts'][0]['json']
+    assert node['posts'][0]['url'] == 'http://this-node/chat'
+    assert body['prompt_id'] is None
+    assert body['user_id'] == PERSON
+    assert body['prompt'] == 'what is the capital of France'
+    assert body['create_agent'] is False
+    assert body['media_mode'] == 'text'
+    assert body['channel_context'] == {'source_kind': 'agent',
+                                       'source_id': PODCAST}
+
+
+def test_an_agent_named_like_casual_chat_is_asked_itself(node):
+    """A person's own agent with that name is what they built: it answers,
+    not this computer's assistant."""
+    _agent(node['folder'], NARRATOR, 'Casual Chat', PERSON)
+    assert STORY in _ask('casual chat')
+    assert str(node['posts'][0]['json']['prompt_id']) == NARRATOR
+
+
+def test_the_refusal_offers_casual_chat(node):
+    """The agent that asked a name nobody has is told casual chat is there
+    too, so a message for no agent still gets an answer."""
+    _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
+    out = _ask('Weather Bot')
+    assert node['posts'] == []
+    assert 'Story Narrator' in out
+    assert 'casual chat' in out.lower()
+
+
 def test_every_agent_is_given_ask_agent_by_the_one_tool_factory(node):
     """build_core_tool_closures carries it, so attach_for_names hands it to
     a step that names it; it is not on the always-on main leg."""
