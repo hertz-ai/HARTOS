@@ -2595,7 +2595,12 @@ class ModelLifecycleManager:
                 # restored as soon as there is room (review rv_face5 R10: it was dropped).
                 logger.info(f"Swap undo: '{name}' not restarted yet; it stays queued")
                 with self._lock:
-                    self._swap_queue.append(dict(e, undone=True))
+                    # Once per model and load: a load tried again evicts the same model again,
+                    # and each failed undo queued one more copy (12 Dec 2026: three copies of the
+                    # voiceprint, restored together every two minutes, in an 8-entry queue).
+                    if not any(q.get('name') == name and q.get('evicted_for') == evicted_for
+                               for q in self._swap_queue):
+                        self._swap_queue.append(dict(e, undone=True))
         return restarted
 
     def _restore_swapped(self, entry: dict, wait: bool) -> bool:

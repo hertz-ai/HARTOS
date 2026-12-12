@@ -351,6 +351,12 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+        # A row that cannot use the GPU runs on the CPU here, as the "runs on the CPU here" turn
+        # below records it (#102 B1).  Only the load is corrected: matches_compute's answer still
+        # ranks the rows in select_best (review rv_102b1 F1).  12 Dec 2026 the CPU-only speaker
+        # voiceprint was recorded 'gpu', so the face's swap evicted it three times, freeing nothing.
+        if fit == 'gpu' and not entry.supports_gpu:
+            fit = 'cpu'
         # Any swap made for this load (Step 1 just below, the yield, or the generic one further
         # down) is given back on every exit where the load does not end on the GPU (review
         # rv_face5 G1).
