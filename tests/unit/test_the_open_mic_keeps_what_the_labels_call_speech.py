@@ -204,21 +204,41 @@ class SpeechThenALabelledPause(unittest.TestCase):
         self.assertGreaterEqual(len(finals[-1]) // 2 - 1 - loud[-1],
                                 int(wt.STREAM_PAUSE_SECONDS * RATE) - 1)
 
-    def test_while_the_labels_decide_the_speech_is_decoded_once_at_its_pause(self):
+    def test_while_the_labels_decide_the_speech_gets_one_final_at_its_pause(self):
         # Live 2026-12-12, build #43, the owner at the open mic: 233 Whisper
-        # decodes for 78 finals.  The labels were deciding the pause, so the
-        # interims in between fed nothing but the page's live words; they took
-        # two of every three decodes, each final waited behind the one that
-        # was running (5 to 29 s), and the chat model beside them on the GPU
-        # fell to a fifth of its speed.  The owner: "when it hears an audio
-        # for the last time fully it properly decodes in target lang".
+        # decodes for 78 finals.  The interim tick ran on every second the mic
+        # sent, room or speech; interims took two of every three decodes, each
+        # final waited behind the one that was running (5 to 29 s), and the
+        # chat model beside them on the GPU fell to a fifth of its speed.  The
+        # owner: "when it hears an audio for the last time fully it properly
+        # decodes in target lang".
         decodes = []
         socket = _serve_labelled(
             _Mic([CONTINUOUS, *_frames(20.0, ROOM), *_frames(6.0, VOICE), *_frames(3.0, ROOM)]),
             _labeller(), _transcriber(decodes))
         self.assertEqual(socket.finals(), [SAID])
-        self.assertEqual([k for k, _ in decodes], ['pause'])
+        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause'])
         self.assertEqual(len(_loud(decodes[-1][1])), int(6.0 * RATE), 'the speech was cut')
+
+    def test_live_words_come_only_while_the_labels_hold_speech(self):
+        # The owner 2026-12-12: "i want how android wrks now".  The phone sends
+        # audio only inside an utterance, so its live words are decoded while
+        # the person speaks and at no other time.  On the open mic the labels
+        # say when that is: an interim is decoded once the buffer holds speech
+        # they labelled, never on room alone, and the final stays the one
+        # whole decode at the labelled pause.
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames(20.0, ROOM), *_frames(6.0, VOICE), *_frames(3.0, ROOM)]),
+            _labeller(), _transcriber(decodes))
+        kinds = [k for k, _ in decodes]
+        self.assertIn('interim', kinds, 'no live words while the person spoke')
+        self.assertEqual(kinds[-1], 'pause', 'the final is the last decode')
+        self.assertEqual([k for k in kinds if k != 'interim'], ['pause'])
+        for kind, audio in decodes:
+            if kind == 'interim':
+                self.assertTrue(len(_loud(audio)), 'an interim decoded room alone')
+        self.assertEqual(socket.finals(), [SAID])
 
 
 class SkippedTicksNeverStallTheCut(unittest.TestCase):

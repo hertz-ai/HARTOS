@@ -4276,13 +4276,17 @@ async def _stt_stream_handler(websocket):
 
             # Interim transcription every STREAM_CHUNK_BYTES.
             #
-            # Rule 2 of the labels: while they act, no interim is decoded.  They
-            # decide the pause then, so an interim would only show words early;
-            # the utterance is decoded once, whole, at its labelled pause, and
-            # room sound never reaches Whisper on the way.  Live 2026-12-12,
-            # build #43: interims were two of every three decodes, each final
-            # waited behind the one running (5 to 29 s), and the chat model on
-            # the same GPU slowed with them.
+            # Rule 2 of the labels: while they act, an interim is decoded only
+            # once the buffer holds speech they labelled.  They decide the pause
+            # then, so the interim only shows words early, as the phone does
+            # while a person speaks (owner 2026-12-12: "i want how android wrks
+            # now"); a buffer of room alone never reaches Whisper, and the turn
+            # stays the one whole decode at the labelled pause.  The room kept
+            # in front of the speech (Rule 1) is in an interim's window as it is
+            # in the final's.  Live 2026-12-12, build #43: the tick ran on every
+            # second received, room or speech; interims were two of every three
+            # decodes, each final waited behind the one running (5 to 29 s), and
+            # the chat model on the same GPU slowed with them.
             #
             # Realtime fix: decode ONLY the most-recent
             # STREAM_INTERIM_WINDOW_BYTES of audio, not the whole buffer
@@ -4296,7 +4300,7 @@ async def _stt_stream_handler(websocket):
             # behind the speaker.
             if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
-                    and not labels_act):
+                    and (not labels_act or labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size
