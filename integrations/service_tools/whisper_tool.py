@@ -4306,12 +4306,18 @@ async def _stt_stream_handler(websocket):
             # it took to come back (one for one) before the next starts: live
             # words cost what the decode costs, so under load they thin out by
             # themselves and Whisper is free for the final (owner 2026-12-12:
-            # "reduce the frequency of decode but get to final faster").
+            # "reduce the frequency of decode but get to final faster").  Not
+            # on an open mic whose labels do not act: there the interim is
+            # what hears the pause (_quiet_heard), and spaced by its cost a
+            # slow decode missed it, so the turn ended only at the buffer's
+            # ceiling (review of c9eb2fc0b: 23.5 s late in 2 of 12 phases).
             if interim_task is not None and interim_task.done() and not interim_span[1]:
                 interim_span[1] = received
+            hears_pause = bool(call_id or continuous) and not labels_act
             if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
-                    and received - interim_span[1] >= interim_span[1] - interim_span[0]
+                    and (hears_pause or received - interim_span[1]
+                         >= interim_span[1] - interim_span[0])
                     and (not labels_act or labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)

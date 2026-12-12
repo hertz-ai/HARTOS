@@ -271,6 +271,31 @@ class SpeechThenALabelledPause(unittest.TestCase):
                                 'the next interim did not wait out the slow one\'s cost')
         self.assertEqual(socket.finals(), [SAID])
 
+    def test_an_interim_that_decides_the_pause_is_not_spaced_by_its_cost(self):
+        # rv_c9eb F1: on an open mic whose labels do not act, the interim is
+        # what hears the pause (_quiet_heard).  Spacing it by its cost made a
+        # slow decoder miss the pause (the only final was the 60 s flush,
+        # 23.5 s late, in 2 of 12 phases at 2.6 s a decode), so there the next
+        # interim starts on the next second of audio, as before c9eb2fc0b.
+        slow = 10                                     # messages one interim takes
+        mic = _Mic([CONTINUOUS, *_frames(6.0, VOICE), *_frames(12.0, ROOM)])
+        plain, spans = _transcriber([]), []
+
+        def _transcribe(buf, keep_buffer=False, **kw):
+            if keep_buffer:
+                start = mic.consumed
+                until = time.monotonic() + 5
+                while mic.consumed < start + slow and time.monotonic() < until:
+                    time.sleep(0.002)
+                spans.append((start, mic.consumed))
+            return plain(buf, keep_buffer=keep_buffer, **kw)
+
+        _serve_labelled(mic, _labeller(), _transcribe, ready=False)
+        self.assertGreaterEqual(len(spans), 2, 'one interim only')
+        for (_s, done), (start, _d) in zip(spans, spans[1:]):
+            self.assertLess(start - done, slow,
+                            'the pause detector waited out a decode\'s cost')
+
 
 class SkippedTicksNeverStallTheCut(unittest.TestCase):
 
