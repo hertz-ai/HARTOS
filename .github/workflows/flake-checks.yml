@@ -206,6 +206,22 @@ jobs:
           # turn. Warm the cache here, like the nltk data above.
           python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
+      # Reel rendering draws its text with ffmpeg's drawtext filter.  The
+      # imageio-ffmpeg wheel's static Linux binary (7.0.2) has no drawtext,
+      # and media_bin took that binary first: 13 reel and media
+      # tests failed here in the 12-11 nightly (causes table, hartos-c9
+      # ci_1211).  The distribution's ffmpeg has drawtext, and
+      # core/media_bin takes it over the wheel's binary because render
+      # declares the filter (media_bin.prefer_ffmpeg).  Whether drawtext is
+      # really there is answered by the tests, by name (test_media_bin
+      # test_real_listings_parse); a failed install must not cost the shard
+      # its report, so this step may fail without stopping the job.
+      - name: Install ffmpeg (the distribution's, with drawtext)
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run unit + functional tests
         env:
           HEVOLVE_DB_PATH: ':memory:'

@@ -169,6 +169,49 @@ def test_final_args_with_nvenc_use_constant_quality():
     assert args[args.index('-maxrate') + 1] == '12M'
 
 
+def test_importing_render_makes_the_locator_pass_over_a_binary_without_drawtext(
+        tmp_path, monkeypatch, request):
+    """CI 1211 row B: the Linux imageio-ffmpeg wheel (7.0.2) has no drawtext,
+    so every reel with hook text exited 8.  render declares the filter its
+    pass 2 draws with when it is imported; the locator then takes the
+    distribution's ffmpeg on PATH, which has it."""
+    from tests.unit.module_swap import swap_modules
+    import types
+
+    def _binary(directory, name):
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name + ('.exe' if sys.platform == 'win32' else ''))
+        with open(path, 'wb') as fh:
+            fh.write(b'never run')
+        os.chmod(path, 0o755)
+        return path
+
+    bundled = _binary(str(tmp_path), 'ffmpeg-bundled')
+    on_path = _binary(str(tmp_path / 'bin'), 'ffmpeg')
+    row = ' T.C %-17s V->V       x\n'
+    listings = {os.path.normcase(bundled): row % 'scale',
+                os.path.normcase(on_path): row % 'scale' + row % R.TEXT_FILTER}
+
+    def _run_bounded(cmd, timeout=5.0, **kwargs):
+        assert '-filters' in cmd, cmd
+        return BoundedResult(0, listings[os.path.normcase(os.path.abspath(cmd[0]))], '')
+
+    imageio = types.ModuleType('imageio_ffmpeg')
+    imageio.get_ffmpeg_exe = lambda: bundled
+    monkeypatch.delenv(media_bin.ENV_FFMPEG_EXE, raising=False)
+    monkeypatch.setenv('PATH', str(tmp_path / 'bin'))
+    monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', _run_bounded)
+    for cache in (media_bin.get_ffmpeg, media_bin.ffmpeg_filters):
+        cache.cache_clear()
+        request.addfinalizer(cache.cache_clear)
+    with swap_modules({'imageio_ffmpeg': imageio}):
+        found = media_bin.get_ffmpeg()
+    assert os.path.normcase(os.path.abspath(found)) == os.path.normcase(on_path)
+    assert R.TEXT_FILTER in media_bin.ffmpeg_filters()
+    assert R.TEXT_FILTER == 'drawtext'
+    assert ('%s=textfile=' % R.TEXT_FILTER) in ' '.join(_final('libx264'))
+
+
 def test_a_text_overlay_without_a_font_is_left_out_of_the_filter():
     edl = _edl({XL: dict(_hlg_clip(), transfer='sdr')},
                [_seg(XL, 0.0, 5.0, 0.0, 5.0, stage='final_look', role='reveal')],
