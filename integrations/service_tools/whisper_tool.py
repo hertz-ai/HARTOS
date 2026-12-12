@@ -504,7 +504,6 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
             "to '%s' on CPU (int8) until the process holding the model "
             "restarts (the STT worker, or the app where it decodes itself)",
             model_size, e, STT_CPU_MODEL_SIZE)
-        _faster_whisper_cuda_error = f"load: {e}"
         device, compute_type, loaded_size = "cpu", "int8", STT_CPU_MODEL_SIZE
         try:
             _faster_whisper_model = WhisperModel(
@@ -515,6 +514,10 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
             logger.warning(reason)
             _record_whisper_failure(reason)
             raise
+        # Marked only once the CPU rung loaded: a load that fails on both
+        # devices (a locked model drive at boot, 2026-12-12) says nothing
+        # about cuda, and the next load tries it again.
+        _faster_whisper_cuda_error = f"load: {e}"
     _faster_whisper_model_size = model_size
     _faster_whisper_model_device = device
     _faster_whisper_model_loaded_size = loaded_size
@@ -4273,9 +4276,13 @@ async def _stt_stream_handler(websocket):
 
             # Interim transcription every STREAM_CHUNK_BYTES.
             #
-            # Rule 2 of the labels: while they act, no interim is decoded for a
-            # buffer that holds no labelled speech, so room sound never reaches
-            # Whisper on the way.
+            # Rule 2 of the labels: while they act, no interim is decoded.  They
+            # decide the pause then, so an interim would only show words early;
+            # the utterance is decoded once, whole, at its labelled pause, and
+            # room sound never reaches Whisper on the way.  Live 2026-12-12,
+            # build #43: interims were two of every three decodes, each final
+            # waited behind the one running (5 to 29 s), and the chat model on
+            # the same GPU slowed with them.
             #
             # Realtime fix: decode ONLY the most-recent
             # STREAM_INTERIM_WINDOW_BYTES of audio, not the whole buffer
@@ -4289,7 +4296,7 @@ async def _stt_stream_handler(websocket):
             # behind the speaker.
             if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
-                    and not (labels_act and not labels.holds_speech(received - buf_size))):
+                    and not labels_act):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size

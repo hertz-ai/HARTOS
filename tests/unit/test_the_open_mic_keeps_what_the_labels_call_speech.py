@@ -16,7 +16,8 @@ model (a span wherever a window holds a voice):
   * the stream's first second is judged by the labels like every other
     second (C2, pipeline plan 12-03): room in it is cut and never decoded,
     and a first word the labels hear is kept;
-  * no interim decode while the buffer holds no labelled speech;
+  * no interim decode while the labels act: the utterance is decoded once,
+    whole, at its labelled pause;
   * a labelled pause of STREAM_PAUSE_SECONDS ends the utterance;
   * an answer is placed by its own window's time, and acts on nothing once
     the utterance it was asked for has ended;
@@ -202,6 +203,22 @@ class SpeechThenALabelledPause(unittest.TestCase):
         # And the pause that ended it.
         self.assertGreaterEqual(len(finals[-1]) // 2 - 1 - loud[-1],
                                 int(wt.STREAM_PAUSE_SECONDS * RATE) - 1)
+
+    def test_while_the_labels_decide_the_speech_is_decoded_once_at_its_pause(self):
+        # Live 2026-12-12, build #43, the owner at the open mic: 233 Whisper
+        # decodes for 78 finals.  The labels were deciding the pause, so the
+        # interims in between fed nothing but the page's live words; they took
+        # two of every three decodes, each final waited behind the one that
+        # was running (5 to 29 s), and the chat model beside them on the GPU
+        # fell to a fifth of its speed.  The owner: "when it hears an audio
+        # for the last time fully it properly decodes in target lang".
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames(20.0, ROOM), *_frames(6.0, VOICE), *_frames(3.0, ROOM)]),
+            _labeller(), _transcriber(decodes))
+        self.assertEqual(socket.finals(), [SAID])
+        self.assertEqual([k for k, _ in decodes], ['pause'])
+        self.assertEqual(len(_loud(decodes[-1][1])), int(6.0 * RATE), 'the speech was cut')
 
 
 class SkippedTicksNeverStallTheCut(unittest.TestCase):
