@@ -29,6 +29,8 @@ from integrations.reel_studio.contracts import ClipCapture
 from integrations.reel_studio.media import fonts, render as R
 from integrations.reel_studio.media.probe import probe
 from tests.unit.reel_media_fixtures import make_clip, make_png, requires_ffmpeg
+from tests.unit.test_media_bin import (
+    FILTERS_NO_DRAWTEXT, FILTERS_TEXT, _imageio_finds, _same, _two_candidates)
 
 SMALL = {'w': 216, 'h': 384}
 TAMIL_HOOK = "மணமகள்: 100% 'வாவ்'"
@@ -174,39 +176,18 @@ def test_importing_render_makes_the_locator_pass_over_a_binary_without_drawtext(
     """CI 1211 row B: the Linux imageio-ffmpeg wheel (7.0.2) has no drawtext,
     so every reel with hook text exited 8.  render declares the filter its
     pass 2 draws with when it is imported; the locator then takes the
-    distribution's ffmpeg on PATH, which has it."""
-    from tests.unit.module_swap import swap_modules
-    import types
-
-    def _binary(directory, name):
-        os.makedirs(directory, exist_ok=True)
-        path = os.path.join(directory, name + ('.exe' if sys.platform == 'win32' else ''))
-        with open(path, 'wb') as fh:
-            fh.write(b'never run')
-        os.chmod(path, 0o755)
-        return path
-
-    bundled = _binary(str(tmp_path), 'ffmpeg-bundled')
-    on_path = _binary(str(tmp_path / 'bin'), 'ffmpeg')
-    row = ' T.C %-17s V->V       x\n'
-    listings = {os.path.normcase(bundled): row % 'scale',
-                os.path.normcase(on_path): row % 'scale' + row % R.TEXT_FILTER}
-
-    def _run_bounded(cmd, timeout=5.0, **kwargs):
-        assert '-filters' in cmd, cmd
-        return BoundedResult(0, listings[os.path.normcase(os.path.abspath(cmd[0]))], '')
-
-    imageio = types.ModuleType('imageio_ffmpeg')
-    imageio.get_ffmpeg_exe = lambda: bundled
-    monkeypatch.delenv(media_bin.ENV_FFMPEG_EXE, raising=False)
-    monkeypatch.setenv('PATH', str(tmp_path / 'bin'))
-    monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', _run_bounded)
+    distribution's ffmpeg on PATH, which has it.  The two candidates and
+    their listings are test_media_bin's own fakes; nothing here declares
+    the filter, so the pick below is the import's doing."""
+    bundled, on_path, _listings = _two_candidates(tmp_path, monkeypatch,
+                                                  bundled_filters=FILTERS_NO_DRAWTEXT,
+                                                  path_filters=FILTERS_TEXT)
     for cache in (media_bin.get_ffmpeg, media_bin.ffmpeg_filters):
         cache.cache_clear()
         request.addfinalizer(cache.cache_clear)
-    with swap_modules({'imageio_ffmpeg': imageio}):
+    with _imageio_finds(bundled):
         found = media_bin.get_ffmpeg()
-    assert os.path.normcase(os.path.abspath(found)) == os.path.normcase(on_path)
+    assert _same(found, on_path)
     assert R.TEXT_FILTER in media_bin.ffmpeg_filters()
     assert R.TEXT_FILTER == 'drawtext'
     assert ('%s=textfile=' % R.TEXT_FILTER) in ' '.join(_final('libx264'))

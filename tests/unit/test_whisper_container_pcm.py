@@ -28,6 +28,7 @@ from core import media_bin
 from core.subprocess_safe import BoundedResult
 from integrations.service_tools import whisper_tool
 from tests.unit.reel_media_fixtures import requires_ffmpeg
+from tests.unit.test_media_bin import _fake_binary, _imageio_finds
 
 #: One second of the stream's PCM: 16 kHz, mono, 2 bytes per sample.
 BYTES_PER_S = (whisper_tool.STREAM_SAMPLE_RATE * whisper_tool.STREAM_CHANNELS
@@ -179,13 +180,7 @@ def test_a_cold_chunk_in_an_stt_only_process_runs_one_ffmpeg_and_lists_nothing(
     media_bin.prefer_ffmpeg), so the first chunk pays for no capability
     listing inside its CONTAINER_DECODE_TIMEOUT_S: one ffmpeg run, the
     conversion, on the binary imageio found."""
-    from tests.unit.module_swap import swap_modules
-    import types
-    bundled = str(tmp_path / 'ffmpeg-bundled.exe')
-    with open(bundled, 'wb') as fh:
-        fh.write(b'never run')
-    imageio = types.ModuleType('imageio_ffmpeg')
-    imageio.get_ffmpeg_exe = lambda: bundled
+    bundled = _fake_binary(tmp_path, 'ffmpeg-bundled')
     ran = []
 
     def _run_bounded(cmd, timeout=5.0, **kwargs):
@@ -199,7 +194,7 @@ def test_a_cold_chunk_in_an_stt_only_process_runs_one_ffmpeg_and_lists_nothing(
     monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', _run_bounded)
     media_bin.get_ffmpeg.cache_clear()
     request.addfinalizer(media_bin.get_ffmpeg.cache_clear)
-    with swap_modules({'imageio_ffmpeg': imageio}):
+    with _imageio_finds(bundled):
         assert whisper_tool._container_to_pcm(EBML + b'one chunk') == b'\x01\x00' * 8
     [cmd] = ran
     assert os.path.normcase(cmd[0]) == os.path.normcase(bundled)
