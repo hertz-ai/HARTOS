@@ -1367,7 +1367,8 @@ class ConsentService:
 
     @staticmethod
     def decline(db, user_id: str, consent_type: str, scope: str = '*',
-                agent_id=None, ask=None, never_ask_again: bool = False):
+                agent_id=None, ask=None, never_ask_again: bool = False,
+                this_request_only: bool = False):
         """Say no to an ask (the consent card's "Don't allow"; consent_api
         decline_consent).  revoke_consent on the ask's own combination, so a
         no to one agent leaves other agents' asks open.
@@ -1387,6 +1388,15 @@ class ConsentService:
         what every other No is: under "Allow ALL agents" (the deliberate
         off for one agent), on a polling gate's card (computer control, the
         screen loop's ask with no agent), a phone, a join, a credential.
+        ``this_request_only``: the caller knows its no is for the asking
+        request alone, whatever the type: a credential card answered with
+        the owner's words instead of the value ("I don't have it", or a
+        reply), which is no refusal for good (consent_api decline_consent).
+        It is written as the camera's one-request No above, under the same
+        conditions (an open ask, nothing allowing the agent now), and it
+        leaves a saved value's grants as they are (below): the owner's words
+        on the card that came back after a rejected login ("it is right, the
+        site was down") do not say "stop using what I entered".
 
         For a 'credential' ask the no also ends the saved value's grants
         (agent None, which the card's Accept writes): the owner saying no on
@@ -1442,7 +1452,8 @@ class ConsentService:
         # Read before the no is written: "nothing allows the agent now".
         for_one_request = bool(
             not never_ask_again and asked
-            and no_is_for_one_request(consent_type, agent_id)
+            and (this_request_only
+                 or no_is_for_one_request(consent_type, agent_id))
             and not ConsentService.check_consent(db, user_id, consent_type,
                                                  scope, agent_id))
         row = ConsentService.revoke_consent(db, user_id, consent_type,
@@ -1453,6 +1464,7 @@ class ConsentService:
         # The no answers this combination's ask: its card drops everywhere.
         _drop_asks(db, user_id, asked)
         if (consent_type == 'credential' and agent_id is not None
+                and not this_request_only
                 and ConsentService.active_grant(db, user_id, consent_type,
                                                 scope) is not None):
             ConsentService.revoke_consent(db, user_id, consent_type, scope)
