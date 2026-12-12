@@ -91,6 +91,7 @@ def answered_msg_id(ask_id) -> str:
 
 #: How long a tool call waits for the person by default, and at most, before
 #: it hands back a held ask; the answer is read on a later turn by its id.
+#: Background work only: on the person's own turn ask_person waits 0.
 DEFAULT_WAIT_S = 20
 MAX_WAIT_S = 60
 #: How long an answered ask stays readable here, and how long an unanswered
@@ -1557,7 +1558,8 @@ def ask_person_tool(user_id, prompt_id, agent_id=None, request_id=None):
         # their questions keep their cards (rv_f6, M1).  chat_agent's
         # with_llm_context binds that id on the thread autogen runs this tool
         # on; a run with no bound turn is not the person's.
-        if is_a_persons_request(turn_request_id()):
+        own_turn = is_a_persons_request(turn_request_id())
+        if own_turn:
             pre = _refusal(comp, prompt_id)  # types a typeless card as ask() does
             if pre != 'secrets_go_to_the_vault' and not (
                     isinstance(comp, dict) and comp.get('type') == 'file_request'):
@@ -1589,10 +1591,19 @@ def ask_person_tool(user_id, prompt_id, agent_id=None, request_id=None):
             raise ToolRefused('ask_person',
                               f"the question was not sent ({out['refused']})",
                               'Follow the note', fields=reply)
-        try:
-            wait_s = min(float(wait_seconds or 0), float(MAX_WAIT_S))
-        except (TypeError, ValueError):
+        # The person's own turn never waits here (owner 12-01: once the agent
+        # has sent to the person, its turn ends and waits for their answer).
+        # The card (a file request) stays with its picker, the tool says
+        # 'waiting_for_person' at once, and the person's next words answer
+        # the held step.  Live 12-03 07:23:44: one file card held the
+        # person's turn 20 s, and its repeat 20 s more.
+        if own_turn:
             wait_s = 0.0
+        else:
+            try:
+                wait_s = min(float(wait_seconds or 0), float(MAX_WAIT_S))
+            except (TypeError, ValueError):
+                wait_s = 0.0
         got = wait_for_answer(out['ask_id'], wait_s)
         if got is not None:
             return json.dumps({'answered': True, 'ask_id': out['ask_id'], 'answer': got,
