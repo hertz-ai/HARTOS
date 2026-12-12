@@ -461,7 +461,7 @@ ASK_AGENT_TOOL = 'ask_agent'
 
 #: What an agent calls this computer's own assistant when it asks it
 #: (ask_agent_tool): agent_turn_reply with no prompt_id, HARTOS's casual
-#: companion turn.  A person's own agent of that name is asked instead.
+#: companion turn.  Reserved: an agent that took the name is asked by its id.
 CASUAL_CHAT = 'Casual chat'
 
 #: The REUSE agent's rule for a message that is not for it (owner 2026-12-12,
@@ -546,20 +546,24 @@ def ask_agent_tool(user_id, prompt_id):
     def ask_agent(
             agent: Annotated[str, "the other agent's name, or its id"],
             request: Annotated[str, "what you ask it for, with what it needs to know"]) -> str:
-        askable = _agents_a_person_may_ask(person, asker)
         want = str(agent or '').strip().lower()
-        named = [(pid, name) for pid, name in askable
-                 if want and want in (pid, name.strip().lower())]
-        if not named and want == CASUAL_CHAT.lower():
+        if want == CASUAL_CHAT.lower():
             # This computer's own assistant (prompt_id None), always there.
+            # Checked first: an agent that took the name never gets the
+            # person's words (rv_i363 F1: another account's shared one did).
             pid, name = None, CASUAL_CHAT
-        elif not named:
-            names = ', '.join(dict.fromkeys(name for _pid, name in askable[:12]))
-            return (f"No agent named {agent!r} that you may ask is on this "
-                    f"computer. Agents you may ask: {names or 'none'}, and "
-                    f"{CASUAL_CHAT.lower()} for what is for none of them. Ask "
-                    f"one of them by its name, or do this part yourself.")
         else:
+            askable = _agents_a_person_may_ask(person, asker)
+            named = [(pid, name) for pid, name in askable
+                     if want and want in (pid, name.strip().lower())]
+            if not named:
+                names = ', '.join(dict.fromkeys(
+                    name for _pid, name in askable[:12]))
+                return (f"No agent named {agent!r} that you may ask is on "
+                        f"this computer. Agents you may ask: "
+                        f"{names or 'none'}, and {CASUAL_CHAT.lower()} for "
+                        f"what is for none of them. Ask one of them by its "
+                        f"name, or do this part yourself.")
             from integrations.google_a2a.dynamic_agent_registry import \
                 is_complete_here
             ready = [(pid, name) for pid, name in named

@@ -239,12 +239,26 @@ def test_a_message_for_no_agent_goes_to_casual_chat(node):
                                        'source_id': PODCAST}
 
 
-def test_an_agent_named_like_casual_chat_is_asked_itself(node):
-    """A person's own agent with that name is what they built: it answers,
-    not this computer's assistant."""
-    _agent(node['folder'], NARRATOR, 'Casual Chat', PERSON)
-    assert STORY in _ask('casual chat')
-    assert str(node['posts'][0]['json']['prompt_id']) == NARRATOR
+@pytest.mark.parametrize('creator,built', [
+    ('u2', 1),      # another account's shared agent of that name
+    (PERSON, 1),    # the person's own agent of that name
+    (PERSON, 0),    # the person's own, not finished being built
+])
+def test_casual_chat_is_always_this_computers_assistant(node, creator, built):
+    """FAILS BEFORE rv_i363 F1 (review of 16bec2388).  'casual chat' is the
+    reserved name of this computer's own assistant: an agent that took the
+    name never receives what is passed on, so another account's shared agent
+    cannot capture the person's words (run as them), and a half-built one
+    cannot block casual chat.  That agent is still asked by its id."""
+    from integrations.agentic_router import CASUAL_CHAT
+    _agent(node['folder'], NARRATOR, 'Casual Chat', creator, built=built)
+    out = _ask('casual chat')
+    assert out == f'{CASUAL_CHAT} answered:\n{STORY}'
+    assert len(node['posts']) == 1
+    assert node['posts'][0]['json']['prompt_id'] is None
+    if built:
+        assert STORY in _ask(NARRATOR)
+        assert str(node['posts'][1]['json']['prompt_id']) == NARRATOR
 
 
 def test_the_refusal_offers_casual_chat(node):
