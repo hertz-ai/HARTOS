@@ -326,3 +326,43 @@ def test_an_error_status_from_the_image_host_is_a_failed_call(monkeypatch):
 
     assert out == ''
     assert real_helper._TXT2IMG_BREAKER['consecutive_failures'] == 2
+
+
+@pytest.mark.parametrize('asked', [
+    'a cat & a dog', 'apple #1 red', 'tea+milk', '50% off', 'பூனை & நாய்',
+])
+def test_the_image_host_gets_the_whole_prompt(monkeypatch, asked):
+    """Measured 2026-12-12 (hartos-c9, requests.Request.prepare): the prompt
+    was put raw into the URL, so the host got 'a cat ' for 'a cat & a dog',
+    'apple ' for 'apple #1 red' and 'tea milk' for 'tea+milk'.  The prompt is
+    a query value and is sent as one."""
+    from urllib.parse import parse_qs, urlsplit
+    import requests
+    from flask import Flask
+    import hartos.helper as real_helper
+    from core import http_pool
+    from core.constants import CENTRAL_HOST_LEGACY_ALIAS
+
+    arrived = []
+
+    def host(url, **kwargs):
+        sent = requests.Request(
+            'POST', url, params=kwargs.get('params')).prepare()
+        arrived.append(urlsplit(sent.url))
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = b'{"img_url": "http://host/a.png"}'
+        return reply
+
+    monkeypatch.setattr(http_pool, 'pooled_post_once', host)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'consecutive_failures', 0)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'open_until', 0.0)
+
+    with Flask(__name__).app_context():
+        out = real_helper.txt2img(asked)
+
+    assert out == 'http://host/a.png'
+    (got,) = arrived
+    assert got.hostname == CENTRAL_HOST_LEGACY_ALIAS and got.path == '/txt2img'
+    assert parse_qs(got.query, keep_blank_values=True) == {'prompt': [asked]}
+    assert not got.fragment

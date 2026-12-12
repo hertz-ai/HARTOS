@@ -3951,7 +3951,10 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
         return ''  # downstream code handles empty url gracefully
 
     current_app.logger.info('INSIDE txt2img')
-    url = f"http://aws_rasa.hertzai.com:5459/txt2img?prompt={text}"
+    # The prompt is a query value and is sent as one: put raw in the URL it
+    # was cut at '&' and '#', and '+' arrived as a space (measured 2026-12-12).
+    from core.constants import CENTRAL_HOST_LEGACY_ALIAS
+    url = f"http://{CENTRAL_HOST_LEGACY_ALIAS}:5459/txt2img"
     payload = ""
     headers = {}
 
@@ -3963,7 +3966,7 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
         # receiver acts on goes.
         from core import http_pool
         response = http_pool.pooled_post_once(
-            url, headers=headers, data=payload,
+            url, params={'prompt': text}, headers=headers, data=payload,
             timeout=_TXT2IMG_REQUEST_TIMEOUT,
         )
         # An error status is a failed call whatever its body holds: the pool
