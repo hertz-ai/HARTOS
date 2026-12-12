@@ -1,20 +1,19 @@
-"""The two live-check scripts share ONE preflight, and ask the app's own
-resolvers where everything is.
+"""The two live-check scripts share ONE preflight, and it asks through the
+app's own probes and resolvers.
 
 scripts/verify_agentic_after_restart.py and scripts/agent_tool_harness.py
 both check that the app and the llama servers answer before they drive /chat.
-They used to carry two copies of that check with opposite port rules: the
-verify script failed when the draft server (:8081) was down and never minded
-:8080; the harness failed when :8080 was down and treated :8081 as optional.
+They used to carry two copies of that check with opposite port rules.
 867f6cdce made it one ``preflight`` where each caller names what its run
-needs.
+needs; the owner's rule of 12 Dec (nothing hardcoded, nothing bespoke to one
+PC) and review rv_8144 then moved it onto the framework's own pieces: the app
+and the llama servers are asked through core.health_probe (the one "is it
+up" probe), at the URLs core.port_registry resolves, and the caller names
+llama ROLES ('main', 'draft'), not port numbers.
 
-The owner then ruled (2026-12-11): nothing hardcoded, nothing bespoke to one
-PC.  So the app's port, the llama roles, the recipe folder and the log folder
-now come from the resolvers the app itself uses (core.port_registry,
-core.platform_paths), and the caller names llama ROLES ('main', 'draft'), not
-port numbers.  These tests drive the real functions with the HTTP boundary
-and the resolvers replaced; no test reaches a real port.
+These tests drive the real preflight with the probes and resolvers replaced.
+Every test fakes the boundary first, and urlopen refuses everything, so no
+test can reach a real port.
 """
 import importlib
 import os
@@ -29,37 +28,35 @@ if _SCRIPTS not in sys.path:
 
 import verify_agentic_after_restart as base  # noqa: E402
 
-_APP = 'http://app.test'
 _MAIN = 'http://main.test/v1'
 _DRAFT = 'http://draft.test/v1'
 
 
-class _Reply:
-    status = 200
+def _boundary(monkeypatch, down=(), draft=_DRAFT, app_up=True):
+    """The app and the llama servers, through fakes of the canonical probes.
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
-def _boundary(monkeypatch, down=()):
-    """The app and both llama roles live on fake hosts; every URL answers
-    200 except those on the hosts in `down`.  Returns the URLs asked."""
+    ``probe_llm`` answers 'up' unless the URL's host is in ``down``;
+    ``probe_nunba_flask`` answers per ``app_up``.  urlopen refuses every
+    URL, so a regression that bypasses the probes fails instead of
+    dialing a real port.  Returns what was asked, in order."""
     asked = []
 
-    def urlopen(url, timeout=None):
-        url = getattr(url, 'full_url', url)
-        asked.append(url)
-        for host in down:
-            if '//%s' % host in url:
-                raise urllib.error.URLError('connection refused')
-        return _Reply()
+    def probe_nunba_flask():
+        asked.append('app')
+        return {'port': 5123, 'status': 'up' if app_up else 'down'}
 
-    monkeypatch.setattr(base, 'BASE', _APP)
-    monkeypatch.setitem(base.LLAMA_ROLES, 'main', lambda: _MAIN)
-    monkeypatch.setitem(base.LLAMA_ROLES, 'draft', lambda: _DRAFT)
+    def probe_llm(include_models=False, url=None):
+        asked.append(url)
+        is_down = any('//%s' % host in str(url) for host in down)
+        return {'url': url, 'status': 'down' if is_down else 'up'}
+
+    def urlopen(req, timeout=None):
+        asked.append(getattr(req, 'full_url', req))
+        raise urllib.error.URLError('a test never reaches a real port')
+
+    monkeypatch.setattr(base, 'probe_nunba_flask', probe_nunba_flask)
+    monkeypatch.setattr(base, 'probe_llm', probe_llm)
+    monkeypatch.setattr(base, 'llama_urls', lambda: {'main': _MAIN, 'draft': draft})
     monkeypatch.setattr(base.urllib.request, 'urlopen', urlopen)
     return asked
 
@@ -83,25 +80,46 @@ def test_a_run_that_needs_the_main_role_fails_without_it(monkeypatch):
 def test_a_run_that_needs_the_main_role_does_not_need_the_draft(monkeypatch, capsys):
     _boundary(monkeypatch, down=('draft.test',))
     assert base.preflight(required=('main',)) is True
-    assert 'optional' in capsys.readouterr().out
+    assert 'optional here' in capsys.readouterr().out
 
 
-def test_each_role_is_asked_at_the_url_its_resolver_gives(monkeypatch):
+def test_each_server_is_asked_once_through_the_one_probe(monkeypatch):
     asked = _boundary(monkeypatch)
     assert base.preflight() is True
-    assert asked == [_APP + '/backend/health',
-                     'http://main.test/health', 'http://draft.test/health']
+    assert asked == ['app', _MAIN, _DRAFT]
 
 
-def test_an_unreachable_app_fails_before_any_role_is_asked(monkeypatch):
-    asked = _boundary(monkeypatch, down=('app.test',))
+def test_with_no_dedicated_draft_the_main_server_is_asked_once(monkeypatch, capsys):
+    """No HEVOLVE_DRAFT_LLM_URL: the main server serves the draft role, so it
+    is asked once, printed once, and the draft requirement follows it."""
+    asked = _boundary(monkeypatch, draft=_MAIN)
+    assert base.preflight() is True
+    assert asked == ['app', _MAIN]
+    assert 'main+draft' in capsys.readouterr().out
+
+
+def test_with_no_dedicated_draft_a_down_main_fails_the_draft_role(monkeypatch):
+    _boundary(monkeypatch, draft=_MAIN, down=('main.test',))
     assert base.preflight() is False
-    assert asked == [_APP + '/backend/health']
+
+
+def test_a_role_no_resolver_names_is_never_passed(monkeypatch):
+    """A misspelt role is not a role this preflight can prove, so it fails
+    rather than passing unchecked."""
+    _boundary(monkeypatch)
+    assert base.preflight(required=('drafts',)) is False
+
+
+def test_an_unreachable_app_fails_before_any_llama_is_asked(monkeypatch):
+    asked = _boundary(monkeypatch, app_up=False)
+    assert base.preflight() is False
+    assert asked == ['app']
 
 
 def test_the_harness_asks_the_one_preflight_for_the_main_role(monkeypatch):
     import agent_tool_harness as harness
 
+    _boundary(monkeypatch)
     calls = []
 
     def preflight(**kw):
@@ -119,8 +137,8 @@ def test_the_harness_protocol_probe_dials_the_main_role(monkeypatch):
     """P0 posts to the main llama wherever its resolver says it is."""
     import agent_tool_harness as harness
 
-    asked = _boundary(monkeypatch, down=('main.test',))
-    assert harness.probe_protocol() is None      # main down: P0 is skipped
+    asked = _boundary(monkeypatch)
+    assert harness.probe_protocol() is None      # refused: P0 is skipped
     assert asked == [_MAIN + '/chat/completions']
 
 

@@ -141,7 +141,7 @@ def analyze_window(w):
 
 def probe_protocol():
     """P0: which schema field does the live llama server actually render?"""
-    url = base.LLAMA_ROLES['main']().rstrip('/') + "/chat/completions"
+    url = base.llama_urls()['main'].rstrip('/') + "/chat/completions"
     print("\n== P0 protocol: does the main llama render `functions` / `tools`? ==")
     print("  ", url)
     fdef = {"name": "get_user_id", "description": "Return the user's id.",
