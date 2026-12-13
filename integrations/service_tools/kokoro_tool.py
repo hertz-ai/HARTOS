@@ -24,9 +24,13 @@ Public API (parent side):
   unload_kokoro() → None
 """
 
+import json
 import logging
+import os
+import sys
 from typing import Optional
 
+from core.process_supervisor import ProcessSupervisor
 from integrations.service_tools.gpu_worker import ToolWorker
 
 logger = logging.getLogger(__name__)
@@ -54,7 +58,14 @@ def _load():
     over the life of the worker process. On a modest consumer CPU the
     warm 82M model produces ~1x real-time speech, which beats every
     realtime-capable voice-clone engine at the same quality level.
+
+    When Nunba's auto setup has fetched audio.cpp (_start_audio_cpp), the
+    voice speaks through its server instead, and this pipeline is the
+    fallback: it loads only when that server is not set up or does not start.
     """
+    server = _start_audio_cpp()
+    if server is not None:
+        return server
     import torch
     try:
         from kokoro import KPipeline
@@ -112,6 +123,9 @@ def _synthesize(model, req: dict) -> dict:
     # parent so synthesize_text(..., speed=0.9) reaches Kokoro.
     speed = float(req.get('speed') or 1.0)
 
+    if model.get('server'):
+        return _synthesize_on_audio_cpp(model, text, voice, speed, output_path)
+
     import numpy as np
     import soundfile as sf
 
@@ -146,6 +160,220 @@ def _synthesize(model, req: dict) -> dict:
     }
 
 
+# ── audio.cpp (github.com/0xShug0/audio.cpp, Apache-2.0, C++ on ggml) ──
+# Nunba's auto setup fetches its server and the Kokoro GGUF the way it fetches
+# llama.cpp, and names them in this worker's environment (Nunba
+# tts/audio_cpp.py wire_worker): AUDIOCPP_SERVER and AUDIOCPP_MODEL, with
+# AUDIOCPP_ESPEAK_LIBRARY / AUDIOCPP_ESPEAK_DATA, which the server reads itself
+# for English (its src/models/kokoro_tts/g2p_multilingual.cpp).  The server is
+# a child of this worker, started and stopped by core.process_supervisor's
+# ProcessSupervisor (#110) and bound to the worker's life by
+# hevolveai_supervisor.JobHandle: the worker's start, idle stop and shutdown
+# are its own.  It runs on the CPU, whatever room the GPU has: the only
+# audio.cpp build set up here is the CPU one.
+
+_AUDIO_CPP_MODEL_ID = 'kokoro'
+# Its /health answered 12-23 s after the start on the owner's desktop
+# (2026-12-11, the GGUF on a disk drive, the CPU shared): it loads the model
+# first.  Under the ToolWorker's startup_timeout below, with room left for
+# the Python pipeline if the server never answers.
+_AUDIO_CPP_START_S = 40.0
+# One job for every server this worker starts: the server ends when this
+# worker ends, however it ends (a request timeout kills the worker, and no
+# atexit runs then).  Made at the first start; None off Windows or when it
+# cannot be made (the atexit stop is left).
+_AUDIO_CPP_JOB = None
+
+
+def _audio_cpp_job():
+    global _AUDIO_CPP_JOB
+    if _AUDIO_CPP_JOB is None and sys.platform == 'win32':
+        from integrations.agent_engine.hevolveai_supervisor import JobHandle
+        job = JobHandle(memory_ceiling=False)
+        if job.create() is not None:
+            _AUDIO_CPP_JOB = job
+    return _AUDIO_CPP_JOB
+
+
+class _AudioCppServer(ProcessSupervisor):
+    """audiocpp_server for this worker's Kokoro, run once: its output goes to
+    this worker's log, and a server that exits is started again only by the
+    next line (_synthesize_on_audio_cpp), never by a respawn loop."""
+
+    name = 'audiocpp_kokoro'
+    # A server that cannot be started (a file cut short): the Python pipeline speaks.
+    fatal_spawn_errors = (OSError,)
+
+    def __init__(self, exe: str, gguf: str, port: int) -> None:
+        super().__init__()
+        self.exe, self.gguf, self.port = exe, gguf, port
+
+    def start(self) -> None:
+        self._spawn_thread()
+
+    def _build_popen(self):
+        import subprocess
+
+        from core.subprocess_safe import no_window_kwargs
+        # Half the cores: llamacpp_manager's rule for the local server beside
+        # a GPU, as dvitts_tool's CPU voice takes it; not audio.cpp's fixed 4.
+        threads = max(1, (os.cpu_count() or 4) // 2)
+        cmd = [self.exe, '--host', '127.0.0.1', '--port', str(self.port),
+               '--backend', 'cpu', '--no-ui', '--task', 'tts', '--family', 'kokoro_tts',
+               '--mode', 'offline', '--model', self.gguf,
+               '--model-id', _AUDIO_CPP_MODEL_ID, '--threads', str(threads)]
+        # Its own stdin: this worker's stdin and stdout are the parent's protocol.
+        return cmd, dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, cwd=os.path.dirname(self.exe),
+                         text=True, encoding='utf-8', errors='replace',
+                         **no_window_kwargs())
+
+    def _on_started(self, proc) -> None:
+        job = _audio_cpp_job()
+        if job is not None:
+            job.assign(getattr(proc, '_handle', 0))
+
+    def _on_child_exit(self, rc, uptime) -> bool:
+        return True
+
+
+def _start_audio_cpp() -> Optional[dict]:
+    """Start audio.cpp's server with the Kokoro GGUF, when this worker's
+    environment names both and they are on disk, and say one line through it
+    (_warm_audio_cpp); the model ``_load`` returns, or None (nothing set up, or
+    a server that did not answer /health: the Python pipeline speaks)."""
+    exe = os.environ.get('AUDIOCPP_SERVER') or ''
+    gguf = os.environ.get('AUDIOCPP_MODEL') or ''
+    if not (os.path.isfile(exe) and os.path.isfile(gguf)):
+        return None
+    import atexit
+    import time
+    import urllib.request
+
+    from core.port_registry import find_free_port
+    server = _AudioCppServer(exe, gguf, find_free_port())
+    server.start()
+    atexit.register(server.stop)
+    url = f'http://127.0.0.1:{server.port}'
+    deadline = time.monotonic() + _AUDIO_CPP_START_S
+    why = 'no answer in time'
+    while time.monotonic() < deadline:
+        proc = server.proc
+        if not server.thread.is_alive() and (proc is None or proc.poll() is not None):
+            why = server.last_error or 'it exited'
+            break  # it could not be started, or it exited
+        try:
+            urllib.request.urlopen(url + '/health', timeout=1).close()
+        except OSError:
+            time.sleep(0.2)
+            continue
+        warm_from = time.monotonic()
+        failed = _warm_audio_cpp(url, deadline)
+        # server.proc read again: on Windows a connect to a port not yet
+        # listening keeps retrying inside the 1 s timeout, so the server can
+        # answer in the pass that read proc before it was started (hartos-91,
+        # 2026-12-12 11:25Z).
+        pid = getattr(server.proc, 'pid', None)
+        if failed is None:
+            logger.info("kokoro: speaking through audio.cpp on the CPU (%s, pid %s); "
+                        "its first line, nobody hears, took %.2f s",
+                        url, pid, time.monotonic() - warm_from)
+        else:
+            # Kept all the same: a server that ended on that line is started
+            # again by the next one (_synthesize_on_audio_cpp), as before the
+            # warm line, and one that ran out of time is only not warm.  The
+            # Python pipeline here would speak on its venv's torch, CPU on this
+            # desktop, for the worker's life (review rv_K1213 finding 2).
+            logger.warning("kokoro: speaking through audio.cpp on the CPU (%s, pid %s); "
+                           "its first line, nobody hears, failed (%s): the next line "
+                           "starts it again if it stopped", url, pid, failed)
+        return {'server': url, 'supervisor': server, 'device': 'cpu',
+                'male_voice': _MALE_VOICE}
+    logger.warning("kokoro: the audio.cpp server did not answer (%s); "
+                   "the Python pipeline speaks", why)
+    server.stop()
+    return None
+
+
+# The line the start says to the server, which nobody hears.
+_AUDIO_CPP_WARM_LINE = 'Hello.'
+
+
+def _speech_request(url: str, text: str, voice: str, speed: float):
+    """One line for the server: POST /v1/audio/speech as audio.cpp's API
+    documents it (app/server/api.md), a WAV back."""
+    import urllib.request
+    body = json.dumps({'model': _AUDIO_CPP_MODEL_ID, 'input': text, 'voice': voice,
+                       'response_format': 'wav', 'speed': speed}).encode('utf-8')
+    return urllib.request.Request(url + '/v1/audio/speech', data=body,
+                                  headers={'Content-Type': 'application/json'})
+
+
+def _warm_audio_cpp(url: str, deadline: float) -> Optional[str]:
+    """Say one short line through a server that just answered /health, before
+    any line a person hears.  A server's first request is its cold one (on
+    2026-12-11 two of them ended the server with GGML_ASSERT(ctx->mem_buffer
+    != NULL)), so it is paid here, inside the worker's start (owner
+    2026-12-13: "a warm up during startup to remove the first sentence
+    delay").  None when the server said it; else why not (the start keeps the
+    server either way: _start_audio_cpp)."""
+    import http.client
+    import time
+    import urllib.request
+    request = _speech_request(url, _AUDIO_CPP_WARM_LINE, _DEFAULT_VOICE, 1.0)
+    try:
+        with urllib.request.urlopen(
+                request, timeout=max(1.0, deadline - time.monotonic())) as response:
+            response.read()
+    except (OSError, http.client.HTTPException) as e:
+        # HTTPError, URLError and timeouts are OSErrors; a server that ends
+        # mid-answer gives IncompleteRead, an HTTPException.
+        return f'its first line failed: {e!r}'
+    return None
+
+
+def _synthesize_on_audio_cpp(model, text, voice, speed, output_path) -> dict:
+    """One line through the server's POST /v1/audio/speech, the WAV written to
+    ``output_path``; the same answer _synthesize gives, or its error.  A
+    server that has exited (live 2026-12-11: GGML_ASSERT on an allocation that
+    failed) is started once again first."""
+    if not model['supervisor'].is_running():
+        why = model['supervisor'].last_error
+        again = _start_audio_cpp()
+        if again is None:
+            return {'error': f"the audio.cpp server stopped ({why}) "
+                             f"and did not start again"}
+        model.update(again)
+    import urllib.error
+    import urllib.request
+    import wave
+    request = _speech_request(model['server'], text, voice, speed)
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            audio = response.read()
+    except urllib.error.HTTPError as e:
+        return {'error': f'audio.cpp answered {e.code}: '
+                         f'{e.read()[:300].decode("utf-8", "replace")}'}
+    except OSError as e:
+        return {'error': f'audio.cpp did not answer: {e}'}
+    with open(output_path, 'wb') as f:
+        f.write(audio)
+    try:
+        with wave.open(output_path, 'rb') as w:
+            sample_rate = w.getframerate()
+            duration = w.getnframes() / float(sample_rate)
+    except (wave.Error, EOFError) as e:
+        return {'error': f'audio.cpp gave no WAV: {e}'}
+    return {
+        'path': output_path,
+        'duration': round(duration, 2),
+        'sample_rate': sample_rate,
+        'engine': 'kokoro',
+        'device': model['device'],
+        'voice': voice,
+    }
+
+
 # ── Parent-side: one ToolWorker instance ─────────────────────────
 
 _tool = ToolWorker(
@@ -154,7 +382,7 @@ _tool = ToolWorker(
     vram_budget='tts_kokoro',
     output_subdir='kokoro/output',
     engine='kokoro',
-    startup_timeout=30.0,
+    startup_timeout=60.0,   # _AUDIO_CPP_START_S, then the Python pipeline's load
     request_timeout=45.0,
 )
 
