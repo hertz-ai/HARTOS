@@ -243,13 +243,16 @@ def sole_endpoint_function(tool_name: str, tool: Any) -> Optional[str]:
     2026 22:26 IST (research agent 1795014914479, local 4B): the crawl was
     attached and ran, and the step still GAVE_UP as naming no tool.
 
-    The two agree on WHICH function a tool name names, not on WHETHER a step
-    names the tool.  The attach is handed the names its caller reads off the
-    step (a leading "crawl4ai: ..."); the check also reads prose through
-    _text_names_tool ("Use crawl4ai to fetch ...", "... with crawl4ai").  On
-    such a step the check holds it to crawl4ai_crawl and the named attach
-    offers nothing (rv_942a's review of 942adc571: 18 saved desktop actions
-    have that shape, the same before and after it).
+    The two agree on WHICH function a tool name names.  WHETHER a step names
+    the tool is read by each caller.  The check reads prose through
+    _text_names_tool ("Use crawl4ai to fetch ...", "... with crawl4ai"), and
+    so does CREATE's per-step attach (create_recipe.
+    _attach_named_for_create_step, through text_named_tools, since
+    739409e08).  REUSE's per-step attach reads only the step's tool names
+    and its leading "crawl4ai: ..." title, so on a prose-only step in a
+    replay the check holds it to crawl4ai_crawl and the named attach offers
+    nothing (rv_942a's review of 942adc571 counted 18 saved desktop actions
+    of that shape; rv_7394's of 739409e08 names the gap).
     """
     endpoints = getattr(tool, 'endpoints', None) or {}
     if len(endpoints) != 1:
