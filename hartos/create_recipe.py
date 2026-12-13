@@ -954,7 +954,9 @@ def visual_execution(task_description: str, user_id: int, prompt_id: int):
     return 'done'
 
 def call_visual_task(task_description: str, user_id: int, prompt_id: int):
-    headers = {'Content-Type': 'application/json'}
+    from integrations.agent_engine.dispatch import _internal_auth_headers
+    headers = {'Content-Type': 'application/json',  # credential: see reuse_recipe.execute_python_file
+               **(_internal_auth_headers(user_id=str(user_id), role='user') or {})}
     url = f'{get_local_backend_url()}/visual_agent'  # see reuse_recipe.execute_python_file
 
     now = datetime.now()

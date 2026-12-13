@@ -1542,8 +1542,15 @@ def execute_python_file(task_description: str, user_id: int, prompt_id: int, act
     reports as failed while the server finishes it.
 
     Guarded by tests/unit/test_scheduled_job_reports_its_run.py.
+
+    The POST carries the node's own credential for the job's person
+    (dispatch._internal_auth_headers, role 'user'): /time_agent runs as the
+    account a credential proves (#125), and central's gate answered the
+    bare POST 401, so the run never happened there.
     """
-    headers = {'Content-Type': 'application/json'}
+    from integrations.agent_engine.dispatch import _internal_auth_headers
+    headers = {'Content-Type': 'application/json',
+               **(_internal_auth_headers(user_id=str(user_id), role='user') or {})}
     # get_local_backend_url(), not get_port("backend"): a bundled desktop serves
     # HARTOS in-process on :5000 and never binds :6777 (core/port_registry.py).
     url = f'{get_local_backend_url()}/time_agent'
@@ -1680,7 +1687,9 @@ def call_visual_task(task_description: str, user_id: int, prompt_id: int,
     if _visual_turn_is_running(user_id, prompt_id):
         return None
 
-    headers = {'Content-Type': 'application/json'}
+    from integrations.agent_engine.dispatch import _internal_auth_headers
+    headers = {'Content-Type': 'application/json',  # credential: see execute_python_file
+               **(_internal_auth_headers(user_id=str(user_id), role='user') or {})}
     url = f'{get_local_backend_url()}/visual_agent'  # see execute_python_file
 
     # Get current time in UTC for comparison
@@ -10841,8 +10850,8 @@ def _reuse_held_step_gate(user_prompt, request_id, resume=True):
 _CAMERA_WINDOW_HEADER = ("What this person's camera showed in the last 5 minutes "
                          "(captions of the camera, not their words):")
 # The lead of the sing line a spoken turn's seed carries (_reuse_seed_message),
-# for the same reason as the camera's: it sits after "Their words:", and the
-# 4B has read that region as the person's own (reuse_recipe ~4891-4905).
+# for the same reason as the camera's: it rides in the person's message, and
+# the 4B has read that message as the person's own (reuse_recipe ~4891-4905).
 _SING_LINE_HEADER = "How to answer a song on this spoken turn (from the app, not their words):"
 
 
@@ -10981,7 +10990,7 @@ def _reuse_seed_message(user_prompt, message):
     # on the banked recipes (review of 9adccbcaf): action 1's steps alone run
     # to 1547 tokens, and dispatch-first cut the user's request off the wire.
     # The steps are the redundant part (the recipe is also in the system
-    # prompt), so they sit last, where the cap eats them first.
+    # prompt), so they sit after the head, where the cap eats before it.
     # This request's turn start is set below only once its seed is built; a
     # seed that falls back to the bare words leaves none, so
     # _reuse_turn_written_reply never reads the PREVIOUS turn's start and
@@ -11017,7 +11026,7 @@ def _reuse_seed_message(user_prompt, message):
                      f"{_REUSE_REPLY_QUESTION.format(question=_question[:500]) if _question else ''}"
                      f"{_said}")
         # What this person's camera showed in the last five minutes rides
-        # with their words, so a turn sees the child turn away or leave
+        # in the same message, after the steps, so a turn sees the child turn away or leave
         # without the model having to think of calling the camera tool
         # (live 2026-11-10 on build 69: a toy car and an empty chair changed
         # nothing).  Nothing when there are no camera captions, and nothing
@@ -11026,7 +11035,7 @@ def _reuse_seed_message(user_prompt, message):
         # Which voice said what on this person's device (voiceprint), the
         # same rule as the camera: this person's own turn only.
         _voices = _reuse_voice_window(user_prompt, _rid)
-        # A turn the person hears is told how to sing next to their words, by
+        # A turn the person hears is told how to sing in the same message, by
         # the fast path's rule (hart_intelligence_entry.py _sing_line:
         # thread_local_data.get_turn_voice()) and its one text.  The system
         # prompt carries it too, but the seeded action wins: live 12-05 17:48
@@ -11054,7 +11063,15 @@ def _reuse_seed_message(user_prompt, message):
         # person's words.  In the head, every old order kept its windows and
         # sing line whole and the trim paid for them with the system prompt
         # (12-08: 51 of 234 4B bodies; design_r2 D3).
-        _seen = '\n\n'.join(w for w in (_ready, _sing, _camera, _voices) if w)
+        # A cut keeps a message's head and its END (ContextFit.keep_head_cut),
+        # so the middle goes first: the end of the steps and the windows
+        # before the last text.  The ready job and the sing line sit last: a
+        # ready job is handed once (ready_tool_jobs marks it here), and the
+        # sing line is how this turn may sing (review of 2a27e41fb, finding
+        # 1).  Still unlike the old head: a cut short enough can reach them,
+        # and the newest windows go before the steps' start.  The camera can
+        # be read again with the camera tool; the voice window has no tool.
+        _seen = '\n\n'.join(w for w in (_camera, _voices, _ready, _sing) if w)
         seeded = _build_reuse_action_message(
             user_prompt, current_action_id, user_words=words, after_steps=_seen)
         # Where this turn starts, for _reuse_turn_written_reply: the seed text
@@ -11203,8 +11220,10 @@ def _build_reuse_action_message(user_prompt, action_id, user_words=None, after_s
     goes between the two, so the per-message token cap -- which keeps a
     message's head -- cuts the redundant steps before the user's request.
     ``after_steps`` is the opening turn's app text (camera and voice windows,
-    sing line, ready jobs): it follows the steps, where the wire trim cuts
-    first, so no old order keeps it at the system prompt's cost.
+    ready jobs, sing line): it follows the steps, outside the head the wire
+    trim never cuts, so no old order keeps it at the system prompt's cost.
+    A cut keeps a message's head and its end, so within it the first text is
+    cut first and the last text last.
     Without either (actions 2..N) the message is byte-identical to before.
     """
     action_message = user_tasks[user_prompt].get_action(action_id - 1)['action']
