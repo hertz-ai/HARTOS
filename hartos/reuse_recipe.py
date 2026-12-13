@@ -11049,10 +11049,14 @@ def _reuse_seed_message(user_prompt, message):
         # this session's ledger (#186): the person's own turn only, once.
         _ready = (ready_tool_jobs(user_prompt, _rid)
                   if _reuse_request_is_a_person(_rid) else '')
-        _seen = '\n\n'.join(w for w in (_camera, _voices, _sing, _ready) if w)
+        # The app's own text follows the steps, so the head the wire trim never
+        # cuts (ContextFit.must_keep_head) is the marker, the action and the
+        # person's words.  In the head, every old order kept its windows and
+        # sing line whole and the trim paid for them with the system prompt
+        # (12-08: 51 of 234 4B bodies; design_r2 D3).
+        _seen = '\n\n'.join(w for w in (_ready, _sing, _camera, _voices) if w)
         seeded = _build_reuse_action_message(
-            user_prompt, current_action_id,
-            user_words=f"{words}\n\n{_seen}" if _seen else words)
+            user_prompt, current_action_id, user_words=words, after_steps=_seen)
         # Where this turn starts, for _reuse_turn_written_reply: the seed text
         # itself, found in the group log by exact content.
         _reuse_turn_start[user_prompt] = {'seed_text': seeded}
@@ -11190,15 +11194,18 @@ def _saved_action_without_values(action):
     return dict(action, recipe=shown)
 
 
-def _build_reuse_action_message(user_prompt, action_id, user_words=None):
+def _build_reuse_action_message(user_prompt, action_id, user_words=None, after_steps=None):
     """Build the action execution message for REUSE mode.
 
     ONE format for every dispatch: the marker line first (the only thing
-    ``lifecycle_hooks.dispatch_action_id`` reads), the steps last.
+    ``lifecycle_hooks.dispatch_action_id`` reads), then the steps.
     ``user_words`` is for the opening turn only (``_reuse_seed_message``): it
     goes between the two, so the per-message token cap -- which keeps a
     message's head -- cuts the redundant steps before the user's request.
-    Without it (actions 2..N) the message is byte-identical to before.
+    ``after_steps`` is the opening turn's app text (camera and voice windows,
+    sing line, ready jobs): it follows the steps, where the wire trim cuts
+    first, so no old order keeps it at the system prompt's cost.
+    Without either (actions 2..N) the message is byte-identical to before.
     """
     action_message = user_tasks[user_prompt].get_action(action_id - 1)['action']
     recipe_actions = recipes[user_prompt].get('actions', [])
@@ -11228,7 +11235,10 @@ def _build_reuse_action_message(user_prompt, action_id, user_words=None):
     # to reach the next action only as an old chat turn, which the wire
     # trim drops first.  Unchanged when it depends on nothing.
     from hartos.helper_ledger import order_with_results, session_seats
-    return order_with_results(head, f"{ACTION_STEPS_SEPARATOR}{steps}",
+    tail = f"{ACTION_STEPS_SEPARATOR}{steps}"
+    if after_steps:
+        tail = f"{tail}\n\n{after_steps}"
+    return order_with_results(head, tail,
                               _reuse_session_ledger(user_prompt), recipe_actions,
                               action_id, user_id=str(user_prompt).split('_', 1)[0],
                               seats=session_seats(user_prompt))
