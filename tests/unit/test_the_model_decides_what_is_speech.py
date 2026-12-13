@@ -306,14 +306,28 @@ class AnUnsureWindowIsDecodedInThePersonsLanguage(unittest.TestCase):
         self._decode(model, languages=['ta', 'en'])
         self.assertEqual(model.calls[0][1]['language'], 'fr')
 
-    def test_a_window_longer_than_whispers_own_segment_keeps_per_segment_detection(self):
-        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30})
+    def test_a_window_longer_than_whispers_own_segment_is_narrowed_too(self):
+        # Live 2026-12-13, installed build #48: 14 of 292 open-mic finals were
+        # longer than Whisper's own 30 s segment and were left out of the
+        # narrowing, so each 30 s of them was decoded in Whisper's own guess
+        # (dropped segments read nn 19 times and jw 5, repetition ratio 9 to
+        # 21) and they took 299 of the day's 901 s of decode.  A long window
+        # is decoded by the same rule as a short one.  What that costs: its
+        # one language comes from its first 30 s (what detect_language
+        # scores), and a turn that changes language after them is decoded in
+        # the first.
+        model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30, 'ta': 0.10})
         _, audio = self._decode(model, seconds=45.0, languages=['ta', 'en'])
         source, kwargs = model.calls[0]
-        self.assertEqual(model.guessed, 0)
+        self.assertEqual(model.guessed, 1)
         self.assertIs(source, audio, 'the clip is read once, not again by the decode')
-        self.assertIs(kwargs['multilingual'], True)
-        self.assertNotIn('language', kwargs)
+        self.assertEqual(kwargs['language'], 'en')
+        self.assertNotIn('multilingual', kwargs)
+
+    def test_a_sure_guess_on_a_long_window_is_used_whatever_the_set(self):
+        model = _Guessing('fr', 0.91, {'fr': 0.91, 'en': 0.05, 'ta': 0.01})
+        self._decode(model, seconds=45.0, languages=['ta', 'en'])
+        self.assertEqual(model.calls[0][1]['language'], 'fr')
 
     def test_a_forced_language_is_never_narrowed(self):
         model = _Guessing('nn', 0.40, {'nn': 0.40, 'en': 0.30})

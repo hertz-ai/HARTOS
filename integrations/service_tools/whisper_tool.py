@@ -750,12 +750,19 @@ def _narrowed_language(model, audio_path, languages):
     person's languages and English, core.user_lang.stt_languages) Whisper
     scores highest, so a language they are learning is chosen when it scores
     highest, as the one they speak is.  code None decodes the window as
-    before, from the same array: a window longer than the model's own 30 s
-    segment keeps the per-segment detection multilingual gives it, a model
-    with no language head has nothing to choose, and a person whose own
+    before, from the same array: a model with no language head has nothing
+    to choose, and a person whose own
     language Whisper cannot decode (Konkani, Odia, ...) keeps Whisper's own
     guess instead of being pushed into English (owner 2026-12-05: the
     narrower "shd not penalise" a person's language).
+
+    A window longer than the model's own 30 s segment is decoded by the same
+    rule (live 2026-12-13: left to per-segment detection, such windows were
+    decoded in nn and jw and looped).  Two costs: the whole window gets one
+    code, so a turn that changes language after a segment is decoded in the
+    first language; and the code is chosen from the window's first 30 s
+    (what detect_language scores), so when those hold only room sound the
+    choice rests on it.
 
     Costs what the decode it replaces did: one encoder pass for the guess and
     one for the decode, which no longer guesses (faster-whisper detects
@@ -764,7 +771,7 @@ def _narrowed_language(model, audio_path, languages):
     from faster_whisper.audio import decode_audio
     extractor = model.feature_extractor
     audio = decode_audio(audio_path, sampling_rate=extractor.sampling_rate)
-    if len(audio) > extractor.n_samples or not getattr(model.model, 'is_multilingual', False):
+    if not getattr(model.model, 'is_multilingual', False):
         return audio, None
     known = set(model.supported_languages)
     allowed = [code for code in languages if code in known]
