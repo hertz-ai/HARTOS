@@ -125,6 +125,22 @@ def _value():
     return get_ai_key_vault().get_tool_key(NAME) or ''
 
 
+@pytest.fixture
+def owner_account():
+    """The owner's users row: the door takes the owner's allowed phone as
+    this account (H4).  Removed after, so no other test sees it."""
+    from integrations.social.models import User
+    with db_session() as db:
+        added = not db.query(User).filter_by(id=PHONE_USER).first()
+        if added:
+            db.add(User(id=PHONE_USER, username='owner-285', display_name='Owner',
+                        user_type='human'))
+    yield PHONE_USER
+    if added:
+        with db_session() as db:
+            db.query(User).filter_by(id=PHONE_USER).delete()
+
+
 def test_the_three_consent_calls_resolve_to_the_desktops_own_route():
     assert aliases.resolve('POST', CONSENT) == '/api/social/consent'
     assert aliases.resolve('POST', CONSENT + '/decline') == '/api/social/consent/decline'
@@ -164,9 +180,11 @@ def test_the_rows_that_were_there_are_still_there():
                 f'GET {CLOUD} /uploads/ 15',
                 # 70883ca02 (#169): the create screens' voice step and the Persona list
                 f'POST {CLOUD} /makeit/upload_audio/ 15',
-                f'GET {CLOUD} /db/get_all_images/ 15'):
+                f'GET {CLOUD} /db/get_all_images/ 15',
+                # #282 (13 Dec): a reply's spoken sentence, for a phone off the home network
+                f'GET {CLOUD} /tts/audio/ 15'):
         assert row in served
-    assert len(served) == 13   # the ten above and the three consent ROWS
+    assert len(served) == 14   # the eleven above and the three consent ROWS
 
 
 def test_a_desktop_without_the_consent_route_claims_none_of_them():
@@ -174,13 +192,15 @@ def test_a_desktop_without_the_consent_route_claims_none_of_them():
     assert [r for r in aliases.on_host(app) if 'consent' in r.path] == []
 
 
-def test_the_phones_answer_reaches_the_real_consent_door(desktop, phone, monkeypatch):  # noqa: F811
+def test_the_phones_answer_reaches_the_real_consent_door(
+        desktop, phone, owner_account, monkeypatch):  # noqa: F811
     """The device link carries the call into the desktop's own route, through
     the gate, as a remote caller.  The door's own sign-in rule then decides:
-    it knows an account token, and a phone's device token is not one yet
-    (design step H4, built after the device-token user check lands), so the
-    answer is its 401 and nothing is stored.  ``not_here`` would have sent
-    the password to the cloud; this never does."""
+    the phone's device token is no account token, and the call names the ask
+    it answers, so the door takes the owner's allowed phone as the owner
+    (design step H4).  Live 13 Dec 18:03:45 (#285): the owner's OK from the
+    S23 off Wi-Fi was refused 401 unknown_token here.  ``not_here`` would
+    have sent the password to the cloud; this never does."""
     from integrations.social import auth
     asked = []
     real = auth._get_user_from_token
@@ -197,17 +217,108 @@ def test_the_phones_answer_reaches_the_real_consent_door(desktop, phone, monkeyp
     assert len(replies) == 1
     reply = replies[0]
     assert reply['type'] == 'api_reply', 'claimed: never not_here'
-    assert asked == [token], "the consent route's own sign-in was asked"
-    assert reply.get('status') == 401
+    assert asked == [token], "the consent route's own sign-in was asked first"
+    assert reply.get('status') == 201, reply
     assert SECRET not in str(_body(reply))
+    assert _value() == SECRET and not _open(desktop.ask)
+
+
+def test_the_owners_phone_reads_and_declines_its_ask_by_request_id(
+        desktop, phone, owner_account):  # noqa: F811
+    """The phone's own token, nothing stood in: the read of one ask and the
+    no for it."""
+    with _installed(desktop):
+        assert adapter.install(desktop.app)
+        link = _owners_link(phone)
+        read = _ask(link, _api(phone, CONSENT + '?request_id=' + desktop.ask,
+                               method='GET'))[0]
+        no = _ask(link, _api(phone, CONSENT + '/decline', body={
+            'consent_type': 'credential', 'request_id': desktop.ask,
+            'user_id': PHONE_USER}), rid='a-2')[0]
+    assert read.get('status') == 200, read
+    [row] = _body(read)['data']['consents']
+    assert (row['id'], row['scope'], row['node_id']) == (desktop.ask, SCOPE, NODE)
+    assert no.get('status') == 200, no
+    assert _body(no)['data'] == {'declined': True, 'id': desktop.ask}
+    assert not _open(desktop.ask) and _value() == ''
+
+
+def test_the_owners_phone_names_no_ask_and_is_refused(
+        desktop, phone, owner_account):  # noqa: F811
+    """H4 stays narrow: the phone answers or reads one ask by its request_id;
+    it can never grant a consent nobody asked for, nor list the owner's."""
+    with _installed(desktop):
+        assert adapter.install(desktop.app)
+        link = _owners_link(phone)
+        grant = _ask(link, _api(phone, CONSENT, body={
+            'consent_type': 'credential', 'scope': SCOPE, 'node_id': NODE,
+            'user_id': PHONE_USER, 'value': SECRET}))[0]
+        listed = _ask(link, _api(phone, CONSENT, method='GET'), rid='a-2')[0]
+    assert grant.get('status') == 401, grant
+    assert listed.get('status') == 401, listed
+    assert _value() == '' and _open(desktop.ask)
+
+
+def test_the_owners_phone_opens_no_other_consent_door(
+        desktop, phone, owner_account, monkeypatch):  # noqa: F811
+    """Revoke, later and reopen are no device-link rows and take no phone,
+    even one naming the ask: the door's own sign-in refuses it."""
+    from integrations.social import auth
+    asked = []
+    real = auth._get_user_from_token
+    monkeypatch.setattr(auth, '_get_user_from_token',
+                        lambda token: asked.append(token) or real(token))
+    with _installed(desktop):
+        _owners_link(phone)
+        client = desktop.app.test_client()
+        for path in ('/api/social/consent/revoke', '/api/social/consent/later',
+                     '/api/social/consent/reopen'):
+            r = client.post(path, json={'request_id': desktop.ask, 'consent_id': desktop.ask,
+                                        'consent_type': 'credential', 'scope': SCOPE},
+                            headers={'Authorization': 'Bearer ' + phone.token()})
+            assert r.status_code == 401, (path, r.status_code, r.get_data(as_text=True))
+    assert len(asked) == 3, 'each door ran its own sign-in'
+    assert _open(desktop.ask)
+
+
+def test_a_phone_allowed_as_another_account_answers_none_of_the_owners_asks(
+        desktop, phone, owner_account):  # noqa: F811
+    """Allowed, but as account 10077: it speaks for nobody here (review of
+    ec468c821, C2)."""
+    from tests.unit.test_device_access_gate import Phone, pair
+    other = Phone(user_id='10077', username='Someone else')
+    with _installed(desktop):
+        assert adapter.install(desktop.app)
+        _owners_link(phone)
+        pair(other, PHONE_USER)  # the owner allows it, signed in as 10077
+        link = _accept(_hello(other, other.token()))
+        reply = _ask(link, _api(other, CONSENT, body={
+            'consent_type': 'credential', 'request_id': desktop.ask,
+            'scope': SCOPE, 'node_id': NODE, 'user_id': '10077',
+            'value': SECRET}))[0]
+    assert reply.get('status') == 401, reply
+    assert _value() == '' and _open(desktop.ask)
+
+
+def test_with_no_users_row_for_the_owner_the_phone_is_refused(desktop, phone):  # noqa: F811
+    """The owner's phone stands for the owner's account; with no such
+    account on this desktop it stands for nobody."""
+    with _installed(desktop):
+        assert adapter.install(desktop.app)
+        link = _owners_link(phone)
+        reply = _ask(link, _api(phone, CONSENT, body={
+            'consent_type': 'credential', 'request_id': desktop.ask,
+            'scope': SCOPE, 'node_id': NODE, 'user_id': PHONE_USER,
+            'value': SECRET}))[0]
+    assert reply.get('status') == 401, reply
     assert _value() == '' and _open(desktop.ask)
 
 
 def test_with_the_owner_known_the_answer_over_the_link_is_stored_on_the_desktop(
         desktop, phone, monkeypatch):  # noqa: F811
-    """The same call once the door knows the caller as the owner (stood in
-    for here; H4 will make the door take the owner's allowed phone): the
-    real route binds the answer to its ask and this node, stores the value
+    """The same call with an account token for the owner (stood in for
+    here; the phone's own token is test_the_phones_answer_reaches_the_real_
+    consent_door): the real route binds the answer to its ask and this node, stores the value
     in this desktop's vault, and closes the ask."""
     from integrations.social import auth
     from integrations.social.models import get_db

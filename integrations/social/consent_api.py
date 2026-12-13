@@ -74,7 +74,7 @@ from typing import Any, Optional
 
 from flask import Blueprint, g, jsonify, request
 
-from .auth import require_auth
+from .auth import answered_by_owners_phone, require_auth
 from .models import UserConsent
 from .consent_service import (
     ConsentService, agent_display_name, agent_state, device_fingerprint,
@@ -93,7 +93,19 @@ from .api_common import _ok, _err  # single-sourced envelope helpers (#97)
 
 
 def _json() -> dict[str, Any]:
-    return request.get_json(force=True, silent=True) or {}
+    body = request.get_json(force=True, silent=True)
+    # An object only: a JSON array or scalar is no body here (rv_285b N1: a refused
+    # caller's array body raised in _names_an_ask, a 500 instead of the 401).
+    return body if isinstance(body, dict) else {}
+
+
+def _names_an_ask() -> bool:
+    """True when this call answers one ask by its request_id (the body's, or
+    ?request_id= on the read): the only calls the owner's allowed phone may
+    make here (auth.answered_by_owners_phone, design step H4).  The
+    type-and-scope grant and the full list stay account-only."""
+    rid = _json().get('request_id') if request.method == 'POST' else request.args.get('request_id')
+    return bool(str(rid or '').strip())
 
 
 def _user_id() -> Optional[str]:
@@ -563,6 +575,7 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
 
 @consent_bp.route('/consent', methods=['POST'])
 @require_auth
+@answered_by_owners_phone(_names_an_ask)
 def grant_consent():
     """Grant a consent.  ALWAYS appends a new row — never updates an
     existing one — so the audit log of grant events is immutable.
@@ -909,6 +922,7 @@ def _owner_replied(uid: str, ask: UserConsent, words: str) -> None:
 
 @consent_bp.route('/consent/decline', methods=['POST'])
 @require_auth
+@answered_by_owners_phone(_names_an_ask)
 def decline_consent():
     """Say no to a pending ask: the "Don't allow" answer on a consent card.
 
@@ -1050,6 +1064,7 @@ def reopen_consent():
 
 @consent_bp.route('/consent', methods=['GET'])
 @require_auth
+@answered_by_owners_phone(_names_an_ask)
 def list_consents():
     """List the caller's consent rows (newest-first by granted_at).
 
