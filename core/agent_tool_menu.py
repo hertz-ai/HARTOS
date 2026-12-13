@@ -589,8 +589,8 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
                 agent._hart_turn_protect = set(asked)
             except Exception:
                 pass
-        keep_first = ({'request_tools'} | asked
-                      | set(getattr(agent, '_hart_turn_protect', None) or ()))
+        # request_tools is not listed: _rank puts it first on its own.
+        keep_first = asked | set(getattr(agent, '_hart_turn_protect', None) or ())
         # Handed to the agent outside the per-action door: see the docstring.
         given = set(getattr(agent, '_hart_given_tools', None) or ())
         if asked and not turn_protect:
