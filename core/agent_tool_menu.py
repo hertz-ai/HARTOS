@@ -622,6 +622,13 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
             idx, entry = item
             name = ((entry.get('function') or {}).get('name')
                     if isinstance(entry, dict) else None)
+            if name == 'request_tools':
+                # Keep order 1: defer_helper_schema never drops it, so the
+                # room is charged for it first.  Ranked with the protected
+                # names by registration order, one registered after them went
+                # uncounted once they filled the room (rv_200c N1: 2641 tok
+                # against a 2560 room).
+                return (-1, idx)
             if name in keep_first:
                 return (0, idx)
             if name in MAIN_LEG_CORE_TOOLS:

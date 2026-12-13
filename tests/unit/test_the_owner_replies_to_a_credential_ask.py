@@ -155,10 +155,44 @@ def test_a_value_entered_after_the_words_wins(world, phone, turns):
     assert 'is stored' in told and WORDS not in told, told
 
 
+def _rejected(agent):
+    """The agent's ask after the site refused the saved value."""
+    import json
+    from hartos.ai_key_vault import request_credential
+    return request_credential(json.dumps(dict(json.loads(ASK), rejected=True)),
+                              agent_id=agent)
+
+
+def _saved_then_rejected(world, phone, agent):
+    """The owner typed the value on the phone card, then the site refused
+    it and the card came back: the request_id of that card."""
+    from hartos.ai_key_vault import request_credential
+    from tests.unit.test_the_phone_answers_a_credential_ask import SECRET
+    request_credential(ASK, agent_id=agent)
+    typed = phone('', {'request_id': _pushed_request_id(world), 'value': SECRET})
+    assert typed.status_code == 201, typed.get_json()
+    world.clear()
+    _rejected(agent)
+    return _pushed_request_id(world)
+
+
+def _saved_value():
+    """(the saved value is granted, the vault still holds it)."""
+    from hartos.ai_key_vault import get_ai_key_vault
+    from integrations.social.consent_service import ConsentService
+    from integrations.social.models import db_session
+    from tests.unit.test_the_phone_answers_a_credential_ask import NAME, SECRET
+    with db_session() as db:
+        kept = ConsentService.active_grant(db, OWNER, 'credential', SCOPE)
+    return kept is not None, get_ai_key_vault().get_tool_key(NAME) == SECRET
+
+
 @pytest.mark.parametrize('agent', [AGENT, None])
 @pytest.mark.parametrize('answer, value_kept', [
     ({'reply': 'It is right, the site was down'}, True),
     ({'dont_have': True}, True),
+    ({'reply': 'never mind', 'never_ask_again': True}, True),
+    ({'dont_have': True, 'never_ask_again': True}, True),
     ({'consent_type': 'credential'}, False),
 ])
 def test_words_on_the_card_after_a_rejected_login_keep_the_saved_value(
@@ -167,33 +201,63 @@ def test_words_on_the_card_after_a_rejected_login_keep_the_saved_value(
     owner's words on it are no refusal of that value: it stays granted and
     in the vault, whether the ask names an agent or none (a channel's own
     login: marketing_tools post_to_channel, trends daily_job's research
-    account).  Don't allow on the same card ends it for every agent
-    (decline).  The value is the one typed on the phone card, which the
-    vault takes back when its grant ends (rv_cred F1 on 5eecf1493: on an
-    ask with no agent the words ended the grant and the vault took the
-    value back).  Either answer closes the card on every surface: the
+    account), and with "never ask again" too (owner, 12 Dec: "why would we
+    delete whjat agent already knows").  Don't allow on the same card ends
+    it for every agent (decline).  The value is the one typed on the phone
+    card, which the vault takes back when its grant ends (rv_cred F1 on
+    5eecf1493: on an ask with no agent the words ended the grant and the
+    vault took the value back; R1 on c763a907d: so did words with
+    never_ask_again).  Either answer closes the card on every surface: the
     desktop closes a consent card on consent.revoked for its ask."""
-    import json
-    from hartos.ai_key_vault import get_ai_key_vault, request_credential
-    from integrations.social.consent_service import ConsentService
-    from integrations.social.models import db_session
-    from tests.unit.test_the_phone_answers_a_credential_ask import NAME, SECRET
-    request_credential(ASK, agent_id=agent)
-    typed = phone('', {'request_id': _pushed_request_id(world), 'value': SECRET})
-    assert typed.status_code == 201, typed.get_json()
-    world.clear()
-    request_credential(json.dumps(dict(json.loads(ASK), rejected=True)),
-                       agent_id=agent)
+    rid = _saved_then_rejected(world, phone, agent)
 
-    resp = phone('/decline', dict(answer, request_id=_pushed_request_id(world)))
+    resp = phone('/decline', dict(answer, request_id=rid))
 
     assert resp.status_code == 200, resp.get_json()
-    with db_session() as db:
-        kept = ConsentService.active_grant(db, OWNER, 'credential', SCOPE)
-    stored = get_ai_key_vault().get_tool_key(NAME) == SECRET
-    assert (kept is not None, stored) == (value_kept, value_kept)
+    assert _saved_value() == (value_kept, value_kept)
     assert any(t == 'consent.revoked' and d['scope'] == SCOPE
                and d['agent_id'] == agent for t, d, _ in world), world
+
+
+@pytest.mark.parametrize('agent', [AGENT, None])
+def test_words_with_never_ask_again_still_stand_as_a_no(world, phone, turns,
+                                                        agent):
+    """"Never ask again" with the owner's words is the owner's no for good to
+    this ask: the agent that tries the refused value again hears the words
+    once, then is told the owner said no, and no card goes out.  The saved
+    value is left as it is."""
+    rid = _saved_then_rejected(world, phone, agent)
+    resp = phone('/decline', {'request_id': rid, 'reply': WORDS,
+                              'never_ask_again': True})
+    assert resp.status_code == 200, resp.get_json()
+    world.clear()
+    assert WORDS in _rejected(agent)
+    assert 'said no' in _rejected(agent)
+    assert _cards(world) == []
+    assert _saved_value() == (True, True)
+
+
+@pytest.mark.parametrize('agent', [AGENT, None])
+def test_words_when_the_grants_cannot_be_read_keep_the_saved_value(
+        world, phone, turns, monkeypatch, agent):
+    """The consent table cannot be read while the words' no is announced (a
+    locked SQLite file, a dropped MySQL connection; 'database is locked' is
+    recorded live in this codebase).  The words ended no grant, so nothing
+    that runs for an ended grant may run: the vault reads grants it cannot
+    read as all ended and takes the value out (rv_cred R2 on c763a907d:
+    the grant stayed and the value was gone)."""
+    from sqlalchemy.exc import OperationalError
+    from integrations.social.consent_service import ConsentService
+    rid = _saved_then_rejected(world, phone, agent)
+
+    def locked(*a, **k):
+        raise OperationalError('SELECT', {}, Exception('database is locked'))
+    with monkeypatch.context() as during:
+        during.setattr(ConsentService, 'list_consents', staticmethod(locked))
+        resp = phone('/decline', {'request_id': rid, 'dont_have': True})
+
+    assert resp.status_code == 200, resp.get_json()
+    assert _saved_value() == (True, True)
 
 
 def test_a_plain_no_still_stands_and_sends_no_turn(world, phone, turns):

@@ -1397,8 +1397,11 @@ class ConsentService:
         and it leaves every grant as it is: the owner's words on the card
         that came back after a rejected login ("it is right, the site was
         down") do not say "stop using what I entered", for an ask that
-        names an agent or none.  With no open ask there is nothing to
-        answer (None).
+        names an agent or none.  With ``never_ask_again`` too the no on
+        those ask rows stands (it is not taken back), so the agent is told
+        the owner said no; the grants and the vault's value still stay
+        (owner 2026-12-12: "why would we delete whjat agent already
+        knows").  With no open ask there is nothing to answer (None).
 
         For a 'credential' ask the no also ends the saved value's grants
         (agent None, which the card's Accept writes): the owner saying no on
@@ -1451,27 +1454,33 @@ class ConsentService:
         # phone drop for a card never shown).
         open_asks = _ask_rows(db, user_id, consent_type, scope, agent_id)
         asked = [row.id for row in open_asks]
-        if this_request_only and not never_ask_again:
+        if this_request_only:
             # The owner's words on the card answer its open asks and nothing
-            # else: each is declined and taken back in the same write
-            # (reopened_at = revoked_at), as the phone's no above declines
-            # its asks, so a grant on file stays and so does the value the
-            # vault holds for it.  Through revoke_consent an ask that names
-            # no agent shares the saved value's combination (agent None),
-            # so the words ended that grant and the vault took the value
-            # back (rv_cred F1 on 5eecf1493).  Announced as any no is: the
-            # desktop closes a consent card on consent.revoked for its ask,
-            # and the vault and mailbox hooks read the grants left, which
-            # this no does not touch.  No open ask: nothing to answer.
+            # else: each is declined, as the phone's no above declines its
+            # asks, so a grant on file stays and so does the value the vault
+            # holds for it.  Taken back in the same write (reopened_at =
+            # revoked_at) unless the owner also said never ask again; then
+            # the no on the ask stands and declined() reads it.  Through
+            # revoke_consent an ask that names no agent shares the saved
+            # value's combination (agent None), so the words ended that
+            # grant and the vault took the value back (rv_cred F1 on
+            # 5eecf1493; R1 on c763a907d, with never_ask_again).  Announced
+            # as any no is: the desktop closes a consent card on
+            # consent.revoked for its ask.  No grant ended, so the hooks for
+            # an ended grant do not run (grants_ended=False): the vault's
+            # takes the value back when it cannot read the grants left
+            # (rv_cred R2 on c763a907d).  No open ask: nothing to answer.
             if not open_asks:
                 return None
             now = datetime.utcnow()
             for row in open_asks:
                 row.revoked_at = now
-                row.reopened_at = now
+                if not never_ask_again:
+                    row.reopened_at = now
             db.flush()
             ConsentService.announce_revocation(user_id, consent_type, scope,
-                                               agent_id, db=db)
+                                               agent_id, db=db,
+                                               grants_ended=False)
             _drop_asks(db, user_id, asked)
             return open_asks[0]
         # Read before the no is written: "nothing allows the agent now".
@@ -1990,7 +1999,8 @@ class ConsentService:
 
     @staticmethod
     def announce_revocation(user_id: str, consent_type: str,
-                            scope: str = '*', agent_id=None, db=None):
+                            scope: str = '*', agent_id=None, db=None,
+                            grants_ended: bool = True):
         """Fire the immutable-audit entry + ``consent.revoked`` broadcast for a
         revocation. PUBLIC on purpose: a surface that revokes by its own row
         model (the append-only ``consent_api`` UI path cannot delegate the WRITE
@@ -2012,7 +2022,14 @@ class ConsentService:
         agent is allowed has to hear a turn-off made in chat (review of
         0be16584a: the first such no was silent and the second was not).
         consent.revoked rings no phone; dropping a card from the phone is
-        decline's, and only for an ask that was open."""
+        decline's, and only for an ask that was open.
+
+        ``grants_ended`` False: the no answered asks and ended no grant (the
+        owner's words on a credential card, decline this_request_only), so
+        the vault's take-back and the mailbox goals, which act on an ended
+        grant, do not run.  The vault's hook reads the grants left and,
+        when that read fails, takes the value back as if the last grant
+        had ended (rv_cred R2 on c763a907d)."""
         _audit('consent', actor_id=user_id,
                action=f'consent.revoked:{consent_type}',
                detail={'scope': scope, 'agent_id': agent_id})
@@ -2036,13 +2053,14 @@ class ConsentService:
             _embodied_feed_from_consent(consent_type, False)
         # Writes goals, and reads which credential grants are left, so after
         # the revoke's commit when the caller hands its session (both revoke
-        # paths do); a caller outside any transaction gets it at once.
-        if db is not None:
+        # paths do); a caller outside any transaction gets it at once.  A no
+        # that ended no grant has nothing for them to act on.
+        if grants_ended and db is not None:
             after_commit(db, lambda: _mailbox_goals_from_consent(
                 user_id, consent_type, scope, False))
             after_commit(db, lambda: _vault_value_from_consent(
                 consent_type, scope))
-        else:
+        elif grants_ended:
             _mailbox_goals_from_consent(user_id, consent_type, scope, False)
             _vault_value_from_consent(consent_type, scope)
         # A phone taken away stops acting over the link it has open
