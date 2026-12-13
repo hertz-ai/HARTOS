@@ -10,8 +10,8 @@ kept its copy whole, so the trim paid for them with the system prompt.  The
 memory sink stored the same head as what the person said: 193 stored rows
 carried a window header (192 voice, 1 camera).
 
-Now the app's text follows the steps, where the trim cuts first, and the head
-is the marker, the action and the person's words.  The memory sink reads a
+Now the app's text follows the steps, outside the head the trim never cuts,
+and the head is the marker, the action and the person's words.  The memory sink reads a
 person seat's step line for the words only, as it does ChatInstructor's.
 
 Design: ctx_budget/design_r2.md D3 + D4, review rv_r2 (stage 1).  The reply
@@ -132,6 +132,26 @@ class TestOnlyThePersonsWordsStayInTheHead(unittest.TestCase):
         self.assertIn(_ACTION, cut)
         for text in self._app_texts():
             self.assertNotIn(text, cut)
+
+    def test_a_short_cut_keeps_the_ready_job_and_the_sing_line(self):
+        """The cut keeps a message's head and its end, so what sits last
+        survives longest.  A ready job is handed once (ready_tool_jobs marks it
+        at build) and the sing line is how this turn may sing: they sit last,
+        and the windows go before them (review of 2a27e41fb, finding 1)."""
+        seed = self._seed()
+        line = tts_text_normalizer.SING_TAG_INSTRUCTION
+        self.assertLess(seed.index(_CAMERA), seed.index(_READY))
+        self.assertLess(seed.index(_VOICES), seed.index(_READY))
+        self.assertLess(seed.index(_READY), seed.index(line))
+        self.assertTrue(seed.endswith(line), seed[-80:])
+        keep = ContextFit.must_keep_head(seed)
+        tail = len(seed) - seed.index(_READY)
+        cut = ContextFit.keep_head_cut(seed, keep, tail, '[cut]')
+        self.assertIn(_WORDS, cut)
+        self.assertIn(_READY, cut)
+        self.assertIn(line, cut)
+        self.assertNotIn(_CAMERA, cut)
+        self.assertNotIn(_VOICES, cut)
 
     def test_a_turn_with_no_app_text_is_as_before(self):
         thread_local_data.set_turn_voice(None)
