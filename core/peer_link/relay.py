@@ -58,6 +58,16 @@ MAX_FRAME_BYTES = 8 * 1024 * 1024
 #: topic cannot grow it without bound.  A HELLO past this is dropped.
 MAX_CONVERSATIONS = 64
 
+#: The relay session's WebSocket keepalive (autobahn's own auto-ping), in
+#: seconds: the values the app's WAMP connection uses (Android
+#: AutobahnConnectionManager, TransportOptions 20 / 80).  An idle relay sends
+#: nothing, so a session the router no longer holds went unnoticed: measured
+#: 13 Dec (#282), the desktop's relay socket stayed ESTABLISHED from 13:49
+#: while the router held no session for it, and every phone HELLO went
+#: unanswered.  An unanswered ping ends the session and _run joins again.
+RELAY_PING_INTERVAL_S = 20
+RELAY_PING_TIMEOUT_S = 80
+
 #: Frames queued for one link before the oldest are refused.
 _INBOX_FRAMES = 1024
 
@@ -198,8 +208,11 @@ class WampRelayTransport:
         def _session_on(url: str) -> tuple:
             """One session on one router URL, until it ends: (joined, lived),
             lived when it lasted a while."""
-            component = Component(transports=[{'url': url, 'max_retries': 0}],
-                                  realm=transport.realm)
+            component = Component(transports=[{
+                'url': url, 'max_retries': 0,
+                'options': {'auto_ping_interval': RELAY_PING_INTERVAL_S,
+                            'auto_ping_timeout': RELAY_PING_TIMEOUT_S}}],
+                realm=transport.realm)
             joined = []
 
             @component.on_join

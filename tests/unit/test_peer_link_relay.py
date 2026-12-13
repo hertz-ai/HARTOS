@@ -773,3 +773,79 @@ def test_untrusted_text_in_a_hello_cannot_forge_or_flood_the_log(router, caplog)
         router.deliver(relay_topic('node-b'), {'c': 'conv-forge', 'r': forged, 'b': hello})
     line = next(r.getMessage() for r in caplog.records if 'PeerLink relay HELLO on' in r.getMessage())
     assert '\n' not in line and len(line) < 400
+
+
+def _silent_router():
+    """A WebSocket server that completes the upgrade and then answers nothing, no WAMP
+    welcome and no pong: the router side of a relay session that is gone while the
+    desktop's socket still looks open (#282, measured 13 Dec: the desktop's relay socket
+    stayed ESTABLISHED from 13:49 while the router held no session for it, so every phone
+    HELLO went unanswered).  Returns (port, connection times, stop)."""
+    import asyncio
+    import hashlib
+    import re
+    connections = []
+    loop = asyncio.new_event_loop()
+
+    async def handle(reader, writer):
+        connections.append(time.monotonic())
+        try:
+            head = await reader.readuntil(b'\r\n\r\n')
+            key = re.search(rb'Sec-WebSocket-Key: *(\S+)', head, re.I).group(1)
+            accept = base64.b64encode(hashlib.sha1(
+                key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+            writer.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                         b'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accept +
+                         b'\r\nSec-WebSocket-Protocol: wamp.2.json\r\n\r\n')
+            await writer.drain()
+            while await reader.read(4096):
+                pass                      # reads every frame, answers none
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = loop.run_until_complete(asyncio.start_server(handle, '127.0.0.1', 0))
+    port = server.sockets[0].getsockname()[1]
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    def stop():
+        """Close the server and every open connection, then the loop, so no
+        handler is left for a later test to collect."""
+        async def shut():
+            server.close()
+            others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in others:
+                task.cancel()
+            await asyncio.gather(*others, return_exceptions=True)
+        asyncio.run_coroutine_threadsafe(shut(), loop).result(5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
+    return port, connections, stop
+
+
+def test_a_relay_session_whose_router_went_silent_is_ended_and_joined_again(monkeypatch):
+    """The relay session keeps its own WebSocket keepalive, so a router that stops answering
+    ends the session and the existing rejoin loop dials again (#282).  Without it the desktop
+    waited on a dead socket for hours and every phone fell back to the cloud.  Real autobahn,
+    a real socket; only the keepalive is shortened so the test ends in seconds."""
+    pytest.importorskip('autobahn.asyncio.component')
+    monkeypatch.setattr(relay_mod, 'RELAY_PING_INTERVAL_S', 1, raising=False)
+    monkeypatch.setattr(relay_mod, 'RELAY_PING_TIMEOUT_S', 1, raising=False)
+    port, connections, stop_router = _silent_router()
+    transport = relay_mod.WampRelayTransport([f'ws://127.0.0.1:{port}/ws'])
+    try:
+        assert transport.start('com.hertzai.hevolve.peerlink.relay.node-x', lambda e: None)
+        deadline = time.monotonic() + 15
+        while len(connections) < 2 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert len(connections) >= 2, (
+            'the relay kept waiting on a router that answers nothing: no second dial in 15 s')
+        assert not transport.joined.is_set()
+    finally:
+        transport.stop()
+        stop_router()                     # closing the router ends the pending dial
+        transport._thread.join(10)
+    assert not transport._thread.is_alive(), 'the relay thread outlived the test'
