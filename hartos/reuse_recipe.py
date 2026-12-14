@@ -7153,6 +7153,13 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                 _question = (_reuse_turn_delivered_send(user_prompt, _msgs,
                                                         starts_with=_question)
                              or _question)
+            elif _ask.get('via') == 'reply':
+                # The same cut for a written answer returned as the reply
+                # (#436): the person gets the whole line the record begins.
+                _written = _reuse_written_answer(group_chat)
+                _whole = _written.get('content') if isinstance(_written, dict) else None
+                if isinstance(_whole, str) and _whole.startswith(_question):
+                    _question = _whole
             if not _msgs or (_msgs[-1] or {}).get('content') != _question:
                 _msgs.append({'content': _question,
                               'name': 'Assistant',
@@ -9756,6 +9763,36 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                         user_prompt, current_action_id,
                         f"{reason}: its question is out; the tools its words "
                         f"name are owed after the reply")
+                    return None, False
+            # A step whose words name only the send, whose Assistant WROTE its
+            # answer instead of sending it (#436).  The turn returns that
+            # answer to the person (_reuse_synthesis_turn's held branch), so
+            # it reached them, and a delivery that declares nothing is an ask
+            # (#161 High 3; owner 2026-12-02, D3): the step records it via
+            # 'reply' and waits for the person's reply, which closes it as
+            # the reply to a sent ask does.  A re-steer only rewrote the
+            # answer through a send: live 2026-12-14 21:46 IST, Einstein
+            # (agent 1796072370280), a 232-word answer was refused and ~10 s
+            # and two model calls later another text was sent (owner: "over
+            # thinking when answer was already available").  Each bound is
+            # refused as before: the send is the only tool owed and the only
+            # one the words name; a person's own turn by the turn's own id;
+            # the last step of its flow (a line written mid-flow is a check,
+            # not the answer); the Assistant's own line, the receipt finder's
+            # pair (the walker alone returns another seat's tool output).
+            if (set(_fab) == {SEND_TOOL}
+                    and _reuse_names_only_the_ask_tool(_referenced)
+                    and _reuse_request_is_a_person(_turn_request_id)
+                    and current_action_id == len(user_tasks[user_prompt].actions)):
+                _written = _reuse_written_answer(_gc)
+                if (isinstance(_written, dict) and is_written_answer(_written)
+                        and _reuse_note_ask_and_wait(
+                            user_prompt, current_action_id, _gc,
+                            returned_text=_written.get('content'))):
+                    current_app.logger.info(
+                        f"[WRITTEN-ANSWER] action {current_action_id} wrote its "
+                        f"answer instead of sending it; the turn returns it to "
+                        f"the person and the step waits for the reply")
                     return None, False
             _rk = (user_prompt, current_action_id)
             if _fab:
