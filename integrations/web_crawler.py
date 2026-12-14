@@ -834,12 +834,16 @@ def _bounded_text(resp) -> tuple:
 
 #: Markup that makes a browser show more than a page's own text: a script
 #: (or the noscript text shown in its place), a frame, an embedded object,
-#: or a meta refresh that moves on to another page.  A short page with none
-#: of these is all a browser shows of it: live 2026-12-14 (build #49) the
-#: whole of wttr.in's one-line weather page was refused as "too little".
+#: or a meta refresh (the page reloads, or moves on to another).  A short
+#: page with none of these is all a browser shows of it: live 2026-12-14
+#: (build #49) the whole of wttr.in's one-line weather page was refused as
+#: "too little".  It runs on every short page, and a search holds the GIL,
+#: so it must stay linear on any input (rv_4605): a meta's attributes are
+#: read only up to the next '<' or '>', so two metas' spans never overlap,
+#: and a run of spaces before "refresh" can be split one way only.
 _SHOWS_MORE_IN_A_BROWSER = re.compile(
     r'<(?:script|noscript|iframe|frame|object|embed)\b'
-    r'|<meta\b[^>]*\bhttp-equiv\s*=\s*["\']?\s*refresh\b',
+    r'|<meta\b[^<>]*\bhttp-equiv\s*=\s*(?:["\']\s*)?refresh\b',
     re.IGNORECASE)
 
 

@@ -44,6 +44,8 @@ Nothing here reaches the network: requests.get is replaced by a fake page.
 
     python -m pytest tests/unit/test_a_page_read_without_a_browser_keeps_its_image_links.py -q --noconftest
 """
+import time
+
 import pytest
 import requests
 
@@ -281,6 +283,25 @@ def test_a_page_with_no_words_at_all_is_still_too_little(monkeypatch):
     result = _read()
     assert result == {'success': False, 'url': PAGE,
                       'error': 'Too little content extracted'}, result
+
+
+# The check runs on every short page, in the process every request shares,
+# and a regex search holds the GIL while it runs.  rv_4605 (14 Dec 2026) read
+# a page with 80 KB of '<meta' openings and no '>' (hidden in a style block,
+# so its words stay short) in 11.2 s; 40 KB of spaces after 'http-equiv='
+# took 8.6 s.  A short page is judged in time that grows with its size, not
+# with its square.
+@pytest.mark.parametrize('head', [
+    '<style>' + '<meta' * 20000 + '</style>',
+    '<meta http-equiv=' + ' ' * 50000 + 'x>',
+], ids=['meta-openings-with-no-end', 'spaces-after-http-equiv'])
+def test_a_crafted_short_page_does_not_stall_the_read(monkeypatch, head):
+    _serve(monkeypatch, f'<html><head>{head}</head><body><p>Back at 6 pm.</p></body></html>')
+    started = time.perf_counter()
+    result = _read()
+    took = time.perf_counter() - started
+    assert result['success'] is True, result
+    assert took < 2.0, f'the read of a {len(head)}-character head took {took:.1f} s'
 
 
 def _without_a_browser(monkeypatch, html):
