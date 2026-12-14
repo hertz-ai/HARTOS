@@ -56,6 +56,34 @@ def _agent_data_path(store_id):
     return os.path.join(AGENT_DATA_DIR, f"{safe_id}_agent_data.json")
 
 
+def person_store_ids(user_id) -> list:
+    """The ids of the stores this person's agents keep for them: every
+    "<user_id>_<agent>" whose file is in AGENT_DATA_DIR, read from the file
+    names (the ids core.agent_tools.person_store_for builds).  Memory is
+    sealed per account: only names that start with this user's own id and
+    hold exactly one more part are listed, so 1020 never lists 10202's and a
+    file with more parts (a ledger, another kind of record) is not a store.
+    A store whose id had to be hashed (person_store_id) carries no user id in
+    its name and is not listed.  An id that is not safe as a file name, or a
+    folder that cannot be read, lists nothing."""
+    user = str(user_id) if user_id is not None else ''
+    if not is_safe_store_id(user):
+        return []
+    prefix, suffix = f"{user}_", "_agent_data.json"
+    try:
+        names = os.listdir(AGENT_DATA_DIR)
+    except OSError:
+        return []
+    ids = []
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(suffix)):
+            continue
+        agent = name[len(prefix):-len(suffix)]
+        if agent and '_' not in agent and is_safe_store_id(agent):
+            ids.append(prefix + agent)
+    return ids
+
+
 def load_agent_data(prompt_id):
     """Load agent_data from disk. Key is prompt_id (int or str)."""
     file_path = _agent_data_path(prompt_id)
@@ -73,12 +101,15 @@ def load_agent_data(prompt_id):
             with open(file_path, 'r', encoding='utf-8') as f:
                 loaded_data = json.load(f)
 
-        # Extract actual data (skip metadata wrapper)
+        # Extract actual data (skip metadata wrapper).  A read is logged at
+        # DEBUG: speech narrowing reads every store a person has on each
+        # decode (core.user_lang.stt_languages), and at INFO that was 35
+        # lines a decode on the installed build (2026-12-11).
         if isinstance(loaded_data, dict) and 'data' in loaded_data:
-            logger.info(f"Restored agent_data for prompt_id={prompt_id} from disk")
+            logger.debug(f"Restored agent_data for prompt_id={prompt_id} from disk")
             return loaded_data['data']
         else:
-            logger.info(f"Restored agent_data (old format) for prompt_id={prompt_id} from disk")
+            logger.debug(f"Restored agent_data (old format) for prompt_id={prompt_id} from disk")
             return loaded_data
     except Exception as e:
         logger.debug(f"Failed to load agent_data for {prompt_id}: {e}")

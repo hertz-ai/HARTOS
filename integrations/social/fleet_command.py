@@ -918,8 +918,8 @@ def _maker_reported() -> List[str]:
                 for name in ('SystemManufacturer', 'BaseBoardManufacturer'):
                     try:
                         said.append(str(winreg.QueryValueEx(key, name)[0]))
-                    except OSError:
-                        pass
+                    except OSError as e:
+                        logger.debug("node name: %s not in the BIOS key: %s", name, e)
         elif sys.platform == 'darwin':
             said.append('Apple')
         else:
@@ -928,8 +928,8 @@ def _maker_reported() -> List[str]:
                     with open(f'/sys/class/dmi/id/{name}', encoding='utf-8',
                               errors='replace') as fh:
                         said.append(fh.read(200))
-                except OSError:
-                    pass
+                except OSError as e:
+                    logger.debug("node name: %s not readable: %s", name, e)
     except Exception:
         logger.debug("node name: the machine's maker could not be read",
                      exc_info=True)

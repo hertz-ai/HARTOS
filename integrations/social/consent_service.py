@@ -23,7 +23,9 @@ immutable regardless of which entry point a caller chose.
 import logging
 import os
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 
 from .models import UserConsent, after_commit
@@ -361,7 +363,11 @@ def consent_prompt_push(data: dict, request_id) -> dict:
         _logger.warning("consent ask push: egress scrub unavailable; the reason "
                         "stays on this node", exc_info=True)
         body = f"{who} asks for {what}."
-    title, body = title[:80], body[:240]
+    # The body is cut only where Firebase's size limit makes it, at a word
+    # and visibly (core.fcm_sync.fit_push_body); 240 characters cut a
+    # token's where-to-get-it steps mid-word (central log, 2026-12-10).
+    from core.fcm_sync import fit_push_body
+    title, body = title[:80], fit_push_body(body)
     push = {'title': title, 'body': body,
             'data': {'type': 'consent_prompt',
                      'request_id': str(request_id),
@@ -370,6 +376,21 @@ def consent_prompt_push(data: dict, request_id) -> dict:
                      'consent_type': str(data.get('consent_type') or ''),
                      'title': title, 'body': body,
                      **node}}
+    # #211: the card's own answer to "is its plain No for this request?"
+    # (rv_cam2 N1), which _emit gives the desktop and WAMP cards too: the
+    # phone's card, drawn from this push alone when the app is closed, then
+    # offers "Never ask again for this agent".  Data values are strings.
+    if data.get('no_is_for_this_request'):
+        push['data']['no_is_for_this_request'] = 'true'
+    # The asking agent, when known: the phone's tap opens that agent's chat
+    # with the ask in it (prompt_id, PersonAskSurface.chatIntent) and the
+    # card names it as the asker (agent_id, ConsentOverlayService
+    # .EXTRA_AGENT_ID).  Owner 2026-12-10: "on clicking the notifications
+    # the deep link is working? I see only grid view activity".
+    agent = known_agent_id(data.get('agent_id'))
+    if agent:
+        push['data']['agent_id'] = agent
+        push['data']['prompt_id'] = agent
     # A channel's one ask for several values (agent_tools.setup_fields)
     # names them, so the card shows one input per value: a JSON string, as
     # every value of a push's data is a string.  Names, labels and whether
@@ -412,6 +433,70 @@ def ask_msg_id(row_id) -> str:
     return f'consent.request:{row_id}'
 
 
+# The ask each open row last sent (request_consent), by row id, so a Later
+# can send it again when it ends (put_off_ask).  Bounded, oldest forgotten;
+# in memory: after a restart the agent's next ask sends it again.
+_SENT_ASKS: 'OrderedDict[str, dict]' = OrderedDict()
+_SENT_ASKS_MAX = 512
+_SENT_ASKS_LOCK = threading.Lock()
+
+
+def _send_ask(ask: dict, row_id) -> None:
+    """Send ask ``ask`` of row ``row_id`` to every surface (_emit, under the
+    row's one msg_id), and keep it to send again after a Later.  Not while
+    the person has it put off (put_off_ask): an agent's gate asks again
+    every few seconds, and the card would come back the moment Later took
+    it down."""
+    row_id = str(row_id)
+    with _SENT_ASKS_LOCK:
+        _SENT_ASKS[row_id] = dict(ask)
+        _SENT_ASKS.move_to_end(row_id)
+        while len(_SENT_ASKS) > _SENT_ASKS_MAX:
+            _SENT_ASKS.popitem(last=False)
+    from integrations.agent_engine.person_ask import put_off_until
+    if put_off_until(row_id):
+        return
+    _emit('consent.request', ask, msg_id=ask_msg_id(row_id))
+
+
+def _row_still_open(row_id) -> bool:
+    """Whether consent row ``row_id`` is an ask still waiting (open_ask),
+    read in a session of its own (a Later ends on a timer thread)."""
+    from .models import db_session
+    with db_session(commit=False) as db:
+        return db.query(UserConsent.id).filter(
+            UserConsent.id == str(row_id), open_ask()).first() is not None
+
+
+def _send_ask_again(row_id) -> None:
+    """The ask of row ``row_id`` goes out again as it last went, and may
+    ring the phone again (forget_push).  Nothing when this process never
+    sent it (a restart): the agent's next ask sends it."""
+    with _SENT_ASKS_LOCK:
+        ask = _SENT_ASKS.get(str(row_id))
+    if ask is None:
+        _logger.info("consent ask %s: its Later ended, but this process has not "
+                     "sent it; the agent's next ask sends it", row_id)
+        return
+    from integrations.social.realtime import forget_push
+    forget_push(ask_msg_id(row_id))
+    _emit('consent.request', ask, msg_id=ask_msg_id(row_id))
+
+
+def put_off_ask(user_id: str, row_id) -> int:
+    """The person puts consent ask ``row_id`` off, from any surface: the
+    card's Later / "Not now", the phone card's X.  The caller has read the
+    row as the person's own open ask (consent_api._open_ask).  It is put off
+    on every surface and comes back on every surface when the period ends
+    if it is still open (person_ask.put_off_everywhere, the one Later of
+    both kinds of ask); meanwhile _send_ask does not send it.  Returns when
+    the Later ends, epoch ms."""
+    from integrations.agent_engine.person_ask import put_off_everywhere
+    return put_off_everywhere(str(row_id), str(user_id),
+                              still_open=lambda: _row_still_open(row_id),
+                              send_again=lambda: _send_ask_again(row_id))
+
+
 def _emit(topic: str, data: dict, msg_id: str = None):
     """Best-effort EventBus broadcast + push to frontend via WAMP/SSE.
 
@@ -446,9 +531,13 @@ def _emit(topic: str, data: dict, msg_id: str = None):
             # with the key's fingerprint beside the self-asserted name.
             # agent_asker is that name as the card says it ("Agent <name>",
             # agent_as_asker), so no surface words it a second way.
+            # no_is_for_this_request: the card says its plain No is for the
+            # asking request only (no_is_for_one_request), so no client keeps
+            # a copy of that rule (rv_cam2 N1).
             for name_key in ('agent_name', 'agent_asker', 'requester_name',
                              'requester_fingerprint', 'requester_switch_from',
-                             'requester_reconfirm', 'items'):
+                             'requester_reconfirm', 'items',
+                             'no_is_for_this_request'):
                 if data.get(name_key):
                     note[name_key] = data[name_key]
             if msg_id:
@@ -505,7 +594,9 @@ def standing_revocation():
     The one statement of that rule: this module's readers, the phone's
     answer route (consent_api._open_ask, through open_ask) and the mailbox
     send gate (outreach_crm_tools._mailbox_permission_withdrawn) all read
-    it, so a no taken back is undecided again everywhere at once."""
+    it, so a no taken back is undecided again everywhere at once.
+    reopened_at == revoked_at is a No for one request (decline); later than
+    it is the owner taking the No back (reopen)."""
     from sqlalchemy import or_
     return (UserConsent.revoked_at.isnot(None)
             & or_(UserConsent.reopened_at.is_(None),
@@ -560,10 +651,14 @@ def open_ask():
     """SQL filter: an ask still waiting for its answer.  Never granted
     itself (a per-agent grant lands on its ask: grant_consent), no no
     standing on it (standing_revocation), and no yes since it was last sent
-    (answered_ask).  An answered ask is closed: answering it again is
-    refused (consent_api._open_ask) and a later grant does not drop its
-    card again.  A re-sent one is open again (request_consent: a
-    credential asked again after the site refused its value)."""
+    (answered_ask).  An ask answered with a yes, or with a no that stands,
+    is closed: answering it again is refused (consent_api._open_ask) and a
+    later grant does not drop its card again.  A re-sent one is open again
+    (request_consent: a credential asked again after the site refused its
+    value).  So is an ask whose No was for one request (decline: a camera or
+    screen ask an agent's task filed): it stays answerable, so a phone that
+    missed the drop and answers it later is taken, and its yes is a grant
+    for every agent, as any Allow is (consent_api.grant_consent)."""
     return (UserConsent.granted_at.is_(None) & ~standing_revocation()
             & ~answered_ask())
 
@@ -656,18 +751,11 @@ def _validate_consent_type(consent_type: str):
 
 _AGENT_ID_RE = re.compile(r'[A-Za-z0-9_-]+')
 
-def known_agent_id(agent_id):
-    """The asking agent's id for a consent row, or None when no agent is
-    known.
-
-    Callers pass the prompt id they hold: None or '' when there is none, and
-    hart_intelligence_entry._handle_computer_action_tool sends
-    str(prompt_id or 0), so '0' too.  An unknown agent is never guessed.
-    The one normaliser every ask uses (computer control, capability asks,
-    credential asks), so they file under the same agent_id.
-    """
-    text = '' if agent_id is None else str(agent_id).strip()
-    return None if text in ('', '0', 'None') else text
+# The asking agent's id for a consent row, or None when no agent is known:
+# the one rule, in core so the delivery tracker reads it too (core may not
+# import integrations).  Kept under this name for its callers here and in
+# consent_api, ai_key_vault, vlm.safety and hart_intelligence_entry.
+from core.constants import known_agent_id  # noqa: E402
 
 
 def _is_a_name(name, aid):
@@ -797,6 +885,18 @@ def tell_a_no_was_put_back(user_id: str, consent_type: str, reason: str) -> None
 #: Which embodied_ai feed a capability consent governs.  Inverse of
 #: CAPABILITY_CONSENT_TYPES' values, kept next to the switch it drives.
 _CONSENT_FEED = {'camera_capture': 'camera', 'screen_capture': 'screen'}
+
+
+def no_is_for_one_request(consent_type: str, agent_id) -> bool:
+    """Whether a plain No on an ask of ``consent_type`` that names
+    ``agent_id`` is for the asking request only (owner 2026-12-08): a feed an
+    agent's task asks for (_CONSENT_FEED), on an ask that names its agent.
+    The one statement of that rule: decline writes the No by it, and
+    request_consent puts its answer on the card (no_is_for_this_request), so
+    every client words the card from the card and keeps no copy (rv_cam2
+    N1).  A polling gate's ask, the screen loop's unnamed one, a phone, a
+    join and a credential keep a standing No."""
+    return consent_type in _CONSENT_FEED and agent_id is not None
 
 
 def _embodied_feed_from_consent(consent_type: str, granted: bool) -> None:
@@ -1066,6 +1166,8 @@ class ConsentService:
             ask['requester_switch_from'] = str(switch_from)
         if reconfirm:
             ask['requester_reconfirm'] = True
+        if no_is_for_one_request(consent_type, agent_id):
+            ask['no_is_for_this_request'] = True
 
         existing = ConsentService.ask_on_file(db, user_id, consent_type,
                                               scope=scope, agent_id=agent_id)
@@ -1093,7 +1195,7 @@ class ConsentService:
                                           and _still_open(db, existing)):
                     return existing
                 _resent(db, existing)
-                _emit('consent.request', ask, msg_id=ask_msg_id(existing.id))
+                _send_ask(ask, existing.id)
                 return existing
         if existing:
             # Idempotent RE-ASK: the old code returned silently here, so the
@@ -1126,8 +1228,7 @@ class ConsentService:
                 # (a value the site refused since) no longer does, so the
                 # card can be answered again (open_ask).
                 _resent(db, existing)
-                _emit('consent.request', ask,
-                      msg_id=ask_msg_id(existing.id))
+                _send_ask(ask, existing.id)
             return existing
 
         consent = UserConsent(
@@ -1146,7 +1247,7 @@ class ConsentService:
         # / announce_revocation all _emit, and _emit's own comment always
         # listed consent.request as a topic.  Stable msg_id (row id) so this
         # first ask and every re-ask above collapse to ONE card client-side.
-        _emit('consent.request', ask, msg_id=ask_msg_id(consent.id))
+        _send_ask(ask, consent.id)
         return consent
 
     @staticmethod
@@ -1266,10 +1367,26 @@ class ConsentService:
 
     @staticmethod
     def decline(db, user_id: str, consent_type: str, scope: str = '*',
-                agent_id=None, ask=None):
+                agent_id=None, ask=None, never_ask_again: bool = False):
         """Say no to an ask (the consent card's "Don't allow"; consent_api
         decline_consent).  revoke_consent on the ask's own combination, so a
         no to one agent leaves other agents' asks open.
+
+        A plain No to a camera or screen ask an agent's task filed is for
+        that request only (owner 2026-12-08: "every new task that needs the
+        camera sends one card, even after an earlier No"): it answers an
+        open ask (a card is on a screen), the type is a feed (_CONSENT_FEED),
+        the ask names its agent, and nothing allows that agent now.  The No
+        is written as any other (its time, the audit entry, consent.revoked,
+        the card dropped everywhere, the feed's last answer) and taken back
+        at the same moment (reopened_at = revoked_at), so it does not stand
+        (standing_revocation) and the agent's next request asks again;
+        ask_owner stops a second card within the request (no_for_this_task).
+        ``never_ask_again`` (the card's "Never ask again for this agent",
+        and Admin's Off) writes the standing per-agent off instead, which is
+        what every other No is: under "Allow ALL agents" (the deliberate
+        off for one agent), on a polling gate's card (computer control, the
+        screen loop's ask with no agent), a phone, a join, a credential.
 
         For a 'credential' ask the no also ends the saved value's grants
         (agent None, which the card's Accept writes): the owner saying no on
@@ -1322,8 +1439,17 @@ class ConsentService:
         # phone drop for a card never shown).
         asked = [ask.id for ask in _ask_rows(
             db, user_id, consent_type, scope, agent_id)]
+        # Read before the no is written: "nothing allows the agent now".
+        for_one_request = bool(
+            not never_ask_again and asked
+            and no_is_for_one_request(consent_type, agent_id)
+            and not ConsentService.check_consent(db, user_id, consent_type,
+                                                 scope, agent_id))
         row = ConsentService.revoke_consent(db, user_id, consent_type,
                                             scope, agent_id)
+        if for_one_request and row is not None:
+            row.reopened_at = row.revoked_at
+            db.flush()
         # The no answers this combination's ask: its card drops everywhere.
         _drop_asks(db, user_id, asked)
         if (consent_type == 'credential' and agent_id is not None
@@ -1345,7 +1471,9 @@ class ConsentService:
         (when the no was given) stay as they were; reopened_at records the
         reopen, and a later no (a newer revoked_at) stands again.  Every
         surface hears consent.reopened, after the commit, as it hears
-        consent.granted and consent.revoked.
+        consent.granted and consent.revoked.  reopened_at == revoked_at is a
+        No for one request (decline); later than it is the owner taking the
+        No back (reopen).
         """
         _validate_consent_type(consent_type)
         rows = db.query(UserConsent).filter(
@@ -2172,16 +2300,95 @@ def turned_off_for(consent_type: str, prompt_id) -> bool:
 
 #: What ask_owner found.
 OWNER_ALLOWED = 'allowed'      # the consent is on file
-OWNER_SAID_NO = 'said_no'      # the owner said no; nothing was asked
+OWNER_SAID_NO = 'said_no'      # the owner's no for this agent stands; nothing was asked
+NO_FOR_THIS_TASK = 'no_for_this_task'  # the owner said no on this request's card; nothing was asked
 OWNER_ASKED = 'asked'          # the ask is on file (filed now, or sent again)
 NO_OWNER = 'no_owner'          # nobody is signed in on this computer
 NOT_THE_OWNER = 'not_owner'    # the turn is not the owner's; nobody was asked
 NOT_HERE = 'not_here'          # central has no such part (central_lacks)
 ASK_FAILED = 'failed'          # the consent store could not be read or written
 
+#: The request ask_owner last sent each ask's card for: (owner, consent type,
+#: agent) -> (the ask row's id, the request, the row's revoked_at when it
+#: was sent).  A No given since is a revoked_at other than that one: the
+#: store's own times compared with each other, never with this process's
+#: clock (a store that keeps whole seconds would lose a No given in the
+#: second of the send).  In this process only: a request ends with the
+#: process, and the row has no column for it (one row per agent, its unique
+#: key).  One entry per ask row, so at most agents x types per owner.
+_ASK_SENT_FOR = {}
+_ASK_SENT_FOR_LOCK = threading.Lock()
+
+
+def no_for_this_task(consent_type: str, prompt_id, db=None) -> bool:
+    """True when this computer's owner said no to ``consent_type`` for the
+    agent ``prompt_id`` names on the card sent for the request this code
+    runs in (core.agent_tools.camera_task_id), and that No is for this
+    request only: it does not stand (decline's stamp; a No that stands is
+    the per-agent off, turned_off_for) and nothing allows the agent now (an
+    Allow given since covers it, check_consent).
+
+    The one reading of "this request already got its No": ask_owner sends no
+    second card on it (NO_FOR_THIS_TASK), and the camera tools refuse on it
+    at once (hartos.helper.camera_off_for_this_agent), before the frame wait
+    and before the camera service is started.  A request whose card was not
+    sent by ask_owner reads False without touching the store.  Reads only.
+
+    ``db``: the caller's session (ask_owner's); then nothing is caught here,
+    and the caller's own handler reports a failure.  Without it a session is
+    opened, and only the store's own failures (SQLAlchemyError,
+    ConsentSchemaStale) are logged and read False; any other error raises
+    to the caller's one catch (rv_cam2 N2: a fault of the build must not
+    read as "no No in this request")."""
+    from integrations.agent_engine.capability_setup import setup_owner
+    from core.agent_tools import camera_task_id
+    owner = setup_owner()
+    if not owner:
+        return False
+    agent = known_agent_id(prompt_id)
+    with _ASK_SENT_FOR_LOCK:
+        sent = _ASK_SENT_FOR.get((owner, consent_type, agent))
+    if sent is None or sent[1] != camera_task_id():
+        return False
+    row_id, _task, no_when_sent = sent
+
+    def said_no_since_it_was_sent(session):
+        row = ConsentService.ask_on_file(session, owner, consent_type,
+                                         agent_id=agent)
+        return (row is not None and row.id == row_id
+                and row.revoked_at is not None
+                and row.revoked_at != no_when_sent
+                and not _says_no(session, row)
+                and not ConsentService.check_consent(
+                    session, owner, consent_type, agent_id=agent))
+
+    if db is not None:
+        return said_no_since_it_was_sent(db)
+    from sqlalchemy.exc import SQLAlchemyError
+    from .models import db_session
+    try:
+        with db_session(commit=False) as session:
+            return said_no_since_it_was_sent(session)
+    except (SQLAlchemyError, ConsentSchemaStale):
+        _logger.warning("%s: could not read whether this request got a no",
+                        consent_type, exc_info=True)
+        return False
+
+
+def _sent_for_this_task(owner, consent_type, agent, row_id, task, no_when_sent):
+    """Record that the ask row ``row_id`` was sent for request ``task``,
+    holding then the No ``no_when_sent`` (its revoked_at, or None).  The
+    first send in a request is the one kept; a re-send within it changes
+    nothing."""
+    with _ASK_SENT_FOR_LOCK:
+        key = (owner, consent_type, agent)
+        held = _ASK_SENT_FOR.get(key)
+        if held is None or held[0] != row_id or held[1] != task:
+            _ASK_SENT_FOR[key] = (row_id, task, no_when_sent)
+
 
 def ask_owner(consent_type: str, reason: str = '', prompt_id=None, *,
-              turn_user=None, stop_at_last_no: bool = False) -> str:
+              turn_user=None) -> str:
     """Ask this computer's owner for ``consent_type``; return what came of it.
 
     The ask shared by the Request_Camera_Access / Request_Screen_Access tools
@@ -2192,21 +2399,22 @@ def ask_owner(consent_type: str, reason: str = '', prompt_id=None, *,
     this function does not take.  Whose permission: the desktop's owner
     (HEVOLVE_OWNER_USER_ID, which Nunba exports at boot and keeps in step
     with sign-in), never the caller.  Which agent asks: the turn's prompt id
-    (known_agent_id).  The ask itself is request_consent: one row, one card,
-    and nothing asked again once the owner answered.
+    (known_agent_id).  The ask itself is request_consent: one row, one card
+    (its stable msg_id), sent again while it waits.
+
+    Each request that needs the part asks once, even after an earlier No
+    (owner 2026-12-08: "every new task that needs the camera sends one card,
+    even after an earlier No.  A No only stops repeat cards within that same
+    task").  In order: allowed (OWNER_ALLOWED); the agent's own No stands,
+    the per-agent off (OWNER_SAID_NO, nothing asked); this request's card
+    got its No (no_for_this_task: NO_FOR_THIS_TASK, nothing asked); else the
+    card is sent, recorded for this request, and the outcome is OWNER_ASKED.
+    A No to another agent, or a revoke on the privacy page, stops nothing
+    here.  The request is core.agent_tools.camera_task_id; '' is one request.
 
     ``turn_user``: the user whose turn needs the part.  When given and not
     the owner, nobody is asked (NOT_THE_OWNER): the camera's frames are keyed
     by the owner's own window, so no answer could serve that turn.
-
-    ``stop_at_last_no``: for an ask the agent did not make in so many words
-    (the camera tool asking on its own).  When the owner's latest answer for
-    this feed is a No (feed_said_no for the owner: any agent, any surface, a
-    "Don't allow" or a revoke), nothing new is filed and the outcome is
-    OWNER_SAID_NO -- unless this agent's own ask is still on screen,
-    unanswered (it asked in so many words after that No): then the outcome
-    is OWNER_ASKED and the card is sent again.  Without the flag a No to one
-    agent stays that agent's (declined), as the card promises.
 
     Returns one of the outcomes above.  Never raises: a store error is logged
     here and returned as ASK_FAILED.
@@ -2221,26 +2429,25 @@ def ask_owner(consent_type: str, reason: str = '', prompt_id=None, *,
         return NOT_THE_OWNER
     agent = known_agent_id(prompt_id)
     try:
+        from core.agent_tools import camera_task_id
         from .models import db_session
+        task = camera_task_id()
         with db_session(commit=True) as db:
             if ConsentService.check_consent(db, owner, consent_type,
                                             agent_id=agent):
                 return OWNER_ALLOWED
-            if stop_at_last_no and ConsentService.feed_said_no(
-                    db, consent_type, user_id=owner):
-                waiting = (ConsentService.ask_on_file(
-                               db, owner, consent_type, agent_id=agent) is not None
-                           and not ConsentService.declined(
-                               db, owner, consent_type, agent_id=agent))
-                if not waiting:
-                    return OWNER_SAID_NO
-            ConsentService.request_consent(db, owner, consent_type,
-                                           agent_id=agent, reason=reason)
             if ConsentService.declined(db, owner, consent_type, agent_id=agent):
                 return OWNER_SAID_NO
+            if no_for_this_task(consent_type, prompt_id, db=db):
+                return NO_FOR_THIS_TASK
+            row = ConsentService.request_consent(db, owner, consent_type,
+                                                 agent_id=agent, reason=reason)
+            sent = (row.id, row.revoked_at) if row is not None else None
     except Exception:
         _logger.exception("%s ask for the owner could not be filed", consent_type)
         return ASK_FAILED
+    if sent is not None:
+        _sent_for_this_task(owner, consent_type, agent, sent[0], task, sent[1])
     return OWNER_ASKED
 
 

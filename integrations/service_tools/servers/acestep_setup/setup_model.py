@@ -15,8 +15,12 @@ reply:
 2. ``<model folder>/.venv``: made by the interpreter that creates venvs (the caller's: the app's
    python-embed in a frozen build), with upstream's own pip install - the checkout's
    requirements.txt, then its nano-vllm (acestep/third_parts/nano-vllm).  Nothing is chosen here:
-   the torch/triton/flash-attn pins and their platform markers are upstream's.  The venv cannot
-   see the app's packages, so it carries its own torch (hevolve-66e6 12-04).
+   the torch/triton/flash-attn pins and their platform markers are upstream's.  A package
+   requirements.txt names with no version at all is held to the range upstream's own
+   pyproject.toml gives it, as pip constraints (#177: requirements.txt leaves torchao open, pip
+   took 0.18.0, which needs torch >= 2.11, beside upstream's torch 2.7.1 on Windows; pyproject.toml
+   says torchao>=0.16.0,<0.17.0).  The venv cannot see the app's packages, so it carries its own
+   torch (hevolve-66e6 12-04).
 3. A ``.venv`` that is not this step's own - no MARKER or BUILDING in it, or made by any other
    Python than the app's venv creator - is moved aside to ``.venv.unmanaged-<time>`` and never
    used: a venv built by hand must not stand in for setup.  Moved, never wiped (deletions here are
@@ -27,15 +31,20 @@ reply:
 4. The main model: ACE-Step's own ``ensure_main_model`` into ``<model folder>/checkpoints`` (the
    directory acestep_server.py hands it as ACESTEP_CHECKPOINTS_DIR); a model already there is
    not fetched again.
-5. Ready = MARKER in a venv the app's venv creator made, and the main model present.  MARKER is
-   written only after the venv imported exactly what the sidecar imports
-   (``acestep.api_server``), so the venv half of a later check reads files only, with no
-   ``acestep.api_server`` import on each setup run; the main-model half runs ACE-Step's
-   ``check_main_model_exists`` in the venv's own Python.  Starting the sidecar runs neither.
+5. Ready = MARKER of this RECIPE in a venv the app's venv creator made, and the main model
+   present.  MARKER is written only after the venv imported what the sidecar imports
+   (``acestep.api_server``) and what loading the model imports (``transformers.modeling_utils``,
+   which imports torchao: #177's venv imported the first and failed on the second), so the venv
+   half of a later check reads files only, with no heavy import on each setup run; the main-model
+   half runs ACE-Step's ``check_main_model_exists`` in the venv's own Python.  Starting the
+   sidecar runs neither.  A venv an older recipe marked is this step's own and is not ready: pip
+   runs in it again (no rebuild, its packages stay), so a fix to the recipe reaches venvs already
+   built.
 
 Every step is skipped when its result is already there.  Exit code 0 = ready; otherwise the last
 line says what failed.  Standard library only: it runs before the model's own Python exists.
 """
+import re
 import subprocess
 import sys
 import time
@@ -48,6 +57,12 @@ from venv_setup_steps import (  # noqa: E402
 
 #: Written into the venv by this step, last, once the venv imports the sidecar's packages.
 MARKER = 'hartos_setup.txt'
+#: The build MARKER vouches for.  Raise it when venvs already built must get a change to the
+#: build: 2 = open requirements held to upstream's pyproject.toml, model-load import checked (#177).
+#: The first recipe's MARKER carried no number.
+RECIPE = 2
+#: The pip constraints file (upstream_pins), kept in the venv beside MARKER.
+PINS = 'hartos_constraints.txt'
 #: Written the moment this step creates the venv: an interrupted setup's venv is this step's own
 #: and is finished in place next time, never moved aside (one ~5 GB copy per interruption).
 BUILDING = 'hartos_setup.building'
@@ -57,9 +72,10 @@ VENV_BYTES = 8 * 2**30
 MODEL_BYTES = 6 * 2**30
 MIN_FREE_TEMP_BYTES = 3 * 2**30
 PIP = ['-m', 'pip', 'install', '--no-warn-script-location', '--no-cache-dir']
-#: What acestep_server.py imports once the venv starts it (sys.path gets the checkout first).
+#: What acestep_server.py imports once the venv starts it (sys.path gets the checkout first), and
+#: what loading the model imports (transformers.modeling_utils imports torchao).
 PROBE = ('import sys; sys.path.insert(0, sys.argv[1]); import uvicorn; '
-         'from acestep.api_server import app')
+         'from acestep.api_server import app; import transformers.modeling_utils')
 MAIN_MODEL = ('import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
               'from acestep.model_downloader import ensure_main_model, check_main_model_exists; '
               'ok, msg = ensure_main_model(Path(sys.argv[2])); print(msg); '
@@ -79,7 +95,50 @@ def run(cmd, timeout, quiet=False):
 
 
 def marked(venv: Path) -> bool:
-    return (venv / MARKER).is_file()
+    """MARKER written by this RECIPE (an older one's, or none, is not ready)."""
+    try:
+        found = re.search(r'\brecipe (\d+)\b', (venv / MARKER).read_text(encoding='utf-8'))
+    except OSError:
+        return False
+    return bool(found) and int(found.group(1)) == RECIPE
+
+
+def write_marker(venv: Path) -> None:
+    (venv / MARKER).write_text(f'built by HARTOS acestep setup, recipe {RECIPE}, '
+                               f'{time.strftime("%Y-%m-%d %H:%M:%S")}\n', encoding='utf-8')
+
+
+def _requirement(line: str):
+    """(normalised name, its line with the extras dropped, whether it names a version or a URL)
+    of one requirement, or None for a comment, a blank or a pip option."""
+    line = line.split(' #', 1)[0].strip()
+    m = re.match(r'([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?(.*)$', line)
+    if not m:  # a blank, a comment or an option (--extra-index-url ...)
+        return None
+    bare = line if m.group(2) is None else line[:m.start(2)] + line[m.end(2):]
+    return (re.sub(r'[-_.]+', '-', m.group(1)).lower(), bare,
+            bool(m.group(3).split(';', 1)[0].strip()))
+
+
+def upstream_pins(model_dir: Path) -> list:
+    """pyproject.toml's own versioned lines for the packages requirements.txt names with no
+    version on any line: the pip constraints its install is held to.  Empty without pyproject.toml."""
+    pyproject = model_dir / 'pyproject.toml'
+    if not pyproject.is_file():
+        return []
+    import tomllib
+    listed = {}
+    for line in (model_dir / 'requirements.txt').read_text(encoding='utf-8').splitlines():
+        req = _requirement(line)
+        if req:
+            listed[req[0]] = listed.get(req[0], False) or req[2]
+    deps = tomllib.loads(pyproject.read_text(encoding='utf-8')).get('project', {}).get('dependencies', [])
+    pins = []
+    for dep in deps:
+        req = _requirement(dep)
+        if req and req[2] and listed.get(req[0]) is False:
+            pins.append(req[1])
+    return pins
 
 
 def base_ok(venv: Path) -> bool:
@@ -108,8 +167,8 @@ def is_ready(venv: Path, model_dir: Path, ckpt: Path) -> bool:
 
 
 def ours(venv: Path) -> bool:
-    """Built, or being built, by this step with the app's venv creator."""
-    return (marked(venv) or (venv / BUILDING).is_file()) and base_ok(venv)
+    """Built, or being built, by this step (by any recipe) with the app's venv creator."""
+    return ((venv / MARKER).is_file() or (venv / BUILDING).is_file()) and base_ok(venv)
 
 
 def set_aside_unmanaged(venv: Path) -> None:
@@ -145,17 +204,19 @@ def make_venv(venv: Path, model_dir: Path) -> None:
     (venv / BUILDING).write_text('', encoding='utf-8')
     py = python_in(venv)
     run([py, *PIP, '--upgrade', 'pip'], timeout=600)
+    pins = venv / PINS
+    pins.write_text(''.join(f'{p}\n' for p in upstream_pins(model_dir)), encoding='utf-8')
     # Under the caller's own bound (runtime_manager GIT_PREPARE_TIMEOUT_S, 2 h), so a stuck step
     # is named here first.
-    if run([py, *PIP, '-r', model_dir / 'requirements.txt'], timeout=3600) != 0:
+    if run([py, *PIP, '-r', model_dir / 'requirements.txt', '-c', pins], timeout=3600) != 0:
         raise SystemExit("pip could not install ACE-Step's requirements.txt (see the lines above)")
     nano = model_dir / 'acestep' / 'third_parts' / 'nano-vllm'
     if nano.is_dir() and run([py, *PIP, nano], timeout=1800) != 0:
         raise SystemExit('pip could not install nano-vllm from the checkout')
     if not imports_ok(venv, model_dir):
-        raise SystemExit('the venv was built but cannot import acestep.api_server')
-    marker.write_text(f'built by HARTOS acestep setup {time.strftime("%Y-%m-%d %H:%M:%S")}\n',
-                      encoding='utf-8')
+        raise SystemExit('the venv was built but cannot import acestep.api_server and '
+                         'transformers.modeling_utils (what loading the model needs)')
+    write_marker(venv)
     (venv / BUILDING).unlink(missing_ok=True)
     say('venv ready')
 

@@ -21,10 +21,11 @@ One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
                           auto gain (L0).  On an open (continuous) mic this is
                           what the speech-turns model was fed; a push-to-talk
                           stream has no labels.  Its seconds are connection
-                          seconds: while the agent speaks the page sends
-                          nothing, so those gaps are not in it (each index
-                          line's 'at' is the wall time)
-  final-NNN.wav           the bytes Whisper decoded for final NNN (L2).  Less
+                          seconds, so a span the page did not send (an older
+                          page muted its mic while the agent's voice played)
+                          is not in it (each index line's 'at' is the wall
+                          time)
+  final-NNN.wav          the bytes Whisper decoded for final NNN (L2).  Less
                           its 'carried_s' tail, it is the voiceprint's 'whole'
                           input and, on a final with one voice, what the
                           phones heard; HevolveAI's learner got it too when
@@ -119,12 +120,16 @@ def recording_until(folder: str) -> Optional[float]:
 def mic_line(mic) -> str:
     """One line naming the mic a page said it opened: the device's name and
     how the browser processes it ('Microphone Array (...) agc=on ns=on
-    aec=on 16000 Hz 1 ch').  '' when it said nothing usable."""
+    aec=on 16000 Hz 1 ch').  A mode the browser granted by name is said by
+    that name (echoCancellation 'all' reads aec=all).  '' when it said
+    nothing usable."""
     if not isinstance(mic, dict):
         return ''
     settings = mic.get('settings') if isinstance(mic.get('settings'), dict) else {}
 
     def onoff(v):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
         return 'on' if v is True else 'off' if v is False else '?'
 
     parts = [str(mic.get('label') or 'unnamed mic')[:200]]

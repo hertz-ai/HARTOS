@@ -87,7 +87,21 @@ def log_since(offsets):
     return "\n".join(out)
 
 
-def preflight():
+#: Why a run can need each llama port.  :8081 is this script's own gate from
+#: #720's era (reuse short-circuited on the busy guard without the draft).
+#: scripts/agent_tool_harness.py needs :8080 instead: #714 measured reuse
+#: dialing :8080, and VRAM tiering evicts the draft by design.
+_PORT_NOTES = {
+    8081: "reuse needs :8081 (see #720). Without it reuse short-circuits on "
+          "the busy guard and this run proves nothing.",
+}
+
+
+def preflight(required=(8081,)):
+    """The app and both llama servers answer.  `required` names the llama
+    ports this run cannot do without; the other port is reported only.
+    The one preflight for both live scripts (agent_tool_harness passes
+    required=(8080,))."""
     print("== preflight ==")
     ok = True
     try:
@@ -101,11 +115,13 @@ def preflight():
             with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=8) as r:
                 print("  llama :%d : %s" % (port, r.status))
         except Exception:
+            if port not in required:
+                print("  llama :%d : DOWN (optional here)" % port)
+                continue
             print("  llama :%d : DOWN" % port)
-            if port == 8081:
-                print("     -> reuse needs :8081 (see #720). Without it reuse "
-                      "short-circuits on the busy guard and this run proves nothing.")
-                ok = False
+            if port in _PORT_NOTES:
+                print("     ->", _PORT_NOTES[port])
+            ok = False
     return ok
 
 

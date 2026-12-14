@@ -83,12 +83,16 @@ class DeliveryTracker:
         if not tracking_key:
             return
 
+        # The agent the message is from, when it names one: its push's tap
+        # opens that agent's chat (the phone's PersonAskSurface.chatIntent).
+        from core.constants import known_agent_id
         with self._lock:
             self._pending[tracking_key] = {
                 'topic': topic,
                 'topic_name': data.get('topic_name', topic),
                 'timestamp': time.time(),
                 'user_id': data.get('user_id', ''),
+                'prompt_id': known_agent_id(data.get('prompt_id')),
             }
             # Cap size
             while len(self._pending) > _MAX_PENDING:
@@ -160,6 +164,10 @@ class DeliveryTracker:
                 for msg_id, _ in expired:
                     self._pending.pop(msg_id, None)
 
+            # One push per person and agent per sweep: a turn's messages
+            # expire together, and each used to ring the phone on its own
+            # (8 banners in one second, 2026-12-10 20:07 IST).
+            to_push = {}
             for msg_id, info in expired:
                 logger.debug(
                     f"Unconfirmed delivery: {info['topic']} "
@@ -186,17 +194,25 @@ class DeliveryTracker:
                 # a consumer install reaches the phone too, 30-40 s later; the
                 # send stamps the privacy-tier notice (we left the local tier to
                 # reach the device).  Generic body — the content renders in-app
-                # on open.
+                # on open.  The push names the message's agent when it has
+                # one (prompt_id): the tap opens that agent's chat, never the
+                # app's grid (owner 2026-12-10).
                 _uid = info.get('user_id')
                 if _uid:
-                    try:
-                        from core.fcm_sync import send_fcm_push
-                        send_fcm_push(
-                            _uid, title='HART',
-                            body='You have a new notification',
-                            data={'topic': info.get('topic', ''), 'msg_id': msg_id})
-                    except Exception:
-                        pass
+                    to_push[(_uid, info.get('prompt_id'))] = (msg_id, info)
+
+            for (_uid, _agent), (msg_id, info) in to_push.items():
+                data = {'topic': info.get('topic', ''), 'msg_id': msg_id}
+                if _agent:
+                    data['prompt_id'] = _agent
+                try:
+                    from core.fcm_sync import send_fcm_push
+                    send_fcm_push(
+                        _uid, title='HART',
+                        body='You have a new notification',
+                        data=data)
+                except Exception:
+                    pass
 
     def get_stats(self) -> dict:
         with self._lock:

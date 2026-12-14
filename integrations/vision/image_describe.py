@@ -117,8 +117,8 @@ def describe_image(image_path, prompt: Optional[str] = None, *, cache=False) -> 
             if isinstance(saved.get('description'), str) and saved['description'].strip():
                 logger.debug('Reusing saved uploaded-image analysis')
                 return _audited(image_path, prompt, saved['description'], cached=True)
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as e:
+            logger.debug('No saved analysis for this image yet: %s', e)
         except Exception:
             logger.warning('Saved image analysis could not be read', exc_info=True)
         description = _infer_image(image_path, prompt)
