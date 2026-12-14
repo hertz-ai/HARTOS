@@ -54,6 +54,17 @@ OTHER = 'https://speechtherapymagic.com/best/speech-therapy-apps-for-kids'
 USER = 'search-user-1'
 
 
+@pytest.fixture(autouse=True)
+def _leave_the_turn_ids_as_found():
+    """_fresh sets this thread's request and user ids.  Put them back after
+    each test, so a later test in the same process does not run as
+    'search-user-1' (rv_330e: the face test read it as its person)."""
+    before = (thread_local_data.get_request_id(), thread_local_data.get_user_id())
+    yield
+    thread_local_data.set_request_id(before[0])
+    thread_local_data.set_user_id(before[1])
+
+
 def _fresh(monkeypatch, request_id='req-1', user_id=USER):
     monkeypatch.setattr(wc, '_SEARCH_LINKS', {})
     thread_local_data.set_request_id(request_id)
