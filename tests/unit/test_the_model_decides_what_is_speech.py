@@ -520,10 +520,31 @@ class ALoopIsNotThePersonsWords(unittest.TestCase):
         self.assertEqual(out['text'], '')
         self.assertEqual(out['language'], 'unknown')
 
-    def test_the_rest_of_the_final_is_kept(self):
+    def test_another_window_of_the_final_is_kept(self):
+        # faster-whisper scores one 30 s window's text as a whole and gives
+        # every segment of it that score (rv_95e7 F3), so what is kept beside
+        # a loop is another window of a long final, never the words before the
+        # loop in its own window.
         out = self._decode([_segment(' I want the red ball.', 0.1, -0.3, ratio=1.1),
                             _segment(' ball ball ball ball ball', 0.1, -0.2, ratio=6.0)])
         self.assertEqual(out['text'], 'I want the red ball.')
+
+    def test_a_caption_is_timed_as_before(self):
+        # rv_95e7 F2: an interim's text is what the pause is timed from where
+        # speech labels do not act (a call).  Dropped there, a window that
+        # keeps looping would never hear its pause and would run to the
+        # ceiling; so the line is read on what is sent on, not on a caption.
+        seg = _segment(' ba ba ba ba ba ba ba ba', 0.1, -0.3, ratio=3.2)
+        seg.end, seg.words = 2.0, [types.SimpleNamespace(end=2.0)]
+        model = _Model([seg])
+        model.transcribe = lambda source, **kw: (
+            iter([seg]), types.SimpleNamespace(language='en', duration=3.5))
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
+            out = json.loads(wt._faster_whisper_transcribe('clip.wav', closed=False))
+        self.assertEqual(out['text'], 'ba ba ba ba ba ba ba ba')
+        self.assertEqual(out[wt.QUIET_AFTER_WORDS], 1.5)
 
     def test_a_segment_on_the_repetition_line_is_kept(self):
         out = self._decode([_segment(' ba ba ba', 0.1, -0.3, ratio=wt.COMPRESSION_RATIO_MAX)])
@@ -633,18 +654,26 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         self.assertEqual((out['text'], out['language']), ('', 'unknown'))
         self.assertNotIn(wt.KEPT_WORDS, out)
 
-    def test_the_first_decode_wins_when_it_scores_better(self):
-        # One poor segment beside a good one: the second language is tried
-        # and scores worse, so the final is the first decode, with ITS words.
-        model = self._model(en=[_worded(' I want the red ball', 0.1, -0.3, ratio=1.0),
+    def test_a_final_that_kept_words_is_never_replaced(self):
+        # rv_95e7 F1: a long final whose first decode kept 5 words in one
+        # window and failed another is not decoded again, however well the
+        # next language would score on what little it kept: the words the
+        # first decode kept are the person's and are sent.
+        model = self._model(en=[_worded(' I want the red ball', 0.1, -0.45, ratio=1.0),
                                 _worded(' garbled', 0.4, -1.2, ratio=0.6)],
-                            ta=[_worded(' ஐ வான்ட்', 0.3, -0.9, ratio=1.2)])
+                            ta=[_worded(' ஐ வான்ட்', 0.3, -0.2, ratio=1.2)])
         out = self._decode(model, languages=['ta', 'en'])
         self.assertEqual(out['text'], 'I want the red ball')
         self.assertEqual(out['language'], 'en')
-        self.assertEqual(len(model.calls), 2)
+        self.assertEqual(len(model.calls), 1)
         self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
                          [' I', ' want', ' the', ' red', ' ball'])
+
+    def test_a_second_decode_that_kept_nothing_changes_nothing(self):
+        model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
+                            ta=[_worded(' garbled', 0.4, -1.3)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual((out['text'], out['language'], len(model.calls)), ('', 'unknown', 2))
 
     def test_a_caption_is_decoded_once(self):
         model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],

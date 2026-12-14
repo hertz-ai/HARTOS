@@ -690,9 +690,13 @@ AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 # build #49, 2026-12-14, one word and "please" ten times (2.93) and a Tamil
 # compound repeated to the length limit reached the agent as the person's
 # words (owner: "lets remove loop since it always makes it worse").  Known
-# cost: a drill that repeats one short word many times in one segment can
-# score over it and is dropped with the loops; clean Tamil finals replayed
-# that day scored 1.2 to 2.0.
+# costs: faster-whisper scores one 30 s window's text as a whole and gives
+# every segment of it that score, so real words said in the same window as a
+# loop go with it (another window of a long final is kept); and a drill that
+# repeats one short word many times in one window can score over the line
+# and is dropped with the loops.  Clean Tamil finals replayed that day
+# scored 1.2 to 2.0.  Read on what is sent on, not on a caption (see
+# _faster_whisper_transcribe).
 COMPRESSION_RATIO_MAX = 2.4   # openai-whisper's default compression_ratio_threshold
 # Whisper's own language guess is used for a window when it is at least this
 # sure (owner 2026-12-05 ~10:02 IST: "0.65 is confid3nce threshold for this
@@ -915,11 +919,11 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     def _one_decode(model, audio, options):
         """One decode of the window: (text, info, end of its last kept word,
-        its kept word rows, how Whisper scored its kept segments, whether
-        Whisper scored a segment as speech that its own checks then failed)."""
+        its kept word rows, whether Whisper scored a segment as speech that
+        its own checks then failed)."""
         segments, info = model.transcribe(audio, **options)
         last_word_end = [None]
-        rows, scores, failed = [], [], [False]
+        rows, failed = [], [False]
 
         def _counted():
             for seg in segments:
@@ -927,7 +931,11 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 end = words[-1].end if words else getattr(seg, 'end', None)
                 seg_signals = (getattr(seg, 'no_speech_prob', None),
                                getattr(seg, 'avg_logprob', None))
-                ratio = getattr(seg, 'compression_ratio', None)
+                # The repetition line is read on what is sent on (a final, an
+                # upload), not on a caption: where speech labels do not act
+                # (a call) the pause is timed from a caption's text, and a
+                # window that keeps looping would never hear its pause.
+                ratio = getattr(seg, 'compression_ratio', None) if closed else None
                 # A segment with text that Whisper's own line keeps is a word
                 # said: the pause is timed from the last one, as the text
                 # keeps it.
@@ -939,8 +947,6 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                         failed[0] = True
                 if kept and end is not None:
                     last_word_end[0] = end
-                if kept and isinstance(seg_signals[1], (int, float)):
-                    scores.append(seg_signals[1])
                 if kept:
                     # C13: Whisper's own signals for each word, which the
                     # decode used to throw away: the word's probability and
@@ -961,8 +967,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
         # Consumed HERE: the encode runs while the segments iterate.
         text = _segments_text(_counted())
-        score = sum(scores) / len(scores) if scores else None
-        return text, info, (last_word_end[0] if text else None), rows, score, failed[0]
+        return text, info, (last_word_end[0] if text else None), rows, failed[0]
 
     def _decode(model):
         audio, options, next_code = source, kwargs, None
@@ -971,25 +976,25 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             if code is not None:
                 options = dict(kwargs, language=code)
                 options.pop('multilingual', None)
-        text, info, word_end, rows, score, failed = _one_decode(model, audio, options)
-        # A final Whisper was unsure of, whose decode failed Whisper's own
-        # checks on a segment it scored as speech, is decoded once more in the
-        # person's next language, and the decode whose kept segments Whisper
-        # scored higher is the final (live 2026-12-14, build #49: Tamil
-        # guessed tl 0.53 was decoded in English, scored as speech at a log
+        text, info, word_end, rows, failed = _one_decode(model, audio, options)
+        # A final Whisper was unsure of, whose decode kept nothing and failed
+        # Whisper's own checks on a segment it scored as speech, is decoded
+        # once more in the person's next language, and that decode is the
+        # final when it kept words (live 2026-12-14, build #49: Tamil guessed
+        # tl 0.53 was decoded in English, scored as speech at a log
         # probability of -1.06 and dropped; replayed in Tamil it kept clean
-        # words at -0.61).  A caption is never decoded twice, nor is a window
-        # whose first decode passed Whisper's checks or was called no speech,
-        # so room sound costs what it did.  One more decode at most.
-        if next_code and failed and closed in STREAM_FINAL_KINDS:
+        # words at -0.61).  A final whose first decode kept any words is
+        # never replaced: those words are the person's (rv_95e7 F1).  A
+        # caption is never decoded twice, nor is a window whose first decode
+        # was called no speech, so room sound costs what it did.  One more
+        # decode at most.
+        if next_code and failed and not text and closed in STREAM_FINAL_KINDS:
             first_code = options.get('language')
             again = _one_decode(model, audio, dict(options, language=next_code))
-            better = bool(again[0]) and (not text or score is None
-                                         or (again[4] is not None and again[4] > score))
             logger.info("Decoded again in '%s': Whisper's checks failed the decode in '%s' "
                         "on a segment it scored as speech; kept '%s'",
-                        next_code, first_code, next_code if better else first_code)
-            if better:
+                        next_code, first_code, next_code if again[0] else first_code)
+            if again[0]:
                 text, info, word_end, rows = again[:4]
         kept_words[:] = rows
         return text, info, word_end
