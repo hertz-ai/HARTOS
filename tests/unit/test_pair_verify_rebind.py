@@ -164,3 +164,26 @@ class TestACodeOnAnInstalledDesktop:
             security, '__file__',
             str(install / 'integrations' / 'channels' / 'security.py'))
         assert security.PairingManager().is_paired('telegram', 't1')
+
+    def test_an_unpaired_channel_is_not_paired_again_from_the_old_file(
+            self, own_data_folder, monkeypatch, tmp_path):
+        """rv_4f30 A-F1: the old file is carried over once.  Unpair a channel,
+        delete the data-folder file, start again: the install folder's old
+        file must not pair it again."""
+        import json as _json
+        from core.platform_paths import get_agent_data_dir
+        from integrations.channels import security
+        install = tmp_path / 'install'
+        (install / 'agent_data').mkdir(parents=True)
+        old = security.PairedSession(channel='telegram', sender_id='t1',
+                                     user_id='u1', prompt_id=0)
+        (install / 'agent_data' / 'pairing_data.json').write_text(_json.dumps(
+            {'sessions': [old.to_dict()], 'pending_codes': []}), encoding='utf-8')
+        monkeypatch.setattr(
+            security, '__file__',
+            str(install / 'integrations' / 'channels' / 'security.py'))
+        first = security.PairingManager()
+        assert first.is_paired('telegram', 't1')
+        assert first.unpair('telegram', 't1')
+        os.remove(os.path.join(get_agent_data_dir(), 'pairing_data.json'))
+        assert not security.PairingManager().is_paired('telegram', 't1')

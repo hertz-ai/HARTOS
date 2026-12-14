@@ -161,8 +161,10 @@ class PairingManager:
         from core.platform_paths import get_agent_data_dir
         self.storage_path = storage_path or os.path.join(
             get_agent_data_dir(), "pairing_data.json")
-        # Pairings an older build saved beside the code are read from there
-        # until this store has its own file.
+        # Pairings an older build saved beside the code are carried over once
+        # (core.file_cache.adopt_legacy_json_once, as the admin channel store
+        # does): never again once this store's file is in use, so an unpaired
+        # channel is not paired again from the old file (rv_4f30 A-F1).
         self._earlier_path = None if storage_path else os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
             "agent_data",
@@ -394,11 +396,12 @@ class PairingManager:
 
     def _load_state(self) -> None:
         """Load persisted paired sessions."""
+        if self._earlier_path:
+            from core.file_cache import adopt_legacy_json_once
+            adopt_legacy_json_once(self.storage_path, self._earlier_path,
+                                   what="Channel pairings")
         try:
             path = self.storage_path
-            if (not os.path.exists(path) and self._earlier_path
-                    and os.path.exists(self._earlier_path)):
-                path = self._earlier_path
             if os.path.exists(path):
                 with open(path, 'r') as f:
                     data = json.load(f)
