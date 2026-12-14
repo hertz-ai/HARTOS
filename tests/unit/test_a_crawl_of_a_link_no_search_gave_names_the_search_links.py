@@ -279,8 +279,6 @@ def test_the_google_path_keeps_its_links_too(monkeypatch):
     monkeypatch.setattr(helper, 'search', types.SimpleNamespace(
         results=lambda q, n: [{'link': GIVEN}, {'link': OTHER}]))
     monkeypatch.setattr(helper, 'check_crawl4ai_service', lambda: False)
-    monkeypatch.setattr(helper, 'fallback_fetch', lambda url: 'words ' * 40)
-    monkeypatch.setattr(helper.time, 'sleep', lambda s: None)
     helper.top5_results('speech therapy apps for children')
     assert _kept('req-g') == [GIVEN, OTHER]
 
