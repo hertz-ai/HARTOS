@@ -376,6 +376,24 @@ def is_this_servers_page() -> bool:
 
     It says nothing about WHO the caller is: compose it with
     require_local_or_token (Nunba's routes.auth.require_this_machines_page).
+
+    Pages behind the HART OS shell's proxy are refused, on purpose.  There
+    the browser loads Nunba's page from the Liquid UI shell
+    (integrations/agent_engine/liquid_ui_service.py, nunba_proxy), which
+    sends the request on over the unix socket with Host:
+    core.serve.UNIX_SOCKET_SERVER_NAME and the browser's Origin and Referer
+    unchanged: the shell's origin (http://localhost:6800 by default), never
+    http://nunba.  That the request came over the socket is knowable from
+    the request itself (no peer address and the socket's Host: _peer).
+    Which origin is the shell's is not: the shell's port is node
+    configuration (hart.liquidUI.port) that the Nunba daemon is not given,
+    and the proxy drops the browser's Host, so there is nothing to hold the
+    claimed origin against.  Accepting a loopback origin on any port instead
+    would let through the pages of other programs on this machine that this
+    check exists to refuse.  So inside the shell a route behind this check
+    answers no browser page; a non-browser caller on the socket (no Origin,
+    no Referer) still passes.  Accepting the shell's page needs the shell's
+    origin handed to the daemon first (review of HARTOS #179).
     """
     from core.serve import local_server_names
     port = str(request.environ.get('SERVER_PORT') or '80')

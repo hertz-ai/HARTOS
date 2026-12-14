@@ -97,6 +97,39 @@ def test_is_safe_csrf_origin_still_accepts_another_loopback_port(app):
         assert is_safe_csrf_origin() is True
 
 
+def _over_the_shell_socket(app, headers):
+    """is_this_servers_page for a request the HART OS shell proxied over the
+    unix socket: no peer address and Host: UNIX_SOCKET_SERVER_NAME
+    (liquid_ui_service.nunba_proxy), the browser's headers passed on."""
+    from core.auth_local import is_this_servers_page
+    from core.serve import UNIX_SOCKET_SERVER_NAME
+    with app.test_request_context(
+            '/secret', headers={'Host': UNIX_SOCKET_SERVER_NAME, **headers},
+            environ_overrides={'REMOTE_ADDR': None}):
+        from flask import request
+        assert request.remote_addr is None
+        assert request.host == UNIX_SOCKET_SERVER_NAME
+        return is_this_servers_page()
+
+
+@pytest.mark.parametrize('headers', [
+    {'Origin': 'http://localhost:6800'},
+    {'Referer': 'http://localhost:6800/local'},
+    {'Origin': 'http://127.0.0.1:6800'},
+], ids=['shell-origin', 'shell-referer', 'shell-127-origin'])
+def test_a_page_behind_the_shell_proxy_is_refused_on_purpose(app, headers):
+    """Review of HARTOS #179, item 1: the shell's origin cannot be told from
+    another program's page here (the daemon is not given the shell's port,
+    and the proxy drops the browser's Host), so it is refused.  Accepting it
+    must be a deliberate change, with the shell's origin handed over first."""
+    assert _over_the_shell_socket(app, headers) is False
+
+
+def test_a_non_browser_caller_over_the_shell_socket_passes(app):
+    """The shell's own calls send neither Origin nor Referer."""
+    assert _over_the_shell_socket(app, {}) is True
+
+
 def test_origin_of_parser():
     from core.auth_local import _origin_of
     assert _origin_of('http://localhost:5000/local?q=1') == 'http://localhost:5000'
