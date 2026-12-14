@@ -96,7 +96,7 @@ class AnEvictionMidStream(unittest.TestCase):
     def _evicted(self, **machine):
         m, asks = _world(self, cuda_free=2.0, **machine)
         other = gw.ToolWorker(tool_name='another-gpu-tool', tool_module='tests.another_tool',
-                              vram_budget='phonetic-pasketti', output_subdir='another',
+                              vram_budget='phonetic-xlsr53', output_subdir='another',
                               engine='test', idle_timeout=0.0)
         other.run_mode = 'gpu'
         self.addCleanup(other.stop)

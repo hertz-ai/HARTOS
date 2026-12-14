@@ -130,6 +130,8 @@ def _row_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
         'revoked_at': row.revoked_at.isoformat() if row.revoked_at else None,
         # A no taken back ("Allow asking again") keeps its revoked_at; the
         # row is declined only while revoked_at is newer than this.
+        # reopened_at == revoked_at is a No for one request (decline); later
+        # than it is the owner taking the No back (reopen).
         'reopened_at': (row.reopened_at.isoformat()
                         if getattr(row, 'reopened_at', None) else None),
         'agent_id': row.agent_id,
@@ -144,9 +146,10 @@ def _row_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
 def _ask_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
     """An open ask as the client that will answer it reads it (GET
     /consent?request_id=): what is asked (consent_type, scope), by which
-    agent, and on which node (fleet_command.self_node_keys).  A credential
-    card is built from this and from nothing a push or an event carried, so
-    its label is the scope this node holds and its answer names this node.
+    agent, and on which node (fleet_command.self_node_keys), and, while the
+    person has it put off, when that ends (later_until).  A credential card
+    is built from this and from nothing a push or an event carried, so its
+    label is the scope this node holds and its answer names this node.
     Exactly these keys; a row holds no secret value and none is added."""
     from .fleet_command import self_node_keys
     node = self_node_keys()
@@ -159,7 +162,18 @@ def _ask_to_dict(row: UserConsent, agent_name=None) -> dict[str, Any]:
         'node_id': node.get('node_id'),
         'node_tier': node.get('node_tier'),
         'node_name': node.get('node_name'),
+        **_put_off(row.id),
     }
+
+
+def _put_off(row_id) -> dict[str, Any]:
+    """``{'later_until': epoch ms}`` while the person has ask ``row_id`` put
+    off on every surface (consent_service.put_off_ask), so a phone that was
+    offline when Later was pressed keeps it put off until the same moment;
+    else nothing."""
+    from integrations.agent_engine.person_ask import put_off_until
+    until = put_off_until(row_id)
+    return {'later_until': until} if until else {}
 
 
 # The longest credential value a card may send.  Generous for any password
@@ -171,13 +185,16 @@ def _open_ask(uid: str, request_id: str,
               scope: Optional[str] = None) -> Optional[UserConsent]:
     """The ask ``request_id`` names, when it is uid's and still waiting for
     its answer (consent_service.open_ask: never granted, no no standing on
-    it, no yes since it was last sent).  An ask answered once is closed, so
-    a second answer to it is refused and cannot write the vault again; an
-    ask sent again after its answer (a credential the site refused) is open
-    again.  request_id is the row id the ask's push carries
-    (consent_service.consent_prompt_push), so a phone that only got the push
-    answers exactly the row it was asked about.  None for anything else, so
-    a 404 says nothing about other users' rows.
+    it, no yes since it was last sent).  An ask answered with a yes or with
+    a no that stands is closed, so a second answer to it is refused and
+    cannot write the vault again; an ask sent again after its answer (a
+    credential the site refused) is open again, and so is one whose No was
+    for one request (a camera or screen ask an agent's task filed,
+    ConsentService.decline): a phone that missed the drop can still answer
+    it, and its yes grants every agent.  request_id is the row id the ask's
+    push carries (consent_service.consent_prompt_push), so a phone that only
+    got the push answers exactly the row it was asked about.  None for
+    anything else, so a 404 says nothing about other users' rows.
 
     ``scope``: the scope the answer says it is for (_answered_ask).  A row
     with another scope is not the ask the person saw, so it is None too."""
@@ -331,16 +348,16 @@ def _answer_record(uid: str, ask: UserConsent) -> dict:
     Names and ids only.  Nothing of the value is ever in it: not the value,
     not its length, not a hash."""
     from core.auth_local import _is_local_request
-    from integrations.mobile_adapter.adapter import REMOTE_ADDR as DEVICE_LINK
+    from integrations.mobile_adapter.adapter import carried_link
     from .fleet_command import self_node_id
     record = {'answered_by': uid, 'node_id': self_node_id(), 'ask': ask.id}
-    via = str(request.remote_addr or '')
-    peer = via[len(DEVICE_LINK) + 1:] if via.startswith(DEVICE_LINK + '/') else None
+    peer = carried_link(request.environ)
     if getattr(g, 'auth_source', None) == 'device' or peer is not None:
         key = getattr(g, 'device_public_key', None)
         if not key and peer:
-            # The mobile adapter names the link's peer in REMOTE_ADDR; the
-            # link holds the key its handshake checked the HELLO against.
+            # The mobile adapter names the link's peer on the request
+            # (carried_link); the link holds the key its handshake checked
+            # the HELLO against.
             try:
                 from core.peer_link.link_manager import get_link_manager
                 link = get_link_manager().get_device_link(peer)
@@ -777,17 +794,54 @@ def revoke_consent():
 # POST /api/social/consent/decline — say no to a pending ask
 # ──────────────────────────────────────────────────────────────────────
 
+@consent_bp.route('/consent/later', methods=['POST'])
+@require_auth
+def later_consent():
+    """Put an open ask off on every surface: the card's Later or "Not now",
+    the phone card's X (owner 2026-12-10: "Later means at all places").
+    Nothing is answered: the agent still waits, the ask is not sent again
+    meanwhile, and it comes back on every surface when the period ends if
+    it is still open (consent_service.put_off_ask).
+
+    Body: {request_id: str[, scope: str, node_id: str]}, the ask's row id as
+    its push carries it; ``scope`` and ``node_id`` are checked when given
+    (_answered_ask).
+    Returns: {later_until: epoch ms, id}
+    Errors:
+      400 — no request_id
+      404 — no such open ask of the caller's (neutral message)
+    """
+    uid = _user_id()
+    if uid is None:
+        return _err('unauthenticated', 401)
+    body = _json()
+    request_id = str(body.get('request_id') or '').strip()
+    if not request_id:
+        return _err('request_id required')
+    ask = _answered_ask(uid, request_id, body)
+    if ask is None:
+        return _err('no such ask', 404)
+    from .consent_service import put_off_ask
+    until = put_off_ask(uid, ask.id)
+    logger.info('consent.later user=%s type=%s id=%s', uid, ask.consent_type, ask.id)
+    return _ok({'later_until': until, 'id': ask.id})
+
+
 @consent_bp.route('/consent/decline', methods=['POST'])
 @require_auth
 def decline_consent():
     """Say no to a pending ask: the "Don't allow" answer on a consent card.
 
-    The write is ConsentService.revoke_consent.  With no active grant it
-    marks the ask declined, which stops request_consent asking again and
-    makes ConsentService.declined true, so a gate that is waiting refuses at
-    once.  agent_id is the ask's agent: a no to one agent's ask leaves every
-    other agent's ask open.  While "Allow ALL agents" stands, a no that names
-    an agent turns the consent off for that agent only, asked or not: the
+    The write is ConsentService.decline.  A plain no to a camera or screen
+    ask an agent's task filed is for that request only (owner 2026-12-08):
+    the agent's next request that needs it asks again.  Any other no marks
+    the ask declined, which stops request_consent asking again and makes
+    ConsentService.declined true, so a gate that is waiting refuses at
+    once.  ``never_ask_again`` (the card's "Never ask again for this agent",
+    Admin's Off) is that standing no for the ask's agent, for any type.
+    agent_id is the ask's agent: a no to one agent's ask leaves every other
+    agent's ask open.  While "Allow ALL agents" stands, a no that names an
+    agent turns the consent off for that agent only, asked or not: the
     grant stays for the others.  The way back is a grant (POST /consent),
     which covers every agent, or POST /consent/reopen.
 
@@ -796,6 +850,8 @@ def decline_consent():
           ask whose push carried request_id (the phone's overlay); type,
           scope and agent are the ask's.  ``scope`` and ``node_id`` are
           checked when given (_answered_ask).
+       Either may carry never_ask_again: true.  A client that does not send
+       it gets the plain no, as before.
     Returns: {declined: true, id}
     Errors:
       400 — missing or unknown consent_type
@@ -834,7 +890,8 @@ def decline_consent():
         # The ask the answer named, so a no to a phone's switch declines
         # that ask alone (rv_2c18).
         row = ConsentService.decline(g.db, uid, consent_type, scope, agent_id,
-                                     ask=ask if request_id else None)
+                                     ask=ask if request_id else None,
+                                     never_ask_again=bool(body.get('never_ask_again')))
     except ValueError as e:
         return _err(str(e))  # unknown consent_type -> 400
     if row is None:

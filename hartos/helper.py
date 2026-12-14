@@ -2191,12 +2191,9 @@ def yield_between_rounds(messages=None):
     except Exception:
         return False
     _turn_pause.requested = True
-    try:
-        current_app.logger.info(
-            '[YIELD-TO-USER] a person is using this computer: ending this '
-            'chat round; the turn resumes when they are idle')
-    except Exception:
-        pass
+    _safe_log('info',
+              '[YIELD-TO-USER] a person is using this computer: ending this '
+              'chat round; the turn resumes when they are idle')
     return True
 
 
@@ -2230,12 +2227,9 @@ def answer_the_pause(session, action_id, where):
     DeferredForRetry) and never count as a result or a failure.  The caller
     has touched no action or ledger state, so the goal's next dispatch
     resumes the session where it stopped."""
-    try:
-        current_app.logger.info(
-            f"[YIELD-TO-USER] {where}: action {action_id} of {session} paused "
-            f"for the person; it resumes on the next dispatch")
-    except Exception:
-        pass
+    _safe_log('info',
+              f"[YIELD-TO-USER] {where}: action {action_id} of {session} paused "
+              f"for the person; it resumes on the next dispatch")
     from core.agent_tools import user_pause_reply
     return user_pause_reply(action_id)
 
@@ -3839,14 +3833,14 @@ def gated_run_code(agent, code, lang='python', filename=None, work_dir=None,
         if script:
             try:
                 os.remove(script)
-            except OSError:
-                pass
+            except OSError as e:
+                _fallback_logger.debug("temporary code file not removed: %s", e)
     head, _, body = reply.partition('\n')
     if head.startswith(CODE_EXECUTION_REPLY_PREFIX):
         try:
             return int(head[len(CODE_EXECUTION_REPLY_PREFIX):]), body, None
-        except ValueError:
-            pass
+        except ValueError as e:
+            _fallback_logger.debug("exit code not read from the reply (%s)", type(e).__name__)
     return 1, reply, None
 
 
@@ -3962,10 +3956,20 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
     headers = {}
 
     try:
-        response = pooled_post(
+        # One send.  The shared pool re-sends a remote POST twice, and a host
+        # that took the connection and never answered held a voice turn for
+        # 31 s (three read timeouts; live 2026-12-10).  An image request is
+        # not safe to repeat either, so it goes the way every POST the
+        # receiver acts on goes.
+        from core import http_pool
+        response = http_pool.pooled_post_once(
             url, headers=headers, data=payload,
             timeout=_TXT2IMG_REQUEST_TIMEOUT,
         )
+        # An error status is a failed call whatever its body holds: the pool
+        # that re-sent used to raise on it, and read as a reply with no image
+        # it would close the breaker on a host that only answers errors.
+        response.raise_for_status()
         result = response.json().get('img_url', '')
     except Exception as exc:
         _TXT2IMG_BREAKER['consecutive_failures'] += 1
@@ -4096,28 +4100,76 @@ _CAMERA_FRAME_POLL_S = 0.25
 
 
 def camera_off_for_this_agent(tool=None):
-    """The refusal (core.tool_refusal.ToolRefused) a camera tool raises when this computer's owner turned the
-    camera off for the turn's own agent (consent_service.turned_off_for, the
-    one reading), None when they did not.  The camera is shared and stays on
-    for the agents still allowed, so every reader of a frame asks for its
-    own agent: get_user_camera_inp, the chat's Visual_Context_Camera
-    (hart_intelligence_entry.parse_visual_context) and the wait both read
-    through (_camera_frame_after_now).  Review of 2dd5600a9: the chat tool
-    read a frame for an agent just told "camera is now turned off"."""
-    from integrations.social.consent_service import turned_off_for, way_back_on
+    """The refusal (core.tool_refusal.ToolRefused) a camera tool raises before
+    it reads a frame, waits for one or wakes the camera, None when there is
+    none.  Two cases, each from its one reading:
+
+    - the owner turned the camera off for the turn's own agent
+      (consent_service.turned_off_for): "Never ask again for this agent",
+      Admin's Off, the chat's Turn_Off_Permission.  RETRY_NEVER, with the
+      way back that exists (way_back_on).
+    - the owner said no on this request's camera card
+      (consent_service.no_for_this_task, the reading ask_owner's own
+      NO_FOR_THIS_TASK is): RETRY_LATER, and a later request asks again
+      (owner 2026-12-08).  The No closed the feed, so without this each
+      repeat call waited CAMERA_FRAME_WAIT_S for a frame that cannot come,
+      and the chat tool started the camera service first (rv_cam F1).
+
+    The camera is shared and stays on for the agents still allowed, so every
+    reader of a frame asks for its own agent: get_user_camera_inp, the chat's
+    Visual_Context_Camera (hart_intelligence_entry.parse_visual_context), the
+    watcher tool and the wait itself (_camera_frame_after_now).  Review of
+    2dd5600a9: the chat tool read a frame for an agent just told "camera is
+    now turned off"."""
+    from integrations.social.consent_service import (
+        no_for_this_task, turned_off_for, way_back_on)
     from hartos.threadlocal import thread_local_data
-    if not turned_off_for('camera_capture', thread_local_data.get_prompt_id()):
-        return None
-    from core.tool_refusal import RETRY_NEVER
-    # The real reason and where the owner acts (owner 2026-11-22: "Real
-    # failure reasons should be available to the agent so that it can ask
-    # correct questions").
+    agent = thread_local_data.get_prompt_id()
+    if turned_off_for('camera_capture', agent):
+        from core.tool_refusal import RETRY_NEVER
+        # The real reason and where the owner acts (owner 2026-11-22: "Real
+        # failure reasons should be available to the agent so that it can ask
+        # correct questions").
+        return ToolRefused(
+            tool or _CAMERA_TOOL,
+            "the owner of this computer turned the camera off for this agent",
+            "Do not ask for the camera again; answer without it. "
+            + way_back_on('camera_capture', 'the camera'),
+            retry=RETRY_NEVER)
+    if no_for_this_task('camera_capture', agent):
+        return _camera_no_for_this_request(tool)
+    return None
+
+
+def _camera_no_for_this_request(tool=None) -> ToolRefused:
+    """The refusal of a camera tool whose request already got the owner's No
+    on its camera card (consent_service.NO_FOR_THIS_TASK).  RETRY_LATER:
+    nothing changes during this request, and the agent's next request that
+    needs the camera asks the owner again (owner 2026-12-08), so it is never
+    told not to ask again."""
+    from core.tool_refusal import RETRY_LATER
     return ToolRefused(
         tool or _CAMERA_TOOL,
-        "the owner of this computer turned the camera off for this agent",
-        "Do not ask for the camera again; answer without it. "
-        + way_back_on('camera_capture', 'the camera'),
-        retry=RETRY_NEVER)
+        "the owner of this computer said no to the camera for this request",
+        "Answer without the camera now; a later request that needs it asks "
+        "the owner again",
+        retry=RETRY_LATER)
+
+
+def camera_owner_asked(tool=None) -> ToolRefused:
+    """What a camera tool says when it had no frame and its ask was sent
+    (consent_service.OWNER_ASKED).  Nunba's chat turn that sends the same ask
+    for a phone refused by the feed's No gives the model these words too
+    (#251), so the reply says the camera is not shared yet instead of
+    answering blind."""
+    from core.tool_refusal import RETRY_LATER
+    return ToolRefused(
+        tool or _CAMERA_TOOL,
+        "no camera frame is shared yet: the owner of this computer has "
+        "been asked to allow the camera",
+        "The camera can be used once the person allows it on the card now "
+        "showing",
+        retry=RETRY_LATER)
 
 
 def _camera_frame_after_now(user_id):
@@ -4263,13 +4315,17 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
     while the owner's camera_capture consent is on file.  So only the owner's
     own turn can ever be answered by a frame, and only that turn asks:
     through consent_service.ask_owner, the ask Request_Camera_Access makes
-    too (hart_intelligence_entry._request_consent).  The ask is one card, and
-    once the owner answered nothing is asked again; a No to any agent, or a
-    revoke, stops these automatic asks (stop_at_last_no), because the camera
-    is one device and its last answer stands.  A turn of the daemon's account
-    or of another user asks nobody: no camera here is keyed to it.  Measured
-    2026-11-07: the owner's turns called this tool 28 times with no frame,
-    and no ask was ever filed (0 camera_capture rows).
+    too (hart_intelligence_entry._request_consent).  The ask is one card per
+    request that needs the camera, even after an earlier No (owner
+    2026-12-08: "every new task that needs the camera sends one card, even
+    after an earlier No.  A No only stops repeat cards within that same
+    task"): a No on this request's card is NO_FOR_THIS_TASK (this request
+    goes on without the camera, the next one asks), and only the per-agent
+    off ("Never ask again for this agent", Admin's Off) is OWNER_SAID_NO.  A
+    turn of the daemon's account or of another user asks nobody: no camera
+    here is keyed to it.  Measured 2026-11-07: the owner's turns called this
+    tool 28 times with no frame, and no ask was ever filed (0 camera_capture
+    rows).
 
     It is a core.tool_refusal.ToolRefused, which the caller raises (owner
     2026-11-09: every refusal says what was wrong and what to do), so the
@@ -4292,23 +4348,18 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
         return nothing
     try:
         from integrations.social.consent_service import (
-            OWNER_ALLOWED, OWNER_ASKED, OWNER_SAID_NO, ask_owner)
+            NO_FOR_THIS_TASK, OWNER_ALLOWED, OWNER_ASKED, OWNER_SAID_NO,
+            ask_owner, way_back_on)
         from hartos.threadlocal import thread_local_data
         outcome = ask_owner('camera_capture',
                             f'Camera access needed: {inp}'.strip()[:300],
                             thread_local_data.get_prompt_id(),
-                            turn_user=user_id, stop_at_last_no=True)
+                            turn_user=user_id)
     except Exception:
         current_app.logger.exception('camera consent ask could not be made')
         return nothing
     if outcome == OWNER_ASKED:
-        return ToolRefused(
-            tool,
-            "no camera frame is shared yet: the owner of this computer has "
-            "been asked to allow the camera",
-            "The camera can be used once the person allows it on the card now "
-            "showing",
-            retry=RETRY_LATER)
+        return camera_owner_asked(tool)
     if outcome == OWNER_ALLOWED:
         # Not "open Nunba": the window may be open with its camera paused
         # (it is freed while no agent needs it, and this call asked for it
@@ -4322,11 +4373,16 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
             "Asking again starts a paused camera, with Nunba open on this "
             "computer and the camera free",
             retry=RETRY_LATER)
+    if outcome == NO_FOR_THIS_TASK:
+        return _camera_no_for_this_request(tool)
     if outcome == OWNER_SAID_NO:
+        # The per-agent off, reached here for an agent the refusal before the
+        # wait does not name (no prompt id) or a no given during the wait.
         return ToolRefused(
             tool,
             "the owner of this computer said no to camera access",
-            "Do not ask for the camera again; answer without it",
+            "Do not ask for the camera again; answer without it. "
+            + way_back_on('camera_capture', 'the camera'),
             retry=RETRY_NEVER)
     return nothing
 
@@ -6559,6 +6615,12 @@ def force_apply_autogen_json_fix():
         else:
             content = executor_refusal(func_name, self._function_map)
 
+        if is_exec_success:
+            # A job the tool left running is a ledger task (#186); outside the
+            # try, so it never reads as the tool failing.
+            from hartos.lifecycle_hooks import record_tool_job
+            record_tool_job(func_name, content, self._function_map)
+
         if verbose:
             iostream.print(f"\nInput arguments: {arguments}\nOutput:\n{content}", flush=True)
 
@@ -6615,6 +6677,11 @@ def force_apply_autogen_json_fix():
                     print(f" EXECUTION ASYNC FAILED: {func_name} (its record: executor_refusal)")
         else:
             content = executor_refusal(func_name, self._function_map)
+
+        if is_exec_success:
+            # A job the tool left running is a ledger task (#186).
+            from hartos.lifecycle_hooks import record_tool_job
+            record_tool_job(func_name, content, self._function_map)
 
         return is_exec_success, {
             "name": func_name,

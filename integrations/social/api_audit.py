@@ -262,8 +262,8 @@ def _event_log_rows(agent_ids, kinds=None, since=None, until=None, limit=200):
         if detail:
             try:
                 detail = json.loads(detail)
-            except ValueError:
-                pass  # kept as the stored text
+            except ValueError as e:
+                logger.debug('event detail kept as the stored text: %s', e)
         try:
             ts = _iso(utc_naive(entry.get('created_at')))
         except (TypeError, ValueError):

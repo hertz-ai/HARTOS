@@ -23,6 +23,7 @@ if ROOT not in sys.path:
 
 from core.agent_tools import _COULD_NOT_FINISH_PREFIX, _SNAG_REPLY
 from integrations.agent_engine import dispatch as dispatch_mod
+from tests.unit.module_swap import swap_modules
 
 FAILED = f"{_COULD_NOT_FINISH_PREFIX}Error code: 402 - insufficient_quota"
 
@@ -130,7 +131,7 @@ def _held_reason(**overrides):
     modules['integrations.agent_engine.instruction_queue'] = MagicMock()
     for name, module in overrides.pop('modules', {}).items():
         modules[name] = module
-    with patch.dict('sys.modules', modules), \
+    with swap_modules(modules), \
             patch.object(dispatch_mod, '_cb_record_failure'), \
             patch.object(dispatch_mod, 'is_user_recently_active',
                          return_value=False), \

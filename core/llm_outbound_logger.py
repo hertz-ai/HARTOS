@@ -1101,8 +1101,8 @@ def _configured_endpoints() -> frozenset:
                     found.add(hp)
             except Exception:
                 continue
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("configured LLM backends not read: %s", e)
     # The three keys the deploy check names (HEVOLVE_LLM_ENDPOINT_URL,
     # OPENAI_BASE_URL, HEVOLVE_LOCAL_LLM_URL) are read directly too: a node
     # that names an endpoint has configured it, whatever its tier resolves to.
@@ -2723,8 +2723,8 @@ class ContextFit:
         nothing a later step can use; a report that cannot be read carries 0."""
         try:
             return len(str(json.loads(report).get('message') or ''))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("report is not strict JSON, reading it with json_repair: %s", e)
         # A verdict that carries headlines often holds a quote that is not
         # escaped ('... says "no deal" ...'): strict JSON refuses it, and the
         # report then counted for nothing while the pipeline read it whole
@@ -3783,13 +3783,32 @@ class ContextFit:
         sent = '\n'.join(_content_to_text(m.get('content')) + json.dumps(
             m.get('tool_calls') or '', ensure_ascii=False) for m in messages)
         listed = dropped_pointers[-_ELIDED_LISTED_DROPS:]
-        live = {pid: rec for pid, rec in elided.items()
-                if pid in sent or any(pid in lp for lp in listed)}
         note = ContextFit._pointer_note(listed)
         # The note is a message of its own: its cost is its text and its
         # message envelope (count_tokens_for_messages), all reserved.
-        _added = count_tokens_for_messages([note], model) if live else 0
-        if live and _added * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
+        _added = count_tokens_for_messages([note], model)
+        # THE RE-RUN'S NOTE NAMES ONLY THE POINTERS ITS RESERVE PAYS FOR.  A
+        # re-run reserved the size of the note the run before it built.  When
+        # it then drops one more tool result, its own note would name one more
+        # pointer and cost more than that (live 2026-12-10 13:13:57 IST: 174
+        # reserved, the note cost 191, the body went out one token over).
+        # There is no run after the re-run to pay for the difference: such a
+        # run, with nothing old left to drop, cut the person's own turn (review
+        # rv_five F1, probed: 911 tokens sent as 810 to pay for 19 of a
+        # pointer).  So the oldest pointers leave the note until it costs no
+        # more than was reserved or the body fits with it.  A result dropped
+        # in the re-run may then go without a read-back pointer, because the
+        # person's words come first.
+        while (_reserve and listed and _added > _reserve
+               and total + _added > full_budget):
+            listed = listed[1:]
+            note = ContextFit._pointer_note(listed)
+            _added = count_tokens_for_messages([note], model)
+        live = {pid: rec for pid, rec in elided.items()
+                if pid in sent or any(pid in lp for lp in listed)}
+        if not live:
+            _added = 0
+        elif _added * _ELIDED_MIN_BUDGET_MULTIPLE > full_budget:
             # A budget this small cannot spare the explanation for the text it
             # needs: plain markers, as before pointers existed.
             live = {}

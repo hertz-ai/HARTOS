@@ -391,7 +391,8 @@ def hevolve_verify_boot():
 
 from core.http_pool import LLM_COMPLETION_TIMEOUT, pooled_get, pooled_post
 from core.auth_local import (
-    _is_local_request, require_local_or_token, require_local_or_token_csrf_safe,
+    _is_local_request, peer_address, require_local_or_token,
+    require_local_or_token_csrf_safe,
 )
 from datetime import datetime, timezone
 from typing import List, Union, Optional, Mapping, Any, Dict
@@ -3338,10 +3339,13 @@ def _request_consent(action: str, label: str, input_text: str) -> str:
     prompt id, not the capability label the tool wrapper passes.
     """
     # The ask itself is consent_service.ask_owner, shared with the camera
-    # tool's own ask (hartos.helper), so the two cannot drift apart.
+    # tool's own ask (hartos.helper), so the two cannot drift apart: one
+    # card per request that needs the part, even after an earlier No (owner
+    # 2026-12-08), and none once the owner turned it off for this agent.
     from integrations.social.consent_service import (
-        ASK_FAILED, NO_OWNER, NOT_HERE, OWNER_ALLOWED, OWNER_SAID_NO,
-        ask_owner, central_lacks, consent_type_for_action)
+        ASK_FAILED, NO_FOR_THIS_TASK, NO_OWNER, NOT_HERE, NOT_THE_OWNER,
+        OWNER_ALLOWED, OWNER_SAID_NO, ask_owner, central_lacks,
+        consent_type_for_action, way_back_on)
 
     log = logging.getLogger(__name__)
     consent_type = consent_type_for_action(action)
@@ -3349,8 +3353,12 @@ def _request_consent(action: str, label: str, input_text: str) -> str:
         log.error('_request_consent: %r maps to no consent type', action)
         return (f"Could not request {label.lower()} access — this computer "
                 f"records no permission for '{action}'.")
+    # The turn's own user, as the camera tool's ask passes it: only the
+    # owner's turn can be served by this computer's camera or screen, so
+    # another person's turn asks nobody (rv_cam F9).
     outcome = ask_owner(consent_type, f'{label} access needed: {input_text}'.strip(),
-                        thread_local_data.get_prompt_id())
+                        thread_local_data.get_prompt_id(),
+                        turn_user=thread_local_data.get_user_id())
     if outcome == NOT_HERE:
         return f"Not asked: central has no {central_lacks(consent_type)}."
     if outcome == NO_OWNER:
@@ -3358,11 +3366,20 @@ def _request_consent(action: str, label: str, input_text: str) -> str:
                     '(HEVOLVE_OWNER_USER_ID is not set)', label)
         return (f"Not asked: nobody is signed in on this computer who could "
                 f"allow {label.lower()} access.")
+    if outcome == NOT_THE_OWNER:
+        return (f"Not asked: {label.lower()} access on this computer is its "
+                f"owner's to allow, and this chat is not the owner's, so no "
+                f"answer could serve it.")
     if outcome == OWNER_ALLOWED:
         return f"{label} access is already allowed — go ahead."
+    if outcome == NO_FOR_THIS_TASK:
+        return (f"The owner of this computer said no to {label.lower()} "
+                f"access for this request; a later request that needs it "
+                f"asks again.")
     if outcome == OWNER_SAID_NO:
-        return (f"The owner of this computer said no to "
-                f"{label.lower()} access.")
+        return (f"The owner of this computer turned {label.lower()} access "
+                f"off for this agent. "
+                f"{way_back_on(consent_type, f'{label.lower()} access')}.")
     if outcome == ASK_FAILED:
         return (f"Could not request {label.lower()} access — the permission "
                 f"system is unavailable.")
@@ -4693,12 +4710,14 @@ def _handle_connect_channel_tool(input_text: str) -> str:
     # fields, surface a floating form via agent_ui_update so the
     # existing AgentOverlay FormOverlay (case 'form' renderer)
     # collects the credentials inline in chat instead of forcing
-    # the user to navigate to the admin Channels page.  The text
-    # return is preserved unchanged so the LangChain agent can
-    # summarize it to the user — the form is the IMPERATIVE next
-    # step, the text is context.  Best-effort: never raise, never
-    # block the tool return.  Same emit pattern model_orchestrator
-    # already uses (see notify_loaded line ~872).
+    # the user to navigate to the admin Channels page.  When Liquid
+    # UI accepted the card, the text says so and names the fields to
+    # fill in; register_channel's own text ("... Complete setup in the
+    # Channels page.") sent the owner elsewhere beside the card.  A
+    # card not accepted keeps that text: nothing was sent to claim.
+    # Best-effort: never raise, never block the tool return.  Same
+    # emit pattern model_orchestrator already uses (see notify_loaded
+    # line ~872).
     try:
         if isinstance(result, str) and 'Missing:' in result:
             from integrations.channels.metadata import (
@@ -4783,8 +4802,7 @@ def _handle_connect_channel_tool(input_text: str) -> str:
                     is_secret_key as _is_secret_key,
                     secret_key_form as _secret_key_form)
                 _lui = get_registry().get_or_none('LiquidUIService')
-                if _lui:
-                    _lui.agent_ui_update(
+                if _lui and _lui.agent_ui_update(
                         thread_local_data.get_user_id() or 'system',
                         {
                             'type': 'form',
@@ -4825,7 +4843,14 @@ def _handle_connect_channel_tool(input_text: str) -> str:
                             'action': f'/api/social/channels/{channel_type}/connect',
                         },
                         user_id=thread_local_data.get_user_id() or None,
-                    )
+                ):
+                    _labels = [f.get('label') or f.get('key')
+                               for f in visible_fields]
+                    _asked = (_labels[0] if len(_labels) == 1 else
+                              f"{', '.join(_labels[:-1])} and {_labels[-1]}")
+                    result = (
+                        f"To connect {meta.get('display_name') or channel_type}, "
+                        f"enter the {_asked} on the card I just sent.")
     except Exception as e:
         logger.debug("Connect_Channel: liquid UI emit skipped: %s", e)
 
@@ -7588,7 +7613,10 @@ def parse_visual_context(inp: str):
         from core.safe_hartos_attr import safe_hartos_attr
         _store_of = safe_hartos_attr('get_frame_store')
         _store = _store_of() if _store_of is not None else None
-        if _store is not None and not _store.phone_camera_live(str(user_id)):
+        # A phone the owner's No refuses streams no frame here (#251).
+        from core.ai_sensing import allowed as _sense_allowed
+        if _store is not None and not (_store.phone_camera_live(str(user_id))
+                                       and _sense_allowed('camera')):
             started = _start_idle_vision_service()
     except Exception as _e:
         app.logger.debug(f'parse_visual_context: frame store not read: {_e}')
@@ -9844,6 +9872,38 @@ def _draft_delegates(result: dict) -> bool:
     return draft_delegates(result.get('delegate'))
 
 
+def _channel_to_connect(result: dict) -> str:
+    """The channel whose connect card this turn shows, from the draft's
+    channel_connect flag: a channel in the catalog that this node is not
+    running (no adapter, or one not in base.UP_STATUSES) and is not mid-start
+    (marketing_tools._connecting_now).  '' otherwise.
+
+    A channel already up is left to the normal turn: Connect_Channel calls
+    register_channel with no settings, which would overwrite its saved ones.
+    Whether the flag is trusted at all (confidence, agent_tools) is the
+    caller's call, as it is for is_create_agent.
+    """
+    channel = str(result.get('channel_connect') or '').strip().lower()
+    if not channel:
+        return ''
+    try:
+        from integrations.channels.metadata import get_channel_metadata
+        if not get_channel_metadata(channel):
+            return ''
+        from integrations.channels.base import UP_STATUSES
+        from integrations.channels.registry import get_registry
+        adapter = get_registry().get(channel)
+        if adapter is not None and adapter.get_status() in UP_STATUSES:
+            return ''
+        from integrations.agent_engine.marketing_tools import _connecting_now
+        if _connecting_now(channel):
+            return ''
+        return channel
+    except Exception as e:
+        logger.warning("draft channel_connect=%r not routed: %s", channel, e)
+        return ''
+
+
 def _chat_reply(user_id, request_id, response_text: str, **payload):
     """Return a /chat JSON response AND fire TTS synthesis in the background.
 
@@ -9970,8 +10030,9 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # (including the flask request proxy) do not exist.
             from flask import request as _req
             _body = _req.get_json(silent=True) or {}
-        except RuntimeError:
-            pass  # outside a request — keep speaking, as before
+        except RuntimeError as no_request:
+            # Outside a request: keep speaking, as before.
+            app.logger.debug(f"_chat_reply: outside a request, no voice fields read: {no_request}")
         _voice = {}
         try:
             from core.peer_link.crossbar_publish import turn_voice
@@ -10340,8 +10401,8 @@ def _speak_by_sentence(clean, language, synthesize_text, publish, failed=None):
     def _synth(sentence, scratch):
         try:
             os.unlink(scratch)  # the pipeline's file; the engine writes its own, as before
-        except OSError:
-            pass
+        except OSError as unlink_err:
+            logger.debug('sentence audio scratch not removed before synthesis: %s', unlink_err)
         if nothing_to_say(sentence):
             return None
         _release(final=False)  # a sentence after it: it is not the last
@@ -10507,7 +10568,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # marks, links, emoji) is cut by the one owner of that rule,
             # tts_text_normalizer.strip_for_speech.  Called here only to
             # learn whether anything is left to say: the text itself is cut
-            # once, inside normalize_for_tts, on both branches below.
+            # and normalized once, whole, inside normalize_for_tts below,
+            # before it is split into clips.
             from integrations.channels.media.tts_text_normalizer import (
                 CHAT_REPLY_SOURCE, nothing_to_say, strip_for_speech,
             )
@@ -10522,22 +10584,18 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             _voice = None
             if avatar_id is not None:
                 try:
-                    from core.teacher_avatar import voice_reference
+                    from core.teacher_avatar import lookup_avatar, voice_reference
                     _voice = voice_reference(avatar_id)
+                    # The avatar's gender goes with the line (#123; the same cached row):
+                    # kokoro picks a preset for it; Piper and MMS have none and ignore it.
+                    # Unknown: nothing is passed, never 'male'.
+                    _gender = lookup_avatar(avatar_id).get('gender')
+                    if _gender:
+                        from functools import partial
+                        synthesize_text = partial(synthesize_text, voice_gender=_gender)
                 except Exception as _ve:
                     app.logger.debug(
                         f"TTS: voice of avatar {avatar_id} skipped: {_ve}")
-            # A voiced utterance goes through the canonical synth entry, which
-            # cuts and normalizes the text itself (source='chat_response'), so
-            # the reply goes in as written.  None -> the default voice below.
-            # A realtime reply never waits for a cloning engine to start: the
-            # router speaks it in the recorded voice only with one already
-            # running (or from memory), and otherwise brings one up for the
-            # turns after it while the engine that serves speaks this reply
-            # (TTSRouter.synthesize running_only).  Languages no cloner speaks
-            # keep the engine that serves them.
-            audio_path = _speak_in_voice(text, language, _voice, realtime=realtime)
-
             # ── Converge on the ONE normalizer (task #10 / 3.5) ──
             # The stripping above removes artifacts TTS cannot SAY. It does
             # NOT turn "Rs.200", "12.5%" or "2:30 PM" into words — that is
@@ -10578,26 +10636,55 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
             # normalization block speech" promise is about crashes; the
             # warn_over_ms below makes it also true of LATENCY, which is the
             # failure mode that actually bit us.
-            if not audio_path:
-                try:
-                    from core.tool_logging import timed_stage
-                    from integrations.channels.media.tts_router import (
-                        SOURCE_URGENCY, llm_rewrite_allowed,
+            try:
+                from core.tool_logging import timed_stage
+                from integrations.channels.media.tts_router import (
+                    SOURCE_URGENCY, llm_rewrite_allowed,
+                )
+                from integrations.channels.media.tts_text_normalizer import (
+                    normalize_for_tts,
+                )
+                _urgency = SOURCE_URGENCY.get(CHAT_REPLY_SOURCE, 'normal')
+                _use_llm = bool(llm_rewrite) and llm_rewrite_allowed(_urgency)
+                with timed_stage('tts.normalize', logger=app.logger,
+                                 warn_over_ms=1500, use_llm=_use_llm,
+                                 chars=len(_clean), lang=language):
+                    _clean = normalize_for_tts(
+                        text, language, use_llm=_use_llm,
+                        source=CHAT_REPLY_SOURCE,
                     )
-                    from integrations.channels.media.tts_text_normalizer import (
-                        normalize_for_tts,
-                    )
-                    _urgency = SOURCE_URGENCY.get(CHAT_REPLY_SOURCE, 'normal')
-                    _use_llm = bool(llm_rewrite) and llm_rewrite_allowed(_urgency)
-                    with timed_stage('tts.normalize', logger=app.logger,
-                                     warn_over_ms=1500, use_llm=_use_llm,
-                                     chars=len(_clean), lang=language):
-                        _clean = normalize_for_tts(
-                            text, language, use_llm=_use_llm,
-                            source=CHAT_REPLY_SOURCE,
-                        )
-                except Exception as _ne:  # never let normalization block speech
-                    app.logger.debug(f"TTS: normalization skipped ({_ne})")
+            except Exception as _ne:  # never let normalization block speech
+                app.logger.debug(f"TTS: normalization skipped ({_ne})")
+
+            # Every reply is normalized whole above, before the sentence
+            # pipeline splits it, in either voice: a sentence ends after any
+            # word ending in '.', so a reply split first could end a clip at
+            # "Rs." and be heard "R s" then "two hundred" (rv_386e M1).
+            # A reply in the avatar's recorded voice is then made clip by clip
+            # by the same pipeline, each clip through the canonical synth
+            # entry (_speak_in_voice says why), so a long reply never waits on
+            # one whole-text cloner call that the cloner's request timeout
+            # ends in the default voice (#386, rv_386d M4).  The router's own
+            # pass on each such clip (source='chat_response') finds the words
+            # already spoken, and asks the LLM only about a token still left.
+            # A realtime reply never waits for a cloning engine to start: the
+            # router says a clip in the recorded voice only with one already
+            # running (or from memory), and otherwise brings one up for the
+            # turns after it (TTSRouter.synthesize running_only).  From the
+            # first clip the recorded voice gives no audio for, the rest of the
+            # reply is said in the default voice: one voice from there, never
+            # back and forth.  Languages no cloner speaks keep the engine that
+            # serves them.
+            _recorded = [bool(_voice)]
+
+            def _say(words, language=None):
+                if _recorded[0]:
+                    path = _speak_in_voice(words, language, _voice,
+                                           realtime=realtime)
+                    if path:
+                        return path
+                    _recorded[0] = False
+                return synthesize_text(words, language=language)
 
             def _publish(audio_path, words, part=None):
                 """One clip out.  ``words``: what it says.  ``part``: (index,
@@ -10703,22 +10790,21 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                     app.logger.debug("TTS SSE: broadcast_sse_event unavailable (Nunba main not loaded)")
                 app.logger.info(f"TTS async: published successfully")
 
-            if not audio_path:
-                # The default voice: synthesize_text never receives a voice
-                # reference (_speak_in_voice says why).  Said one sentence at
-                # a time where the engine has its pipeline, each clip out as
-                # soon as it can be (_speak_by_sentence); else whole.
-                from core.tool_logging import timed_stage as _timed_stage
-                with _timed_stage('tts.synthesize', logger=app.logger,
-                                  warn_over_ms=3000, chars=len(_clean),
-                                  lang=language):
-                    if _speak_by_sentence(_clean, language, synthesize_text,
-                                          _publish,
-                                          failed=_not_said if voiced else None):
-                        return
-                    _raw = synthesize_text(_clean, language=language)
-                app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
-                audio_path = _synth_path(_raw)
+            # Said one sentence at a time where the engine has its pipeline,
+            # each clip out as soon as it can be (_speak_by_sentence); else
+            # whole.  Each clip by _say: the recorded voice while it gives
+            # audio, else the default voice, and synthesize_text never
+            # receives a voice reference (_speak_in_voice says why).
+            from core.tool_logging import timed_stage as _timed_stage
+            with _timed_stage('tts.synthesize', logger=app.logger,
+                              warn_over_ms=3000, chars=len(_clean),
+                              lang=language):
+                if _speak_by_sentence(_clean, language, _say, _publish,
+                                      failed=_not_said if voiced else None):
+                    return
+                _raw = _say(_clean, language=language)
+            app.logger.info(f"TTS async: synthesize_text returned: {_raw}")
+            audio_path = _synth_path(_raw)
             if audio_path and os.path.isfile(audio_path):
                 _publish(audio_path, text)
             else:
@@ -11207,14 +11293,14 @@ def _kept_request(data, request_id, words, *, open_mic=False):
     its body, its id, its words, the headers its replay carries, where it
     came from, and whether it is a final the open mic heard.
 
-    The headers (Host, X-Forwarded-For, the credential) and ``remote_addr``
-    are what the API gate judged the request by, so the replay meets the
-    gate exactly as the request did and is verified again, revocation and
-    all; nothing it decided then is carried past it (review rv_303 MUST-4
-    and round 3)."""
+    The headers (Host, X-Forwarded-For, the credential) and the socket peer
+    (``peer``, core.auth_local.peer_address) are what the API gate judged
+    the request by, so the replay meets the gate exactly as the request did
+    and is verified again, revocation and all; nothing it decided then is
+    carried past it (review rv_303 MUST-4 and round 3)."""
     return {'body': dict(data), 'request_id': request_id, 'words': words,
             'open_mic': open_mic,
-            'remote_addr': request.remote_addr,
+            'peer': peer_address(),
             'headers': {k: v for k, v in request.headers.items()
                         if k.lower() not in _NOT_REPLAYED_HEADERS}}
 
@@ -11376,7 +11462,7 @@ def _read_kept_messages(user_id, prompt_id, kept):
     body.update(prompt='\n'.join(words), request_id=newest['request_id'])
     headers = {k: (newest['request_id'] if k.lower() == 'x-hartos-request-id' else v)
                for k, v in first['headers'].items()}
-    status, reply = _replay_chat(body, headers, first.get('remote_addr'))
+    status, reply = _replay_chat(body, headers, first.get('peer'))
     from core.agent_tools import kept_messages_not_read_reply
     not_read = kept_messages_not_read_reply(status, reply.get('message'))
     if not_read is not None:
@@ -11690,8 +11776,11 @@ def _chat_view():
     #
     # `_persist_language` now read-first-skips-if-unchanged internally,
     # so calling it every request is cheap (~10us stat call).
+    # It is the client's saved language, so the file marks it and speech is
+    # not heard in it (from_client; owner 2026-12-08, "browser language isn't
+    # a speech pref").
     if _req_lang:
-        _persist_language(_req_lang, if_unset=True)
+        _persist_language(_req_lang, if_unset=True, from_client=True)
     # request_id may arrive as a multipart/urlencoded FORM field (Android OkHttp)
     # rather than in the JSON body — read both so the thread-local id (and every
     # downstream foreground/yield + log correlation) is never silently empty.
@@ -12431,6 +12520,14 @@ def _chat_view():
                     # node's env overrides the body's draft_first False and
                     # could bring a paid call here (read, not measured).
                     and agent_tools)
+                # The same trust for channel_connect: sure enough, and a
+                # turn that allows agent work.
+                _connect_channel = (
+                    _channel_to_connect(result)
+                    if (not _create_intent_actionable
+                        and _draft_conf >= _DRAFT_INTENT_CONFIDENCE
+                        and agent_tools)
+                    else '')
 
                 if _create_intent_actionable:
                     app.logger.info(
@@ -12441,6 +12538,28 @@ def _chat_view():
                     _is_agentic_orchestration = True
                     # Fall through — do NOT return the draft reply; the
                     # create_agent branch below runs in this same request.
+                elif _connect_channel:
+                    # The classifier's channel_connect "routes the turn to
+                    # the Connect_Channel tool" (its prompt in
+                    # speculative_dispatcher).  The route read only the
+                    # delegate, so a trusted flag went to get_ans, where the
+                    # 0.8B ran `start discord` on the desktop again and again
+                    # and no card reached any device (live 2026-12-10 12:31Z).
+                    # The handler sends the channel's card (form, sign-in or
+                    # pairing) to the owner's devices; its words are this
+                    # turn's final reply, so no background expert runs it
+                    # again.
+                    app.logger.info(
+                        f'draft classifier: channel_connect='
+                        f'{_connect_channel!r} (conf={_draft_conf:.2f}) '
+                        f'— running Connect_Channel')
+                    return _chat_reply(
+                        user_id, request_id,
+                        _handle_connect_channel_tool(_connect_channel),
+                        intent=['FINAL_ANSWER'], req_token_count=0,
+                        res_token_count=0, history_request_id=[],
+                        Agent_status='completed', user_prompt=prompt,
+                        preferred_lang=preferred_lang)
                 elif _vision_keyword_override(prompt):
                     # Vision safety-net: the 0.8B draft has no sight,
                     # so a `is_casual=True` draft reply to "can you see
@@ -13740,7 +13859,7 @@ def _phone_turn_here(turn):
     try:
         with app.test_client() as client:
             resp = client.post('/chat', json=payload, headers=headers,
-                               environ_base={'REMOTE_ADDR': request.remote_addr or ''})
+                               environ_base={'REMOTE_ADDR': peer_address()})
         body, status = resp.get_json(silent=True) or {}, resp.status_code
     except Exception:
         app.logger.exception('phone turn failed: request_id=%s',

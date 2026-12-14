@@ -1,4 +1,4 @@
-"""An avatar photo loses its background: the person cut out onto a plain white backdrop.
+"""An avatar photo loses its background: the person cut out, the background made transparent.
 
 Owner 2026-12-02: "the avatr upload is not doing BG removal?" - "the same model that is used in
 makeittalk".  12-03: MakeItTalk's remove_bg code is PycharmProjects/backgroundremover (U^2-Net),
@@ -19,8 +19,16 @@ a tool:
     photo over the one decode limit, an error), so an upload is never held up or failed by it.
 
 The cut is backgroundremover's own (bg.remove without alpha matting: detect.predict, then
-naive_cutout): the network's mask, scaled to the photo, is the alpha; here the backdrop is white
-instead of transparent (owner 12-01 face-image rule: "plain background").
+naive_cutout): the network's mask, scaled to the photo, is the alpha, and the background is left
+transparent, with nothing stored under its clear pixels, as the avatars MakeItTalk made are.
+Owner 2026-12-07: "we shd have transparent background which worked for existing avatrs" and
+"for the next build switch it", after a side-by-side of one face and one speech on white, on
+transparent and on the photo as sent (claude_scratch/60687043/bgcmp_1207): the face moved the
+same on all three; AvatarForcing reads the portrait with cv2.imread, which drops the alpha, so
+it sees the clear pixels as black, and the hair edge fades into that more cleanly than into
+white.  The device link's size bound shrinks a transparent avatar as a PNG
+(frame_store.shrink_frame keep_alpha), so it still reaches a phone.  It replaces the white
+backdrop of 12-03 (owner 12-01 face-image rule: "plain background").
 """
 import logging
 import threading
@@ -44,7 +52,6 @@ NET_SIDE = 320
 #: 176 MB and build the network).  With no weights on disk an upload does not wait at all: the
 #: fetch goes on in model setup and this photo is kept as sent.
 LOAD_WAIT_S = 15.0
-BACKDROP = (255, 255, 255)
 
 _lock = threading.Lock()
 _ready = threading.Event()
@@ -131,9 +138,10 @@ def person_alpha(rgb):
 
 
 def remove_background(src) -> Optional[Path]:
-    """A copy of the photo at ``src`` with its background made plain white, written next to it
-    as <stem>_nobg.png; None, and the photo is kept as sent, when the cut cannot be made.  The
-    file at ``src`` is never changed."""
+    """A copy of the photo at ``src`` with its background made transparent (RGBA, the
+    network's mask as the alpha, nothing stored under the clear pixels: backgroundremover's
+    naive_cutout), written next to it as <stem>_nobg.png; None, and the photo is kept as sent,
+    when the cut cannot be made.  The file at ``src`` is never changed."""
     src = Path(src)
     try:
         import numpy as np
@@ -152,7 +160,7 @@ def remove_background(src) -> Optional[Path]:
                 return None
             photo = ImageOps.exif_transpose(img).convert('RGB')
         alpha = person_alpha(np.asarray(photo))
-        cut = Image.composite(photo, Image.new('RGB', photo.size, BACKDROP),
+        cut = Image.composite(photo.convert('RGBA'), Image.new('RGBA', photo.size, 0),
                               Image.fromarray(alpha, mode='L'))
         dst = src.with_name(f'{src.stem}_nobg.png')
         cut.save(dst)
@@ -165,7 +173,7 @@ def remove_background(src) -> Optional[Path]:
         get_model_lifecycle_manager().notify_access(BG_MODEL_ID)
     except Exception:
         logger.debug('bg_remove: the use was not stamped', exc_info=True)
-    logger.info('bg_remove: %s cut out onto white as %s', src.name, dst.name)
+    logger.info('bg_remove: %s cut out, its background transparent, as %s', src.name, dst.name)
     return dst
 
 
