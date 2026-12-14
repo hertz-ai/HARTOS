@@ -723,8 +723,8 @@ def _is_foreign_tree(entry: Path) -> bool:
       * an installed-package tree -- a ``site-packages`` or Debian's
         ``dist-packages`` directory, in any case, wherever its parent sits:
         core.venv_paths._is_distribution_dir, the one rule for that question
-        (review of #142, 29 Nov; HARTOS #165's ratchet walk, still open,
-        asks the same two functions).
+        (review of #142, 29 Nov; HARTOS #181's ratchet walk, still open,
+        asks the same two questions).
     """
     return (entry.name in _EXCLUDE_DIRS
             or _is_distribution_dir(str(entry))
