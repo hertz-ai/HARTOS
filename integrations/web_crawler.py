@@ -1259,38 +1259,60 @@ _WHAT_TO_DO_ON_A_FAILED_READ = (
     "say so plainly instead of answering from memory.")
 
 
-def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
-    """
-    Crawl a URL and return a string for the LangChain agent.
+def _failed_page(url: str, error) -> str:
+    """A page that could not be read, as the crawl tools say it: the page,
+    why, and the links the search gave when no search gave this one."""
+    note = _not_searched_note(url)
+    return f"\n## {url}\nFailed: {error}" + (f"\n{note}" if note else '')
 
-    A page read is the page and then the crawl's progress
-    (agent_page_text); a failed read is the progress, then why it failed
-    and what to do.
+
+def _refuse_unread(pages, tool) -> None:
+    """Raise the refusal for a crawl that read no page.  ``pages`` is the
+    (url, error) of each page asked for; ``tool`` is the name the call was
+    made by (core.tool_refusal.refuse names it 'tool' when not given).
+
+    A refusal, not an answer (decisions D2: a call that could not be done
+    raises ToolRefused, answered once by the executor's catch).  Returned as
+    text, "FAILED: <url>" read as a call that worked
+    (core.constants.tool_reply_failed reads only an "Error:" reply as
+    failed), so the completion gate took it as the step's work: live on
+    build #49, 14 Dec 2026 09:13 IST (request 1797219769), a step naming
+    crawl4ai closed on two failed reads of wttr.in and the agent sent
+    weather it made up, twice.  A failed crawl4ai setup is said here
+    because the crawl's progress, which carried it, is not part of a
+    refusal (setup_failure_note)."""
+    from core.tool_refusal import RETRY_AFTER_FIX, ToolRefused
+    problem = ("no page could be read:"
+               + ''.join(_failed_page(url, error) for url, error in pages)
+               if pages else "the call named no link")
+    setup = setup_failure_note()
+    if setup:
+        problem += '\n' + setup
+    raise ToolRefused(tool, problem, _WHAT_TO_DO_ON_A_FAILED_READ,
+                      retry=RETRY_AFTER_FIX)
+
+
+def crawl_url_for_agent(url: str, timeout: int = 30,
+                        tool: Optional[str] = None) -> str:
+    """
+    Crawl a URL and return a string for the agent: the page and then the
+    crawl's progress (agent_page_text).  A page that could not be read
+    raises ToolRefused (_refuse_unread); ``tool`` is the name the call was
+    made by.
     """
     result = crawl_url(url, timeout)
-    if result['success']:
-        return agent_page_text(result, url)
-
-    parts = []
-    # Intermediate progress: the steps that led to the failure
-    if result.get('progress'):
-        parts.append("--- Progress ---")
-        parts.append(result['progress'])
-        parts.append("--- Result ---")
-
-    parts.append(f"FAILED: {url}")
-    parts.append(f"Error: {result['error']}")
-    parts.append(_WHAT_TO_DO_ON_A_FAILED_READ)
-    note = _not_searched_note(url)
-    if note:
-        parts.append(note)
-    return "\n".join(parts)
+    if not result['success']:
+        _refuse_unread([(url, result['error'])], tool)
+    return agent_page_text(result, url)
 
 
-def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
+def crawl_urls_for_agent(urls: List[str], timeout: int = 30,
+                         tool: Optional[str] = None) -> str:
     """
     Crawl multiple URLs and return combined agent-readable output: each
-    page (or why it failed), then the batch's progress.
+    page (or why it failed), then the batch's progress.  A crawl that read
+    none of them raises ToolRefused (_refuse_unread); ``tool`` is the name
+    the call was made by.
 
     The pages come first for the reason agent_page_text puts one page
     first: a reader that cuts a long tool result keeps its head.  With the
@@ -1299,17 +1321,16 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
     (rv_feed1 on 1d0025e91, task #319).
     """
     results = crawl_urls(urls, timeout)
+    success_count = sum(1 for r in results if r['success'])
+    if not success_count:
+        _refuse_unread([(r['url'], r['error']) for r in results], tool)
     parts = []
-    success_count = 0
     for r in results:
         if r['success']:
-            success_count += 1
             content = _fit_for_agent(r['markdown'], 4000, " [truncated]")
             parts.append(f"\n## {r['url']}\nWords: {r['word_count']}\n{content}")
         else:
-            note = _not_searched_note(r['url'])
-            parts.append(f"\n## {r['url']}\nFailed: {r['error']}"
-                         + (f"\n{note}" if note else ''))
+            parts.append(_failed_page(r['url'], r['error']))
     # Said once, after the pages, when one failed (rv_feed1 on c4209c97a:
     # the list said only "Failed: <error>").
     if success_count < len(results):

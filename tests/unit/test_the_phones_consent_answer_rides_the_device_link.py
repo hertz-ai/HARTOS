@@ -259,6 +259,41 @@ def test_the_owners_phone_names_no_ask_and_is_refused(
     assert _value() == '' and _open(desktop.ask)
 
 
+def test_the_owners_phone_admits_no_new_phone(desktop, phone, owner_account):  # noqa: F811
+    """rv_5c80 C-1: a second phone's device_access ask.  The owner's phone
+    shows only the push's words, which state the newcomer's own name as fact
+    and carry no fingerprint, so its yes is refused and lets nobody in (owner
+    14 Dec: a phone admits a phone only with that phone's pairing code, not
+    built yet).  Its no still closes the ask."""
+    import jwt as pyjwt
+    from integrations.social.auth import file_device_access_ask, verify_device_jwt
+    from tests.unit.test_device_access_gate import Phone
+    owner = os.environ['HEVOLVE_OWNER_USER_ID']
+    newcomer = Phone(user_id='55555', username='Owner S23')
+    with db_session() as db:
+        file_device_access_ask(db, owner, newcomer.public_hex, pyjwt.decode(
+            newcomer.token(), options={'verify_signature': False}))
+    with db_session() as db:
+        rid = db.query(UserConsent).filter(
+            UserConsent.user_id == owner,
+            UserConsent.consent_type == 'device_access',
+            UserConsent.paired_user_id == '55555').first().id
+    with _installed(desktop):
+        assert adapter.install(desktop.app)
+        link = _owners_link(phone)
+        yes = _ask(link, _api(phone, CONSENT, body={
+            'request_id': rid, 'user_id': PHONE_USER}))[0]
+        with db_session() as db:
+            after_yes = verify_device_jwt(db, newcomer.token(), owner)['status']
+        open_after_yes = _open(rid)
+        no = _ask(link, _api(phone, CONSENT + '/decline', body={
+            'request_id': rid, 'user_id': PHONE_USER}), rid='a-2')[0]
+    assert yes.get('status') == 403, yes
+    assert after_yes == 'pending' and open_after_yes, 'the yes admitted nobody'
+    assert no.get('status') == 200, no
+    assert not _open(rid)
+
+
 def test_the_owners_phone_opens_no_other_consent_door(
         desktop, phone, owner_account, monkeypatch):  # noqa: F811
     """Revoke, later and reopen are no device-link rows and take no phone,

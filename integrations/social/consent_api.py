@@ -657,6 +657,14 @@ def grant_consent():
     # admits no phone and would only look like "all phones allowed".
     if consent_type == 'device_access' and device_fingerprint(scope) is None:
         return _err('device_access is granted per phone: scope must be device:<key>')
+    # A phone never admits a phone (rv_5c80 C-1).  The owner's phone answers
+    # here by request_id (auth.answered_by_owners_phone, H4), and it shows
+    # only the push's words: they state the newcomer's own name as fact and
+    # carry no fingerprint, so a phone calling itself the owner's would get
+    # in with one tap.  Owner 14 Dec: from a phone only with the newcomer's
+    # pairing code, which does not exist yet.  Its no still stands (decline).
+    if consent_type == 'device_access' and getattr(g, 'token_scope', None) == 'device':
+        return _err("a new phone is allowed from this computer's own card", 403)
 
     # Delegate the WRITE to the canonical ConsentService so this UI surface gets
     # the SAME immutable-audit entry, `consent.granted` event, consent-type

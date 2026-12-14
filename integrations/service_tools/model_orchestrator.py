@@ -417,9 +417,12 @@ class ModelOrchestrator:
                 swapped = self._attempt_swap(entry, cs)
                 if swapped:
                     undo_owed = True
-                    cs = self._get_compute_state()
-                    fit = entry.matches_compute(
-                        cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+                # Read the card again whatever the swap answered: its first step (the chat
+                # model's step down) can free the room and still answer False (#291, build #49,
+                # 14 Dec 08:47: 0.76 -> 1.69 GB free, the face refused on the 0.76 reading).
+                cs = self._get_compute_state()
+                fit = entry.matches_compute(
+                    cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
 
             if fit == 'impossible':
                 logger.error(f"Cannot load {model_id}: insufficient compute "

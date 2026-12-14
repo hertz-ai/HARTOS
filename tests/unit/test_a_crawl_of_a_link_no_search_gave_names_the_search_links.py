@@ -15,8 +15,9 @@ THE RULE
   * helper.top5_results keeps the links its keyless search gave, under the
     turn's request id (integrations.web_crawler.remember_search_links);
   * when crawl_url_for_agent / crawl_urls_for_agent fail on a link that is not
-    one of them, the reply says "This link was not in the search results" and
-    lists them;
+    one of them, the refusal says "This link was not in the search results"
+    and lists them (a crawl that read no page is refused since #423, 14 Dec
+    2026; the note rides in the refusal);
   * a failed link that the search did give gets no such note;
   * another request's links are never shown, and kept links expire;
   * the store is bounded.
@@ -38,7 +39,10 @@ Nothing here reaches the network: the read and the search are replaced.
 """
 import types
 
+import pytest
+
 import hartos.helper as helper
+from core.tool_refusal import ToolRefused
 from hartos.threadlocal import thread_local_data
 from integrations import web_crawler as wc
 
@@ -56,6 +60,21 @@ def _fresh(monkeypatch, request_id='req-1', user_id=USER):
     thread_local_data.set_user_id(user_id)
     monkeypatch.setattr(wc, 'crawl_url', lambda url, timeout=30: {
         'success': False, 'url': url, 'error': '404 Client Error: Not Found'})
+
+
+def _said(url):
+    """What a crawl of one page that could not be read tells the model: the
+    refusal it raises."""
+    with pytest.raises(ToolRefused) as refused:
+        wc.crawl_url_for_agent(url)
+    return str(refused.value)
+
+
+def _said_list(urls):
+    """The same for a list crawl that read none of its pages."""
+    with pytest.raises(ToolRefused) as refused:
+        wc.crawl_urls_for_agent(urls)
+    return str(refused.value)
 
 
 def _remember(request_id, links, **kw):
@@ -89,7 +108,7 @@ def _rig_search(monkeypatch, keyless):
 def test_a_failed_crawl_of_an_edited_link_names_the_links_the_search_gave(monkeypatch):
     _fresh(monkeypatch)
     _remember('req-1', [GIVEN, OTHER])
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert 'This link was not in the search results' in out, out
     assert GIVEN in out and OTHER in out, out
 
@@ -97,7 +116,7 @@ def test_a_failed_crawl_of_an_edited_link_names_the_links_the_search_gave(monkey
 def test_a_failed_crawl_of_a_link_the_search_gave_has_no_such_note(monkeypatch):
     _fresh(monkeypatch)
     _remember('req-1', [GIVEN])
-    out = wc.crawl_url_for_agent(GIVEN)
+    out = _said(GIVEN)
     assert 'not in the search results' not in out, out
     assert 'What to do' in out
 
@@ -105,14 +124,14 @@ def test_a_failed_crawl_of_a_link_the_search_gave_has_no_such_note(monkeypatch):
 def test_the_same_link_in_another_case_or_with_a_slash_counts_as_given(monkeypatch):
     _fresh(monkeypatch)
     _remember('req-1', [GIVEN])
-    out = wc.crawl_url_for_agent(GIVEN.upper() + '/')
+    out = _said(GIVEN.upper() + '/')
     assert 'not in the search results' not in out, out
 
 
 def test_another_requests_links_are_never_shown(monkeypatch):
     _fresh(monkeypatch, request_id='req-2')
     _remember('req-1', [GIVEN])
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert GIVEN not in out and 'not in the search results' not in out, out
 
 
@@ -120,7 +139,7 @@ def test_another_persons_links_under_the_same_request_id_are_never_shown(monkeyp
     """S4: request ids are per turn, not per person; the store keys both."""
     _fresh(monkeypatch, request_id='req-1', user_id='someone-else')
     _remember('req-1', [GIVEN], user_id=USER)
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert GIVEN not in out and 'not in the search results' not in out, out
 
 
@@ -129,7 +148,7 @@ def test_kept_links_expire(monkeypatch):
     _remember('req-1', [GIVEN])
     now = wc.time.monotonic()
     monkeypatch.setattr(wc.time, 'monotonic', lambda: now + wc._SEARCH_LINKS_TTL_S + 1)
-    assert 'not in the search results' not in wc.crawl_url_for_agent(EDITED)
+    assert 'not in the search results' not in _said(EDITED)
 
 
 def test_an_expired_entry_is_not_merged_into_a_new_search(monkeypatch):
@@ -174,7 +193,7 @@ def test_the_note_names_the_newest_searchs_links(monkeypatch):
     _fresh(monkeypatch)
     _remember('req-1', [f'https://example.org/old-{i}' for i in range(5)])
     _remember('req-1', [GIVEN, OTHER])
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert GIVEN in out and OTHER in out, out
 
 
@@ -188,7 +207,7 @@ def test_unreadable_turn_ids_give_no_note_and_say_so(monkeypatch):
         raise RuntimeError('thread state gone')
 
     monkeypatch.setattr(thread_local_data, 'get_user_id', _broken)
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert 'not in the search results' not in out, out
     assert [m for m in said if 'cannot be read' in m], said
 
@@ -198,7 +217,7 @@ def test_several_pages_get_the_note_per_failed_page(monkeypatch):
     _remember('req-1', [GIVEN])
     monkeypatch.setattr(wc, 'crawl_urls', lambda urls, timeout=30: [
         {'success': False, 'url': u, 'error': '404'} for u in urls])
-    out = wc.crawl_urls_for_agent([GIVEN, EDITED])
+    out = _said_list([GIVEN, EDITED])
     assert out.count('This link was not in the search results') == 1, out
 
 
@@ -212,7 +231,7 @@ def test_a_list_crawl_with_a_failed_page_says_what_to_do_once(monkeypatch):
     _remember('req-1', [GIVEN])
     monkeypatch.setattr(wc, 'crawl_urls', lambda urls, timeout=30: [
         {'success': False, 'url': u, 'error': '404'} for u in urls])
-    out = wc.crawl_urls_for_agent([GIVEN, EDITED])
+    out = _said_list([GIVEN, EDITED])
     assert out.count('What to do:') == 1, out
     monkeypatch.setattr(wc, 'crawl_urls', lambda urls, timeout=30: [
         {'success': True, 'url': u, 'markdown': 'page text', 'word_count': 2} for u in urls])
@@ -238,9 +257,9 @@ def test_a_link_from_the_first_search_is_still_given_after_a_second_search(monke
         [{'text': 'More', 'source': [OTHER], 'method': 'serp_snippets'}]])
     helper.top5_results('speech therapy apps for children')
     helper.top5_results('speech delay apps reviewed')
-    out = wc.crawl_url_for_agent(GIVEN)
+    out = _said(GIVEN)
     assert 'not in the search results' not in out, out
-    edited = wc.crawl_url_for_agent(EDITED)
+    edited = _said(EDITED)
     assert GIVEN in edited and OTHER in edited, edited
 
 
@@ -252,7 +271,7 @@ def test_a_searched_url_echoed_back_by_the_engine_is_not_a_given_link(monkeypatc
     _rig_search(monkeypatch, [[
         {'text': 'echo', 'source': [EDITED, GIVEN], 'method': 'serp_snippets'}]])
     helper.top5_results(EDITED)
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert 'This link was not in the search results' in out and GIVEN in out, out
 
 
@@ -267,7 +286,7 @@ def test_a_link_the_model_handed_the_search_is_not_a_search_result(monkeypatch):
     helper.top5_results('speech therapy apps for children')
     helper.top5_results(EDITED + ' read this page')
     assert _kept('req-1') == [GIVEN]
-    out = wc.crawl_url_for_agent(EDITED)
+    out = _said(EDITED)
     assert 'This link was not in the search results' in out and GIVEN in out, out
 
 
