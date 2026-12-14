@@ -1282,7 +1282,7 @@ def attach_for_names(names, helper, executor, registry, attached_names,
     # ("Use crawl4ai to fetch ...") reaches ``want`` is the caller's call:
     # CREATE's per-step attach adds what text_named_tools finds in it;
     # REUSE's (reuse_recipe._reuse_action_tool_names) reads only the step's
-    # tool names and the names between ':' and ',' in its title
+    # tool names and every name in its title, split at ':' and ','
     # (_tool_name_candidates; rv_7394).  The per-step
     # schema fits protect the same set, so what this attaches is never the
     # first thing they defer.
