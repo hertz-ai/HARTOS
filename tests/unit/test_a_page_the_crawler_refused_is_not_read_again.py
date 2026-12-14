@@ -26,29 +26,14 @@ import requests
 
 import hartos.helper as helper
 import integrations.web_crawler as wc
+from tests.unit.test_a_page_read_without_a_browser_keeps_its_image_links import (
+    _FakePage)
 from tests.unit.test_a_refused_google_key_says_so import (  # noqa: F401  (fixture)
     _Search, rig)
 
 LINK = 'http://127.0.0.1:9/gone'
 GONE = ('<html><body><h1>Page not found</h1><p>'
         + 'sorry ' * 30 + '</p></body></html>')
-
-
-class _Gone:
-    """A 404 answer, as requests and the pool give it."""
-    status_code = 404
-    url = LINK
-    encoding = 'utf-8'
-    text = GONE
-
-    def raise_for_status(self):
-        raise requests.HTTPError('404 Client Error: Not Found')
-
-    def iter_content(self, chunk_size=65536):
-        yield GONE.encode()
-
-    def close(self):
-        pass
 
 
 @pytest.fixture
@@ -58,7 +43,7 @@ def reads(monkeypatch):
 
     def _get(url, *a, **k):
         fetched.append(url)
-        return _Gone()
+        return _FakePage(GONE, url, 404)
     monkeypatch.setattr(requests, 'get', _get)
     monkeypatch.setattr(helper, 'pooled_get', _get)
     monkeypatch.setattr(wc, '_check_available', lambda: False)

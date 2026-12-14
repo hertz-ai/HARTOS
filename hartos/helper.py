@@ -753,22 +753,18 @@ def _keyless_top5(query: str):
                  'enhanced': True, 'word_count': len(snip.split()),
                  'sources_processed': len(links)}]
 
-    # DEEP — snippets thin → crawl the top links for fuller content.
-    try:
-        contents = crawl4ai_batch_fetch(links[:2], max_concurrent=2)
-        body = ' '.join(re.sub(r'\s+', ' ', c.strip())
-                        for c in contents if c and len(c.strip()) > 100)
-        if body:
-            return [{'text': _fit_for_agent(body, 4000, " [Content truncated]"),
-                     'source': links[:2],
-                     'method': 'serp_crawl', 'enhanced': True,
-                     'word_count': len(body.split()),
-                     'sources_processed': min(2, len(links))}]
-    except Exception as e:
-        try:
-            current_app.logger.warning(f"crawl-after-search failed: {e}")
-        except Exception:
-            pass
+    # DEEP — snippets thin → crawl the top links for fuller content.  A
+    # failed crawl comes back as "" from crawl4ai_batch_fetch (it logs why),
+    # so the search's own snippets and links below are the answer then.
+    contents = crawl4ai_batch_fetch(links[:2], max_concurrent=2)
+    body = ' '.join(re.sub(r'\s+', ' ', c.strip())
+                    for c in contents if c and len(c.strip()) > 100)
+    if body:
+        return [{'text': _fit_for_agent(body, 4000, " [Content truncated]"),
+                 'source': links[:2],
+                 'method': 'serp_crawl', 'enhanced': True,
+                 'word_count': len(body.split()),
+                 'sources_processed': min(2, len(links))}]
 
     return [{'text': snip or ' '.join(links), 'source': links,
              'method': 'serp_links_only', 'sources_processed': len(links)}]
@@ -1036,7 +1032,6 @@ def top5_results(query):
 
     # The search's own results when no page gave text
     if len(final_res) == 0:
-        current_app.logger.info("All methods failed, using Google API results")
         try:
             return search.results(query, 4)
         except Exception as e:
