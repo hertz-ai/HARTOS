@@ -130,10 +130,11 @@ def test_a_remembered_failure_lapses_after_a_day(tmp_path, build_a, no_vault_key
 
 
 def test_a_package_that_cannot_build_stays_skipped_for_the_build(tmp_path, build_a, no_vault_key, monkeypatch):
-    """#273, owner report 08: melotts 0.1.1's sdist always ends in pip's
-    metadata-generation-failed, yet a day later the same build tried it
-    again on every start.  A failure pip names as one that repeats is kept
-    for the build; a newer build still tries it once."""
+    """#273, owner report 08: melotts 0.1.1 through the venv installer always
+    ends "Failed to build 'melotts' when getting requirements to build
+    wheel", yet a day later the same build tried it again on every start.
+    A failure pip names as one that repeats is kept for the build; a newer
+    build still tries it once."""
     path = tmp_path / 'c.json'
     _catalog(path).mark_setup_failed('tts-better', MELOTTS_ROW)
     cat = _catalog(path)
