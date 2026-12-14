@@ -157,6 +157,14 @@ def user_facing_error(e):
     honest and speakable.
     """
     text = str(e)
+    # A model still loading (llama-server's "Loading model", also in the wire
+    # hook's own answer once its wait ran out, #291E) reads as
+    # LLM_LOADING_REPLY, decided by the one predicate every reader asks.
+    # Before the internal markers: that answer's type is 'server_error'.
+    from core.llm_outbound_logger import says_loading
+    if says_loading(text):
+        from core.constants import LLM_LOADING_REPLY
+        return LLM_LOADING_REPLY
     low = text.lower()
     if any(m in low for m in _INTERNAL_ERROR_MARKERS) or len(text) > 200:
         return _SNAG_REPLY
@@ -166,13 +174,15 @@ def user_facing_error(e):
 # The two shapes user_facing_error() produces, named once so the code that has
 # to RECOGNISE a failed turn reads the same strings the code that writes them
 # does.  Changing the wording here changes both.
-_SNAG_REPLY = ("I hit an internal snag finishing that - please try "
-               "again in a moment.")
+# _SNAG_REPLY states what happened and asks for nothing (owner ruling
+# 2026-12-02: never ask the person to send or try again).  The words are a
+# proposal (#291E design W3); the owner's to change.
+_SNAG_REPLY = "I hit an internal snag finishing that."
 _COULD_NOT_FINISH_PREFIX = "I couldn't finish that: "
 #: What a conversation that only grows (the plan writer's) answers when the
 #: model refuses it as longer than its context (llama.cpp: "request (N
 #: tokens) exceeds the available context size").  Sent again it is refused
-#: again, so it says so instead of _SNAG_REPLY's "try again", and the gather
+#: again, so it says so instead of _SNAG_REPLY's bare snag, and the gather
 #: turn reads it as the overflow it is (hart_intelligence_entry
 #: ._read_gather_config).  A failed turn by its prefix.
 CONTEXT_FULL_REPLY = (f"{_COULD_NOT_FINISH_PREFIX}this conversation has grown "

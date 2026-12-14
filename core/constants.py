@@ -810,27 +810,38 @@ RECIPE_SEMANTIC_TOPIC: str = 'com.hertzai.hevolve.recipe.{semantic_class}.{slug}
 # Unknown tools fall back to "Running {name}…" at the emit site.
 # Keep values <= 60 chars (UI bubble truncates).
 # ── Upstream LLM states that are TRANSIENT, not failures ──────────────
-# llama-server answers HTTP 200 with {"error": {"message": "Loading model"}}
-# while weights load.  That was surfaced to the user verbatim as
+# llama-server answers HTTP 503 with {"error": {"message": "Loading model",
+# "type": "unavailable_error", "code": 503}} while weights load (measured,
+# server.log 14 Dec 2026).  That was surfaced to the user verbatim as
 # "I couldn't process that request - Loading model" (live 2026-08-18, twice
 # in a row on "Hi!"), which leaks llama.cpp's internal wording, reads as a
 # permanent failure, and was returned as a normal assistant turn -- so it
 # was persisted into conversation history and fed back to the model as a
 # prior turn.
 #
-# The copy below is the same wording routes/chatbot_routes.py already sends
-# when the server is unreachable, so both "engine down" and "engine warming
-# up" tell the user the same thing.  Detail stays in the log, not the reply.
+# The markers are read by ONE predicate, core.llm_outbound_logger.says_loading
+# (#291E).  A call to the node's own model that meets a load waits for it
+# (core.llm_outbound_logger.wait_while_loading, at most LLM_LOAD_WAIT_S); the
+# reply below is what a person reads when the model was still loading after
+# that.  It states what happened and asks for nothing: the server keeps the
+# words (owner ruling 2026-12-02).  Detail stays in the log, not the reply.
 LLM_TRANSIENT_LOADING_MARKERS: tuple = (
     'loading model',
     'model is loading',
     'model loading',
 )
 
+# The words are a proposal (#291E design W3); the owner's to change.
 LLM_LOADING_REPLY: str = (
-    "Starting the local AI engine for you now. "
-    "Give it a few seconds and send your message again."
+    "The AI model was still loading, so I had to stop here."
 )
+
+# The most seconds one call to the node's own model waits while the model
+# loads (core.llm_outbound_logger.wait_while_loading, #291E), or the call's
+# own read timeout when that is shorter.  Nunba's MODEL_LOAD_WAIT_S
+# (llama/llama_config.py:621) is the same 90 s, past which Nunba itself calls
+# a load failed.
+LLM_LOAD_WAIT_S: float = 90
 
 LLM_GENERIC_ERROR_REPLY: str = (
     "I ran into a problem handling that. Please try again."
