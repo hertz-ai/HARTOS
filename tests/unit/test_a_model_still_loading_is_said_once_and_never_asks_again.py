@@ -4,9 +4,10 @@ After the wait (#291E W1, tests/unit/test_a_turn_waits_while_the_model_loads.py)
 a turn whose model never finished loading ends with one sentence that says
 what happened and asks the person for nothing: the server keeps their words
 and replays them itself (owner ruling 2026-12-02).  One predicate,
-core.llm_outbound_logger.says_loading, decides "the model is loading" for
-every reader: the hook's wait, core.agent_tools.user_facing_error and the
-requests-path mapping in hart_intelligence_entry.
+core.llm_outbound_logger.is_loading_answer (a 503 whose words says_loading),
+decides "the model is loading" for every reader: the hook's wait,
+core.agent_tools.user_facing_error and the requests-path mapping in
+hart_intelligence_entry.
 
 The words themselves are the owner's to pick (design W3); these tests read
 them from the constants and never spell them out, except the wrapper's
@@ -163,50 +164,55 @@ _TEXTS = ('Loading model', 'the model is loading', 'model loading, please wait',
           'the request exceeds the available context size', 'CUDA out of memory')
 
 
-def _engine_error(url, text):
-    """The exception a turn ends with when the engine at ``url`` answers 503
-    with ``text``: the openai SDK's own InternalServerError on the real
-    httpx reply, as autogen re-raises it (measured 14 Dec 2026 on the real
-    autogen + openai against a loading engine: openai.InternalServerError,
-    status_code 503)."""
+def _engine_error(url, text, status=503):
+    """The exception a turn ends with when the engine at ``url`` answers
+    ``status`` with ``text``: the openai SDK's own InternalServerError on the
+    real httpx reply, as autogen re-raises it (measured 14 Dec 2026 on the
+    real autogen + openai against a loading engine: openai.InternalServerError,
+    status_code 503).  Built as the SDK builds it: the message quotes the
+    whole body, ``body`` is its inner error object."""
     import httpx
     import openai
-    status, body = error_body(text)
+    status, body = error_body(text, status=status)
     response = httpx.Response(status, request=httpx.Request('POST', url), json=body)
     return openai.InternalServerError('Error code: %d - %r' % (status, body),
-                                      response=response, body=body)
+                                      response=response, body=body['error'])
 
 
 def test_t18_one_predicate_decides_loading_for_every_reader(entry, loading, monkeypatch):
-    """T18, FAILS AT HEAD: for each engine message, user_facing_error and the
-    requests-path mapping agree with says_loading, and each asks it: the
-    agent_tools reader directly, the hart_intelligence_entry reader outside
-    pooled_post's own wait.  At HEAD says_loading does not exist and the two
-    readers disagree on every loading message."""
+    """T18: for each engine answer (status and message), user_facing_error
+    and the requests-path mapping agree with is_loading_answer, and each asks
+    it: the agent_tools reader directly, the hart_intelligence_entry reader
+    outside pooled_post's own wait.  A 500 that says "Loading model" is a
+    load for neither (rv_07ae F1: at 07ae8c168 the mapping still asked the
+    words alone, so for that answer a casual turn said the model was loading
+    and an agent turn did not)."""
     from core import constants as C
     from core.agent_tools import user_facing_error
-    says_loading = getattr(loading.hook, 'says_loading', None)
+    is_loading_answer = loading.hook.is_loading_answer
     e = loading.engine
     rows = []
-    for text in _TEXTS:
-        with _calls_of(says_loading) as by_error:
-            ufe = user_facing_error(_engine_error(e.url, text)) == C.LLM_LOADING_REPLY
-        e.answers(error_body(text))
-        with turn('turn_t18'), _calls_of(says_loading) as by_mapping:
-            mapped = _ask_the_entry(entry, monkeypatch, e.url) == C.LLM_LOADING_REPLY
-        rows.append((text, ufe, mapped, by_error, by_mapping))
-    disagree = [(t, u, m) for t, u, m, _, _ in rows if u != m]
-    if says_loading is None:
-        pytest.fail('core.llm_outbound_logger.says_loading does not exist (#291E W1 '
-                    'adds it); (text, user_facing_error says loading, mapping says '
-                    'loading) disagree on: %r' % disagree)
-    for text, ufe, mapped, by_error, by_mapping in rows:
-        expected = bool(says_loading(text))
-        assert ufe == mapped == expected, (text, ufe, mapped, expected)
-        assert by_error, 'user_facing_error decided %r without says_loading' % text
+    for status in (503, 500):
+        for text in _TEXTS:
+            with _calls_of(is_loading_answer) as by_error:
+                ufe = user_facing_error(
+                    _engine_error(e.url, text, status)) == C.LLM_LOADING_REPLY
+            e.answers(error_body(text, status=status))
+            with turn('turn_t18'), _calls_of(is_loading_answer) as by_mapping:
+                mapped = _ask_the_entry(entry, monkeypatch, e.url) == C.LLM_LOADING_REPLY
+            rows.append((status, text, ufe, mapped, by_error, by_mapping))
+    disagree = [(s, t, u, m) for s, t, u, m, _, _ in rows
+                if not u == m == bool(is_loading_answer(s, t))]
+    assert not disagree, (
+        '(status, text, user_facing_error says loading, mapping says loading) '
+        'against is_loading_answer: %r' % disagree)
+    for status, text, _, _, by_error, by_mapping in rows:
+        assert by_error, 'user_facing_error decided %r without is_loading_answer' % (
+            (status, text),)
         assert any('hart_intelligence_entry' in mods and 'core.http_pool' not in mods
                    for mods in by_mapping), (
-            'the requests-path mapping decided %r without says_loading' % text)
+            'the requests-path mapping decided %r without is_loading_answer' % (
+                (status, text),))
 
 
 def test_t19_an_agent_named_for_loading_is_not_a_model_loading():

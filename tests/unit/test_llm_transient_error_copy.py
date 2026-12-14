@@ -100,9 +100,11 @@ def test_no_failure_sentence_asks_the_person_to_send_or_try_again():
 def test_real_site_uses_the_constants():
     """Drift guard: the mirror above is only valid while the real branch
     maps with the same rule.  The real branch asks the one predicate,
-    core.llm_outbound_logger.says_loading (#291E W4; T18 in
+    core.llm_outbound_logger.is_loading_answer: a 503 whose words
+    says_loading (#291E W4, rv_07ae F1; T18 in
     test_a_model_still_loading_is_said_once_and_never_asks_again.py drives
-    the real branch and checks it calls it), so the mirror must agree with
+    the real branch on 503 and 500 and checks it asks it).  The mirror reads
+    the words alone, so it stands for llama-server's 503 and must agree with
     says_loading on every message."""
     import os
     from core.llm_outbound_logger import says_loading

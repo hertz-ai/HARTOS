@@ -7034,11 +7034,14 @@ class CustomGPT(LLM):
                     LLM_GENERIC_ERROR_REPLY,
                     LLM_LOADING_REPLY,
                 )
-                from core.llm_outbound_logger import says_loading
-                if says_loading(_msg):
+                from core.llm_outbound_logger import is_loading_answer
+                if is_loading_answer(response.status_code, _msg):
                     # pooled_post already waited for the node's own model to
                     # load (#291E), so this is a model still loading after
                     # that wait, or a URL that is not the node's own model.
+                    # The status is asked as core.agent_tools.user_facing_error
+                    # asks it, so both readers call one answer a load or not
+                    # (rv_07ae F1).
                     _err_reply = LLM_LOADING_REPLY
                 else:
                     _err_reply = LLM_GENERIC_ERROR_REPLY
