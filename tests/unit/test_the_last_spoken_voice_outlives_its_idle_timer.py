@@ -207,6 +207,31 @@ def test_a_staged_pin_yields_to_either_pressure(mlm, worker):
     assert tw._worker is None
 
 
+@pytest.mark.parametrize('pressure', [None, 'vram', 'ram'])
+def test_a_temporary_pin_staged_before_the_voice_is_tracked_holds_it(mlm, worker, pressure):
+    """#242, build #40: Nunba keeps the active voice with the lifecycle's
+    temporary pin (set_pinned).  The boot warm-up sets it before any synth
+    registers the voice; the worker's timer must keep it, whatever the
+    pressure, as it keeps a tracked pinned record."""
+    r = mlm.mgr.set_pinned(VOICE, True)
+    assert r['tracked'] is False
+    if pressure:
+        mlm.pressure[pressure] = True
+    tw = worker()
+    tw._on_idle()
+    assert tw._worker is not None and tw._worker.stops == 0
+    tw._idle_timer.cancel()
+    _register('gpu')
+    with mlm.mgr._lock:
+        assert mlm.mgr._models[VOICE].pinned is True
+    tw._on_idle()
+    assert tw._worker is not None and tw._worker.stops == 0
+    tw._idle_timer.cancel()
+    mlm.mgr.set_pinned(VOICE, False)    # its switch unloads it: idle time again
+    tw._on_idle()
+    assert tw._worker is None
+
+
 def test_the_lifecycle_pressure_phase_still_takes_a_pinned_gpu_voice(mlm):
     _register('gpu')
     mlm.mgr.set_pressure_evict_only(VOICE, True)

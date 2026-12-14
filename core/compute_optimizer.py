@@ -402,7 +402,7 @@ class ComputeOptimizer:
         every MONITOR_INTERVAL while a breach persists, it starves the Hypercorn
         event loop so HTTP/SSE/chat hang: the optimizer meant to RELIEVE load
         BECOMES the load (py-spy caught this loop active+gil while every dynamic
-        route timed out, 2026-06-17).  Three layers keep the system responsive
+        route timed out, 2026-06-17).  Four layers keep the system responsive
         in ANY state — this scan must never make a hot box hang harder:
           1. breach-gate: walk only on a CPU breach, the one breach whose
              reader (the CPU branch of ``_suggest_optimizations``) reads this
@@ -414,6 +414,24 @@ class ComputeOptimizer:
              the per-process GIL cost stays bounded however long the box is hot;
           3. GIL yield    — release the GIL every TOPPROC_YIELD_EVERY PIDs so a
              single walk interleaves with the server instead of blocking it.
+          4. yield to a person: no walk while the canonical yield gate says
+             a person is being served.  Layer 3 does not help on Windows:
+             the cost sits inside single psutil calls, so the walk still held
+             the GIL 4.7 to 13 s and a Video Mode reply's voice and face froze
+             for that long (live 12-11, build #42: 17 walks, 127 s held).  A
+             yielding tick leaves the list empty and does not start the
+             cooldown, so the first breach on which the gate is open walks
+             at once.  The gate is wider than "a person": it is the one
+             daemon gate (dispatch.should_yield_to_user), so it also closes
+             while a CREATE is running, when the model throttle has
+             collapsed, and when the governor's throttle is under the
+             gate's floor (a battery under the governor's level puts it in
+             sleep mode, which is one trigger, not two).  It does not spare
+             every unattended box that another program makes hot: past the
+             governor's back-off CPU level the governor turns ACTIVE, its
+             throttle sits above the floor, the gate stays open, and the
+             walk and the suggestions made from it run.  Only the narrow
+             band just under that level, in idle mode, closes it.
         The data is only read by ``_suggest_optimizations`` on a CPU breach;
         an empty list otherwise costs nothing downstream.
         """
@@ -421,6 +439,10 @@ class ComputeOptimizer:
         if psutil is None:
             return
         if not snap.cpu_percent > CPU_HIGH_THRESHOLD:
+            return
+        # Asked with the lock free: the gate can come back into this object
+        # (the governor's idle read stores a snapshot under self._lock).
+        if should_yield_to_user():
             return
         # Cooldown: under a sustained breach, reuse the last walk's result rather
         # than re-walking every tick — this is what stops the optimizer from

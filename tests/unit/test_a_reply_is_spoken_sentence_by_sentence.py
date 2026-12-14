@@ -107,11 +107,20 @@ def speak(monkeypatch, tmp_path):
         seen['timeline'].append(('publish', bundle.get('sentence_index'),
                                  time.perf_counter()))
     monkeypatch.setattr(hie, 'publish_async', _wamp)
-    monkeypatch.setattr('core.platform.events.broadcast_sse_safe',
-                        lambda event, data, user_id=None:
-                        seen['sse'].append(dict(data)) or True)
 
-    def run(text, pipeline=True, silent=None, same_words_same_file=False):
+    # Speech events only.  Importing hart_intelligence_entry starts the
+    # vision service on a thread; when it comes up during a test, the model
+    # orchestrator's sync broadcasts a 'capability_update' with no turn
+    # (model_orchestrator.py, broadcast_sse_safe), which this capture took
+    # as a clip (12-09: the three-sentence test, between clips 1 and 2).
+    def _sse(event, data, user_id=None):
+        if dict(data).get('action') == 'TTS':
+            seen['sse'].append(dict(data))
+        return True
+    monkeypatch.setattr('core.platform.events.broadcast_sse_safe', _sse)
+
+    def run(text, pipeline=True, silent=None, same_words_same_file=False,
+            avatar_id=None):
         def synthesize_text(t, language=None, **kw):
             n = len(seen['said'])
             if same_words_same_file and t in seen['said']:
@@ -131,9 +140,91 @@ def speak(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, 'tts', types.ModuleType('tts'))
         monkeypatch.setitem(sys.modules, 'tts.tts_engine', fake)
         hie._tts_synthesize_and_publish(text, 'u1', TURN, language='en',
-                                        llm_rewrite=False)
+                                        llm_rewrite=False, avatar_id=avatar_id)
         return seen
     return run
+
+
+@pytest.fixture
+def recorded_voice(monkeypatch, tmp_path):
+    """An avatar with a recorded voice: voiced(gives=True) -> the calls the
+    recorded voice was asked for; gives=False is a cloner that gives no audio
+    (none running, or warming)."""
+    monkeypatch.setattr('core.teacher_avatar.voice_reference',
+                        lambda avatar_id: 'ref.wav')
+    monkeypatch.setattr('core.teacher_avatar.lookup_avatar',
+                        lambda avatar_id: {})
+
+    def voiced(gives=True):
+        calls = []
+
+        def speak_in_voice(text, language, voice, realtime=False):
+            calls.append((text, voice))
+            if not gives:
+                return None
+            return _wav(tmp_path / f'voiced{len(calls) - 1}.wav', 0.25)
+        monkeypatch.setattr('hart_intelligence_entry._speak_in_voice',
+                            speak_in_voice)
+        return calls
+    return voiced
+
+
+def test_a_reply_in_a_recorded_voice_is_said_one_clip_at_a_time(
+        speak, recorded_voice):
+    """#386 (rv_386d M4): a reply in an avatar's recorded voice was one
+    whole-text cloner call, so a long one held the one worker up to the
+    cloner's request timeout and then was said in the default voice.  It is
+    said by the same pipeline as the default voice, each clip in the
+    recorded voice, in order, with one final mark."""
+    calls = recorded_voice(gives=True)
+    seen = speak(THREE, avatar_id=7)
+    assert len(calls) == 3, calls
+    assert all(voice == 'ref.wav' for _, voice in calls)
+    assert seen['said'] == [], 'the default voice was not asked'
+    bundles = seen['wamp']
+    assert [b.get('sentence_index') for b in bundles] == [0, 1, 2], bundles
+    assert [b.get('sentence_final') for b in bundles] == [False, False, True]
+    assert [b['text'][0] for b in bundles] == [c[0] for c in calls]
+
+
+def test_once_the_recorded_voice_gives_no_audio_the_reply_keeps_the_default(
+        speak, recorded_voice):
+    """No cloner running: the recorded voice is asked once, and the reply is
+    said in the default voice from its first clip, so it never switches
+    voices back and forth."""
+    calls = recorded_voice(gives=False)
+    seen = speak(THREE, avatar_id=7)
+    assert len(calls) == 1, calls
+    assert len(seen['said']) == 3, seen['said']
+    assert [b.get('sentence_index') for b in seen['wamp']] == [0, 1, 2]
+
+
+# A sentence ends after any word ending in '.', so a reply split before it
+# is normalized can end a clip at "Rs." (rv_386e M1).
+PRICE = 'It costs Rs. 200 for 2 kg today. Pay at the desk.'
+
+
+def test_a_price_in_a_recorded_voice_is_said_as_the_default_voice_says_it(
+        speak, recorded_voice):
+    """#386 rv_386e M1: a reply in a recorded voice was split into clips
+    before it was normalized, so one clip ended at "Rs." and the person heard
+    "R s, two hundred".  The whole reply is normalized once, before the split,
+    as a reply in the default voice always was."""
+    calls = recorded_voice(gives=True)
+    speak(PRICE, avatar_id=7)
+    said = ' '.join(' '.join(words for words, _ in calls).split())
+    assert said == _spoken(PRICE), calls
+
+
+def test_once_the_recorded_voice_gives_no_audio_the_default_voice_says_the_price(
+        speak, recorded_voice):
+    """rv_386e m3: the fallback test above counts clips only.  This one checks
+    what the default voice said: every word once, in order, as the whole
+    reply normalized ("two hundred rupees", not "Rs." then "two hundred")."""
+    calls = recorded_voice(gives=False)
+    seen = speak(PRICE, avatar_id=7)
+    assert len(calls) == 1, calls
+    assert ' '.join(' '.join(seen['said']).split()) == _spoken(PRICE), seen['said']
 
 
 def _spoken(text):
