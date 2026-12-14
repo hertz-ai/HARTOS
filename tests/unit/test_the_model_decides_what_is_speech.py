@@ -36,6 +36,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 
 def _segment(text, no_speech_prob, avg_logprob=-0.3, ratio=None):
@@ -242,7 +243,7 @@ class AnUnsureWindowIsDecodedInThePersonsLanguage(unittest.TestCase):
 
     def _decode(self, model, seconds=6.0, **call):
         audio = [0.0] * int(16000 * seconds)
-        with mock.patch.dict(sys.modules, _fake_faster_whisper(audio)), \
+        with swap_modules(_fake_faster_whisper(audio)), \
                 mock.patch.object(wt, '_decode_on_faster_whisper',
                                   lambda size, decode: decode(model)), \
                 mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
@@ -256,6 +257,31 @@ class AnUnsureWindowIsDecodedInThePersonsLanguage(unittest.TestCase):
         self.assertEqual(kwargs['language'], 'en')
         self.assertNotIn('multilingual', kwargs)
         self.assertIs(source, audio, 'the clip is read once and handed on')
+
+    def test_the_live_tamil_sentence_is_decoded_in_tamil(self):
+        # Installed build #41, 2026-12-11 00:21 IST: the owner's Tamil sentence
+        # to agent 365, whole utterance guessed 'ta' 0.42 with English at 0.03,
+        # was decoded in English because the set was ['en'].  The set is the
+        # one core.user_lang.stt_languages builds for this person: the Tamil
+        # another of their agents saved for them is in it.
+        from core import user_lang
+        stores = {'10202_355': {'home_language': 'Tamil'}}
+        with mock.patch('core.cache_loaders.load_agent_config', lambda pid: None), \
+                mock.patch('core.cache_loaders.load_agent_data', stores.get), \
+                mock.patch('core.cache_loaders.person_store_ids',
+                           lambda user_id: sorted(stores), create=True), \
+                mock.patch.object(user_lang, '_global_lang', lambda **kw: 'en'):
+            languages = user_lang.stt_languages('10202', '365')
+        model = _Guessing('ta', 0.42, {'ta': 0.42, 'en': 0.03, 'si': 0.20, 'ml': 0.15})
+        self._decode(model, languages=languages)
+        self.assertEqual(model.calls[0][1]['language'], 'ta')
+
+    def test_room_sound_with_only_english_known_stays_english(self):
+        # Same hour, 00:20:02: room sound guessed 'nn' 0.48, English 0.16.
+        # With nothing known but English the junk guess is still not decoded.
+        model = _Guessing('nn', 0.48, {'nn': 0.48, 'en': 0.16})
+        self._decode(model, languages=['en'])
+        self.assertEqual(model.calls[0][1]['language'], 'en')
 
     def test_the_persons_language_wins_when_whisper_scores_it_higher(self):
         # Real Tamil on this mic scored 0.23 to 0.52, two of them topped by

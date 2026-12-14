@@ -20,7 +20,12 @@ the open-mic and long-cut harnesses of the tests next to this one):
   * a call stream (other people's voices) is never recorded;
   * an error inside it, the close's too, turns it off for the stream, never
     into the stream;
-  * the mic a page says it opened is logged once and kept.
+  * the mic a page says it opened is logged once and kept, with the echo
+    cancelling mode it was granted by name ('aec=all');
+  * an older page's {"control":"agent_voice","pcm":...} message (what its
+    mic heard while the agent's voice played, from before the always-on
+    mic) is skipped: never decoded, never in stream.wav, never recorded,
+    and the stream's position does not move.
 """
 import array
 import asyncio
@@ -379,6 +384,37 @@ class ThroughTheStream(_Base):
             self._serve(socket, decoded)
         self.assertEqual(self.recordings(), [])
 
+    def test_an_older_pages_agent_voice_message_is_skipped(self):
+        """Mixed versions (mic always-on design rev 2, review Q4): a page from
+        before the always-on mic still sends what its mic heard while the
+        agent's voice played as {"control":"agent_voice","pcm":...}, well
+        formed or not.  The server skips it: never decoded, never in
+        stream.wav, never recorded in a file or an index line, and the
+        stream's position does not move."""
+        import base64
+        self.switch('5')
+        data = _audio(3)
+        half = len(data) // 2
+        voice = _audio(0.5, level=1200)
+        old = [json.dumps({'control': 'agent_voice',
+                           'pcm': base64.b64encode(voice).decode('ascii')}),
+               json.dumps({'control': 'agent_voice', 'pcm': 'not base64 !!'}),
+               json.dumps({'control': 'agent_voice', 'pcm': 5}),
+               json.dumps({'control': 'agent_voice'})]
+        decoded = []
+        socket = _Socket([json.dumps({'type': 'config'})] + _chunks(data[:half]) + old
+                         + _chunks(data[half:]) + [json.dumps({'control': 'final'})])
+        self._serve(socket, decoded)
+        self.assertEqual(decoded, [data])
+        self.assertEqual(self._page(socket), self.PAGE)
+        (folder,) = self.recordings()
+        self.assertEqual(_wav_bytes(os.path.join(folder, 'stream.wav')), data)
+        self.assertEqual(glob.glob(os.path.join(folder, 'agent-voice-*.wav')), [])
+        lines = _index(folder)
+        self.assertEqual([x for x in lines if x['event'].startswith('agent_voice')], [])
+        (final,) = [x for x in lines if x['event'] == 'final']
+        self.assertEqual((final['start'], final['end']), (0.0, 3.0))
+
 
 class ThroughTheOpenMic(_Base):
     """The open mic of test_each_voice_of_a_final_reaches_the_voice_window
@@ -399,6 +435,14 @@ class ThroughTheOpenMic(_Base):
         folder, line, heard = self._open(_two_voices())
         self.assertEqual(line['voiceprint'], 'voices')
         self.assertEqual([v['tag'] for v in line['voices']], ['A', 'B'])
+        # Each voice's print rides the same row (review of f9f5e7f4a: the
+        # who-spoke-when branch was unpinned): its tag, its score against the
+        # nearest voice already known, and that it was new.  The first voice
+        # has nothing to be scored against; the second is scored against the
+        # first, under the same-voice line, which is the score the record
+        # exists to keep (review of e2fb41514).
+        self.assertEqual(line['prints'], [{'tag': 'A', 'score': None, 'new': True},
+                                          {'tag': 'B', 'score': 0.0, 'new': True}])
         self.assertEqual([_wav_bytes(os.path.join(folder, v['file'])) for v in line['voices']],
                          [pcm for _u, pcm, _w in heard])
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))
@@ -409,6 +453,7 @@ class ThroughTheOpenMic(_Base):
             [CONTINUOUS, *_frames(2.0, ROOM), *_frames(1.5, VOICE), *_frames(3.0, ROOM)])
         self.assertEqual(line['voiceprint'], 'speech')
         self.assertNotIn('voices', line)
+        self.assertEqual(line['prints'], [{'tag': 'A', 'score': None, 'new': True}])
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))
         self.assertEqual([v for _s, _e, v in _runs(speech)], [0])
         self.assertAlmostEqual(len(speech) / float(RATE * WIDTH), 1.5, places=1)
@@ -457,6 +502,21 @@ class TheMicLine(unittest.TestCase):
     def test_says_nothing_for_nothing(self):
         self.assertEqual(hr.mic_line(None), '')
         self.assertEqual(hr.mic_line({}), 'unnamed mic agc=? ns=? aec=?')
+
+    def test_a_mode_the_browser_granted_by_name_is_said_by_that_name(self):
+        """The always-on mic asks for echoCancellation 'all' (the system's
+        own sound, the agent's voice too, taken off the line), and the page
+        reports the mode it was granted as that string.  The line says
+        which mode it got, so a live session shows whether 'all' held
+        (mic always-on design rev 2, change 5)."""
+        self.assertEqual(
+            hr.mic_line({'label': 'Microphone Array', 'settings': {
+                'autoGainControl': True, 'noiseSuppression': True,
+                'echoCancellation': 'all'}}),
+            'Microphone Array agc=on ns=on aec=all')
+        self.assertEqual(
+            hr.mic_line({'settings': {'echoCancellation': 'remote-only'}}),
+            'unnamed mic agc=? ns=? aec=remote-only')
 
 
 if __name__ == '__main__':

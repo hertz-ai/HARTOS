@@ -597,8 +597,8 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
             given |= asked
             try:
                 agent._hart_given_tools = set(given)
-            except Exception:
-                pass
+            except Exception as e:
+                tool_logger.debug("given-tools record not kept on the agent: %s", e)
 
         if room is None:
             hosted = _hosted_turn_models(agent)
@@ -608,8 +608,8 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
                 if getattr(agent, '_hart_unbounded_for', None) != hosted:
                     try:
                         agent._hart_unbounded_for = hosted
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        tool_logger.debug("unbounded-model note not kept: %s", e)
                     tool_logger.info(
                         "tool schema not bounded: this turn's model is %s, "
                         "not the local llama-server whose window the bound "

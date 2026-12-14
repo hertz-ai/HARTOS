@@ -118,7 +118,7 @@ LOAD_BACKOFF_CPU = 0.85
 LOAD_BACKOFF_MEM = 0.90
 
 
-def _listen_rows(ports) -> list:
+def listen_rows(ports) -> list:
     """The LISTEN sockets on ``ports``, as psutil lists them -- the one
     reader of this node's socket table.  ``ports`` is the port numbers, or a
     function returning them, called only once the table can be read (so
@@ -145,26 +145,26 @@ def _listen_rows(ports) -> list:
 def _llm_listen_rows() -> list:
     """The LISTEN sockets on the local LLM-server port(s) -- the llm port,
     the local LLM URL's port and the common llama-server defaults -- read by
-    _listen_rows, which RAISES when the table cannot be read.  The ports are
+    listen_rows, which RAISES when the table cannot be read.  The ports are
     looked up only once it can be."""
     def ports():
         found = set()
         try:
             from core.port_registry import get_port
             found.add(int(get_port('llm')))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("llm port not read from the port registry: %s", e)
         try:
             from core.port_registry import get_local_llm_url
             import re
             m = re.search(r':(\d+)', get_local_llm_url() or '')
             if m:
                 found.add(int(m.group(1)))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("local LLM URL's port not read: %s", e)
         found.update((8082, 8080))  # common llama-server defaults
         return found
-    return _listen_rows(ports)
+    return listen_rows(ports)
 
 
 def _find_llm_pids() -> set:
@@ -2034,8 +2034,8 @@ def _safe_key_detail(detail):
                 hwnd = focus
             if flag is True or flag is False:
                 native = flag
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("key detail not read, kept as 'char' (%s)", type(e).__name__)
     return token, hwnd, native
 
 
@@ -2343,8 +2343,8 @@ class _LinuxPhysicalInputMonitor(_PhysicalInputMonitor):
                         try:
                             while os.read(fd, events.size * 64):
                                 pass
-                        except BlockingIOError:
-                            pass
+                        except BlockingIOError as e:
+                            logger.debug("queued input events discarded: %s", e)
                         descriptors[path] = fd
                         self.record_activity()  # includes hot-plug during a run
                     except OSError:

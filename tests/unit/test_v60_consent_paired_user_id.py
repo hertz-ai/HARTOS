@@ -87,7 +87,9 @@ def test_v60_adds_the_column_and_keeps_every_grant(v59_desktop):
     assert 'paired_user_id' not in _columns(engine)
     migrations.run_migrations()
     assert 'paired_user_id' in _columns(engine)
-    assert migrations.get_schema_version(engine) == 60
+    # v60 stamped and the ladder ran on: a later step stamps only once the
+    # ladder below it is unbroken (v61 needs 60).
+    assert migrations.get_schema_version(engine) == migrations.SCHEMA_VERSION
     with engine.connect() as conn:
         rows = conn.execute(text(
             "SELECT id, granted, label, paired_user_id FROM user_consents "
@@ -104,7 +106,7 @@ def test_v60_is_idempotent(v59_desktop):
     migrations.run_migrations()
     migrations.run_migrations()
     assert 'paired_user_id' in _columns(engine)
-    assert migrations.get_schema_version(engine) == 60
+    assert migrations.get_schema_version(engine) == migrations.SCHEMA_VERSION
     with engine.connect() as conn:
         assert conn.execute(text(
             "SELECT COUNT(*) FROM user_consents")).scalar() == 3

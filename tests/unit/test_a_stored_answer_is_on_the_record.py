@@ -137,13 +137,15 @@ def _door(gated=False):
     return app
 
 
-def _answer(app, rid, remote_addr, value=SECRET, node_id=NODE):
+def _answer(app, rid, caller, value=SECRET, node_id=NODE):
+    """``caller``: an address, or the whole environ (adapter.adapted_environ)."""
+    environ = caller if isinstance(caller, dict) else {'REMOTE_ADDR': caller}
     return app.test_client().post(
         '/api/social/consent',
         json={'consent_type': 'credential', 'request_id': rid, 'scope': SCOPE,
               'node_id': node_id, 'user_id': OWNER, 'value': value},
         headers={'Authorization': 'Bearer account-token'},
-        environ_base={'REMOTE_ADDR': remote_addr})
+        environ_base=environ)
 
 
 def _stored_events(node):
@@ -247,20 +249,39 @@ def test_the_key_the_gate_verified_is_the_one_recorded(node, phone):  # noqa: F8
     assert link is not None and phone.public_hex != key
     rid = _file_ask(node)
     assert _answer(_door_behind_a_gate(key), rid,
-                   f'peerlink-device/{link.peer_id}').status_code == 201
+                   adapter.adapted_environ(link.peer_id)).status_code == 201
     [entry] = _stored_events(node)
     assert _detail(entry).get('device') == device_fingerprint(key)
 
 
-def test_the_adapters_address_alone_marks_the_device_leg(node):
+def test_the_adapters_link_alone_marks_the_device_leg(node):
     """A call the mobile adapter carried is the device leg even where no
     gate marked it (Nunba's in-process hop)."""
     rid = _file_ask(node)
-    assert _answer(_door(), rid, 'peerlink-device/peer-1').status_code == 201
+    assert _answer(_door(), rid, adapter.adapted_environ('peer-1')).status_code == 201
     detail = _detail(_stored_events(node)[0])
     assert detail.get('leg') == 'phone_device_link'
     assert detail['device'] is None, 'no key was verified, so none is named'
     assert set(detail) == {'answered_by', 'leg', 'device', 'node_id', 'ask'}
+
+
+def test_the_real_adapter_names_its_link_where_no_gate_marked_the_call(node, phone):  # noqa: F811
+    """The real adapter on a door no gate marked (Nunba's in-process hop):
+    the link it carried the call over (adapter.carried_link) names the
+    phone, through the key that link's handshake verified."""
+    from integrations.social.consent_service import device_fingerprint
+    rid = _file_ask(node)
+    with swap_modules({'security.secrets_manager': _no_api_key()}):
+        assert adapter.install(_door())
+        link = _owners_link(phone)
+        reply = _ask(link, _api(phone, CONSENT, body={
+            'consent_type': 'credential', 'request_id': rid, 'scope': SCOPE,
+            'node_id': NODE, 'user_id': OWNER, 'value': SECRET}))[0]
+    assert reply['status'] == 201, _body(reply)
+    [entry] = _stored_events(node)
+    assert _detail(entry) == {'answered_by': OWNER, 'leg': 'phone_device_link',
+                              'device': device_fingerprint(phone.public_hex),
+                              'node_id': NODE, 'ask': rid}
 
 
 # ── one event per store, and none without one ─────────────────────────
