@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from integrations.audio import hearing_record  # noqa: E402
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
-    FINAL, SAID, VOICE, _frames, _serve, _Socket)
+    FINAL, SAID, VOICE, _frames, _PacedSocket, _serve)
 
 BUSY = 'busy.wav'
 FOREIGN = 'foreign_live.wav'
@@ -53,6 +53,7 @@ class _Worker:
         self.busy, self.let_go = threading.Event(), threading.Event()
         self.breaks_next = False
         self.holds = lambda req: req.get('audio_path') == BUSY
+        self.final_text = SAID
 
     def asked(self):
         """What reached the worker, in order: each request's kind, and
@@ -77,7 +78,8 @@ class _Worker:
                 self.holds = lambda req: False
                 self.busy.set()
                 self.let_go.wait(10)
-            return {'raw_json': json.dumps({'text': SAID, 'language': 'en'}), 'text': SAID}
+            text = SAID if req.get('closed') is False else self.final_text
+            return {'raw_json': json.dumps({'text': text, 'language': 'en'}), 'text': text}
 
 
 @pytest.fixture
@@ -198,25 +200,6 @@ def test_a_request_that_fails_leaves_whisper_free_for_the_next(worker):
     assert done and done[0]['text'] == SAID
 
 
-class _SlowMic(_Socket):
-    """A mic whose frames arrive spaced out, as a real one's do; ``after[i]``
-    runs once the handler has taken message ``i`` in."""
-
-    def __init__(self, messages, after=None):
-        super().__init__(messages)
-        self.after = after or {}
-
-    def __aiter__(self):
-        async def _gen():
-            for i, m in enumerate(self._messages):
-                await asyncio.sleep(0.02)
-                self.consumed += 1
-                yield m
-                if i in self.after:
-                    self.after[i]()
-        return _gen()
-
-
 def _let_go_when_a_final_waits(worker, beside_a_live_decode=False):
     """Free the held worker once a final stands in Whisper's line (and, where
     asked, a live decode beside it), so what goes next is the line's choice
@@ -239,7 +222,7 @@ def test_a_released_utterance_gets_live_words_to_its_end():
     # that one is done, so 4.5 s of speech is shown live words three times or
     # more; spaced by its cost it was shown them twice.
     slow = 4                                     # frames one live decode takes
-    socket = _SlowMic([*_frames(4.5, VOICE), FINAL])
+    socket = _PacedSocket([*_frames(4.5, VOICE), FINAL])
     starts = []
 
     def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
@@ -267,7 +250,7 @@ def test_a_stream_whose_final_is_asked_drops_its_waiting_interim(worker):
     # gets the final's words.
     held = _hold_the_worker(worker)
     record = mock.MagicMock()
-    socket = _SlowMic([*_frames(1.5, VOICE), FINAL])
+    socket = _PacedSocket([*_frames(1.5, VOICE), FINAL])
     _let_go_when_a_final_waits(worker)
     with mock.patch.object(hearing_record, 'Record', return_value=record), \
             mock.patch.object(wt, '_maybe_ingest_audio_sensor'):
@@ -285,11 +268,14 @@ def _speaks_while_its_interim_decodes(worker, and_another_stream_waits=False):
     worker.holds = lambda req: req.get('closed') is False and req.get('audio_path') != FOREIGN
     frames = _frames(1.5, VOICE)
 
-    def _another_streams_live_decode():
+    def _before_the_release():
+        # The person releases only once their live decode is at Whisper, in
+        # every case (rv_bce3 A2: without this the release could come first,
+        # 9 of 10 times with two busy threads, and no interim ran at all).
         assert worker.busy.wait(5), 'the live decode never reached Whisper'
-        _ask(_live(FOREIGN))
-    after = {len(frames) - 1: _another_streams_live_decode} if and_another_stream_waits else {}
-    socket = _SlowMic([*frames, FINAL], after=after)
+        if and_another_stream_waits:
+            _ask(_live(FOREIGN))
+    socket = _PacedSocket([*frames, FINAL], after={len(frames) - 1: _before_the_release})
     _let_go_when_a_final_waits(worker, beside_a_live_decode=and_another_stream_waits)
     with mock.patch.object(hearing_record, 'Record', return_value=mock.MagicMock()), \
             mock.patch.object(wt, '_maybe_ingest_audio_sensor'):
@@ -312,12 +298,46 @@ def test_a_final_goes_before_another_streams_live_decode_while_its_own_decodes(w
 
 def test_a_final_never_lands_before_the_interim_still_decoding(worker):
     # rv_4594: a slow interim sent after its final put stale words back on the
-    # page under the finished sentence.  The final no longer waits for that
-    # interim before asking for Whisper; the order is kept by Whisper
-    # answering one request at a time, the interim first.  (Moved here from
-    # test_the_desktop_mic_stream_stays_alive, where a stand-in decode with no
-    # line could not show it.)
+    # page under the finished sentence.  The final asks for Whisper without
+    # waiting for that interim, and waits for it before it sends anything.
+    # (Moved here from test_the_desktop_mic_stream_stays_alive, where a
+    # stand-in decode with no line could not show it.)
     socket = _speaks_while_its_interim_decodes(worker)
     assert worker.asked() == [False, 'client'], worker.asked()
     kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
     assert kinds == [False, True], socket.sent
+
+
+def _live_answers_land_late(monkeypatch):
+    """The live decode's answer takes a while to get from Whisper back to the
+    stream (a busy machine): long enough that the final, decoded next, is
+    back first.  rv_bce3 A1 measured that order 11 times in 150 with nothing
+    slowed; this makes it every time."""
+    real = wt._transcribe_with_quiet
+
+    def _late(*args, **kwargs):
+        heard = real(*args, **kwargs)
+        time.sleep(0.1)
+        return heard
+    monkeypatch.setattr(wt, '_transcribe_with_quiet', _late)
+
+
+def test_a_final_is_sent_after_its_interim_whose_answer_lands_late(worker, monkeypatch):
+    # Whisper orders the two answers, not the two sends: the interim's thread
+    # and the final's race back to the stream.  The final waits for its
+    # utterance's interim before it sends.
+    _live_answers_land_late(monkeypatch)
+    socket = _speaks_while_its_interim_decodes(worker)
+    kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
+    assert kinds == [False, True], socket.sent
+
+
+def test_a_final_with_no_words_ends_live_words_that_land_late(worker, monkeypatch):
+    # rv_livemic MF-1 in the same race: the final kept no words and was done
+    # before the interim's words reached the page, so nothing ended them and
+    # they stayed on screen.  The empty end is sent after them.
+    _live_answers_land_late(monkeypatch)
+    worker.final_text = ''
+    socket = _speaks_while_its_interim_decodes(worker)
+    shown = [(m.get('text'), m.get('is_final')) for m in socket.sent if 'text' in m]
+    assert shown == [(SAID, False), ('', True)], socket.sent

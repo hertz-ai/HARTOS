@@ -2684,7 +2684,8 @@ def _cut_head(buf, nbytes: int) -> None:
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
                       end: Optional[int] = None, lane=None, tail=None,
-                      closed=None, record=None, clip: bool = False) -> bool:
+                      closed=None, record=None, clip: bool = False,
+                      live=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 60 s
@@ -2804,6 +2805,17 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         person=user_id if user_id and not call_id else None))
     decoded_at = time.perf_counter()
     notice = _stt_last_notice
+    # ``live``: this utterance's interim, when one was still in flight as the
+    # final was asked.  The final asked for Whisper without waiting for it
+    # (_finalize), and Whisper answered the interim first; but the two answers
+    # come back on two threads, so the final's could reach this loop first
+    # (rv_bce3 A1: 11 of 150 finals were sent before their own interim, and 2
+    # of 100 wordless finals left the late live words on the page).  Nothing
+    # of this final is sent until that interim has sent or dropped its own.
+    # An interim that is done already is not waited for: asyncio.wait gives
+    # the loop a pass even then, and the final goes on as if it had none.
+    if live is not None and not live.done():
+        await asyncio.wait({live})
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
     # heard, never where the bytes ran out: the words and audio before the
     # cut are this final, the audio after it goes in front of the next
@@ -4185,10 +4197,11 @@ async def _stt_stream_handler(websocket):
         # when that interim ends and is next, before any other stream's live
         # decode (rv_c2a9 F1: held behind its own interim it was not in the
         # line, and another stream's was taken first).  The stale interim
-        # still never lands after its final: Whisper answers one request at a
-        # time, the interim first, and its words are sent as it answers.
+        # still never lands after its final: the final waits for it after its
+        # own decode, before it sends anything (_emit_final, ``live``).
         if interim_turn is not None:
             _stt_turns.give_up(interim_turn)
+        live_now = interim_task
         # A final leaves after the final before it.
         before = [t for t in (final_task,) if t is not None]
         lang_now = stt_lang
@@ -4218,7 +4231,7 @@ async def _stt_stream_handler(websocket):
                                          heard=heard, end=end,
                                          lane=labels if heard is not None else None,
                                          tail=tail, closed=closed, record=record,
-                                         clip=clip_now)
+                                         clip=clip_now, live=live_now)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -4375,8 +4388,8 @@ async def _stt_stream_handler(websocket):
             # Pause-finalize: the pause is the model's own.  An interim decode
             # said its words have been stopped for STREAM_PAUSE_SECONDS
             # (_quiet_heard); the final is flushed here, in the reader, never
-            # inside the interim's own task (a final waits for the interim
-            # that is running).  No loudness rule decides it (owner
+            # inside the interim's own task (a final sends nothing until the
+            # interim that is running has).  No loudness rule decides it (owner
             # 2026-11-30: "ideally the pause shd decide them"); until
             # 2026-12-01 a loudness meter still ran on every chunk here with
             # its answer thrown away.
@@ -4535,8 +4548,8 @@ async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
     """Decode one interim window on a thread and send its words, if any.
 
     Runs beside the stream's reader (see _stt_stream_handler), never in it.
-    ``on_words``: called once the words are sent, so the handler knows the
-    page was shown words for this utterance.  ``person``: the user whose own
+    ``on_words``: called as the words are sent (just before the send), so the
+    handler knows the page was shown words for this utterance.  ``person``: the user whose own
     mic this is, None for a call (_narrowing_languages).  ``record``: the
     stream's hearing record (#336), told where the window ends in the
     connection (``end``, bytes) and how many words it decoded.  ``turn``:
