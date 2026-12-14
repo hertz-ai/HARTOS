@@ -30,7 +30,6 @@ the model round is stopped where its text is attached.
 """
 import ast
 import os
-import sys
 import tempfile
 import threading
 import unittest
@@ -42,6 +41,7 @@ from hartos import create_recipe
 from hartos.lifecycle_hooks import (
     ActionState, clear_action_states, safe_set_state,
 )
+from tests.unit.module_swap import swap_modules
 
 _UP = 'held_turn_probe'
 _SEND_AGAIN = 'send the same message again'
@@ -295,7 +295,7 @@ def _chat_reply_alone():
                'integrations.social.chat_messages': mirror,
                'core.user_lang': MagicMock(get_preferred_lang=lambda: 'en'),
                'flask': MagicMock(has_request_context=lambda: False)}
-    with patch.dict(sys.modules, modules):
+    with swap_modules(modules):
         exec(compile(ast.Module(body=fns, type_ignores=[]), path, 'exec'), ns)
     return ns, mirror, modules
 
@@ -305,7 +305,7 @@ def _reply(request_id, text):
     caller reads, the words spoken, the words mirrored to the person's
     other devices."""
     ns, mirror, modules = _chat_reply_alone()
-    with patch.dict(sys.modules, modules):
+    with swap_modules(modules):
         payload = ns['_chat_reply']('child-1', request_id, text)
     tts = ns['_tts_synthesize_and_publish']
     spoken = tts.call_args.args[0] if tts.call_args else None

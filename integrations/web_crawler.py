@@ -164,8 +164,8 @@ def _playwright_browser_folders() -> List[str]:
     try:
         from tts.package_installer import _D_DRIVE_ROOT  # type: ignore
         folders.append(os.path.join(_D_DRIVE_ROOT, 'ms-playwright'))
-    except ImportError:
-        pass
+    except ImportError as e:
+        logger.debug("setup D: folder unknown, tts.package_installer not importable: %s", e)
     if sys.platform == 'win32':
         folders.append(os.path.join(os.environ.get('LOCALAPPDATA', ''), 'ms-playwright'))
     elif sys.platform == 'darwin':

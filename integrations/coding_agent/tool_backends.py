@@ -18,6 +18,19 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger('hevolve.coding_agent')
 
+# The metered API keys get_env hands to the coding tool it starts (and
+# strips from hive or idle work): the credentials this module reads from the
+# environment.  A value the owner stored in the vault is delivered there for
+# these names (hartos.ai_key_vault.reads_from_env); tests/unit/
+# test_env_secrets_declared.py fails on a secret read not declared.
+ENV_SECRETS = (
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'GROQ_API_KEY',
+    'GOOGLE_API_KEY',
+    'OPENROUTER_API_KEY',
+)
+
 
 class CodingToolBackend(ABC):
     """Base class for coding tool subprocess wrappers."""
@@ -64,9 +77,7 @@ class CodingToolBackend(ABC):
             except ImportError:
                 allow_metered = False  # Fail-closed
 
-        metered_keys = ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GROQ_API_KEY',
-                        'GOOGLE_API_KEY', 'OPENROUTER_API_KEY')
-        for key in metered_keys:
+        for key in ENV_SECRETS:
             val = os.environ.get(key)
             if val and (allow_metered or task_source == 'own'):
                 env[key] = val
@@ -382,7 +393,7 @@ def _get_claw_native_class():
 
         def is_installed(self) -> bool:
             try:
-                import claw_bridge
+                import claw_bridge  # noqa: F401  (importing it is the check)
                 return True
             except ImportError:
                 return False

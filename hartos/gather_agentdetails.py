@@ -738,8 +738,8 @@ def gather_info(user_id, user_message, prompt_id, autonomous=False, goal_tags=()
             try:
                 from hartos.create_recipe import _push_thinking
                 _push_thinking(user_id, 'Agent blueprint ready. Starting execution...')
-            except Exception:
-                pass
+            except Exception as e:
+                current_app.logger.debug(f'blueprint-ready thinking note not pushed: {e}')
             return response
 
         except Exception as e:

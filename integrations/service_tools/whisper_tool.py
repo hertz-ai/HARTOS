@@ -133,6 +133,12 @@ _SHERPA_MODELS = {
 # prescribed adding onnxruntime, which was already installed. Successive
 # sessions chased that message into the environment (torn ctranslate2, torn
 # numpy, torn torch) while the message was never contingent on any of it.
+#
+# The speech catalog rows carry these names as their backend
+# (populate_stt_catalog: 'faster_whisper', 'sherpa_onnx'; 'whisper', the legacy
+# fallback, names no row), and Nunba's STTLoader downloads and validates a row
+# only when its backend is one of them (owner 2026-12-08: "whisper is not the
+# only STT").  model_catalog.BACKENDS lists them.
 STT_ENGINE_IMPORTS = ('sherpa_onnx', 'faster_whisper', 'whisper')
 
 _sherpa_recognizer = None
@@ -172,7 +178,7 @@ _in_stt_worker = False
 # The breaker is a process-wide single instance (one faster-whisper
 # model at a time in this module).
 try:
-    from core.circuit_breaker import CircuitBreaker, PeerBackoff
+    from core.circuit_breaker import CircuitBreaker, CircuitState, PeerBackoff
     _whisper_load_backoff = PeerBackoff(initial=1.0, maximum=300.0)
     _whisper_load_breaker = CircuitBreaker(
         name='faster_whisper_load', threshold=5, cooldown=300.0,
@@ -315,7 +321,7 @@ def _faster_whisper_model_cached(model_size: str) -> bool:
     Pure huggingface_hub -- no ctranslate2 DLLs enter the parent process."""
     try:
         from huggingface_hub import try_to_load_from_cache
-        hit = try_to_load_from_cache(f'Systran/faster-whisper-{model_size}', 'model.bin')
+        hit = try_to_load_from_cache(_faster_whisper_repo(model_size), 'model.bin')
         return isinstance(hit, str)
     except Exception as e:
         logger.debug("_faster_whisper_model_cached(%s): %s", model_size, e)
@@ -337,7 +343,7 @@ def fetch_faster_whisper(model_size: str) -> bool:
     no ctranslate2 DLLs enter the calling process.  Raises what the fetch
     raises; the caller words the failure."""
     from huggingface_hub import snapshot_download
-    snapshot_download(repo_id=f'Systran/faster-whisper-{model_size}')
+    snapshot_download(repo_id=_faster_whisper_repo(model_size))
     return _faster_whisper_model_cached(model_size)
 
 
@@ -795,8 +801,17 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     backoff is shared with _get_faster_whisper_model so a model-load
     refusal here shortcircuits the full transcribe path too.
     """
-    # Fast-path refusal: if breaker is OPEN, skip the whole try block.
-    if _whisper_load_breaker is not None and _whisper_load_breaker.is_open():
+    # Fast-path refusal: while the breaker is OPEN (its cooldown running),
+    # skip the whole try block.  Read the state, never is_open(): is_open()
+    # hands out the breaker's one retry after the cooldown, and this check
+    # does not go on to load, so it would spend the retry and leave the
+    # breaker HALF_OPEN for the life of the worker (#388, live 2026-12-09:
+    # Whisper never tried again after F: came back).  The one is_open() is
+    # in _get_faster_whisper_model, the last check before the load, where
+    # every path records success or failure (core/circuit_breaker.py, the
+    # KeyedCircuitBreaker.state rule).
+    if (_whisper_load_breaker is not None
+            and _whisper_load_breaker.state is CircuitState.OPEN):
         return None
 
     # Decode params:
@@ -1385,6 +1400,13 @@ def populate_stt_catalog(catalog) -> int:
          0.80, 0.85, ['multilingual', 'faster-whisper'], 'lite', 65),
         ('stt-faster-whisper-medium', 'Whisper Medium (faster-whisper)', 1.5, 2.0, 1.50,
          0.87, 0.72, ['multilingual', 'faster-whisper'], 'standard', 50),
+        # large-v3-turbo (2026-12-07, #358): here so the registry can fetch and
+        # bench it, not to decode live.  Priority 0 keeps small the pick in
+        # every state where the small row can be picked: turbo on disk scores
+        # 92 + 0 + 200 (GPU fit) + 50 (on disk) = 342, under small not on
+        # disk at 80 + 65 + 200 = 345.  A swap waits on the bench and the owner.
+        ('stt-faster-whisper-turbo',  'Whisper Large v3 Turbo (faster-whisper)', 1.2, 2.0, 1.62,
+         0.92, 0.70, ['multilingual', 'faster-whisper'], 'standard', 0),
         ('stt-faster-whisper-large',  'Whisper Large v3 (faster-whisper)', 3.0, 4.0, 3.10,
          0.94, 0.55, ['multilingual', 'faster-whisper'], 'full', 50),
         # sherpa-onnx (lightweight ONNX, no PyTorch)
@@ -1409,7 +1431,8 @@ def populate_stt_catalog(catalog) -> int:
             source='github' if 'sherpa' in mid else 'huggingface',
             vram_gb=vram, ram_gb=ram, disk_gb=disk,
             min_capability_tier=min_tier,
-            backend='onnx' if 'sherpa' in mid else 'torch',
+            # The engine that runs the row, by its STT_ENGINE_IMPORTS name.
+            backend='sherpa_onnx' if 'sherpa' in mid else 'faster_whisper',
             supports_gpu=(vram > 0),
             # faster-whisper medium/large (CTranslate2, >=1 GB VRAM) are
             # GPU-oriented: on CPU int8 they're too slow for interactive STT,
@@ -1454,8 +1477,25 @@ _CATALOG_ID_TO_FASTER_WHISPER_SIZE = {
     'stt-faster-whisper-base':   'base',
     'stt-faster-whisper-small':  'small',
     'stt-faster-whisper-medium': 'medium',
+    'stt-faster-whisper-turbo':  'large-v3-turbo',
     'stt-faster-whisper-large':  'large-v3',
 }
+
+
+#: Sizes whose CTranslate2 weights are not under Systran's name.  Systran never
+#: published large-v3-turbo; faster-whisper's own size map (1.2.1) loads it from
+#: this repo, so the fetch and the on-disk check must look there too.  Kept in
+#: code, not on the catalog row: an admin edit of a row must not move the fetch
+#: away from what WhisperModel(size) loads, and importing faster_whisper for
+#: its map would load ctranslate2 into the parent.
+_FASTER_WHISPER_REPOS = {
+    'large-v3-turbo': 'mobiuslabsgmbh/faster-whisper-large-v3-turbo',
+}
+
+
+def _faster_whisper_repo(model_size: str) -> str:
+    """The Hugging Face repo that holds faster-whisper's weights for a size."""
+    return _FASTER_WHISPER_REPOS.get(model_size, f'Systran/faster-whisper-{model_size}')
 
 
 #: What the page is told while the speech model a request needs is not on
@@ -1918,17 +1958,67 @@ def _stt_placement(vram_key: str) -> Optional[str]:
     no other worker, and its child sees no CUDA, so the model loads on the CPU.  Build #20
     (12-02): with run_mode left unset, a refused booking still started Whisper on a full card;
     it hung 180 s twice and every open mic behind it got nothing.  None (the start as before)
-    only when the ladder cannot be asked."""
+    only when the ladder cannot be asked.
+
+    _stt_call asks it at each start, and on every request while the worker runs on the CPU
+    (#333), so an answer logs nothing here: the start is logged where it is decided
+    (_stt_call), and a move where it happens (gpu_worker.ToolWorker._get_or_start)."""
     try:
         from .vram_manager import vram_manager
         mode = vram_manager.suggest_offload_mode(vram_key, need='live')
     except Exception:
         logger.warning("STT: the placement ladder could not be asked for %s; the worker "
-                       "starts as before", vram_key, exc_info=True)
+                       "is placed as before", vram_key, exc_info=True)
         return None
-    logger.info("STT: the worker starts on %s (%s; the ladder said %s)",
-                'the GPU' if mode == 'gpu' else 'the CPU', vram_key, mode)
     return 'gpu' if mode == 'gpu' else 'cpu'
+
+
+# Held from the start that asks until its ask ends, so two requests that find the worker dead
+# together, or a start that comes while an ask still waits for the chat model, ask once.
+_stt_room_ask = threading.Lock()
+
+
+def _ask_for_gpu_room(model_size: str, vram_key: str) -> None:
+    """A worker that starts on the CPU asks for GPU room, once, on a thread of its own
+    (model_orchestrator.make_gpu_room: the chat model steps down one mode, and no other model
+    is closed for it).  Build #40 (10 Dec 15:51 IST): back from its idle stop with 0.87 GB
+    free, Whisper decoded on the CPU at p50 10.4 s, p90 26.8 s, and the room never came by
+    itself because nothing asked for it (#393).
+
+    Never inside the request: the step waits for the chat model's gap and restarts it, which
+    here would be the 12-02 hang again for every open mic.  The start goes on at once on the
+    CPU, and nothing is restarted from here: when the step made the room, the next request's
+    own question to the ladder moves the worker (#333, _stt_call).  When the ladder still says
+    'cpu' after the step, the orchestrator gives it back.  The room is the worker's until it
+    stops: its ToolWorker tells the lifecycle where it runs (gpu_worker._note_device), the
+    lifecycle's tick finds a worker that is no longer alive and marks its record unloaded
+    (_refresh_memory_state), and the chat model then moves back up."""
+    if not _stt_room_ask.acquire(blocking=False):
+        return
+
+    def _ask():
+        try:
+            from .model_orchestrator import get_orchestrator
+            for catalog_id, size in _CATALOG_ID_TO_FASTER_WHISPER_SIZE.items():
+                if size == model_size:
+                    made = get_orchestrator().make_gpu_room(
+                        catalog_id, lambda: _stt_placement(vram_key) == 'gpu')
+                    logger.info("STT: GPU room asked for %s: %s", catalog_id,
+                                'made, the worker moves at its next request' if made
+                                else 'none made, the worker stays on the CPU')
+                    break
+        except Exception:
+            logger.warning("STT: GPU room could not be asked for %s; the worker stays on "
+                           "the CPU", vram_key, exc_info=True)
+        finally:
+            _stt_room_ask.release()
+
+    try:
+        threading.Thread(target=_ask, daemon=True, name='stt_gpu_room').start()
+    except Exception:
+        # No thread could be started: the request goes on, and a later start can ask.
+        _stt_room_ask.release()
+        logger.warning("STT: GPU room was not asked for %s", vram_key, exc_info=True)
 
 
 def _stt_call(req: dict) -> dict:
@@ -1960,6 +2050,22 @@ def _stt_call(req: dict) -> dict:
             _stt_tool.vram_budget = _vram_key_for_size(_stt_worker_size)
         if not alive:
             _stt_tool.run_mode = _stt_placement(_stt_tool.vram_budget)
+            if _stt_tool.run_mode is not None:
+                logger.info("STT: the worker starts on %s (%s)",
+                            'the GPU' if _stt_tool.run_mode == 'gpu' else 'the CPU',
+                            _stt_tool.vram_budget)
+            if _stt_tool.run_mode == 'cpu':
+                _ask_for_gpu_room(_stt_worker_size, _stt_tool.vram_budget)
+        elif (_stt_tool.run_mode == 'cpu'
+              and _stt_placement(_stt_tool.vram_budget) == 'gpu'):
+            # The card has room for this worker again.  Under an open mic the worker is in use
+            # all day, so the idle stop that would have asked the ladder at the next start never
+            # comes: build #36 (8 Dec) stayed on the CPU from 10:18 to 16:56 IST, decoding at
+            # 5.3-21.8 s against 0.4-0.8 s on the GPU (#333).  Only the place is said here: the
+            # worker's own lock decides the restart and books the room first, so two requests in
+            # flight restart it once (ToolWorker._get_or_start).  A 'cpu' or no answer changes
+            # nothing.
+            _stt_tool.run_mode = 'gpu'
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
@@ -2600,6 +2706,11 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # voiceprint); None when nothing was heard.  Each voice's clip is kept
     # for the record, which writes after the send.
     handed, voices = None, []
+    # Each voice's print, for the record's row: its tag, its score against
+    # the voices known and whether it founded a new one.  Numbers only; the
+    # same-voice line is tuned from them (owner 2026-12-11, two people shown
+    # as voices A to F).
+    prints = []
     if text:
         # S4: who spoke when, before the send, only when a label window over
         # this utterance heard two or more voices (rv_1ab3 F2); a one-voice
@@ -2624,6 +2735,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                         ''.join(str(w[2]) for w in said).strip())
                     named.append((told, said))
                     tag = (told or {}).get('voice') or '?'
+                    prints.append(_print_row(tag, told))
                     if said and tag not in tags:
                         tags.append(tag)
                     if record is not None:
@@ -2668,6 +2780,7 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                     _hear_voice, user_id, pcm, text, voiced=voiced))
                 handed = 'whole' if voiced is None else 'speech' if voiced else 'none'
                 tags = [(told or {}).get('voice') or '?']
+                prints.append(_print_row(tags[0], told))
                 # C11: a voice no persona profile named, alone in its labels,
                 # may be bound by sight; bind_by_sight decides the rest (the
                 # agent, its personas, the camera, a frame in the span).
@@ -2741,7 +2854,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             if heard is not None and start_s is not None else None,
             voices=voices, kind=kind, decoded=decoded, sent=sent, language=lang,
             tags=tags, undecided=len(undecided), judged_out=judged_out,
-            tail=judged, voiceprint=handed, person=bool(user_id))
+            tail=judged, voiceprint=handed, person=bool(user_id),
+            **({'prints': prints} if prints else {}))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
@@ -2766,6 +2880,16 @@ def _phones_wanted(user_id) -> bool:
         logger.warning('STT stream: could not tell whether phones are wanted',
                        exc_info=True)
         return False
+
+
+def _print_row(tag, told) -> dict:
+    """One voice's print as the hearing record keeps it: its tag, its score
+    against the nearest voice already known (None for a voice with no score:
+    unplaced, or heard when no voice was known) and whether it founded a new
+    voice.  A new voice keeps its score too: it is the one under the
+    same-voice line."""
+    told = told or {}
+    return {'tag': str(tag), 'score': told.get('score'), 'new': bool(told.get('new'))}
 
 
 def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None):
@@ -3416,6 +3540,20 @@ class _SpeechLabels:
             self.gate = self._loop.run_in_executor(None, _speech_labels_ready)
         return ok
 
+    def hear_voices(self) -> None:
+        """The stream has a person now: the page named them after it opened
+        (#345, the {type:config} user_id).  Its finals are heard for that
+        person's voice window from here on.  If the labels already went on,
+        the speaker model is asked for now, the same call on() makes when
+        they go on with a person (C7), so the first finals after sign-in do
+        not wait for its load; if they have not gone on yet, on() asks as
+        usual.  Once per stream: a second person name changes nothing here."""
+        if self.hears_voices:
+            return
+        self.hears_voices = True
+        if self._said and self.gate.done() and bool(self.gate.result()):
+            self._loop.run_in_executor(None, _ask_for_the_speaker_model)
+
     def hear(self, pcm: bytes) -> None:
         self.ring += pcm
         if len(self.ring) > self.ring_max:
@@ -3774,6 +3912,10 @@ async def _stt_stream_handler(websocket):
     # _maybe_enqueue_call_segment helper degrades to a no-op so plain
     # transcription clients see ZERO behavior change.
     call_id, user_id = _parse_call_context(_ws_path(websocket))
+    # A person the URL named is final: a phone's stream arrives over its link
+    # with the URL's user_id set by this desktop to the admitted link's user
+    # (livekit_link, #253 rv_253a F1), so a config may not rename it.
+    url_named_user = user_id is not None
     import asyncio
     import functools
     # A mic that stays open (one the page opened by itself) is not
@@ -3827,6 +3969,17 @@ async def _stt_stream_handler(websocket):
     except Exception:
         hearing_record = None
         logger.warning("STT stream: no hearing record for this stream", exc_info=True)
+
+    # Every open stream holds Whisper in use for as long as it is open: every mic
+    # listens while its switch is on (owner 12-07: "I want a robust Speech to
+    # text"; "all ways are always listening, there is a switch to control the
+    # mic listens or not that's it").  The STT worker's idle timer asks holds()
+    # (ToolWorker._held_by_its_pin), and the eviction paths skip a model in use
+    # (the lifecycle's own, and gpu_worker.try_free_vram since 12-08, when it
+    # stopped Whisper for the Tamil voice).  On 12-07 at 16:24:59 the timer stopped Whisper under an open,
+    # quiet mic, and the next words were decoded on the CPU.  The hold is taken
+    # when the stream opens and released first thing in its finally.
+    mic_hold = None
 
     def _words_shown(utterance):
         shown['words_for'] = utterance
@@ -3926,6 +4079,15 @@ async def _stt_stream_handler(websocket):
 
     logger.info("STT stream opened (%s)", 'call' if call_id else 'mic')
     try:
+        try:
+            from .model_lifecycle import get_model_lifecycle_manager
+            hold = get_model_lifecycle_manager().inference_guard(
+                _stt_tool._lifecycle_name(), counts_as_use=False)
+            hold.__enter__()
+            mic_hold = hold
+        except Exception:
+            logger.warning("STT stream: Whisper is not held for this open mic",
+                           exc_info=True)
         async for message in websocket:
             # Control messages (JSON)
             if isinstance(message, str):
@@ -3958,6 +4120,23 @@ async def _stt_stream_handler(websocket):
                             continuous = True
                         if ctrl.get('clip') is True:
                             clip = True
+                        # Whose mic this is, named by the page once it knows
+                        # (#345, live 2026-12-09: a stream opened before the
+                        # page knew who was signed in had no person for 2.5 h,
+                        # so nothing was narrowed to the person's languages and
+                        # room noise looped).  Same meaning and trust as the
+                        # URL's user_id: it labels whose voice window the audio
+                        # is, it authorizes nothing.  A stream whose URL named
+                        # a person (a call's speaker, a phone's link user)
+                        # keeps it; only a non-empty text id counts.
+                        _named = ctrl.get('user_id')
+                        if (not call_id and not url_named_user and isinstance(_named, str)
+                                and _named.strip() and _named.strip() != user_id):
+                            logger.info('STT stream: the page named the person (%s)',
+                                        'changed' if user_id else 'was none')
+                            user_id = _named.strip()
+                            if labels is not None:
+                                labels.hear_voices()
                         # Which mic the page opened, as it says (#336): the
                         # device's name and its echo, noise and gain processing.
                         if hearing_record is not None and isinstance(ctrl.get('mic'), dict):
@@ -4124,6 +4303,10 @@ async def _stt_stream_handler(websocket):
     except Exception as e:
         ended_by = e
     finally:
+        # Released before any await, so a cancelled stream cannot leave it held.
+        if mic_hold is not None:
+            mic_hold.__exit__(None, None, None)
+            mic_hold = None
         pending = [t for t in (interim_task, final_task) if t is not None]
         if pending:
             try:
@@ -4494,6 +4677,17 @@ def _start_stt_stream_server(port: int) -> Optional[int]:
                 _stt_ws_port = actual_port
                 bound.append(actual_port)
                 logger.info(f"Streaming STT WebSocket server on ws://127.0.0.1:{actual_port}")
+                # This node serves live speech now, so a person's own phone
+                # may stream to it over its link (#253, owner 10 Dec:
+                # "everywhere"): the one tunnel install, idempotent, which
+                # offers 'stt' only while this socket serves.  Never stops
+                # the server.
+                try:
+                    from integrations.social.livekit_link import install as install_tunnel
+                    install_tunnel()
+                except Exception:
+                    logger.warning("STT stream: the phone tunnel was not offered",
+                                   exc_info=True)
                 await asyncio.Future()  # run forever
 
             loop.run_until_complete(_serve())
@@ -4811,9 +5005,17 @@ def _synthesize(_model, req: dict) -> dict:
         return {'error': f'Unknown op: {op}'}
     # Return both the raw JSON (for pass-through) and parsed fields
     try:
-        return {'raw_json': raw, **json.loads(raw)}
+        out = {'raw_json': raw, **json.loads(raw)}
     except json.JSONDecodeError:
         return {'error': f'Invalid engine response: {raw[:200]}'}
+    # The worker's reply names the device its model sits on, as a voice's does: the parent
+    # holds this worker's booking and its lifecycle record, and this word is how it learns
+    # where the model went (gpu_worker.ToolWorker._note_device).  With no record the chat
+    # model's step down made for Whisper was never given back (#393).  Not where the app
+    # decodes itself: that load registers its own (_get_faster_whisper_model).
+    if _in_stt_worker and _faster_whisper_model_device:
+        out['device'] = _faster_whisper_model_device
+    return out
 
 # NOTE: no `if __name__ == '__main__':` block — the centralized
 # dispatcher at integrations.service_tools.gpu_worker imports this

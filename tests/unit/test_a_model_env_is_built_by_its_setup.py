@@ -107,7 +107,7 @@ def test_setup_keeps_the_venv_it_built(tmp_path):
     mod = _setup_module()
     venv = tmp_path / '.venv'
     _venv(venv, mod.creator_home())
-    (venv / mod.MARKER).write_text('x')
+    mod.write_marker(venv)
     mod.set_aside_unmanaged(venv)
     assert (venv / mod.MARKER).is_file()
     assert mod.venv_ready(venv)
@@ -210,3 +210,125 @@ def test_a_source_run_never_sets_up_over_a_venv_it_did_not_build(tmp_path, monke
     assert why and 'does not replace' in why
     assert ran == []
     assert (model / '.venv').is_dir()
+
+
+# --- #177: singing dead since 12-05.  requirements.txt leaves torchao open, so pip took 0.18.0, ---
+# --- which needs torch >= 2.11, into a venv with upstream's torch 2.7.1 (Windows); the check ---
+# --- imported acestep.api_server only, which never imports torchao, so the venv was marked ---
+# --- ready and every song failed when the model loaded. ---
+
+def _checkout(model: Path, requirements: str, pyproject: str = None) -> Path:
+    (model / 'acestep').mkdir(parents=True)
+    (model / 'acestep' / 'api_server.py').write_text('')
+    (model / 'requirements.txt').write_text(requirements, encoding='utf-8')
+    if pyproject is not None:
+        (model / 'pyproject.toml').write_text(pyproject, encoding='utf-8')
+    return model
+
+
+# Lines as ACE-Step 1.5's own two files carry them (97ac511).
+REQUIREMENTS = """# PyTorch with CUDA 12.8 / 13.0
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.7.1+cu128; sys_platform == 'win32'
+torchvision==0.22.1+cu128; sys_platform == 'win32'
+torchvision; sys_platform == 'darwin' and platform_machine == 'arm64'
+transformers>=4.51.0,<4.58.0
+diffusers
+uvicorn[standard]>=0.27.0
+torchao
+toml
+Lycoris_Lora
+flash-attn @ https://example.invalid/flash_attn-2.8.2-cp311-cp311-win_amd64.whl ; sys_platform == 'win32'
+xxhash
+"""
+PYPROJECT = """[project]
+name = "ace-step"
+dependencies = [
+    "torch==2.7.1+cu128; sys_platform == 'win32'",
+    "torchvision==0.22.1+cu128; sys_platform == 'win32'",
+    "transformers>=4.40.0",
+    "diffusers>=0.37.0",
+    "diskcache>=5.0",
+    "torchao>=0.16.0,<0.17.0; platform_machine != 'aarch64'",
+    "torchao; platform_machine == 'aarch64'",
+    "toml",
+    "lycoris-lora[extra]>=3.0",
+]
+"""
+
+
+def test_what_requirements_txt_leaves_open_takes_upstreams_own_pin(tmp_path):
+    """Only names requirements.txt never pins, held to pyproject.toml's range for them (extras
+    dropped: a constraint cannot carry them).  What requirements.txt pins (transformers, torch) and
+    what it does not install (diskcache) are left as they are."""
+    mod = _setup_module()
+    model = _checkout(tmp_path / 'model', REQUIREMENTS, PYPROJECT)
+    assert mod.upstream_pins(model) == [
+        'diffusers>=0.37.0',
+        "torchao>=0.16.0,<0.17.0; platform_machine != 'aarch64'",
+        'lycoris-lora>=3.0',
+    ]
+
+
+def test_a_checkout_without_pyproject_holds_nothing(tmp_path):
+    mod = _setup_module()
+    assert mod.upstream_pins(_checkout(tmp_path / 'model', REQUIREMENTS)) == []
+
+
+def _build(mod, monkeypatch, venv, model):
+    """make_venv with every step answered 0 and the import check passing; the commands it ran."""
+    ran = []
+    monkeypatch.setattr(mod, 'run', lambda cmd, timeout, quiet=False: ran.append([str(c) for c in cmd]) or 0)
+    monkeypatch.setattr(mod, 'imports_ok', lambda v, m: True)
+    mod.make_venv(venv, model)
+    return ran
+
+
+def test_the_requirements_install_is_held_to_those_pins(tmp_path, monkeypatch):
+    mod = _setup_module()
+    model = _checkout(tmp_path / 'model', REQUIREMENTS, PYPROJECT)
+    venv = model / '.venv'
+    _venv(venv, mod.creator_home())
+    ran = _build(mod, monkeypatch, venv, model)
+    install = [c for c in ran if '-r' in c]
+    assert len(install) == 1
+    pins = Path(install[0][install[0].index('-c') + 1])
+    assert pins.read_text(encoding='utf-8').splitlines() == mod.upstream_pins(model)
+
+
+def test_the_check_imports_what_loading_the_model_imports(tmp_path, monkeypatch):
+    """The live venv: acestep.api_server imported, transformers.modeling_utils (the model's load)
+    raised on torchao.  The check runs the venv's Python on the checkout, so a stand-in checkout
+    whose transformers raises the same way is a venv that cannot load the model."""
+    mod = _setup_module()
+    model = _checkout(tmp_path / 'model', '')
+    (model / 'acestep' / '__init__.py').write_text('')
+    (model / 'acestep' / 'api_server.py').write_text('app = object()\n')
+    (model / 'uvicorn').mkdir()
+    (model / 'uvicorn' / '__init__.py').write_text('')
+    (model / 'transformers').mkdir()
+    (model / 'transformers' / '__init__.py').write_text('')
+    broken = model / 'transformers' / 'modeling_utils.py'
+    broken.write_text("raise ImportError(\"cannot import name 'ScalingType' from 'torch.nn.functional'\")\n")
+    monkeypatch.setattr(mod, 'base_ok', lambda v: True)
+    monkeypatch.setattr(mod, 'python_in', lambda v: Path(sys.executable))
+    assert mod.imports_ok(tmp_path / '.venv', model) is False
+    broken.write_text('')
+    assert mod.imports_ok(tmp_path / '.venv', model) is True
+
+
+def test_a_venv_an_older_setup_built_is_repaired_in_place(tmp_path, monkeypatch):
+    """The owner's venv, marked ready by the 12-05 setup: not ready now, still this step's own (not
+    moved aside, not rebuilt: its ~6 GB stay), and pip runs in it again under the pins."""
+    mod = _setup_module()
+    model = _checkout(tmp_path / 'model', REQUIREMENTS, PYPROJECT)
+    venv = model / '.venv'
+    _venv(venv, mod.creator_home())
+    (venv / mod.MARKER).write_text('built by HARTOS acestep setup 2026-12-05 09:46:02\n', encoding='utf-8')
+    assert not mod.venv_ready(venv)
+    mod.set_aside_unmanaged(venv)
+    assert [p.name for p in model.iterdir() if p.name.startswith('.venv')] == ['.venv']
+    ran = _build(mod, monkeypatch, venv, model)
+    assert not [c for c in ran if '--clear' in c]
+    assert [c for c in ran if '-r' in c and '-c' in c]
+    assert mod.venv_ready(venv)
