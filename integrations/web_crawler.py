@@ -832,6 +832,17 @@ def _bounded_text(resp) -> tuple:
     return text, len(body), cut
 
 
+#: Markup that makes a browser show more than a page's own text: a script
+#: (or the noscript text shown in its place), a frame, an embedded object,
+#: or a meta refresh that moves on to another page.  A short page with none
+#: of these is all a browser shows of it: live 2026-12-14 (build #49) the
+#: whole of wttr.in's one-line weather page was refused as "too little".
+_SHOWS_MORE_IN_A_BROWSER = re.compile(
+    r'<(?:script|noscript|iframe|frame|object|embed)\b'
+    r'|<meta\b[^>]*\bhttp-equiv\s*=\s*["\']?\s*refresh\b',
+    re.IGNORECASE)
+
+
 def _fallback_fetch(url: str, timeout: int, log: _ProgressLog) -> dict:
     """Fallback: requests + BeautifulSoup. No browser needed.
 
@@ -864,10 +875,13 @@ def _fallback_fetch(url: str, timeout: int, log: _ProgressLog) -> dict:
 
         cleaned = _page_text(html, getattr(resp, 'url', None) or url)
         # Too little content is judged on the words alone: a page whose HTML
-        # holds only a logo still needs JavaScript to be read.
+        # holds only a logo still needs JavaScript to be read.  Short words
+        # are refused only when the page shows more in a browser
+        # (_SHOWS_MORE_IN_A_BROWSER); otherwise they are the whole page.
         words_only = re.sub(r' ?' + _PICTURE_LINK, '', cleaned).strip()
 
-        if not words_only or len(words_only) < 50:
+        if not words_only or (len(words_only) < 50
+                              and _SHOWS_MORE_IN_A_BROWSER.search(html)):
             log.step("Too little content after cleanup")
             return {'success': False, 'url': url, 'error': 'Too little content extracted'}
 
@@ -1273,9 +1287,9 @@ def _refuse_unread(pages, tool) -> None:
 
     A refusal, not an answer (decisions D2: a call that could not be done
     raises ToolRefused, answered once by the executor's catch).  Returned as
-    text, "FAILED: <url>" read as a call that worked
-    (core.constants.tool_reply_failed reads only an "Error:" reply as
-    failed), so the completion gate took it as the step's work: live on
+    text, "FAILED: <url>" read as a call that worked (it is none of the
+    failure forms core.constants.tool_reply_failed reads), so the
+    completion gate took it as the step's work: live on
     build #49, 14 Dec 2026 09:13 IST (request 1797219769), a step naming
     crawl4ai closed on two failed reads of wttr.in and the agent sent
     weather it made up, twice.  A failed crawl4ai setup is said here

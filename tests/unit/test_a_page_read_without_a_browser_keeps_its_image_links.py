@@ -22,7 +22,9 @@ THE RULE
     * a picture with no web link, or inside the nav/header/footer that are
       already dropped, is left out;
     * "too little content" is still judged on the words alone, so a page
-      whose HTML is only a logo still fails as before;
+      whose HTML is only a logo and a script still fails as before; a
+      short page with nothing more for a browser to run or load is read
+      (#423b, section below);
     * every distinct link is kept once, as crawl4ai keeps them.
 
   What the agent's text budget leaves out is decided where the budget is
@@ -45,6 +47,7 @@ Nothing here reaches the network: requests.get is replaced by a fake page.
 import pytest
 import requests
 
+from core.tool_refusal import ToolRefused
 from integrations import web_crawler as wc
 
 PAGE = 'https://www.example.org/post/outcomes'
@@ -186,9 +189,12 @@ def test_a_picture_with_no_web_link_is_left_out(monkeypatch):
 
 
 def test_a_page_that_is_only_a_logo_is_still_too_little_content(monkeypatch):
+    """A loading page: its logo's link does not count as words.  It carries
+    the script that fills it in, as every such page does; with no script
+    a short page is all a browser shows too, and is read (#423b)."""
     _serve(monkeypatch, '<html><body>'
            '<img src="/static/media/brand/company-logo-large-retina.png" alt="Company logo">'
-           '<p>Loading</p></body></html>')
+           '<p>Loading</p><script src="/static/js/app.js"></script></body></html>')
     result = _read()
     assert result == {'success': False, 'url': PAGE,
                       'error': 'Too little content extracted'}, result
@@ -213,6 +219,91 @@ def test_the_word_count_counts_what_the_reader_gets(monkeypatch):
     _serve(monkeypatch, ARTICLE_WITH_A_CHART)
     result = _read()
     assert result['word_count'] == len(result['markdown'].split()), result
+
+
+# -- a short page a browser shows no more of is read (#423b, 14 Dec 2026) ---
+# The read refused every page under 50 characters of words as "Too little
+# content extracted", taking any short page for one that needs JavaScript.
+# wttr.in's one-line weather (format=3) is the whole answer in a few words,
+# with no script; refused, and since #423 (330e79317) a refused read is a
+# ToolRefused, so the agent was told to try another link for the weather,
+# while crawl4ai reads the same page whole.  Short words are refused only
+# when the page's HTML shows a browser would show more than its text.
+
+WEATHER = 'https://wttr.in/Chennai?format=3'
+ONE_LINE_WEATHER = ('<html><head><title>wttr.in</title>'
+                    '<style>body{background:#000;color:#bbb}pre{font-size:14px}</style>'
+                    '</head><body><pre>Chennai: ⛅️  +29°C\n</pre></body></html>')
+
+
+def test_a_short_page_with_nothing_more_to_run_is_read_whole(monkeypatch):
+    _serve(monkeypatch, ONE_LINE_WEATHER)
+    result = _read(WEATHER)
+    assert result == {'success': True, 'url': WEATHER,
+                      'markdown': 'wttr.in Chennai: ⛅️ +29°C',
+                      'word_count': 4}, result
+
+
+@pytest.mark.parametrize('body', [
+    '<p>Transcript ready: &lt;script&gt; tags explained.</p>',
+    '<meta http-equiv="content-type" content="text/html; charset=utf-8"><p>Back at 6 pm.</p>',
+    '<meta name="refresh-note" content="none"><p>Back at 6 pm.</p>',
+], ids=['words-naming-a-script', 'a-meta-that-is-not-a-refresh', 'a-meta-named-like-one'])
+def test_words_or_tags_that_only_look_like_more_do_not_refuse_a_short_page(monkeypatch, body):
+    _serve(monkeypatch, f'<html><head></head><body>{body}</body></html>')
+    result = _read()
+    assert result['success'] is True, result
+
+
+@pytest.mark.parametrize('body', [
+    '<div id="root"></div><p>Loading</p><script src="/static/js/main.js"></script>',
+    '<SCRIPT>window.app = 1</SCRIPT><p>Loading</p>',
+    '<noscript>Turn on JavaScript.</noscript><div id="app"></div>',
+    '<p>Watch the talk</p><iframe src="https://player.example.org/embed/1"></iframe>',
+    '<p>Menu</p><frame src="/main.html">',
+    '<object data="/viewer.swf"></object><p>Viewer</p>',
+    '<embed src="/clip.mp4"><p>Clip</p>',
+    '<meta http-equiv="refresh" content="0; url=https://example.org/new"><p>Redirecting...</p>',
+    "<META HTTP-EQUIV='Refresh' CONTENT='5'><p>Moved</p>",
+    '<meta content="0" http-equiv=refresh><p>Moved</p>',
+], ids=['script-tag', 'inline-script-in-capitals', 'noscript', 'iframe', 'frame',
+        'object', 'embed', 'meta-refresh', 'meta-refresh-in-capitals',
+        'meta-refresh-attribute-last'])
+def test_a_short_page_a_browser_would_show_more_of_is_still_too_little(monkeypatch, body):
+    _serve(monkeypatch, f'<html><head></head><body>{body}</body></html>')
+    result = _read()
+    assert result == {'success': False, 'url': PAGE,
+                      'error': 'Too little content extracted'}, result
+
+
+def test_a_page_with_no_words_at_all_is_still_too_little(monkeypatch):
+    _serve(monkeypatch, '<html><body><img src="/media/logo.png" alt="Logo"></body></html>')
+    result = _read()
+    assert result == {'success': False, 'url': PAGE,
+                      'error': 'Too little content extracted'}, result
+
+
+def _without_a_browser(monkeypatch, html):
+    """The whole tool path (crawl_url_for_agent -> crawl_url -> the read
+    without a browser) with crawl4ai absent and its setup offer faked."""
+    _serve(monkeypatch, html)
+    monkeypatch.setattr(wc, '_crawler_available', False)
+    monkeypatch.setattr(wc, '_offer_setup', lambda log: None)
+
+
+def test_the_crawl_tool_gives_the_model_a_short_page_it_read(monkeypatch):
+    _without_a_browser(monkeypatch, ONE_LINE_WEATHER)
+    out = wc.crawl_url_for_agent(WEATHER)
+    assert f"URL: {WEATHER}" in out, out
+    assert 'Chennai: ⛅️ +29°C' in out, out
+
+
+def test_the_crawl_tool_still_refuses_a_short_page_that_needs_its_script(monkeypatch):
+    _without_a_browser(monkeypatch, '<html><body><div id="root"></div>'
+                       '<script src="/static/js/main.js"></script></body></html>')
+    with pytest.raises(ToolRefused) as refused:
+        wc.crawl_url_for_agent(PAGE)
+    assert f"{PAGE}\nFailed: " in str(refused.value), str(refused.value)
 
 
 # The links share the agent's text budget with the page's words (rv_b9,
