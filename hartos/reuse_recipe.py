@@ -4536,7 +4536,8 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         # went straight to verify1 and never ran: live 14 Dec 01:48 on build
         # #48, agent 358's daily job proposed fetch_news_feeds three times,
         # each judged with "(none recorded)", and nothing reached the person.
-        # First, as in the main group, so a call with no text is routed too.
+        # First, as in the main group: a call is routed whatever text comes
+        # with it (a verdict JSON, @statusverifier or message2userfinal).
         _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
         if _ag is not None:
             current_app.logger.info(
