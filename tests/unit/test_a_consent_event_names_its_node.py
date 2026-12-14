@@ -302,6 +302,21 @@ def test_a_central_asks_push_carries_its_url(node):
     assert push['data']['node_tier'] == 'central'
 
 
+def test_the_phones_push_says_when_its_plain_no_is_for_this_request(node):
+    """#211: the phone's card offers "Never ask again for this agent" where
+    HARTOS says the card's plain No is for this request only, as the desktop
+    card does (rv_cam2 N1: the card carries the answer, no client keeps the
+    rule).  With the app closed the card is drawn from the push alone, so the
+    push carries the field; a push's data values are strings."""
+    from integrations.social.consent_service import consent_prompt_push
+    per_request = consent_prompt_push({'user_id': OWNER, 'consent_type': 'camera_capture',
+                                       'agent_id': '42', 'no_is_for_this_request': True}, 'r1')
+    assert per_request['data']['no_is_for_this_request'] == 'true'
+    standing = consent_prompt_push({'user_id': OWNER, 'consent_type': 'computer_control',
+                                    'agent_id': '42'}, 'r2')
+    assert 'no_is_for_this_request' not in standing['data']
+
+
 def test_the_name_passes_the_egress_scrub(node):
     from security import edge_privacy
     seen = []
@@ -359,9 +374,12 @@ def test_the_asks_push_names_its_node_on_the_direct_leg(legs):
     [(title, body, data)] = legs.fcm
     row = _row(legs)
     assert title and body
+    # The asking agent (filed by agent 42) rides the push too: the phone's tap
+    # opens that agent's chat (test_a_tapped_notification_opens_its_agent).
     assert data == dict(NODE_KEYS, type='consent_prompt', request_id=row,
                         user_id=OWNER, topic_reply='com.hertzai.pupit.' + OWNER,
-                        consent_type='credential', title=title, body=body)
+                        consent_type='credential', title=title, body=body,
+                        agent_id='42', prompt_id='42')
 
 
 def test_the_asks_push_names_its_node_on_the_leg_through_central(legs):
@@ -432,7 +450,8 @@ def test_a_credential_push_says_who_where_and_which_credential(legs):
     who = title[:-len(' needs your OK')]
     assert title == who + ' needs your OK' and who
     assert body.startswith(who + SAYS_ON + 'Password for '), body
-    assert body == scrub_text(who + SAYS_ON + note['reason'])[:240]
+    from core.fcm_sync import fit_push_body
+    assert body == fit_push_body(scrub_text(who + SAYS_ON + note['reason']))
     assert 'sales@example.com' not in json.dumps([title, body, data])
     assert data['body'] == body
     assert 'scope' not in data and 'reason' not in data

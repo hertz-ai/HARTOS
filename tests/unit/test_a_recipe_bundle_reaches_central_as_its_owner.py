@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 from core import recipe_sync  # noqa: E402
 from integrations.social import kong_identity, node_topology  # noqa: E402
 from integrations.social.models import Base, User, db_session, get_engine  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 PID = '1793372451267'
 OWNER, OTHER = 'owner@example.com', 'other@example.com'
@@ -472,7 +473,7 @@ def _call(hie, method, path, token=None, body=None):
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
     proves = {OWNER_TOKEN: OWNER, OTHER_TOKEN: OTHER}
-    with patch.dict(sys.modules, secrets), \
+    with swap_modules(secrets), \
             patch.object(kong_identity, 'email_for_token',
                          side_effect=lambda t: proves.get(t)):
         client = hie.app.test_client()

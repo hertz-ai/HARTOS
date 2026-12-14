@@ -26,7 +26,7 @@ import pytest
 
 import core.llm_outbound_logger as lol
 from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS
-from core.token_utils import count_tokens_for_text
+from core.token_utils import count_tokens_for_messages, count_tokens_for_text
 
 _MAX_TOKENS = 64
 _POINTER = re.compile(r'\[elided:([0-9a-f]{12}) (\d+) chars of ([a-z ]+)\]')
@@ -469,3 +469,126 @@ def test_an_unreadable_key_fingerprint_is_warned_once_and_items_still_written(
               if r.name == lol.logger.name and r.levelname == 'WARNING']
     assert len(warned) == 1, [r.getMessage() for r in warned]
     assert 'security.crypto' in warned[0].getMessage() and warned[0].exc_info
+
+
+def _tool_pair(i, text):
+    """A tool call and the result answering it: one unit the trim drops."""
+    return [{'role': 'assistant', 'content': None,
+             'tool_calls': [{'id': 'c%d' % i, 'type': 'function',
+                             'function': {'name': 'crawl',
+                                          'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c%d' % i, 'content': text}]
+
+
+def _cost(msgs):
+    """The trim's own count of these messages (the real counter)."""
+    return sum(count_tokens_for_messages([m], 'llama') for m in msgs)
+
+
+def test_a_note_that_grows_in_the_rerun_is_still_paid_for(
+        store, monkeypatch, caplog):
+    """The re-run reserves the size of the first run's note.  When it then
+    drops one more tool result, its own note names one more pointer and is
+    bigger than what was reserved.  Live 10 Dec 2026 13:13:57 IST (request
+    msg_1796888519244_gih3yd): 174 tokens reserved, the note that went in
+    cost 191, the body ended one token over its budget and the trim logged
+    that it could not reach it.
+
+    The body here is sized with the trim's own counter so that exactly this
+    happens: one big old tool pair, small pairs after it, and a budget that
+    the first run meets by dropping the big pair alone but the re-run meets
+    only by dropping the next small pair too."""
+    big =_tool_pair(0, 'OLD ' + 'old ' * 600)
+    small = [_tool_pair(i, ('P%d ' % i) + 'row ' * 40) for i in range(1, 5)]
+    msgs = ([{'role': 'system', 'content': 'You are the reuse assistant.'}]
+            + big + [m for p in small for m in p]
+            + [{'role': 'user', 'name': 'User',
+                'content': 'Summarise the pages. ' + 'word ' * 900}]
+            + _tool_pair(9, 'the new page')
+            + [{'role': 'assistant', 'content': 'done'}])
+    big_text = big[1]['content']
+    first_note = _cost([lol.ContextFit._pointer_note([lol.elided_pointer(
+        lol._elided_id(big_text), len(big_text), 'a tool result')])])
+    # The first small pair is smaller than the first run's note, so the first
+    # run fits without dropping it and the re-run has to drop it.
+    assert _cost(small[0]) <= first_note, (_cost(small[0]), first_note)
+    budget = _cost(msgs) - _cost(big) - _cost(small[0]) + first_note
+
+    real_note = lol.ContextFit._pointer_note
+    listed_counts = []
+
+    def watched_note(listed):
+        listed_counts.append(len(listed))
+        return real_note(listed)
+
+    monkeypatch.setattr(lol.ContextFit, '_pointer_note',
+                        staticmethod(watched_note))
+    # No server is asked for its margin, so the budget is the one sized here.
+    monkeypatch.setattr(lol, '_server_prompt_tokens', lambda body: None)
+    with caplog.at_level('ERROR', logger=lol.logger.name):
+        out, est_after, got = _trim(msgs, budget, monkeypatch)
+    # The case: a later run listed one more dropped result than the first.
+    assert 1 in listed_counts and 2 in listed_counts, listed_counts
+    assert got == budget
+    assert est_after <= budget, (est_after, budget, listed_counts)
+    assert est_after == _cost(out)
+    errors = [r.getMessage() for r in caplog.records
+              if r.name == lol.logger.name and r.levelname == 'ERROR']
+    assert not errors, errors
+    assert _POINTER.findall(_note(out)['content'])
+    # The person's own words are whole.
+    assert msgs[-4] in out
+
+
+def test_the_rerun_that_drops_the_last_old_result_leaves_the_persons_turn_whole(
+        store, monkeypatch, caplog):
+    """The same growth, with nothing left to drop after it.  The re-run drops
+    the last old tool result, so its note would name one more pointer than
+    was reserved.  Paying for that pointer with another run cut the person's
+    own turn, the only large message left (review rv_five F1, on this shape:
+    911 tokens sent as 810 to pay for 19 of a pointer).  A person's own words
+    are never cut: the note names only the pointers its reserve pays for."""
+    big = _tool_pair(0, 'OLD ' + 'old ' * 600)
+    small = _tool_pair(1, 'P1 ' + 'row ' * 40)
+    person = {'role': 'user', 'name': 'User',
+              'content': 'Summarise the pages. ' + 'word ' * 900}
+    said = person['content']
+    msgs = ([{'role': 'system', 'content': 'You are the reuse assistant.'}]
+            + big + small + [person] + _tool_pair(9, 'the new page')
+            + [{'role': 'assistant', 'content': 'done'}])
+    big_text = big[1]['content']
+    first_note = _cost([lol.ContextFit._pointer_note([lol.elided_pointer(
+        lol._elided_id(big_text), len(big_text), 'a tool result')])])
+    # The small pair is smaller than the first run's note, so the first run
+    # fits without dropping it and the re-run has to drop it: the last one.
+    assert _cost(small) <= first_note, (_cost(small), first_note)
+    budget = _cost(msgs) - _cost(big) - _cost(small) + first_note
+
+    real_trim = lol.ContextFit.trim_to_budget
+    reserves = []
+
+    def counted_trim(body, _reserve=0, **kw):
+        reserves.append(_reserve)
+        return real_trim(body, _reserve=_reserve, **kw)
+
+    monkeypatch.setattr(lol.ContextFit, 'trim_to_budget',
+                        staticmethod(counted_trim))
+    # No server is asked for its margin, so the budget is the one sized here.
+    monkeypatch.setattr(lol, '_server_prompt_tokens', lambda body: None)
+    with caplog.at_level('ERROR', logger=lol.logger.name):
+        out, est_after, got = _trim(msgs, budget, monkeypatch)
+    # The case: the re-run dropped both old results, none is left to drop.
+    assert not [m for m in out if m in big + small], out
+    assert len(reserves) >= 2, reserves
+    # The person's own words, byte for byte.
+    sent = [m for m in out if m.get('name') == 'User']
+    assert len(sent) == 1 and sent[0]['content'] == said, (
+        reserves, len(said), [len(m['content']) for m in sent])
+    assert got == budget
+    assert est_after <= budget, (est_after, budget, reserves)
+    assert est_after == _cost(out)
+    errors = [r.getMessage() for r in caplog.records
+              if r.name == lol.logger.name and r.levelname == 'ERROR']
+    assert not errors, errors
+    # The note that explains the pointers still stands.
+    assert 'get_data_by_key' in _note(out)['content']

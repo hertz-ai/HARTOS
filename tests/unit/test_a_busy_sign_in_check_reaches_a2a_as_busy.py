@@ -11,7 +11,6 @@ the response.
 """
 import logging
 import os
-import sys
 import types
 import uuid
 from unittest.mock import patch
@@ -24,6 +23,7 @@ from integrations.google_a2a.google_a2a_integration import A2AProtocolServer
 from integrations.social import kong_identity, node_topology
 from integrations.social.models import Base, get_engine
 from security.middleware import _apply_api_auth
+from tests.unit.module_swap import swap_modules
 
 AGENT = 'busygate_shared_0'
 
@@ -58,7 +58,7 @@ def central(monkeypatch):
     srv.setup_routes()
     secrets = {'security.secrets_manager': types.SimpleNamespace(
         get_secret=lambda name: os.environ.get(name, ''))}
-    with patch.dict(sys.modules, secrets):
+    with swap_modules(secrets):
         yield types.SimpleNamespace(client=app.test_client(), ran=ran)
 
 
@@ -96,7 +96,7 @@ def test_the_gates_busy_answer_is_a_response_and_a_status(monkeypatch):
     check = _apply_api_auth(app, register=False)
     secrets = {'security.secrets_manager': types.SimpleNamespace(
         get_secret=lambda name: os.environ.get(name, ''))}
-    with (patch.dict(sys.modules, secrets),
+    with (swap_modules(secrets),
           patch.object(kong_identity, 'email_for_token',
                        side_effect=kong_identity.KongBusy(20)),
           app.test_request_context(
