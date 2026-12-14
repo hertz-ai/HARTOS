@@ -324,9 +324,19 @@ def test_a_gpu_server_that_does_not_start_is_started_once_on_the_cpu(server, mon
     assert [_backend_of(p) for p in server.started] == ['cuda', 'cpu', 'cpu']
 
 
-def test_a_gpu_start_and_its_cpu_retry_fit_the_workers_start_window():
-    assert kokoro_tool._AUDIO_CPP_GPU_START_S + kokoro_tool._AUDIO_CPP_START_S \
-        < kokoro_tool._tool.startup_timeout
+def test_the_device_listing_a_gpu_start_and_its_cpu_retry_fit_the_workers_start_window(monkeypatch):
+    """rv_67f6 F8: the listing runs inside the start, before the GPU try and
+    the CPU retry; at 30 s the three came to 115 s against the worker's 100."""
+    import subprocess
+    asked = {}
+
+    def run(argv, **kw):
+        asked['timeout'] = kw.get('timeout')
+        raise subprocess.TimeoutExpired(argv, kw.get('timeout'))
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert kokoro_tool._discrete_device('server.exe', 'vulkan') is None
+    assert asked['timeout'] + kokoro_tool._AUDIO_CPP_GPU_START_S \
+        + kokoro_tool._AUDIO_CPP_START_S < kokoro_tool._tool.startup_timeout
 
 
 def _devices(server, devices):
@@ -359,12 +369,27 @@ def test_a_vulkan_build_with_only_an_integrated_gpu_runs_on_the_cpu(server, monk
     assert model['device'] == 'cpu'
 
 
-# ── Placed by the ladder before the worker starts (as Whisper is) ───
+@pytest.mark.parametrize('devices', [['Vulkan1'],
+                                     [dict(_DGPU, memory='8 GB')]],
+                         ids=['names-only', 'memory-as-text'])
+def test_a_device_list_in_another_shape_is_no_discrete_gpu_never_a_failed_start(
+        server, monkeypatch, devices):
+    """rv_67f6 F8: an entry read outside the listing's own guard stopped the
+    start."""
+    monkeypatch.setenv('AUDIOCPP_BACKEND', 'vulkan')
+    _devices(server, devices)
+    model = kokoro_tool._load()
+    assert _backend_of(server.started[-1]) == 'cpu'
+    assert model['device'] == 'cpu'
+
+
+# ── Placed by the VRAM book's own fit test before the worker starts ───
 
 @pytest.fixture
 def placing(monkeypatch):
     """The parent side: the worker not running, its synthesize recording the
-    run_mode it would start with, and the ladder's answer the test's."""
+    run_mode it would start with, and the real VRAM book on a card whose
+    reading is the test's (only detect_gpu stubbed, as rv_67f6's probe)."""
     import importlib
     vm = importlib.import_module('integrations.service_tools.vram_manager')   # the module, not the package's instance
     seen = []
@@ -374,27 +399,46 @@ def placing(monkeypatch):
     monkeypatch.setattr(kokoro_tool._tool, 'synthesize',
                         lambda **kw: seen.append(kokoro_tool._tool.run_mode) or '{}')
 
-    def ladder(answer):
-        def suggest(key, need=None, **kw):
-            asked.append((key, need))
-            return answer
-        monkeypatch.setattr(vm.vram_manager, 'suggest_offload_mode', suggest)
+    def card(free_gb, cuda=True):
+        monkeypatch.setattr(vm.vram_manager, 'detect_gpu', lambda: {
+            'name': 'a test card', 'total_gb': 8.0, 'free_gb': free_gb,
+            'cuda_available': cuda})
+        monkeypatch.setattr(vm.vram_manager, 'llm_reserve_gb', lambda: 0.0)
+        monkeypatch.setattr(vm.vram_manager, '_allocations', {})
+        real = vm.vram_manager.can_fit
+
+        def can_fit(key):
+            asked.append(key)
+            return real(key)
+        monkeypatch.setattr(vm.vram_manager, 'can_fit', can_fit)
 
     def env(**names):
         monkeypatch.setattr(kokoro_tool._tool, 'env', dict(names))
 
-    return type('Placing', (), {'seen': seen, 'asked': asked, 'ladder': staticmethod(ladder),
-                                'env': staticmethod(env)})
+    return type('Placing', (), {'seen': seen, 'asked': asked, 'card': staticmethod(card),
+                                'env': staticmethod(env), 'vm': vm})
 
 
-@pytest.mark.parametrize('answer, place', [('gpu', 'gpu'), ('cpu_offload', 'cpu'),
-                                           ('cpu_only', 'cpu')])
-def test_a_gpu_build_is_placed_by_the_ladder_before_its_worker_starts(placing, answer, place):
+@pytest.mark.parametrize('free_gb, place', [(0.3, 'cpu'), (0.76, 'cpu'), (0.99, 'cpu'),
+                                            (1.2, 'gpu')])
+def test_a_gpu_build_starts_on_the_gpu_only_when_the_card_has_its_room(placing, free_gb, place):
+    """rv_67f6 F1: the ladder read this row's 0.2 GB model_size, so 0.3-0.99 GB
+    free placed it on the GPU while its 1.0 GB booking was refused and the CUDA
+    server started anyway.  0.76 GB is what the owner's desktop read on 14 Dec."""
     placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
-    placing.ladder(answer)
+    placing.card(free_gb)
     kokoro_tool.kokoro_synthesize('Hello.')
     assert placing.seen == [place]
-    assert placing.asked == [('tts_kokoro', 'live')]   # a person is listening
+    assert placing.asked == ['tts_kokoro']
+    # The place and the booking cannot disagree.
+    assert (place == 'gpu') == placing.vm.vram_manager.allocate('tts_kokoro')
+
+
+def test_a_gpu_build_on_a_machine_without_cuda_or_metal_starts_on_the_cpu(placing):
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='vulkan')
+    placing.card(4.0, cuda=False)
+    kokoro_tool.kokoro_synthesize('Hello.')
+    assert placing.seen == ['cpu']
 
 
 @pytest.mark.parametrize('names', [{'AUDIOCPP_SERVER': 'server.exe', 'AUDIOCPP_BACKEND': 'cpu'},
@@ -404,16 +448,34 @@ def test_the_cpu_build_starts_off_the_gpu_without_asking(placing, names):
     """rv_daf4 S6: the CPU build's worker started as a GPU worker, booking
     GPU room it never uses and stopping idle GPU workers on a full card."""
     placing.env(**names)
-    placing.ladder('gpu')
+    placing.card(4.0)
     kokoro_tool.kokoro_synthesize('Hello.')
     assert placing.seen == ['cpu'] and placing.asked == []
 
 
 def test_the_python_pipeline_is_placed_as_before(placing):
     placing.env()
-    placing.ladder('cpu_only')
+    placing.card(0.5)
     kokoro_tool.kokoro_synthesize('Hello.')
     assert placing.seen == [None] and placing.asked == []
+
+
+@pytest.mark.parametrize('said, mode, given_back', [('cpu', 'cpu', 1), ('cuda', 'gpu', 0)])
+def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkeypatch,
+                                                                  said, mode, given_back):
+    """rv_67f6 F6: a GPU start that fell back to the CPU kept run_mode 'gpu'
+    and its 1 GB booking, an eviction candidate holding nothing.  As
+    phonetic_tool's load: the booking goes back and a restart books none."""
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
+    placing.card(2.0)
+    gave = []
+    monkeypatch.setattr(kokoro_tool._tool, 'synthesize',
+                        lambda **kw: json.dumps({'device': said, 'path': 'x.wav'}))
+    monkeypatch.setattr(kokoro_tool._tool, '_release_vram', lambda: gave.append(1))
+    out = json.loads(kokoro_tool.kokoro_synthesize('Hello.'))
+    assert out['device'] == said
+    assert kokoro_tool._tool.run_mode == mode
+    assert len(gave) == given_back
 
 
 def test_kokoros_gpu_budget_is_what_its_gpu_server_measured():

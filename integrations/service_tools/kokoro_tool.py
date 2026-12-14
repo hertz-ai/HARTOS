@@ -265,18 +265,23 @@ def _discrete_device(exe: str, backend: str) -> Optional[str]:
     import subprocess
 
     from core.subprocess_safe import no_window_kwargs
+    # 10 s: the listing runs inside the start, before the GPU try (45 s) and
+    # the CPU retry (40 s), all under the ToolWorker's 100 s startup_timeout
+    # (rv_67f6 F8: 30 s left the three over it).  A reply in any other shape
+    # is no discrete device, never a failed start.
     try:
         out = subprocess.run([exe, '--backend', backend, '--list-devices', '--json'],
-                             capture_output=True, text=True, timeout=30,
+                             capture_output=True, text=True, timeout=10,
                              cwd=os.path.dirname(exe), **no_window_kwargs()).stdout
         devices = json.loads(out[out.find('{'):]).get('devices') or []
+        gpus = [d for d in devices
+                if isinstance(d, dict) and d.get('backend') == backend and d.get('type') == 'gpu']
+        if not gpus:
+            return None
+        return max(gpus, key=lambda d: (d.get('memory') or {}).get('total_bytes') or 0).get('name')
     except Exception as e:
         logger.warning("kokoro: audio.cpp's %s devices could not be listed: %s", backend, e)
         return None
-    gpus = [d for d in devices if d.get('backend') == backend and d.get('type') == 'gpu']
-    if not gpus:
-        return None
-    return max(gpus, key=lambda d: (d.get('memory') or {}).get('total_bytes') or 0).get('name')
 
 
 def _audio_cpp_backend(exe: str) -> tuple:
@@ -460,14 +465,15 @@ _tool = ToolWorker(
 
 def _kokoro_placement() -> Optional[str]:
     """Where the worker starts when Nunba installed a GPU build of audio.cpp:
-    the one placement ladder's answer for a voice a person is listening to
-    (vram_manager.suggest_offload_mode, need='live'; as whisper_tool's
-    _stt_placement): 'gpu' when the card's free VRAM covers Kokoro's budget,
-    else 'cpu', where the worker books no VRAM, stops no other worker and its
-    server runs on the CPU (gpu_worker's NO_GPU; _audio_cpp_backend).  The CPU
-    build is 'cpu' without asking: it books no GPU room it never uses and stops
-    no idle GPU worker for it (rv_daf4 S6: it acted as a GPU worker).  None
-    (placed as before) for the Python pipeline, or a ladder that cannot be
+    'gpu' when the card has Kokoro's room (vram_manager.can_fit, the test its
+    booking is refused by, ToolWorker._allocate_vram), else 'cpu', where the
+    worker books no VRAM, stops no other worker and its server runs on the CPU
+    (gpu_worker's NO_GPU; _audio_cpp_backend).  rv_67f6 F1: suggest_offload_mode
+    read 0.2 GB of model_size for this row, not on MODE_LADDER, so 0.3-0.99 GB
+    free placed it on the GPU while the booking was refused and the CUDA server
+    started anyway.  The CPU build is 'cpu' without asking: it books no GPU room
+    it never uses and stops no idle GPU worker for it (rv_daf4 S6).  None
+    (placed as before) for the Python pipeline, or a VRAM book that cannot be
     asked."""
     env = _tool.env or {}
     if not env.get('AUDIOCPP_SERVER'):
@@ -476,12 +482,12 @@ def _kokoro_placement() -> Optional[str]:
         return 'cpu'
     try:
         from .vram_manager import vram_manager
-        mode = vram_manager.suggest_offload_mode(_tool.vram_budget, need='live')
+        fits = vram_manager.can_fit(_tool.vram_budget)
     except Exception:
-        logger.warning("kokoro: the placement ladder could not be asked; the worker "
+        logger.warning("kokoro: the VRAM book could not be asked; the worker "
                        "is placed as before", exc_info=True)
         return None
-    return 'gpu' if mode == 'gpu' else 'cpu'
+    return 'gpu' if fits else 'cpu'
 
 
 def kokoro_synthesize(
@@ -520,13 +526,28 @@ def kokoro_synthesize(
             _tool.run_mode = place
             logger.info("kokoro: the worker starts on %s",
                         'the GPU' if place == 'gpu' else 'the CPU')
-    return _tool.synthesize(
+    out = _tool.synthesize(
         text=text,
         language=language,
         voice=voice,
         output_path=output_path,
         extra_request=extra or None,
     )
+    if _tool.run_mode == 'gpu':
+        # Placed on the GPU, speaking on the CPU: its GPU start failed and the
+        # server was retried on the CPU (_start_audio_cpp).  As phonetic_tool's
+        # load: the booking is given back and a restart books none (rv_67f6 F6:
+        # it held 1 GB and stayed a GPU eviction candidate holding nothing).
+        try:
+            said = json.loads(out).get('device')
+        except Exception:
+            said = None
+        if said == 'cpu':
+            logger.info("kokoro: its GPU start fell back to the CPU, so its GPU "
+                        "booking is given back")
+            _tool.run_mode = 'cpu'
+            _tool._release_vram()
+    return out
 
 
 def unload_kokoro():
