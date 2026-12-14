@@ -1895,8 +1895,8 @@ class SpeculativeDispatcher:
             from .budget_gate import release_goal_reservations
             release_goal_reservations(
                 goal_id, holder=expert_reservation_holder(speculation_id))
-        except ImportError:
-            pass  # no budget system, so nothing was reserved
+        except ImportError as e:
+            logger.debug("no budget system, so no spark was reserved: %s", e)
 
     def _run_collapsed_expert_path(self, speculation_id: str,
                                    original_prompt: str, fast_response: str,

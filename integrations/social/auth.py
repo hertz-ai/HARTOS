@@ -981,8 +981,8 @@ def _get_user_from_token(token: str):
                 g.token_scope = 'hevolve'
                 g.token_node_id = ''
                 g.token_tenant_id = None
-            except RuntimeError:
-                pass
+            except RuntimeError as e:
+                logger.debug("hevolve login scope not recorded: %s", e)
             return login_user, db
 
     # ── Kong gateway fallback (2026-06-20) ────────────────────────────
@@ -1435,6 +1435,52 @@ def holds_central_role(user) -> bool:
         return False
     return ((getattr(user, 'role', None) or 'flat') == 'central'
             or bool(getattr(user, 'is_admin', False)))
+
+
+#: Node tiers on which this node's own configuration is the operator's, not
+#: every registered user's.  Central only: it serves strangers over the
+#: public API host.  Regional is NOT listed: a regional node's own operator
+#: holds neither role 'central' nor is_admin (no code path grants either
+#: locally; the most such an account can carry is role 'regional' with
+#: is_moderator, what UserService.set_user_role writes), so
+#: holds_central_role refuses them, and listing regional here locked every
+#: regional operator out of their own channels (review of 91a211c9e); who
+#: operates a regional node is the owner's ruling, task #124.  Read as the
+#: HEVOLVE_NODE_TIER claim alone; the network gate asks
+#: node_topology.central_standing (claim plus key proof), which is where a
+#: change to how central is decided belongs, not a new reader here.
+_OPERATOR_ONLY_TIERS = ('central',)
+
+
+def may_configure_node(user) -> bool:
+    """True when ``user`` may change this node's own configuration: the
+    Admin page's device-config tier (channels, settings, identity,
+    workflows, Agent Sync).  On central only the operator
+    (holds_central_role); on any other tier any signed-in account, the one
+    person using the device.  The ONE rule admin_bp's gate
+    (integrations/channels/admin/api.py) and require_node_config apply;
+    None never may."""
+    if user is None:
+        return False
+    tier = os.environ.get('HEVOLVE_NODE_TIER', 'flat').lower()
+    return tier not in _OPERATOR_ONLY_TIERS or holds_central_role(user)
+
+
+def require_node_config(f):
+    """Decorator: a signed-in account that may_configure_node.  For social
+    routes the desktop's Admin page offers at its device-config tier, so
+    they apply the same rule as admin_bp's gate.  The sign-in step is
+    require_auth's, not admin_bp's own token parse, so a few setups differ
+    (Kong-stripped bearer on central, cloud mode with no tid, a stored LAN
+    api_token on a desktop; review rv_4213 F2)."""
+    @wraps(f)
+    @require_auth
+    def decorated(*args, **kwargs):
+        if not may_configure_node(g.user):
+            return jsonify({'success': False,
+                            'error': 'Operator access required on this node'}), 403
+        return f(*args, **kwargs)
+    return decorated
 
 
 def require_central(f):

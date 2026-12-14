@@ -392,7 +392,7 @@ def _a_turn_that_sends(rr, monkeypatch, agent_id, send, reply):
     sends = (send,) if isinstance(send, str) else tuple(send)
     from core.peer_link import crossbar_publish as cp
     from hartos.threadlocal import thread_local_data
-    for name in ('_turn_sends', '_turn_spoken', '_turn_cut'):
+    for name in ('_turn_sends', '_turn_spoken'):
         monkeypatch.setattr(cp, name, {}, raising=True)
     speak = MagicMock(name='_tts_synthesize_and_publish')
     monkeypatch.setattr(sys.modules['hart_intelligence'],

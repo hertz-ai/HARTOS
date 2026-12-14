@@ -327,12 +327,21 @@ def test_sync_records_the_central_id_it_got_back(monkeypatch, push_cache, tmp_pa
     assert recipe_sync.recorded_central_ids() == {DESKTOP_ID: str(CENTRAL_COPY)}
 
 
-def test_the_boot_resend_sends_a_settled_desktop_agent_once_to_record_its_copy(
+def _settled_before_ids_were_kept(*prompt_ids):
+    """Each agent's last push was stored and settled, but kept no central id (pushes before
+    #346 kept none)."""
+    recipe_sync._store_push_cache({
+        pid: {'checksum': 'x', 'source_checksum': f'files-of-{pid}', 'settled': True}
+        for pid in prompt_ids})
+
+
+def test_the_boot_resend_sends_a_settled_agent_once_to_record_its_copy(
         monkeypatch, push_cache):
     """Agents settled before the record was kept (this desktop: 10 desktop ids, the speech agent
     among them) are sent once more by the boot resend (resend_unsettled_agents), which records
-    their central id; then they are settled as before.  An agent central numbers itself is not
-    sent again."""
+    their central id; then they are settled as before.  An agent central numbers itself is sent
+    once too: settled means stored, listed and its central id kept
+    (recipe_sync.settled_since_last_push), one rule for every caller."""
     from core import flow_recipe_optimizer, prompt_files
     from integrations.social import sync_engine
     finished = {**AGENT, 'flows': [{'flow_name': 'one'}]}
@@ -343,12 +352,35 @@ def test_the_boot_resend_sends_a_settled_desktop_agent_once_to_record_its_copy(
     sent = []
     monkeypatch.setattr(sync_engine, 'sync_agent_to_parent',
                         lambda d, pid, rec, force=False: sent.append((pid, force)) or True)
-    recipe_sync._store_push_cache({
-        DESKTOP_ID: {'checksum': 'x', 'source_checksum': f'files-of-{DESKTOP_ID}', 'settled': True},
-        '82': {'checksum': 'x', 'source_checksum': 'files-of-82', 'settled': True}})
+    _settled_before_ids_were_kept(DESKTOP_ID, '82')
     sync_engine.resend_unsettled_agents('unused', 'u1')
-    assert sent == [(DESKTOP_ID, True)]
+    assert sent == [(DESKTOP_ID, True), ('82', True)]
     _recorded(DESKTOP_ID, CENTRAL_COPY)
+    _recorded('82', 82)
     sent.clear()
     sync_engine.resend_unsettled_agents('unused', 'u1')
     assert sent == []
+
+
+def test_an_agent_settled_before_its_id_was_kept_is_not_settled(push_cache):
+    """Settled is: the files are the bundle last stored, that push settled on the parent, and it
+    kept the id the parent knows the agent by.  Without the id the agent is sent again."""
+    _settled_before_ids_were_kept(DESKTOP_ID)
+    assert recipe_sync.settled_since_last_push('unused', DESKTOP_ID) is False
+    _recorded(DESKTOP_ID, CENTRAL_COPY)
+    assert recipe_sync.settled_since_last_push('unused', DESKTOP_ID) is True
+
+
+def test_a_finish_sends_an_agent_settled_before_its_id_was_kept(monkeypatch, push_cache, tmp_path):
+    """CREATE's finish (sync_agent_to_parent, force=False) and the boot resend ask the same
+    rule, so a finish sends such an agent too and its central id is kept."""
+    from integrations.social import sync_engine
+    monkeypatch.setattr('integrations.agent_engine.marketing_tools.is_local_only', lambda t: False)
+    monkeypatch.setattr('core.prompt_files.agent_account', lambda rec: 'u1')
+    monkeypatch.setattr(sync_engine, 'recipe_sync_route', lambda creator: ('https://hub.test', 'login'))
+    monkeypatch.setattr(sync_engine, 'central_login_for', lambda creator, url: 'list-login')
+    monkeypatch.setattr(sync_engine, 'list_agent_on_central', lambda rec, who, login: CENTRAL_COPY)
+    monkeypatch.setattr(sync_engine, 'mark_agent_ready_on_central', lambda cid, login: True)
+    _settled_before_ids_were_kept(DESKTOP_ID)
+    assert sync_engine.sync_agent_to_parent(str(tmp_path), DESKTOP_ID, dict(AGENT))
+    assert recipe_sync.recorded_central_ids() == {DESKTOP_ID: str(CENTRAL_COPY)}

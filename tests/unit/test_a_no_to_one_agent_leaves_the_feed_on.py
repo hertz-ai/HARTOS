@@ -166,8 +166,10 @@ def test_the_agent_turned_off_is_the_one_the_tools_refuse():
 
 
 def test_an_agent_nobody_answered_for_is_not_refused_by_the_tools(monkeypatch):
-    """Only an explicit no refuses: no row, an open ask, no agent, no owner
-    all read as before the check existed."""
+    """Only the per-agent off refuses: no row, an open ask, no agent, no
+    owner all read as before the check existed, and so does a plain No on
+    the open ask, which is for that request only (owner 2026-12-08).
+    "Never ask again for this agent" on the same card turns it off."""
     assert cs.turned_off_for('camera_capture', A) is False
     with db_session(commit=True) as db:
         ConsentService.request_consent(db, OWNER, 'camera_capture', agent_id=A)
@@ -176,6 +178,10 @@ def test_an_agent_nobody_answered_for_is_not_refused_by_the_tools(monkeypatch):
     assert cs.turned_off_for('camera_capture', '0') is False
     with db_session(commit=True) as db:
         ConsentService.decline(db, OWNER, 'camera_capture', agent_id=A)
+    assert cs.turned_off_for('camera_capture', A) is False
+    with db_session(commit=True) as db:
+        ConsentService.decline(db, OWNER, 'camera_capture', agent_id=A,
+                               never_ask_again=True)
     assert cs.turned_off_for('camera_capture', A) is True
     monkeypatch.delenv('HEVOLVE_OWNER_USER_ID')
     assert cs.turned_off_for('camera_capture', A) is False
@@ -231,7 +237,9 @@ def test_an_allow_all_given_after_the_agents_no_covers_it_for_the_tools(monkeypa
     with db_session(commit=True) as db:
         ConsentService.request_consent(db, OWNER, 'camera_capture', agent_id=A)
     with db_session(commit=True) as db:
-        ConsentService.decline(db, OWNER, 'camera_capture', agent_id=A)
+        # The per-agent off (a plain No on the open ask is for one request).
+        ConsentService.decline(db, OWNER, 'camera_capture', agent_id=A,
+                               never_ask_again=True)
         row = db.query(UserConsent).filter_by(agent_id=A).one()
         row.revoked_at = row.revoked_at - timedelta(seconds=120)
     assert cs.turned_off_for('camera_capture', A) is True

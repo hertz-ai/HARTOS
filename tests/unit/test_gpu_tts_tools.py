@@ -328,35 +328,56 @@ class TestToolConsistency:
 
 
 # ═══════════════════════════════════════════════════════════════
-# Phonetic transcriber (design 1125 C2): its own worker, fp32 only
+# Phonetic transcriber (design 1125 C2): its own worker, fp16 on the GPU, fp32 on the CPU
 # ═══════════════════════════════════════════════════════════════
 
 class TestPhoneticTool:
-    """The phonetic model's worker with a fake model: WavLMForCTC and
-    Wav2Vec2Processor load in fp32 on the device the parent left visible, and
-    the 'phones' op turns a 16 kHz mono clip into IPA.  No weights are read."""
+    """The phonetic model's worker with a fake model (no weights are read):
+    Wav2Vec2FeatureExtractor and Wav2Vec2ForCTC load from the safetensors file
+    only, fp16 on the GPU the parent left visible and fp32 on the CPU, and the
+    'phones' op turns a 16 kHz mono clip into eSpeak IPA, one space between
+    sounds.  Owner 2026-12-08, "Swap to XLSR-53" (rv_design M4: these pins live
+    here, beside the worker's other fakes).
 
-    def _fake_transformers(self, monkeypatch, seen):
+    The vocabulary and the special tokens are the model's own files
+    (vocab.json, special_tokens_map.json, config.pad_token_id), written here in
+    the shape of the real ones."""
+
+    #: A few rows of the real vocab.json's shape: the four specials at ids 0-3,
+    #: phones, one of several code points ('ɑː') and one with a tone digit
+    #: ('ai5'; 85 of the real 392 carry one).
+    VOCAB = {'<s>': 1, '<pad>': 0, '</s>': 2, '<unk>': 3, 'n': 4, 'a': 5, 'ɑː': 6, 'm': 7,
+             'ai5': 8}
+    SPECIALS = {'bos_token': '<s>', 'eos_token': '</s>', 'unk_token': '<unk>', 'pad_token': '<pad>'}
+
+    def _model_files(self, tmp_path):
+        import json
+        (tmp_path / 'vocab.json').write_text(json.dumps(self.VOCAB), encoding='utf-8')
+        (tmp_path / 'special_tokens_map.json').write_text(json.dumps(self.SPECIALS), encoding='utf-8')
+        return tmp_path
+
+    def _fake_transformers(self, monkeypatch, seen, frames=(5, 7, 5)):
+        """``frames``: the token id each output frame's logits peak at."""
         import types
         import torch
+        width = len(self.VOCAB)
 
-        class _Processor:
+        class _Extractor:
             @classmethod
             def from_pretrained(cls, path):
-                seen.append(('processor', path))
+                seen.append(('extractor', str(path)))
                 return cls()
 
             def __call__(self, samples, sampling_rate, return_tensors):
                 seen.append(('clip', len(samples), sampling_rate, return_tensors))
                 return types.SimpleNamespace(input_values=torch.zeros(1, len(samples)))
 
-            def batch_decode(self, ids):
-                return [' a m a ']
-
         class _Model:
+            config = types.SimpleNamespace(pad_token_id=0)
+
             @classmethod
             def from_pretrained(cls, path, **kw):
-                seen.append(('model', path))
+                seen.append(('model', str(path), kw.get('use_safetensors')))
                 return cls()
 
             def to(self, *args, **kw):
@@ -368,28 +389,54 @@ class TestPhoneticTool:
 
             def __call__(self, input_values):
                 seen.append(('input', input_values.dtype))
-                return types.SimpleNamespace(logits=torch.zeros(1, 4, 55))
+                logits = torch.zeros(1, len(frames), width)
+                for i, token in enumerate(frames):
+                    logits[0, i, token] = 1.0
+                return types.SimpleNamespace(logits=logits)
+
+        def _never(*_a, **_k):
+            raise AssertionError('the phoneme tokenizer/processor needs phonemizer and '
+                                 'espeak-ng (GPL-3); decoding reads vocab.json instead')
 
         fake = types.ModuleType('transformers')
-        fake.Wav2Vec2Processor = _Processor
-        fake.WavLMForCTC = _Model
+        fake.Wav2Vec2FeatureExtractor = _Extractor
+        fake.Wav2Vec2ForCTC = _Model
+        fake.Wav2Vec2Processor = types.SimpleNamespace(from_pretrained=_never)
+        fake.Wav2Vec2PhonemeCTCTokenizer = types.SimpleNamespace(from_pretrained=_never)
+        fake.AutoProcessor = types.SimpleNamespace(from_pretrained=_never)
         monkeypatch.setitem(sys.modules, 'transformers', fake)
 
-    def test_load_is_fp16_on_the_gpu_and_fp32_on_the_cpu(self, monkeypatch):
+    def _state(self, tmp_path, monkeypatch, seen, frames=(5, 7, 5)):
+        import torch
+        from integrations.service_tools import phonetic_tool as pt
+        self._fake_transformers(monkeypatch, seen, frames)
+        monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+        monkeypatch.setattr(pt, 'model_dir', lambda: self._model_files(tmp_path))
+        return pt._load()
+
+    def _phones(self, state, seconds=1.0):
+        import base64
+        import numpy as np
+        from integrations.service_tools import phonetic_tool as pt
+        clip = (np.full(int(pt.SAMPLE_RATE * seconds), 0.25) * 32767).astype('<i2').tobytes()
+        return pt._synthesize(state, {'op': 'phones', 'pcm16': base64.b64encode(clip).decode('ascii')})
+
+    def test_load_is_fp16_on_the_gpu_and_fp32_on_the_cpu(self, monkeypatch, tmp_path):
         """The parent hides the GPU from a worker the orchestrator put on the
         CPU, so the worker never picks a device of its own; and its _load never
-        builds an orchestrator (lifecycle registration is the parent's).
-        2026-12-01: on the GPU it loads in fp16, which heard the same IPA as fp32
-        on 44/44 bench clips at half the GPU (peak 738 vs 1440 MiB); on the CPU,
-        including a worker the orchestrator moved there because the GPU was full,
-        it stays fp32 (fp16 on the CPU is slow and was not benched)."""
+        builds an orchestrator (lifecycle registration is the parent's).  On the
+        GPU it loads in fp16, on the CPU (including a worker the orchestrator
+        moved there because the GPU was full) in fp32.  Only the safetensors
+        weights are read (use_safetensors=True): the pinned commit also holds a
+        pickle, pytorch_model.bin."""
         import torch
         import integrations.service_tools.model_orchestrator as mo
         from integrations.service_tools import phonetic_tool as pt
         seen, built = [], []
         self._fake_transformers(monkeypatch, seen)
         monkeypatch.setattr(mo, 'get_orchestrator', lambda: built.append(True))
-        monkeypatch.setattr(pt, 'model_dir', lambda: 'phonetic-models')
+        folder = self._model_files(tmp_path)
+        monkeypatch.setattr(pt, 'model_dir', lambda: folder)
         for visible, device, dtype in ((False, 'cpu', torch.float32), (True, 'cuda', torch.float16)):
             monkeypatch.setattr(torch.cuda, 'is_available', lambda: visible)
             seen.clear()
@@ -397,44 +444,53 @@ class TestPhoneticTool:
             assert state.device == device
             assert state.dtype == dtype
             assert ('to', device, dtype) in seen, seen
-            assert ('model', 'phonetic-models') in seen
+            assert ('model', str(folder), True) in seen, seen
+            assert ('extractor', str(folder)) in seen, seen
         assert built == [], "_load built an orchestrator; registration is the parent's"
 
-    def test_a_clip_reaches_the_model_in_the_model_precision(self, monkeypatch):
+    def test_a_clip_reaches_the_model_in_the_model_precision(self, monkeypatch, tmp_path):
         """An fp16 model given fp32 samples refuses them (dtype mismatch): the clip is cast
         to the precision the model was loaded in, fp16 on the GPU, fp32 on the CPU."""
-        import base64
-        import types
-        import numpy as np
         import torch
-        from integrations.service_tools import phonetic_tool as pt
         seen = []
-        self._fake_transformers(monkeypatch, seen)
-        fake = sys.modules['transformers']
-        clip = (np.full(pt.SAMPLE_RATE, 0.25) * 32767).astype('<i2').tobytes()
+        state = self._state(tmp_path, monkeypatch, seen)
         for dtype in (torch.float16, torch.float32):
             seen.clear()
-            state = types.SimpleNamespace(processor=fake.Wav2Vec2Processor(), model=fake.WavLMForCTC(),
-                                          device='cpu', dtype=dtype)
-            pt._synthesize(state, {'op': 'phones', 'pcm16': base64.b64encode(clip).decode('ascii')})
+            state.dtype = dtype
+            self._phones(state)
             assert ('input', dtype) in seen, seen
 
-    def test_the_phones_op_turns_a_clip_into_ipa(self, monkeypatch):
-        import base64
-        import numpy as np
-        import torch
+    def test_the_phones_op_turns_a_clip_into_ipa(self, monkeypatch, tmp_path):
         from integrations.service_tools import phonetic_tool as pt
         seen = []
-        self._fake_transformers(monkeypatch, seen)
-        monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-        monkeypatch.setattr(pt, 'model_dir', lambda: 'phonetic-models')
-        state = pt._load()
-        clip = (np.full(pt.SAMPLE_RATE, 0.25) * 32767).astype('<i2').tobytes()
-        got = pt._synthesize(state, {'op': 'phones',
-                                     'pcm16': base64.b64encode(clip).decode('ascii')})
+        state = self._state(tmp_path, monkeypatch, seen, frames=(5, 7, 5))
+        got = self._phones(state)
         assert got['phones'] == 'a m a'
         assert ('clip', pt.SAMPLE_RATE, pt.SAMPLE_RATE, 'pt') in seen
         assert 'error' in pt._synthesize(state, {'op': 'transcribe'})
+
+    def test_a_repeat_collapses_and_the_blank_and_specials_drop(self, monkeypatch, tmp_path):
+        """Greedy CTC: a run of one token is one phone; the blank (the model's
+        own pad_token_id) and the special tokens never reach the agent; phones
+        are joined by one space, since one token is often a prefix of another
+        ('ɑ' and 'ɑː').  A tone digit stays on its vowel: 'ai5' is one sound."""
+        seen = []
+        state = self._state(tmp_path, monkeypatch, seen,
+                            frames=(1, 5, 5, 5, 0, 7, 7, 6, 3, 8, 8, 2))
+        assert self._phones(state)['phones'] == 'a m ɑː ai5'
+
+    def test_the_same_phone_on_both_sides_of_a_blank_is_two_phones(self, monkeypatch, tmp_path):
+        """rv_design M4/S2: the library's phoneme tokenizer drops the blank before
+        grouping when told to skip special tokens, which merges 'a <pad> a' into one
+        'a'; the worker's own decode keeps it as two."""
+        seen = []
+        state = self._state(tmp_path, monkeypatch, seen, frames=(5, 0, 5, 0, 0, 5))
+        assert self._phones(state)['phones'] == 'a a a'
+
+    def test_a_clip_of_only_blanks_hears_nothing(self, monkeypatch, tmp_path):
+        seen = []
+        state = self._state(tmp_path, monkeypatch, seen, frames=(0, 0, 1, 2, 0))
+        assert self._phones(state)['phones'] == ''
 
     def test_its_worker_is_its_own_module_under_the_row_name(self):
         from integrations.service_tools import phonetic_tool as pt

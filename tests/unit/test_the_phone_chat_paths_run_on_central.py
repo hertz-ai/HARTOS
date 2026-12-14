@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 
 from integrations.social import kong_identity  # noqa: E402
 from integrations.social.models import Base, User, db_session, get_engine  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 PHONE = {'REMOTE_ADDR': '172.21.0.2'}   # Kong's address on central
 OWNER = 'owner@example.com'
@@ -88,7 +89,7 @@ def _post(hie, monkeypatch, path, body, token=TOKEN, proves=OWNER, chat=None):
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
     headers = {'Authorization': f'Bearer {token}'} if token else {}
-    with patch.dict(sys.modules, secrets), \
+    with swap_modules(secrets), \
             patch.object(kong_identity, 'email_for_token', return_value=proves), \
             patch.object(hie, '_cleanup_stale_agents', lambda: None):
         return hie.app.test_client().post(path, json=body, environ_base=PHONE,
@@ -257,7 +258,7 @@ def test_one_phone_turn_asks_kong_once(hie, monkeypatch):
     monkeypatch.setitem(hie.app.config, 'PROPAGATE_EXCEPTIONS', True)
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
-    with patch.dict(sys.modules, secrets), \
+    with swap_modules(secrets), \
             patch.object(kong_identity.requests, 'get', side_effect=get), \
             patch.object(hie, '_cleanup_stale_agents', lambda: None):
         resp = hie.app.test_client().post(
@@ -283,7 +284,7 @@ def test_the_turn_keeps_the_callers_forwarded_address(hie, monkeypatch):
     monkeypatch.setitem(hie.app.config, 'PROPAGATE_EXCEPTIONS', True)
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
-    with patch.dict(sys.modules, secrets), \
+    with swap_modules(secrets), \
             patch.object(kong_identity, 'email_for_token', return_value=OWNER), \
             patch.object(hie, '_cleanup_stale_agents', lambda: None):
         resp = hie.app.test_client().post(
