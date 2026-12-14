@@ -1953,6 +1953,19 @@ HTML_ELEMENTS: frozenset = frozenset(
     'strike strong style sub summary sup svg table tbody td template textarea '
     'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
 
+# The elements a line of text starts and ends at: the HTML standard's blocks,
+# list items, table parts, a line break and a rule.  The one list for every
+# reader that turns HTML into words: core.agent_tools (an email's lines, as
+# its reader is shown them) and integrations.web_crawler (_keep_words_apart:
+# a page or a feed item read without a browser).  The crawler kept a shorter
+# copy (fold F-D1-8), so "<center>Welcome</center><center>Today</center>"
+# read "WelcomeToday" (measured 14 Dec 2026).
+HTML_LINE_ELEMENTS: frozenset = frozenset(
+    'address article aside blockquote body br caption center dd details dialog '
+    'dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 '
+    'header hgroup hr html legend li listing main menu nav ol optgroup option p '
+    'pre section summary table tbody td tfoot th thead tr ul xmp'.split())
+
 
 # The job defaults of every APScheduler scheduler HARTOS builds (create_recipe
 # and reuse_recipe) -- ONE source.  APScheduler's own default

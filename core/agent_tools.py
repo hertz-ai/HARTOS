@@ -1142,13 +1142,9 @@ _BRACE_PLACEHOLDER = re.compile(r'\{\{?\s*[A-Za-z_][A-Za-z0-9_ .-]*\s*\}?\}')
 #: (three rejections of hand-written rules: rv_f32b rounds 1-2, rv_1a81).
 #: What no reader is shown: the head, its title, styles and scripts.
 _UNSHOWN_ELEMENTS = frozenset({'head', 'title', 'style', 'script'})
-#: The elements a line of the reader's text starts and ends at: the HTML
-#: standard's blocks, list items, table parts, a line break and a rule.
-_LINE_ELEMENTS = frozenset(
-    'address article aside blockquote body br caption center dd details dialog '
-    'dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 '
-    'header hgroup hr html legend li listing main menu nav ol optgroup option p '
-    'pre section summary table tbody td tfoot th thead tr ul xmp'.split())
+#: The elements a line of the reader's text starts and ends at
+#: (core.constants.HTML_LINE_ELEMENTS, the one list the crawler reads too).
+from core.constants import HTML_LINE_ELEMENTS as _LINE_ELEMENTS  # noqa: E402
 #: A conditional comment, which Outlook reads as HTML ('<!--[if mso]> ...
 #: <![endif]-->'), its own markers cut.
 _CONDITIONAL = re.compile(r'\s*\[if\b', re.IGNORECASE)

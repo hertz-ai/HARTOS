@@ -465,6 +465,40 @@ def test_list_items_headings_and_line_breaks_stay_apart(monkeypatch):
     assert md.endswith('Hours Mon Tue open daily'), md
 
 
+# Fold F-D1-8, measured 14 Dec 2026 on this reader: it kept its own shorter
+# list of the elements that start a line, so "<center>Welcome</center>
+# <center>Today</center>" sent with no whitespace read "WelcomeToday", a
+# form's "<legend>Address</legend>Chennai" read "AddressChennai", and so did
+# hgroup, listing, optgroup and xmp.  The email reader's list had them all.
+@pytest.mark.parametrize('body, read', [
+    ('<center>Welcome</center><center>Today</center>', 'Welcome Today'),
+    ('<fieldset><legend>Address</legend>Chennai</fieldset>', 'Address Chennai'),
+    ('<menu>Home</menu><menu>Prices</menu>', 'Home Prices'),
+    ('<p>Terms</p>apply<dialog>Accept</dialog>now', 'Terms apply Accept now'),
+    ('<dir>One</dir><dir>Two</dir>', 'One Two'),
+    ('<hgroup>Title</hgroup>Body text', 'Title Body text'),
+    ('<listing>code</listing>after', 'code after'),
+    ('<select><optgroup label="x">Group</optgroup></select>Next', 'Group Next'),
+    ('<xmp>raw</xmp>after', 'raw after'),
+], ids=['center', 'legend', 'menu', 'dialog', 'dir', 'hgroup', 'listing', 'optgroup', 'xmp'])
+def test_the_line_elements_the_crawler_lacked_keep_words_apart(monkeypatch, body, read):
+    md = _words(monkeypatch, body)
+    assert md.endswith('market. ' + read), md
+
+
+def test_every_element_of_the_one_line_list_parts_words_in_pages_and_feeds(monkeypatch):
+    """The one list (core.constants.HTML_LINE_ELEMENTS) is what parts words,
+    for a page and for a feed item's HTML alike, so a tag added to it reaches
+    the crawler too.  br and hr hold no words; a page's nav, header and
+    footer are dropped before its words are read."""
+    from core.constants import HTML_LINE_ELEMENTS
+    for tag in sorted(HTML_LINE_ELEMENTS - {'br', 'hr', 'html', 'body'}):
+        pair = f'<{tag}>Left</{tag}><{tag}>Right</{tag}>'
+        assert wc._plain(pair) == 'Left Right', tag
+        if tag not in ('nav', 'header', 'footer'):
+            assert _words(monkeypatch, pair).endswith('market. Left Right'), tag
+
+
 def test_an_inline_element_inside_a_word_does_not_split_it(monkeypatch):
     md = _words(monkeypatch,
                 '<p><b>H</b>ello, H<sub>2</sub>O and <em>very</em>! good.</p>')

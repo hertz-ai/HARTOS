@@ -650,19 +650,12 @@ def _thin_and_cut(content: str, budget: int, marker: str) -> str:
     return content[:end] + marker
 
 
-# Elements a browser starts on a line or in a box of their own: what one
-# holds is not part of the word before or after it.
-_BLOCK_TAGS = frozenset((
-    'address', 'article', 'aside', 'blockquote', 'br', 'caption', 'dd',
-    'details', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'form',
-    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li', 'main', 'ol', 'option',
-    'p', 'pre', 'section', 'summary', 'table', 'tbody', 'td', 'tfoot', 'th',
-    'thead', 'tr', 'ul'))
-
-
 def _keep_words_apart(soup) -> None:
-    """Put a space on both sides of every block element (_BLOCK_TAGS), so
-    get_text() does not run the words of two boxes together.  A page sent
+    """Put a space on both sides of every element a line starts and ends at
+    (core.constants.HTML_LINE_ELEMENTS, the one list the email reader uses
+    too), so get_text() does not run the words of two boxes together.  This
+    module kept a shorter copy, and "<center>Welcome</center><center>Today
+    </center>" read "WelcomeToday" (fold F-D1-8, 14 Dec 2026).  A page sent
     without line breaks gave "ItemPriceRice42Dal95" for a table and
     "...00000Emailsales@ex.org" for two lines of labels (review of
     8c595f0db, measured on this fallback).  The spaces are collapsed with
@@ -677,8 +670,9 @@ def _keep_words_apart(soup) -> None:
     5fcacc57d).  A label and its value in two neighbouring spans with no
     whitespace between them read joined ("Phone:+91"), as they did before
     5fcacc57d."""
+    from core.constants import HTML_LINE_ELEMENTS
     for el in soup.find_all(True):
-        if el.name in _BLOCK_TAGS:
+        if el.name in HTML_LINE_ELEMENTS:
             el.insert_before(' ')
             el.insert_after(' ')
 
