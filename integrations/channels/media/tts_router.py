@@ -1094,8 +1094,8 @@ def _remembered(key: Optional[tuple], output_path: Optional[str] = None) -> Opti
             with _voiced_memo_lock:
                 _voiced_memo.pop(key, None)
             return None
-        except OSError:
-            pass  # kept by its older time; only its freshness is lost
+        except OSError as e:
+            logger.debug("remembered reply's time not refreshed (only freshness lost): %s", e)
     return _dc_replace(hit, path=dest, latency_ms=0.0,
                        warnings=list(hit.warnings) + ['remembered'])
 

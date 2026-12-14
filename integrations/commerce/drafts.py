@@ -37,8 +37,8 @@ class DraftStore:
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 self._drafts = dict(json.load(f).get('drafts') or {})
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as e:
+            logger.debug('no commerce drafts saved yet: %s', e)
         except Exception as e:
             logger.warning(f'commerce drafts unreadable ({path}): {e}')
 

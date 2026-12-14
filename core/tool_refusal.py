@@ -325,14 +325,22 @@ def recall_failed(tool: str, store: str, error) -> ToolRefused:
 def image_not_made(tool: str, why: str) -> ToolRefused:
     """What an image tool raises when the image service delivered no
     image (``why``: unreachable, the HTTP status, the error's class): a
-    refusal saying to finish the step without the image.  text_2_image and
+    refusal saying to get the picture another way first, with the tools
+    the agent holds or can request, and only when none gives one to finish
+    the step without the image.  It names no tool: the agent looks up its
+    own tool list, so the text stays true whatever tools exist (live
+    2026-12-10: told only to carry on without the image, the agent gave up
+    while it held web search and page-reading tools).  text_2_image and
     hart_intelligence_entry's 'Text to image' tool both raise it; it holds
     no braces, so it is safe as LangChain tool text."""
     return ToolRefused(tool, f"the image service did not deliver an image for "
                              f"this prompt ({why})",
-                       "Carry on without the image: put the image prompt and "
-                       "what the picture should show into the step's result "
-                       "as text, and finish the step",
+                       "First get the picture another way with the tools you "
+                       "hold or can request: look up your tool list and use "
+                       "any that can find or make one. Only when none gives "
+                       "a picture, carry on without the image: put the image "
+                       "prompt and what the picture should show into the "
+                       "step's result as text, and finish the step",
                        retry=RETRY_FINISH_WITHOUT)
 
 

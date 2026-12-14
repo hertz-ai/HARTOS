@@ -6,8 +6,11 @@ u2net_human_seg weights), and it "shd be packaged within our code and model mana
 So: the network is vendored in HARTOS (integrations/vision/u2net.py, MIT), the weights are a
 model-catalog row the orchestrator's 'bg_remove' loader fetches on need and trusts by content
 (sha256, as the speaker row does), nothing is bundled, and the person's photo is kept as sent
-when the model cannot run.  The cut-out goes onto a plain white backdrop (owner 12-01 face-image
-rule: "plain background"), so every surface - page, phone, face engine - gets a solid image.
+when the model cannot run.  The cut-out keeps its background transparent, as the avatars
+MakeItTalk made (owner 12-07: "we shd have transparent background which worked for existing
+avatrs", "for the next build switch it"; until then it went onto plain white).  The face engine
+reads the clear pixels as black (cv2.imread drops the alpha), which the owner's side-by-side
+showed animates the same and edges more cleanly than white.
 """
 import hashlib
 import importlib
@@ -124,17 +127,34 @@ class TestTheCutout:
         monkeypatch.setattr(bg, '_model_ready', lambda: True)
         return calls
 
-    def test_the_background_becomes_plain_white_and_the_person_stays(self, tmp_path, net):
+    def test_the_background_becomes_transparent_and_the_person_stays(self, tmp_path, net):
+        """Owner 12-07: transparent, as the avatars MakeItTalk made (backgroundremover's
+        naive_cutout): the clear pixels hold nothing, the person is opaque and untouched."""
         src = _photo(tmp_path / 'face.jpg')
         sent = np.asarray(Image.open(src).convert('RGB')).astype(int)  # as decoded (JPEG)
         out = bg.remove_background(src)
-        assert out is not None and out != src
-        img = np.asarray(Image.open(out).convert('RGB')).astype(int)
+        assert out is not None and out != src and out.suffix == '.png'
+        with Image.open(out) as cut:
+            assert cut.mode == 'RGBA'
+            img = np.asarray(cut).astype(int)
         h, w = img.shape[:2]
         assert (h, w) == (320, 240)  # same size as sent
-        assert np.all(img[2, 2] >= 245) and np.all(img[h - 3, w - 3] >= 245)  # corners white
-        assert tuple(img[h // 2, w // 2]) == tuple(sent[h // 2, w // 2])  # the person untouched
+        assert img[2, 2].tolist() == [0, 0, 0, 0]  # corners clear, nothing under them
+        assert img[h - 3, w - 3].tolist() == [0, 0, 0, 0]
+        assert img[h // 2, w // 2, 3] == 255  # the person opaque
+        assert tuple(img[h // 2, w // 2, :3]) == tuple(sent[h // 2, w // 2])  # and untouched
         assert net, 'the photo went through the network'
+
+    def test_the_face_engine_reads_the_clear_background_as_black(self, tmp_path, net):
+        """AvatarForcing reads a portrait with cv2.imread, which drops the alpha: to it the
+        clear pixels are black, and the person is as sent (the owner's side-by-side, 12-07)."""
+        import cv2
+        src = _photo(tmp_path / 'face.jpg')
+        sent = np.asarray(Image.open(src).convert('RGB')).astype(int)
+        seen = cv2.imread(str(bg.remove_background(src)))
+        assert seen.shape == (320, 240, 3)
+        assert seen[2, 2].tolist() == [0, 0, 0]
+        assert seen[160, 120][::-1].tolist() == sent[160, 120].tolist()  # BGR of the person
 
     def test_the_photo_as_sent_is_kept(self, tmp_path, net):
         src = _photo(tmp_path / 'face.jpg')

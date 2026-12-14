@@ -69,7 +69,7 @@ def _kept(words, request_id, user_id, prompt_id):
     return {'words': words, 'request_id': request_id, 'open_mic': False,
             'body': {'user_id': user_id, 'prompt_id': prompt_id, 'prompt': words,
                      'request_id': request_id},
-            'headers': {}, 'remote_addr': '127.0.0.1'}
+            'headers': {}, 'peer': '127.0.0.1'}
 
 
 class _Person:
