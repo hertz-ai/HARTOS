@@ -499,5 +499,203 @@ class AShortWordIsDecoded(unittest.TestCase):
         self.assertEqual((text, calls), ('', []))
 
 
+class ALoopIsNotThePersonsWords(unittest.TestCase):
+    # Owner 2026-12-14 08:2x IST, installed build #49: a Tamil-English turn
+    # reached the agent as one word and "please" ten times, and a Tamil turn
+    # as one compound repeated to the length limit ("lets remove loop since it
+    # always makes it worse").  Whisper scores every segment's repetition
+    # (compression_ratio) and, on the first pass alone, nothing acted on it.
+    # RED on edb3032d4: the looped segment is the final's text.
+
+    def _decode(self, segments):
+        model = _Model(segments)
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
+            return json.loads(wt._faster_whisper_transcribe('clip.wav', closed='pause'))
+
+    def test_a_segment_over_whispers_repetition_line_is_dropped(self):
+        # The live shape: no-speech 0.1, log probability -0.81, ratio 2.93.
+        out = self._decode([_segment(' please please please please', 0.1, -0.81, ratio=2.93)])
+        self.assertEqual(out['text'], '')
+        self.assertEqual(out['language'], 'unknown')
+
+    def test_the_rest_of_the_final_is_kept(self):
+        out = self._decode([_segment(' I want the red ball.', 0.1, -0.3, ratio=1.1),
+                            _segment(' ball ball ball ball ball', 0.1, -0.2, ratio=6.0)])
+        self.assertEqual(out['text'], 'I want the red ball.')
+
+    def test_a_segment_on_the_repetition_line_is_kept(self):
+        out = self._decode([_segment(' ba ba ba', 0.1, -0.3, ratio=wt.COMPRESSION_RATIO_MAX)])
+        self.assertEqual(out['text'], 'ba ba ba')
+
+    def test_the_line_is_whispers_own(self):
+        self.assertEqual(wt.COMPRESSION_RATIO_MAX, 2.4)
+
+    def test_both_engines_read_the_one_line(self):
+        self.assertFalse(wt._segment_is_speech(0.1, -0.3, 2.93))
+        self.assertTrue(wt._segment_is_speech(0.1, -0.3, None))
+        model = types.SimpleNamespace(transcribe=lambda path, **kw: {
+            'language': 'en',
+            'segments': [{'text': ' hello', 'no_speech_prob': 0.1, 'avg_logprob': -0.3,
+                          'compression_ratio': 0.8},
+                         {'text': ' please please please', 'no_speech_prob': 0.1,
+                          'avg_logprob': -0.3, 'compression_ratio': 2.93}]})
+        with mock.patch.object(wt, '_select_legacy_model', lambda: 'base'), \
+                mock.patch.object(wt, '_get_whisper_model', lambda name: model):
+            out = json.loads(wt._legacy_transcribe('clip.wav'))
+        self.assertEqual(out['text'], 'hello')
+
+    def test_the_dropped_loop_is_logged_by_its_scores(self):
+        model = _Model([_segment(' please please please please', 0.1, -0.81, ratio=2.93)])
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'), \
+                self.assertLogs(wt.logger, 'INFO') as logs:
+            wt._faster_whisper_transcribe('clip.wav', closed='pause')
+        line = next(m for m in logs.output if 'STT segment dropped' in m)
+        self.assertIn('ratio=2.93', line)
+        self.assertNotIn('please', line)
+
+
+def _worded(text, no_speech_prob, avg_logprob=-0.3, ratio=None):
+    """A segment with one timed word per word of ``text``."""
+    seg = _segment(text, no_speech_prob, avg_logprob, ratio)
+    seg.start, seg.end = 0.0, 0.5 * len(text.split())
+    seg.words = [types.SimpleNamespace(start=0.5 * i, end=0.5 * i + 0.4, word=' ' + w,
+                                       probability=0.9)
+                 for i, w in enumerate(text.split())]
+    return seg
+
+
+class _GuessingPerLanguage(_Guessing):
+    """A multilingual model whose decode depends on the language it is
+    handed: ``by_language`` maps a code to that decode's segments."""
+
+    def __init__(self, top, sure, scores, by_language, **kw):
+        super().__init__(top, sure, scores, **kw)
+        self.by_language = by_language
+
+    def transcribe(self, source, **kwargs):
+        self.calls.append((source, kwargs))
+        code = kwargs.get('language') or self.top
+        return (iter(self.by_language.get(code, [])),
+                types.SimpleNamespace(language=code, language_probability=1.0))
+
+
+class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
+    # Owner 2026-12-14, installed build #49, 08:14 IST ("before initial hello,
+    # I spoke in tamil"): two finals of his Tamil were guessed tl 0.53 and
+    # en 0.20, decoded in English by a hair, scored as speech (no-speech 0.49
+    # and 0.52) with a log probability of -1.00 to -1.06, and dropped; and a
+    # Tamil-English turn was guessed en 0.51 (ta 0.04) and decoded as an
+    # English loop.  Replayed, the same clips decoded in Tamil kept clean
+    # words at -0.61.  So a final Whisper was unsure of, whose decode failed
+    # Whisper's own checks on a segment it scored as speech, is decoded once
+    # more in the person's next language and the better decode is kept.
+    # RED on edb3032d4: one decode, the failed one.
+
+    SCORES = {'tl': 0.53, 'en': 0.10, 'ta': 0.08}
+
+    def _decode(self, model, closed='pause', **call):
+        audio = [0.0] * 16000 * 6
+        with swap_modules(_fake_faster_whisper(audio)), \
+                mock.patch.object(wt, '_decode_on_faster_whisper',
+                                  lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
+            return json.loads(wt._faster_whisper_transcribe('clip.wav', closed=closed, **call))
+
+    def _model(self, en, ta, top='tl', sure=0.53, scores=None, **by_language):
+        return _GuessingPerLanguage(top, sure, scores or self.SCORES,
+                                    dict({'en': en, 'ta': ta}, **by_language))
+
+    def test_speech_decoded_badly_in_english_is_heard_in_tamil(self):
+        model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06, ratio=0.8)],
+                            ta=[_worded(' வணக்கம் நண்பா', 0.2, -0.61, ratio=1.3)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual(out['text'], 'வணக்கம் நண்பா')
+        self.assertEqual(out['language'], 'ta')
+        self.assertEqual([kw['language'] for _, kw in model.calls], ['en', 'ta'])
+        self.assertEqual(model.guessed, 1, 'the language is guessed once')
+        self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]], [' வணக்கம்', ' நண்பா'])
+
+    def test_a_loop_in_english_is_heard_in_tamil(self):
+        model = self._model(en=[_worded(' ball please please please', 0.1, -0.81, ratio=2.93)],
+                            ta=[_worded(' பந்து வேணும் please', 0.1, -0.61, ratio=1.23)],
+                            top='en', sure=0.51, scores={'en': 0.51, 'ta': 0.04})
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual(out['text'], 'பந்து வேணும் please')
+
+    def test_a_loop_in_both_languages_sends_nothing(self):
+        model = self._model(en=[_worded(' please please please please', 0.1, -0.81, ratio=2.93)],
+                            ta=[_worded(' பந்து பந்து பந்து பந்து', 0.1, -0.15, ratio=18.9)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual((out['text'], out['language']), ('', 'unknown'))
+        self.assertNotIn(wt.KEPT_WORDS, out)
+
+    def test_the_first_decode_wins_when_it_scores_better(self):
+        # One poor segment beside a good one: the second language is tried
+        # and scores worse, so the final is the first decode, with ITS words.
+        model = self._model(en=[_worded(' I want the red ball', 0.1, -0.3, ratio=1.0),
+                                _worded(' garbled', 0.4, -1.2, ratio=0.6)],
+                            ta=[_worded(' ஐ வான்ட்', 0.3, -0.9, ratio=1.2)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual(out['text'], 'I want the red ball')
+        self.assertEqual(out['language'], 'en')
+        self.assertEqual(len(model.calls), 2)
+        self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
+                         [' I', ' want', ' the', ' red', ' ball'])
+
+    def test_a_caption_is_decoded_once(self):
+        model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
+                            ta=[_worded(' வணக்கம் நண்பா', 0.2, -0.61)])
+        self._decode(model, closed=False, languages=['ta', 'en'])
+        self.assertEqual(len(model.calls), 1)
+
+    def test_room_sound_whisper_did_not_score_as_speech_is_decoded_once(self):
+        # Most finals of an open mic: no-speech over the line.  No second decode.
+        model = self._model(en=[_worded(' Thank you.', 0.88, -0.99)],
+                            ta=[_worded(' நன்றி', 0.2, -0.4)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual((out['text'], len(model.calls)), ('', 1))
+
+    def test_a_clean_first_decode_is_decoded_once(self):
+        model = self._model(en=[_worded(' hello there', 0.1, -0.3, ratio=0.8)],
+                            ta=[_worded(' ஹலோ', 0.1, -0.2)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual((out['text'], len(model.calls)), ('hello there', 1))
+
+    def test_a_sure_guess_is_decoded_once(self):
+        model = self._model(en=[_worded(' hello', 0.1, -0.2)], ta=[_worded(' ok', 0.1, -0.2)],
+                            top='fr', sure=0.91, scores={'fr': 0.91, 'en': 0.05, 'ta': 0.01},
+                            fr=[_worded(' bonjour', 0.5, -1.2)])
+        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual((out['text'], len(model.calls)), ('', 1))
+
+    def test_one_more_decode_at_most_whatever_the_set(self):
+        bad = [_worded(' garbled', 0.4, -1.2)]
+        model = self._model(en=bad, ta=bad, fr=bad, hi=bad,
+                            scores={'tl': 0.53, 'en': 0.10, 'ta': 0.08, 'fr': 0.05, 'hi': 0.02})
+        self._decode(model, languages=['ta', 'fr', 'hi', 'en'])
+        self.assertEqual([kw['language'] for _, kw in model.calls], ['en', 'ta'])
+
+    def test_one_language_has_no_next(self):
+        model = self._model(en=[_worded(' garbled', 0.4, -1.2)], ta=[])
+        self._decode(model, languages=['en'])
+        self.assertEqual(len(model.calls), 1)
+
+    def test_the_second_decode_says_so_on_its_own_line(self):
+        model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
+                            ta=[_worded(' வணக்கம் நண்பா', 0.2, -0.61)])
+        with self.assertLogs(wt.logger, 'INFO') as logs:
+            self._decode(model, languages=['ta', 'en'])
+        self.assertEqual(len([m for m in logs.output if 'Detected language' in m]), 1)
+        line = next(m for m in logs.output if 'Decoded again' in m)
+        self.assertIn("in 'ta'", line)
+        self.assertIn("kept 'ta'", line)
+        self.assertNotIn('வணக்கம்', line)
+        self.assertNotIn('summer', line)
+
+
 if __name__ == '__main__':
     unittest.main()
