@@ -169,8 +169,17 @@ def _synthesize(model, req: dict) -> dict:
 # a child of this worker, started and stopped by core.process_supervisor's
 # ProcessSupervisor (#110) and bound to the worker's life by
 # hevolveai_supervisor.JobHandle: the worker's start, idle stop and shutdown
-# are its own.  It runs on the CPU, whatever room the GPU has: the only
-# audio.cpp build set up here is the CPU one.
+# are its own.
+#
+# It runs on the build Nunba installed (AUDIOCPP_BACKEND: cpu, cuda, vulkan or
+# metal; owner 2026-12-14 approved the GPU builds, "not bespoke, shd work in a
+# brand new installation of nunba in different machine") unless this worker
+# was placed off the GPU (CUDA_VISIBLE_DEVICES = NO_GPU: the placement ladder
+# found no room, kokoro_synthesize) or a GPU start failed in this worker's
+# life; then on the CPU.  audiocpp_server's own --backend default is cuda, so
+# the backend is always passed.  Measured 14 Dec on an RTX 3070 Laptop with
+# the face, the 4B, the 0.8B and Whisper loaded: CPU 1.95x slower than real
+# time, CUDA 12.4 4x faster at 941 MB of the GPU.
 
 _AUDIO_CPP_MODEL_ID = 'kokoro'
 # Its /health answered 12-23 s after the start on the owner's desktop
@@ -178,6 +187,12 @@ _AUDIO_CPP_MODEL_ID = 'kokoro'
 # first.  Under the ToolWorker's startup_timeout below, with room left for
 # the Python pipeline if the server never answers.
 _AUDIO_CPP_START_S = 40.0
+# A GPU start loads its backend first (CUDA's ggml-cuda.dll is 1.09 GB): /health
+# answered 28 s after a cold CUDA start on 14 Dec.  It and one CPU retry fit
+# the ToolWorker's startup_timeout.
+_AUDIO_CPP_GPU_START_S = 45.0
+# A GPU start that failed sends this worker's later starts to the CPU at once.
+_GPU_START_FAILED = False
 # One job for every server this worker starts: the server ends when this
 # worker ends, however it ends (a request timeout kills the worker, and no
 # atexit runs then).  Made at the first start; None off Windows or when it
@@ -204,9 +219,11 @@ class _AudioCppServer(ProcessSupervisor):
     # A server that cannot be started (a file cut short): the Python pipeline speaks.
     fatal_spawn_errors = (OSError,)
 
-    def __init__(self, exe: str, gguf: str, port: int) -> None:
+    def __init__(self, exe: str, gguf: str, port: int, backend: str = 'cpu',
+                 device_name: Optional[str] = None) -> None:
         super().__init__()
         self.exe, self.gguf, self.port = exe, gguf, port
+        self.backend, self.device_name = backend, device_name
 
     def start(self) -> None:
         self._spawn_thread()
@@ -219,9 +236,11 @@ class _AudioCppServer(ProcessSupervisor):
         # a GPU, as dvitts_tool's CPU voice takes it; not audio.cpp's fixed 4.
         threads = max(1, (os.cpu_count() or 4) // 2)
         cmd = [self.exe, '--host', '127.0.0.1', '--port', str(self.port),
-               '--backend', 'cpu', '--no-ui', '--task', 'tts', '--family', 'kokoro_tts',
+               '--backend', self.backend, '--no-ui', '--task', 'tts', '--family', 'kokoro_tts',
                '--mode', 'offline', '--model', self.gguf,
                '--model-id', _AUDIO_CPP_MODEL_ID, '--threads', str(threads)]
+        if self.device_name:
+            cmd += ['--device-name', self.device_name]
         # Its own stdin: this worker's stdin and stdout are the parent's protocol.
         return cmd, dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, cwd=os.path.dirname(self.exe),
@@ -237,11 +256,52 @@ class _AudioCppServer(ProcessSupervisor):
         return True
 
 
+def _discrete_device(exe: str, backend: str) -> Optional[str]:
+    """The name (--device-name) of the discrete GPU with the most memory that
+    ``exe`` lists for ``backend`` (audiocpp_server --list-devices --json), or
+    None: a laptop's Vulkan device 0 is its integrated GPU (14 Dec: the RTX 3070
+    laptop's Intel UHD, which spoke 1.39x slower than real time)."""
+    import json
+    import subprocess
+
+    from core.subprocess_safe import no_window_kwargs
+    try:
+        out = subprocess.run([exe, '--backend', backend, '--list-devices', '--json'],
+                             capture_output=True, text=True, timeout=30,
+                             cwd=os.path.dirname(exe), **no_window_kwargs()).stdout
+        devices = json.loads(out[out.find('{'):]).get('devices') or []
+    except Exception as e:
+        logger.warning("kokoro: audio.cpp's %s devices could not be listed: %s", backend, e)
+        return None
+    gpus = [d for d in devices if d.get('backend') == backend and d.get('type') == 'gpu']
+    if not gpus:
+        return None
+    return max(gpus, key=lambda d: (d.get('memory') or {}).get('total_bytes') or 0).get('name')
+
+
+def _audio_cpp_backend(exe: str) -> tuple:
+    """(backend, device name) for this worker's server: the build Nunba
+    installed, unless this worker was placed off the GPU or a GPU start failed
+    in its life (then the CPU); a Vulkan build on its discrete GPU, or the CPU
+    when there is none."""
+    from core.subprocess_safe import NO_GPU
+    backend = (os.environ.get('AUDIOCPP_BACKEND') or 'cpu').strip().lower()
+    if backend == 'cpu' or _GPU_START_FAILED or os.environ.get('CUDA_VISIBLE_DEVICES') == NO_GPU:
+        return 'cpu', None
+    if backend != 'vulkan':
+        return backend, None
+    name = _discrete_device(exe, backend)
+    return (backend, name) if name else ('cpu', None)
+
+
 def _start_audio_cpp() -> Optional[dict]:
     """Start audio.cpp's server with the Kokoro GGUF, when this worker's
     environment names both and they are on disk, and say one line through it
     (_warm_audio_cpp); the model ``_load`` returns, or None (nothing set up, or
-    a server that did not answer /health: the Python pipeline speaks)."""
+    a server that did not answer /health: the Python pipeline speaks).  It
+    starts on _audio_cpp_backend's backend; a GPU server that does not answer
+    is started once on the CPU, which this worker's later starts then use."""
+    global _GPU_START_FAILED
     exe = os.environ.get('AUDIOCPP_SERVER') or ''
     gguf = os.environ.get('AUDIOCPP_MODEL') or ''
     if not (os.path.isfile(exe) and os.path.isfile(gguf)):
@@ -251,47 +311,56 @@ def _start_audio_cpp() -> Optional[dict]:
     import urllib.request
 
     from core.port_registry import find_free_port
-    server = _AudioCppServer(exe, gguf, find_free_port())
-    server.start()
-    atexit.register(server.stop)
-    url = f'http://127.0.0.1:{server.port}'
-    deadline = time.monotonic() + _AUDIO_CPP_START_S
+    backend, device_name = _audio_cpp_backend(exe)
+    attempts = [(backend, device_name, _AUDIO_CPP_GPU_START_S)] if backend != 'cpu' else []
+    attempts.append(('cpu', None, _AUDIO_CPP_START_S))
     why = 'no answer in time'
-    while time.monotonic() < deadline:
-        proc = server.proc
-        if not server.thread.is_alive() and (proc is None or proc.poll() is not None):
-            why = server.last_error or 'it exited'
-            break  # it could not be started, or it exited
-        try:
-            urllib.request.urlopen(url + '/health', timeout=1).close()
-        except OSError:
-            time.sleep(0.2)
-            continue
-        warm_from = time.monotonic()
-        failed = _warm_audio_cpp(url, deadline)
-        # server.proc read again: on Windows a connect to a port not yet
-        # listening keeps retrying inside the 1 s timeout, so the server can
-        # answer in the pass that read proc before it was started (hartos-91,
-        # 2026-12-12 11:25Z).
-        pid = getattr(server.proc, 'pid', None)
-        if failed is None:
-            logger.info("kokoro: speaking through audio.cpp on the CPU (%s, pid %s); "
-                        "its first line, nobody hears, took %.2f s",
-                        url, pid, time.monotonic() - warm_from)
-        else:
-            # Kept all the same: a server that ended on that line is started
-            # again by the next one (_synthesize_on_audio_cpp), as before the
-            # warm line, and one that ran out of time is only not warm.  The
-            # Python pipeline here would speak on its venv's torch, CPU on this
-            # desktop, for the worker's life (review rv_K1213 finding 2).
-            logger.warning("kokoro: speaking through audio.cpp on the CPU (%s, pid %s); "
-                           "its first line, nobody hears, failed (%s): the next line "
-                           "starts it again if it stopped", url, pid, failed)
-        return {'server': url, 'supervisor': server, 'device': 'cpu',
-                'male_voice': _MALE_VOICE}
+    for backend, device_name, start_s in attempts:
+        server = _AudioCppServer(exe, gguf, find_free_port(), backend, device_name)
+        server.start()
+        atexit.register(server.stop)
+        url = f'http://127.0.0.1:{server.port}'
+        deadline = time.monotonic() + start_s
+        why = 'no answer in time'
+        while time.monotonic() < deadline:
+            proc = server.proc
+            if not server.thread.is_alive() and (proc is None or proc.poll() is not None):
+                why = server.last_error or 'it exited'
+                break  # it could not be started, or it exited
+            try:
+                urllib.request.urlopen(url + '/health', timeout=1).close()
+            except OSError:
+                time.sleep(0.2)
+                continue
+            warm_from = time.monotonic()
+            failed = _warm_audio_cpp(url, deadline)
+            # server.proc read again: on Windows a connect to a port not yet
+            # listening keeps retrying inside the 1 s timeout, so the server can
+            # answer in the pass that read proc before it was started (hartos-91,
+            # 2026-12-12 11:25Z).
+            pid = getattr(server.proc, 'pid', None)
+            if failed is None:
+                logger.info("kokoro: speaking through audio.cpp on %s (%s, pid %s); "
+                            "its first line, nobody hears, took %.2f s",
+                            backend, url, pid, time.monotonic() - warm_from)
+            else:
+                # Kept all the same: a server that ended on that line is started
+                # again by the next one (_synthesize_on_audio_cpp), as before the
+                # warm line, and one that ran out of time is only not warm.  The
+                # Python pipeline here would speak on its venv's torch, CPU on this
+                # desktop, for the worker's life (review rv_K1213 finding 2).
+                logger.warning("kokoro: speaking through audio.cpp on %s (%s, pid %s); "
+                               "its first line, nobody hears, failed (%s): the next line "
+                               "starts it again if it stopped", backend, url, pid, failed)
+            return {'server': url, 'supervisor': server, 'device': backend,
+                    'male_voice': _MALE_VOICE}
+        server.stop()
+        if backend != 'cpu':
+            _GPU_START_FAILED = True
+            logger.warning("kokoro: the audio.cpp server did not answer on %s (%s); "
+                           "starting it on the CPU, for this worker's life", backend, why)
     logger.warning("kokoro: the audio.cpp server did not answer (%s); "
                    "the Python pipeline speaks", why)
-    server.stop()
     return None
 
 
@@ -382,9 +451,37 @@ _tool = ToolWorker(
     vram_budget='tts_kokoro',
     output_subdir='kokoro/output',
     engine='kokoro',
-    startup_timeout=60.0,   # _AUDIO_CPP_START_S, then the Python pipeline's load
+    # A GPU start (_AUDIO_CPP_GPU_START_S) and one CPU retry (_AUDIO_CPP_START_S),
+    # then the Python pipeline's load.
+    startup_timeout=100.0,
     request_timeout=45.0,
 )
+
+
+def _kokoro_placement() -> Optional[str]:
+    """Where the worker starts when Nunba installed a GPU build of audio.cpp:
+    the one placement ladder's answer for a voice a person is listening to
+    (vram_manager.suggest_offload_mode, need='live'; as whisper_tool's
+    _stt_placement): 'gpu' when the card's free VRAM covers Kokoro's budget,
+    else 'cpu', where the worker books no VRAM, stops no other worker and its
+    server runs on the CPU (gpu_worker's NO_GPU; _audio_cpp_backend).  The CPU
+    build is 'cpu' without asking: it books no GPU room it never uses and stops
+    no idle GPU worker for it (rv_daf4 S6: it acted as a GPU worker).  None
+    (placed as before) for the Python pipeline, or a ladder that cannot be
+    asked."""
+    env = _tool.env or {}
+    if not env.get('AUDIOCPP_SERVER'):
+        return None
+    if (env.get('AUDIOCPP_BACKEND') or 'cpu') == 'cpu':
+        return 'cpu'
+    try:
+        from .vram_manager import vram_manager
+        mode = vram_manager.suggest_offload_mode(_tool.vram_budget, need='live')
+    except Exception:
+        logger.warning("kokoro: the placement ladder could not be asked; the worker "
+                       "is placed as before", exc_info=True)
+        return None
+    return 'gpu' if mode == 'gpu' else 'cpu'
 
 
 def kokoro_synthesize(
@@ -415,6 +512,14 @@ def kokoro_synthesize(
     extra = {'speed': speed} if speed != 1.0 else {}
     if voice_gender:
         extra['voice_gender'] = voice_gender
+    if not _tool.is_alive():
+        # Placed at each start, never while it speaks: a move restarts the
+        # server (a cold CUDA start answered after 28 s on 14 Dec).
+        place = _kokoro_placement()
+        if place is not None:
+            _tool.run_mode = place
+            logger.info("kokoro: the worker starts on %s",
+                        'the GPU' if place == 'gpu' else 'the CPU')
     return _tool.synthesize(
         text=text,
         language=language,

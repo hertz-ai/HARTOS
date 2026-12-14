@@ -28,6 +28,13 @@ _FAKE_SERVER = textwrap.dedent('''
     if os.path.exists(args[0] + '.die'):
         sys.exit(3)
     asked = args[0]
+    backend = args[args.index('--backend') + 1] if '--backend' in args else 'cuda'
+    if '--list-devices' in args:   # the devices file is the machine's
+        listed = args[0] + '.devices'
+        print(open(listed).read() if os.path.exists(listed) else '{"devices": []}')
+        sys.exit(0)
+    if backend != 'cpu' and os.path.exists(args[0] + '.nogpu'):
+        sys.exit(4)   # a GPU build that cannot start on this card
     port = int(args[args.index('--port') + 1])
 
     class H(BaseHTTPRequestHandler):
@@ -74,6 +81,9 @@ def server(tmp_path, monkeypatch):
     asked.write_text('', encoding='utf-8')
     monkeypatch.setenv('AUDIOCPP_SERVER', str(exe))
     monkeypatch.setenv('AUDIOCPP_MODEL', str(gguf))
+    monkeypatch.delenv('AUDIOCPP_BACKEND', raising=False)       # the CPU build, as before
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)   # the worker is not off the GPU
+    monkeypatch.setattr(kokoro_tool, '_GPU_START_FAILED', False, raising=False)
     real_popen = subprocess.Popen
     started = []
 
@@ -270,3 +280,144 @@ def test_a_named_file_that_is_gone_starts_nothing(server):
     os.remove(server.gguf)
     assert kokoro_tool._start_audio_cpp() is None
     assert server.started == []
+
+
+# ── The build Nunba installed, and where the worker was placed ──────
+# Owner 2026-12-14 approved audio.cpp's GPU builds ("not bespoke, shd work in
+# a brand new installation of nunba in different machine").  Nunba names the
+# installed build (AUDIOCPP_BACKEND); the worker starts the server on it
+# unless the placement put the worker off the GPU (CUDA_VISIBLE_DEVICES=-1,
+# gpu_worker's NO_GPU), and a GPU server that does not start is started once
+# on the CPU, which every later start then uses.  audiocpp_server's own
+# --backend default is cuda, so the backend is always passed.
+
+def _backend_of(proc):
+    argv = proc.args
+    return argv[argv.index('--backend') + 1]
+
+
+def test_the_server_starts_on_the_gpu_build_nunba_installed(server, tmp_path, monkeypatch):
+    monkeypatch.setenv('AUDIOCPP_BACKEND', 'cuda')
+    model = kokoro_tool._load()
+    assert _backend_of(server.started[-1]) == 'cuda'
+    assert model['device'] == 'cuda'
+    assert _say(model, tmp_path)['device'] == 'cuda'   # the answer names where it spoke
+
+
+def test_a_worker_put_off_the_gpu_starts_the_server_on_the_cpu(server, monkeypatch):
+    monkeypatch.setenv('AUDIOCPP_BACKEND', 'cuda')
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '-1')
+    model = kokoro_tool._load()
+    assert [_backend_of(p) for p in server.started] == ['cpu']
+    assert model['device'] == 'cpu'
+
+
+def test_a_gpu_server_that_does_not_start_is_started_once_on_the_cpu(server, monkeypatch):
+    monkeypatch.setenv('AUDIOCPP_BACKEND', 'cuda')
+    (server.asked.parent / (server.asked.name + '.nogpu')).write_text('')
+    model = kokoro_tool._load()
+    assert [_backend_of(p) for p in server.started] == ['cuda', 'cpu']
+    assert model['device'] == 'cpu'
+    # The worker's later starts go to the CPU at once.
+    model['supervisor'].stop()
+    kokoro_tool._start_audio_cpp()
+    assert [_backend_of(p) for p in server.started] == ['cuda', 'cpu', 'cpu']
+
+
+def test_a_gpu_start_and_its_cpu_retry_fit_the_workers_start_window():
+    assert kokoro_tool._AUDIO_CPP_GPU_START_S + kokoro_tool._AUDIO_CPP_START_S \
+        < kokoro_tool._tool.startup_timeout
+
+
+def _devices(server, devices):
+    (server.asked.parent / (server.asked.name + '.devices')).write_text(
+        json.dumps({'schema_version': 1, 'devices': devices}))
+
+
+_IGPU = {'backend': 'vulkan', 'name': 'Vulkan0', 'type': 'igpu', 'memory': None}
+_DGPU = {'backend': 'vulkan', 'name': 'Vulkan1', 'type': 'gpu',
+         'memory': {'free_bytes': 6 << 30, 'total_bytes': 8 << 30}}
+_CPU = {'backend': 'cpu', 'name': 'CPU', 'type': 'cpu', 'memory': None}
+
+
+def test_a_vulkan_build_runs_on_the_discrete_gpu_not_device_0(server, monkeypatch):
+    """On a laptop Vulkan device 0 is the integrated GPU (measured 14 Dec: the
+    RTX 3070 laptop's Intel UHD, 1.39x slower than real time)."""
+    monkeypatch.setenv('AUDIOCPP_BACKEND', 'vulkan')
+    _devices(server, [_IGPU, _DGPU, _CPU])
+    kokoro_tool._load()
+    argv = server.started[-1].args
+    assert _backend_of(server.started[-1]) == 'vulkan'
+    assert argv[argv.index('--device-name') + 1] == 'Vulkan1'
+
+
+def test_a_vulkan_build_with_only_an_integrated_gpu_runs_on_the_cpu(server, monkeypatch):
+    monkeypatch.setenv('AUDIOCPP_BACKEND', 'vulkan')
+    _devices(server, [_IGPU, _CPU])
+    model = kokoro_tool._load()
+    assert _backend_of(server.started[-1]) == 'cpu'
+    assert model['device'] == 'cpu'
+
+
+# ── Placed by the ladder before the worker starts (as Whisper is) ───
+
+@pytest.fixture
+def placing(monkeypatch):
+    """The parent side: the worker not running, its synthesize recording the
+    run_mode it would start with, and the ladder's answer the test's."""
+    import importlib
+    vm = importlib.import_module('integrations.service_tools.vram_manager')   # the module, not the package's instance
+    seen = []
+    asked = []
+    monkeypatch.setattr(kokoro_tool._tool, 'run_mode', None)
+    monkeypatch.setattr(kokoro_tool._tool, 'is_alive', lambda: False)
+    monkeypatch.setattr(kokoro_tool._tool, 'synthesize',
+                        lambda **kw: seen.append(kokoro_tool._tool.run_mode) or '{}')
+
+    def ladder(answer):
+        def suggest(key, need=None, **kw):
+            asked.append((key, need))
+            return answer
+        monkeypatch.setattr(vm.vram_manager, 'suggest_offload_mode', suggest)
+
+    def env(**names):
+        monkeypatch.setattr(kokoro_tool._tool, 'env', dict(names))
+
+    return type('Placing', (), {'seen': seen, 'asked': asked, 'ladder': staticmethod(ladder),
+                                'env': staticmethod(env)})
+
+
+@pytest.mark.parametrize('answer, place', [('gpu', 'gpu'), ('cpu_offload', 'cpu'),
+                                           ('cpu_only', 'cpu')])
+def test_a_gpu_build_is_placed_by_the_ladder_before_its_worker_starts(placing, answer, place):
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
+    placing.ladder(answer)
+    kokoro_tool.kokoro_synthesize('Hello.')
+    assert placing.seen == [place]
+    assert placing.asked == [('tts_kokoro', 'live')]   # a person is listening
+
+
+@pytest.mark.parametrize('names', [{'AUDIOCPP_SERVER': 'server.exe', 'AUDIOCPP_BACKEND': 'cpu'},
+                                   {'AUDIOCPP_SERVER': 'server.exe'}],
+                         ids=['cpu-build', 'no-record'])
+def test_the_cpu_build_starts_off_the_gpu_without_asking(placing, names):
+    """rv_daf4 S6: the CPU build's worker started as a GPU worker, booking
+    GPU room it never uses and stopping idle GPU workers on a full card."""
+    placing.env(**names)
+    placing.ladder('gpu')
+    kokoro_tool.kokoro_synthesize('Hello.')
+    assert placing.seen == ['cpu'] and placing.asked == []
+
+
+def test_the_python_pipeline_is_placed_as_before(placing):
+    placing.env()
+    placing.ladder('cpu_only')
+    kokoro_tool.kokoro_synthesize('Hello.')
+    assert placing.seen == [None] and placing.asked == []
+
+
+def test_kokoros_gpu_budget_is_what_its_gpu_server_measured():
+    """941 MB whole-process while speaking (audio.cpp CUDA 12.4, RTX 3070
+    Laptop, 14 Dec), under the owner's 1 GB per voice."""
+    from integrations.service_tools.vram_manager import VRAM_BUDGETS
+    assert VRAM_BUDGETS['tts_kokoro'][0] == 1.0
