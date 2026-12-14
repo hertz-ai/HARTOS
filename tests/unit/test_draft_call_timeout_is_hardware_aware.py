@@ -151,7 +151,7 @@ class TestDraftCallUsesTheTier:
         kw = _bundled_draft_call(dispatcher, monkeypatch, kind='api', tier=GpuTier.NONE)
         assert kw['timeout'] == 15
 
-    def test_the_timeout_is_not_a_literal_in_the_draft_call(self):
+    def test_source_guard_the_timeout_is_not_a_literal_in_the_draft_call(self):
         """AST guard: the pooled_post call in _dispatch_to_model must not pass
         a bare number, or the hardware awareness is silently lost again."""
         path = os.path.join(PROJECT_ROOT, 'integrations', 'agent_engine',
