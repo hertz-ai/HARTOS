@@ -189,6 +189,100 @@ def test_the_persons_next_message_completes_the_step(speech):
     assert run.state['sends'] == []
 
 
+# A third question's answer, distinct from the first, so the reply is
+# provably this turn's.
+_SALT = ("The sea is salty because rivers carry tiny bits of rock salt into "
+         "it, and the sun lifts the water away while the salt stays behind.")
+
+
+def _incomplete_steers(run, since):
+    """The synthesis's "not every action was done" steers posted after
+    steer number ``since``."""
+    head = run.rr._REUSE_SYNTHESIS_STEER_INCOMPLETE.split('{unrun}')[0]
+    return [s for s in run.state['steers'][since:] if s.startswith(head)]
+
+
+def test_a_warm_session_gives_the_third_question_its_written_answer(speech):
+    """rv_f436 F1.  The flow runs again in a warm session: turn 1 asks,
+    turn 2's reply finishes the run, turn 3 is a new question whose step
+    writes its answer.  The step's ledger task still reads COMPLETED from
+    the run before, so the wait is taken on ActionState only and the
+    ledger's BLOCKED reader (_reuse_held_action) cannot see it
+    (lifecycle_hooks.mark_action_waiting_for_user's known limit).  The
+    person must still get the written answer, not the "not every action
+    was done" report, and their next message closes the step."""
+    from agent_ledger.core import TaskStatus
+    run = _run(speech, first=lambda s: _SALT if s['turn'] == 'third' else _ANSWER,
+               resend=False)
+    run.turn('Why is the sky blue', 'request-1')
+    run.turn('Thanks!', 'request-2', kind='reply')
+    since = len(run.state['steers'])
+    reply = run.turn('And why is the sea salty?', 'request-3', kind='third')
+    # The shape this test exists for: a stale ledger copy, a hold the
+    # ledger reader cannot see, the 'reply' ask under this turn.
+    assert _task(run, 1).status == TaskStatus.COMPLETED, _task(run, 1).status
+    assert run.rr._reuse_held_action(run.key) is None
+    ask = run.L.ledger_open_ask(run.key, 1, 0) or {}
+    assert (ask.get('via'), ask.get('request_id')) == ('reply', 'request-3'), ask
+    assert reply == _SALT, reply
+    assert _incomplete_steers(run, since) == []
+    assert run.state['sends'] == []
+    run.turn('Got it, thank you', 'request-4', kind='reply')
+    answers = _task(run, 1).context.get(run.L.USER_INPUT_EVIDENCE_KEY) or []
+    assert answers and answers[-1]['answer'] == 'Got it, thank you', answers
+    assert run.L.ledger_open_ask(run.key, 1, 0) is None
+
+
+def test_a_warm_session_third_question_sent_keeps_the_send_path(speech):
+    """The bound of the F1 fix: on the same stale ledger copy a step that
+    SENDS its answer was never broken (rv_f436's probe s2), so the stale
+    hold is taken for a written answer only and a send keeps its own path,
+    _reply_with_the_send: the person gets the sent words once, as the reply."""
+    sent = _SALT + ' Want another?'
+
+    def first(state):
+        if state['turn'] != 'third':
+            return _ANSWER
+        if state['sends']:
+            return 'Waiting for the learner.'
+        return {'content': '', 'tool_calls': [{
+            'id': 'send_third', 'type': 'function',
+            'function': {'name': 'send_message_to_user',
+                         'arguments': json.dumps({'text': sent,
+                                                  'expects_reply': True})}}]}
+    run = _run(speech, first=first, resend=False)
+    run.turn('Why is the sky blue', 'request-1')
+    run.turn('Thanks!', 'request-2', kind='reply')
+    since = len(run.state['steers'])
+    reply = run.turn('And why is the sea salty?', 'request-3', kind='third')
+    ask = run.L.ledger_open_ask(run.key, 1, 0) or {}
+    assert (ask.get('via'), ask.get('request_id')) == ('send', 'request-3'), ask
+    assert reply == sent, reply
+    assert run.state['sends'] == [sent]
+    assert _incomplete_steers(run, since) == []
+
+
+def test_another_arrival_on_the_session_does_not_take_the_reply(speech):
+    """rv_f436 F2 (its probe P9).  Another arrival rewrites the session's
+    latest request id while the person's turn runs (a daemon tick landing
+    on a person's session is a documented live case).  The ask was recorded
+    under the turn's own id, so the reply is matched against that id, not
+    the session's latest, and the person still gets the written answer."""
+    holder = {}
+
+    def verdicts(state, aid, content):
+        holder['run'].rr.request_id_list[holder['run'].key] = 'request-other'
+        return _verdicts(state, aid, content)
+    run = holder['run'] = speech(actions=_flow(), verdict_script=verdicts,
+                                 assistant_script=_writes(_ANSWER, resend=False))
+    run.state.update(assistant_calls=[], verdicts=[])
+    reply = run.turn('Why is the sky blue', 'request-1')
+    ask = run.L.ledger_open_ask(run.key, 1, 0) or {}
+    assert (ask.get('via'), ask.get('request_id')) == ('reply', 'request-1'), ask
+    assert reply == _ANSWER, reply
+    assert _incomplete_steers(run, 0) == []
+
+
 # ── refused and re-steered as today ──────────────────────────────────────
 
 def test_a_control_json_is_not_a_written_answer(speech):

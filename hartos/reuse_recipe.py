@@ -410,7 +410,7 @@ from hartos.lifecycle_hooks import (
     hand_goal_to_its_person,
     mark_action_waiting_for_user, resume_from_user_input,
     record_ask_delivered, ledger_open_ask, asked_part, person_waits_on,
-    is_terminal_state,
+    person_waits_on_ask_from, is_terminal_state,
     record_user_answer, credited_early_send, get_registered_groupchat,
     held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
     ready_tool_jobs,
@@ -7132,15 +7132,31 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
     # as before.  Appended as the tail like the recoveries below (unless the
     # tail already is it), so the extractor delivers it.
     try:
+        # This turn's id, read as the ask writer reads it
+        # (_reuse_note_ask_and_wait): the session's latest id can be another
+        # arrival's by now (rv_f436 F2).
+        _this_turn = str(_reuse_turn_request_id(user_prompt)
+                         or request_id_list.get(user_prompt) or '')
         _held = _reuse_held_action(user_prompt)
+        # A warm session running a finished flow again holds on a stale
+        # ledger copy: the wait is taken on ActionState only, which the
+        # ledger reader above cannot see (mark_action_waiting_for_user's
+        # known limit).  person_waits_on_ask_from sees it, and a hold never
+        # moves the pointer.  A written answer only (rv_f436 F1): a sent
+        # question there already reaches the person through
+        # _reply_with_the_send below.
+        _stale_hold = (_held is None
+                       and person_waits_on_ask_from(user_prompt, _this_turn))
+        if _stale_hold:
+            _held = _reuse_current_action_id(user_prompt)
         _ask = (ledger_open_ask(user_prompt, _held,
                                 _reuse_action_flow(user_prompt, _held))
                 if _held is not None else None) or {}
         _question = _ask.get('question')
-        _this_turn = str(request_id_list.get(user_prompt) or '')
         if (isinstance(_question, str) and _question.strip()
                 and _this_turn and str(_ask.get('request_id') or '') == _this_turn
-                and _ask.get('via') in ('send', 'reply')):
+                and _ask.get('via') in (('reply',) if _stale_hold
+                                        else ('send', 'reply'))):
             _msgs = group_chat.messages
             # A sent question is the send's own text: the record keeps only
             # its first 1000 characters (record_ask_delivered), so a long
