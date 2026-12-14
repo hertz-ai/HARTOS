@@ -229,6 +229,45 @@ class TestAHeldStepRepliesWithItsQuestion:
             'the reply is the record\'s 1000-char cut, and the question at '
             'the end of the send is lost')
 
+    @pytest.mark.parametrize('stale', [False, True], ids=['fresh', 'stale'])
+    def test_a_send_that_carried_a_piece_replies_with_its_messages_words(
+            self, rr, monkeypatch, stale):
+        """rv_cf38 Q3, the #354 rule: the Assistant wrote a whole story as
+        its message's words and sent only the story's last line, the ask.
+        The send never gave the person the story, so the reply is the
+        message's words (_reuse_send_reply_text), as the gate's
+        _reply_with_the_send gives.  The held branch replied with the ask
+        line alone: on a fresh ledger since 18582f23e, and on a stale copy
+        since cf388bff1, where the gate had given the words before it.
+        RED on cf388bff1."""
+        import json
+        piece = 'Did you like the story about the brave little turtle?'
+        story = ('Here is your bedtime story. Little Turtle lived at the '
+                 'bottom of a quiet pond. One sunny morning he pushed his '
+                 'flippers and swam all the way to the lily pads.\n\n' + piece)
+        seed = 'seed of ' + THIS_TURN
+        send = dict(SEND_CALL, content=story, tool_calls=[{
+            'id': 'call_1', 'type': 'function', 'function': {
+                'name': 'send_message_to_user',
+                'arguments': json.dumps({'text': piece,
+                                         'expects_reply': True})}}])
+        history = [{'role': 'user', 'name': 'ChatInstructor', 'content': seed},
+                   dict(DISPATCH), send, dict(RECEIPT), dict(VERDICT)]
+        monkeypatch.setattr(rr, '_reuse_turn_start',
+                            {SESSION: {'seed_text': seed}}, raising=True)
+        if stale:
+            monkeypatch.setattr(rr, 'person_waits_on_ask_from',
+                                lambda user_prompt, rid: rid == THIS_TURN,
+                                raising=True)
+        posted, chat, rec = _run(rr, monkeypatch, held=None if stale else 1,
+                                 ask=_ask(question=piece), history=history)
+        assert rec.messages == []
+        assert posted is False
+        assert chat.messages[-1]['content'] == story, (
+            'the send carried only the last line of the story its message '
+            'wrote, and the reply was that line: the person never gets the '
+            'story')
+
     def test_a_later_send_in_the_turn_is_not_the_question(self, rr, monkeypatch):
         """Review of 6e1c93995: the reply read the turn's NEWEST delivered
         send, so a turn that asked and then sent "Take your time, Arjun!"

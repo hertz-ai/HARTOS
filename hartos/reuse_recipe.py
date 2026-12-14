@@ -6326,11 +6326,12 @@ def _reuse_send_reply_text(user_prompt, messages, sent):
     carried only a piece of them (_reuse_sending_message_words) and the
     answer rules take them (_reuse_message_is_user_answer); else the send.
 
-    The one rule for both places that reply with a send: the synthesis
-    gate's _reply_with_the_send and the finaliser's own send fallback in
-    get_agent_response.  Refused words (a seat's name, an agent mention)
-    leave the send the reply (rv_96a5 F1); a turn whose step gave up and
-    whose steered round wrote nothing gets the words too (rv_96a5 F4)."""
+    The one rule for every place that replies with a send: the synthesis
+    gate's _reply_with_the_send, its held-step branch (the send that asked)
+    and the finaliser's own send fallback in get_agent_response.  Refused
+    words (a seat's name, an agent mention) leave the send the reply
+    (rv_96a5 F1); a turn whose step gave up and whose steered round wrote
+    nothing gets the words too (rv_96a5 F4)."""
     words = _reuse_sending_message_words(user_prompt, messages, sent)
     if words and _reuse_message_is_user_answer(
             {'content': words, 'name': 'Assistant', 'role': 'assistant'}):
@@ -7161,11 +7162,17 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
             # question (review of f821c3942, MF-2: a 1313-char send).  The
             # record's text stays the answer when the window has no send.
             # Only the send that asked it: a later send this turn is not the
-            # question (review of 6e1c93995).
+            # question (review of 6e1c93995).  A send that carried only a
+            # piece of its message's words (a story, then its last line as
+            # the ask) replies with those words, by the one send-reply rule
+            # (_reuse_send_reply_text, #354; rv_cf38 Q3).
+            _words = False
             if _ask.get('via') == 'send':
-                _question = (_reuse_turn_delivered_send(user_prompt, _msgs,
-                                                        starts_with=_question)
-                             or _question)
+                _sent = _reuse_turn_delivered_send(user_prompt, _msgs,
+                                                   starts_with=_question)
+                if _sent:
+                    _question = _reuse_send_reply_text(user_prompt, _msgs, _sent)
+                    _words = _question != _sent
             elif _ask.get('via') == 'reply':
                 # The same cut for a written answer returned as the reply
                 # (#436): the person gets the whole line the record begins.
@@ -7178,10 +7185,13 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                               'name': 'Assistant',
                               'role': 'assistant'})
             try:
+                _what = ("the words its message wrote, of which the send "
+                         "carried only a piece, are" if _words
+                         else "the question is")
                 _ctx_safe_log(
                     'info',
                     f"[SYNTHESIS] action {_held} holds for the person and its "
-                    f"question went out this turn; the question is the reply, "
+                    f"question went out this turn; {_what} the reply, "
                     f"no steer posted (session: {user_prompt}, "
                     f"via={_ask.get('via')}, head={_question[:120]!r})")
             except Exception as _log_err:
