@@ -111,6 +111,24 @@ def test_a_remembered_failure_lapses_after_a_day(tmp_path, build_a, no_vault_key
     assert _pick(cat) == 'tts-better'
 
 
+def test_a_package_that_cannot_build_stays_skipped_for_the_build(tmp_path, build_a, no_vault_key, monkeypatch):
+    """#273, owner report 08: melotts 0.1.1's sdist always ends in pip's
+    metadata-generation-failed, yet a day later the same build tried it
+    again on every start.  A failure pip names as one that repeats is kept
+    for the build; a newer build still tries it once."""
+    path = tmp_path / 'c.json'
+    _catalog(path).mark_setup_failed(
+        'tts-better', "venv install failed: pip install 'melotts' failed after 1 attempt "
+        "(metadata-generation-failed: fails the same way on every try)")
+    cat = _catalog(path)
+    later = mc.time.time() + mc.SETUP_FAILURE_TTL_S + 1
+    monkeypatch.setattr(mc.time, 'time', lambda: later)
+    assert cat.get('tts-better').setup_failure_current() is True
+    assert _pick(cat) == 'tts-other'
+    monkeypatch.setattr(mc, '_BUILD', ['build-B'])
+    assert cat.get('tts-better').setup_failure_current() is False
+
+
 def test_a_successful_load_clears_the_failure_for_the_next_restart(tmp_path, build_a, no_vault_key):
     path = tmp_path / 'c.json'
     cat = _catalog(path)

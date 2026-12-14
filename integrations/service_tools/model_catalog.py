@@ -37,6 +37,21 @@ _BUILD = []
 #: install (tts/package_installer.py _CT2_FAILURE_TTL_S).
 SETUP_FAILURE_TTL_S = 24 * 3600
 
+#: pip's own error codes for an install that fails the same way on every try
+#: on this build and platform: the package cannot build its metadata, its
+#: requirements cannot be resolved, or no distribution exists for it here.
+#: Such a failure is kept for the build, not SETUP_FAILURE_TTL_S, and the
+#: installer does not retry it (Nunba tts/backend_venv.py).  #273: melotts
+#: 0.1.1 always ends in metadata-generation-failed.
+LASTING_INSTALL_ERRORS = ('metadata-generation-failed', 'ResolutionImpossible',
+                          'No matching distribution found')
+
+
+def lasting_install_error(text) -> str:
+    """The first of LASTING_INSTALL_ERRORS named in ``text``, or ''."""
+    text = str(text or '')
+    return next((code for code in LASTING_INSTALL_ERRORS if code in text), '')
+
 
 def _current_build() -> str:
     """This install's build identity, the node's code hash (precomputed on
@@ -1045,15 +1060,19 @@ class ModelEntry:
     def setup_failure_current(self) -> bool:
         """True when this row's setup failed on this build and platform, less
         than SETUP_FAILURE_TTL_S ago, and nothing it asked for has arrived
-        since.  A failure whose text starts "needs <KEY>:" (a gated download)
-        stops counting once <KEY> is in the environment or the key vault, so
-        storing the key brings the row back with no other writer."""
+        since.  A failure naming one of LASTING_INSTALL_ERRORS is kept for
+        the whole build (#273).  A failure whose text starts "needs <KEY>:"
+        (a gated download) stops counting once <KEY> is in the environment
+        or the key vault, so storing the key brings the row back with no
+        other writer."""
         if not (self.error_build and self.error
                 and self.error_build == _current_build()
-                and self.error_platform == sys.platform
-                and time.time() - (self.error_at or 0) < SETUP_FAILURE_TTL_S):
+                and self.error_platform == sys.platform):
             return False
         text = str(self.error)
+        if (time.time() - (self.error_at or 0) >= SETUP_FAILURE_TTL_S
+                and not lasting_install_error(text)):
+            return False
         if text.startswith('needs ') and ':' in text:
             key = text[len('needs '):text.index(':')].strip()
             if key and os.environ.get(key):
