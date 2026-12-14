@@ -163,6 +163,20 @@ _TEXTS = ('Loading model', 'the model is loading', 'model loading, please wait',
           'the request exceeds the available context size', 'CUDA out of memory')
 
 
+def _engine_error(url, text):
+    """The exception a turn ends with when the engine at ``url`` answers 503
+    with ``text``: the openai SDK's own InternalServerError on the real
+    httpx reply, as autogen re-raises it (measured 14 Dec 2026 on the real
+    autogen + openai against a loading engine: openai.InternalServerError,
+    status_code 503)."""
+    import httpx
+    import openai
+    status, body = error_body(text)
+    response = httpx.Response(status, request=httpx.Request('POST', url), json=body)
+    return openai.InternalServerError('Error code: %d - %r' % (status, body),
+                                      response=response, body=body)
+
+
 def test_t18_one_predicate_decides_loading_for_every_reader(entry, loading, monkeypatch):
     """T18, FAILS AT HEAD: for each engine message, user_facing_error and the
     requests-path mapping agree with says_loading, and each asks it: the
@@ -176,7 +190,7 @@ def test_t18_one_predicate_decides_loading_for_every_reader(entry, loading, monk
     rows = []
     for text in _TEXTS:
         with _calls_of(says_loading) as by_error:
-            ufe = user_facing_error(RuntimeError(text)) == C.LLM_LOADING_REPLY
+            ufe = user_facing_error(_engine_error(e.url, text)) == C.LLM_LOADING_REPLY
         e.answers(error_body(text))
         with turn('turn_t18'), _calls_of(says_loading) as by_mapping:
             mapped = _ask_the_entry(entry, monkeypatch, e.url) == C.LLM_LOADING_REPLY
@@ -193,3 +207,23 @@ def test_t18_one_predicate_decides_loading_for_every_reader(entry, loading, monk
         assert any('hart_intelligence_entry' in mods and 'core.http_pool' not in mods
                    for mods in by_mapping), (
             'the requests-path mapping decided %r without says_loading' % text)
+
+
+def test_t19_an_agent_named_for_loading_is_not_a_model_loading():
+    """T19 (rv_67cd F3), FAILS AT 67cdeb774: the plan sites hand
+    user_facing_error a RuntimeError carrying the agent's own name
+    (hart_intelligence_entry: 'the plan for {name} was not put on an
+    approval card ...').  An agent called "Model Loading Coach" is not a
+    model still loading: the person reads what did not happen, under the
+    could-not-finish prefix, not LLM_LOADING_REPLY.  The loading sentence
+    is for a 503 that says loading (is_loading_answer), the answer the
+    engine and the hook both give."""
+    from core import constants as C
+    from core.agent_tools import is_user_facing_error, user_facing_error
+    words = ('the plan for Model Loading Coach was not put on an approval '
+             'card (refused); nothing was built')
+    reply = user_facing_error(RuntimeError(words))
+    assert reply != C.LLM_LOADING_REPLY, (
+        'an agent name holding "model loading" read as the model still loading')
+    assert reply.endswith(words), 'the person would read %r' % reply
+    assert is_user_facing_error(reply)

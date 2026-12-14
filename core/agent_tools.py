@@ -157,12 +157,15 @@ def user_facing_error(e):
     honest and speakable.
     """
     text = str(e)
-    # A model still loading (llama-server's "Loading model", also in the wire
-    # hook's own answer once its wait ran out, #291E) reads as
-    # LLM_LOADING_REPLY, decided by the one predicate every reader asks.
-    # Before the internal markers: that answer's type is 'server_error'.
-    from core.llm_outbound_logger import says_loading
-    if says_loading(text):
+    # A model still loading reads as LLM_LOADING_REPLY: llama-server's 503
+    # "Loading model", and the wire hook's own 503 once its wait ran out
+    # (#291E).  Both reach here as the openai SDK's status error, so the
+    # status is asked too (is_loading_answer): an exception built from our
+    # own words, such as a plan named "Model Loading Coach", is not a load
+    # (rv_67cd F3).  Before the internal markers: that answer's type is
+    # 'server_error'.
+    from core.llm_outbound_logger import is_loading_answer
+    if is_loading_answer(getattr(e, 'status_code', None), text):
         from core.constants import LLM_LOADING_REPLY
         return LLM_LOADING_REPLY
     low = text.lower()
