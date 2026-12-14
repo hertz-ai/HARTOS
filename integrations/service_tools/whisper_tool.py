@@ -2101,11 +2101,111 @@ def _ask_for_gpu_room(model_size: str, vram_key: str) -> None:
         logger.warning("STT: GPU room was not asked for %s", vram_key, exc_info=True)
 
 
+class _LiveTurn:
+    """One live decode's place in the line (_DecodeTurns).  Its stream gives
+    it up when the utterance's final is asked; ``undecoded`` says the decode
+    was still waiting then and never ran."""
+    __slots__ = ('given_up', 'undecoded')
+
+    def __init__(self):
+        self.given_up = False
+        self.undecoded = False
+
+
+class _DecodeTurns:
+    """Whose audio the one Whisper decodes next.
+
+    The worker answers one request at a time and took them in whatever order
+    its lock handed out, so a final could wait behind another stream's live
+    decodes.  c9eb2fc0b kept Whisper free for the final by spacing live
+    decodes out by their own cost; live 2026-12-14 08:46 IST that left a
+    phone's 3.5 s utterance one live decode.  Owner 2026-12-14: "spacing shd
+    not be always , we just queue and prioritise the segment cancelling old
+    when final segment arrives".
+
+    One request is answered at a time, as before.  A request whose words
+    someone waits for (a final, an upload, a language detect) goes before
+    every waiting live decode, in the order asked; live decodes go in the
+    order asked when no such request waits.  A live decode still waiting when
+    its stream gave it up is never decoded: the final holds the same audio
+    and more.  One the worker has begun is not stopped (it cannot be), and
+    its words are true.
+
+    Scalability: two short lists under one condition; a stream has at most
+    one live decode waiting, so the lists are as long as the open streams.
+    """
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._decoding = False
+        self._waited_for = []
+        self._live = []
+
+    @staticmethod
+    def live() -> _LiveTurn:
+        return _LiveTurn()
+
+    def take(self, turn: Optional[_LiveTurn] = None, live: bool = False) -> bool:
+        """Wait for this request's turn.  False: a live decode given up while
+        it waited (nothing is held, done() is not owed)."""
+        place = object()
+        line = self._live if live else self._waited_for
+        with self._changed:
+            line.append(place)
+            try:
+                while True:
+                    if turn is not None and turn.given_up:
+                        turn.undecoded = True
+                        return False
+                    if (not self._decoding and line[0] is place
+                            and not (live and self._waited_for)):
+                        self._decoding = True
+                        return True
+                    self._changed.wait()
+            finally:
+                line.remove(place)
+                self._changed.notify_all()
+
+    def done(self) -> None:
+        with self._changed:
+            self._decoding = False
+            self._changed.notify_all()
+
+    def give_up(self, turn: _LiveTurn) -> None:
+        with self._changed:
+            turn.given_up = True
+            self._changed.notify_all()
+
+
+_stt_turns = _DecodeTurns()
+
+#: In an answer from _stt_call: the request was a live decode given up before
+#: its turn, so nothing was decoded (_DecodeTurns).
+UNDECODED = 'undecoded'
+
+
 def _stt_call(req: dict) -> dict:
     """The ONE parent-side entry to the STT worker.
 
     Every STT request (file transcribe, language detect, the streaming
-    buffer) goes through here so each carries the faster-whisper size the
+    buffer) goes through here, in its turn (_DecodeTurns): a live decode
+    (a transcribe with ``closed`` False) gives way to every other request,
+    and carries its stream's _LiveTurn on this thread (_decode_timing).
+    """
+    live = req.get('op') == 'transcribe' and req.get('closed') is False
+    turn = getattr(_decode_timing, 'live_turn', None) if live else None
+    if not _stt_turns.take(turn, live):
+        return {'text': '', UNDECODED: True}
+    try:
+        return _stt_answer(req)
+    finally:
+        _stt_turns.done()
+
+
+def _stt_answer(req: dict) -> dict:
+    """One STT request answered, at the size and in the place decided here.
+
+    Each request carries the faster-whisper size the
     parent decided for this worker, and the worker's VRAM booking key
     matches that size before the spawn books it.
 
@@ -4013,9 +4113,9 @@ async def _stt_stream_handler(websocket):
     # time beside it, a window it could not start is skipped for a newer one;
     # finals run beside it too and leave in the order spoken.
     interim_task = None
-    # Where in the connection the newest interim started and was seen done
-    # (bytes received): what it cost, in the person's own audio.
-    interim_span = [0, 0]
+    # The newest interim's place in Whisper's line (_DecodeTurns): given up
+    # when its utterance's final is asked, so one still waiting is not decoded.
+    interim_turn = None
     final_task = None
     received = 0
     ended_by = None
@@ -4090,6 +4190,11 @@ async def _stt_stream_handler(websocket):
         # Every open-mic final is judged by its labels, the stream's first
         # second too (C2).
         nonlocal final_task
+        # The interim still waiting for Whisper is given up: this final holds
+        # its audio and more.  One already decoding goes on (the worker
+        # answers one request at a time, so the final could not start sooner).
+        if interim_turn is not None:
+            _stt_turns.give_up(interim_turn)
         # A final leaves after the final before it and after any interim
         # still decoding, so a stale interim never lands after its final.
         before = [t for t in (final_task, interim_task) if t is not None]
@@ -4379,33 +4484,25 @@ async def _stt_stream_handler(websocket):
             # on the newest window once it is done, so interims never queue up
             # behind the speaker.
             #
-            # And an interim is followed by as much of the person's audio as
-            # it took to come back (one for one) before the next starts: live
-            # words cost what the decode costs, so under load they thin out by
-            # themselves and Whisper is free for the final (owner 2026-12-12:
-            # "reduce the frequency of decode but get to final faster").  Not
-            # on an open mic whose labels do not act: there the interim is
-            # what hears the pause (_quiet_heard), and spaced by its cost a
-            # slow decode missed it, so the turn ended only at the buffer's
-            # ceiling (review of c9eb2fc0b: 23.5 s late in 2 of 12 phases).
-            if interim_task is not None and interim_task.done() and not interim_span[1]:
-                interim_span[1] = received
-            hears_pause = bool(call_id or continuous) and not labels_act
+            # Nothing spaces the interims further (c9eb2fc0b followed each by
+            # as much audio as it took to come back, which left a phone's
+            # 3.5 s utterance one live decode, 2026-12-14).  Whisper is kept
+            # for the final by the order requests are answered in: a final
+            # goes before every waiting live decode, and this stream's own is
+            # given up when its final is asked (_DecodeTurns, _finalize).
             if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
-                    and (hears_pause or received - interim_span[1]
-                         >= interim_span[1] - interim_span[0])
                     and (not labels_act or labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size
-                interim_span[:] = [received, 0]
+                interim_turn = _stt_turns.live()
                 interim_task = asyncio.ensure_future(_send_interim(
                     websocket, interim_buf, stt_lang,
                     on_words=functools.partial(_words_shown, shown['utterance']),
                     on_quiet=functools.partial(_quiet_heard, shown['utterance']),
                     person=user_id if user_id and not call_id else None,
-                    record=record, end=received))
+                    record=record, end=received, turn=interim_turn))
 
     except Exception as e:
         ended_by = e
@@ -4440,7 +4537,8 @@ async def _stt_stream_handler(websocket):
 
 
 async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
-                        on_quiet=None, person=None, record=None, end=None) -> None:
+                        on_quiet=None, person=None, record=None, end=None,
+                        turn=None) -> None:
     """Decode one interim window on a thread and send its words, if any.
 
     Runs beside the stream's reader (see _stt_stream_handler), never in it.
@@ -4448,13 +4546,24 @@ async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
     page was shown words for this utterance.  ``person``: the user whose own
     mic this is, None for a call (_narrowing_languages).  ``record``: the
     stream's hearing record (#336), told where the window ends in the
-    connection (``end``, bytes) and how many words it decoded."""
+    connection (``end``, bytes) and how many words it decoded.  ``turn``:
+    this decode's place in Whisper's line (_DecodeTurns); given up while it
+    waited, nothing was decoded and nothing is recorded."""
     import asyncio
-    import functools
+
+    def _decode():
+        # The turn rides this thread to _stt_call, as the decode's timing
+        # rides it back; the thread is the pool's, so it is cleared after.
+        _decode_timing.live_turn = turn
+        try:
+            return _transcribe_with_quiet(interim_buf, stt_lang, person=person)
+        finally:
+            _decode_timing.live_turn = None
     try:
         text, lang, quiet = await asyncio.get_running_loop().run_in_executor(
-            None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang,
-                                    person=person))
+            None, _decode)
+        if turn is not None and turn.undecoded:
+            return
         nbytes = interim_buf.getbuffer().nbytes
         # ``on_quiet``: how long the model's words have been stopped; the
         # handler ends the utterance on it (STREAM_PAUSE_SECONDS).
@@ -4661,6 +4770,10 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             # replace.
             'closed': False if keep_buffer else kind,
         })
+        if result.get(UNDECODED):
+            # A live decode given up before its turn: nothing was decoded, so
+            # the last answer's notice stands.
+            return ('', 'unknown')
         _stt_last_notice = None
         # The phone route's own rule (voice_transcribe, hart_intelligence_
         # entry): an error with no words is a failed decode, whatever its

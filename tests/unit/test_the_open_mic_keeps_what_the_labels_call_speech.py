@@ -17,8 +17,8 @@ model (a span wherever a window holds a voice):
     second (C2, pipeline plan 12-03): room in it is cut and never decoded,
     and a first word the labels hear is kept;
   * while the labels act an interim is decoded only once the buffer holds
-    speech they labelled, and after as much audio as the one before it took
-    to come back; the turn is one whole decode at the labelled pause;
+    speech they labelled, one at a time, the next as soon as the one before
+    it is done; the turn is one whole decode at the labelled pause;
   * a labelled pause of STREAM_PAUSE_SECONDS ends the utterance;
   * an answer is placed by its own window's time, and acts on nothing once
     the utterance it was asked for has ended;
@@ -241,13 +241,15 @@ class SpeechThenALabelledPause(unittest.TestCase):
                 self.assertTrue(len(_loud(audio)), 'an interim decoded room alone')
         self.assertEqual(socket.finals(), [SAID])
 
-    def test_a_slow_interim_is_followed_by_as_much_quiet_from_whisper(self):
-        # The owner 2026-12-12: "we could reduce the frequency of decode but
-        # get to final faster".  Live words cost what the decode costs: an
-        # interim that took N seconds of the person's speech to come back is
-        # followed by N seconds with no interim, so under load Whisper is free
-        # at least half of the speaking time and the final finds it idle.
-        # The cost is counted in the audio that arrived, as the labels count.
+    def test_the_next_interim_starts_when_the_slow_one_is_done(self):
+        # The owner 2026-12-14: "spacing shd not be always , we just queue and
+        # prioritise the segment cancelling old when final segment arrives".
+        # c9eb2fc0b followed an interim that took N seconds of the person's
+        # speech with N seconds of none, to keep Whisper free for the final;
+        # live it left a phone's 3.5 s utterance one live decode (08:46 IST,
+        # build #49).  The final's place is kept by the order requests are
+        # answered in (_DecodeTurns), so the next interim starts on the newest
+        # window as soon as the one before it is done.
         room, voice = _frames(20.0, ROOM), _frames(14.0, VOICE)
         first_voice = 1 + len(room)                  # the message a voice starts at
         release_at = first_voice + int(6.0 * RATE * 2 / FRAME_BYTES)
@@ -267,8 +269,8 @@ class SpeechThenALabelledPause(unittest.TestCase):
         self.assertGreaterEqual(len(starts), 2, 'no interim after the slow one')
         cost = release_at - starts[0]                # messages the slow interim spanned
         self.assertGreater(cost, 0)
-        self.assertGreaterEqual(starts[1] - release_at, cost - 1,
-                                'the next interim did not wait out the slow one\'s cost')
+        self.assertLess(starts[1] - release_at, cost - 1,
+                        'the next interim waited out the slow one\'s cost')
         self.assertEqual(socket.finals(), [SAID])
 
     def test_an_interim_that_decides_the_pause_is_not_spaced_by_its_cost(self):
