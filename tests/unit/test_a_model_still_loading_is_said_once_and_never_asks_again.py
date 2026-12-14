@@ -139,9 +139,10 @@ def test_t12_the_casual_path_says_the_loading_sentence_only_after_the_wait(
     loads, then maps the last loading answer to LLM_LOADING_REPLY.  At HEAD
     the first 503 is mapped at once, after one send.
 
-    The seam is the real one (_ask_the_entry).  The copy file's
-    ``_error_reply`` is a hand mirror of the mapping, the anti-pattern this
-    test replaces: a mirror passes while the real site drifts."""
+    The seam is the real one (_ask_the_entry).  The copy file's hand mirror
+    of the mapping (``_error_reply``) was the anti-pattern this test
+    replaces: a mirror passes while the real site drifts (it did, rv_6ba1
+    F1), and it is now gone."""
     from core import constants as C
     from core.http_pool import LLM_COMPLETION_TIMEOUT
     e, clock = loading.engine, loading.clock
@@ -186,12 +187,15 @@ def test_t18_one_predicate_decides_loading_for_every_reader(entry, loading, monk
     outside pooled_post's own wait.  A 500 that says "Loading model" is a
     load for neither (rv_07ae F1: at 07ae8c168 the mapping still asked the
     words alone, so for that answer a casual turn said the model was loading
-    and an agent turn did not)."""
+    and an agent turn did not).  Whatever the answer, the casual turn's
+    person reads one of the two sentences and never the engine's words
+    (live 2026-08-18 it read "I couldn't process that request - Loading
+    model"); this replaces the copy file's words-only mirror (rv_6ba1 F1)."""
     from core import constants as C
     from core.agent_tools import user_facing_error
     is_loading_answer = loading.hook.is_loading_answer
     e = loading.engine
-    rows = []
+    rows, leaked = [], []
     for status in (503, 500):
         for text in _TEXTS:
             with _calls_of(is_loading_answer) as by_error:
@@ -199,8 +203,15 @@ def test_t18_one_predicate_decides_loading_for_every_reader(entry, loading, monk
                     _engine_error(e.url, text, status)) == C.LLM_LOADING_REPLY
             e.answers(error_body(text, status=status))
             with turn('turn_t18'), _calls_of(is_loading_answer) as by_mapping:
-                mapped = _ask_the_entry(entry, monkeypatch, e.url) == C.LLM_LOADING_REPLY
+                reply = _ask_the_entry(entry, monkeypatch, e.url)
+            mapped = reply == C.LLM_LOADING_REPLY
+            if (reply not in (C.LLM_LOADING_REPLY, C.LLM_GENERIC_ERROR_REPLY)
+                    or text.lower() in str(reply).lower()):
+                leaked.append((status, text, reply))
             rows.append((status, text, ufe, mapped, by_error, by_mapping))
+    assert not leaked, (
+        '(status, engine text, what the person read) outside the two '
+        'sentences: %r' % leaked)
     disagree = [(s, t, u, m) for s, t, u, m, _, _ in rows
                 if not u == m == bool(is_loading_answer(s, t))]
     assert not disagree, (
