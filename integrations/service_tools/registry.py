@@ -249,7 +249,8 @@ def sole_endpoint_function(tool_name: str, tool: Any) -> Optional[str]:
     so does CREATE's per-step attach (create_recipe.
     _attach_named_for_create_step, through text_named_tools, since
     739409e08).  REUSE's per-step attach reads only the step's tool names
-    and its leading "crawl4ai: ..." title, so on a prose-only step in a
+    and the names between ':' and ',' in its title
+    (reuse_recipe._tool_name_candidates), so on a prose-only step in a
     replay the check holds it to crawl4ai_crawl and the named attach offers
     nothing (rv_942a's review of 942adc571 counted 18 saved desktop actions
     of that shape; rv_7394's of 739409e08 names the gap).
