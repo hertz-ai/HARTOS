@@ -23,7 +23,7 @@ af = importlib.import_module('integrations.service_tools.avatarforcing_tool')
 ml = importlib.import_module('integrations.service_tools.model_lifecycle')
 
 FACE = 'video_gen-avatarforcing'
-PHON = 'phonetic-pasketti'
+PHON = 'phonetic-xlsr53'
 
 
 @pytest.fixture

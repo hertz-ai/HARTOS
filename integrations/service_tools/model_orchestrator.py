@@ -263,9 +263,13 @@ class ModelOrchestrator:
                         f'on {entry.device} (type={model_type}, caller={caller})'
                     )
                 else:
+                    # Nothing fitted, or the row that fitted did not load: auto_load
+                    # answers None for both, and the line before this one says which
+                    # (and, for a worker whose start failed, what kind of failure).
+                    # It used to say "no fit" for a model that fitted and died.
                     logger.warning(
-                        f'ensure_loaded_async: no {model_type} fit '
-                        f'(caller={caller})'
+                        f'ensure_loaded_async: {model_type} is not loaded: nothing '
+                        f'fitted, or its load failed (caller={caller})'
                     )
             except Exception as e:
                 logger.error(f'ensure_loaded_async: worker crashed: {e}')
@@ -347,6 +351,22 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         fit = entry.matches_compute(
             cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+        # Any swap made for this load (Step 1 just below, the yield, or the generic one further
+        # down) is given back on every exit where the load does not end on the GPU (review
+        # rv_face5 G1).
+        undo_owed = False
+        # #181: a row with no CPU arm (the face, media_agent.py) that fits the card but would leave
+        # it over the lifecycle's pressure line is unloaded by pressure once idle (live 12-08:
+        # replies heard, not seen).  Its load asks Step 1 first (the 4B's projector to the CPU,
+        # owner 12-02 "projector first"); a row with a CPU arm loads as before.
+        if (fit == 'gpu' and entry.supports_gpu and entry.vram_gb > 0
+                and entry.model_type != 'llm' and not entry.pinned
+                and not (entry.supports_cpu or entry.supports_cpu_offload)):
+            from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
+            if (get_model_lifecycle_manager().load_crosses_vram_line(
+                    self._lifecycle_name(entry), entry.vram_gb)
+                    and self._step_chat_model_down(entry)):
+                undo_owed = True
         # A row gives the GPU up to the model types it lists (ModelEntry.gpu_yields_to, data on the
         # rows) only when the two do not fit on it together: with room, both run (owner 2026-11-29:
         # "AVATAR FORCING OR VIDEO FACE OFF WHEN PHONETIC MODEL LOADED" ... "BUT WITH MORE VRAM WE
@@ -361,9 +381,6 @@ class ModelOrchestrator:
         # fit or the load fails (undo_swap); and the person is told once the load is on the GPU
         # (review rv_face5 M1: never before the outcome).
         moved = []
-        # Any swap made for this load (the yield above or the generic one below) is given back on
-        # every exit where the load does not end on the GPU (review rv_face5 G1).
-        undo_owed = False
         if fit != 'gpu' and cs['gpu_available'] and entry.supports_gpu and entry.vram_gb > 0:
             yielders = self.rows_yielding_to(entry)
             freed = sum(o.vram_gb or 0.0 for o in yielders)
@@ -852,6 +869,7 @@ class ModelOrchestrator:
         'stt-faster-whisper-base':   'whisper_base',
         'stt-faster-whisper-small':  'whisper_small',
         'stt-faster-whisper-medium': 'whisper_medium',
+        'stt-faster-whisper-turbo':  'whisper_large_turbo',
         'stt-faster-whisper-large':  'whisper_large',
         # STT — sherpa-onnx (CPU-only ONNX, no GPU VRAM)
         'stt-sherpa-moonshine-tiny':  'sherpa_moonshine_tiny',
@@ -975,7 +993,7 @@ class ModelOrchestrator:
             True``.  Survive passive idle sweep (phase 7).  No
             pressure path unloads them either: the lifecycle never
             unloads a language-model record (llama-server owns that
-            memory; model_lifecycle._is_language_model), so the flag
+            memory; ModelState.is_language_model), so the flag
             only caps the record's priority at IDLE.
             Before this distinction, the 2026-04-11 incident showed
             the 4B being killed every 5 minutes mid-session because
@@ -989,8 +1007,7 @@ class ModelOrchestrator:
         """
         try:
             from integrations.service_tools.model_lifecycle import (
-                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority,
-                carry_crash_state)
+                get_model_lifecycle_manager, ModelState, ModelDevice, ModelPriority)
             mlm = get_model_lifecycle_manager()
             device = (ModelDevice.GPU if entry.device == 'gpu'
                       else ModelDevice.CPU if entry.device in ('cpu', 'cpu_offload')
@@ -1043,7 +1060,8 @@ class ModelOrchestrator:
                 # evicted the pinned voice (walk 2026-11-23, tts-mms-tts).
                 _was = mlm._models.get(offload_name)
                 if _was is not None:
-                    _pinned = _pinned or _was.pinned
+                    # A temporary pin (set_pinned, #220) is carried as one, below.
+                    _pinned = _pinned or (_was.pinned and not _was.pin_temporary)
                     _pressure_evict_only = (_pressure_evict_only
                                             or _was.pressure_evict_only)
                 _staged = mlm._persisted_hints.get(offload_name) or {}
@@ -1062,13 +1080,22 @@ class ModelOrchestrator:
                 # got a flat 300 s, whatever its row said (review of
                 # 5ecf725e8).  A row that names none keeps the default.
                 # A (re)start is not recovery: the crash record stays (review rv_58b).
-                carry_crash_state(_was, mlm._models[offload_name])
+                mlm._models[offload_name].carry_crash_state_from(_was)
+                # Nor does it end a use: the in-use mark (inference_guard) stays,
+                # and one taken before the model was tracked is applied.
+                mlm._models[offload_name].carry_in_use_from(_was, _staged)
+                # Nor a temporary pin: the keep's end still clears it (#220).
+                mlm._models[offload_name].carry_temporary_pin_from(_was, _staged)
+                _pin_temporary = mlm._models[offload_name].pin_temporary
+                if not _staged:
+                    mlm._persisted_hints.pop(offload_name, None)
                 _idle_s = getattr(entry, 'idle_timeout_s', None)
                 if _idle_s is not None:
                     mlm._models[offload_name].idle_timeout_s = float(_idle_s)
             if hasattr(mlm, 'notify_access'):
                 mlm.notify_access(offload_name, proves_health=False)
             _policy = ('pinned' if _pinned
+                       else 'pinned (temporary)' if _pin_temporary
                        else 'pressure_evict_only' if _pressure_evict_only
                        else 'default_idle_evict')
             logger.info(
@@ -1135,10 +1162,55 @@ class ModelOrchestrator:
     def _lifecycle_name(entry: ModelEntry) -> str:
         """The name ModelLifecycleManager tracks this row under: its offload-table key when it
         has one (e.g., 'stt-whisper-large' → 'whisper', 'video_gen-avatarforcing' →
-        'avatarforcing'), else its catalog id."""
+        'avatarforcing'), else its catalog id.
+
+        A faster-whisper row's second word is its engine ('stt-faster-whisper-small' gives
+        'faster'), so it read as its catalog id while its worker marks its use, its hold and its
+        open mic under 'whisper' (whisper_tool._stt_tool).  A swap made for it then named a holder
+        the lifecycle never finds, which reads as still holding, and the chat model's step down
+        would never be given back (#393).  Such a row is named by the first word of its budget
+        key instead ('whisper_small' gives 'whisper'), read from the orchestrator's own map: of
+        the rows it lists, only the faster-whisper ones get another name by this."""
         from integrations.service_tools.model_lifecycle import CPU_OFFLOAD_TABLE
         name = entry.id.split('-')[1] if '-' in entry.id else entry.id
+        if name not in CPU_OFFLOAD_TABLE:
+            name = ModelOrchestrator._CATALOG_TO_VRAM_KEY.get(entry.id, '').split('_')[0]
         return name if name in CPU_OFFLOAD_TABLE else entry.id
+
+    def make_gpu_room(self, model_id: str, fits_now: Callable[[], bool]) -> bool:
+        """Step 1 of the swap and nothing after it (_step_chat_model_down), for a model that
+        already runs off the GPU and whose start does not come through load(): the STT worker,
+        which starts on the CPU at once when the card is short and moves to the GPU by itself
+        when room is there (whisper_tool._stt_call, #333).  Build #40 (10 Dec 15:51 IST) it came
+        back from its idle stop on the CPU with 0.87 GB free and decoded at p90 26.8 s, because
+        nothing asked for room on its behalf (#393).
+
+        Only that step, never the swap's eviction (request_swap), which closes whichever other
+        model its own order picks.  Owner, 10 Dec: which model gives way "depends on what the
+        primary functionality or task is", "ideally no sensory loss", and it is the model's
+        choice from context, not a fixed order.  The chat model's step closes nothing: it keeps
+        answering, and reads pictures more slowly.  When the step cannot be made, no room is
+        made here and the worker stays on the CPU.
+
+        ``fits_now``: the caller's own placement question, asked after the step.  When it still
+        says no, the step is given back at once (_undo_swap), as load() gives back a swap whose
+        load does not fit.  True when room was made and it fits.
+
+        The step waits for the chat model's gap and restarts it, so the caller asks from a
+        thread of its own, never inside a request.  As in load(), nothing is asked on a box with
+        no GPU or for a row that needs none."""
+        entry = self._catalog.get(model_id)
+        if not entry:
+            return False
+        cs = self._get_compute_state()
+        if not (cs['gpu_available'] and entry.vram_gb > 0):
+            return False
+        if not self._step_chat_model_down(entry):
+            return False
+        if fits_now():
+            return True
+        self._undo_swap(entry, 'it still does not fit')
+        return False
 
     def _attempt_swap(self, needed: ModelEntry, cs: dict,
                       evict_target: Optional[ModelEntry] = None) -> bool:

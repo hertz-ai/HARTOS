@@ -533,11 +533,17 @@ def push_recipe(prompts_dir: str, prompt_id, user_id: str = '',
 
 
 def settled_since_last_push(prompts_dir: str, prompt_id) -> bool:
-    """True when *prompt_id*'s files on this node are the bundle its last
-    stored push sent, and that send was settled on the parent (note_settled):
-    there is nothing to send again.  False when the cache cannot say."""
+    """True when there is nothing to send again: *prompt_id*'s files on this
+    node are the bundle its last stored push sent, that send was settled on
+    the parent (note_settled), and it kept the id the parent knows the agent
+    by (``central_id``, recorded_central_ids).  A push settled before the id
+    was kept (#346) is not settled, so it is sent once more and its id is
+    recorded.  The one rule for every sender: CREATE's finish and the boot
+    resend (integrations.social.sync_engine).  False when the cache cannot
+    say."""
     entry = _load_push_cache().get(str(prompt_id)) or {}
-    if not (entry.get('source_checksum') and entry.get('settled')):
+    if not (entry.get('source_checksum') and entry.get('settled')
+            and entry.get('central_id')):
         return False
     envelope = build_envelope(prompts_dir, prompt_id)
     return bool(envelope) and envelope['checksum'] == entry['source_checksum']

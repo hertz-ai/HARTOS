@@ -429,6 +429,7 @@ class Notification(Base):
         'agent_game_sound_review': 'A new game sound',
         'agent_consent_request': 'An agent needs your consent',
         'agent_ask': 'Your agent asks you something',
+        'agent_task_ready': 'Ready for you',
         'follow': 'New follower',
         'like': 'New like',
         'comment': 'New comment',

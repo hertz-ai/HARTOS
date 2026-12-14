@@ -799,8 +799,8 @@ class Qwen08BBackend(VisionBackend):
         "Selectable", not "serving": the launch path asks _is_serving().
 
         The weights are looked for by the launch's own lookup, _model_files
-        (the catalog row's file name; the folder it recorded, Nunba's
-        models-folder rule, ~/.trueflow/models).  It was a second lookup, a
+        (the catalog row's file name; the folders its docstring lists, in
+        order).  It was a second lookup, a
         literal name in ~/.nunba/models and ~/.trueflow/models only, so
         weights the launch would start (a custom NUNBA_MODELS_DIR, a saved
         models_dir, the catalog's folder) were never selected (review of
@@ -959,7 +959,7 @@ class Qwen08BBackend(VisionBackend):
         """Who already listens on this backend's port -- why it must not
         spawn a server there -- or '' when the OS shows nobody listening.
 
-        Read from the OS socket table (core.resource_governor._listen_rows,
+        Read from the OS socket table (core.resource_governor.listen_rows,
         the one reader of it), not from /health: _is_serving() calls a server
         down when it answers 503 while it loads, takes longer than 2 s, or
         cannot be reached by the caller (a test's network seal), and on
@@ -973,8 +973,8 @@ class Qwen08BBackend(VisionBackend):
         root) is '': the launch goes on as it did before it asked.
         """
         try:
-            from core.resource_governor import _listen_rows
-            rows = _listen_rows((self._port,))
+            from core.resource_governor import listen_rows
+            rows = listen_rows((self._port,))
         except Exception as e:
             logger.info(f"Qwen3.5-0.8B: the socket table could not be read ({e}); "
                         f"not known whether port {self._port} is held")
@@ -997,8 +997,9 @@ class Qwen08BBackend(VisionBackend):
         folder.  Folders, first hit wins: the one the row's local_path names
         (where the loader that fetched the weights put them); the LLM models
         folder by Nunba's one storage rule, LlamaInstaller.resolve_models_dir
-        (llama_installer.py ~:446), where Nunba is importable, else that
-        rule's default ~/.nunba/models; then ~/.trueflow/models.
+        (llama_installer.py ~:446), where Nunba is importable; that rule's
+        default ~/.nunba/models, also when the rule names another folder
+        (Nunba's launch walk looks there too); then ~/.trueflow/models.
 
         The weights count only when whole, by the one completeness rule
         Nunba's get_model_path asks too: model_catalog.gguf_complete at
@@ -1016,14 +1017,20 @@ class Qwen08BBackend(VisionBackend):
             return None, None
         files = entry.files or {}
         home = os.path.expanduser('~')
+        # The rule's default folder is searched even when the rule names
+        # another: a moved models folder (12-05, F:\NunbaModels) left the 0.8B
+        # here, Nunba's launch walk still found it, and this lookup alone
+        # called it absent, so the camera got the 4 GB MiniCPM (12-07, 5 of 6
+        # starts).
+        default_dir = os.path.join(home, '.nunba', 'models')
         try:
             from llama.llama_installer import LlamaInstaller   # Nunba, when present
             models_dir = str(LlamaInstaller.resolve_models_dir())
         except Exception as e:
             logger.debug(f"Qwen3.5-0.8B: Nunba's models folder rule not here ({e})")
-            models_dir = os.path.join(home, '.nunba', 'models')
+            models_dir = default_dir
         dirs = [os.path.dirname(entry.local_path)] if entry.local_path else []
-        dirs += [models_dir, os.path.join(home, '.trueflow', 'models')]
+        dirs += [models_dir, default_dir, os.path.join(home, '.trueflow', 'models')]
 
         def first(*parts, usable=os.path.isfile):
             if not all(parts):

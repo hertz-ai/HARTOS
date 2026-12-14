@@ -230,8 +230,8 @@ def _com_done(initialised) -> None:
         try:
             import pythoncom
             pythoncom.CoUninitialize()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug('COM uninitialise skipped: %s', e)
 
 
 # ── The decision about a keystroke ───────────────────────────────────────

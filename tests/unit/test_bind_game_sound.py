@@ -906,6 +906,28 @@ def test_an_unsigned_answer_on_the_card_changes_nothing(store_dir):
     assert _bgm(agent)['url'] == 'https://node/a.mp3'
 
 
+def test_a_card_answer_never_saves_over_a_store_that_did_not_load(store_dir):
+    """Review rv_back F2: the card read a person's store file that exists
+    but does not load (half-written) as empty, and saved the verdict over
+    it, so everything else they kept there was gone.  The card saves
+    through cache_loaders.set_agent_data_key, which leaves such a file as
+    it is and says nothing was applied."""
+    from core import cache_loaders
+    cache_loaders.save_agent_data(4242, _SEED)
+    own_file = cache_loaders._agent_data_path(agent_tools.person_store_for(VISITOR, 4242))
+    half_written = '{"data": {"progress": {"level": 3}, "games"'
+    with open(own_file, 'w', encoding='utf-8') as f:
+        f.write(half_written)
+
+    body, code = agent_tools.answer_game_sound_card(
+        '4242', 'game_sound:eng-01:bgm', False, 'too jangly', VISITOR)
+
+    assert (code, body['applied']) == (200, False)
+    with open(own_file, encoding='utf-8') as f:
+        assert f.read() == half_written
+    assert _bgm(_on_disk(4242))['url'] == 'https://node/a.mp3'
+
+
 def test_a_second_rejection_never_brings_the_first_back():
     """Review of c48e90601, F1: reject the agent's take U, get a take of
     your own W, reject W too, and U played again, because only the last
