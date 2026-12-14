@@ -4530,6 +4530,18 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         if helper_fun.yield_between_rounds(groupchat.messages):
             return None
         messages = groupchat.messages
+        # A tool call goes to the agent whose function map holds it, as in the
+        # main group (_agent_that_executes: this selector returns before
+        # autogen's own func_call_filter).  Without it the timer agent's call
+        # went straight to verify1 and never ran: live 14 Dec 01:48 on build
+        # #48, agent 358's daily job proposed fetch_news_feeds three times,
+        # each judged with "(none recorded)", and nothing reached the person.
+        # First, as in the main group, so a call with no text is routed too.
+        _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
+        if _ag is not None:
+            current_app.logger.info(
+                f"timer: tool_call {_funcs} -> {_ag.name} (holds the function)")
+            return _ag
         # visual_context = helper_fun.get_visual_context(user_id)
         # if visual_context:
         #     groupchat.messages.insert(-1,{'content':visual_context,'role':'user','name':'helper'})
