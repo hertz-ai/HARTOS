@@ -1954,10 +1954,10 @@ HTML_ELEMENTS: frozenset = frozenset(
     'tfoot th thead time title tr track tt u ul var video wbr xmp'.split())
 
 # The elements a line of text starts and ends at: the HTML standard's blocks,
-# list items, table parts, a line break and a rule.  The one list for every
-# reader that turns HTML into words: core.agent_tools (an email's lines, as
-# its reader is shown them) and integrations.web_crawler (_keep_words_apart:
-# a page or a feed item read without a browser).  The crawler kept a shorter
+# list items, table parts, a line break and a rule.  The one list for the two
+# readers that turn HTML into words with it: core.agent_tools (an email's
+# lines, as its reader is shown them) and integrations.web_crawler
+# (_keep_words_apart: a page or a feed item read without a browser).  The crawler kept a shorter
 # copy (fold F-D1-8), so "<center>Welcome</center><center>Today</center>"
 # read "WelcomeToday" (measured 14 Dec 2026).
 HTML_LINE_ELEMENTS: frozenset = frozenset(
