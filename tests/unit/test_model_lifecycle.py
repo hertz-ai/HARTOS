@@ -988,8 +988,8 @@ class TestALoaderRowIsUnloadedThroughItsLoader:
         import types
         import integrations.service_tools.model_orchestrator as mo
         rows = {
-            'phonetic-pasketti': types.SimpleNamespace(
-                id='phonetic-pasketti', model_type='phonetic'),
+            'phonetic-xlsr53': types.SimpleNamespace(
+                id='phonetic-xlsr53', model_type='phonetic'),
             'video_gen-wan2gp': types.SimpleNamespace(
                 id='video_gen-wan2gp', model_type='video_gen'),
         }
@@ -1008,16 +1008,16 @@ class TestALoaderRowIsUnloadedThroughItsLoader:
         mgr._persist_state_to_disk = MagicMock()
         mgr._emit_event = MagicMock()
         mgr._get_model_capabilities = MagicMock(return_value={})
-        mgr._models['phonetic-pasketti'] = ModelState(
-            name='phonetic-pasketti', model_type='phonetic',
+        mgr._models['phonetic-xlsr53'] = ModelState(
+            name='phonetic-xlsr53', model_type='phonetic',
             device=ModelDevice.CPU, priority=ModelPriority.EVICTABLE)
         mock_rtm = MagicMock()
         with patch('integrations.service_tools.runtime_manager.runtime_tool_manager',
                    mock_rtm):
-            mgr._do_unload('phonetic-pasketti')
-            assert through_loader == ['phonetic-pasketti']
+            mgr._do_unload('phonetic-xlsr53')
+            assert through_loader == ['phonetic-xlsr53']
             mock_rtm.stop_tool.assert_not_called()
-            assert mgr._models['phonetic-pasketti'].device == ModelDevice.UNLOADED
+            assert mgr._models['phonetic-xlsr53'].device == ModelDevice.UNLOADED
 
             # A runtime tool (no catalog row), and a row whose type has no
             # loader, still go to stop_tool.
@@ -1025,7 +1025,7 @@ class TestALoaderRowIsUnloadedThroughItsLoader:
             mgr._do_unload('video_gen-wan2gp')
         assert [c.args[0] for c in mock_rtm.stop_tool.call_args_list] == [
             'whisper', 'video_gen-wan2gp']
-        assert through_loader == ['phonetic-pasketti']
+        assert through_loader == ['phonetic-xlsr53']
 
     def test_no_orchestrator_is_built_to_ask(self, monkeypatch):
         """With no orchestrator in this process no loader is registered, so
@@ -1038,8 +1038,8 @@ class TestALoaderRowIsUnloadedThroughItsLoader:
         mock_rtm = MagicMock()
         with patch('integrations.service_tools.runtime_manager.runtime_tool_manager',
                    mock_rtm):
-            mgr._do_unload('phonetic-pasketti')
-        mock_rtm.stop_tool.assert_called_once_with('phonetic-pasketti')
+            mgr._do_unload('phonetic-xlsr53')
+        mock_rtm.stop_tool.assert_called_once_with('phonetic-xlsr53')
         assert mo._orchestrator_instance is None
 
     # Design 1125 M5: a loader whose unload stops exactly one row gets that row.

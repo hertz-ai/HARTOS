@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from security.immutable_audit_log import (
     ImmutableAuditLog, _compute_hash, _redact_sensitive, get_audit_log,
 )
+from tests.unit.module_swap import swap_modules
 
 
 class TestImmutableAuditLog(unittest.TestCase):
@@ -538,7 +539,7 @@ class TestVerifyWalksTheWholeChain(unittest.TestCase):
         instead: 'Empty log', ok (review of 3f65a9d8e, P12)."""
         log = ImmutableAuditLog()
         log._use_db = True
-        with patch.dict('sys.modules', {'integrations.social.models': None}):
+        with swap_modules({'integrations.social.models': None}):
             ok, reason = log.verify_chain()
             report = log.check_chain(newest_first=True)
         self.assertFalse(ok)

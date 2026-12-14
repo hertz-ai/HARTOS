@@ -42,6 +42,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
 sys.path.insert(0, ROOT)
 
 from integrations.channels.media import tts_text_normalizer as tn  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 CHAT = 'chat_response'
 
@@ -357,17 +358,17 @@ class AChatReplyIsCutAsItAlwaysWas(_Cache):
             return real(text, lang, use_llm=False, source=source)
 
         reply = 'We\'ll say **this** [aside] and ``a`b` ok'
-        with patch.dict(sys.modules,
-                        {'tts': pkg, 'tts.tts_engine': engine_mod}), \
+        with swap_modules({'tts': pkg, 'tts.tts_engine': engine_mod}), \
                 patch.object(hie, '_tts_executor', _Inline()), \
                 patch.object(hie, '_speak_in_voice',
                              lambda *a, **k: voiced.append(a)), \
                 patch.object(tn, 'normalize_for_tts', _spy):
             hie._tts_synthesize_and_publish(reply, 'user-1', 'req-1',
                                             language='en')
-        # the voiced branch (the router cuts for itself) gets the reply as
-        # written, and so does the default voice's normalizer call
-        self.assertEqual(voiced, [(reply, 'en', None)])
+        # no recorded voice: it is never asked (a voiced reply's clips go to
+        # the router, which cuts for itself), and the default voice's
+        # normalizer gets the reply as written
+        self.assertEqual(voiced, [])
         self.assertEqual(seen, [(reply, CHAT)])
         self.assertEqual(captured['text'], "We'll say this and `b` ok")
 
@@ -386,8 +387,7 @@ class AChatReplyIsCutAsItAlwaysWas(_Cache):
             def submit(self, fn, *a, **k):
                 fn(*a, **k)
 
-        with patch.dict(sys.modules,
-                        {'tts': pkg, 'tts.tts_engine': engine_mod}), \
+        with swap_modules({'tts': pkg, 'tts.tts_engine': engine_mod}), \
                 patch.object(hie, '_tts_executor', _Inline()), \
                 patch.object(hie, '_speak_in_voice',
                              lambda *a: called.append(a)):

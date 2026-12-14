@@ -220,8 +220,109 @@ def test_no_image_is_a_refusal_that_says_carry_on_without_it(nothing):
     helper.txt2img.assert_called_once_with('a warm kitchen scene')
 
 
+def test_no_image_says_to_get_the_picture_another_way_first():
+    """Live 2026-12-10 13:23 IST: the image service failed and the refusal
+    said only to carry on without the image, so the agent gave up while it
+    held web search and page-reading tools.  The owner: "the agent shd find
+    ways to get tha action done with tools at its disposal".  The refusal
+    names no tool (the agent looks up its own list), and the step can still
+    finish without a picture when no tool gives one."""
+    from core.constants import tool_reply_is_step_work
+    from core.tool_refusal import refusal_lets_step_finish
+    from hartos.lifecycle_hooks import receipt_finishes_without
+
+    helper = mock.Mock()
+    helper.txt2img.return_value = ''
+    out = _tools(helper_fun=helper)['text_2_image']('a warm kitchen scene')
+
+    # (a) another way with its own tools comes BEFORE finishing without
+    another_way = out.find('another way')
+    finish_as_text = out.find('as text')
+    assert another_way != -1 and finish_as_text != -1, out
+    assert another_way < finish_as_text, out
+    assert 'tools you hold or can request' in out, out
+    assert 'tool list' in out, out
+    for named in ('google_search', 'crawl', 'web search', 'browser'):
+        assert named not in out.lower(), (named, out)
+
+    # (b) the step can still finish: the real readers of the contract
+    assert tool_reply_failed(out), out
+    assert refusal_lets_step_finish(out, 'text_2_image'), out
+    assert tool_reply_is_step_work(out, 'text_2_image'), out
+    messages = [
+        {'role': 'assistant', 'content': None,
+         'tool_calls': [{'id': 'c1', 'type': 'function',
+                         'function': {'name': 'text_2_image',
+                                      'arguments': '{}'}}]},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': out}]
+    assert receipt_finishes_without((messages, 1, messages[1], 'Assistant'))
+
+    # (c) LangChain tool text: no braces; and no em dash
+    assert not set('{}—') & set(out), out
+
+
 def test_a_made_image_is_returned_as_is():
     helper = mock.Mock()
     helper.txt2img.return_value = 'https://img.example/k.png'
     out = _tools(helper_fun=helper)['text_2_image']('a lightbulb')
     assert out == 'https://img.example/k.png'
+
+
+def test_a_silent_image_host_is_asked_once(monkeypatch):
+    """Live 2026-12-10, installed build: the image host accepted the
+    connection and never answered.  txt2img posted through the shared pool,
+    which re-sends a remote POST twice, so one picture call held a voice turn
+    for 31 s (three 10 s read timeouts).  The pool already has the path for a
+    POST the receiver acts on, core.http_pool.pooled_post_once: one send."""
+    import requests
+    from flask import Flask
+    import hartos.helper as real_helper
+    from core import http_pool
+
+    sends = []
+
+    def silent_host(url, **kwargs):
+        sends.append(kwargs.get('timeout'))
+        raise requests.exceptions.ReadTimeout('the image host never answered')
+
+    def resent(*args, **kwargs):
+        raise AssertionError('txt2img posted through the pool that re-sends')
+
+    monkeypatch.setattr(http_pool, 'pooled_post_once', silent_host)
+    monkeypatch.setattr(real_helper, 'pooled_post', resent)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'consecutive_failures', 0)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'open_until', 0.0)
+
+    with Flask(__name__).app_context():
+        out = real_helper.txt2img('a warm kitchen scene')
+
+    assert out == ''
+    assert sends == [real_helper._TXT2IMG_REQUEST_TIMEOUT], sends
+    assert real_helper._TXT2IMG_BREAKER['consecutive_failures'] == 1
+
+
+def test_an_error_status_from_the_image_host_is_a_failed_call(monkeypatch):
+    """Review of a97f5f0a7: the pool used to re-send a 502 and raise, so a
+    gateway error counted against the breaker.  Sent once, a 502 whose body
+    is JSON read as a success with no image and reset the breaker, so a
+    host that only answers errors was never left alone."""
+    import requests
+    from flask import Flask
+    import hartos.helper as real_helper
+    from core import http_pool
+
+    def bad_gateway(url, **kwargs):
+        reply = requests.Response()
+        reply.status_code = 502
+        reply._content = b'{"img_url": ""}'
+        return reply
+
+    monkeypatch.setattr(http_pool, 'pooled_post_once', bad_gateway)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'consecutive_failures', 1)
+    monkeypatch.setitem(real_helper._TXT2IMG_BREAKER, 'open_until', 0.0)
+
+    with Flask(__name__).app_context():
+        out = real_helper.txt2img('a warm kitchen scene')
+
+    assert out == ''
+    assert real_helper._TXT2IMG_BREAKER['consecutive_failures'] == 2
