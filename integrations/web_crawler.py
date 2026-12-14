@@ -1284,10 +1284,13 @@ def _failed_page(url: str, error) -> str:
     return f"\n## {url}\nFailed: {error}" + (f"\n{note}" if note else '')
 
 
-def _refuse_unread(pages, tool) -> None:
+def refuse_unread(pages, tool) -> None:
     """Raise the refusal for a crawl that read no page.  ``pages`` is the
     (url, error) of each page asked for; ``tool`` is the name the call was
     made by (core.tool_refusal.refuse names it 'tool' when not given).
+    Public: every tool that reads a page through crawl_url refuses an
+    unread page with it (core.agent_tools.data_extraction_from_url too,
+    #423f), so a failed read says the same thing whichever tool read it.
 
     A refusal, not an answer (decisions D2: a call that could not be done
     raises ToolRefused, answered once by the executor's catch).  Returned as
@@ -1315,12 +1318,12 @@ def crawl_url_for_agent(url: str, timeout: int = 30,
     """
     Crawl a URL and return a string for the agent: the page and then the
     crawl's progress (agent_page_text).  A page that could not be read
-    raises ToolRefused (_refuse_unread); ``tool`` is the name the call was
+    raises ToolRefused (refuse_unread); ``tool`` is the name the call was
     made by.
     """
     result = crawl_url(url, timeout)
     if not result['success']:
-        _refuse_unread([(url, result['error'])], tool)
+        refuse_unread([(url, result['error'])], tool)
     return agent_page_text(result, url)
 
 
@@ -1329,7 +1332,7 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30,
     """
     Crawl multiple URLs and return combined agent-readable output: each
     page (or why it failed), then the batch's progress.  A crawl that read
-    none of them raises ToolRefused (_refuse_unread); ``tool`` is the name
+    none of them raises ToolRefused (refuse_unread); ``tool`` is the name
     the call was made by.
 
     The pages come first for the reason agent_page_text puts one page
@@ -1341,7 +1344,7 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30,
     results = crawl_urls(urls, timeout)
     success_count = sum(1 for r in results if r['success'])
     if not success_count:
-        _refuse_unread([(r['url'], r['error']) for r in results], tool)
+        refuse_unread([(r['url'], r['error']) for r in results], tool)
     parts = []
     for r in results:
         if r['success']:

@@ -4540,44 +4540,47 @@ def build_core_tool_closures(ctx):
         url_type: Annotated[str, "Type of URL: 'pdf' or 'website'"] = "website",
     ) -> str:
         """Extract content from a URL (PDF or website). Uses Crawl4AI or direct parsing."""
-        try:
-            # A PDF is downloaded and counted, as before.
-            if url_type == 'pdf':
-                import requests as _req
-                resp = _req.get(url, timeout=30, headers={'User-Agent': 'Mozilla/5.0'})
-                return f"PDF downloaded ({len(resp.content)} bytes). Use a PDF parser for full extraction."
+        # A PDF is downloaded and counted, as before.  A download that
+        # raises reaches the executor's one catch (decisions D2), which
+        # answers it as a failed call.
+        if url_type == 'pdf':
+            import requests as _req
+            resp = _req.get(url, timeout=30, headers={'User-Agent': 'Mozilla/5.0'})
+            return f"PDF downloaded ({len(resp.content)} bytes). Use a PDF parser for full extraction."
 
-            # A website is read by the one page reader, integrations.web_
-            # crawler.crawl_url (crawl4ai when it runs, else its own plain
-            # read), and fitted to this tool's budget by the reader's own
-            # _fit_for_agent.  The answer keeps its shapes: 'Extracted from
-            # <url>:' and the text, or 'URL extraction failed:' and why.
-            #
-            # This tool used to carry a fetch of its own: a 'Crawl4AI'
-            # registry entry that never existed, then requests.get and a
-            # tag strip of the first 5000 raw characters (audit row H19).
-            # Kept beside the reader as a second try, it fetched every
-            # unreadable page twice (a dead host waited 2 x 30 s), and it
-            # answered an error page's body (a 404, a login wall) as
-            # 'Extracted from <url>', a success the page never was.  A page
-            # the reader cannot read is now a failure, in the reader's words
-            # (review of 8c595f0db).
-            from integrations import web_crawler
-            page = web_crawler.crawl_url(url, 30)
+        # A website is read by the one page reader, integrations.web_
+        # crawler.crawl_url (crawl4ai when it runs, else its own plain
+        # read), and fitted to this tool's budget by the reader's own
+        # _fit_for_agent: 'Extracted from <url>:' and the text.
+        #
+        # This tool used to carry a fetch of its own: a 'Crawl4AI'
+        # registry entry that never existed, then requests.get and a tag
+        # strip of the first 5000 raw characters (audit row H19).  Kept
+        # beside the reader as a second try, it fetched every unreadable
+        # page twice (a dead host waited 2 x 30 s), and it answered an
+        # error page's body (a 404, a login wall) as 'Extracted from
+        # <url>', a success the page never was (review of 8c595f0db).
+        from integrations import web_crawler
+        page = web_crawler.crawl_url(url, 30)
+        if page.get('success') and page.get('markdown'):
             # Why the page came without JavaScript, when crawl4ai's setup
             # failed (the reader's own line, '' otherwise): this tool does
             # not show the crawl's progress, so its agent never read it
             # (review of 42caf1a6f).
             note = web_crawler.setup_failure_note()
-            note = f"\n[{note}]" if note else ''
-            if page.get('success') and page.get('markdown'):
-                text = web_crawler._fit_for_agent(
-                    page['markdown'], 5000, "\n[Content truncated]")
-                return f"Extracted from {url}:\n{text}{note}"
-            return ("URL extraction failed: "
-                    + str(page.get('error') or 'the page had no text to read') + note)
-        except Exception as e:
-            return f"URL extraction failed: {e}"
+            text = web_crawler._fit_for_agent(
+                page['markdown'], 5000, "\n[Content truncated]")
+            return f"Extracted from {url}:\n{text}" + (f"\n[{note}]" if note else '')
+        # A page the reader could not read is refused with the crawl
+        # tools' own refusal (#423f, decisions D2).  It was answered
+        # 'URL extraction failed: ...', which core.constants.
+        # tool_reply_failed does not read as failed, so a failed read
+        # counted as the step's work: the same answer from crawl4ai_crawl
+        # closed a step live on build #49 (14 Dec 2026 09:13 IST) and the
+        # agent sent weather no tool had returned.
+        web_crawler.refuse_unread(
+            [(url, page.get('error') or 'the page had no text to read')],
+            'data_extraction_from_url')
 
     tools.append((
         "data_extraction_from_url",
