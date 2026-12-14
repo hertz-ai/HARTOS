@@ -1751,6 +1751,19 @@ class ToolWorker:
         try:
             worker = self._get_or_start()
         except (WorkerCrash, WorkerTimeout, WorkerError) as e:
+            loading = self._worker
+            if (isinstance(e, WorkerTimeout) and loading is not None
+                    and loading.is_starting()):
+                # The start ran out of its time, but the worker is still
+                # loading and the next call waits on it (GPUWorker.start).
+                # So a worker IS running: no 'start_failed', which says none
+                # is, and no back-off, which would hold back the call that
+                # finds it ready.  Answered with start_failed, Whisper read
+                # it as "no worker can start here" and decoded in this
+                # process while the worker went on loading: two models
+                # (review of #141, 12 Dec).
+                return {'error': f'{self.tool_name} worker is still loading: {e}',
+                        'transient': True}
             said = f"{e}\n{getattr(e, 'stderr_tail', '')}"
             gated = _gated_repo_in(said)
             if gated:

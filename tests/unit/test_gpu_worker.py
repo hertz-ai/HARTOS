@@ -1151,6 +1151,37 @@ def test_toolworker_waits_on_a_slow_cold_start_instead_of_respawning(monkeypatch
     finally:
         t.stop()
 
+def test_a_start_still_loading_is_answered_transient_not_start_failed(monkeypatch):
+    """Review of #141 (12 Dec): a start that timed out while the worker is
+    still loading leaves a worker running, so its answer is transient with
+    no 'start_failed' (Whisper's _worker_cannot_start would read that as
+    "no worker can start here" and load a second model in the app) and
+    starts no back-off (the next call waits on the loading worker)."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = ToolWorker(
+        tool_name='still_loading_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='still_loading_tool',
+        engine='test',
+        startup_timeout=0.5,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    monkeypatch.setattr(t, '_release_vram', lambda: None)
+    try:
+        for _ in range(2):  # the start that timed out, then the one waiting on it
+            r = t.call({'op': 'echo', 'n': 1})
+            assert 'still starting' in r.get('error', '')
+            assert r.get('transient') is True
+            assert 'start_failed' not in r
+            assert t._worker is not None and t._worker.is_starting()
+            assert t._held_back_after is None
+            assert t._start_backoff.seconds_left(t.tool_name) == 0
+    finally:
+        t.stop()
+
+
 def test_a_timed_out_start_nobody_calls_again_is_stopped_at_its_give_up_time(
         monkeypatch):
     """Review of #141 (29 Nov): a start that timed out on a cold load that
