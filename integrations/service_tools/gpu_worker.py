@@ -562,6 +562,16 @@ class GPUWorker:
         with self._lock:
             if not self._proc:
                 return
+            if self._proc.poll() is None and not self._ready:
+                # Still loading: the worker reads stdin only once its load is
+                # done (run_worker), so a shutdown line would go unread and
+                # the wait below would run its whole timeout, under the
+                # caller's lock (a move to the GPU that failed held every
+                # request 5 s longer, review of #141's main merge, 14 Dec).
+                # Killed at once, as _wait_ready did before a loading worker
+                # was kept.
+                self._reap(force=True)
+                return
             if self._proc.poll() is None:
                 try:
                     # Send shutdown request. Worker exits on its own.

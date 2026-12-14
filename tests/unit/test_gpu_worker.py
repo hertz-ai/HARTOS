@@ -1096,6 +1096,26 @@ def test_a_start_that_never_finishes_is_still_reaped(monkeypatch):
         w.stop(timeout=2.0)
 
 
+def test_stopping_a_worker_still_loading_does_not_wait_out_the_shutdown(monkeypatch):
+    """A worker reads stdin only once its load is done, so a shutdown line
+    sent while it loads goes unread.  stop() kills it at once instead of
+    waiting its timeout for an exit that never comes (review of #141's main
+    merge, 14 Dec: a failed move to the GPU held requests 5 s longer)."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    w = _make_echo_worker(name='loading', startup_timeout=0.5)
+    try:
+        with pytest.raises(WorkerTimeout, match='still starting'):
+            w.start()
+        proc = w._proc
+        t0 = time.monotonic()
+        w.stop(timeout=5.0)
+        assert time.monotonic() - t0 < 3.0
+        assert proc.poll() is not None
+        assert w._proc is None and not w.is_starting()
+    finally:
+        w.stop(timeout=2.0)
+
+
 def test_toolworker_waits_on_a_slow_cold_start_instead_of_respawning(monkeypatch):
     # 6 s against a 4 s startup_timeout: see the test above.
     monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '6')
