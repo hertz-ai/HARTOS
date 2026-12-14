@@ -155,7 +155,15 @@ class PairingManager:
     ):
         self.code_length = code_length
         self.code_expiry_minutes = code_expiry_minutes
+        # The person's data folder, never the install folder: an installed
+        # desktop's install folder (Program Files) takes no writes, so a code
+        # saved there was never seen by the next request (#290).
+        from core.platform_paths import get_agent_data_dir
         self.storage_path = storage_path or os.path.join(
+            get_agent_data_dir(), "pairing_data.json")
+        # Pairings an older build saved beside the code are read from there
+        # until this store has its own file.
+        self._earlier_path = None if storage_path else os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
             "agent_data",
             "pairing_data.json"
@@ -387,8 +395,12 @@ class PairingManager:
     def _load_state(self) -> None:
         """Load persisted paired sessions."""
         try:
-            if os.path.exists(self.storage_path):
-                with open(self.storage_path, 'r') as f:
+            path = self.storage_path
+            if (not os.path.exists(path) and self._earlier_path
+                    and os.path.exists(self._earlier_path)):
+                path = self._earlier_path
+            if os.path.exists(path):
+                with open(path, 'r') as f:
                     data = json.load(f)
 
                 # Load sessions
