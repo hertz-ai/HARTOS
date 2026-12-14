@@ -97,7 +97,22 @@ def test_the_reply_reads_preferred_language_not_another_language_key(stores):
     assert user_lang.get_preferred_lang('en', user_id='u1', prompt_id='p1') == 'hi'
 
 
-def test_the_person_in_the_agent_is_heard_in_the_switched_language(stores):
+def test_the_reply_reads_the_persons_memory_as_the_agent_does(stores):
+    """Review rv_back F3: a preferred_language the agent keeps for everyone (its own store, a
+    creator's for_everyone save) is what the agent reads for a person with none of their own
+    (core.agent_tools.memory_view), so the reply reads it too; the person's own value still
+    wins."""
+    from core.agent_tools import person_store_for
+    user_lang.set_preferred_lang('en')
+    cache_loaders.save_agent_data('p1', {'preferred_language': 'hi'})
+    cache_loaders.save_agent_data(person_store_for('u2', 'p1'), {'preferred_language': 'ta'})
+    assert user_lang.get_preferred_lang('en', user_id='u1', prompt_id='p1') == 'hi'
+    assert user_lang.get_preferred_lang('en', user_id='u2', prompt_id='p1') == 'ta'
+
+
+def test_the_person_in_the_agent_is_heard_in_the_switched_language(stores, monkeypatch):
+    # No agent definition: the real prompts/ folder is not read (rv_langcode F1).
+    monkeypatch.setattr(cache_loaders, 'load_agent_config', lambda pid: None)
     user_lang.set_preferred_lang('en')
     user_lang.set_preferred_lang('ta', user_id='u1', prompt_id='p1')
     assert user_lang.stt_languages('u1', 'p1') == ['ta', 'en']
@@ -275,3 +290,75 @@ def test_a_failed_language_read_on_chat_is_said(stores, monkeypatch):
     assert ns['preferred_lang'] == 'en'
     assert app.logger.warning.called
     assert app.logger.warning.call_args.kwargs.get('exc_info') is True
+
+
+# ---- A client's language is not a language speech is heard in --------------------------------
+# Owner 2026-12-08 ~20:05 IST, "browser language isn't a speech pref": the language a client
+# sends (the desktop page's localStorage hart_language, as /chat's preferred_lang and as Nunba's
+# /api/ai/bootstrap language) only fills an empty device file, marked as the client's
+# (set_preferred_lang from_client).  It stays the reply and voice language; stt_languages hears a
+# device language only when it was chosen on purpose (review rv_langc B1, B2).
+
+def _the_client_fill_block():
+    """The REAL `if _req_lang:` block of _chat_view: the client's language fills an empty
+    device."""
+    blocks = [n for n in ast.walk(_chat_view_node()) if isinstance(n, ast.If)
+              and isinstance(n.test, ast.Name) and n.test.id == '_req_lang']
+    assert len(blocks) == 1, len(blocks)
+    return _compiled(blocks)
+
+
+def _client_turn(lang):
+    ns = {'_req_lang': lang}
+    exec(_the_shim(), ns)
+    exec(_the_client_fill_block(), ns)
+
+
+def test_a_clients_language_on_chat_fills_an_empty_device_but_is_not_heard(stores):
+    lang_file, _fired = stores
+    _client_turn('hi')
+    assert _device(lang_file) == 'hi'
+    assert user_lang.get_preferred_lang() == 'hi'
+    assert user_lang.stt_languages('u1', None) == ['en']
+
+
+def test_a_clients_english_adds_no_english_beyond_the_default(stores):
+    _client_turn('en')
+    assert user_lang.stt_languages('u1', None) == ['en']
+
+
+def test_a_clients_language_never_replaces_a_device_language(stores):
+    """Nunba's bootstrap shape: no if_unset, and from the client all the same."""
+    lang_file, fired = stores
+    user_lang.set_preferred_lang('ta')
+    fired.clear()
+    assert user_lang.set_preferred_lang('hi', from_client=True)
+    assert _device(lang_file) == 'ta'
+    assert fired == []
+    assert user_lang.stt_languages('u1', None) == ['ta', 'en']
+
+
+def test_choosing_on_purpose_the_language_the_client_sent_makes_it_heard(stores):
+    lang_file, fired = stores
+    _client_turn('hi')
+    fired.clear()
+    user_lang.set_preferred_lang('hi')
+    assert json.loads(lang_file.read_text(encoding='utf-8')) == {'language': 'hi'}
+    assert fired == []
+    assert user_lang.stt_languages('u1', None) == ['hi', 'en']
+
+
+def test_a_switch_heard_by_the_draft_on_a_fresh_device_stays_heard(stores):
+    """rv_langc B1.2: /chat's own switch on a casual turn runs unscoped with if_unset (no
+    agent id); it is the person's choice, not the client's."""
+    lang_file, _fired = stores
+    assert _switch('ta', None) == 'ta'
+    assert _device(lang_file) == 'ta'
+    assert user_lang.stt_languages('u1', None) == ['ta', 'en']
+
+
+def test_only_a_true_mark_is_the_clients(stores):
+    """rv_langc N3: a hand-edited "false" is no mark."""
+    lang_file, _fired = stores
+    lang_file.write_text(json.dumps({'language': 'hi', 'from_client': 'false'}), encoding='utf-8')
+    assert user_lang.stt_languages('u1', None) == ['hi', 'en']

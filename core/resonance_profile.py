@@ -123,13 +123,28 @@ def load_resonance_profile(user_id: str,
                            base_dir: str = None) -> Optional[UserResonanceProfile]:
     """Load profile from disk. Auto-detects encrypted vs plaintext.
 
-    Returns None if not found.
+    Returns None if not found.  An empty file (an old save cut short by a
+    full disk) is moved aside once, beside itself
+    (core.file_cache.set_aside_unreadable), with one ERROR; it is never
+    deleted.  This load and the ones after it return None, so the person
+    gets the defaults and the next save starts a new file.
+
+    A file with bytes in it that does not read is left where it is and
+    None is returned: it may be a healthy profile and the data key missing
+    or wrong for now, and it loads again once the key is back.
     """
     base_dir = base_dir or RESONANCE_STORAGE_DIR
     path = os.path.join(base_dir, f"{user_id}_resonance.json")
     if not os.path.exists(path):
         return None
     try:
+        if not os.path.getsize(path):
+            from core.file_cache import set_aside_unreadable
+            aside = set_aside_unreadable(path)
+            logger.error("Resonance profile %s is empty; kept as %s, "
+                         "defaults are used until the next save",
+                         path, aside)
+            return None
         from security.crypto import decrypt_json_file
         data = decrypt_json_file(path)
         if data is None:

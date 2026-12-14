@@ -390,6 +390,19 @@ def camera_turn_id() -> str:
     return str(turn_request_id() or '')
 
 
+def camera_task_id() -> str:
+    """The person's request a camera or screen tool runs in: the bound turn
+    (camera_turn_id), else the request id /chat set on this thread (the
+    LangChain chat path binds no turn: get_ans runs its tools on the /chat
+    thread), '' when neither.  The bound id first, for the reason
+    recall_runs_on_a_background_turn gives (review of efd223acf, finding 5).
+    The one spelling of that pair: the background-turn refusal names it, and
+    consent_service.ask_owner keys the owner's No for one request by it
+    (owner 2026-12-08: a No stops repeat cards within that request only)."""
+    from hartos.threadlocal import thread_local_data
+    return camera_turn_id() or str(thread_local_data.get_request_id() or '')
+
+
 def turn_may_see_the_camera() -> bool:
     """True only inside a person's own turn: the one turn that may read what
     that person's camera and screen show (the live frame, the caption window,
@@ -588,9 +601,7 @@ def camera_refusal_on_a_background_turn(tool_name: str):
     here, as that check reads them.  The refusal names the id the check read."""
     if not recall_runs_on_a_background_turn():
         return None
-    from hartos.threadlocal import thread_local_data
-    return camera_refusal(
-        tool_name, camera_turn_id() or thread_local_data.get_request_id())
+    return camera_refusal(tool_name, camera_task_id())
 
 
 def waiting_for_person_reply(action_id) -> str:
@@ -849,14 +860,16 @@ def answer_game_sound_card(agent_id, action, approved, reason, approver_id):
     2026-10-17).  The verdict itself is core.game_sound_memo.record_verdict,
     as for the agent's own approve_game_sound.  Returns (body, status).
 
-    The card is answered outside any chat turn, so it reads and writes the
-    store files directly (core.cache_loaders, atomic) and then has every
-    pipeline cache drop its copy: a live session still holding the old
-    store kept serving it and wrote it back over this verdict on its next
-    save (review of c48e90601, F2).
+    The card is answered outside any chat turn, so it saves the verdict's
+    ``games`` through core.cache_loaders.set_agent_data_key, the store
+    writer for outside a turn: it keeps every other key, has every pipeline
+    cache drop its copy (a live session still holding the old store kept
+    serving it and wrote it back over this verdict on its next save, review
+    of c48e90601, F2), and leaves a store file that exists but did not load
+    as it is, so the card answers ``applied: false`` instead of saving over
+    it (rv_back F2).
     """
-    from core.cache_loaders import (
-        forget_cached_store, load_agent_data, save_agent_data)
+    from core.cache_loaders import load_agent_data, set_agent_data_key
     from core.game_sound_memo import parse_game_sound_action, record_verdict
     verdict = 'approved' if approved else 'rejected'
     if not approver_id:
@@ -879,10 +892,8 @@ def answer_game_sound_card(agent_id, action, approved, reason, approver_id):
         record, matched, key = record_verdict(
             games, game_id, state, approved, reason,
             own=store.setdefault('games', {}))
-    saved = bool(record) and save_agent_data(store_id, store)
-    if saved:
-        forget_cached_store(store_id)
-    elif record:
+    saved = bool(record) and set_agent_data_key(store_id, 'games', store['games'])
+    if record and not saved:
         tool_logger.warning(
             f'game sound card: agent={agent_id} {verdict} {game_id}/{state} '
             f'was not saved; nothing changed')
