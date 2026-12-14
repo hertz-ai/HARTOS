@@ -233,11 +233,12 @@ def test_a_warm_session_gives_the_third_question_its_written_answer(speech):
     assert run.L.ledger_open_ask(run.key, 1, 0) is None
 
 
-def test_a_warm_session_third_question_sent_keeps_the_send_path(speech):
-    """The bound of the F1 fix: on the same stale ledger copy a step that
-    SENDS its answer was never broken (rv_f436's probe s2), so the stale
-    hold is taken for a written answer only and a send keeps its own path,
-    _reply_with_the_send: the person gets the sent words once, as the reply."""
+def test_a_warm_session_third_question_sent_replies_with_the_send(speech):
+    """On the same stale ledger copy a step that SENDS its question is held
+    like a fresh one (rv_e70a F1): the held branch replies with the send
+    that asked, so the person gets the sent words once, as the reply.  This
+    turn ends on a verdict; the narration tail after a send is pinned in
+    test_a_held_step_replies_with_its_question.py."""
     sent = _SALT + ' Want another?'
 
     def first(state):

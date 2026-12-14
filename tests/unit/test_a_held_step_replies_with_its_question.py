@@ -181,6 +181,25 @@ class TestAHeldStepRepliesWithItsQuestion:
             'the step holds with its question out this turn, and the reply '
             'was the narration written after it')
 
+    def test_a_stale_hold_replaces_a_narration_tail_with_the_question(
+            self, rr, monkeypatch):
+        """rv_e70a F1: a warm session running a finished flow again holds
+        on a stale ledger copy, so the ledger reader finds no held step and
+        person_waits_on_ask_from sees the hold.  The same send and the same
+        narration tail replied with the narration there, and with the
+        question on a fresh ledger.  RED on e70a5f9b1."""
+        monkeypatch.setattr(rr, 'person_waits_on_ask_from',
+                            lambda user_prompt, rid: rid == THIS_TURN,
+                            raising=True)
+        history = _history()[:-1] + [dict(NARRATION)]
+        posted, chat, rec = _run(rr, monkeypatch, held=None, ask=_ask(),
+                                 history=history)
+        assert rec.messages == []
+        assert posted is False
+        assert chat.messages[-1]['content'] == QUESTION, (
+            'the step holds on a stale ledger copy with its question out '
+            'this turn, and the reply was the narration written after it')
+
     def test_a_long_send_replies_with_its_whole_text(self, rr, monkeypatch):
         """Review of f821c3942, MF-2: the ask record keeps the first 1000
         characters of the question (record_ask_delivered), so a 1313-char

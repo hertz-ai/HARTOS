@@ -7142,12 +7142,10 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
         # ledger copy: the wait is taken on ActionState only, which the
         # ledger reader above cannot see (mark_action_waiting_for_user's
         # known limit).  person_waits_on_ask_from sees it, and a hold never
-        # moves the pointer.  A written answer only (rv_f436 F1): a sent
-        # question there already reaches the person through
-        # _reply_with_the_send below.
-        _stale_hold = (_held is None
-                       and person_waits_on_ask_from(user_prompt, _this_turn))
-        if _stale_hold:
+        # moves the pointer, so a stale hold is answered like a fresh one
+        # (rv_f436 F1; rv_e70a F1: a sent question followed by the model's
+        # narration replied with the narration).
+        if _held is None and person_waits_on_ask_from(user_prompt, _this_turn):
             _held = _reuse_current_action_id(user_prompt)
         _ask = (ledger_open_ask(user_prompt, _held,
                                 _reuse_action_flow(user_prompt, _held))
@@ -7155,8 +7153,7 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
         _question = _ask.get('question')
         if (isinstance(_question, str) and _question.strip()
                 and _this_turn and str(_ask.get('request_id') or '') == _this_turn
-                and _ask.get('via') in (('reply',) if _stale_hold
-                                        else ('send', 'reply'))):
+                and _ask.get('via') in ('send', 'reply')):
             _msgs = group_chat.messages
             # A sent question is the send's own text: the record keeps only
             # its first 1000 characters (record_ask_delivered), so a long
