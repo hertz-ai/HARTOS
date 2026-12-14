@@ -314,6 +314,9 @@ def test_a_request_during_the_moves_start_decides_nothing_again(whisper, monkeyp
         phone = threading.Thread(target=_request, args=('phone',), daemon=True)
         phone.start()
         assert not reached.wait(0.3), 'the phone clip decided while the start was half done'
+        # rv_333c M1 itself (rv_c2a9 F2): the worker reads as alive while its GPU start is
+        # half done, for any reader that does not take a turn (the lifecycle's tick).
+        assert whisper.tool.is_alive(), 'the worker read as dead while its move was starting'
         whisper.hold_gpu_start.set()
         assert reached.wait(5), 'the phone clip never reached the worker'
         for t in (mic, phone):

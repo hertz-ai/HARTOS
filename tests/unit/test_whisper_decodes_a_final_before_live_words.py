@@ -20,6 +20,7 @@ The rule, at the one entry every STT request goes through (_stt_call):
     decoded: the final holds the same audio and more.
 """
 import asyncio
+import io
 import json
 import os
 import sys
@@ -37,6 +38,7 @@ from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
     FINAL, SAID, VOICE, _frames, _serve, _Socket)
 
 BUSY = 'busy.wav'
+FOREIGN = 'foreign_live.wav'
 
 
 class _Worker:
@@ -50,6 +52,13 @@ class _Worker:
         self._one = threading.Lock()
         self.busy, self.let_go = threading.Event(), threading.Event()
         self.breaks_next = False
+        self.holds = lambda req: req.get('audio_path') == BUSY
+
+    def asked(self):
+        """What reached the worker, in order: each request's kind, and
+        'foreign' for another stream's live decode."""
+        return ['foreign' if path == FOREIGN else kind
+                for path, kind in zip(self.order, self.kinds)]
 
     def is_alive(self):
         return True
@@ -64,7 +73,8 @@ class _Worker:
                 raise RuntimeError('the worker pipe closed')
             self.order.append(req.get('audio_path'))
             self.kinds.append(req.get('closed', req.get('op')))
-            if req.get('audio_path') == BUSY:
+            if self.holds(req):
+                self.holds = lambda req: False
                 self.busy.set()
                 self.let_go.wait(10)
             return {'raw_json': json.dumps({'text': SAID, 'language': 'en'}), 'text': SAID}
@@ -157,6 +167,25 @@ def test_an_interim_given_up_after_it_started_is_decoded_as_before(worker):
     wt._stt_turns.give_up(turn)
     assert answers[0]['text'] == SAID and not answers[0].get('undecoded')
     assert worker.order == ['live.wav']
+    # and giving up a turn that is over holds nothing back
+    after = []
+    _ask({'op': 'transcribe', 'audio_path': 'final.wav', 'closed': 'pause'}, after).join(5)
+    assert after and after[0]['text'] == SAID
+
+
+def test_a_live_decode_that_never_ran_leaves_the_last_notice(worker, monkeypatch):
+    # The notice is the worker's last answer in plain words ("the voice model
+    # is still downloading"); a decode that never ran answered nothing.
+    monkeypatch.setattr(wt, '_stt_last_notice', 'still downloading')
+    turn = wt._stt_turns.live()
+    wt._stt_turns.give_up(turn)
+    wt._decode_timing.live_turn = turn
+    try:
+        heard = wt._transcribe_buffer(io.BytesIO(b'\x01\x00' * 1600), keep_buffer=True)
+    finally:
+        wt._decode_timing.live_turn = None
+    assert heard == ('', 'unknown') and turn.undecoded
+    assert wt._stt_last_notice == 'still downloading' and worker.order == []
 
 
 def test_a_request_that_fails_leaves_whisper_free_for_the_next(worker):
@@ -170,15 +199,38 @@ def test_a_request_that_fails_leaves_whisper_free_for_the_next(worker):
 
 
 class _SlowMic(_Socket):
-    """A mic whose frames arrive spaced out, as a real one's do."""
+    """A mic whose frames arrive spaced out, as a real one's do; ``after[i]``
+    runs once the handler has taken message ``i`` in."""
+
+    def __init__(self, messages, after=None):
+        super().__init__(messages)
+        self.after = after or {}
 
     def __aiter__(self):
         async def _gen():
-            for m in self._messages:
+            for i, m in enumerate(self._messages):
                 await asyncio.sleep(0.02)
                 self.consumed += 1
                 yield m
+                if i in self.after:
+                    self.after[i]()
         return _gen()
+
+
+def _let_go_when_a_final_waits(worker, beside_a_live_decode=False):
+    """Free the held worker once a final stands in Whisper's line (and, where
+    asked, a live decode beside it), so what goes next is the line's choice
+    and not the test's timing.  It gives up after 3 s and frees the worker
+    anyway, so a final that never joins the line shows as a wrong order."""
+    turns = wt._stt_turns
+
+    def _watch():
+        until = time.monotonic() + 3
+        while time.monotonic() < until and not (
+                turns._waited_for and (turns._live or not beside_a_live_decode)):
+            time.sleep(0.005)
+        worker.let_go.set()
+    threading.Thread(target=_watch, daemon=True).start()
 
 
 def test_a_released_utterance_gets_live_words_to_its_end():
@@ -216,7 +268,7 @@ def test_a_stream_whose_final_is_asked_drops_its_waiting_interim(worker):
     held = _hold_the_worker(worker)
     record = mock.MagicMock()
     socket = _SlowMic([*_frames(1.5, VOICE), FINAL])
-    threading.Timer(1.0, worker.let_go.set).start()
+    _let_go_when_a_final_waits(worker)
     with mock.patch.object(hearing_record, 'Record', return_value=record), \
             mock.patch.object(wt, '_maybe_ingest_audio_sensor'):
         _serve(socket)
@@ -224,3 +276,48 @@ def test_a_stream_whose_final_is_asked_drops_its_waiting_interim(worker):
     assert worker.kinds == ['upload', 'client'], worker.kinds
     assert socket.finals() == [SAID]
     assert record.interim.call_count == 0, 'a decode that never ran is in the hearing record'
+
+
+def _speaks_while_its_interim_decodes(worker, and_another_stream_waits=False):
+    """One push-to-talk utterance through the real handler and the real decode
+    entry.  Its live decode reaches Whisper and is held there; the person
+    releases; the worker is freed once the final stands in line."""
+    worker.holds = lambda req: req.get('closed') is False and req.get('audio_path') != FOREIGN
+    frames = _frames(1.5, VOICE)
+
+    def _another_streams_live_decode():
+        assert worker.busy.wait(5), 'the live decode never reached Whisper'
+        _ask(_live(FOREIGN))
+    after = {len(frames) - 1: _another_streams_live_decode} if and_another_stream_waits else {}
+    socket = _SlowMic([*frames, FINAL], after=after)
+    _let_go_when_a_final_waits(worker, beside_a_live_decode=and_another_stream_waits)
+    with mock.patch.object(hearing_record, 'Record', return_value=mock.MagicMock()), \
+            mock.patch.object(wt, '_maybe_ingest_audio_sensor'):
+        _serve(socket)
+    return socket
+
+
+def test_a_final_goes_before_another_streams_live_decode_while_its_own_decodes(worker):
+    # rv_c2a9 F1: the final stood behind its own decoding interim before it
+    # asked for its turn, so it was not in the line when that interim ended
+    # and another stream's waiting live decode was taken first.  It asks at
+    # once now, and is next.
+    socket = _speaks_while_its_interim_decodes(worker, and_another_stream_waits=True)
+    deadline = time.monotonic() + 5
+    while len(worker.order) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert worker.asked() == [False, 'client', 'foreign'], worker.asked()
+    assert socket.finals() == [SAID]
+
+
+def test_a_final_never_lands_before_the_interim_still_decoding(worker):
+    # rv_4594: a slow interim sent after its final put stale words back on the
+    # page under the finished sentence.  The final no longer waits for that
+    # interim before asking for Whisper; the order is kept by Whisper
+    # answering one request at a time, the interim first.  (Moved here from
+    # test_the_desktop_mic_stream_stays_alive, where a stand-in decode with no
+    # line could not show it.)
+    socket = _speaks_while_its_interim_decodes(worker)
+    assert worker.asked() == [False, 'client'], worker.asked()
+    kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
+    assert kinds == [False, True], socket.sent

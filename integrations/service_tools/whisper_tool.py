@@ -2249,21 +2249,10 @@ def _stt_answer(req: dict) -> dict:
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
-            if (_stt_worker_cannot_start is not None
-                    and not result.get('start_failed')):
-                # This request was already waiting on the worker when
-                # another one's start failed and moved STT into this
-                # process; its own start then worked.  Its answer is good,
-                # but the worker it started would hold a second model
-                # beside the one here until its idle stop (review of
-                # 8681582db, rv_stt2, F1: 2 starts, 2 models).
-                logger.info("STT: stopping a worker that started after "
-                            "speech moved into this process")
-                try:
-                    _stt_tool.stop()
-                except Exception:
-                    logger.warning("STT: the late worker did not stop",
-                                   exc_info=True)
+            # No second request can have moved STT into this process while this
+            # one waited on the worker (rv_stt2 F1's two starts, two models):
+            # requests take turns here (_DecodeTurns), and the move is decided
+            # inside a turn.
             return result
         _stt_worker_cannot_start = str(
             result.get('cause') or result.get('error') or 'unknown')
@@ -2807,8 +2796,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
-    # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
-    # worker client queues concurrent calls under its own lock.
+    # 14:39: audio arrived in bursts, then the socket closed unseen).  Requests
+    # take turns at _stt_call (_DecodeTurns), a final before any live decode.
     decode_from = time.perf_counter()
     text, lang, kept, failed = await loop.run_in_executor(None, functools.partial(
         _transcribe_final, audio_buffer, language=stt_lang, kind=kind,
@@ -4191,13 +4180,17 @@ async def _stt_stream_handler(websocket):
         # second too (C2).
         nonlocal final_task
         # The interim still waiting for Whisper is given up: this final holds
-        # its audio and more.  One already decoding goes on (the worker
-        # answers one request at a time, so the final could not start sooner).
+        # its audio and more.  One already decoding goes on, and the final
+        # asks for Whisper without waiting for it, so it stands in the line
+        # when that interim ends and is next, before any other stream's live
+        # decode (rv_c2a9 F1: held behind its own interim it was not in the
+        # line, and another stream's was taken first).  The stale interim
+        # still never lands after its final: Whisper answers one request at a
+        # time, the interim first, and its words are sent as it answers.
         if interim_turn is not None:
             _stt_turns.give_up(interim_turn)
-        # A final leaves after the final before it and after any interim
-        # still decoding, so a stale interim never lands after its final.
-        before = [t for t in (final_task, interim_task) if t is not None]
+        # A final leaves after the final before it.
+        before = [t for t in (final_task,) if t is not None]
         lang_now = stt_lang
         clip_now = clip
         utterance = _close_utterance()
@@ -4570,11 +4563,14 @@ async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
         if (text or '').strip() and quiet is not None and on_quiet is not None:
             on_quiet(quiet)
         if text:
+            # Told before the send, not after it: the utterance's final may be
+            # decoding by now, and it ends what the page was shown
+            # (_end_shown) only if it knows of these words.
+            if on_words is not None:
+                on_words()
             await websocket.send(json.dumps({
                 'text': text, 'language': lang, 'is_final': False,
             }))
-            if on_words is not None:
-                on_words()
         if record is not None and end is not None:
             record.interim(end, nbytes, text, lang)
     except Exception as e:

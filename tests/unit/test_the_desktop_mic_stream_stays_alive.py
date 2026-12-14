@@ -404,20 +404,10 @@ class AMicThatStaysOpen(unittest.TestCase):
                              transcribe=_transcribe)
         self.assertEqual(socket.finals(), ['first', 'second'])
 
-    def test_a_final_never_lands_before_the_interim_still_decoding(self):
-        # rv_4594: a slow interim sent after its final put stale words back
-        # on the page under the finished sentence.
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
-            if keep_buffer:
-                time.sleep(0.4)
-                return ('hel', 'en')
-            return (SAID, 'en')
-
-        socket = self._speak(*_frames(2.0, VOICE), FINAL, transcribe=_transcribe)
-        # The page's flush ends with {flushed: true} after its final (S-flush).
-        kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
-        self.assertIn(False, kinds, 'no interim ran')
-        self.assertEqual(kinds[-1], True, socket.sent)
+    # test_a_final_never_lands_before_the_interim_still_decoding (rv_4594) lives in
+    # test_whisper_decodes_a_final_before_live_words since 2026-12-14: the order is
+    # kept by Whisper answering one request at a time, which a stand-in decode
+    # with no line (as here) cannot show.
 
     def test_the_end_of_a_stream_is_logged_with_its_close_code(self):
         socket = _Socket(_frames(2.0, VOICE), close_code=1011,
