@@ -315,8 +315,8 @@ def _disk_free_now(error) -> Optional[Dict[str, int]]:
     for root in roots:
         try:
             free[root] = shutil.disk_usage(root).free
-        except OSError:
-            pass
+        except OSError as usage_err:
+            logger.debug('disk %s free space not readable: %s', root, usage_err)
     return free
 
 
@@ -330,8 +330,8 @@ def _disk_has_room_again(was_free: Optional[Dict[str, int]]) -> bool:
         try:
             if shutil.disk_usage(root).free - before >= _DISK_FREED_BYTES:
                 return True
-        except OSError:
-            pass
+        except OSError as usage_err:
+            logger.debug('disk %s free space not readable: %s', root, usage_err)
     return False
 
 
@@ -393,10 +393,20 @@ def try_free_vram(needed_gb: float, exclude_tool: Optional[str] = None) -> bool:
         return True
 
     # Sort LRU first (smallest _last_used = longest idle).  A worker the
-    # orchestrator put off the GPU (run_mode) holds no VRAM to free.
+    # orchestrator put off the GPU (run_mode) holds no VRAM to free.  A worker
+    # whose model is pinned or in use (an open mic holds its speech model:
+    # ToolWorker._pinned_or_in_use, which asks the rule every lifecycle
+    # eviction path reads) is not stopped either: on 2026-12-08 at 10:17 IST this path stopped Whisper under
+    # an open mic to make room for the Tamil voice, and every later final was
+    # decoded on the CPU.  A voice kept only through idle time (J214) may still
+    # go.  When nothing else can go, the new worker is not booked
+    # (_allocate_vram) and its child places itself: gpu_preferred_device takes
+    # the CPU for mms_tts, kokoro and melotts; Whisper and the GPU-only voices
+    # still load on cuda.
     candidates = sorted(
         (tw for tw in _live_tool_workers()
-         if tw.tool_name != exclude_tool and tw.run_mode in (None, 'gpu')),
+         if tw.tool_name != exclude_tool and tw.run_mode in (None, 'gpu')
+         and not tw._pinned_or_in_use()),
         key=lambda w: w._last_used or 0.0,
     )
 
@@ -1520,12 +1530,21 @@ class ToolWorker:
         self.env: Dict[str, str] = dict(env or {})
         # The device the orchestrator decided ('gpu', 'cpu'), handed over by
         # the model's loader before the start and read at _get_or_start time.
-        # None (a tool started any other way) books VRAM as before.
+        # None (a tool started any other way) books VRAM as before.  'gpu' set
+        # over a live worker that was started off the GPU moves that worker
+        # onto the GPU at the next call (whisper_tool._stt_call, #333).
         self.run_mode: Optional[str] = None
         # The start (worker process) whose device the lifecycle was told
         # (_note_device): a voice picks its device in its child at load
         # (mms_tts, gpu_preferred_device) and names it only in its replies.
         self._device_told_for: Optional[GPUWorker] = None
+        # Why a move onto the GPU (_get_or_start) did not start, when that
+        # cause does not pass by itself (a start that ran out of its time, a
+        # child killed with no traceback): no move is tried again until the
+        # app restarts, and the worker it would have replaced keeps answering.
+        # Set only there and read only by the move; a cause that passes waits
+        # out the '<tool>:move' back-off in _start_backoff instead.
+        self._no_more_moves: Optional[str] = None
 
         self._worker: Optional[GPUWorker] = None
         self._lock = threading.Lock()
@@ -1852,9 +1871,10 @@ class ToolWorker:
                 # Its model is held (ModelLifecycleManager.holds: pinned, the
                 # active voice or a voice on the CPU, with no pressure on the
                 # memory it sits in): look again after another idle period.
-                # _last_used is left as it is,
-                # so LRU eviction (try_free_vram) still sees it idle, and an
-                # explicit stop() still stops it.  This timer used to stop
+                # _last_used is left as it is: a voice kept only through idle
+                # time stays an LRU candidate (try_free_vram), while a pinned
+                # or in-use one is skipped there too (_pinned_or_in_use), and
+                # an explicit stop() still stops it.  This timer used to stop
                 # the pinned voice after 300 s (walk 2026-11-23, mms_tts).
                 self._idle_timer = threading.Timer(self.idle_timeout, self._on_idle)
                 self._idle_timer.daemon = True
@@ -1894,27 +1914,55 @@ class ToolWorker:
             get_model_lifecycle_manager)
         return get_model_lifecycle_manager().holds(self._lifecycle_name())
 
+    def _pinned_or_in_use(self) -> bool:
+        """This worker's model is pinned or in use
+        (ModelLifecycleManager.pinned_or_in_use: its record answers, by the
+        rule every lifecycle eviction path reads), so no make-room eviction
+        stops it.  An answer that cannot be read counts as not held, as
+        before this check."""
+        try:
+            from integrations.service_tools.model_lifecycle import (
+                get_model_lifecycle_manager)
+            return bool(get_model_lifecycle_manager().pinned_or_in_use(
+                self._lifecycle_name()))
+        except Exception:
+            logger.exception(f"VRAM eviction: could not read whether "
+                             f"{self.tool_name} is in use; it may be stopped")
+            return False
+
     def _note_device(self, result: Dict[str, Any]) -> None:
         """For a voice: tell the lifecycle, once per start, the device its
         reply names, as whisper_tool tells its own load (notify_loaded); and
         on every reply that it was used, as phonetic_tool marks its own.
         Its record (ModelState.device) is the one place holds(), the
-        pressure phases and the dashboard read where it sits.  Any other
-        tool: its own load registers it, and nothing is told here."""
+        pressure phases and the dashboard read where it sits.
+
+        The same for a runtime tool whose model this worker holds
+        (_runtime_tool_row: Whisper).  Its worker process leaves bookings
+        and records to the parent (whisper_tool._in_stt_worker), and its
+        start comes from its own tool, never through a load, so nothing
+        told the lifecycle of it: build #40 had no record of Whisper across
+        14 worker starts, and the chat model's step down made for it reads
+        a missing record as "still holding" (review of fad2c4f8e, #393).
+
+        Any other tool: its own load registers it, and nothing is told here."""
         from integrations.channels.media.tts_router import ENGINE_REGISTRY
-        if self.tool_name not in ENGINE_REGISTRY:
-            return
         said = result.get('device') if isinstance(result, dict) else None
         worker = self._worker
         try:
+            if self.tool_name in ENGINE_REGISTRY:
+                row = ('tts', self.tool_name)
+            else:
+                row = self._runtime_tool_row()
+                if row is None:
+                    return
             if said and worker is not None and self._device_told_for is not worker:
                 self._device_told_for = worker
                 from integrations.service_tools.model_orchestrator import (
                     get_orchestrator)
                 # The reply's own word ('cuda', 'cpu'): notify_loaded is the
                 # one place it is read as the catalog's 'gpu'.
-                get_orchestrator().notify_loaded('tts', self.tool_name,
-                                                 device=said)
+                get_orchestrator().notify_loaded(*row, device=said)
             from integrations.service_tools.model_lifecycle import (
                 get_model_lifecycle_manager)
             get_model_lifecycle_manager().notify_access(self._lifecycle_name())
@@ -1922,6 +1970,25 @@ class ToolWorker:
             # The reply stands; only the lifecycle's record of it is missing.
             logger.exception(f"{self.tool_name}: the lifecycle was not told of "
                              f"this reply")
+
+    def _runtime_tool_row(self) -> Optional[tuple]:
+        """What notify_loaded is told for a runtime tool whose model this
+        worker holds: (its model type, the catalog row that books the key
+        this worker books).  None for a tool the runtime tool table does not
+        list, or one with no such row.  Both come from tables that exist:
+        the type as the lifecycle reads it for a runtime tool
+        (_tool_model_type), the row from the orchestrator's row-to-key map,
+        read the other way round from whisper_tool._vram_key_for_size.  Its
+        first match is the faster-whisper row, the engine the worker runs."""
+        from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+        if self.tool_name not in TOOL_CONFIGS:
+            return None
+        from integrations.service_tools.model_lifecycle import _tool_model_type
+        from integrations.service_tools.model_orchestrator import ModelOrchestrator
+        for catalog_id, key in ModelOrchestrator._CATALOG_TO_VRAM_KEY.items():
+            if key == self.vram_budget:
+                return _tool_model_type(self.tool_name), catalog_id
+        return None
 
     # ── Internals ─────────────────────────────────────────────────
 
@@ -1932,28 +1999,59 @@ class ToolWorker:
         target tool module (+ optional variant) as CLI args. Tool modules
         do NOT need their own `if __name__ == '__main__':` blocks — the
         dispatcher imports them and picks up `_load` / `_synthesize`.
+
+        Also moves a running worker onto the GPU: one started off the GPU
+        while run_mode now says 'gpu' (whisper_tool._stt_call sets it when
+        room returns, #333).  The GPU worker starts while the running one
+        still answers and takes its place only once it is READY; a move whose
+        start fails keeps the running worker.
         """
         spawned = False
+        moving = False
+        move_key = f'{self.tool_name}:move'
         with self._lock:
-            if self._worker is None or not self._worker.is_alive():
+            live = self._worker
+            if (self.run_mode == 'gpu' and live is not None and live.is_alive()
+                    and (getattr(live, 'env', None) or {}).get(
+                        'CUDA_VISIBLE_DEVICES') == NO_GPU):
+                # Its start hid the GPU from it (the env below), and its
+                # owner now says 'gpu'.  Decided here, under the lock that
+                # owns the worker, so two requests in flight restart it once.
+                # A move that failed before is held first: one whose cause
+                # passes waits out its back-off, any other is not tried again
+                # until the app restarts.  Asked before the booking, so
+                # nothing is booked while a hold is on.
+                # Then booked: the owner's reading of the card can be two
+                # minutes old, and another model may have taken the room
+                # since.  A refused booking keeps the running worker and
+                # frees nothing, so no other model is pushed out for it.
+                held = (self._no_more_moves is not None
+                        or self._start_backoff.seconds_left(move_key) > 0)
+                if held or not self._allocate_vram():
+                    self.run_mode = 'cpu'
+                else:
+                    moving = True
+            if moving or self._worker is None or not self._worker.is_alive():
                 # A worker the orchestrator put off the GPU (run_mode) books
                 # no VRAM, stops no other worker, and its child sees no GPU
                 # (design 1125 H2).
                 on_gpu = self.run_mode in (None, 'gpu')
+                # A move above is booked already and takes only that room:
+                # it books nothing twice and stops no other worker.
                 # Allocate VRAM INSIDE the lock so concurrent call()
                 # invocations don't double-count. T138 fix (c).
                 # If allocate() returns False (GPU full), try evicting
                 # LRU workers first, then retry. If still False after
                 # eviction, the spawn will proceed but on CPU fallback
                 # path (subprocess self-detects VRAM at _load time).
-                allocated = self._allocate_vram() if on_gpu else True
+                allocated = self._allocate_vram() if on_gpu and not moving else True
 
                 # Cross-worker VRAM eviction: if our budget won't fit
                 # in current free VRAM, stop LRU other workers to make
                 # room BEFORE spawning. Prevents a predictable OOM in
                 # the new subprocess while older idle workers hold
                 # memory they're not actively using.
-                if on_gpu:
+                if on_gpu and not moving:
                     self._ensure_vram_headroom()
 
                 # Retry allocate after eviction so the budget is tracked.
@@ -1978,7 +2076,7 @@ class ToolWorker:
                 env = dict(self.env)
                 if not on_gpu:
                     env['CUDA_VISIBLE_DEVICES'] = NO_GPU
-                self._worker = GPUWorker(
+                started = GPUWorker(
                     name=self.tool_name,
                     module=self._DISPATCHER,
                     startup_timeout=self.startup_timeout,
@@ -1987,8 +2085,60 @@ class ToolWorker:
                     args=cli_args,
                     env=env or None,
                 )
-                self._worker.start()
-                spawned = True
+                # A start takes the slot before it runs, as it always has.  A
+                # move takes it only once READY: until then is_alive() reads
+                # the running worker, so a request in the gap decides nothing
+                # again, neither the size nor the booked key (rv_333c M1).
+                if not moving:
+                    self._worker = started
+                try:
+                    started.start()
+                except (WorkerError, OSError) as e:
+                    if not moving:
+                        raise
+                    # The move did not start, and the running worker never
+                    # stopped: it answers this request, so the person is still
+                    # heard.  What half-started is stopped and the booking is
+                    # given back.  OSError is a Popen that failed (Windows'
+                    # commit limit, error 1455), which is not a WorkerError.
+                    try:
+                        started.stop()
+                    except Exception:
+                        logger.exception("_get_or_start: swallowed Exception")
+                    self._release_vram()
+                    self.run_mode = 'cpu'
+                    cause = _start_cause(e)
+                    # The cold start's classifier.  The move's back-off has its
+                    # own key, so call()'s held-back gate, which reads the
+                    # tool's key, never holds a healthy running worker back.
+                    if _passing_start_failure(e):
+                        self._start_backoff.record_failure(move_key)
+                        logger.warning(
+                            f"{self.tool_name}: the move to the GPU did not "
+                            f"start ({cause}); the worker stays on the CPU and "
+                            f"the move is tried again in "
+                            f"{self._start_backoff.seconds_left(move_key):.0f} s")
+                    else:
+                        self._no_more_moves = cause
+                        logger.warning(
+                            f"{self.tool_name}: the move to the GPU did not "
+                            f"start ({cause}); the worker stays on the CPU, and "
+                            f"no move is tried again until the app restarts")
+                else:
+                    if moving:
+                        self._worker = started
+                        logger.info(f"{self.tool_name}: room on the GPU again; "
+                                    f"the worker moves there from the CPU")
+                        # Its stop waits for the request in flight: GPUWorker's
+                        # call holds the same lock for the whole request.
+                        try:
+                            live.stop()
+                        except Exception:
+                            logger.exception("_get_or_start: swallowed Exception")
+                        # Cleared, so a later failed move waits the first span
+                        # again and not a doubled one.
+                        self._start_backoff.record_success(move_key)
+                    spawned = True
             worker = self._worker
         if spawned:
             # Fire observer event OUTSIDE the lock so callbacks can

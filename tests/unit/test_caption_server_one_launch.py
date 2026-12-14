@@ -22,7 +22,7 @@ HARTOS-only node (no subscriber, no lock) keeps the standalone launch, and
 that launch finds the 0.8B's weights and projector by the catalog row's file
 names (model_catalog 'llm-qwen3.5-0.8b'): in the folder the row recorded, in
 Nunba's models folder (LlamaInstaller.resolve_models_dir) when that is
-importable, else its default ~/.nunba/models, and ~/.trueflow/models; the
+importable, its default ~/.nunba/models either way, and ~/.trueflow/models; the
 projector under the installer's name (mmproj-Qwen3.5-0.8B-F16.gguf) or where
 scripts/setup_vlm.py puts it (qwen08b/mmproj-F16.gguf).  Selection
 (is_available, which get_vision_backend asks) finds the weights by that same
@@ -525,7 +525,7 @@ def test_a_socket_table_that_cannot_be_read_keeps_the_launch(box):
 
     def unreadable(ports):
         raise RuntimeError('the socket table cannot be read')
-    box.mp.setattr(rg, '_listen_rows', unreadable, raising=False)
+    box.mp.setattr(rg, 'listen_rows', unreadable)
     _files_in(box.models)
     ok, _ = _ensure(box)
     assert len(box.port.spawned) == 1, 'an unreadable socket table stopped the launch'
@@ -589,6 +589,27 @@ def test_nunbas_models_folder_rule_decides_when_its_installer_is_importable(box)
     chosen = box.tmp / 'chosen_models'
     model, proj = _files_in(chosen)
     _nunbas_models_dir_is(box, chosen)
+    ok, _ = _ensure(box)
+    cmd = box.port.spawned[0]
+    assert (_arg(cmd, '--model'), _arg(cmd, '--mmproj')) == (str(model), str(proj))
+    assert ok is True
+
+
+def test_weights_left_in_the_default_folder_are_found_after_the_folder_moved(box):
+    """Live on the installed Nunba (gui_app.log 12-07): the catalog selected
+    vlm-qwen08b and the camera still went to the 4 GB MiniCPM in 5 of 6 starts.
+    ~/.nunba/llama_config.json names F:\\NunbaModels (the 12-05 move of the
+    model store to F:), the 0.8B weights stayed in ~/.nunba/models, and
+    Nunba's own launch found them there (its walk covers ~/.nunba).  This
+    lookup asked only the saved folder, so is_available() said no; the one
+    start that chose the 0.8B was while F: was locked and the rule fell back
+    to its default.  Selection and launch find the 0.8B in the same places."""
+    moved = box.tmp / 'moved_models'
+    moved.mkdir()
+    model, proj = _files_in(box.models)
+    _nunbas_models_dir_is(box, moved)
+    with _the_box(box):
+        assert lvb.Qwen08BBackend(port=PORT).is_available() is True
     ok, _ = _ensure(box)
     cmd = box.port.spawned[0]
     assert (_arg(cmd, '--model'), _arg(cmd, '--mmproj')) == (str(model), str(proj))

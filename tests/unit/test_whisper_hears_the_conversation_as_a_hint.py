@@ -47,6 +47,7 @@ from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
     CONTINUOUS, FINAL, RATE, ROOM, VOICE, _frames, _serve)
 from tests.unit.test_the_open_mic_keeps_what_the_labels_call_speech import (  # noqa: E402
     _labeller, _loud, _Mic)
+from tests.unit.module_swap import swap_modules
 
 PERSON = 'u-s5'
 DOG = 'Tell me about your dog'
@@ -353,7 +354,7 @@ class TheWorkerNeverHandsWhisperAHint(unittest.TestCase):
         with mock.patch.object(wt, '_faster_whisper_transcribe',
                                lambda path, language=None, model_size=None, closed=False,
                                **kw: got.append(kw) or '{"text": "ball", "language": "en"}'), \
-                mock.patch.dict(sys.modules, {'faster_whisper': types.ModuleType('faster_whisper')}):
+                swap_modules({'faster_whisper': types.ModuleType('faster_whisper')}):
             wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'clip.wav',
                                   'closed': 'pause', 'hint': 'ball apple'})
             wt._synthesize(None, {'op': 'transcribe', 'audio_path': 'clip.wav',

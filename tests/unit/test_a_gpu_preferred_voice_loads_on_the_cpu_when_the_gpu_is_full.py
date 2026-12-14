@@ -48,6 +48,10 @@ def _fake_kokoro(monkeypatch):
         def __init__(self, lang_code='a', device=None):
             seen['device'] = device
 
+        def load_voice(self, voice):
+            # _load fetches the male preset at warm-up (#123); this test is about the device.
+            return None
+
     mod = types.ModuleType('kokoro')
     mod.KPipeline = KPipeline
     monkeypatch.setitem(sys.modules, 'kokoro', mod)
