@@ -130,6 +130,64 @@ def test_a_non_browser_caller_over_the_shell_socket_passes(app):
     assert _over_the_shell_socket(app, {}) is True
 
 
+# The header rule both checks share (_claimed_origin, review of HARTOS #179
+# follow-up): Origin, else Referer, else nothing.  These cases pass on the
+# head before _claimed_origin existed, and on it.
+
+def _csrf(app, headers):
+    from core.auth_local import is_safe_csrf_origin
+    with app.test_request_context('/x', base_url=PAGE, headers=headers):
+        return is_safe_csrf_origin()
+
+
+@pytest.mark.parametrize('headers,expected', [
+    ({}, True),
+    ({'Origin': ''}, True),
+    ({'Origin': '   ', 'Referer': '  '}, True),
+    ({'Origin': 'http://localhost:8888'}, True),
+    ({'Origin': 'https://evil.example'}, False),
+    ({'Referer': 'http://localhost:8888/x'}, True),
+    ({'Referer': 'https://evil.example/x'}, False),
+    ({'Origin': 'https://evil.example', 'Referer': f'{PAGE}/local'}, False),
+    ({'Origin': PAGE, 'Referer': 'https://evil.example/x'}, True),
+    ({'Origin': '  ', 'Referer': 'https://evil.example/x'}, False),
+    ({'Origin': '  ', 'Referer': f'{PAGE}/local'}, True),
+    ({'Origin': '  https://evil.example  '}, False),
+], ids=['none', 'empty-origin', 'blank-both', 'loopback-origin', 'foreign-origin',
+        'loopback-referer', 'foreign-referer', 'origin-beats-good-referer',
+        'origin-beats-bad-referer', 'blank-origin-bad-referer',
+        'blank-origin-good-referer', 'padded-foreign-origin'])
+def test_is_safe_csrf_origin_reads_origin_then_referer(app, headers, expected):
+    assert _csrf(app, headers) is expected
+
+
+@pytest.mark.parametrize('headers,expected', [
+    ({'Origin': ''}, True),
+    ({'Origin': '   ', 'Referer': '  '}, True),
+    ({'Origin': PAGE, 'Referer': 'http://localhost:8888/x'}, True),
+    ({'Origin': '  ', 'Referer': 'http://localhost:8888/x'}, False),
+    ({'Origin': '  ', 'Referer': f'{PAGE}/local'}, True),
+    ({'Origin': f'  {PAGE}  '}, True),
+], ids=['empty-origin', 'blank-both', 'origin-beats-bad-referer',
+        'blank-origin-bad-referer', 'blank-origin-good-referer', 'padded-own-origin'])
+def test_is_this_servers_page_reads_origin_then_referer(app, headers, expected):
+    assert _check(app, headers=headers) is expected
+
+
+def test_claimed_origin(app):
+    from core.auth_local import _claimed_origin
+    cases = [
+        ({}, ''),
+        ({'Origin': ' http://a:1 ', 'Referer': 'http://b:2/x'}, 'http://a:1'),
+        ({'Origin': ' ', 'Referer': ' http://b:2/x '}, 'http://b:2/x'),
+        ({'Referer': 'http://b:2/x'}, 'http://b:2/x'),
+        ({'Origin': ' ', 'Referer': ' '}, ''),
+    ]
+    for headers, expected in cases:
+        with app.test_request_context('/x', headers=headers):
+            assert _claimed_origin() == expected, headers
+
+
 def test_origin_of_parser():
     from core.auth_local import _origin_of
     assert _origin_of('http://localhost:5000/local?q=1') == 'http://localhost:5000'

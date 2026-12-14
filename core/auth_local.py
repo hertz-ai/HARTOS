@@ -278,6 +278,16 @@ def _origin_host(origin_value: str) -> str:
         return ''
 
 
+def _claimed_origin() -> str:
+    """The page a browser says the request came from: the Origin header, or
+    the Referer when Origin is absent, or '' when there is neither (a
+    non-browser client).  The one reading of that rule for
+    is_safe_csrf_origin and is_this_servers_page, which differ only in which
+    origins they accept."""
+    return (request.headers.get('Origin', '').strip()
+            or request.headers.get('Referer', '').strip())
+
+
 def is_safe_csrf_origin() -> bool:
     """Return True iff the request's Origin/Referer header matches the
     set of trusted same-origin sources for state-changing destructive
@@ -298,9 +308,8 @@ def is_safe_csrf_origin() -> bool:
     ``@require_local_or_token_csrf_safe`` activates this gate; routes
     that keep the original ``@require_local_or_token`` are unchanged.
     """
-    origin_raw = request.headers.get('Origin', '').strip()
-    referer_raw = request.headers.get('Referer', '').strip()
-    if not origin_raw and not referer_raw:
+    claimed = _claimed_origin()
+    if not claimed:
         # Browsers always send at least Origin on cross-origin POST
         # (the spec requires it).  Absence means the request came from
         # a non-browser client — curl, native desktop, server-to-server.
@@ -330,13 +339,11 @@ def is_safe_csrf_origin() -> bool:
             return True
         return False
 
-    # Origin takes priority — when present, it's the authoritative
-    # signal (browsers send a literal "null" string for opaque origins
-    # like file://; that fails _host_allowed correctly).
-    if origin_raw:
-        return _host_allowed(_origin_host(origin_raw))
-    # Fall through: Referer-only path.
-    return _host_allowed(_origin_host(referer_raw))
+    # Origin takes priority (_claimed_origin) — when present, it's the
+    # authoritative signal (browsers send a literal "null" string for
+    # opaque origins like file://; that fails _host_allowed correctly).
+    # Only when it is absent does the Referer decide.
+    return _host_allowed(_origin_host(claimed))
 
 
 def _origin_of(url_value: str) -> str:
@@ -400,8 +407,7 @@ def is_this_servers_page() -> bool:
     host = request.host
     if host not in local_server_names([f'0.0.0.0:{port}']):
         return False
-    claimed = (request.headers.get('Origin', '').strip()
-               or request.headers.get('Referer', '').strip())
+    claimed = _claimed_origin()
     if not claimed:
         return True
     return _origin_of(claimed) == f'{request.scheme}://{host}'.lower()
