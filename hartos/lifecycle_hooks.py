@@ -4881,7 +4881,11 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
     """The send that delivered a no-tool action's output to the person, as
     evidence, or None.  The one rule both projectors read after their
     written-answer miss (derive_completion_evidence for CREATE,
-    reuse_recipe._reuse_completion_evidence for REUSE).
+    reuse_recipe._reuse_completion_evidence for REUSE), and the one
+    create_recipe._send_written_answer reads before it sends a step's
+    accepted written answer (#435): a send found here already delivered the
+    step's output, so its log lines do not say whether a written answer
+    exists.
 
     None for an action that waits on the person (``waits_on_person``:
     REUSE's run verdict says pending, verdict_waits_on_person): its send is
@@ -4945,17 +4949,17 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
                     if _verifier_completion_has_conversation_evidence(
                             user_prompt, action_id, {'evidence': candidate}):
                         logger.info(
-                            "[COMPLETION-RECEIPT] action %s in %s: no written "
-                            "answer; the send that delivered its output (call "
-                            "%s, %s message %s) stands in", action_id,
+                            "[COMPLETION-RECEIPT] action %s in %s: the send "
+                            "that delivered its output (call %s, %s message "
+                            "%s) stands in", action_id,
                             user_prompt, call_id,
                             'group log' if source is None else
                             f"{source['agent']}->{source['peer']} buffer",
                             index)
                         return candidate
         logger.warning(
-            "[COMPLETION-RECEIPT] action %s in %s: no written answer and no "
-            "send of its output in its window", action_id, user_prompt)
+            "[COMPLETION-RECEIPT] action %s in %s: no send of its output in "
+            "its window", action_id, user_prompt)
     except Exception:
         logger.warning(
             "[COMPLETION-RECEIPT] action %s in %s: the send search failed",
