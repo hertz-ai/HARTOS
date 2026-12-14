@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 
 from integrations.social.models import Base, get_engine  # noqa: E402
 from tests.unit.test_device_access_gate import Phone, pair  # noqa: E402
+from tests.unit.module_swap import swap_modules
 
 LAN = {'REMOTE_ADDR': '192.168.0.50'}
 OWNER = 'owner-1'
@@ -179,7 +180,7 @@ def test_the_phone_cannot_chat_as_the_owner_by_minting_for_them(hie, phone, monk
 def _get(hie, path, token):
     secrets = {'security.secrets_manager': MagicMock(
         get_secret=lambda name: os.environ.get(name, ''))}
-    with patch.dict(sys.modules, secrets):
+    with swap_modules(secrets):
         return hie.app.test_client().get(path, headers=_bearer(token),
                                          environ_base=LAN)
 

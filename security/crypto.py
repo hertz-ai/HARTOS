@@ -109,12 +109,18 @@ def encrypt_json_file(filepath: str, data: dict):
     """
     Write JSON data to an encrypted file.
     Falls back to plaintext if encryption key not configured.
+
+    The write is atomic (core.file_cache.atomic_bytes_write): a save that
+    fails part way, as on a full disk, raises and leaves the file that was
+    there before as it was, never an empty or cut file.
     """
+    # Imported here, as security.secrets_manager does: core's package
+    # import reaches back into security.
+    from core.file_cache import atomic_bytes_write
     plaintext = json.dumps(data, indent=2).encode()
     encrypted = encrypt_data(plaintext)
 
-    with open(filepath, 'wb') as f:
-        f.write(encrypted)
+    atomic_bytes_write(filepath, encrypted)
 
 
 def decrypt_json_file(filepath: str) -> Optional[dict]:

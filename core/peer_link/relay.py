@@ -279,8 +279,8 @@ class WampRelayTransport:
         if session is not None and loop is not None:
             try:
                 loop.call_soon_threadsafe(session.leave)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("relay leave skipped: %s", e)
 
 
 class RelayHub:

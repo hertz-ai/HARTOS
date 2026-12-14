@@ -181,8 +181,8 @@ def process_name_for_pid(pid: int) -> str:
                 return os.path.basename(full_path) if full_path else ''
             finally:
                 kernel32.CloseHandle(handle)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("process name not read for pid %s: %s", pid, e)
     return ''
 
 

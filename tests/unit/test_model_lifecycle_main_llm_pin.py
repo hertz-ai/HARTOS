@@ -57,7 +57,7 @@ class TestAdoptedMainLLMPinned(unittest.TestCase):
 
     def test_an_unpinned_main_llm_is_still_never_evicted_but_a_voice_is(self):
         # The pin is no longer the only guard: CPU pressure also skips any
-        # language-model record (model_lifecycle._is_language_model), so the
+        # language-model record (ModelState.is_language_model), so the
         # bug's state -- the main LLM unpinned at IDLE -- stays loaded.  The
         # control: a voice in the identical IDLE state, unpinned, IS evicted,
         # so the ladder still works and the guard is not vacuous.

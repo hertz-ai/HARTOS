@@ -405,10 +405,12 @@ def test_no_tunnel_when_livekit_is_not_served_on_this_desktop(monkeypatch, signa
                                  {'LIVEKIT_PORT': 'abc'}])
 def test_no_tunnel_is_offered_where_livekit_is_not_on_this_loopback(monkeypatch, env):
     """A node whose LiveKit is elsewhere (a managed SFU) or unreadable (a bad
-    LIVEKIT_PORT) names no tunnel_open in its handshake: a phone would only
-    have every open refused there."""
+    LIVEKIT_PORT), and that has no speech-to-text either, names no
+    tunnel_open in its handshake: a phone would only have every open refused
+    there."""
     from integrations.social import livekit_link
     reset_link_manager()
+    monkeypatch.setitem(sys.modules, 'integrations.service_tools.whisper_tool', None)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     assert livekit_link.install() is False
@@ -762,14 +764,260 @@ def test_the_handshake_names_tunnels_as_answered():
 
 
 @pytest.mark.parametrize('hosts_sfu', [True, False])
-def test_boot_installs_the_tunnel_only_where_the_sfu_runs(monkeypatch, hosts_sfu):
-    """The boot step that starts the SFU installs the tunnel; a node that
-    hosts none (central, LIVEKIT_DISABLE) names no tunnel to a phone."""
+def test_boot_installs_the_tunnel_whether_or_not_the_sfu_runs(monkeypatch, stt_port, hosts_sfu):
+    """The boot step that starts the SFU installs the tunnel either way
+    (#253: speech streams from a phone on every desktop): a node that hosts
+    no SFU (central, LIVEKIT_DISABLE) but serves live speech-to-text still
+    answers tunnel_open for it, and names no call to a phone."""
     import hartos.hartos_bootstrap as hb
     from integrations.social import livekit_supervisor
     reset_link_manager()
     monkeypatch.setattr(livekit_supervisor, 'start_supervisor',
                         lambda: {'should_run': hosts_sfu, 'mode': 'flat'})
+    monkeypatch.setattr(livekit_supervisor, 'supervisor_should_run', lambda: hosts_sfu)
     hb._init_livekit_supervisor({})
-    answered = 'tunnel_open' in get_link_manager().device_requests_answered()
-    assert answered is hosts_sfu
+    answered = get_link_manager().device_requests_answered()
+    assert 'tunnel_open' in answered
+    assert ('call_open' in answered) is hosts_sfu
+
+
+@pytest.mark.parametrize('whisper', ['missing', 'not serving'])
+def test_boot_with_no_sfu_and_no_speech_to_text_offers_no_tunnel(monkeypatch, whisper):
+    """Owner 10 Dec: "central cannot offer capabilitoes it does not sport
+    yet": a node whose speech-to-text socket is not running (whisper_tool
+    absent, or present with its stream server never started) names no
+    tunnel."""
+    import hartos.hartos_bootstrap as hb
+    from integrations.social import livekit_supervisor
+    reset_link_manager()
+    monkeypatch.setattr(livekit_supervisor, 'start_supervisor',
+                        lambda: {'should_run': False, 'mode': 'central'})
+    monkeypatch.setattr(livekit_supervisor, 'supervisor_should_run', lambda: False)
+    if whisper == 'missing':
+        monkeypatch.setitem(sys.modules, 'integrations.service_tools.whisper_tool', None)
+    else:
+        from integrations.service_tools import whisper_tool
+        started = []
+        monkeypatch.setattr(whisper_tool, 'get_stt_stream_port', lambda: None)
+        monkeypatch.setattr(whisper_tool, 'start_stt_stream_server',
+                            lambda *a, **k: started.append(1) or 1)
+    hb._init_livekit_supervisor({})
+    if whisper != 'missing':
+        assert started == [], 'a node offered speech-to-text by starting it'
+    assert 'tunnel_open' not in get_link_manager().device_requests_answered()
+
+
+# ── #253: a tunnel to this desktop's live speech-to-text socket ───────────
+# The phone's open names the target, {to: 'stt'}; the desktop joins the STT
+# stream socket the desktop page opens (whisper_tool.get_stt_stream_port),
+# and the person is the admitted link's (link.user_id), never one the phone
+# names.  A SignalPort stands in for that socket (an HTTP server that upgrades
+# a WebSocket request, then echoes).
+
+STT_UPGRADE = (b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
+               b'Connection: Upgrade\r\n\r\n')
+
+
+@pytest.fixture
+def stt_port(monkeypatch):
+    port = SignalPort()
+    from integrations.service_tools import whisper_tool
+    monkeypatch.setattr(whisper_tool, 'get_stt_stream_port', lambda: port.port)
+    monkeypatch.setattr(whisper_tool, 'start_stt_stream_server', lambda *a, **k: None)
+    yield port
+    port.close()
+
+
+def _open_stt(ws, tid='s1'):
+    ws.frame({'type': 'tunnel_open', 'id': tid, 'to': 'stt'}, rq=True, msg_id=f'open-{tid}')
+    return ws.next_out()['d']
+
+
+def _ws_frame(payload, opcode=1, rsv=0, mask=b'\x11\x22\x33\x44'):
+    """One whole, masked client WebSocket frame (RFC 6455 5.2)."""
+    n = len(payload)
+    b0 = bytes([0x80 | rsv | opcode])
+    if n < 126:
+        head = b0 + bytes([0x80 | n])
+    elif n < 65536:
+        head = b0 + bytes([0x80 | 126]) + n.to_bytes(2, 'big')
+    else:
+        head = b0 + bytes([0x80 | 127]) + n.to_bytes(8, 'big')
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+def _stt_upgraded(ws, stt_port, request=STT_UPGRADE, tid='s1'):
+    assert _open_stt(ws, tid) == {'type': 'tunnel_opened', 'id': tid}
+    conn = stt_port.accepted.get(timeout=WAIT_S)
+    _send(ws, request, tid)
+    assert _received(ws, len(UPGRADED), tid) == UPGRADED
+    return conn
+
+
+def test_an_stt_open_joins_the_stt_stream_port_not_livekit(signal_port, stt_port):
+    link, ws = _link()
+    _stt_upgraded(ws, stt_port)
+    assert signal_port.accepted.empty()
+    audio = _ws_frame(b'\x00\x01' * 8, opcode=2)
+    _send(ws, audio, 's1')
+    assert _received(ws, len(audio), 's1') == audio
+
+
+def test_an_open_to_an_unknown_target_is_refused(signal_port, stt_port):
+    link, ws = _link()
+    ws.frame({'type': 'tunnel_open', 'id': 'x1', 'to': 'api'}, rq=True, msg_id='open-x1')
+    assert ws.next_out()['d'] == {'type': 'tunnel_refused', 'id': 'x1', 'reason': 'unavailable'}
+    assert signal_port.accepted.empty() and stt_port.accepted.empty()
+
+
+@pytest.mark.parametrize('line', [b'GET / HTTP/1.1',
+                                  b'GET /?user_id=999 HTTP/1.1',
+                                  b'GET /?call_id=c1&user_id=999&user_id=7 HTTP/1.1'])
+def test_the_stt_request_names_the_links_user_never_the_phones(signal_port, stt_port, line):
+    """The query is rewritten to the admitted link's user; a user (or a call)
+    the phone named never reaches the STT socket.  (No header carries a
+    person there: whisper_tool reads only the path, _ws_path and
+    _parse_call_context; a later config cannot rename a person the URL
+    named, test_the_desktop_mic_stream_stays_alive.)"""
+    link, ws = _link()
+    request = line + b'\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+    _stt_upgraded(ws, stt_port, request)
+    assert stt_port.request_lines() == [b'GET /?user_id=40021 HTTP/1.1']
+    sent = stt_port.bytes_read()
+    assert b'999' not in sent and b'call_id' not in sent
+    assert sent.endswith(b'\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+
+
+@pytest.mark.parametrize('request_line', [
+    b'GET /rtc HTTP/1.1',                      # LiveKit's path on the STT socket
+    b'POST / HTTP/1.1',
+    b'GET http://127.0.0.1:5000/ HTTP/1.1',    # another loopback service
+    b'GET /x?user_id=1 HTTP/1.1',
+])
+def test_an_stt_first_request_that_is_not_get_slash_is_refused_unsent(stt_port, request_line):
+    link, ws = _link()
+    assert _open_stt(ws)['type'] == 'tunnel_opened'
+    conn = stt_port.accepted.get(timeout=WAIT_S)
+    close = _close_after(ws, request_line + b'\r\nHost: localhost\r\n\r\n', tid='s1')
+    assert close == {'type': 'tunnel_close', 'id': 's1', 'reason': 'not_signalling'}
+    assert stt_port.ended.get(timeout=WAIT_S) is conn
+    assert stt_port.bytes_read() == b''
+
+
+def test_a_second_request_on_an_stt_tunnel_never_reaches_the_stt_socket(stt_port):
+    """Refused (no upgrade), the tunnel closes before a second request is
+    sent; pipelined behind the first, it is held and dropped."""
+    link, ws = _link()
+    assert _open_stt(ws)['type'] == 'tunnel_opened'
+    conn = stt_port.accepted.get(timeout=WAIT_S)
+    _send(ws, b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'
+              b'GET /?user_id=999 HTTP/1.1\r\nUpgrade: websocket\r\n\r\n', 's1')
+    got, close = _received_until_close(ws, 's1')
+    assert got == REFUSAL and close['reason'] == 'not_upgraded'
+    assert stt_port.ended.get(timeout=WAIT_S) is conn
+    assert stt_port.request_lines() == [b'GET /?user_id=40021 HTTP/1.1']
+
+
+def test_the_stt_frames_pass_in_order_after_the_upgrade(stt_port):
+    """The stream's config, audio, and its flush: each passes as sent, and a
+    config sent in the same chunk as the request is held for the upgrade."""
+    link, ws = _link()
+    assert _open_stt(ws)['type'] == 'tunnel_opened'
+    stt_port.accepted.get(timeout=WAIT_S)
+    config = _ws_frame(json.dumps({'type': 'config', 'language': 'ta'}).encode())
+    _send(ws, STT_UPGRADE + config, 's1')
+    assert _received(ws, len(UPGRADED) + len(config), 's1') == UPGRADED + config
+    frames = [_ws_frame(b'\x01\x02' * 300, opcode=2),
+              _ws_frame(b'p' * 70000, opcode=2),
+              _ws_frame(json.dumps({'control': 'final'}).encode())]
+    whole = b''.join(frames)
+    for at in range(0, len(whole), 4000):
+        _send(ws, whole[at:at + 4000], 's1')
+    assert _received(ws, len(whole), 's1') == whole
+
+
+def test_a_link_holds_one_stt_tunnel_beside_livekits_two(signal_port, stt_port):
+    link, ws = _link()
+    assert _open_stt(ws, 's1')['type'] == 'tunnel_opened'
+    reply = _open_stt(ws, 's2')
+    assert reply == {'type': 'tunnel_refused', 'id': 's2', 'reason': 'busy'}
+    assert _open(ws, 'a')['type'] == 'tunnel_opened'
+    assert _open(ws, 'b')['type'] == 'tunnel_opened'
+
+
+def test_without_livekit_the_tunnel_still_answers_stt_and_calls_stay_livekits(
+        monkeypatch, stt_port):
+    from integrations.social import livekit_link
+    reset_link_manager()
+    monkeypatch.setenv('LIVEKIT_URL', 'wss://sfu.example.org')
+    assert livekit_link.install() is True
+    answered = get_link_manager().device_requests_answered()
+    assert 'tunnel_open' in answered
+    assert 'call_open' not in answered and 'call_end' not in answered
+    link, ws = _link()
+    _stt_upgraded(ws, stt_port)
+    reply = _open(ws, 'lk')
+    assert reply == {'type': 'tunnel_refused', 'id': 'lk', 'reason': 'unavailable'}
+
+
+@pytest.mark.parametrize('serving', [True, False])
+def test_a_node_offers_speech_to_text_only_while_it_serves_it(monkeypatch, signal_port, stt_port,
+                                                                serving):
+    """Owner 10 Dec: "central cannot offer capabilitoes it does not sport
+    yet".  Any node, central included, whose speech-to-text socket is
+    running answers an 'stt' open and names tunnel_open without LiveKit;
+    one whose socket is not running refuses it, starts nothing, and with no
+    LiveKit names no tunnel.  LiveKit's tunnel is unchanged either way."""
+    from integrations.service_tools import whisper_tool
+    from integrations.social import livekit_link
+    started = []
+    if not serving:
+        monkeypatch.setattr(whisper_tool, 'get_stt_stream_port', lambda: None)
+    monkeypatch.setattr(whisper_tool, 'start_stt_stream_server',
+                        lambda *a, **k: started.append(1) or stt_port.port)
+    link, ws = _link()
+    reply = _open_stt(ws)
+    if serving:
+        assert reply == {'type': 'tunnel_opened', 'id': 's1'}
+        stt_port.accepted.get(timeout=WAIT_S)
+    else:
+        assert reply == {'type': 'tunnel_refused', 'id': 's1', 'reason': 'unavailable'}
+        assert stt_port.accepted.empty()
+    assert started == []
+    assert _open(ws, 'lk')['type'] == 'tunnel_opened'     # LiveKit as before
+    reset_link_manager()
+    monkeypatch.setenv('LIVEKIT_URL', 'wss://sfu.example.org')
+    assert livekit_link.install() is serving
+    assert ('tunnel_open' in get_link_manager().device_requests_answered()) is serving
+    assert started == []
+
+
+def test_a_node_with_no_sfu_offers_stt_once_its_socket_serves(monkeypatch):
+    """Boot installs the tunnel before the app starts its speech-to-text
+    server (Nunba: main.py starts it after HARTOS's boot thread): with no
+    SFU, nothing is offered until the server binds; the bind installs the
+    tunnel (whisper_tool _serve), and an 'stt' open is answered.  The real
+    server, on a free port, never the app's."""
+    import hartos.hartos_bootstrap as hb
+    from integrations.service_tools import whisper_tool
+    from integrations.social import livekit_supervisor
+    reset_link_manager()
+    monkeypatch.setenv('LIVEKIT_URL', 'wss://sfu.example.org')
+    monkeypatch.setattr(livekit_supervisor, 'start_supervisor',
+                        lambda: {'should_run': False, 'mode': 'flat'})
+    monkeypatch.setattr(whisper_tool, '_stt_ws_port', None)
+    monkeypatch.setattr(whisper_tool, '_stt_ws_server', None)
+    hb._init_livekit_supervisor({})
+    assert 'tunnel_open' not in get_link_manager().device_requests_answered()
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        free = s.getsockname()[1]
+    assert whisper_tool.start_stt_stream_server(free) == free
+    deadline = time.monotonic() + WAIT_S
+    while ('tunnel_open' not in get_link_manager().device_requests_answered()
+           and time.monotonic() < deadline):
+        time.sleep(0.05)
+    answered = get_link_manager().device_requests_answered()
+    assert 'tunnel_open' in answered and 'call_open' not in answered
+    link, ws = _link()
+    assert _open_stt(ws) == {'type': 'tunnel_opened', 'id': 's1'}

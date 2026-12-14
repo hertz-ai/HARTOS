@@ -118,8 +118,11 @@ def test_a_saved_reading_that_fits_does_not_stop_the_step_down_the_card_needs(wo
 
 def test_a_saved_reading_too_low_does_not_step_the_4b_down_for_nothing(world):
     """The mirror: the card freed memory without a booking change (a worker that booked nothing
-    went away).  Fitted by the saved 0.5 GB the 4B would restart for a face that already fits."""
-    _saved_then_changed(world, 0.5, 2.0)
+    went away).  Fitted by the saved 0.5 GB the 4B would restart for a face that already fits.
+    2.5 GB, not 2.0: a face load that would leave the card over the lifecycle's 85% line steps the
+    4B down first (#181), and 2.0 GB less the face's 1.0 GB is over it
+    (test_a_load_crossing_the_pressure_line_steps_the_4b_down)."""
+    _saved_then_changed(world, 0.5, 2.5)
     assert world.orch.load(FACE) is world.cat.get(FACE)
     assert world.steps == []
     assert world.loads == [(FACE, 'gpu')]
