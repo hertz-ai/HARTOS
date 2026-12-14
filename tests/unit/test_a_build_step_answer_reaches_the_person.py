@@ -12,9 +12,11 @@ answer at group log message 3 stands in", 21:36:22), the step completed, and
 the turn's only message was action 2's send (21:36:46).  Owner: "why the first
 message was not sent to user?"
 
-CREATE reaches the person through a send (send_message_to_user ->
-send_message_to_user1), and the gate also accepts a written answer as a
-step's work (lifecycle_hooks._derive_written_answer).  So the step that the
+A middle build step's words reach the person only through a send
+(send_message_to_user -> send_message_to_user1); the loop's return value
+carries only the group's last message (get_response_group's message2user
+return).  The gate also accepts a written answer as a step's work
+(lifecycle_hooks._derive_written_answer).  So the step that the
 completion owner closes on a written answer
 (lifecycle_hook_process_verifier_response -> 'force_fallback' in
 get_response_group) now sends those words once through send_message_to_user1
@@ -25,7 +27,10 @@ get_response_group) now sends those words once through send_message_to_user1
     as the written answer, and a send then "I have sent it to the user" is
     the model's narration of it;
   * the step was closed by its send or by the person's reply
-    (committed_answer_words reads only a written answer).
+    (committed_answer_words reads only a written answer);
+  * the only written line came while the step's question was out: the gate
+    never accepts it (window_asked, rv_941d F1), so the model's "I have sent
+    ... to the user" after a send that asked is never the step's answer.
 The last step is sent too: the loop cannot know whether its caller answers
 the turn with those words (build_turn_words, Phase 2 only), and a reply that
 repeats a send this turn is dropped by the #231 rule (web repeatsShownMessage,
@@ -52,9 +57,11 @@ from tests.unit.test_create_completion_finds_its_own_receipt import (  # noqa: E
     _assistant)
 from tests.unit.test_create_loop_end_to_end import (  # noqa: E402,F401  (fixture)
     ACTIONS, PROMPT_ID, USER_ID, _MARKER, _content, _run, create_env)
+import tests.unit.test_a_send_that_asks_never_completes as asks  # noqa: E402
 
 S = lh.ActionState
 _NARRATION = 'I have sent the lesson on algebra to the user.'
+_ANSWER = 'basic algebra, beginner level'
 
 
 class _StepAnswer(_BothProjectors):
@@ -150,6 +157,51 @@ class TestNothingMoreIsSent(_StepAnswer):
         self.assertNotEqual(lh.get_action_state(self.UP, 1), S.COMPLETED)
         self._send_written_answer()
         self.assertEqual(self.sent, [])
+
+
+class TestALineWrittenWhileTheQuestionWasOut(_StepAnswer):
+    """rv_941d F1, the live shape of request jqssci's action 2: a send that
+    asked (21:36:46, expects_reply=True), then the model's "I have sent the
+    second action to the user ..." (21:36:52), then the person's answer.
+    No line written while the step's question was out is its output
+    (lifecycle_hooks.window_asked); a line written after the answer is.  So
+    the narration is never the step's words and never sent."""
+
+    _real_ledger = asks.TestAQuestionIsNeverTheReceipt._real_ledger
+
+    def _asked_narrated_answered(self, *after):
+        self._real_ledger()
+        self.assertTrue(lh.record_user_answer(self.UP, 1, _ANSWER, 1))
+        self._set_log(_dispatch(),
+                      *asks._send(expects_reply=True, text=asks._LIVE_TEXT),
+                      _assistant(_NARRATION),
+                      {'role': 'user', 'name': 'UserProxy', 'content': _ANSWER},
+                      *after)
+        self._state(S.IN_PROGRESS)
+        self.assertIsNone(lh.step_open_ask(self.UP, 1), 'the ask is answered')
+
+    def test_a_verdict_citing_the_narration_does_not_close_the_step_on_it(self):
+        self._asked_narrated_answered()
+        self.assertNotEqual(self._verdict(3)['action'], 'force_fallback')
+        self.assertNotEqual(lh.get_action_state(self.UP, 1), S.COMPLETED)
+        self.assertIsNone(lh.committed_answer_words(self.UP, 1))
+        self._send_written_answer()
+        self.assertEqual(self.sent, [])
+
+    def test_the_reply_after_the_answer_is_sent_not_the_longer_narration(self):
+        """The derivation takes the longest line the gate accepts: the short
+        reply written after the answer, not the narration before it."""
+        self._asked_narrated_answered(_assistant('Great choice!'))
+        self.assertEqual(self._verdict(0)['action'], 'force_fallback')
+        self.assertEqual(lh.committed_answer_words(self.UP, 1), 'Great choice!')
+        self._send_written_answer()
+        self.assertEqual(self._texts(), ['Great choice!'])
+
+    def test_the_lesson_written_after_the_answer_is_sent(self):
+        self._asked_narrated_answered(_assistant(_LESSON))
+        self.assertEqual(self._verdict(0)['action'], 'force_fallback')
+        self._send_written_answer()
+        self.assertEqual(self._texts(), [_LESSON])
 
 
 # ── the real CREATE loop: where the completion owner closes the step ───────

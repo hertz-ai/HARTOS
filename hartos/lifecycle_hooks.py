@@ -4547,7 +4547,23 @@ def _verifier_completion_has_conversation_evidence(
     # and share what I find" was accepted as the read itself (#147).
     if _tools_this_action_names(user_prompt, action_id)[1]:
         return False
-    return agent is None and is_written_answer(message)
+    if not (agent is None and is_written_answer(message)):
+        return False
+    # Nor a line written while the step's question to its person was out: no
+    # line written after a question is the step's output until the answer
+    # (window_asked over the log up to the line, with the answers
+    # step_open_question reads).  rv_941d F1, live 2026-12-14 21:36 IST
+    # (request msg_1797264357593_jqssci, action 2): the step asked, the model
+    # wrote "I have sent the second action to the user ...", the person
+    # answered, and the step closed on that narration and sent it (#435).
+    if window_asked(messages[:index], action_id,
+                    recorded_answer_requests(user_prompt, action_id)):
+        logger.info(
+            "[OPEN-QUESTION] action %s in %s: the written answer at group log "
+            "message %s was written while the step's question was out; it is "
+            "not the step's output", action_id, user_prompt, index)
+        return False
+    return True
 
 
 def _every_named_tool_worked(messages, upto: int, action_id: int,

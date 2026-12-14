@@ -7641,7 +7641,10 @@ def _send_written_answer(user_id, prompt_id, user_prompt, action_id, group_chat)
         or by the person's reply has nothing more to send;
       * no send in the step's window already delivered its output
         (lifecycle_hooks.user_output_receipt): a lesson then its send, or a
-        send then "I have sent it", is decided by the send, not the words.
+        send that told the person then "I have sent it", is decided by the
+        send, not the words.  After a send that ASKED, no line written before
+        the person's answer is ever the accepted answer (the completion gate
+        reads window_asked, rv_941d F1), so that narration is not sent either.
     The last step is sent too.  The loop cannot know whether its caller
     answers the turn with those words (build_turn_words, Phase 2 only); a
     reply that repeats a send of this turn is dropped by the #231 rule (web
@@ -7656,9 +7659,11 @@ def _send_written_answer(user_id, prompt_id, user_prompt, action_id, group_chat)
         if user_output_receipt(user_prompt, action_id, group_chat) is not None:
             return
         answer = send_message_to_user1(user_id, words, '', prompt_id)
+        # The send's own answer, as it gave it: send_message_to_user1 returns
+        # its failure text rather than raising (rv_941d F3).
         log.info('[STEP-ANSWER-SENT] action %s in %s: its written answer '
-                 '(%d chars) sent: %s', action_id, user_prompt, len(words),
-                 answer)
+                 '(%d chars), send answered: %s', action_id, user_prompt,
+                 len(words), answer)
     except Exception:
         log.warning('[STEP-ANSWER-SENT] action %s in %s: its written answer '
                     'could not be sent', action_id, user_prompt, exc_info=True)
