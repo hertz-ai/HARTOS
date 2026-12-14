@@ -11,7 +11,9 @@ platform and time it failed:
   * a newer build or another platform reads it as never failed, so a fix in
     that build is tried;
   * it lapses after a day, as a failed CUDA ctranslate2 install does in
-    Nunba, so a temporary cause (offline, a full disk) is tried again;
+    Nunba, so a temporary cause (offline, a full disk) is tried again; a
+    failure pip names as one that repeats (LASTING_INSTALL_ERRORS) is kept
+    for the build;
   * a successful load or download clears it;
   * a "needs <KEY>: ..." failure (gated weights) stops counting once the key
     is in the environment or the key vault;
@@ -25,6 +27,22 @@ import pytest
 
 from integrations.service_tools import model_catalog as mc
 from integrations.service_tools.model_catalog import ModelCatalog, ModelEntry
+
+
+# What the installer stores for the two measured failures (rv_273): the
+# melotts build failure (venv_melotts.log, 14 Dec) and an unreachable index
+# (venv_chatterbox_turbo.log, DNS down), each as "venv install failed: ..."
+# with pip's stderr tail.
+MELOTTS_ROW = ("venv install failed: pip install 'melotts' failed after 1 attempt "
+               "(when getting requirements to build wheel: fails the same way on "
+               "every try): rc=1 tail='  note: This error originates from a "
+               "subprocess, and is likely not a problem with pip.\\nERROR: Failed "
+               "to build \\'melotts\\' when getting requirements to build wheel\\n'")
+OFFLINE_ROW = ("venv install failed: pip install 'huggingface_hub>=0.27.0,<0.29.0' "
+               "failed after 3 attempts: rc=1 tail='ERROR: Could not find a version "
+               "that satisfies the requirement huggingface_hub<0.29.0,>=0.27.0 (from "
+               "versions: none)\\nERROR: No matching distribution found for "
+               "huggingface_hub<0.29.0,>=0.27.0\\n'")
 
 
 @pytest.fixture
@@ -117,15 +135,26 @@ def test_a_package_that_cannot_build_stays_skipped_for_the_build(tmp_path, build
     again on every start.  A failure pip names as one that repeats is kept
     for the build; a newer build still tries it once."""
     path = tmp_path / 'c.json'
-    _catalog(path).mark_setup_failed(
-        'tts-better', "venv install failed: pip install 'melotts' failed after 1 attempt "
-        "(metadata-generation-failed: fails the same way on every try)")
+    _catalog(path).mark_setup_failed('tts-better', MELOTTS_ROW)
     cat = _catalog(path)
     later = mc.time.time() + mc.SETUP_FAILURE_TTL_S + 1
     monkeypatch.setattr(mc.time, 'time', lambda: later)
     assert cat.get('tts-better').setup_failure_current() is True
     assert _pick(cat) == 'tts-other'
     monkeypatch.setattr(mc, '_BUILD', ['build-B'])
+    assert cat.get('tts-better').setup_failure_current() is False
+
+
+def test_an_unreachable_index_still_lapses_after_a_day(tmp_path, build_a, no_vault_key, monkeypatch):
+    """rv_273 C2: pip's last line when the index cannot be reached is "No
+    matching distribution found" (venv_chatterbox_turbo.log, DNS down).
+    That failure is temporary and lapses after a day like any other."""
+    path = tmp_path / 'c.json'
+    _catalog(path).mark_setup_failed('tts-better', OFFLINE_ROW)
+    cat = _catalog(path)
+    assert _pick(cat) == 'tts-other'
+    later = mc.time.time() + mc.SETUP_FAILURE_TTL_S + 1
+    monkeypatch.setattr(mc.time, 'time', lambda: later)
     assert cat.get('tts-better').setup_failure_current() is False
 
 
