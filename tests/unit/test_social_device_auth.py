@@ -228,6 +228,35 @@ def test_the_desktops_own_admin_session_keeps_admin_routes():
     assert response.status_code == 200
 
 
+
+def test_approved_phone_cannot_run_agent_sync():
+    # Review of #147, 12 Dec: main moved Agent Sync to @require_node_config,
+    # which lets any account that may configure this node through.  The
+    # owner's phone is admitted as the owner, so it must be refused there too.
+    phone = admin_owner_phone()
+    client = social_client()
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}), \
+            patch('integrations.social.agent_bridge.sync_trained_agents') as sync:
+        for path in ('/api/social/admin/sync-agents', '/api/social/admin/agents/sync'):
+            response = client.post(path, headers=_bearer(phone.token()), json={},
+                                   environ_base=LAN)
+            assert response.status_code == 403, path
+            assert 'not available from a phone' in response.json['error'], path
+    sync.assert_not_called()
+
+
+def test_the_desktop_still_runs_agent_sync():
+    from integrations.social.auth import generate_jwt
+    admin_owner_phone()
+    token = generate_jwt(OWNER, 'owner')
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}), \
+            patch('integrations.social.agent_bridge.sync_trained_agents', return_value=3) as sync:
+        response = social_client().post('/api/social/admin/sync-agents',
+                                        headers=_bearer(token), json={}, environ_base=LAN)
+    assert response.status_code == 200
+    assert response.json['data'] == {'synced': 3}
+    sync.assert_called_once()
+
 # ── one rule with the API gate (review of #147, 29 Nov) ───────────────────
 # The Social routes hold a phone with the gate's own checks
 # (auth.device_user_naming_refusal / device_verdict_refusal), not a copy.

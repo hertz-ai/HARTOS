@@ -1476,6 +1476,12 @@ def require_node_config(f):
     @wraps(f)
     @require_auth
     def decorated(*args, **kwargs):
+        # The owner's approved phone is admitted as the owner, and off
+        # central may_configure_node lets any signed-in account through:
+        # node configuration stays at the desktop, as for require_admin.
+        refusal = _phone_refusal('Admin')
+        if refusal is not None:
+            return refusal
         if not may_configure_node(g.user):
             return jsonify({'success': False,
                             'error': 'Operator access required on this node'}), 403
