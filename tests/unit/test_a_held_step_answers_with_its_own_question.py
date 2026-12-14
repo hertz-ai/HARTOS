@@ -348,3 +348,69 @@ def test_reuse_with_no_question_on_record_answers_with_the_plain_line_not_step_n
     assert reply == hooks.lh.HELD_STEP_FALLBACK_LINE
     assert not reply.startswith('Step'), reply
     assert hooks.asked == [], 'the model was asked for the held step line'
+
+
+# ── #231: the question went out in the turn being answered ──
+#
+# LIVE (2026-12-09 01:33 IST, installed build #37, agent 1796757290938, request
+# msg_1796760165194_gg7kdj): action 1 sent "Hi! One of my favorite ... What
+# about you, what's a small thing that makes your morning feel ...?" in this
+# turn, the gate held the step, and the turn's reply was the question part
+# alone (held_step_question's asked_part).  It was shown as its own message
+# and spoken a second time (TTS sentence 0 of the reply = the send's sentence
+# 1, the same clip).  A held turn's reply IS its newest send: the copy the
+# clients drop (Nunba chatBubble.repeatsShownMessage, Android ChatBubble.
+# shouldDrop) and crossbar_publish.turn_speech_text does not say again.
+
+GREETING = ("Hi! One of my favorite little morning moments is watching the sun "
+            "peek over the horizon. What about you, what's a small thing that "
+            "makes your morning feel good?")
+
+
+def _send_in(turn, call_id, text):
+    """A send whose receipt names the turn it went out in, as CREATE's
+    send_message_to_user1 writes it ('<turn>-intermediate-<n>')."""
+    return [_call(call_id, 'send_message_to_user',
+                  json.dumps({'text': text, 'expects_reply': True})),
+            _result(call_id, f'Message sent successfully to user with request_id: '
+                             f'{turn}-intermediate-1796748450243')]
+
+
+def test_create_answers_a_question_sent_in_this_turn_with_the_send_itself(create_turn):
+    from core.constants import USER_INPUT_GATE_AWAITING_REPLY
+    s = create_turn
+    _held(s.task, USER_INPUT_GATE_AWAITING_REPLY)
+    # The hold recorded the ask in this turn, its 'asked' the question part.
+    s.hooks.record = {'asked': s.hooks.lh.asked_part(GREETING), 'question': GREETING}
+    s.hooks.messages = _window(_send_in('msg_her_turn', 'c1', GREETING))
+    reply = s.cr._ask_for_help(s.up, 456, 1, STEP, 'the step waits for her')
+    assert reply == GREETING, reply
+
+
+def test_a_question_sent_in_an_earlier_turn_is_still_its_question_part(create_turn):
+    """The rule is the turn's own: a later turn on the held step is reminded
+    with the question, not sent the whole message again."""
+    from core.constants import USER_INPUT_GATE_AWAITING_REPLY
+    s = create_turn
+    _held(s.task, USER_INPUT_GATE_AWAITING_REPLY)
+    s.hooks.record = {'asked': s.hooks.lh.asked_part(GREETING), 'question': GREETING}
+    s.hooks.messages = _window(_send_in('msg_an_earlier_turn', 'c1', GREETING))
+    reply = s.cr._ask_for_help(s.up, 456, 1, STEP, 'the step waits for her')
+    assert reply == "What about you, what's a small thing that makes your morning feel good?"
+
+
+def test_the_turns_reply_equal_to_its_spoken_send_is_not_said_again(create_turn):
+    """The reply the held turn now gives is the one the speech rule takes
+    as already heard: nothing of it is said a second time."""
+    from core.constants import USER_INPUT_GATE_AWAITING_REPLY
+    from core.peer_link import crossbar_publish as cp
+    s = create_turn
+    _held(s.task, USER_INPUT_GATE_AWAITING_REPLY)
+    s.hooks.record = {'asked': s.hooks.lh.asked_part(GREETING), 'question': GREETING}
+    s.hooks.messages = _window(_send_in('msg_her_turn', 'c1', GREETING))
+    reply = s.cr._ask_for_help(s.up, 456, 1, STEP, 'the step waits for her')
+    # The send as the publisher records it: shown, then spoken as it was
+    # sent (_speak_send files it under the turn).
+    cp._note_turn_send('msg_her_turn-intermediate-1796748450243', GREETING)
+    cp._turn_spoken.setdefault('msg_her_turn', []).append(GREETING)
+    assert cp.turn_speech_text('msg_her_turn', reply) == ''

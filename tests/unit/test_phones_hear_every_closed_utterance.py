@@ -231,6 +231,45 @@ def test_the_notice_still_reaches_the_page_when_phones_are_wanted(monkeypatch):
     assert heard == [('u7', '')]
 
 
+class _Lane:
+    """An open mic's lane with one voice in the final: no who-spoke-when."""
+    sight = None
+
+    def diarize(self, pcm, ask=False):
+        return None
+
+
+class _Record:
+    def __init__(self):
+        self.finals = []
+
+    def final(self, audio, end, kept, speech, spans, voices=(), **counts):
+        self.finals.append(counts)
+
+
+def test_the_record_keeps_each_prints_score_and_whether_it_was_new(monkeypatch):
+    """Owner 2026-12-11: "there are only 2 ppl at home how come we are at
+    voice F".  The recorded sessions showed the letters but not why: the
+    print's score against the known voices was nowhere, so the same-voice
+    line could not be tuned from real clips.  The final's row keeps, for each
+    voice heard, its tag, its score and whether it founded a new voice:
+    numbers only, never words.  RED on 0e2353c11: no 'prints' in the row."""
+    import integrations.service_tools.whisper_tool as wt
+    monkeypatch.setattr(wt, '_transcribe_buffer',
+                        lambda buf, keep_buffer=False, language=None, kind='final',
+                        languages=None: ('hello there', 'en'))
+    monkeypatch.setattr(wt, '_phones_wanted', lambda uid: False)
+    monkeypatch.setattr(wt, '_maybe_ingest_audio_sensor', lambda *a, **k: None)
+    monkeypatch.setattr(wt, '_hear_voice', lambda uid, pcm, words, voiced=None:
+                        {'voice': 'B', 'score': 0.44, 'new': True})
+    record = _Record()
+    asyncio.run(wt._emit_final(_WS(), io.BytesIO(b'\0' * 32000), None, None, 'u7',
+                               kind='pause', lane=_Lane(), record=record))
+    assert len(record.finals) == 1
+    assert record.finals[0].get('prints') == [{'tag': 'B', 'score': 0.44, 'new': True}]
+    assert record.finals[0]['tags'] == ['B']
+
+
 def test_a_clips_final_waits_for_its_voice_and_the_pages_does_not(monkeypatch):
     """Of the finals with no speech labels, a clip's returns after its voice
     is heard (``clip``): the phone sends its words as a turn the moment

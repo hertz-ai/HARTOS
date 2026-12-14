@@ -343,7 +343,7 @@ class TheSpeedRetryIsKeptPerMode(unittest.TestCase):
     def test_the_faces_and_phonetics_windows_are_as_before(self):
         """GUARD: the face retries only 'gpu' and phonetic only 'cpu'."""
         m = Machine(self, cuda_free=4.0)
-        phonetic = 'phonetic-pasketti'
+        phonetic = 'phonetic-xlsr53'
         for r in (0.7, 0.8, 0.75):
             m.manager.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.535, rtf=r)
             m.manager.record_mode_measurement(phonetic, 'cpu', rtf=r)

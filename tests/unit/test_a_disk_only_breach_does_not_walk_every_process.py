@@ -44,6 +44,7 @@ def _psutil(cpu=10.0, ram=50.0, swap=10.0, disk=50.0):
 
 def _snapshot_with(ps):
     with patch.object(co, '_try_import_psutil', return_value=ps), \
+            patch.object(co, 'should_yield_to_user', return_value=False), \
             patch.object(co, '_try_detect_gpu',
                          return_value={'cuda_available': False}):
         return co.ComputeOptimizer().snapshot()

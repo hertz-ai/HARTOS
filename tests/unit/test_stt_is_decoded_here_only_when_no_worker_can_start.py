@@ -21,7 +21,9 @@ class _Tool:
     """The STT worker, stood in for: answers what the test queued."""
 
     def __init__(self, seen):
-        self.seen, self.vram_budget = seen, None
+        # run_mode: the place the worker was started for, as ToolWorker
+        # carries it; _stt_call reads it on every request (#333).
+        self.seen, self.vram_budget, self.run_mode = seen, None, None
 
     def is_alive(self):
         return True

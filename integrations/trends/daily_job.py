@@ -662,8 +662,8 @@ def _hand_credentials(proc, username: str, password: str) -> None:
     finally:
         try:
             proc.stdin.close()
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as e:
+            logger.debug("trending songs: worker stdin not closed (%s)", type(e).__name__)
 
 
 def _poll(now: float) -> str:
@@ -860,8 +860,8 @@ def _iso(now: float) -> str:
 def _remove(path: str) -> None:
     try:
         os.remove(path)
-    except OSError:
-        pass
+    except OSError as e:
+        logger.debug("trending songs: run file not removed: %s", e)
 
 
 def _clear(run_dir: str) -> None:

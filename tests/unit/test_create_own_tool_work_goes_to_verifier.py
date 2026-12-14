@@ -45,15 +45,15 @@ from core.constants import HISTORICAL_TOOL_PLACEHOLDER, tool_reply_failed  # noq
 from hartos import create_recipe as cr  # noqa: E402
 from hartos.helper import Action  # noqa: E402
 from hartos.lifecycle_hooks import (  # noqa: E402
-    clear_action_states, register_groupchat_for_session,
-    register_ledger_for_session,
+    SEND_UNCONFIRMED_REPLY, USER_INPUT_EVIDENCE_KEY, clear_action_states,
+    register_groupchat_for_session, register_ledger_for_session,
 )
 
 SAVE_ACTION = ("Call save_data_in_memory with the key teach.<that same user id> "
                "to save this learner's updated progress after the reply.")
 PROSE_ACTION = "Write this turn's reply to the learner yourself, as your own chat message."
 SERVED = ('save_data_in_memory', 'get_data_by_key', 'read_book_page',
-          'send_message_to_user', 'get_user_id')
+          'send_message_to_user', 'get_user_id', 'send_message_to_roles')
 
 
 def _dispatch(action_id, text):
@@ -117,8 +117,10 @@ def build(test_user_id, test_prompt_id, mock_flask_app, sample_config_json):
         # What create_agents registers is autogen's own GroupChat; the gate
         # reads the registered one, so the log under test is registered.
         register_groupchat_for_session(up, group)
-        register_ledger_for_session(up, _Ledger(action_text))
+        ledger = _Ledger(action_text)
+        register_ledger_for_session(up, ledger)
         return SimpleNamespace(select=lambda: select(agents['assistant'], group),
+                               ledger=ledger,
                                assistant=agents['assistant'],
                                verify=agents['verify'])
 
@@ -353,16 +355,19 @@ class TestTheSendThatDeliversANoToolStepIsJudged:
             _result('s1', SENT)])
         assert s.select() is s.assistant
 
-    def test_a_step_that_names_a_tool_goes_on_to_its_tool(self, build):
-        """Any send in a tool step goes back to the Assistant, which goes on
-        to the save; the save's own result is judged (the tests above).  An
-        undeclared send counts as a question (send_is_ask), so judging it
-        here would hold the step before its tool ran."""
+    def test_an_undeclared_send_in_a_tool_step_is_an_open_question(self, build):
+        """A send that declares nothing counts as a question (send_is_ask,
+        the fail-safe), and an open question goes to the verifier whatever
+        tools the step names (#257).  The send tool cannot deliver this
+        shape: expects_reply is a required argument, and a call without it
+        fails and sends nothing.  It is kept to pin that the selector asks
+        the one rule (step_open_question) and has no second "did it ask"
+        rule of its own.  Until #257 this test expected the Assistant."""
         s = build(SAVE_ACTION, [
             _dispatch(1, SAVE_ACTION),
             _call('s1', 'send_message_to_user', GREETING),
             _result('s1', SENT)])
-        assert s.select() is s.assistant
+        assert s.select() is s.verify
 
     def test_a_send_before_the_steps_dispatch_is_not_its_receipt(self, build):
         s = build(RESPOND, [
@@ -379,6 +384,16 @@ WORD_ACTION = ("send_message_to_user: Display one simple Tamil word (e.g., 'than
 ASKED_WORD = {'text': 'Word: Paal (milk). Can you try to say "Paal" out loud?',
               'expects_reply': True}
 TOLD_WORD = {'text': 'Paal means milk in Tamil.', 'expects_reply': False}
+BOTH_ACTION = ("Call get_user_id, then send_message_to_user to ask the child "
+               "to say the word.")
+# Agent 95530004763's flow 0 action 5, verbatim (data/prompts).
+ROLES_ACTION = "send_message_to_roles: parent_agent: request name details if missing"
+ASKED_NAME = {'text': 'What name shall I call you?', 'expects_reply': True}
+# ask_person's reply when its person is in the chat
+# (integrations.agent_engine.person_ask, 'ask_in_the_chat').
+CARD_REFUSED = json.dumps({
+    'answered': False, 'refused': 'ask_in_the_chat', 'status': 'refused',
+    'note': 'Ask in the chat with send_message_to_user, expects_reply true.'})
 
 
 class TestAStepWhoseToolIsTheSendWaitsForItsAnswer:
@@ -393,7 +408,11 @@ class TestAStepWhoseToolIsTheSendWaitsForItsAnswer:
     The step's one named tool is the send, so its question is its own work
     coming back, not the interim "Let me check that" of a step whose work is
     another tool (review of e15546f92): the verifier gets it at once and holds
-    the step for the answer, as it does for a no-tool step's question."""
+    the step for the answer, as it does for a no-tool step's question.
+
+    #257, 2026-12-10: a step that names another tool and asked its person
+    goes to the verifier too (the last tests of this class).  Its send that
+    only tells still goes back to the Assistant."""
 
     def test_its_question_goes_to_the_verifier(self, build):
         s = build(WORD_ACTION, [
@@ -444,13 +463,155 @@ class TestAStepWhoseToolIsTheSendWaitsForItsAnswer:
             _result('s1', SENT)])
         assert s.select() is s.assistant
 
-    def test_a_step_that_also_names_another_tool_goes_on_to_it(self, build):
-        """Unchanged: a step whose work includes another tool still runs it
-        after a send (test_a_step_that_names_a_tool_goes_on_to_its_tool)."""
-        both = ("Call get_user_id, then send_message_to_user to ask the child "
-                "to say the word.")
-        s = build(both, [
-            _dispatch(1, both),
+    # A step that names another tool beside the send (#257).  Live
+    # 2026-12-10 15:19-15:25 IST, agent 95530004763, flow 0 action 5: the
+    # step names send_message_to_roles, ask_person was refused with the note
+    # to ask in the chat, and the step asked with send_message_to_user
+    # (expects_reply true).  Each asking send came back to the Assistant,
+    # which asked again 9 s later, and on a later turn asked twice and then
+    # praised an attempt nobody made, all in 14 s.  The verifier held the
+    # step only when its verdict came ([OPEN-QUESTION]).
+
+    def test_a_refused_card_then_a_question_in_the_chat_goes_to_the_verifier(
+            self, build):
+        """The live shape: the step names another tool, and its question
+        went out through the send after ask_person was refused."""
+        s = build(ROLES_ACTION, [
+            _dispatch(1, ROLES_ACTION),
+            _call('p1', 'ask_person', {'question': ASKED_NAME['text']}),
+            _result('p1', CARD_REFUSED),
+            _call('s1', 'send_message_to_user', ASKED_NAME),
+            _result('s1', SENT)])
+        assert s.select() is s.verify, (
+            'the step asked its person and the turn went back to the '
+            'Assistant, which asked again and then praised an attempt '
+            'nobody made: live 2026-12-10, agent 95530004763 action 5')
+
+    def test_a_step_that_also_names_another_tool_waits_for_its_answer(self, build):
+        """Until #257 this step went back to the Assistant
+        (test_a_step_that_also_names_another_tool_goes_on_to_it)."""
+        s = build(BOTH_ACTION, [
+            _dispatch(1, BOTH_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT)])
+        assert s.select() is s.verify
+
+    @pytest.mark.parametrize('tool, args, body', [
+        ('get_data_by_key', {'key': 'profile'}, '[KV] profile = {"name": "Mira"}'),
+        ('save_data_in_memory', {'key': 'practice_session_complete'},
+         'Saved at practice_session_complete: {"result": "success"}'),
+    ])
+    def test_bookkeeping_after_its_question_still_waits(self, build, tool,
+                                                        args, body):
+        """Live: with the question out the model read and saved memory, the
+        save holding a result for a drill nobody answered."""
+        s = build(ROLES_ACTION, [
+            _dispatch(1, ROLES_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_NAME),
+            _result('s1', SENT),
+            _call('m1', tool, args),
+            _result('m1', body)])
+        assert s.select() is s.verify
+
+    @pytest.mark.parametrize('body', [
+        'Error: the message could not be delivered', SEND_UNCONFIRMED_REPLY])
+    def test_its_question_that_did_not_reach_the_person_is_no_question(
+            self, build, body):
+        s = build(BOTH_ACTION, [
+            _dispatch(1, BOTH_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', body)])
+        assert s.select() is s.assistant
+
+    def test_its_telling_send_goes_on_to_its_other_tool(self, build):
+        """A send that only tells is not the work of a step that names
+        another tool: no open question, and no output receipt either."""
+        s = build(BOTH_ACTION, [
+            _dispatch(1, BOTH_ACTION),
+            _call('s1', 'send_message_to_user', TOLD_WORD),
+            _result('s1', SENT)])
+        assert s.select() is s.assistant
+
+    def test_its_question_before_its_dispatch_is_not_its_question(self, build):
+        s = build(BOTH_ACTION, [
             _call('s1', 'send_message_to_user', ASKED_WORD),
             _result('s1', SENT)])
         assert s.select() is s.assistant
+
+    def test_once_answered_it_goes_on_to_its_other_tool(self, build):
+        """The person's answer, recorded from a later request, closes the
+        question: the next tool result goes back to the Assistant, which
+        goes on to the tool the step names."""
+        s = build(BOTH_ACTION, [
+            _dispatch(1, BOTH_ACTION),
+            _call('s1', 'send_message_to_user', ASKED_WORD),
+            _result('s1', SENT),
+            {'role': 'user', 'name': 'UserProxy', 'content': 'Paal'},
+            _call('k1', 'get_data_by_key', {'key': 'profile'}),
+            _result('k1', '[KV] profile = {"name": "Mira"}')])
+        s.ledger.tasks['action_1'].context[USER_INPUT_EVIDENCE_KEY] = [{
+            'action_id': 1, 'flow': 0, 'answer': 'Paal',
+            'request_id': 'msg_the_persons_next_turn'}]
+        assert s.select() is s.assistant
+
+
+# ── what the verifier path does with a step whose other tool has not run ──
+#
+# The reviewer of #257 could not run this: once the selector hands such a
+# step to the verifier at its question's result, does the hold that exists
+# (lifecycle_hooks._verdict_the_question_holds, 6433d8b37) keep it open, and
+# does it complete only after its tool ran once the person answered?  Asked
+# of the real functions through the seam of
+# tests/unit/test_a_create_step_that_asked_waits_for_its_answer.py, whose
+# own cases have the search already run when the step is held.
+
+from tests.unit.test_a_create_step_that_asked_waits_for_its_answer import (  # noqa: E402,F401
+    ANSWERED_IN, ASKED_IN, CHOICE, MIXED_STEP, _mixed_owner, _mixed_verdict,
+    _mixed_window, selector, turn)
+
+
+def test_a_question_asked_before_the_steps_tool_ran_is_held_by_the_verdict(
+        selector, turn):
+    """The search has not run, the question is out: whatever the verifier
+    says the verdict is pending, and on the person's turn the round ends
+    with the step held for the answer."""
+    s = selector
+    s.ledger.tasks['action_1'].description = MIXED_STEP
+    s.group.messages[:] = _mixed_window(searched=False)
+    asking_send = len(s.group.messages) - 1
+    turn(ASKED_IN)
+    for status in ('completed', 'pending'):
+        verdict = dict(_mixed_verdict(cited=asking_send), status=status)
+        settled = s.lh.verdict_the_tool_settles(s.up, 1, dict(verdict))
+        assert settled.get('status') == 'pending', (status, settled)
+    s.group.messages.append({'role': 'user', 'name': 'StatusVerifier',
+                             'content': json.dumps(verdict)})
+    assert s.select(s.verify, s.group) is None, 'the round did not end'
+    assert s.task._needs_user_input_action_id == 1, 'the step was not held'
+    assert s.lh.step_open_question(s.up, 1) is not None
+
+
+def test_the_completion_owner_keeps_that_step_open(selector, turn, tmp_path,
+                                                   monkeypatch):
+    turn(ASKED_IN)
+    window = _mixed_window(searched=False)
+    state, result, still_open, _reply = _mixed_owner(
+        selector, tmp_path, monkeypatch, window, cited=len(window) - 1)
+    assert state == selector.lh.ActionState.PENDING, (state, result)
+    assert still_open is not None and still_open[1] == CHOICE, still_open
+
+
+def test_after_the_answer_that_step_completes_once_its_tool_has_run(
+        selector, turn, tmp_path, monkeypatch):
+    """The other half is pinned beside the seam: with the answer in and no
+    search, the step is not completed (test_once_answered_a_step_naming_
+    another_tool_still_needs_that_tools_receipt, searched False)."""
+    turn(ANSWERED_IN)
+    window = _mixed_window(searched=False, answered=True) + [
+        _call('gs2', 'google_search', {'query': 'bubble words game'}),
+        _result('gs2', 'Bubble words: blow a bubble, say the word, pop it.')]
+    state, result, still_open, _reply = _mixed_owner(
+        selector, tmp_path, monkeypatch, window, cited=len(window) - 1,
+        answered_in=ANSWERED_IN)
+    assert still_open is None, still_open
+    assert state == selector.lh.ActionState.COMPLETED, (state, result)

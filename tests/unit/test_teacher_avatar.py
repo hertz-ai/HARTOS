@@ -341,3 +341,75 @@ def test_a_listing_with_no_avatar_asks_nothing(monkeypatch):
                         lambda *a, **k: pytest.fail('no avatar id: no lookup'))
     assert ta.lookup_avatars([None, '', 'x', 0, True]) == {}
     assert ta.lookup_avatars([]) == {}
+
+
+# #141 #160 (tablet agents showed the stock android_tv card; owner 12-06, "faces flip stock<->own
+# between refreshes"): each time LOOKUP_TTL_S passed, a listing asked the store again for every face
+# it had already found and waited at most LISTING_BUDGET_S, so a busy node listed some agents with no
+# portrait.  A face found before is listed at once from lookup_avatar's memory and asked for again
+# behind the listing.  A reply's own lookup keeps its memory time.
+
+def _age_every_lookup(seconds):
+    with ta._lookups_lock:
+        for key, (answer, at) in list(ta._lookups.items()):
+            ta._lookups[key] = (answer, at - seconds)
+
+
+def test_a_face_found_before_is_listed_at_once_after_its_memory_time(monkeypatch):
+    import threading
+    store = {'image': 'old.png', 'slow': False}
+    release = threading.Event()
+    calls = []
+
+    def fake(url, *args, **kwargs):
+        calls.append(url)
+        if store['slow']:
+            release.wait(5)                      # the node is busy
+        return _Resp({'image_url': store['image'], 'voice_id': None})
+
+    monkeypatch.setattr(ta, 'pooled_get', fake)
+    monkeypatch.setattr('core.config_cache.get_db_url', lambda: DB)
+    monkeypatch.setattr('core.config_cache.get_central_db_url', lambda: DB)
+    assert ta.lookup_avatars([9], budget_s=2)[9]['image_url'] == 'old.png'
+    _age_every_lookup(ta.LOOKUP_TTL_S + 1)
+    store.update(image='new.png', slow=True)
+    asked_before = len(calls)
+    try:
+        got = ta.lookup_avatars([9], budget_s=0.3)
+        assert got.get(9, {}).get('image_url') == 'old.png'   # not left out of the listing
+    finally:
+        release.set()
+    # Asked for again behind the listing: the next listing has the store's new answer.
+    for _ in range(100):
+        if any(answer['image_url'] == 'new.png' for answer, _at in ta._lookups.values()):
+            break
+        threading.Event().wait(0.05)
+    assert len(calls) > asked_before
+    assert ta.lookup_avatars([9], budget_s=0.3)[9]['image_url'] == 'new.png'
+
+
+def test_a_reply_still_asks_the_store_once_the_memory_time_passes(monkeypatch):
+    store = {'image': 'old.png'}
+    calls = []
+    monkeypatch.setattr(ta, 'pooled_get',
+                        lambda url, *a, **k: (calls.append(url),
+                                              _Resp({'image_url': store['image'], 'voice_id': None}))[1])
+    monkeypatch.setattr('core.config_cache.get_db_url', lambda: DB)
+    monkeypatch.setattr('core.config_cache.get_central_db_url', lambda: DB)
+    assert ta.lookup_avatar(9)['image_url'] == 'old.png'
+    _age_every_lookup(ta.LOOKUP_TTL_S + 1)
+    store['image'] = 'new.png'
+    assert ta.lookup_avatar(9)['image_url'] == 'new.png'
+    assert len(calls) == 2
+
+
+def test_a_face_not_found_before_is_still_waited_for(monkeypatch):
+    store = {'image': None}
+    monkeypatch.setattr(ta, 'pooled_get',
+                        lambda url, *a, **k: _Resp({'image_url': store['image'], 'voice_id': None}))
+    monkeypatch.setattr('core.config_cache.get_db_url', lambda: DB)
+    monkeypatch.setattr('core.config_cache.get_central_db_url', lambda: DB)
+    assert ta.lookup_avatars([9], budget_s=2)[9]['image_url'] is None
+    _age_every_lookup(ta.LOOKUP_MISS_TTL_S + 1)
+    store['image'] = 'landed.png'                # an upload that landed late
+    assert ta.lookup_avatars([9], budget_s=2)[9]['image_url'] == 'landed.png'

@@ -81,10 +81,10 @@ def test_a_clip_and_a_warm_session_send_the_idle_sound(out, portrait, monkeypatc
 
 def test_a_clip_made_over_the_old_silence_is_made_again_and_replaces_it(out, portrait, monkeypatch):
     """Every agent's clip made before this was made over zeros, under the portrait's name alone;
-    it is served until the new one is kept, then removed."""
+    it is never served (build #40 W40: an older render drifts), and removed when the new one is kept."""
     silent = out / f'idle_7_{os.stat(portrait).st_mtime_ns}.mp4'
     silent.write_bytes(b'silent')
-    assert idle.stored_clip(7) == silent
+    assert idle.stored_clip(7) is None
     posted = _sidecar(monkeypatch, out)
     got = idle.make_clip(7, 4321)
     assert posted and got is not None and got != silent and got.read_bytes() == b'idle-face'
