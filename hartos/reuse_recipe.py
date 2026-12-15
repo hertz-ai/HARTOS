@@ -6295,7 +6295,7 @@ def _reuse_sending_message_words(user_prompt, messages, sent):
     this praise: <the send>") also holds it, and is then the reply: none in those
     logs, and nothing tells it from a story cheaply (rv_96a5, F2).
 
-    Only the message that made the newest send ``sent``, after this request's
+    Only the newest message that made a send of ``sent``, after this request's
     seed, and only an Assistant's or the Helper's words (_REUSE_PROSE_SEATS).
     Whitespace is compared collapsed: the words keep their paragraph breaks,
     the send its own spacing."""
@@ -6321,8 +6321,9 @@ def _reuse_sending_message_words(user_prompt, messages, sent):
 
 
 def _reuse_send_reply_text(user_prompt, messages, sent):
-    """What the person gets as the reply when this turn's newest delivered
-    send is ``sent``: the words of the message that made it, when the send
+    """What the person gets as the reply when ``sent`` is a send this turn
+    delivered (the newest, or the one a held step asked with): the words of
+    the message that made it, when the send
     carried only a piece of them (_reuse_sending_message_words) and the
     answer rules take them (_reuse_message_is_user_answer); else the send.
 
@@ -7127,8 +7128,9 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
     #   Appa?" and held; the tail was the model's narration ("I see that the
     #   conversation is currently waiting for Arjun ..."), which reads as an
     #   answer, so the gate returned first and the narration was the reply.
-    # The reply to a held turn is its question: the ask record's own text,
-    # taken only when it was put in THIS turn's request and reached the
+    # The reply to a held turn is its question, or the words of the message
+    # whose send carried only a piece of them (#354): the ask record's own
+    # text, taken only when it was put in THIS turn's request and reached the
     # person ('send' or 'reply', record_ask_delivered), else the gate goes on
     # as before.  Appended as the tail like the recoveries below (unless the
     # tail already is it), so the extractor delivers it.
