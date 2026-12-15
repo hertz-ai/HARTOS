@@ -489,6 +489,19 @@ def test_a_running_worker_is_where_it_was_placed_whatever_the_room_now(
     assert placing.asked == []
 
 
+def test_the_voice_registry_names_kokoros_placement_and_no_other():
+    """conf_1215 F-PLACE: Nunba's voice order finds where a voice's worker
+    runs through the voice's registry spec (tool_placement, a function on its
+    tool_module), as it finds the worker itself (tool_worker_attr), so the
+    order names no engine.  Only Kokoro has a placement today."""
+    import importlib
+    from integrations.channels.media.tts_router import ENGINE_REGISTRY
+    spec = ENGINE_REGISTRY['kokoro']
+    assert getattr(importlib.import_module(spec.tool_module),
+                   spec.tool_placement) is kokoro_tool.kokoro_placement
+    assert [e for e, s in ENGINE_REGISTRY.items() if e != 'kokoro' and s.tool_placement] == []
+
+
 @pytest.mark.parametrize('said, mode, given_back', [('cpu', 'cpu', 1), ('cuda', 'gpu', 0)])
 def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkeypatch,
                                                                   said, mode, given_back):
