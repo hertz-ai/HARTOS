@@ -11337,8 +11337,10 @@ _CHAT_TURN_GROUP = 'chat'
 #: by its Host (core.auth_local._is_local_request), review rv_303 round 2.
 _NOT_REPLAYED_HEADERS = frozenset({'content-length', 'content-type',
                                    'connection', 'transfer-encoding'})
-#: What the page shows under a final the open mic heard while the agent was
-#: answering an earlier message: kept, and read in the conversation's next turn.
+#: Why a person's message, typed or heard by the open mic, got a reply with
+#: no words while the agent was answering an earlier one: kept, and read by
+#: the running turn or the conversation's next one.  A field for clients and
+#: logs; no page shows it to the person.
 _KEPT_FINAL_REASON = 'heard while answering; answered next'
 #: Where a /chat request keeps the conversation it was admitted to (_admit_
 #: chat_turn), released with that request (_leave_the_admitted_chat_turn).
@@ -11397,8 +11399,10 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     conversation is still answering an earlier message, so this message was
     not read. Please send the same message again": "it shd be automatically
     associated and understood in n context".  So a person's message that
-    finds the conversation busy is kept: answered at once with what happens
-    to it (held_for_another_turn_reply(kept=True)), its files bound to the
+    finds the conversation busy is kept: answered at once with nothing said
+    (no words, `kept` true; owner 2026-12-15: the app speaks no canned line,
+    "This conversation is still answering an earlier message. I have this
+    message too ..." is gone), its files bound to the
     agent now, and read with every other message kept meanwhile, by the
     running turn at its next round (hartos.helper.joins_kept_words) or in
     ONE turn once the conversation is free (_read_kept_messages, started by
@@ -11410,10 +11414,10 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     and read exactly as a typed message is: no "is this for me?" judge
     decides it and nothing is recorded heard (agreed with the owner
     2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me,
-    i thought we already removed as per yesterday's discussion").  Kept, it
-    is answered at once with nothing to say or speak, so the agent does not
-    talk over the room for each final (the busy stretch's one still-working
-    line is _say_the_kept_messages_wait).  A person's message is never
+    i thought we already removed as per yesterday's discussion").  Kept,
+    either one is answered at once with nothing to say or speak, so the
+    agent does not talk over the room for each final (the busy stretch's one
+    still-working line is _say_the_kept_messages_wait).  A person's message is never
     held, and never asked for again (owner 12-02): when no thread can start
     to read the kept words, the leaving turn's own thread reads them
     (hartos.helper.leave_admitted_turn)."""
@@ -11441,13 +11445,16 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
         # would bind them, under this request (rv_465f F2).
         from core.chat_attachments import bind_inbound, parse_inbound
         bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
-    if open_mic and verdict == 'kept':
-        # A final the open mic heard, kept: read in the conversation's next
-        # turn as a typed message is, with nothing said now.  Every final is
-        # the person's turn (hartos-91 on 056c57d0e; owner 11-29: ignoring
-        # speech is the worst error), so it is never held (owner 12-02).
-        logger.info(f"open-mic final heard while the conversation is busy, "
-                    f"kept (request_id={request_id})")
+    if verdict == 'kept':
+        # A person's message, typed or heard by the open mic, kept: read by
+        # the running turn or the conversation's next one, with nothing said
+        # now (owner 2026-12-15: no canned line for a typed one either).
+        # Every final is the person's turn (hartos-91 on 056c57d0e; owner
+        # 11-29: ignoring speech is the worst error), so it is never held
+        # (owner 12-02).  `kept` types the reply on the wire: a client reads
+        # it to show and say nothing and to keep the running turn current.
+        logger.info(f"{'open-mic final heard' if open_mic else 'message received'} "
+                    f"while the conversation is busy, kept (request_id={request_id})")
         return jsonify({'text': '', 'response': '', 'kept': True,
                         'reason': _KEPT_FINAL_REASON, 'request_id': request_id}), 200
     # `held` types the reply on the wire: the person's words lose the held
@@ -11455,8 +11462,7 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     # keep the running turn current (rv_36c0 on 524b01f7 / ac7e4ba91: the
     # page took a held open-mic final's reply as the turn and cut the
     # running answer's voice).
-    return _chat_reply(user_id, request_id,
-                       held_for_another_turn_reply(kept=verdict == 'kept'),
+    return _chat_reply(user_id, request_id, held_for_another_turn_reply(),
                        intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
                        history_request_id=[], prompt_id=prompt_id, held=True)
 

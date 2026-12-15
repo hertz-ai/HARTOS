@@ -191,12 +191,18 @@ def turn_outcome(body, status):
     alone), nor `media` (a reel can be the whole answer), comes back as an
     empty body with a non-2xx status; why stays in the log, never in the
     reply.
+
+    A reply marked `kept` is answered too, with no words by design: the
+    message came while the agent was answering an earlier one, it is kept,
+    and its answer comes with that turn's (hart_intelligence_entry
+    ._admit_chat_turn; owner 2026-12-15: nothing is said for it).
     """
     body = body if isinstance(body, dict) else {}
     if status >= 400:
         return {}, status
     if not (reply_parts(body) or body.get('dynamic_layout')
-            or body.get('dynamic_data') or body.get('media')):
+            or body.get('dynamic_data') or body.get('media')
+            or body.get('kept') is True):
         return {}, 502
     return body, status
 
