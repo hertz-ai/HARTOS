@@ -11,9 +11,9 @@ person's words and the action only; the canonical context builder
 tagged five-minute camera window and had no caller in reuse_recipe
 (claude-autostart-29's read of fffdffc96).
 
-Now the opening message carries that window, between the person's words and
-the steps (the token cap keeps a message's head, so the steps go first), read
-for the turn's own account only.  With no camera captions the message is as
+Now the opening message carries that window, read for the turn's own account
+only.  It sat between the person's words and the steps until 12-13; it follows
+the steps now, so an old order's copy is what the wire trim cuts first.  With no camera captions the message is as
 before.
 
 Review of the first version (65ffa46b7, REJECTED): the window went into every
@@ -92,10 +92,13 @@ class TestTheTurnSeesTheCamera(unittest.TestCase):
         seed = self._seed(mock.MagicMock(return_value=('details', _ACTIONS_WITH_WINDOW)))
         self.assertIn(_WINDOW, seed)
         from core.constants import ACTION_STEPS_SEPARATOR
-        head = seed.split(ACTION_STEPS_SEPARATOR)[0]
+        head, after = seed.split(ACTION_STEPS_SEPARATOR)
         self.assertIn(_WORDS, head)
-        self.assertIn(_WINDOW, head, 'the window sits before the steps, where the cap keeps it')
-        self.assertLess(head.index(_WORDS), head.index(_WINDOW))
+        # After the steps since 12-13 (design_r2 D3): in the head, every old
+        # order kept its window whole and the wire trim paid for it with the
+        # system prompt (test_only_the_persons_words_stay_in_the_seed_head.py).
+        self.assertNotIn(_WINDOW, head)
+        self.assertIn(_WINDOW, after)
 
     def test_the_window_says_it_is_the_camera_not_their_words(self):
         seed = self._seed(mock.MagicMock(return_value=('details', _ACTIONS_WITH_WINDOW)))

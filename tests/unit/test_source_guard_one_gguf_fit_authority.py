@@ -89,8 +89,8 @@ FREE_OVER_SIZE = re.compile(
 
 #: ``preset.size_mb <= budget_mb`` / ``size_mb > diag['compute_budget_mb']``
 #: / ``size_mb > available_mb``: the same comparison with the operands
-#: swapped and in megabytes.  Nunba's llama_config.py and
-#: desktop/ai_installer.py still decide fit this way -- see NUNBA_KNOWN_OPEN.
+#: swapped and in megabytes.  Nunba's llama_config.py still decides fit
+#: this way -- see NUNBA_KNOWN_OPEN.
 SIZE_VS_BUDGET = re.compile(
     r'\b(?:model_)?size_(?:mb|gb)\s*(?:>=|<=|>|<)\s*'
     r'[\w\[\]\'"\.]*?(?:budget|available|free)\w*')
@@ -134,13 +134,15 @@ INNOCENT_LINES = (
 )
 
 #: Nunba files KNOWN to still carry a hand-rolled fit rule (the size_mb
-#: budget family in auto_setup / diagnose / the installer's preset pick).
+#: budget family in auto_setup / diagnose).  desktop/ai_installer.py left
+#: the census with Nunba 3053ccd3 (#346): the setup wizard's own preset pick
+#: was deleted and the wizard installs the configured model through the
+#: first-run setup.
 #: A census, not an allowlist: the test below fails in BOTH directions --
 #: a new Nunba file with a rule cannot appear unnoticed, and a fixed file
 #: must be removed from here so the entry cannot go stale.  Collapsing
 #: these onto gguf_fits_gpu is Nunba's change to make, reported as open.
 NUNBA_KNOWN_OPEN = {
-    'desktop/ai_installer.py',
     'llama/llama_config.py',
 }
 

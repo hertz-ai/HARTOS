@@ -21,7 +21,8 @@ healthy while being structurally unable to receive a task. Its own docstring
 claimed it used "the ONE canonical port source"; it used the wrong one.
 
 The fix is the existing resolver `core.port_registry.get_local_backend_url()`,
-which probes 'backend' then 'flask' and returns the first ACTUALLY LISTENING.
+which probes the serve ports (a bundled node its own 'flask' first, a standalone
+node 'backend' first) and returns the first ACTUALLY LISTENING.
 Neither deployment hardcodes the other's port.
 
 These tests drive the REAL backend() against simulated listeners rather than
@@ -101,10 +102,13 @@ def test_bundled_desktop_resolves_the_flask_port(daemon, listening):
         % (resolved, pr.get_port('flask')))
 
 
-def test_the_appliance_port_wins_when_both_listen(daemon, listening):
-    """Probe order matters: a node serving both must be addressed as the
-    appliance, not the bundle."""
+def test_the_appliance_port_wins_when_both_listen(daemon, listening, monkeypatch):
+    """Probe order matters: a standalone node serving both is addressed as the
+    appliance, not the bundle.  (A bundled node asks its own flask port first,
+    #213: test_dispatch_base_url.)"""
     import core.port_registry as pr
+    import core.config_cache as cc
+    monkeypatch.setattr(cc, 'is_bundled', lambda: False)
     listening['open'] = {pr.get_port('backend'), pr.get_port('flask')}
 
     assert port_of(daemon.backend()) == pr.get_port('backend')

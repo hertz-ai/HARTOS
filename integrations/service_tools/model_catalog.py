@@ -37,6 +37,25 @@ _BUILD = []
 #: install (tts/package_installer.py _CT2_FAILURE_TTL_S).
 SETUP_FAILURE_TTL_S = 24 * 3600
 
+#: pip's own words for an install that fails the same way on every try on
+#: this build and platform: the package's own build step cannot even list its
+#: requirements, or cannot build its metadata.  Only texts measured on a
+#: lasting failure: #273, melotts 0.1.1 through the venv installer ends
+#: "ERROR: Failed to build 'melotts' when getting requirements to build
+#: wheel" on all 63 tries in venv_melotts.log (rv_273).  pip's "No matching
+#: distribution found" / ResolutionImpossible are NOT here: they are also
+#: what pip prints when the index is unreachable.  Such a failure is kept
+#: for the build, not SETUP_FAILURE_TTL_S, and the installer does not retry
+#: it (Nunba tts/backend_venv.py).
+LASTING_INSTALL_ERRORS = ('when getting requirements to build wheel',
+                          'metadata-generation-failed')
+
+
+def lasting_install_error(text) -> str:
+    """The first of LASTING_INSTALL_ERRORS named in ``text``, or ''."""
+    text = str(text or '')
+    return next((code for code in LASTING_INSTALL_ERRORS if code in text), '')
+
 
 def _current_build() -> str:
     """This install's build identity, the node's code hash (precomputed on
@@ -997,7 +1016,8 @@ class ModelEntry:
     # it failed, and to_dict keeps the error only while these are set.
     # A newer build or another platform reads the row as never failed, so a
     # fix in that build is tried again, and the failure lapses after
-    # SETUP_FAILURE_TTL_S.  Live 11-17: NeuTTS's pip install failed at 107
+    # SETUP_FAILURE_TTL_S (one naming LASTING_INSTALL_ERRORS is kept for the
+    # build).  Live 11-17: NeuTTS's pip install failed at 107
     # boots in a row because the failure lived in memory only.
     error_build: Optional[str] = None
     error_platform: Optional[str] = None
@@ -1045,15 +1065,19 @@ class ModelEntry:
     def setup_failure_current(self) -> bool:
         """True when this row's setup failed on this build and platform, less
         than SETUP_FAILURE_TTL_S ago, and nothing it asked for has arrived
-        since.  A failure whose text starts "needs <KEY>:" (a gated download)
-        stops counting once <KEY> is in the environment or the key vault, so
-        storing the key brings the row back with no other writer."""
+        since.  A failure naming one of LASTING_INSTALL_ERRORS is kept for
+        the whole build (#273).  A failure whose text starts "needs <KEY>:"
+        (a gated download) stops counting once <KEY> is in the environment
+        or the key vault, so storing the key brings the row back with no
+        other writer."""
         if not (self.error_build and self.error
                 and self.error_build == _current_build()
-                and self.error_platform == sys.platform
-                and time.time() - (self.error_at or 0) < SETUP_FAILURE_TTL_S):
+                and self.error_platform == sys.platform):
             return False
         text = str(self.error)
+        if (time.time() - (self.error_at or 0) >= SETUP_FAILURE_TTL_S
+                and not lasting_install_error(text)):
+            return False
         if text.startswith('needs ') and ':' in text:
             key = text[len('needs '):text.index(':')].strip()
             if key and os.environ.get(key):
@@ -1732,8 +1756,9 @@ class ModelCatalog:
         row keeps it across restarts for this build and platform, so the
         same failing install is not run again at every boot and select_best
         moves on; a newer build, a successful load or download,
-        SETUP_FAILURE_TTL_S passing, or (for a "needs <KEY>: ..." failure)
-        the key arriving brings the row back."""
+        SETUP_FAILURE_TTL_S passing (not for a failure naming
+        LASTING_INSTALL_ERRORS: that one waits for a newer build), or (for a
+        "needs <KEY>: ..." failure) the key arriving brings the row back."""
         entry = self._entries.get(model_id)
         if entry:
             entry.error = str(error)

@@ -253,7 +253,11 @@ def image_reference(avatar_id) -> Optional[str]:
     if url.startswith('/uploads/'):
         from integrations.learning.book_pipeline import resolve_upload_url
         path = resolve_upload_url(url)
-        return str(path) if path else None
+        if not path:
+            return None
+        # A cut-out made onto white before 7 Dec is made again, transparent (#279).
+        from integrations.vision.bg_remove import current_cutout
+        return str(current_cutout(path))
     if url.startswith(('http://', 'https://')):
         from integrations.agent_engine.video_orchestrator import download_asset
         return download_asset(url, 'images')

@@ -582,18 +582,23 @@ def _port_in_use(port: int) -> bool:
 
 
 # -- Job Object helpers -----------------------------------------------
-class _JobHandle:
+class JobHandle:
     """Owns a Windows Job Object handle with KILL_ON_JOB_CLOSE set.
 
     Keep one instance alive in module scope for the lifetime of the
     parent process -- releasing the last reference closes the handle,
     which kills every assigned process.  That is the intended lifecycle
     binding; do NOT call ``.close()`` from supervisor restart code.
+
+    ``memory_ceiling`` (on for hevolveai) also holds the child to
+    hevolveai's RAM share; another child tied to its parent's life (the
+    kokoro worker's audio.cpp server, kokoro_tool) takes the job without it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, memory_ceiling: bool = True) -> None:
         self.handle: Optional[int] = None
         self._kernel32 = None
+        self.memory_ceiling = memory_ceiling
         # The child's memory ceiling as set on the job (0: none set).
         self.memory_limit_bytes = 0
 
@@ -681,7 +686,7 @@ class _JobHandle:
             | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
         )
         try:
-            ram_limit = _hevolveai_ram_limit_bytes()
+            ram_limit = _hevolveai_ram_limit_bytes() if self.memory_ceiling else 0
         except Exception as e:  # pragma: no cover -- defensive
             ram_limit = 0
             logger.warning(
@@ -758,7 +763,7 @@ class _JobHandle:
             return False
 
 
-_JOB = _JobHandle()
+_JOB = JobHandle()
 
 
 # -- Supervisor lifecycle ---------------------------------------------

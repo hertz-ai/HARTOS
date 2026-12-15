@@ -683,3 +683,169 @@ def test_a_peer_missed_on_the_relay_is_skipped_a_minute_then_longer_and_an_answe
         at(200)                     # miss 1 again: 60 s, not 240 s
         at(261)
     assert [t - 1000.0 for t in relay_tries] == [0, 61, 182, 200, 261]
+
+
+# ── #282: what the desktop says when a phone's HELLO reaches its inbox ──
+# Owner 13 Dec: "no desktop based chat over internet ever tested?"  The tablet off the home
+# Wi-Fi logged "No hello_ack in 20000ms" (10 Dec) and the desktop logged nothing, so a HELLO
+# that arrived and one the router lost looked the same.
+
+def test_a_hello_that_arrives_is_said_in_the_log(router, caplog):
+    import logging
+    hub = RelayHub('node-b', router.transport())
+    hub.on_inbound(lambda sock, hello: None)
+    hub.start()
+    hello = base64.b64encode(json.dumps({'type': 'hello', 'node_id': 'phone-1'}).encode()).decode()
+    with caplog.at_level(logging.INFO, logger='hevolve.peer_link'):
+        router.deliver(relay_topic('node-b'), {'c': 'conv-arrived', 'r': relay_topic('a'), 'b': hello})
+    assert 'PeerLink relay HELLO on ' + relay_topic('node-b') in caplog.text
+    assert "conversation 'conv-arr'" in caplog.text and "node 'phone-1'" in caplog.text
+
+
+@pytest.mark.parametrize('envelope, why', [
+    ({'r': 'com.evil.topic', 'b': base64.b64encode(b'{"type": "hello"}').decode()},
+     'is not another relay inbox'),
+    ({'b': base64.b64encode(b'{"type": "gossip"}').decode()}, 'its first frame is not a HELLO'),
+    ({'b': base64.b64encode(b'not json').decode()}, 'its first frame is not JSON'),
+    ({'b': '!!not-b64'}, 'its body is not base64'),
+    ({}, 'its body is missing or over the frame limit'),
+])
+def test_a_first_frame_that_opens_nothing_says_why(router, caplog, envelope, why):
+    import logging
+    hub = RelayHub('node-b', router.transport())
+    calls = []
+    hub.on_inbound(lambda sock, hello: calls.append(hello) or None)
+    hub.start()
+    frame = {'c': 'conv-dropped', 'r': relay_topic('a'), **envelope}
+    with caplog.at_level(logging.INFO, logger='hevolve.peer_link'):
+        router.deliver(relay_topic('node-b'), frame)
+    assert "a frame for new conversation 'conv-dro' dropped: " in caplog.text
+    assert why in caplog.text
+    assert calls == [] and 'PeerLink relay HELLO on' not in caplog.text
+
+
+def test_frames_of_a_live_conversation_say_nothing_new(router, same_user, caplog):
+    import logging
+    hub_b, accepted = _accepting_hub(
+        router, handlers={'dispatch': lambda ch, data, pid: {'ok': data.get('n')}})
+    hub_a, link, ok = _dial(router, hub_b, TrustLevel.SAME_USER)
+    try:
+        assert ok and _wait(lambda: accepted)
+        with caplog.at_level(logging.INFO, logger='hevolve.peer_link'):
+            caplog.clear()  # the dial's own HELLO line is not this test's (rv_282a F2)
+            assert link.send('dispatch', {'n': 7}, wait_response=True, timeout=5) == {'ok': 7}
+        assert 'new conversation' not in caplog.text
+        assert 'PeerLink relay HELLO on' not in caplog.text
+    finally:
+        link.close()
+
+
+def test_a_failed_accept_is_a_warning_not_debug(router, caplog, monkeypatch):
+    import logging
+    hub = RelayHub('node-b', router.transport())
+
+    def accept(sock, hello):
+        link = PeerLink(peer_id='phone-x', address=sock.address, trust=TrustLevel.PEER)
+        return link if link.accept(sock, hello) else None
+    hub.on_inbound(accept)
+    hub.start()
+
+    def broken(self, handshake_data):
+        raise ValueError('the handshake broke')
+    monkeypatch.setattr(PeerLink, '_complete_handshake', broken)
+    hello = base64.b64encode(json.dumps({'type': 'hello', 'node_id': 'phone-x'}).encode()).decode()
+    with caplog.at_level(logging.WARNING, logger='hevolve.peer_link'):
+        router.deliver(relay_topic('node-b'), {'c': 'conv-fail', 'r': relay_topic('a'), 'b': hello})
+        assert _wait(lambda: hub.conversation_count() == 0)
+    failed = [r for r in caplog.records if 'PeerLink accept failed: the handshake broke' in r.getMessage()]
+    assert failed and failed[0].levelno == logging.WARNING, caplog.text
+
+
+def test_untrusted_text_in_a_hello_cannot_forge_or_flood_the_log(router, caplog):
+    """rv_282a F1: the reply inbox comes from a stranger's frame on a shared router."""
+    import logging
+    hub = RelayHub('node-b', router.transport())
+    hub.on_inbound(lambda sock, hello: None)
+    hub.start()
+    hello = base64.b64encode(json.dumps({'type': 'hello', 'node_id': 'p'}).encode()).decode()
+    forged = relay_topic('a') + '\n2026-12-13 INFO PeerLink accepted from fee9f14a' + 'A' * 4000
+    with caplog.at_level(logging.INFO, logger='hevolve.peer_link'):
+        router.deliver(relay_topic('node-b'), {'c': 'conv-forge', 'r': forged, 'b': hello})
+    line = next(r.getMessage() for r in caplog.records if 'PeerLink relay HELLO on' in r.getMessage())
+    assert '\n' not in line and len(line) < 400
+
+
+def _silent_router():
+    """A WebSocket server that completes the upgrade and then answers nothing, no WAMP
+    welcome and no pong: the router side of a relay session that is gone while the
+    desktop's socket still looks open (#282, measured 13 Dec: the desktop's relay socket
+    stayed ESTABLISHED from 13:49 while the router held no session for it, so every phone
+    HELLO went unanswered).  Returns (port, connection times, stop)."""
+    import asyncio
+    import hashlib
+    import re
+    connections = []
+    loop = asyncio.new_event_loop()
+
+    async def handle(reader, writer):
+        connections.append(time.monotonic())
+        try:
+            head = await reader.readuntil(b'\r\n\r\n')
+            key = re.search(rb'Sec-WebSocket-Key: *(\S+)', head, re.I).group(1)
+            accept = base64.b64encode(hashlib.sha1(
+                key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+            writer.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                         b'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accept +
+                         b'\r\nSec-WebSocket-Protocol: wamp.2.json\r\n\r\n')
+            await writer.drain()
+            while await reader.read(4096):
+                pass                      # reads every frame, answers none
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = loop.run_until_complete(asyncio.start_server(handle, '127.0.0.1', 0))
+    port = server.sockets[0].getsockname()[1]
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    def stop():
+        """Close the server and every open connection, then the loop, so no
+        handler is left for a later test to collect."""
+        async def shut():
+            server.close()
+            others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in others:
+                task.cancel()
+            await asyncio.gather(*others, return_exceptions=True)
+        asyncio.run_coroutine_threadsafe(shut(), loop).result(5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
+    return port, connections, stop
+
+
+def test_a_relay_session_whose_router_went_silent_is_ended_and_joined_again(monkeypatch):
+    """The relay session keeps its own WebSocket keepalive, so a router that stops answering
+    ends the session and the existing rejoin loop dials again (#282).  Without it the desktop
+    waited on a dead socket for hours and every phone fell back to the cloud.  Real autobahn,
+    a real socket; only the keepalive is shortened so the test ends in seconds."""
+    pytest.importorskip('autobahn.asyncio.component')
+    monkeypatch.setattr(relay_mod, 'RELAY_PING_INTERVAL_S', 1, raising=False)
+    monkeypatch.setattr(relay_mod, 'RELAY_PING_TIMEOUT_S', 1, raising=False)
+    port, connections, stop_router = _silent_router()
+    transport = relay_mod.WampRelayTransport([f'ws://127.0.0.1:{port}/ws'])
+    try:
+        assert transport.start('com.hertzai.hevolve.peerlink.relay.node-x', lambda e: None)
+        deadline = time.monotonic() + 15
+        while len(connections) < 2 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert len(connections) >= 2, (
+            'the relay kept waiting on a router that answers nothing: no second dial in 15 s')
+        assert not transport.joined.is_set()
+    finally:
+        transport.stop()
+        stop_router()                     # closing the router ends the pending dial
+        transport._thread.join(10)
+    assert not transport._thread.is_alive(), 'the relay thread outlived the test'
