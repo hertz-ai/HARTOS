@@ -7663,11 +7663,12 @@ def _reuse_tool_to_force(user_prompt, action_id):
     (its 'untried'; a tool that ran and failed keeps the model free to report
     the failure, as the steer asks); the Helper's schema holds it (a forced
     name the server was not given is refused); and every Helper model entry
-    is the node's own llama-server (wire_fits): hosted models refuse a forced
-    choice with HTTP 400, and on [hosted, local] autogen hands the refused
-    call on to the local entry unseen.  Live 15 Dec 2026 (cause.md): the
-    Helper answered three such re-steers with a verdict object, never the
-    send, and the step gave up."""
+    is the node's own llama-server (wire_fits): how a hosted model answers a
+    forced choice is not measured on HARTOS's paths (some providers' API
+    references say they refuse it), and on [hosted, local] autogen hands a
+    refused call on to the local entry unseen.  Live 15 Dec 2026 (cause.md):
+    the Helper answered three such re-steers with a verdict object, never
+    the send, and the step gave up."""
     key = (user_prompt, action_id)
     tools = [str(t) for t in (_reuse_fab_pending.get(key) or ())]
     if len(tools) != 1 or tools[0] in (_REUSE_NO_OUTPUT_SENTINEL,

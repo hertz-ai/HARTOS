@@ -37,7 +37,6 @@ Expected on the parent e1eeb6782 (no product code yet):
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
@@ -55,6 +54,7 @@ import pytest  # noqa: E402
 pytest.importorskip('autogen', reason='autogen not installed')
 httpx = pytest.importorskip('httpx')
 
+from tests.unit.loading_engine import turn  # noqa: E402
 from tests.unit.test_claude_day_cap_holds_mid_turn import _pristine  # noqa: E402
 from tests.unit.test_create_loop_end_to_end import (  # noqa: E402,F401  (fixture)
     PROMPT_ID, USER_ID, create_env)
@@ -196,20 +196,6 @@ class Wire:
 
     def of(self, seat, sent=None):
         return [s for s in (self.sent if sent is None else sent) if s.seat == seat]
-
-
-@contextlib.contextmanager
-def turn(request_id):
-    """A /chat turn's request id, bound both ways a turn binds it."""
-    from core.llm_outbound_logger import request_id_context
-    from hartos.threadlocal import thread_local_data
-    before = thread_local_data.get_request_id()
-    thread_local_data.set_request_id(request_id=request_id)
-    try:
-        with request_id_context(request_id):
-            yield
-    finally:
-        thread_local_data.set_request_id(request_id=before)
 
 
 # --- what the group did ----------------------------------------------------------
