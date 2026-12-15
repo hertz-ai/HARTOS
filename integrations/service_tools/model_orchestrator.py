@@ -1288,10 +1288,13 @@ class ModelOrchestrator:
         """Called by subsystems that loaded a model outside the orchestrator.
 
         ``device`` may be torch's word, as a voice's reply names it ('cuda',
-        'cuda:0': gpu_worker, Nunba's read-aloud route).  It is read here,
-        once, as 'gpu', the word the catalog row, the VRAM book and the
-        lifecycle record each read."""
-        if isinstance(device, str) and device.startswith('cuda'):
+        'cuda:0': gpu_worker, Nunba's read-aloud route), or the GPU build
+        audio.cpp's server runs on ('vulkan', 'metal': kokoro_tool, whose
+        worker books its GPU room as for 'cuda').  It is read here, once, as
+        'gpu', the word the catalog row, the VRAM book and the lifecycle
+        record each read."""
+        if isinstance(device, str) and (device.startswith('cuda')
+                                        or device in ('vulkan', 'metal')):
             device = 'gpu'
         entry = self._find_entry_by_name(model_type, model_name)
         if not entry:
