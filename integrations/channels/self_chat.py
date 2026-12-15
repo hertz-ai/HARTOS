@@ -140,7 +140,7 @@ class SelfChatHandler:
 
         # 3. Dispatch to agent API with is_self_chat marker
         from .chat_contract import (
-            chat_request_fields, chat_reply, agent_turn_timeout)
+            chat_request_fields, chat_reply, chat_turn_kept, agent_turn_timeout)
         payload = {
             "user_id": self.owner_user_id,
             "prompt_id": self.owner_prompt_id,
@@ -191,9 +191,18 @@ class SelfChatHandler:
             return None
 
         try:
-            reply = chat_reply(resp.json() or {})  # 'response' (HARTOS) or 'text' (Nunba)
+            body = resp.json() or {}
         except Exception:  # noqa: BLE001
-            reply = ""
+            body = {}
+        if chat_turn_kept(resp.status_code, body):
+            # The note came while the agent was still answering an earlier
+            # one: /chat kept it and answers it with that turn.  Nothing is
+            # said for it, not even "✓ noted" (owner 2026-12-15; review
+            # rv_a14d F5).  None: nothing was sent, nothing is to be sent.
+            logger.info("self-chat note kept for the agent's running turn; "
+                        "nothing sent")
+            return None
+        reply = chat_reply(body)  # 'response' (HARTOS) or 'text' (Nunba)
         reply = reply or "✓ noted"
 
         # 4. Track assistant turn + log user message (no fan-out: private)

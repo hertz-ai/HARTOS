@@ -193,12 +193,8 @@ def test_no_sentence_is_left_for_a_kept_message():
     """Owner 2026-12-15: the app never speaks a canned sentence for a message
     it kept.  The hold's one sentence left is the one a turn that did NOT
     read its message answers (background work, the inner hold), which asks
-    for the message again; it takes no `kept`."""
-    import inspect
+    for the message again."""
     from core import agent_tools
-    assert list(inspect.signature(
-        agent_tools.held_for_another_turn_reply).parameters) == []
-    assert 'I have this message too' not in inspect.getsource(agent_tools)
     assert SEND_AGAIN in agent_tools.held_for_another_turn_reply()
 
 

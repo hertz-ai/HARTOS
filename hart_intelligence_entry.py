@@ -11341,7 +11341,7 @@ _NOT_REPLAYED_HEADERS = frozenset({'content-length', 'content-type',
 #: no words while the agent was answering an earlier one: kept, and read by
 #: the running turn or the conversation's next one.  A field for clients and
 #: logs; no page shows it to the person.
-_KEPT_FINAL_REASON = 'heard while answering; answered next'
+_KEPT_FINAL_REASON = 'received while answering an earlier message; answered with it'
 #: Where a /chat request keeps the conversation it was admitted to (_admit_
 #: chat_turn), released with that request (_leave_the_admitted_chat_turn).
 #: On the request's own environ, not on g: a /chat run in-process inside

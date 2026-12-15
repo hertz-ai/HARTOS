@@ -231,7 +231,7 @@ class FlaskChannelIntegration:
                     logger.debug(f"Ignoring group message without mention")
                     return None
 
-            from .chat_contract import chat_reply
+            from .chat_contract import chat_reply, chat_turn_kept
             channel_context = {
                 "channel": message.channel,
                 "sender_id": message.sender_id,
@@ -246,6 +246,19 @@ class FlaskChannelIntegration:
             status, result = self.run_turn(
                 user_id, prompt_id, message.content,
                 channel_context=channel_context)
+
+            if chat_turn_kept(status, result):
+                # The message came while the agent was still answering this
+                # person's earlier one: /chat kept it and answers it with
+                # that turn, so there are no words now and none are owed.
+                # None is "nothing to send" (the contract the self-chat and
+                # the unmentioned group message above use), never '' -- that
+                # is a failed turn, and the registry would send the failure
+                # sentence asking them to try again (review rv_kept F1;
+                # owner 2026-12-15: nothing is said for a kept message).
+                logger.info("message from %s:%s kept for the agent's running "
+                            "turn; nothing sent", message.channel, message.sender_id)
+                return None
 
             if status == 200:
                 agent_reply = chat_reply(result)

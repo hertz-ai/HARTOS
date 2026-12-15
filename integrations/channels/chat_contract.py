@@ -46,6 +46,33 @@ def chat_reply(result: Any, default: str = "") -> str:
     return result.get("response") or result.get("text") or default
 
 
+def chat_turn_kept(status: int, body: Any) -> bool:
+    """Whether a /chat answer says the message was KEPT: it came while the
+    agent was still answering an earlier message of the same conversation,
+    so it is read with that turn and answered there, and this answer has no
+    words by design (hart_intelligence_entry._admit_chat_turn; Nunba's /chat
+    passes the mark on).  Neither a reply nor a failure: the caller says and
+    sends nothing for it, and never answers it some other way.  The one
+    reader of the mark for every caller of /chat on a person's behalf."""
+    return status == 200 and isinstance(body, dict) and body.get('kept') is True
+
+
+class _TurnKept(str):
+    """The type of TURN_KEPT: a string with no words, so a caller that only
+    says or sends what it was given says and sends nothing."""
+    __slots__ = ()
+
+    def __repr__(self):
+        return 'TURN_KEPT'
+
+
+#: What a reader of a turn's reply hands back for a kept message
+#: (chat_turn_kept), where it hands back the words or None for "no reply"
+#: (agentic_router.agent_turn_reply).  Told apart by identity,
+#: ``reply is TURN_KEPT``: no words, and not a failure either.
+TURN_KEPT = _TurnKept()
+
+
 def chat_turn_request(user_id, prompt_id, content: str,
                       **fields) -> Tuple[Dict[str, Any], Optional[Dict[str, str]]]:
     """The /chat body and headers of one person's turn, sent for them.

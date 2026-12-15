@@ -191,6 +191,11 @@ def test_a_message_kept_for_the_running_turn_is_not_a_failed_turn(hie, monkeypat
     assert body['kept'] is True
     assert body['text'] == '' and body['answerList'] == [''], body
     assert TURN_FAILED_TEXT not in resp.get_data(as_text=True)
+    # Review rv_a14d F3: Android drops a message with no words only when it
+    # has no priority; with one it adds an empty row and closes the running
+    # turn's thinking card.  So a kept reply carries none (the rule
+    # core.peer_link.crossbar_publish follows for a send with no words).
+    assert 'priority' not in body, body
 
 
 def test_a_reply_with_no_words_that_is_not_kept_is_still_a_failed_turn(hie, monkeypatch):
