@@ -420,11 +420,12 @@ def placing(monkeypatch):
 
 
 @pytest.mark.parametrize('free_gb, place', [(0.3, 'cpu'), (0.76, 'cpu'), (0.99, 'cpu'),
-                                            (1.2, 'gpu')])
+                                            (1.2, 'cpu'), (2.0, 'gpu')])
 def test_a_gpu_build_starts_on_the_gpu_only_when_the_card_has_its_room(placing, free_gb, place):
     """rv_67f6 F1: the ladder read this row's 0.2 GB model_size, so 0.3-0.99 GB
     free placed it on the GPU while its 1.0 GB booking was refused and the CUDA
-    server started anyway.  0.76 GB is what the owner's desktop read on 14 Dec."""
+    server started anyway.  0.76 GB is what the owner's desktop read on 14 Dec.
+    1.2 GB held the 941 MB of 14 Dec but not the 1439 MB peak of 15 Dec (#305)."""
     placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
     placing.card(free_gb)
     kokoro_tool.kokoro_synthesize('Hello.')
@@ -462,7 +463,7 @@ def test_the_python_pipeline_is_placed_as_before(placing):
 
 # ── One answer to "where does the worker run", Nunba's voice order asks it too ──
 
-@pytest.mark.parametrize('free_gb, place', [(0.76, 'cpu'), (1.2, 'gpu')])
+@pytest.mark.parametrize('free_gb, place', [(0.76, 'cpu'), (1.2, 'cpu'), (2.0, 'gpu')])
 def test_a_worker_not_running_is_placed_by_the_room_now(placing, free_gb, place):
     """conf_1215 F-PLACE: Nunba's English order re-derived this rule (can_fit,
     then the live worker's run_mode) and the copy drifted twice in one night
@@ -523,7 +524,9 @@ def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkey
 
 
 def test_kokoros_gpu_budget_is_what_its_gpu_server_measured():
-    """941 MB whole-process while speaking (audio.cpp CUDA 12.4, RTX 3070
-    Laptop, 14 Dec), under the owner's 1 GB per voice."""
+    """Whole-process peak 1439 MB, held 8-79 s after READY while it spoke
+    (audio.cpp CUDA 12.4, RTX 3070 Laptop, PDH sampler 15 Dec 11:50:19-11:51:30;
+    #305).  The 941 MB of 14 Dec was one sample while speaking.  Over the
+    owner's 1 GB per voice goal (#226), which the booking must not hide."""
     from integrations.service_tools.vram_manager import VRAM_BUDGETS
-    assert VRAM_BUDGETS['tts_kokoro'][0] == 1.0
+    assert VRAM_BUDGETS['tts_kokoro'] == (1.74, 1.44)

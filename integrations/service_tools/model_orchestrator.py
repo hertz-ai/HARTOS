@@ -197,10 +197,10 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         budget_vram_gb = cs['vram_free_gb']
         if model_type != 'llm':
-            # Room for a chat model that is on its way to the GPU and not
-            # up yet (vram_manager.llm_reserve_gb, the same figure can_fit
-            # holds back).  Zero once its server has booked its row, zero
-            # where no chat model was decided for this GPU.  See the
+            # Room for models on their way to the GPU and not up yet
+            # (vram_manager.llm_reserve_gb, the same figure can_fit holds
+            # back): a chat model starting, zero once its server has booked
+            # its row; and every booked row whose start is under way (#305).  See the
             # "llm_main" row in vram_manager.VRAM_BUDGETS for the
             # 2026-08-18 incident that boot order caused without it.
             try:

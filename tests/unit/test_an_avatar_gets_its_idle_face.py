@@ -11,6 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.unit.face_start_marks import start_marks as _start_marks
+
 idle = importlib.import_module('integrations.service_tools.avatarforcing_idle')
 af = importlib.import_module('integrations.service_tools.avatarforcing_tool')
 
@@ -317,8 +319,13 @@ def test_a_setup_a_video_turn_started_warms_its_avatar_once_the_model_is_ready(m
         monkeypatch.setattr(af, '_begin_load', lambda: fut)  # the orchestrator's load (F-D3-1)
 
         class _Rtm:
+            vram = _start_marks()
+
             def get_tool_port(self, tool):
                 return 5123
+
+            def has_live_process(self, tool):
+                return True
         af._setup['started_at'] = 0.0
         af._start_setup(_Rtm(), 'req1', 7)
         fut.set_result(result)

@@ -158,9 +158,13 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_indic_parler":     (2.0,  1.8),    # 21 Indic languages + English
     "tts_cosyvoice3":       (4.0,  3.5),    # zh/ja/ko/de/es/fr/it/ru, zero-shot
     "tts_chatterbox_ml":    (14.0, 12.0),   # 23 languages, needs 16GB+
-    "tts_kokoro":           (1.0,  0.2),    # 82M neural English, CPU or GPU; audio.cpp
-                                             # CUDA 12.4 measured 941 MB whole-process
-                                             # while speaking (RTX 3070 Laptop, 14 Dec)
+    "tts_kokoro":           (1.74, 1.44),   # 82M neural English, CPU or GPU; audio.cpp
+                                             # CUDA 12.4 whole-process peak 1439 MB, held
+                                             # 8-79 s after READY while it spoke (PDH,
+                                             # RTX 3070 Laptop, 15 Dec 11:50:19-11:51:30);
+                                             # 941 MB speaking on 14 Dec.  Booked at 0.2
+                                             # it restarted on the GPU into a loading
+                                             # face's room (#305).
     "tts_neutts":           (0.7,  0.4),    # NeuTTS Air 748M, Q4 GGUF ~600MB
                                              # — CPU-friendly (RTF<0.5 on i5),
                                              # GPU optional.  Budget covers
@@ -662,6 +666,9 @@ class VRAMManager:
         # worked left it (llm_start_began / llm_start_ended).
         self._llm_starts: int = 0
         self._llm_start_outcome: Optional[str] = None
+        # Ledger rows whose model is starting (start_began / start_ended): each
+        # holds its whole booking in llm_reserve_gb until its start ends (#305).
+        self._starts_under_way: set = set()
         # The MODE_LADDER['llm_main'] mode the starts under way said they land in, and the mode
         # the chat model's server last started in (llm_mode).  None: no start said one.
         self._llm_start_mode: Optional[str] = None
@@ -1502,6 +1509,54 @@ class VRAMManager:
                 self._llm_spawn_free = None
                 self._llm_spawn_rows = {}
 
+    def start_began(self, tool_name: str) -> bool:
+        """Say a start of ``tool_name``'s model is under way: from here until
+        start_ended (or release) its whole booking is held in llm_reserve_gb,
+        the one figure free_vram_for and ModelOrchestrator.select_best
+        subtract, so a placement asked meanwhile does not take the room the
+        model is about to fill (#305, installed #52 15 Dec: a face booked
+        1.0 GB at 11:49:05 and was loading; Kokoro's next line read 2.25 GB
+        free, started on the GPU and grew to 1439 MB beside it).  The same
+        shape as llm_start_began / llm_start_ended, one key at a time: the
+        chat model keeps its own pair, so its keys answer False here.
+        Returns True when the start was marked, for the caller's
+        ``finally: if said: start_ended(...)``.  Call it right before the
+        start, after any gate that may return early."""
+        key = _ledger_key(tool_name)
+        if key == LLM_LEDGER_KEY:
+            return False
+        with self._alloc_lock:
+            self._starts_under_way.add(key)
+        return True
+
+    def start_ended(self, tool_name: str) -> None:
+        """Close start_began for ``tool_name``: its model is up, or the start
+        failed.  Ending a mark moves the ledger revision, the ledger's own
+        rule for a model landing on the card, so the next reading is a fresh
+        probe that shows it, never the one taken while it loaded (rv_305h F1:
+        that reading told Kokoro "gpu" with 1.25 GB really free against its
+        1.74 GB need).  Safe to call more than once: ending no mark moves
+        nothing."""
+        with self._alloc_lock:
+            key = _ledger_key(tool_name)
+            if key in self._starts_under_way:
+                self._starts_under_way.discard(key)
+                self._allocations.changed_seq += 1
+
+    def start_under_way(self, tool_name: str) -> bool:
+        """start_began has marked ``tool_name`` and nothing has ended it: its
+        start is on its way.  The one record a caller asks "is it still
+        starting" (the face's setup gate, rv_jvface F1), never a second one.
+        Read without _alloc_lock, as get_allocations reads its dict: one
+        C-level read under the GIL, never behind a slow allocate()
+        (rv_305h m1)."""
+        return _ledger_key(tool_name) in self._starts_under_way
+
+    def _starting_rows(self) -> set:
+        """The ledger keys whose start is under way, read as a copy (one
+        C-level copy, without _alloc_lock, as start_under_way)."""
+        return set(self._starts_under_way)
+
     def llm_placement(self) -> str:
         return self._llm_placement
 
@@ -1544,8 +1599,12 @@ class VRAMManager:
         return float(effective[0]) if effective else 0.0
 
     def llm_reserve_gb(self) -> float:
-        """GB held back for a chat model that is on its way to the GPU: what
-        measured free VRAM does not show of it yet.  Its whole room
+        """GB held back for models on their way to the GPU: what measured free
+        VRAM does not show of them yet.  Two parts.  Every ledger row whose
+        start is under way (start_began .. start_ended / release) holds its
+        whole booking (#305), never counted twice beside the chat model's
+        spawn; free_vram_for takes the asker's own row back out.  The chat
+        model on its way holds what follows.  Its whole room
         (llm_whole_room_gb) until its spawn has said its baseline
         (llm_spawn_began); from then, less what the spawn has put on the card
         since: the spawn's free, less free now, less what other rows booked
@@ -1563,24 +1622,39 @@ class VRAMManager:
         its row: once it has, measured free VRAM already excludes it and
         subtracting again is a double count (measured 2026-09-16: free 3.11
         GB with the server holding 4.83 GB gave every selection 0.00)."""
+        allocations = self.get_allocations()
+        starting = self._starting_rows()
+        # Every other row still starting holds its whole booking (#305), once:
+        # it is left out of 'added' below, so a row booked after the chat
+        # model's spawn baseline is not held twice (rv_d305d G7).
+        rows_held = sum(allocations.get(k, 0.0) for k in starting)
         whole = self.llm_whole_room_gb()
         spawn_free, spawn_rows = self._llm_spawn_free, self._llm_spawn_rows
         if not whole or spawn_free is None:
-            return whole
+            return whole + rows_held
         added = sum(max(0.0, gb - spawn_rows.get(k, 0.0))
-                    for k, gb in self.get_allocations().items()
-                    if k not in (LLM_LEDGER_KEY, LLM_BUDGET_KEY))
+                    for k, gb in allocations.items()
+                    if k not in (LLM_LEDGER_KEY, LLM_BUDGET_KEY) and k not in starting)
         loaded = max(0.0, spawn_free - self.get_free_vram() - added)
-        return max(0.0, whole - loaded)
+        return max(0.0, whole - loaded) + rows_held
 
     def free_vram_for(self, tool_name: str) -> float:
         """Free VRAM ``tool_name`` may count on: what is measured free, less
-        the room held for a chat model on its way (never held against the
-        chat model's own keys).  The one figure for can_fit and the offload
+        the room held for models on their way (llm_reserve_gb: the chat model,
+        never held against its own keys; every row still starting, never
+        held against itself).  The one figure for can_fit and the offload
         suggestions, so a tool is not told "gpu" by one and refused by the
         other."""
-        held = (0.0 if tool_name in (LLM_LEDGER_KEY, LLM_BUDGET_KEY)
-                else self.llm_reserve_gb())
+        if tool_name in (LLM_LEDGER_KEY, LLM_BUDGET_KEY):
+            held = 0.0
+        else:
+            held = self.llm_reserve_gb()
+            # Never the asker's own room: a starting row asking for itself
+            # (the face's own mode pick during its own start) is not told its
+            # booking is taken (rv_d305d G1).
+            key = _ledger_key(tool_name)
+            if key in self._starting_rows():
+                held = max(0.0, held - self.get_allocations().get(key, 0.0))
         return self.get_free_vram() - held
 
     # ── Allocation ───────────────────────────────────────────────
@@ -1613,19 +1687,26 @@ class VRAMManager:
         Lock-serialized: check-then-mutate must be atomic so two
         parallel allocations can't both win can_fit().  can_fit reads
         measured free VRAM, which does not count a row booked for a model
-        that has not loaded yet; the one model known ahead of its load,
-        the chat model, is held back by llm_reserve_gb.
+        that has not loaded yet; the models known ahead of their load (the
+        chat model, and every row whose start_began is open) are held back
+        by llm_reserve_gb.
         """
         with self._alloc_lock:
             if tool_name in self._allocations:
                 return True
             if not self.can_fit(tool_name):
                 held = self.get_free_vram() - self.free_vram_for(tool_name)
+                # Name who holds it (llm_reserve_gb's two parts), never the asker.
+                holders = [k for k in self._starting_rows()
+                           if k != _ledger_key(tool_name)
+                           and self._allocations.get(k)]  # a 0 GB start holds nothing (rv_305h m2)
+                if self.llm_whole_room_gb():
+                    holders.insert(0, 'the chat model')
                 logger.warning(
                     f"VRAM rejected: {tool_name} won't fit "
                     f"(free={self.get_free_vram():.1f}GB"
-                    + (f", {held:.1f}GB of it held for the chat model that "
-                       f"is starting" if held else "") + ")")
+                    + (f", {held:.1f}GB of it held for {', '.join(holders)} "
+                       f"still starting" if held else "") + ")")
                 return False
             effective = self.get_effective_budget(tool_name)
             model_gb = effective[1] if effective else 0.0
@@ -1637,6 +1718,7 @@ class VRAMManager:
         """Release VRAM reservation for a tool."""
         with self._alloc_lock:
             freed = self._allocations.pop(tool_name, 0.0)
+            self._starts_under_way.discard(_ledger_key(tool_name))
             if freed:
                 logger.info(f"Released {freed} GB VRAM from {tool_name}")
 
