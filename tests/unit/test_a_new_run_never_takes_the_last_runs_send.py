@@ -20,10 +20,8 @@ installed build #52 (HARTOS 628920369); markers, times and ids only:
 WHY.  The fabrication gate (reuse_recipe._reuse_fabricated_tools) and
 ToolMessageHandler's phantom check read the session's watermark
 (Action.evidence_seen_call_ids): the call ids already present when the
-current action was dispatched.  _stamp_action_evidence_watermark stamped it
-only where the advance moves current_action (_advance_reuse_action), which
-its docstring called "the ONE site that writes current_action".  It was not:
-the run boundary rewinds current_action to 1
+current action was dispatched.  Only the advance (_advance_reuse_action)
+stamped it.  The run boundary rewinds current_action to 1
 (lifecycle_hooks._reset_finished_pointer, from chat_agent's
 clear_action_states) and stamped nothing, so the new run's action 1 kept
 the previous run's last watermark and took any call made after it as its
@@ -31,204 +29,140 @@ own.
 
 THE RULE.  A rewind starts a new run, and a new run starts a new window:
 when the run boundary rewinds, the watermark is stamped again, through the
-one stamp.  A turn that continues a run keeps its window (a step's earlier
-ask is still its own).
+one stamp (_reuse_start_run).  A turn that continues a run keeps its window.
 
-Real code: chat_agent, its run boundary, the watermark stamp, the gate, the
-state machine, the ledger and an autogen group chat.  Only the model seats
-are stand-ins: get_agent_response plays the turn's tool calls into the
-group log and asks the real gate, at that point, what step 1 still owes.
+Driven through the warm REUSE session of tests/unit/test_reuse_reply_is_evidence.py
+(`speech`).  Real: chat_agent, its run boundary, its replay loop
+(get_agent_response), the gate, the re-steer, the state machine and the
+ledger, over an autogen group chat.  Stand-ins (the fixture's): the session
+itself, built in place of create_agents_for_user; the group's speaker
+selection; the two tools (send_message_to_user with the real signature and
+success reply, read_item); the scripted Assistant and StatusVerifier seats;
+and Mocks for create_schedule, send_message_to_user1,
+charge_goal_work_completed and get_role.  The tests assert what the person
+receives (the sends).
 
-    python -m pytest tests/unit/test_a_new_run_never_takes_the_last_runs_send.py --noconftest -q
+    python -m pytest tests/unit/test_a_new_run_never_takes_the_last_runs_send.py -q
 """
 import json
-from types import SimpleNamespace
-from unittest.mock import Mock
+import os
+import sys
 
-import pytest
-from flask import Flask
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-SEND, UID = 'send_message_to_user', 'get_user_id'
-GREET = 'get_user_id, then send_message_to_user: greet the person by name'
-ASK = 'send_message_to_user: ask the person which city they live in'
-SAVE = 'save the city the person gave'
-DEFAULT = [{'model': 'free-model', 'api_key': 'k', 'base_url': 'http://127.0.0.1:9/v1'}]
-USER_ID, PROMPT_ID = 'new_run_window', 361
-KEY = f'{USER_ID}_{PROMPT_ID}'
+from tests.unit.test_completion_needs_real_work import _call, _result  # noqa: E402
+from tests.unit.test_reuse_reply_is_evidence import ASK_LINE, speech  # noqa: E402,F401
 
-
-def _dispatch(n, text):
-    return {'role': 'user', 'name': 'ChatInstructor',
-            'content': f'Perform this action -> Action #{n}: {text}'}
+SEND, READ = 'send_message_to_user', 'read_item'
+#: One step that reads, then tells the person: the shape of agent 361's step
+#: (get_user_id, then send_message_to_user), with the fixture's read tool.
+STEP = [{'action': 'read_item 1, then send_message_to_user: tell the person the value',
+         'action_id': 1, 'can_perform_without_user_input': 'yes', 'recipe': []}]
+FIRST, SECOND = 'Item 1 is 10.', 'Item 1 is still 10.'
 
 
-def _call(cid, fn, args):
-    return {'role': 'assistant', 'name': 'Helper', 'content': None,
-            'tool_calls': [{'id': cid, 'type': 'function',
-                            'function': {'name': fn, 'arguments': json.dumps(args)}}]}
+def _calls(*calls):
+    """One Assistant message carrying the given (call id, tool, args) calls."""
+    return {'content': '', 'tool_calls': [
+        _call(cid, name, json.dumps(args))['tool_calls'][0] for cid, name, args in calls]}
 
 
-def _result(cid, body):
-    return {'role': 'tool', 'name': 'Executor', 'content': body,
-            'tool_responses': [{'tool_call_id': cid, 'role': 'tool', 'content': body}]}
+def _read(turn):
+    return (f'read_{turn}', READ, {'item': 1})
 
 
-def _sent(cid, request_id):
-    return [_call(cid, SEND, {'text': 'Hello there', 'expects_reply': False}),
-            _result(cid, f'Message sent successfully to user with request_id: {request_id}')]
+def _send(turn, text):
+    return (f'send_{turn}', SEND, {'text': text, 'expects_reply': False})
 
 
-def _uid(cid):
-    return [_call(cid, UID, {}), _result(cid, '{"user_id": "x"}')]
+def _model(plans, obeys_send_steer=True):
+    """Step 1's Assistant: on each turn's dispatch it makes that turn's planned
+    calls (``plans[turn]``) once; to a re-steer owing the send it sends
+    (``SECOND``) when ``obeys_send_steer``; anything else gets a line of text."""
+    def script(state, aid, content):
+        from hartos import reuse_recipe as rr
+        if aid != 1:
+            return None
+        turn = state['turn']
+        owes_send = rr._REUSE_NOT_COMPLETE_MARKER in content and SEND in content
+        if owes_send and obeys_send_steer:
+            return _calls(_send(f'{turn}_steered', SECOND))
+        done = state.setdefault('planned', set())
+        if turn not in done and content.startswith(rr._REUSE_ACTION_MESSAGE_PREFIX):
+            done.add(turn)
+            return _calls(*plans[turn])
+        return 'Done.'
+    return script
 
 
-def _verdict(n, status='completed'):
-    return {'role': 'user', 'name': 'StatusVerifier',
-            'content': json.dumps({'status': status, 'action_id': n})}
+def _completed(state, aid, content):
+    return json.dumps({'status': 'completed', 'action_id': aid})
 
 
-@pytest.fixture
-def session(monkeypatch, tmp_path):
-    """A warm REUSE session of one person and one agent, its group chat
-    registered, as a previous turn leaves it.  ``build(actions)`` makes it;
-    ``turn(request_id, played)`` runs one chat_agent turn whose model seats
-    append ``played`` and return the gate's reading of the current action."""
-    from autogen import ConversableAgent, GroupChat, GroupChatManager
-    from hartos import reuse_recipe as rr
-    from hartos import lifecycle_hooks
-    InMemoryBackend = pytest.importorskip('agent_ledger.backends').InMemoryBackend
+def test_the_previous_runs_late_send_is_not_the_new_runs_send(speech):
+    """The live shape: a one-step run finished (pointer past the end), then
+    a send landed after the advance stamped the window (by9dl2's synthesis
+    round).  The next turn's run starts over; its step 1 reads and sends
+    nothing on its own, so the gate owes the send and the person gets it."""
+    run = speech(actions=STEP, verdict_script=_completed, assistant_script=_model({
+        'first': [_read('first'), _send('first', FIRST)],
+        'again': [_read('again')]}))
+    run.turn('what is item 1?', 'request-1', kind='first')
+    assert run.state['sends'] == [FIRST], run.state['sends']
+    assert run.rr.user_tasks[run.key].current_action == 2, 'the one step finished'
+    run.gc.messages.extend([_call('late_send', SEND, json.dumps({'text': 'Anything else?'})),
+                            _result('late_send', 'Message sent successfully to user '
+                                                 'with request_id: request-1')])
 
-    monkeypatch.chdir(tmp_path)
-    import core.cache_loaders as _cl
-    monkeypatch.setattr(_cl, 'AGENT_DATA_DIR', str(tmp_path / 'agent_data'))
-    for name in ('user_agents', 'role_agents', 'user_journey', 'user_tasks',
-                 'user_ledgers', 'recipes', 'agent_data', 'llm_call_track',
-                 'request_id_list', 'recent_file_id', '_reuse_resteer_counts',
-                 '_reuse_fab_pending', '_reuse_pending_counts', '_reuse_pending_reply'):
-        monkeypatch.setattr(rr, name, {}, raising=False)
-    monkeypatch.setattr(rr, 'config_list', list(DEFAULT))
-    monkeypatch.setattr(rr, 'create_schedule', Mock())
-    monkeypatch.setattr(rr, 'send_message_to_user1', Mock())
-    monkeypatch.setattr(rr, 'get_role', Mock(return_value='Executor'))
-    context = Flask(__name__).app_context()
-    context.push()
+    run.turn('and now?', 'request-2', kind='again')
 
-    def agent(name, llm_config=False):
-        return ConversableAgent(name, llm_config=llm_config, human_input_mode='NEVER',
-                                code_execution_config=False)
-
-    tools = [{'type': 'function', 'function': {'name': n, 'parameters': {}}}
-             for n in (UID, SEND)]
-    helper = agent('Helper', {'config_list': list(DEFAULT), 'cache_seed': None,
-                              'tools': tools})
-    assistant, executor, verifier, user, instructor = map(
-        agent, ('Assistant', 'Executor', 'StatusVerifier', 'User', 'ChatInstructor'))
-    gc = GroupChat(agents=[assistant, helper, executor, verifier, user, instructor],
-                   messages=[], max_round=10)
-    manager = GroupChatManager(gc, llm_config=False)
-    seen = {}
-
-    def get_agent_response(*_args, **_kwargs):
-        """The model seats: the turn's own tool calls, then the gate."""
-        gc.messages.extend(seen['played'])
-        aid = rr.user_tasks[KEY].current_action
-        seen['unrun'] = rr._reuse_fabricated_tools(KEY, aid, gc, list(gc.agents))
-        return 'ok'
-
-    monkeypatch.setattr(rr, 'get_agent_response', get_agent_response)
-
-    def build(texts):
-        actions = [{'action': t, 'action_id': i, 'recipe': []}
-                   for i, t in enumerate(texts, start=1)]
-        rr.user_tasks[KEY] = rr.Action(actions)
-        rr.recipes[KEY] = {'actions': actions}
-        lifecycle_hooks.clear_action_states(KEY)
-        ledger = rr.create_ledger_from_actions(
-            user_id=USER_ID, prompt_id=PROMPT_ID, actions=actions,
-            backend=InMemoryBackend(), flow_id=0)
-        rr.user_ledgers[KEY] = ledger
-        lifecycle_hooks.register_ledger_for_session(KEY, ledger)
-        rr.user_tasks[KEY].set_ledger(ledger)
-        lifecycle_hooks.register_groupchat_for_session(KEY, gc)
-        rr.user_agents[KEY] = (assistant, user, gc, manager, helper, None,
-                               None, None, None, None, instructor, {})
-        rr.user_journey[KEY] = 'UseBot'
-        rr.llm_call_track[KEY] = {'count': 0, 'original_prompt': False}
-        assert rr._start_reuse_action(KEY, 1, 'test start')
-
-    def advance_to(next_id):
-        """What the advance (_advance_reuse_action) does to the pointer and
-        the window, its own two lines: move current_action, then stamp the
-        watermark through the one stamp."""
-        rr.user_tasks[KEY].current_action = next_id
-        rr._stamp_action_evidence_watermark(KEY)
-
-    def turn(request_id, played):
-        seen['played'] = played
-        seen.pop('unrun', None)
-        assert rr.chat_agent(USER_ID, 'hi', PROMPT_ID, None, request_id) == 'ok'
-        return seen['unrun']
-
-    try:
-        yield SimpleNamespace(rr=rr, L=lifecycle_hooks, gc=gc, build=build,
-                              advance_to=advance_to, turn=turn)
-    finally:
-        lifecycle_hooks._ledger_registry.pop(KEY, None)
-        lifecycle_hooks._groupchat_registry.pop(KEY, None)
-        lifecycle_hooks.clear_action_states(KEY)
-        context.pop()
+    assert run.state['sends'] == [FIRST, SECOND], (
+        "the new run's step 1 was credited with the previous run's send: "
+        f'{run.state["sends"]}')
+    assert run.L.get_action_state(run.key, 1) != run.L.ActionState.GAVE_UP
 
 
-def test_the_previous_runs_late_send_is_not_the_new_runs_send(session):
-    """The live shape: a one-step agent's turn finished (pointer past the
-    end), then its synthesis round sent after the advance stamped the
-    window.  The next turn's run starts over; its step 1 read the user id
-    and sent nothing, so its send is still owed."""
-    s = session
-    s.build([GREET])
-    s.gc.messages.extend([_dispatch(1, GREET), *_uid('c_uid_1'),
-                          *_sent('c_send_1', 'req-1'), _verdict(1)])
-    s.advance_to(2)                                       # past the end of 1
-    s.gc.messages.extend(_sent('c_late', 'req-1'))        # the synthesis round's send
-
-    unrun = s.turn('req-2', [_dispatch(1, GREET), *_uid('c_uid_2'), _verdict(1)])
-
-    assert s.rr.user_tasks[KEY].current_action == 1, 'the run boundary rewinds'
-    assert unrun == [SEND], unrun
-
-
-def test_a_run_that_ended_on_a_given_up_step_starts_a_new_window(session):
+def test_a_run_that_ended_on_a_given_up_step_starts_a_new_window(speech):
     """The other rewind: the final step GAVE_UP, so the pointer stays on 1
     and only the run's start moves (live 14:48:39, rid gx1v27: "final
-    action 1/1 is gave_up").  Every call of the given-up run came after its
-    window opened; none of them is the new run's."""
-    s = session
-    s.build([GREET])
-    s.gc.messages.extend([_dispatch(1, GREET), *_uid('c_uid_1'),
-                          *_sent('c_send_1', 'req-1'), _verdict(1)])
-    s.L.force_state_through_valid_path(KEY, 1, s.L.ActionState.GAVE_UP,
-                                       'test: the previous run gave up')
-    began = s.rr.user_tasks[KEY].run_started_at
+    action 1/1 is gave_up").  Turn 1 sent but never read, and gave up after
+    its re-steers; its send is that run's, not the next run's."""
+    run = speech(actions=STEP, verdict_script=_completed, assistant_script=_model({
+        'first': [_send('first', FIRST)],
+        'again': [_read('again')]}))
+    run.turn('what is item 1?', 'request-1', kind='first')
+    assert run.state['sends'] == [FIRST] and run.state['read'] == []
+    assert run.L.get_action_state(run.key, 1) == run.L.ActionState.GAVE_UP, (
+        'precondition: the first run gave up on its unrun read')
 
-    unrun = s.turn('req-2', [_dispatch(1, GREET), _verdict(1)])
+    run.turn('try again', 'request-2', kind='again')
 
-    assert s.rr.user_tasks[KEY].run_started_at != began, 'a new run started'
-    assert sorted(unrun) == sorted([UID, SEND]), unrun
+    assert run.state['read'] == [1]
+    assert run.state['sends'] == [FIRST, SECOND], (
+        "the new run's step 1 was credited with the given-up run's send: "
+        f'{run.state["sends"]}')
+    assert run.L.get_action_state(run.key, 1) != run.L.ActionState.GAVE_UP
 
 
-def test_a_turn_that_continues_the_run_keeps_its_window(session):
-    """No rewind, no new window: step 2 asked in the earlier turn and waits
-    for the answer.  The ask is step 2's own work, so this turn does not
-    owe it again (a re-steer would ask the person twice)."""
-    s = session
-    s.build([GREET, ASK, SAVE])
-    s.gc.messages.extend([_dispatch(1, GREET), *_uid('c_uid_1'),
-                          *_sent('c_send_1', 'req-1'), _verdict(1)])
-    s.advance_to(2)
-    s.gc.messages.extend([_dispatch(2, ASK), *_sent('c_ask', 'req-1'),
-                          _verdict(2, 'pending')])
+def test_a_turn_that_continues_the_run_keeps_its_window(speech):
+    """No rewind, no new window: step 1 of three asked and holds for the
+    person; a goal tick then runs the boundary (chat_agent runs it before
+    the held-step gate) and answers that the step waits.  A call made in
+    between stays outside the step's window, and nobody is asked twice."""
+    from core.agent_tools import is_waiting_for_person
+    run = speech(ask_verdict='pending')
+    run.turn('hi, I am ready', 'request-1')
+    assert run.state['sends'] == [ASK_LINE]
+    window = set(run.rr.user_tasks[run.key].evidence_seen_call_ids)
+    run.gc.messages.extend([_call('between', READ, json.dumps({'item': 2})),
+                            _result('between', 'Item 2: observed value 20')])
 
-    unrun = s.turn('req-2', [])
+    reply = run.turn('tick', 'daemon_goal_turn', kind='reply')
 
-    assert s.rr.user_tasks[KEY].current_action == 2, 'a continuation keeps its place'
-    assert unrun == [], unrun
+    assert is_waiting_for_person(reply), reply
+    assert run.state['sends'] == [ASK_LINE], 'the person was asked again'
+    assert run.rr.user_tasks[run.key].current_action == 1
+    assert run.rr.user_tasks[run.key].evidence_seen_call_ids == window, (
+        'a turn that continues the run re-stamped its window')
