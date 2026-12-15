@@ -19,8 +19,19 @@ of the open ask agrees and a later question of the step opens a new ask.
 An ask record with no card (a question asked in the chat) is as before: it
 still waits across a restart.
 
+CREATE only.  REUSE is NOT covered and behaves as before: its recorder
+(_reuse_record_ask_in_window) writes the ask first, with no card, so the
+hold's own record is a no-op and no REUSE ask names a card.  A REUSE step
+whose card closed still waits and takes the next reply.  The REUSE tests
+here pin that, through the real order (_reuse_note_ask_and_wait); whether
+REUSE keeps the card is the owner's call (review of 662a9df10, M1).
+
+One known regression is pinned as it is, not as intended (M2, with the
+owner): a step that put a card and then sent a chat question loses the chat
+answer after a restart.
+
 Driven through the real hold (create_recipe._hold_for_the_person, REUSE's
-_reuse_wait_for_the_person), the real ask_person tool and ask store, the real
+_reuse_note_ask_and_wait), the real ask_person tool and ask store, the real
 resume gate, a real ledger and a registered group chat.  Only what leaves
 the node is recorded instead of sent (test_person_ask's ``legs``).
 
@@ -293,30 +304,79 @@ def test_after_the_closed_ask_a_new_question_opens_a_new_ask(env):
     assert env.task.verify_integrity()
 
 
-# ── 4. REUSE reads the same wait ──
+# ── 4. Known regression, pinned as it is (review of 662a9df10, M2) ──
 
-def _reuse_hold_on_a_card(env):
+def _send_that_asks(env, text, call_id='s1', turn=ASKED_IN):
+    """A send_message_to_user that asks, and its receipt, in the step's
+    window after whatever it already holds."""
+    env.gc.messages += [
+        _call(call_id, 'send_message_to_user',
+              json.dumps({'text': text, 'expects_reply': True})),
+        _result(call_id, f'Message sent successfully to user with request_id: {turn}')]
+
+
+def test_known_regression_a_chat_question_after_a_card_loses_its_answer_after_a_restart(env):
+    """NOT intended behaviour.  A KNOWN REGRESSION of 662a9df10, awaiting the
+    owner's ruling (review rv_662a, M2); pinned so a change to it is seen.
+
+    The step put a file card and then sent a chat question.  The ask record
+    names the card (step_open_card) while its question is the chat one
+    (step_question_text).  After a restart the card reads closed, so the wait
+    ends and the person's answer to the CHAT question is not taken and the
+    ask is abandoned.  Before 662a9df10 the record named no card and that
+    answer was taken.  The other choice (keep the card only when it is the
+    step's newest open question) can bring the live 16 Dec case back, so the
+    owner decides.  When they rule, this test changes with the code."""
+    _put_card(env, dict(CLIPS))
+    _send_that_asks(env, 'Which style do you want for the reel?')
+    env.cr._hold_for_the_person(UP, 3, 'asked the person')
+    (entry,) = _entries(env)
+    assert entry.get('card') and entry.get('asked') == 'Which style do you want for the reel?'
+    _restart(env)
+    assert _persons_turn(env, 'the beach style') is False
+    assert env.L.recorded_answers(UP, 3, 0) == []
+    assert _entries(env)[0].get('abandoned') is True
+
+
+# ── 5. REUSE is not covered: it behaves as before ──
+
+def _reuse_hold_in_the_real_order(env):
+    """REUSE's own order at a turn exit (_reuse_note_ask_and_wait): its
+    recorder writes the ask of the step's window first, then the hold is
+    taken.  The step put a card and sent a question that asks."""
     ask_id = _put_card(env, dict(CLIPS))
-    env.rr.user_tasks[UP] = SimpleNamespace(current_action=3)
+    _send_that_asks(env, 'Please send me the clips for your reel?')
+    env.rr.user_tasks[UP] = SimpleNamespace(
+        current_action=3, get_action=lambda index: STEP)
     env.rr.request_id_list[UP] = ASKED_IN
-    assert env.rr._reuse_wait_for_the_person(UP, 3, 'its card is out') is True
+    assert env.rr._reuse_note_ask_and_wait(UP, 3, env.gc) is True
     assert env.rr._reuse_held_action(UP) == 3
     return ask_id
 
 
-def test_reuse_does_not_resume_a_step_whose_card_closed(env):
-    _reuse_hold_on_a_card(env)
+def test_reuse_is_unchanged_its_ask_names_no_card_and_a_closed_card_still_takes_the_reply(env):
+    """What is TRUE today, not what is wanted: REUSE's recorder wrote the ask
+    before the hold, with no card, so after a restart closed the card the
+    step still waits and the next person turn resumes it.  REUSE's
+    closed-card hole is open; covering it is the owner's call."""
+    from integrations.agent_engine import person_ask
+    ask_id = _reuse_hold_in_the_real_order(env)
+    (entry,) = _entries(env)
+    assert 'card' not in entry and entry.get('via') == 'send', entry
     _restart(env)
+    env.rr.user_tasks[UP] = SimpleNamespace(current_action=3)
+    assert person_ask.ask_state(ask_id, USER)['status'] == 'expired'
+    assert env.L.person_waits_on(UP, 3, 0) is True
+    assert env.rr._reuse_held_action(UP) == 3
     env.rr.request_id_list[UP] = NEXT_TURN
     assert env.rr._reuse_held_step_gate(UP, NEXT_TURN) is None
-    assert env.task.status == env.Status.BLOCKED, 'the closed card resumed the step'
-    assert env.rr._reuse_held_action(UP) is None
-    assert env.L.ledger_open_ask(UP, 3, 0) is None
-    assert _entries(env)[0].get('abandoned') is True
+    assert env.task.status == env.Status.IN_PROGRESS, 'the reply resumed the step'
+    assert env.L.ledger_open_ask(UP, 3, 0) is not None
+    assert not _entries(env)[0].get('abandoned')
 
 
-def test_reuse_still_resumes_a_step_whose_card_is_open(env):
-    _reuse_hold_on_a_card(env)
+def test_reuse_resumes_a_held_step_while_its_card_is_open(env):
+    _reuse_hold_in_the_real_order(env)
     env.rr.request_id_list[UP] = NEXT_TURN
     assert env.rr._reuse_held_step_gate(UP, NEXT_TURN) is None
     assert env.task.status == env.Status.IN_PROGRESS

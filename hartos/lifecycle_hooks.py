@@ -640,7 +640,9 @@ def _record_the_persons_ask(user_prompt: str, action_id: int, flow, asked_in,
     (step_open_card, read off the step's own window), when it has one:
     person_waits_on ends the wait once that card is closed.  A step with no
     open card keeps none and waits as before; a card that cannot be read is
-    kept as none, so the hold is never lost for it."""
+    kept as none, so the hold is never lost for it.  Nor does an ask
+    recorded before the hold: REUSE's is (_reuse_record_ask_in_window), so
+    this write is a no-op there and no REUSE ask names a card."""
     if asked_in is None:
         try:
             from hartos.threadlocal import thread_local_data
@@ -1677,9 +1679,24 @@ def person_waits_on(user_prompt: str, action_id: int, flow) -> bool:
     record older than this) is read as before and still waits across a
     restart (G5).  A card state that cannot be read keeps the wait.
 
+    CREATE only.  No REUSE ask names a card: REUSE records its ask first
+    (reuse_recipe._reuse_record_ask_in_window, with no card), so the hold's
+    own record finds one open and writes nothing.  A REUSE step whose card
+    closed still waits and takes the next reply, as before (pinned in
+    tests/unit/test_a_closed_card_stops_taking_replies.py; whether REUSE
+    keeps the card is the owner's call).
+
+    Open with the owner (review of 662a9df10, M2): the record names the
+    step's newest open card even when the step sent a chat question after
+    it, so once that card closes the chat question's wait ends too and its
+    answer after a restart is not taken.  Before 662a9df10 it was taken.
+
     Known limit: the ask store is one process's memory, so this holds where
     one process serves a node's asks (every launcher that runs main()).  A
-    second worker process would read another worker's open card as gone."""
+    second worker process would read another worker's open card as gone:
+    deploy/cloud/Dockerfile.prod starts 4 workers, and two compose files
+    build it (deploy/cloud/docker-compose.yml and
+    deploy/distributed/docker-compose.distributed.yml)."""
     ledger = _ledger_registry.get(user_prompt)
     task = ledger.tasks.get(f"action_{action_id}") if ledger else None
     if task is None:
