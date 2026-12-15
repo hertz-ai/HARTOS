@@ -2395,11 +2395,16 @@ class SpeculativeDispatcher:
                     'temperature': 0.7,
                 }
                 _draft_start = time.time()
+                # resend=False: one send, a model still loading is not waited
+                # on here (#291E W1e).  This is a fast first guess; a person's
+                # casual turn falls through on '' to the casual call, which
+                # does the one wait.
                 resp = _pooled_post(
                     _draft_url,
                     json=_draft_body,
                     headers=_draft_headers,
                     timeout=15,
+                    resend=False,
                 )
                 try:
                     from core.llm_outbound_logger import log_outbound as _log_ob

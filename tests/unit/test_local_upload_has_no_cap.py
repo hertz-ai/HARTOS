@@ -173,9 +173,14 @@ class TestTheBookRoute:
 
     def test_a_local_book_over_max_pdf_bytes_is_taken(self, client, pdf, monkeypatch):
         from integrations.learning import book_pipeline as bp
+        from tests.unit.book_fixtures import wait_for_job
         monkeypatch.setattr(bp, 'MAX_PDF_BYTES', len(pdf) - 1)
         r = self._upload(client, pdf, LOCAL)
         assert r.status_code == 202, r.get_json()
+        # The parse runs on in a thread; end only once it has.  A parse still
+        # inside PDFium at interpreter exit crashed the release gate's run of
+        # this file (exit 139 after "10 passed", 7 of 16 runs).
+        assert wait_for_job(r.get_json()['job_id'])['status'] == 'completed'
 
     def test_a_remote_book_over_max_pdf_bytes_is_refused(self, client, pdf, monkeypatch):
         from unittest.mock import patch

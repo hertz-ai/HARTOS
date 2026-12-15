@@ -22,7 +22,10 @@ Endpoints (all mounted at /api/social/consent*, JWT auth required):
                                     active row (granted_at preserved)
   POST /api/social/consent/decline  decline — say no to a pending ask,
                                     for the ask's agent only
-                                    (ConsentService.revoke_consent)
+                                    (ConsentService.revoke_consent); on
+                                    a credential ask, the owner's words
+                                    instead of the value (reply /
+                                    dont_have) go to the asking agent
   POST /api/social/consent/reopen   take a no back: the combination is
                                     undecided again, nothing is granted
                                     (ConsentService.reopen)
@@ -64,13 +67,14 @@ Relationship to integrations/social/consent_service.py:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime
 from typing import Any, Optional
 
 from flask import Blueprint, g, jsonify, request
 
-from .auth import require_auth
+from .auth import answered_by_owners_phone, require_auth
 from .models import UserConsent
 from .consent_service import (
     ConsentService, agent_display_name, agent_state, device_fingerprint,
@@ -89,7 +93,19 @@ from .api_common import _ok, _err  # single-sourced envelope helpers (#97)
 
 
 def _json() -> dict[str, Any]:
-    return request.get_json(force=True, silent=True) or {}
+    body = request.get_json(force=True, silent=True)
+    # An object only: a JSON array or scalar is no body here (rv_285b N1: a refused
+    # caller's array body raised in _names_an_ask, a 500 instead of the 401).
+    return body if isinstance(body, dict) else {}
+
+
+def _names_an_ask() -> bool:
+    """True when this call answers one ask by its request_id (the body's, or
+    ?request_id= on the read): the only calls the owner's allowed phone may
+    make here (auth.answered_by_owners_phone, design step H4).  The
+    type-and-scope grant and the full list stay account-only."""
+    rid = _json().get('request_id') if request.method == 'POST' else request.args.get('request_id')
+    return bool(str(rid or '').strip())
 
 
 def _user_id() -> Optional[str]:
@@ -222,6 +238,18 @@ ASK_CLOSED = ("the ask had already been answered or declined when it "
               "arrived.")
 
 
+def _vault_name(scope) -> Optional[str]:
+    """The vault's one spelling of the credential a 'secret:<NAME>' scope
+    names (AIKeyVault.credential_name), or None for any other scope."""
+    from .consent_service import CREDENTIAL_SCOPE_PREFIX
+    scope = scope or ''
+    if not scope.startswith(CREDENTIAL_SCOPE_PREFIX):
+        return None
+    from hartos.ai_key_vault import get_ai_key_vault
+    return get_ai_key_vault().credential_name(
+        scope[len(CREDENTIAL_SCOPE_PREFIX):]) or None
+
+
 def _tell_the_agent(uid: str, request_id: str, reason: str) -> None:
     """Record why an answer to a credential ask was not taken, for the agent
     that filed it (owner 2026-11-22: "Real failure reasons should be
@@ -235,19 +263,14 @@ def _tell_the_agent(uid: str, request_id: str, reason: str) -> None:
     nothing of the value goes in.  Best-effort: it never changes what the
     route answers."""
     try:
-        from .consent_service import CREDENTIAL_SCOPE_PREFIX
         row = g.db.query(UserConsent).filter(
             UserConsent.id == request_id,
             UserConsent.user_id == uid,
             UserConsent.consent_type == 'credential',
         ).first()
-        scope = (row.scope or '') if row is not None else ''
-        if not scope.startswith(CREDENTIAL_SCOPE_PREFIX):
-            return
-        from hartos.ai_key_vault import get_ai_key_vault, note_refused_answer
-        name = get_ai_key_vault().credential_name(
-            scope[len(CREDENTIAL_SCOPE_PREFIX):])
+        name = _vault_name(row.scope) if row is not None else None
         if name:
+            from hartos.ai_key_vault import note_refused_answer
             note_refused_answer(name, reason)
     except Exception as e:
         logger.warning('consent: the reason an answer to ask %s was not taken '
@@ -552,6 +575,7 @@ def _start_channel_from_answer(uid: str, channel: str, values) -> Optional[tuple
 
 @consent_bp.route('/consent', methods=['POST'])
 @require_auth
+@answered_by_owners_phone(_names_an_ask)
 def grant_consent():
     """Grant a consent.  ALWAYS appends a new row — never updates an
     existing one — so the audit log of grant events is immutable.
@@ -633,6 +657,14 @@ def grant_consent():
     # admits no phone and would only look like "all phones allowed".
     if consent_type == 'device_access' and device_fingerprint(scope) is None:
         return _err('device_access is granted per phone: scope must be device:<key>')
+    # A phone never admits a phone (rv_5c80 C-1).  The owner's phone answers
+    # here by request_id (auth.answered_by_owners_phone, H4), and it shows
+    # only the push's words: they state the newcomer's own name as fact and
+    # carry no fingerprint, so a phone calling itself the owner's would get
+    # in with one tap.  Owner 14 Dec: from a phone only with the newcomer's
+    # pairing code, which does not exist yet.  Its no still stands (decline).
+    if consent_type == 'device_access' and getattr(g, 'token_scope', None) == 'device':
+        return _err("a new phone is allowed from this computer's own card", 403)
 
     # Delegate the WRITE to the canonical ConsentService so this UI surface gets
     # the SAME immutable-audit entry, `consent.granted` event, consent-type
@@ -697,8 +729,10 @@ def grant_consent():
         announce_credential_stored(stored)
 
     if stored:
-        from hartos.ai_key_vault import forget_refused_answer
+        from hartos.ai_key_vault import forget_refused_answer, take_owner_reply
         forget_refused_answer(stored)
+        # Words the owner sent on an earlier card are over too: the value is here.
+        take_owner_reply(stored)
     logger.info(
         'consent.grant user=%s type=%s scope=%s id=%s',
         uid, consent_type, scope, row.id,
@@ -827,8 +861,76 @@ def later_consent():
     return _ok({'later_until': until, 'id': ask.id})
 
 
+def _owner_words(body: dict) -> tuple:
+    """The owner's words on a credential card instead of the value:
+    ``reply`` as typed (trimmed), else the card's "I don't have it"
+    (``dont_have``: true).  Returns (words, None), (None, None) when the
+    answer carries neither, or (None, why) to refuse it."""
+    from hartos.ai_key_vault import DONT_HAVE_IT, OWNER_REPLY_MAX
+    reply = body.get('reply')
+    if reply is None:
+        return (DONT_HAVE_IT if body.get('dont_have') is True else None), None
+    if not isinstance(reply, str):
+        return None, "reply must be text: the owner's words as typed"
+    reply = reply.strip()
+    if not reply:
+        return None, 'reply is empty'
+    if len(reply) > OWNER_REPLY_MAX:
+        return None, f'reply exceeds {OWNER_REPLY_MAX} chars'
+    return reply, None
+
+
+def _in_background(fn) -> None:
+    """Run ``fn`` on a thread of its own: a chat turn takes as long as the
+    agent takes, and the answer to the card does not wait for it."""
+    threading.Thread(target=fn, daemon=True, name='consent_owner_reply').start()
+
+
+def _say_to_the_agent(uid: str, ask_id: str, agent_id, words: str) -> None:
+    """The owner's words on credential ask ``ask_id`` as the owner's own chat turn
+    to the agent that asked (integrations.agentic_router.agent_turn_reply,
+    the one turn a person's words to an agent take; /chat keeps both sides
+    in the owner's chat on every device).  The agent named on the ask when it is
+    complete on this node, else this node's own assistant (prompt_id None),
+    the rule an @mention of an agent not complete here follows
+    (_call_turn_reply): a channel's own ask names no agent.  Never raises
+    and never logs the words."""
+    try:
+        from integrations.agentic_router import agent_turn_reply
+        from integrations.google_a2a.dynamic_agent_registry import (
+            is_complete_here)
+        prompt_id = None
+        if agent_id is not None:
+            try:
+                prompt_id = agent_id if is_complete_here(agent_id) else None
+            except Exception as e:
+                logger.warning('consent: whether agent %s is complete here '
+                               'could not be read (%s); its owner\'s reply '
+                               'goes to this node\'s assistant',
+                               agent_id, type(e).__name__)
+        agent_turn_reply(uid, prompt_id, words, {},
+                         f"consent: the owner's reply on credential ask {ask_id}")
+    except Exception as e:
+        logger.warning('consent: the owner\'s reply on credential ask %s did '
+                       'not reach its agent (%s)', ask_id, type(e).__name__)
+
+
+def _owner_replied(uid: str, ask: UserConsent, words: str) -> None:
+    """The owner answered credential ask ``ask`` with ``words`` instead of
+    the value: the agent's next credential call hears them once
+    (ai_key_vault.note_owner_reply), and they go to it now as the owner's chat turn
+    (_say_to_the_agent, off the request's thread)."""
+    name = _vault_name(ask.scope)
+    if name:
+        from hartos.ai_key_vault import note_owner_reply
+        note_owner_reply(name, words)
+    ask_id, agent_id = ask.id, ask.agent_id
+    _in_background(lambda: _say_to_the_agent(uid, ask_id, agent_id, words))
+
+
 @consent_bp.route('/consent/decline', methods=['POST'])
 @require_auth
+@answered_by_owners_phone(_names_an_ask)
 def decline_consent():
     """Say no to a pending ask: the "Don't allow" answer on a consent card.
 
@@ -852,9 +954,17 @@ def decline_consent():
           checked when given (_answered_ask).
        Either may carry never_ask_again: true.  A client that does not send
        it gets the plain no, as before.
-    Returns: {declined: true, id}
+       A credential ask named by request_id may instead be answered with
+       the owner's words: ``reply`` (the owner's text, up to OWNER_REPLY_MAX) or
+       ``dont_have``: true (the card's "I don't have it").  That no is for
+       this request only (ConsentService.decline this_request_only), the
+       agent's next credential call hears the words once instead of a new
+       card, and they go to the asking agent as the owner's chat turn
+       (_owner_replied).  The words are never logged.
+    Returns: {declined: true, id}, with replied: true when words were sent
     Errors:
-      400 — missing or unknown consent_type
+      400 — missing or unknown consent_type; a reply that is not text, is
+            empty or too long, or answers no credential ask by request_id
       404 — no ask for this combination (neutral message)
     """
     uid = _user_id()
@@ -862,12 +972,19 @@ def decline_consent():
         return _err('unauthenticated', 401)
 
     body = _json()
+    words, refused = _owner_words(body)
+    if refused:
+        return _err(refused)
     request_id = str(body.get('request_id') or '').strip()
+    if words is not None and not request_id:
+        return _err('a reply answers an ask: request_id required')
     if request_id:
         ask = _answered_ask(uid, request_id, body)
         if ask is None:
             return _err('no such ask', 404)
         consent_type, scope, agent_id = ask.consent_type, ask.scope, ask.agent_id
+        if words is not None and consent_type != 'credential':
+            return _err('a reply answers a credential ask only')
     else:
         consent_type = str(body.get('consent_type', '')).strip()
         scope = str(body.get('scope', '*')).strip() or '*'
@@ -891,17 +1008,22 @@ def decline_consent():
         # that ask alone (rv_2c18).
         row = ConsentService.decline(g.db, uid, consent_type, scope, agent_id,
                                      ask=ask if request_id else None,
-                                     never_ask_again=bool(body.get('never_ask_again')))
+                                     never_ask_again=bool(body.get('never_ask_again')),
+                                     this_request_only=words is not None)
     except ValueError as e:
         return _err(str(e))  # unknown consent_type -> 400
     if row is None:
         return _err('no such ask', 404)
+    if words is not None:
+        _owner_replied(uid, ask, words)
 
     logger.info(
-        'consent.decline user=%s type=%s scope=%s agent=%s id=%s',
+        'consent.decline user=%s type=%s scope=%s agent=%s id=%s%s',
         uid, consent_type, scope, agent_id, row.id,
+        ' (with the owner\'s words, %d chars)' % len(words) if words else '',
     )
-    return _ok({'declined': True, 'id': row.id})
+    return _ok({'declined': True, 'id': row.id,
+                **({'replied': True} if words is not None else {})})
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -950,6 +1072,7 @@ def reopen_consent():
 
 @consent_bp.route('/consent', methods=['GET'])
 @require_auth
+@answered_by_owners_phone(_names_an_ask)
 def list_consents():
     """List the caller's consent rows (newest-first by granted_at).
 

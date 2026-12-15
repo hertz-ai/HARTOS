@@ -58,6 +58,16 @@ MAX_FRAME_BYTES = 8 * 1024 * 1024
 #: topic cannot grow it without bound.  A HELLO past this is dropped.
 MAX_CONVERSATIONS = 64
 
+#: The relay session's WebSocket keepalive (autobahn's own auto-ping), in
+#: seconds: the values the app's WAMP connection uses (Android
+#: AutobahnConnectionManager, TransportOptions 20 / 80).  An idle relay sends
+#: nothing, so a session the router no longer holds went unnoticed: measured
+#: 13 Dec (#282), the desktop's relay socket stayed ESTABLISHED from 13:49
+#: while the router held no session for it, and every phone HELLO went
+#: unanswered.  An unanswered ping ends the session and _run joins again.
+RELAY_PING_INTERVAL_S = 20
+RELAY_PING_TIMEOUT_S = 80
+
 #: Frames queued for one link before the oldest are refused.
 _INBOX_FRAMES = 1024
 
@@ -198,8 +208,11 @@ class WampRelayTransport:
         def _session_on(url: str) -> tuple:
             """One session on one router URL, until it ends: (joined, lived),
             lived when it lasted a while."""
-            component = Component(transports=[{'url': url, 'max_retries': 0}],
-                                  realm=transport.realm)
+            component = Component(transports=[{
+                'url': url, 'max_retries': 0,
+                'options': {'auto_ping_interval': RELAY_PING_INTERVAL_S,
+                            'auto_ping_timeout': RELAY_PING_TIMEOUT_S}}],
+                realm=transport.realm)
             joined = []
 
             @component.on_join
@@ -283,6 +296,13 @@ class WampRelayTransport:
                 logger.debug("relay leave skipped: %s", e)
 
 
+def _new_dropped(conversation: str, why: str) -> None:
+    """A frame that would have opened a conversation and did not: one INFO line per such frame
+    (#282).  Callers pass only bounded text (rv_282a F1)."""
+    logger.info("PeerLink relay: a frame for new conversation %r dropped: %s",
+                conversation[:8], why)
+
+
 class RelayHub:
     """One endpoint on the relay: its inbox, its conversations, and the door
     an inbound HELLO walks through."""
@@ -363,10 +383,14 @@ class RelayHub:
             return
         payload = envelope.get('b')
         if not isinstance(payload, str) or len(payload) > (MAX_FRAME_BYTES * 4) // 3 + 4:
+            if sock is None:
+                _new_dropped(conversation, 'its body is missing or over the frame limit')
             return
         try:
             raw = base64.b64decode(payload, validate=True)
         except (binascii.Error, ValueError):
+            if sock is None:
+                _new_dropped(conversation, 'its body is not base64')
             return
         if sock is not None:
             sock._deliver(raw)
@@ -380,13 +404,25 @@ class RelayHub:
         if (not isinstance(reply_topic, str)
                 or not reply_topic.startswith(RELAY_TOPIC_PREFIX + '.')
                 or reply_topic == self.inbox_topic):
+            _new_dropped(conversation, f'its reply inbox {str(reply_topic)[:96]!r} is not another '
+                                       f'relay inbox')
             return
         try:
             hello = json.loads(raw.decode('utf-8'))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            _new_dropped(conversation, 'its first frame is not JSON')
             return
         if not isinstance(hello, dict) or hello.get('type') != 'hello':
+            _new_dropped(conversation, 'its first frame is not a HELLO')
             return
+        # #282 (owner 13 Dec: "no desktop based chat over internet ever tested?"): a phone off
+        # the home Wi-Fi logged "No hello_ack in 20000ms" (10 Dec) while this side logged
+        # nothing, so a HELLO that arrived and one the router lost looked the same.
+        # Untrusted text from the frame is cut and quoted, so it can neither forge a log line
+        # nor grow one without end (rv_282a F1).
+        logger.info("PeerLink relay HELLO on %s, conversation %r, from %r (node %r)",
+                    self.inbox_topic, conversation[:8], reply_topic[:96],
+                    str(hello.get('node_id') or '?')[:16])
         with self._lock:
             if len(self._sockets) >= MAX_CONVERSATIONS:
                 logger.warning("PeerLink relay: %d conversations open, HELLO dropped",

@@ -95,6 +95,12 @@ TEXT_OVERHANG_EM = 0.1
 #: (no font here draws it, so pass 2 leaves it out, or its file is not one
 #: fonts.advance_em reads): a guess, kept so callers can still size the text.
 TEXT_EM_NO_FONT = 1.0
+#: The filter pass 2 draws hook text with.  Declared to media_bin at import,
+#: so the locator passes over an ffmpeg without it (the Linux imageio-ffmpeg
+#: wheel 7.0.2 has none; every reel with hook text exited 8 there) for one
+#: that has it (the distribution's ffmpeg on PATH).
+TEXT_FILTER = 'drawtext'
+media_bin.prefer_ffmpeg({TEXT_FILTER})
 
 NOTE_TEXT_NO_FONT = 'text_skipped_no_font'
 NOTE_EMOJI_DROPPED = 'emoji_dropped'
@@ -203,7 +209,7 @@ def _drawtext(ov: Mapping, textfile: str, fontfile: str, canvas: Mapping) -> str
         round(zone['x_min'] + pad), round(zone['x_max'] - pad), round(cx))
     y = 'max(%d\\,min(%d-text_h\\,%d-text_h/2))' % (
         round(zone['y_min'] + pad), round(zone['y_max'] - pad), round(cy))
-    parts = ['drawtext=textfile=' + escape_filter_path(textfile),
+    parts = [TEXT_FILTER + '=textfile=' + escape_filter_path(textfile),
              'fontfile=' + escape_filter_path(fontfile),
              'expansion=none', 'fontsize=%d' % size, 'fontcolor=' + _color(ov['color']),
              'line_spacing=%d' % round(TEXT_LINE_SPACING * size), 'text_align=center',
@@ -512,6 +518,7 @@ def render_reel(edl: Mapping, out_path: str, *, workdir: str, encoder: str = 'au
 __all__ = ['FPS', 'ENCODERS', 'RENDER_TIMEOUT_S', 'SEGMENT_TIMEOUT_BASE_S',
            'SEGMENT_TIMEOUT_PER_S', 'PASS1_ENCODE', 'X264_FINAL', 'NVENC_FINAL', 'RATE_CAP',
            'BT709', 'TEXT_MAX_LINES', 'TEXT_LINE_EM', 'TEXT_OVERHANG_EM', 'TEXT_EM_NO_FONT',
+           'TEXT_FILTER',
            'NOTE_TEXT_NO_FONT', 'NOTE_EMOJI_DROPPED',
            'NOTE_NVENC_FAILED', 'NOTE_HDR_UNTONED', 'escape_filter_path', 'segment_frames',
            'geometry_filter', 'plan_segment_args', 'plan_final_args', 'text_width', 'wrap_text',

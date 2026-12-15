@@ -61,7 +61,6 @@ import redis
 # the rest of HARTOS uses for heavy/optional deps (e.g. torch, llama).
 # `GoogleSearchAPIWrapper` + `ZepMemory` are likewise lazy below.
 import pytz
-import aiohttp
 import asyncio
 import os
 import threading
@@ -170,28 +169,6 @@ from core.circuit_breaker import KeyedCircuitBreaker
 _REDIS_FRAME_BREAKER = KeyedCircuitBreaker(threshold=1, cooldown=300,
                                            name='redis_frame')
 
-async def fetch(session, url):
-    try:
-        async with session.get(url) as response:
-            start_time = time.time()
-            html = await response.text()
-            soup = BeautifulSoup(html, 'html.parser')
-            end_time = time.time()
-            elapsed_time = end_time - start_time
-            print(f"time taken to crawl {url} is {elapsed_time}")
-            return soup.get_text()
-    except Exception as e:
-        print(f"An error occurred while fetching {url}: {e}")
-        return ""
-
-
-async def async_main(urls):
-    timeout = aiohttp.ClientTimeout(total=30, connect=5)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        tasks = [fetch(session, url) for url in urls]
-        return await asyncio.gather(*tasks)
-
-
 
 # Native web crawler (in-process, no HTTP API needed)
 
@@ -266,33 +243,6 @@ def crawl4ai_batch_fetch(urls: List[str], max_concurrent: int = 2) -> List[str]:
     except Exception as e:
         current_app.logger.error(f"Batch crawl error: {e}")
         return [""] * len(urls)
-
-
-def fallback_fetch(url: str) -> str:
-    """
-    Fallback fetch using requests + BeautifulSoup (your original method)
-    """
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-        response = pooled_get(url, headers=headers, timeout=10)
-        soup = BeautifulSoup(response.text, 'html.parser')
-
-        # Remove unwanted elements
-        for element in soup(["script", "style", "nav", "header", "footer"]):
-            element.decompose()
-
-        text = soup.get_text()
-        # Clean text
-        lines = (line.strip() for line in text.splitlines())
-        chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
-        cleaned_text = ' '.join(chunk for chunk in chunks if chunk)
-
-        return cleaned_text
-    except Exception as e:
-        current_app.logger.error(f"Fallback fetch failed for {url}: {e}")
-        return ""
 
 
 def check_crawl4ai_service() -> bool:
@@ -779,11 +729,12 @@ def _keyless_top5(query: str):
 
     if _looks_like_url(query):       # model gave a link → crawl it, skip search
         url = query.split()[0]
-        try:
-            parts = crawl4ai_batch_fetch([url], max_concurrent=1)
-            text = (parts[0] if parts else '') or fallback_fetch(url)
-        except Exception:
-            text = fallback_fetch(url)
+        # The crawler's answer stands: a page it refused is not read again
+        # by a weaker reader (that read joined words and took a 404 page's
+        # words for the page, measured 14 Dec 2026), and its own failure
+        # already comes back as "" from crawl4ai_batch_fetch.
+        parts = crawl4ai_batch_fetch([url], max_concurrent=1)
+        text = parts[0] if parts else ''
         text = re.sub(r'\s+', ' ', (text or '').strip())
         return [{'text': _fit_for_agent(text, 4000, " [Content truncated]"),
                  'source': [url],
@@ -802,22 +753,18 @@ def _keyless_top5(query: str):
                  'enhanced': True, 'word_count': len(snip.split()),
                  'sources_processed': len(links)}]
 
-    # DEEP — snippets thin → crawl the top links for fuller content.
-    try:
-        contents = crawl4ai_batch_fetch(links[:2], max_concurrent=2)
-        body = ' '.join(re.sub(r'\s+', ' ', c.strip())
-                        for c in contents if c and len(c.strip()) > 100)
-        if body:
-            return [{'text': _fit_for_agent(body, 4000, " [Content truncated]"),
-                     'source': links[:2],
-                     'method': 'serp_crawl', 'enhanced': True,
-                     'word_count': len(body.split()),
-                     'sources_processed': min(2, len(links))}]
-    except Exception as e:
-        try:
-            current_app.logger.warning(f"crawl-after-search failed: {e}")
-        except Exception:
-            pass
+    # DEEP — snippets thin → crawl the top links for fuller content.  A
+    # failed crawl comes back as "" from crawl4ai_batch_fetch (it logs why),
+    # so the search's own snippets and links below are the answer then.
+    contents = crawl4ai_batch_fetch(links[:2], max_concurrent=2)
+    body = ' '.join(re.sub(r'\s+', ' ', c.strip())
+                    for c in contents if c and len(c.strip()) > 100)
+    if body:
+        return [{'text': _fit_for_agent(body, 4000, " [Content truncated]"),
+                 'source': links[:2],
+                 'method': 'serp_crawl', 'enhanced': True,
+                 'word_count': len(body.split()),
+                 'sources_processed': min(2, len(links))}]
 
     return [{'text': snip or ' '.join(links), 'source': links,
              'method': 'serp_links_only', 'sources_processed': len(links)}]
@@ -1074,66 +1021,17 @@ def top5_results(query):
         # answer, never this fallback's crawl of no links (D2).
         raise
     except Exception as e:
-        current_app.logger.warning(f"Crawl4AI API method failed: {e}, trying fallback")
+        # The crawler's answer stands (integrations.web_crawler.crawl_url):
+        # the pages it could not read are not read again by a weaker reader,
+        # which joined words, removed every punctuation mark and took a 404
+        # page's words for the page (measured 14 Dec 2026).  The search's own
+        # titles, links and snippets below are the answer instead.
+        current_app.logger.warning(
+            f"top5_results: no page text from the crawl ({e}); "
+            f"returning the search's own results")
 
-        # Fallback to requests + BeautifulSoup
-        try:
-            processed_texts = []
-
-            for i, url in enumerate(top_2_search_res_link):
-                current_app.logger.info(f"Fallback processing URL {i + 1}: {url}")
-
-                content = fallback_fetch(url)
-
-                if content and len(content.strip()) > 100:
-                    cleaned_text = re.sub(r'\s+', ' ', content.strip())
-
-                    if len(cleaned_text) > 3000:
-                        cleaned_text = cleaned_text[:3000] + "..."
-
-                    processed_texts.append(cleaned_text)
-                    current_app.logger.info(f"Fallback extracted {len(cleaned_text)} chars from {url}")
-
-                # Small delay between requests
-                time.sleep(0.5)
-
-            if processed_texts:
-                combined_text = " ".join(processed_texts)
-
-                result = {
-                    'text': combined_text,
-                    'source': top_2_search_res_link,
-                    'enhanced': True,
-                    'method': 'fallback_requests',
-                    'word_count': len(combined_text.split()),
-                    'sources_processed': len(processed_texts)
-                }
-
-                final_res.append(result)
-                current_app.logger.info(
-                    f"Fallback success: {len(combined_text)} chars from {len(processed_texts)} sources")
-            else:
-                raise Exception("Fallback method also failed")
-
-        except Exception as fallback_error:
-            current_app.logger.error(f"All methods failed: {fallback_error}")
-
-            # Final fallback to your original async method if it exists
-            try:
-                text = asyncio.run(async_main(top_2_search_res_link))
-                cleaned_text = re.sub(r'[^\w\s]', '', text[0] + " " + text[1])
-                cleaned_text = re.sub(r'\n+', '\n', cleaned_text).strip()
-
-                if cleaned_text:
-                    final_res.append({'text': cleaned_text, 'source': top_2_search_res_link})
-                    current_app.logger.info("Original async method fallback successful")
-
-            except Exception as async_error:
-                current_app.logger.error(f"Original async method also failed: {async_error}")
-
-    # Your original final fallback
+    # The search's own results when no page gave text
     if len(final_res) == 0:
-        current_app.logger.info("All methods failed, using Google API results")
         try:
             return search.results(query, 4)
         except Exception as e:
@@ -3951,7 +3849,10 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
         return ''  # downstream code handles empty url gracefully
 
     current_app.logger.info('INSIDE txt2img')
-    url = f"http://aws_rasa.hertzai.com:5459/txt2img?prompt={text}"
+    # The prompt is a query value and is sent as one: put raw in the URL it
+    # was cut at '&' and '#', and '+' arrived as a space (measured 2026-12-12).
+    from core.constants import CENTRAL_HOST_LEGACY_ALIAS
+    url = f"http://{CENTRAL_HOST_LEGACY_ALIAS}:5459/txt2img"
     payload = ""
     headers = {}
 
@@ -3963,7 +3864,7 @@ def txt2img(text: Annotated[str, "Text to create image"]) -> str:
         # receiver acts on goes.
         from core import http_pool
         response = http_pool.pooled_post_once(
-            url, headers=headers, data=payload,
+            url, params={'prompt': text}, headers=headers, data=payload,
             timeout=_TXT2IMG_REQUEST_TIMEOUT,
         )
         # An error status is a failed call whatever its body holds: the pool
