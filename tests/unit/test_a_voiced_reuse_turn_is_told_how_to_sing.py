@@ -14,8 +14,10 @@ The fast path already tells a spoken turn how to sing in the turn itself
 (hart_intelligence_entry.py, ``_sing_line``, by thread_local_data.
 get_turn_voice()).  Now the reuse turn's opening message does the same, by the
 same rule and the same constant: a spoken turn gets
-tts_text_normalizer.SING_TAG_INSTRUCTION after the person's words, before the
-steps; a text turn's message is byte-for-byte as before.
+tts_text_normalizer.SING_TAG_INSTRUCTION in its own message; a text turn's
+message is byte-for-byte as before.  The line sat before the steps until 12-13;
+it follows them now (design_r2 D3), so the head the wire trim never cuts holds
+the person's words only.  Live proof of a sung turn on that layout is owed.
 """
 import os
 import sys
@@ -85,17 +87,15 @@ class TestASpokenReuseTurnIsToldHowToSing(unittest.TestCase):
     def _plain(self):
         return reuse_recipe._build_reuse_action_message(_UP, 1, user_words=_WORDS)
 
-    def _head(self, seed):
+    def _after_steps(self, seed):
         from core.constants import ACTION_STEPS_SEPARATOR
-        return seed.split(ACTION_STEPS_SEPARATOR)[0]
+        return seed.split(ACTION_STEPS_SEPARATOR)[1]
 
-    def test_a_spoken_turn_carries_the_sing_instruction_before_the_steps(self):
+    def test_a_spoken_turn_carries_the_sing_instruction_after_the_steps(self):
         seed = self._seed(_SPOKEN)
-        head = self._head(seed)
         line = tts_text_normalizer.SING_TAG_INSTRUCTION
-        self.assertIn(line, head, 'the cap keeps a message head, so it sits before the steps')
-        self.assertLess(head.index(_WORDS), head.index(line),
-                        "it follows the person's words, as the camera window does")
+        self.assertIn(line, self._after_steps(seed))
+        self.assertLess(seed.index(_WORDS), seed.index(line))
         self.assertEqual(seed.count(line), 1)
 
     def test_the_line_says_it_is_the_apps_not_their_words(self):
@@ -116,7 +116,7 @@ class TestASpokenReuseTurnIsToldHowToSing(unittest.TestCase):
         new = 'SING-RULE-SENTINEL: put sung words between <sing> and </sing>.'
         with mock.patch.object(tts_text_normalizer, 'SING_TAG_INSTRUCTION', new):
             seed = self._seed(_SPOKEN)
-        self.assertIn(new, self._head(seed))
+        self.assertIn(new, self._after_steps(seed))
 
     def test_a_sing_line_that_cannot_be_read_is_logged_and_the_seed_is_as_before(self):
         """hartos-c9 on 4f9f79bff: the except swallowed the failure silently,
@@ -138,10 +138,10 @@ class TestASpokenReuseTurnIsToldHowToSing(unittest.TestCase):
         window = ('<Last_5_Minutes_Visual_Context_Start>, A child waves on '
                   '2026-12-05T12:18:20, <Last_5_Minutes_Visual_Context_End>')
         seed = self._seed(_SPOKEN, details=('details', window))
-        head = self._head(seed)
-        self.assertIn(window, head)
-        self.assertIn(tts_text_normalizer.SING_TAG_INSTRUCTION, head)
-        self.assertLess(head.index(_WORDS), head.index(window))
+        after = self._after_steps(seed)
+        self.assertIn(window, after)
+        self.assertIn(tts_text_normalizer.SING_TAG_INSTRUCTION, after)
+        self.assertLess(seed.index(_WORDS), seed.index(window))
 
 
 if __name__ == '__main__':

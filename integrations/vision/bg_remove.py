@@ -162,8 +162,15 @@ def remove_background(src) -> Optional[Path]:
         alpha = person_alpha(np.asarray(photo))
         cut = Image.composite(photo.convert('RGBA'), Image.new('RGBA', photo.size, 0),
                               Image.fromarray(alpha, mode='L'))
-        dst = src.with_name(f'{src.stem}_nobg.png')
-        cut.save(dst)
+        dst = src.with_name(f'{src.stem}{CUTOUT_SUFFIX}')
+        # Written whole or not at all (rv_279 N1): current_cutout replaces a portrait already in
+        # use, and a torn file would read as a transparent cut-out and cost the agent its face.
+        import io
+
+        from core.file_cache import atomic_bytes_write
+        buf = io.BytesIO()
+        cut.save(buf, format='PNG')
+        atomic_bytes_write(str(dst), buf.getvalue())
     except Exception:
         logger.warning('bg_remove: the background of %s could not be removed; kept as sent',
                        src.name, exc_info=True)
@@ -175,6 +182,48 @@ def remove_background(src) -> Optional[Path]:
         logger.debug('bg_remove: the use was not stamped', exc_info=True)
     logger.info('bg_remove: %s cut out, its background transparent, as %s', src.name, dst.name)
     return dst
+
+
+#: What remove_background names a cut-out: <stem of the photo as sent> + this.
+CUTOUT_SUFFIX = '_nobg.png'
+#: The photos an upload keeps beside its cut-out (Nunba upload_routes _save_file).
+_PHOTO_SUFFIXES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+_redo_lock = threading.Lock()
+
+
+def current_cutout(path) -> Path:
+    """The cut-out at ``path`` as remove_background makes it now.  Until 7 Dec (81f03b48f) the
+    remover laid the person on plain white, in a PNG with no alpha; the face engine animated
+    that white, so those agents' idle clips and video replies came out on white (owner 13 Dec:
+    "white idle and background videos when bg removal is on").  Such a cut-out is made again,
+    once, from the photo as sent that the upload kept beside it (<stem>.<ext>), by
+    remove_background: the same transparent background as every cut-out since, under the same
+    name, so the agent's image_url is unchanged and its idle clip (keyed by the portrait's
+    mtime, avatarforcing_idle) is made again.  Any other file, a cut-out that has its alpha,
+    one whose photo is gone, or one that cannot be cut now, is answered as it is."""
+    path = Path(path)
+    if not path.name.endswith(CUTOUT_SUFFIX):
+        return path
+    with _redo_lock:            # two video turns of one agent cut it once
+        try:
+            from PIL import Image
+            with Image.open(path) as img:
+                if 'A' in img.getbands() or 'transparency' in img.info:
+                    return path
+        except Exception:
+            logger.debug('bg_remove: %s could not be read; used as it is', path.name, exc_info=True)
+            return path
+        stem = path.name[:-len(CUTOUT_SUFFIX)]
+        photo = next((p for p in (path.with_name(stem + s) for s in _PHOTO_SUFFIXES)
+                      if p.is_file()), None)
+        if photo is None:
+            logger.info('bg_remove: %s was cut onto white before 7 Dec and its photo is gone; '
+                        'used as it is', path.name)
+            return path
+        logger.info('bg_remove: %s was cut onto white before 7 Dec; cutting %s again',
+                    path.name, photo.name)
+        cut = remove_background(photo)
+        return Path(cut) if cut else path
 
 
 try:

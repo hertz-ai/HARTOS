@@ -141,7 +141,11 @@ class NoHintReachesTheDecoder(unittest.TestCase):
         self.assertEqual(socket.finals(), ['hello there'])
 
     def test_an_interim_is_never_hinted(self):
-        _s, requests = _mic(self, _one_voice(), rows=[('assistant', DOG, None)])
+        # Interims run only while the labels do not act (they decide the
+        # pause otherwise and the speech is decoded once), so these labels
+        # give no answer.
+        _s, requests = _mic(self, _one_voice(), rows=[('assistant', DOG, None)],
+                            labels=_labeller(answer=lambda x, spans: None))
         interims = [r for r in requests if r.get('closed') is False]
         self.assertTrue(interims)
         self.assertEqual({r.get('hint') for r in interims}, {None})
@@ -309,7 +313,9 @@ class APersonasVoiceWithLessonWordsIsDecodedUnhinted(unittest.TestCase):
         self.assertIn(' hint=no ', lines[0])
 
     def test_an_interim_is_never_hinted(self):
-        _s, requests, _e, _l = _lesson_mic(self, _one_voice())
+        # As above: interims run only while the labels do not act.
+        _s, requests, _e, _l = _lesson_mic(
+            self, _one_voice(), labels=lambda pcm: None)
         interims = [r for r in requests if r.get('closed') is False]
         self.assertTrue(interims)
         self.assertEqual({r.get('hint') for r in interims}, {None})

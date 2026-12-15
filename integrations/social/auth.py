@@ -802,6 +802,46 @@ def _phone_refusal(what: str):
     return None
 
 
+def answered_by_owners_phone(names_the_ask):
+    """Mark a @require_auth view that the owner's allowed phone may answer
+    (credential ask routing design rev 2, step H4).
+
+    require_auth then takes, for a bearer that is no account token, the
+    owner's allowed phone (allowed_device_owner, the person-ask door's rule)
+    as the owner, and only when ``names_the_ask()`` says this call names
+    the ask it answers.  The phone's identity never enters
+    _get_user_from_token: every door that reads that function (payments,
+    mandates, an ask's approver) stays account-only.  Measured 13 Dec
+    18:03:45 (#285): the owner's consent OK from the S23 off Wi-Fi came over
+    the device link and was refused unknown_token."""
+    def mark(view):
+        view.owners_phone_answers = names_the_ask
+        return view
+    return mark
+
+
+def _owners_phone_on_its_ask(view, token, db):
+    """(the owner's users row, db) when ``view`` is marked
+    answered_by_owners_phone, the call names its ask and ``token`` is the
+    owner's allowed phone; else (None, db)."""
+    names_the_ask = getattr(view, 'owners_phone_answers', None)
+    if names_the_ask is None or not names_the_ask():
+        return None, db
+    owner = allowed_device_owner(token)
+    if owner is None:
+        return None, db
+    from .models import get_db, User
+    db = db or get_db()
+    row = db.query(User).filter(User.id == owner).first()
+    if user_refusal(row) is not None:
+        logger.warning("the owner's phone answered an ask, but owner %r may not act "
+                       "here (%s)", owner, user_refusal(row))
+        return None, db
+    g.token_scope = 'device'
+    g.token_node_id = ''
+    g.token_tenant_id = None
+    return row, db
+
 def generate_token_pair(user_id: str, username: str, role: str = 'flat') -> dict:
     """Generate access + refresh token pair."""
     mgr = _get_jwt_manager()
@@ -1268,6 +1308,9 @@ def require_auth(f):
             if refusal is not None:
                 db.close()
                 return refusal
+        if user is None and token:
+            # Only a view marked answered_by_owners_phone (H4, #285).
+            user, db = _owners_phone_on_its_ask(f, token, db)
         if user is None:
             if db:
                 db.close()

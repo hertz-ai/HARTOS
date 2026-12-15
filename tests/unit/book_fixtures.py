@@ -11,6 +11,7 @@ NullPool like production) and NO vision model or title LLM -- a CPU-only box --
 with a recorder in place of the client publisher. A test module loads the
 fixtures with `pytest_plugins = ['tests.unit.book_fixtures']`.
 """
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -159,6 +160,20 @@ def book_uploads(tmp_path, monkeypatch):
     root = tmp_path / 'uploads'
     monkeypatch.setattr('core.platform_paths.get_uploads_dir', lambda: str(root))
     return root
+
+
+def wait_for_job(job_id, seconds=60):
+    """The parse job once it is completed or failed, or as it stands after
+    ``seconds``.  A test that starts a parse waits here before it ends: a
+    parse thread still inside PDFium when the interpreter exits can crash it
+    (exit 139 in the release gate, test_local_upload_has_no_cap)."""
+    from integrations.learning import book_pipeline as bp
+    deadline = time.time() + seconds
+    job = bp.get_job(job_id)
+    while job['status'] not in ('completed', 'failed') and time.time() < deadline:
+        time.sleep(0.1)
+        job = bp.get_job(job_id)
+    return job
 
 
 class _Node:

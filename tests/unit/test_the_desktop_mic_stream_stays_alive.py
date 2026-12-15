@@ -22,7 +22,8 @@ words stopping, and the gate's own tests went with it):
     said before the end are kept, and a push-to-talk release decodes as
     before;
   * the reader never waits on a transcription, finals still leave in the
-    order spoken, and a final never lands before the interim still decoding;
+    order spoken (that a final never lands before the interim still decoding
+    is shown in test_whisper_decodes_a_final_before_live_words);
   * the stream's end is logged at INFO with its close code;
   * a final heard on a signed-in desktop mic is told apart for the voice
     window from the in-memory audio (a call's speakers are left to the
@@ -142,14 +143,21 @@ class _PacedSocket(_Socket):
     """A socket whose frames arrive spaced out, as a microphone's do: an
     interim decode started on one frame has answered before the next few
     arrive.  (The plain socket hands over minutes of audio in one loop pass,
-    so no decode ever answers while the stream is open.)"""
+    so no decode ever answers while the stream is open.)  ``after[i]`` runs
+    once the handler has taken message ``i`` in."""
+
+    def __init__(self, messages, after=None, **socket):
+        super().__init__(messages, **socket)
+        self.after = after or {}
 
     def __aiter__(self):
         async def _gen():
-            for m in self._messages:
+            for i, m in enumerate(self._messages):
                 await asyncio.sleep(0.02)
                 self.consumed += 1
                 yield m
+                if i in self.after:
+                    self.after[i]()
         return _gen()
 
 
@@ -404,20 +412,10 @@ class AMicThatStaysOpen(unittest.TestCase):
                              transcribe=_transcribe)
         self.assertEqual(socket.finals(), ['first', 'second'])
 
-    def test_a_final_never_lands_before_the_interim_still_decoding(self):
-        # rv_4594: a slow interim sent after its final put stale words back
-        # on the page under the finished sentence.
-        def _transcribe(buf, keep_buffer=False, language=None, kind='final', languages=None):
-            if keep_buffer:
-                time.sleep(0.4)
-                return ('hel', 'en')
-            return (SAID, 'en')
-
-        socket = self._speak(*_frames(2.0, VOICE), FINAL, transcribe=_transcribe)
-        # The page's flush ends with {flushed: true} after its final (S-flush).
-        kinds = [m.get('is_final') for m in socket.sent if 'text' in m]
-        self.assertIn(False, kinds, 'no interim ran')
-        self.assertEqual(kinds[-1], True, socket.sent)
+    # test_a_final_never_lands_before_the_interim_still_decoding (rv_4594) lives in
+    # test_whisper_decodes_a_final_before_live_words since 2026-12-14: the order is
+    # kept by Whisper answering one request at a time, which a stand-in decode
+    # with no line (as here) cannot show.
 
     def test_the_end_of_a_stream_is_logged_with_its_close_code(self):
         socket = _Socket(_frames(2.0, VOICE), close_code=1011,
