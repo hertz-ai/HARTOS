@@ -895,6 +895,26 @@ PAUSED_FOR_USER_REPLY_PREFIX: str = "Paused for the user:"
 #: core.agent_tools.is_held_for_another_turn recognises it by this prefix;
 #: held_for_another_turn_reply writes it.
 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX: str = "Held for another turn:"
+
+
+class _TurnKept(str):
+    """The type of TURN_KEPT: a string with no words, so a caller that only
+    says or sends what it was given says and sends nothing."""
+    __slots__ = ()
+
+    def __repr__(self):
+        return 'TURN_KEPT'
+
+
+#: The reply with no words that is not a failure, told apart by identity
+#: (``reply is TURN_KEPT``).  Two writers: a reader of /chat hands it back for
+#: a message /chat kept (integrations.channels.chat_contract.chat_turn_kept;
+#: agentic_router.agent_turn_reply, where words or None mean a reply or no
+#: reply), and a turn whose own model chose to say nothing returns it to
+#: /chat (core.agent_tools.silent_turn_reply).  Here, beside the other
+#: reply-kind markers, so core reads it without importing integrations;
+#: chat_contract hands on this same object.
+TURN_KEPT = _TurnKept()
 #: Why a turn was held, in plain words: held_for_another_turn_reply, the
 #: dispatcher's held reason and the hive worker's deferral all read it, so
 #: they never disagree.  It names no cause beyond the earlier turn, because

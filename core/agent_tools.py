@@ -287,10 +287,11 @@ def is_user_pause(reply) -> bool:
 def silent_turn_reply():
     """The reply of a turn whose own model chose to say nothing (stay_silent;
     hartos.helper.answer_the_pause writes it at the turn loop's exits): no
-    words, and not a failure.  It is the one no-words reply the chat
-    contract already has (integrations.channels.chat_contract.TURN_KEPT), so
-    there is no second one; /chat answers it with the kept shape."""
-    from integrations.channels.chat_contract import TURN_KEPT
+    words, and not a failure.  It is the one no-words reply there is
+    (core.constants.TURN_KEPT, which the chat contract hands on to the
+    readers of /chat), so there is no second one; /chat answers it with the
+    kept shape."""
+    from core.constants import TURN_KEPT
     return TURN_KEPT
 
 

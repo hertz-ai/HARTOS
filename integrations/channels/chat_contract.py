@@ -65,21 +65,14 @@ def chat_turn_kept(status: int, body: Any) -> bool:
     return status == 200 and isinstance(body, dict) and body.get('kept') is True
 
 
-class _TurnKept(str):
-    """The type of TURN_KEPT: a string with no words, so a caller that only
-    says or sends what it was given says and sends nothing."""
-    __slots__ = ()
-
-    def __repr__(self):
-        return 'TURN_KEPT'
-
-
 #: What a reader of a turn's reply hands back for a kept message
 #: (chat_turn_kept), where it hands back the words or None for "no reply"
-#: (agentic_router.agent_turn_reply), and what a turn whose model chose to say
-#: nothing returns to /chat (core.agent_tools.silent_turn_reply).  Told apart
-#: by identity, ``reply is TURN_KEPT``: no words, and not a failure either.
-TURN_KEPT = _TurnKept()
+#: (agentic_router.agent_turn_reply).  Told apart by identity, ``reply is
+#: TURN_KEPT``: no words, and not a failure either.  The object lives in
+#: core.constants (core never imports integrations, and a turn whose model
+#: chose to say nothing returns the same one); handed on here so every
+#: importer of this contract reads that one object.
+from core.constants import TURN_KEPT  # noqa: E402,F401 -- re-export
 
 
 def chat_turn_request(user_id, prompt_id, content: str,

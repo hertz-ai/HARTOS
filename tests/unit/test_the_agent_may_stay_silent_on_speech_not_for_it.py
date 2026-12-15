@@ -599,3 +599,46 @@ def test_the_time_and_visual_legs_never_hold_the_tool(real):
         assert TOOL not in helper_tool_names(seat), getattr(seat, 'name', seat)
         assert TOOL not in (getattr(seat, '_function_map', None) or {}), (
             getattr(seat, 'name', seat))
+
+
+# ── a step that waits for the person (rv_d947 F1) ────────────────────────────
+
+#: A step whose words name a tool besides the send: not an "ask only" step
+#: (reuse_recipe._reuse_ask_only_step), the shape of a drill that asks the
+#: child to say a sound and then saves the attempt.
+STEP_DRILL = ("save_data_in_memory: ask the person to say 'ba', then save "
+              "what they said under the key attempt")
+EARLIER_RID = 'rq-silent-earlier-ask-1'
+
+
+@pytest.mark.parametrize('step', [STEP_PROSE, STEP_DRILL], ids=['ask step', 'drill step'])
+def test_a_silent_turn_leaves_a_waiting_step_waiting(real, step):
+    """rv_d947 F1.  A step waits for the person's reply.  The open mic then
+    hears room talk, the turn is seeded with it as the reply (the gate
+    resumes the step first), and the model calls stay_silent.  The step must
+    still read as waiting, and the room's words must not stay recorded as
+    the person's reply: otherwise a background turn runs the step without
+    the person's answer."""
+    from hartos.lifecycle_hooks import person_waits_on
+    h, rr = real.h, real.rr
+    s = real.build(step)
+    flow = rr._reuse_action_flow(s.up, 1)
+    # An earlier turn of the person's asked and holds, by the canonical wait.
+    rr.request_id_list[s.up] = EARLIER_RID
+    tld.set_request_id(EARLIER_RID)
+    with h.env.app.app_context():
+        assert rr._reuse_wait_for_the_person(s.up, 1, 'the test: an earlier turn asked')
+    assert person_waits_on(s.up, 1, flow), 'precondition: the step waits for the person'
+
+    h.wire.answers['Assistant'] = _silent_then_wrong
+    r = real.say(s, HEARD, open_mic=True)
+
+    assert agent_tools.is_silent_turn(r.reply), repr(r.reply)
+    assert rr._REUSE_REPLY_PREFACE in last_text(r.sent[0].body), (
+        'precondition: the turn was seeded as the reply to the open question')
+    assert person_waits_on(s.up, 1, flow), (
+        'the step stopped waiting for the person after a turn that said nothing')
+    assert s.up not in rr._reuse_pending_reply, (
+        "the room's words stayed recorded as the person's reply")
+    assert rr.user_tasks[s.up].current_action == 1
+    assert h.person == []

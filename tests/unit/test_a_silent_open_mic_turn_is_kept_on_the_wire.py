@@ -316,3 +316,34 @@ def test_the_contract_reads_both_kept_meanings(hie):
                                     'reason': reason})
     assert not chat_turn_kept(200, {'text': '', 'response': ''})
     assert not chat_turn_kept(500, {'kept': True})
+
+
+# -- review rv_d947 -------------------------------------------------------------------
+
+def test_a_silent_turn_of_a_matched_agent_is_answered_kept(hie, chat):
+    """rv_d947 F2: an autonomous create request whose words match an existing
+    agent runs that agent's REUSE turn.  A silent turn there was an empty
+    200 with no JSON, which a client reads as a failed reply."""
+    chat.state.turn = chat.agent_tools.stay_silent
+    # A prompt id with no agent behind it, so the request is a create request
+    # and the words are matched against the agents that exist.
+    new_id = int(chat.pid) + 1
+    with patch('integrations.agentic_router.find_matching_agent',
+               return_value={'agent_id': chat.pid, 'name': 'Weather Buddy'}) as match:
+        r = chat.post(HEARD, open_mic=True, create_agent=True, autonomous=True,
+                      prompt_id=new_id)
+    assert match.called, 'precondition: the turn took the matched-agent branch'
+    assert r.status == 200
+    assert r.body == {'text': '', 'response': '', 'kept': True,
+                      'reason': hie._SILENT_FINAL_REASON, 'request_id': r.request_id}, r.body
+    assert not chat.spoken.called
+
+
+def test_the_no_words_reply_is_one_object_with_its_home_in_core():
+    """rv_d947 F3 (core never imports integrations): TURN_KEPT lives in
+    core.constants; the chat contract hands on the same object."""
+    from core import agent_tools, constants
+    from integrations.channels import chat_contract
+    assert chat_contract.TURN_KEPT is constants.TURN_KEPT
+    assert agent_tools.silent_turn_reply() is constants.TURN_KEPT
+    assert constants.TURN_KEPT == '' and repr(constants.TURN_KEPT) == 'TURN_KEPT'

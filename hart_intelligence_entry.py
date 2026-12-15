@@ -12904,7 +12904,14 @@ def _chat_view():
                             # "the calling agent" (its own vote) must see
                             # _mid, not this request's prompt_id.
                             with thread_local_data.turn_of(_mid):
-                                return chat_agent(user_id, prompt, _mid, file_id, request_id)
+                                response = chat_agent(user_id, prompt, _mid, file_id, request_id)
+                            # The same REUSE turn as the one below: a turn
+                            # whose model chose to say nothing is answered
+                            # kept, not as an empty body (rv_d947 F2).
+                            from core.agent_tools import is_silent_turn
+                            if is_silent_turn(response):
+                                return _kept_reply(request_id, _SILENT_FINAL_REASON)
+                            return response
                 except Exception as _me:
                     app.logger.debug(f'Agent matching skipped: {_me}')
 

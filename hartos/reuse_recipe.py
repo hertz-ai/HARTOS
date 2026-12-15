@@ -8628,7 +8628,13 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
             # asked yield_between_rounds and a person is using the computer:
             # answer for the turn, touch no action or ledger state, and the
             # goal's next dispatch continues this same session.
+            # A turn whose model chose to say nothing (helper_fun
+            # .silence_chosen) is a person's own turn, and it may have
+            # resumed a step that waited for them: that step is put back to
+            # waiting first (_reuse_stay_waiting_on_silence).  The plain
+            # pause is left as it was.
             if helper_fun.pause_requested():
+                _reuse_stay_waiting_on_silence(user_prompt, group_chat)
                 return helper_fun.answer_the_pause(
                     user_prompt, _reuse_current_action_id(user_prompt),
                     'reuse turn, at the loop top')
@@ -9225,6 +9231,7 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # person answers the pause, and asks no synthesis round of a session
         # it will resume (review of 96a9ca9f8, blocker 3).
         if helper_fun.pause_requested():
+            _reuse_stay_waiting_on_silence(user_prompt, group_chat)
             return helper_fun.answer_the_pause(
                 user_prompt, _reuse_current_action_id(user_prompt),
                 'reuse turn, after the loop')
@@ -9251,6 +9258,7 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
         # person who arrives during it gets the pause, not the steer or the
         # verdict left at the tail (review of 96a9ca9f8, blocker 3).
         if helper_fun.pause_requested():
+            _reuse_stay_waiting_on_silence(user_prompt, group_chat)
             return helper_fun.answer_the_pause(
                 user_prompt, _reuse_current_action_id(user_prompt),
                 'reuse turn, synthesis round')
@@ -10975,6 +10983,46 @@ def _reuse_hold_ask_at_turn_exit(user_prompt, group_chat, returned_text=None):
             returned_text=returned_text)
     finally:
         _reuse_pending_reply.pop(user_prompt, None)
+
+
+def _reuse_stay_waiting_on_silence(user_prompt, group_chat):
+    """Before a turn answers that its model chose to say nothing
+    (helper_fun.silence_chosen; nothing is done for the plain pause): a step
+    that waited for the person waits for them still, and the words the open
+    mic heard are not kept as their reply.
+
+    Such a turn is the person's own, so the gate resumed the held step
+    before the model ran (_reuse_held_step_gate) and the seed recorded the
+    room's words as the reply (_reuse_pending_reply).  Ending there left the
+    step running in the ledger with its question still open: the next
+    background turn found nothing held and ran it without the person's
+    answer (rv_d947 F1).  The turn-exit hook every other exit takes
+    (_reuse_hold_ask_at_turn_exit) records an ask this turn put out, takes
+    the canonical wait and forgets the captured reply.
+
+    That hook holds only a step whose words name no tool but the send
+    (_reuse_ask_only_step).  A step that names another tool and waits on
+    its question (a drill that asks, then saves the attempt; the holds at
+    the fabrication gate) is not one, and the hook left it running: shown by
+    the drill case of test_the_agent_may_stay_silent_on_speech_not_for_it.py
+    with the hook alone.  So a step whose question is still open and that no
+    longer reads as waiting takes the same canonical wait directly
+    (_reuse_wait_for_the_person).  Never raises: the turn still answers."""
+    if not helper_fun.silence_chosen():
+        return
+    _reuse_hold_ask_at_turn_exit(user_prompt, group_chat)
+    try:
+        action_id = _reuse_current_action_id(user_prompt)
+        if (isinstance(action_id, int) and _reuse_held_action(user_prompt) is None
+                and not is_terminal_state(get_action_state(user_prompt, action_id))
+                and ledger_open_ask(user_prompt, action_id,
+                                    _reuse_action_flow(user_prompt, action_id))):
+            _reuse_wait_for_the_person(
+                user_prompt, action_id, 'question still open; the turn said nothing')
+    except Exception as _err:
+        current_app.logger.warning(
+            f"[REUSE-WAIT] {user_prompt}: the step could not be put back to "
+            f"waiting after a turn that said nothing ({_err!r})")
 
 
 def _reuse_held_action(user_prompt):
