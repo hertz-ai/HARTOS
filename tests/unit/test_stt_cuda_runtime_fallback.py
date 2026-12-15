@@ -352,3 +352,23 @@ def test_the_card_is_asked_what_it_offers_for_cuda(orch):
     with _modules(eng):
         wt._get_faster_whisper_model('small')
     assert asked == ['cuda']
+
+
+def test_a_load_that_fails_on_both_devices_does_not_blame_cuda(orch):
+    # Seen live 2026-12-12: the PC booted with the model cache's drive locked,
+    # so the cuda load AND the CPU rung both failed on a missing path.  The
+    # failure was kept as a cuda fault, and once the drive was unlocked Whisper
+    # loaded on the CPU with the small model for the life of the process
+    # (finals 3.6 s typical, 10 s worst) although the GPU had never failed.
+    # A load that fails on both devices says nothing about cuda.
+    missing = {wt.STT_CPU_MODEL_SIZE}
+    eng = _Engine(cuda_load_fails=1, failing_cpu_sizes=missing)
+    with _modules(eng):
+        first = wt._faster_whisper_transcribe('a.wav', None, model_size='medium')
+        missing.clear()                 # the drive is unlocked
+        second = wt._faster_whisper_transcribe('a.wav', None, model_size='medium')
+    assert first is None
+    assert json.loads(second)['text'] == 'hello from cuda'
+    assert eng.attempts == [('medium', 'cuda'),
+                            (wt.STT_CPU_MODEL_SIZE, 'cpu'),
+                            ('medium', 'cuda')]

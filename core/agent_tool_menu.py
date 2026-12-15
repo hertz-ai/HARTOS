@@ -589,8 +589,8 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
                 agent._hart_turn_protect = set(asked)
             except Exception:
                 pass
-        keep_first = ({'request_tools'} | asked
-                      | set(getattr(agent, '_hart_turn_protect', None) or ()))
+        # request_tools is not listed: _rank puts it first on its own.
+        keep_first = asked | set(getattr(agent, '_hart_turn_protect', None) or ())
         # Handed to the agent outside the per-action door: see the docstring.
         given = set(getattr(agent, '_hart_given_tools', None) or ())
         if asked and not turn_protect:
@@ -622,6 +622,13 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
             idx, entry = item
             name = ((entry.get('function') or {}).get('name')
                     if isinstance(entry, dict) else None)
+            if name == 'request_tools':
+                # Keep order 1: defer_helper_schema never drops it, so the
+                # room is charged for it first.  Ranked with the protected
+                # names by registration order, one registered after them went
+                # uncounted once they filled the room (rv_200c N1: 2641 tok
+                # against a 2560 room).
+                return (-1, idx)
             if name in keep_first:
                 return (0, idx)
             if name in MAIN_LEG_CORE_TOOLS:
@@ -1148,13 +1155,16 @@ def named_function_names(names, registry):
 
 
 def attachable_tool_names(registry, core_tools=None):
-    """Every name a step can name a tool by that attach_for_names attaches:
-    each core closure's name, each service tool's name and each of its
-    endpoints' function names, from the same two sources attach_for_names
-    reads.  Read against a step's words by
-    hartos.lifecycle_hooks.text_named_tools, so CREATE's per-step attach
-    gives a step the tools its prose names ("Use crawl4ai to read ...") as
-    well as its `<tool>: <argument>` title.  Never raises: an unreadable
+    """Every name a step's words can name a tool by: each core closure's
+    name, each service tool's name and each of its endpoints' function
+    names, from the same two sources attach_for_names reads.  Read against
+    a step's words by hartos.lifecycle_hooks.text_named_tools, so CREATE's
+    per-step attach gives a step the tools its prose names ("Use crawl4ai
+    to read ...") as well as its `<tool>: <argument>` title.  Not every
+    name here attaches something: a service tool's own name stands for a
+    function only when the tool has one endpoint (named_function_names),
+    so a tool with several endpoints attaches nothing by its own name
+    unless one endpoint shares it (rv_7394).  Never raises: an unreadable
     registry yields the core names, and says so."""
     out = [str(t[0]) for t in (core_tools or []) if t and t[0]]
     try:
@@ -1268,10 +1278,14 @@ def attach_for_names(names, helper, executor, registry, attached_names,
     # name, so naming a tool never hands over all of them.  The selection is
     # named_function_names (sole_endpoint_function underneath, which the
     # completion check lifecycle_hooks.action_named_tools reads too: the two
-    # agree on which function a tool name names, not on whether a step names
-    # the tool; prose such as "Use crawl4ai to fetch ..." is held by the check
-    # and is not in ``want`` here).  The per-step schema fits protect the
-    # same set, so what this attaches is never the first thing they defer.
+    # agree on which function a tool name names).  Whether a step's prose
+    # ("Use crawl4ai to fetch ...") reaches ``want`` is the caller's call:
+    # CREATE's per-step attach adds what text_named_tools finds in it;
+    # REUSE's (reuse_recipe._reuse_action_tool_names) reads only the step's
+    # tool names and every name in its title, split at ':' and ','
+    # (_tool_name_candidates; rv_7394).  The per-step
+    # schema fits protect the same set, so what this attaches is never the
+    # first thing they defer.
     wanted = named_function_names(want, registry)
     for tool_name, tool in registry._tools.items():
         for ep_name, ep in tool.endpoints.items():
@@ -1348,9 +1362,10 @@ def fit_background_leg(helper, executor, actions, registry):
     a step to) plus the send tool, kept first; then fit_schema_to_ctx, which
     leaves the rest executable on ``executor``.  The kept set is recorded on
     the Helper (turn_protect), so a later request_tools fit, which protects
-    only what it just attached, keeps them too; without the record the third
+    only what it just attached, keeps them too; without the record the first
     request on an 8,192 window took the job's own named tool off (rv_782d
-    F1).  One helper because CREATE's
+    F1; the first, not the third, rv_200c N2 on 782d2f0fd's code).  One
+    helper because CREATE's
     create_time_agents and REUSE's time and visual legs need the same three
     steps; inlined, each would carry its own copy of the protect set.  Never
     raises: a token bound may not be why a leg fails to build.  Returns the

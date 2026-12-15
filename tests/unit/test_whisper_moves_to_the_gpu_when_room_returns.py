@@ -290,7 +290,11 @@ def test_a_request_during_the_moves_start_decides_nothing_again(whisper, monkeyp
     """T5 (rv_333c M1, probe P2): a phone clip lands while the move's GPU
     worker is starting.  It must find the worker alive, so it keeps the size,
     the booked key and the place.  The size resolver answers something else on
-    a second call, as it can here (medium is in the HF cache)."""
+    a second call, as it can here (medium is in the HF cache).
+
+    Since requests take turns at _stt_call (_DecodeTurns, 2026-12-14) the
+    clip waits for the request that is starting the worker, and decides
+    after it: it never meets a start half done."""
     sizes = iter(['small', 'medium'])
     monkeypatch.setattr(wt, 'faster_whisper_model_size', lambda: next(sizes, 'medium'))
     cpu = whisper.start_on_the_cpu()
@@ -318,8 +322,12 @@ def test_a_request_during_the_moves_start_decides_nothing_again(whisper, monkeyp
         assert whisper.gpu_start_began.wait(5), 'the move never started a GPU worker'
         phone = threading.Thread(target=_request, args=('phone',), daemon=True)
         phone.start()
-        assert reached.wait(5), 'the phone clip never reached the worker'
+        assert not reached.wait(0.3), 'the phone clip decided while the start was half done'
+        # rv_333c M1 itself (rv_c2a9 F2): the worker reads as alive while its GPU start is
+        # half done, for any reader that does not take a turn (the lifecycle's tick).
+        assert whisper.tool.is_alive(), 'the worker read as dead while its move was starting'
         whisper.hold_gpu_start.set()
+        assert reached.wait(5), 'the phone clip never reached the worker'
         for t in (mic, phone):
             t.join(timeout=10)
     finally:

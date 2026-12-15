@@ -740,3 +740,35 @@ def test_the_voice_step_upload_goes_where_the_photo_went():
     row, _route = aliases.match('POST', url)
     assert row.app != aliases.HARTOS
     assert aliases.resolve('GET', url) is None
+
+
+def test_a_spoken_sentence_reaches_the_phone_over_the_device_link(phone, monkeypatch):  # noqa: F811
+    """#282, measured 13 Dec 18:01:01 on the S23 off Wi-Fi with the relay link up: every
+    sentence's voice event named /tts/audio/<file>, the phone fetched it from the desktop's
+    LAN address and timed out after 8 s, so the agent was silent over the internet.  Nunba
+    serves the file (routes/chatbot_routes.py /tts/audio/<filename>); one row lets the phone
+    ask for it over the device link the way it asks for a portrait (the /uploads/ row)."""
+    monkeypatch.setenv('NUNBA_BUNDLED', '1')
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'flat')
+    for name in ('HEVOLVE_API_KEY', 'TRUSTED_PROXY', 'NUNBA_CI'):
+        monkeypatch.delenv(name, raising=False)
+    name = 'tts_0a477fc99ce2bde0.wav'                     # the 13 Dec reply's first sentence
+    sentence = aliases.cloud_url_for(f'/tts/audio/{name}')
+    assert sentence == f'https://{CLOUD}/tts/audio/{name}'
+    assert aliases.resolve('GET', sentence + '?s=0') == f'/tts/audio/{name}?s=0'
+    app = Flask('nunba')
+    wav = b'RIFF' + bytes(range(40)) + b'WAVEfmt '
+
+    def tts_serve_audio(filename):
+        return (wav, 200, {'Content-Type': 'audio/wav'}) if filename == name else ('', 404)
+    app.add_url_rule('/tts/audio/<filename>', 'tts_serve_audio', tts_serve_audio, methods=['GET'])
+    _apply_api_auth(app)
+    secrets = {'security.secrets_manager': types.SimpleNamespace(get_secret=lambda name: '')}
+    with swap_modules(secrets):
+        assert adapter.install(app)
+        assert f'GET {CLOUD} /tts/audio/ 15' in PeerLink._get_local_capabilities()['mobile_paths']
+        link = _device_link(phone)
+        voice = _ask(link, {'type': 'api_request', 'method': 'GET', 'url': sentence + '?s=0',
+                            'device_token': phone.token(), 'headers': {}, 'body_b64': ''})
+    assert voice[0]['status'] == 200, voice
+    assert base64.b64decode(voice[0]['body_b64']) == wav

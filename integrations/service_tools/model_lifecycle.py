@@ -2599,7 +2599,12 @@ class ModelLifecycleManager:
                 # restored as soon as there is room (review rv_face5 R10: it was dropped).
                 logger.info(f"Swap undo: '{name}' not restarted yet; it stays queued")
                 with self._lock:
-                    self._swap_queue.append(dict(e, undone=True))
+                    # Once per model and load: a load tried again evicts the same model again,
+                    # and each failed undo queued one more copy (12 Dec 2026: three copies of the
+                    # voiceprint, restored together every two minutes, in an 8-entry queue).
+                    if not any(q.get('name') == name and q.get('evicted_for') == evicted_for
+                               for q in self._swap_queue):
+                        self._swap_queue.append(dict(e, undone=True))
         return restarted
 
     def _restore_swapped(self, entry: dict, wait: bool) -> bool:
@@ -3201,13 +3206,17 @@ class ModelLifecycleManager:
 
         gpu_worker.try_free_vram asks this: on 2026-12-08 at 10:17 IST it
         stopped the speech model under an open mic to make room for a voice,
-        and every later final was decoded on the CPU.  holds() asks it first."""
+        and every later final was decoded on the CPU.  holds() asks it first.
+        A temporary pin staged before tracking (set_pinned) counts too, as on
+        its record: Nunba pins its active voice at boot, before any synth
+        registers it (#242), and make-room must not stop it (rv_hook23)."""
         with self._lock:
             state = self._models.get(model_name)
             if state is not None:
                 return state.pinned_or_in_use()
             staged = self._persisted_hints.get(model_name) or {}
-            return bool(staged.get('active_inference_count'))
+            return bool(staged.get('active_inference_count')
+                        or staged.get('pin_temporary'))
 
     def holds(self, model_name: str) -> bool:
         """True while ``model_name`` is kept through idle time: it is
@@ -3215,9 +3224,9 @@ class ModelLifecycleManager:
         ModelState.kept_through_idle (a voice on the CPU) and the memory it sits in is not under
         pressure (VRAM for a model on the GPU, RAM for one on the CPU, as
         phases 3 and 4 choose).  A pin staged before the model was tracked
-        counts too: a temporary one (set_pinned) whatever the pressure; a
-        pressure_evict_only one until either pressure, as where that model
-        sits is not known yet.  Either pressure also ends the hold of a record a lifecycle phase marked
+        counts too: a temporary one (set_pinned) through pinned_or_in_use,
+        whatever the pressure; a pressure_evict_only one until either
+        pressure, as where that model sits is not known yet.  Either pressure also ends the hold of a record a lifecycle phase marked
         unloaded while its worker still runs (the unload of a voice row
         stops no worker): it says nowhere.  It read as on the CPU, so a GPU
         voice the VRAM-pressure phase had let go was kept under that
@@ -3244,10 +3253,6 @@ class ModelLifecycleManager:
                     on_gpu = on_cpu = True
             else:
                 staged = self._persisted_hints.get(model_name) or {}
-                # A temporary pin staged (set_pinned) holds it whatever the pressure, as on
-                # its record: Nunba's active voice is pinned before it is tracked (#242).
-                if staged.get('pin_temporary'):
-                    return True
                 if not staged.get('pressure_evict_only'):
                     return False
                 on_gpu = on_cpu = True

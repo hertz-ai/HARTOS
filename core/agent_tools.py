@@ -157,6 +157,17 @@ def user_facing_error(e):
     honest and speakable.
     """
     text = str(e)
+    # A model still loading reads as LLM_LOADING_REPLY: llama-server's 503
+    # "Loading model", and the wire hook's own 503 once its wait ran out
+    # (#291E).  Both reach here as the openai SDK's status error, so the
+    # status is asked too (is_loading_answer): an exception built from our
+    # own words, such as a plan named "Model Loading Coach", is not a load
+    # (rv_67cd F3).  Before the internal markers: that answer's type is
+    # 'server_error'.
+    from core.llm_outbound_logger import is_loading_answer
+    if is_loading_answer(getattr(e, 'status_code', None), text):
+        from core.constants import LLM_LOADING_REPLY
+        return LLM_LOADING_REPLY
     low = text.lower()
     if any(m in low for m in _INTERNAL_ERROR_MARKERS) or len(text) > 200:
         return _SNAG_REPLY
@@ -166,13 +177,15 @@ def user_facing_error(e):
 # The two shapes user_facing_error() produces, named once so the code that has
 # to RECOGNISE a failed turn reads the same strings the code that writes them
 # does.  Changing the wording here changes both.
-_SNAG_REPLY = ("I hit an internal snag finishing that - please try "
-               "again in a moment.")
+# _SNAG_REPLY states what happened and asks for nothing (owner ruling
+# 2026-12-02: never ask the person to send or try again).  The words are a
+# proposal (#291E design W3); the owner's to change.
+_SNAG_REPLY = "I hit an internal snag finishing that."
 _COULD_NOT_FINISH_PREFIX = "I couldn't finish that: "
 #: What a conversation that only grows (the plan writer's) answers when the
 #: model refuses it as longer than its context (llama.cpp: "request (N
 #: tokens) exceeds the available context size").  Sent again it is refused
-#: again, so it says so instead of _SNAG_REPLY's "try again", and the gather
+#: again, so it says so instead of _SNAG_REPLY's bare snag, and the gather
 #: turn reads it as the overflow it is (hart_intelligence_entry
 #: ._read_gather_config).  A failed turn by its prefix.
 CONTEXT_FULL_REPLY = (f"{_COULD_NOT_FINISH_PREFIX}this conversation has grown "
@@ -1142,13 +1155,9 @@ _BRACE_PLACEHOLDER = re.compile(r'\{\{?\s*[A-Za-z_][A-Za-z0-9_ .-]*\s*\}?\}')
 #: (three rejections of hand-written rules: rv_f32b rounds 1-2, rv_1a81).
 #: What no reader is shown: the head, its title, styles and scripts.
 _UNSHOWN_ELEMENTS = frozenset({'head', 'title', 'style', 'script'})
-#: The elements a line of the reader's text starts and ends at: the HTML
-#: standard's blocks, list items, table parts, a line break and a rule.
-_LINE_ELEMENTS = frozenset(
-    'address article aside blockquote body br caption center dd details dialog '
-    'dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 '
-    'header hgroup hr html legend li listing main menu nav ol optgroup option p '
-    'pre section summary table tbody td tfoot th thead tr ul xmp'.split())
+#: The elements a line of the reader's text starts and ends at
+#: (core.constants.HTML_LINE_ELEMENTS, the one list the crawler reads too).
+from core.constants import HTML_LINE_ELEMENTS as _LINE_ELEMENTS  # noqa: E402
 #: A conditional comment, which Outlook reads as HTML ('<!--[if mso]> ...
 #: <![endif]-->'), its own markers cut.
 _CONDITIONAL = re.compile(r'\s*\[if\b', re.IGNORECASE)
@@ -4531,44 +4540,47 @@ def build_core_tool_closures(ctx):
         url_type: Annotated[str, "Type of URL: 'pdf' or 'website'"] = "website",
     ) -> str:
         """Extract content from a URL (PDF or website). Uses Crawl4AI or direct parsing."""
-        try:
-            # A PDF is downloaded and counted, as before.
-            if url_type == 'pdf':
-                import requests as _req
-                resp = _req.get(url, timeout=30, headers={'User-Agent': 'Mozilla/5.0'})
-                return f"PDF downloaded ({len(resp.content)} bytes). Use a PDF parser for full extraction."
+        # A PDF is downloaded and counted, as before.  A download that
+        # raises reaches the executor's one catch (decisions D2), which
+        # answers it as a failed call.
+        if url_type == 'pdf':
+            import requests as _req
+            resp = _req.get(url, timeout=30, headers={'User-Agent': 'Mozilla/5.0'})
+            return f"PDF downloaded ({len(resp.content)} bytes). Use a PDF parser for full extraction."
 
-            # A website is read by the one page reader, integrations.web_
-            # crawler.crawl_url (crawl4ai when it runs, else its own plain
-            # read), and fitted to this tool's budget by the reader's own
-            # _fit_for_agent.  The answer keeps its shapes: 'Extracted from
-            # <url>:' and the text, or 'URL extraction failed:' and why.
-            #
-            # This tool used to carry a fetch of its own: a 'Crawl4AI'
-            # registry entry that never existed, then requests.get and a
-            # tag strip of the first 5000 raw characters (audit row H19).
-            # Kept beside the reader as a second try, it fetched every
-            # unreadable page twice (a dead host waited 2 x 30 s), and it
-            # answered an error page's body (a 404, a login wall) as
-            # 'Extracted from <url>', a success the page never was.  A page
-            # the reader cannot read is now a failure, in the reader's words
-            # (review of 8c595f0db).
-            from integrations import web_crawler
-            page = web_crawler.crawl_url(url, 30)
+        # A website is read by the one page reader, integrations.web_
+        # crawler.crawl_url (crawl4ai when it runs, else its own plain
+        # read), and fitted to this tool's budget by the reader's own
+        # _fit_for_agent: 'Extracted from <url>:' and the text.
+        #
+        # This tool used to carry a fetch of its own: a 'Crawl4AI'
+        # registry entry that never existed, then requests.get and a tag
+        # strip of the first 5000 raw characters (audit row H19).  Kept
+        # beside the reader as a second try, it fetched every unreadable
+        # page twice (a dead host waited 2 x 30 s), and it answered an
+        # error page's body (a 404, a login wall) as 'Extracted from
+        # <url>', a success the page never was (review of 8c595f0db).
+        from integrations import web_crawler
+        page = web_crawler.crawl_url(url, 30)
+        if page.get('success') and page.get('markdown'):
             # Why the page came without JavaScript, when crawl4ai's setup
             # failed (the reader's own line, '' otherwise): this tool does
             # not show the crawl's progress, so its agent never read it
             # (review of 42caf1a6f).
             note = web_crawler.setup_failure_note()
-            note = f"\n[{note}]" if note else ''
-            if page.get('success') and page.get('markdown'):
-                text = web_crawler._fit_for_agent(
-                    page['markdown'], 5000, "\n[Content truncated]")
-                return f"Extracted from {url}:\n{text}{note}"
-            return ("URL extraction failed: "
-                    + str(page.get('error') or 'the page had no text to read') + note)
-        except Exception as e:
-            return f"URL extraction failed: {e}"
+            text = web_crawler._fit_for_agent(
+                page['markdown'], 5000, "\n[Content truncated]")
+            return f"Extracted from {url}:\n{text}" + (f"\n[{note}]" if note else '')
+        # A page the reader could not read is refused with the crawl
+        # tools' own refusal (#423f, decisions D2).  It was answered
+        # 'URL extraction failed: ...', which core.constants.
+        # tool_reply_failed does not read as failed, so a failed read
+        # counted as the step's work: the same answer from crawl4ai_crawl
+        # closed a step live on build #49 (14 Dec 2026 09:13 IST) and the
+        # agent sent weather no tool had returned.
+        web_crawler.refuse_unread(
+            [(url, page.get('error') or 'the page had no text to read')],
+            'data_extraction_from_url')
 
     tools.append((
         "data_extraction_from_url",

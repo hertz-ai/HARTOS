@@ -403,6 +403,17 @@ class TheWorkerEvictionSkipsAModelInUse(unittest.TestCase):
         self.assertTrue(self.gw.try_free_vram(needed_gb=0.7, exclude_tool='mms_tts'))
         self.assertEqual(stopped, [self.stt.tool_name])
 
+    def test_a_voice_pinned_before_it_is_tracked_is_not_stopped_for_room(self):
+        """#242: Nunba pins its active voice at boot (set_pinned), before any
+        synth registers it.  rv_hook23 reproduced make-room stopping that voice
+        for another worker (the next Tamil reply started cold): the staged pin
+        was read by holds() alone, not by pinned_or_in_use, which this asks."""
+        r = self.m.set_pinned(self.voice._lifecycle_name(), True)
+        self.assertFalse(r['tracked'])
+        stopped = self._workers(self.voice, self.stt)   # the voice used longest ago
+        self.assertTrue(self.gw.try_free_vram(needed_gb=0.7, exclude_tool='mms_tts'))
+        self.assertEqual(stopped, [self.stt.tool_name])
+
 
 class TheMicsHoldDoesNotKeepWhisperOnTheCPU(unittest.TestCase):
     """#333 (design rev 3): build #36, 8 Dec, Whisper ran on the CPU from 10:18
