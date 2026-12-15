@@ -571,7 +571,8 @@ class Action:
         # tool_call ids that already existed when the CURRENT action was
         # dispatched.  The fabrication gate ignores their results, so an
         # action cannot inherit credit for an earlier action's tool run.
-        # Empty for action 1 — nothing has run yet, so nothing to discount.
+        # Empty for a new session's action 1; a later run's action 1 gets
+        # its own window at the run boundary (_reuse_start_run).
         self.evidence_seen_call_ids = set()
         # Action id whose named tools ALL returned empty, stamped as that
         # action finishes; None when the last one got data (or ran no tool).
@@ -7946,9 +7947,10 @@ def _reuse_evidence_msg_lists(group_chat, agents):
 def _stamp_action_evidence_watermark(user_prompt):
     """Record which tool runs already existed when this action was dispatched.
 
-    Called from the ONE site that writes ``current_action`` so the watermark
-    and the action id can never disagree.  Reaches the group chat the same
-    way the gate does (get_registered_groupchat), so no new plumbing.
+    Called wherever ``current_action`` moves, so the watermark and the action
+    id can never disagree: the advance (_advance_reuse_action) and the run
+    boundary's rewind to action 1 (_reuse_start_run).  Reaches the group chat
+    the same way the gate does (get_registered_groupchat), so no new plumbing.
     """
     try:
         from hartos.lifecycle_hooks import get_registered_groupchat
@@ -7965,6 +7967,31 @@ def _stamp_action_evidence_watermark(user_prompt):
                       f"for session: {user_prompt}")
     except Exception as err:
         _ctx_safe_log('debug', f"evidence watermark skipped: {err}")
+
+
+def _reuse_start_run(user_prompt):
+    """The REUSE run boundary: reset the run state, and when that rewinds a
+    finished run to action 1, open the new run's evidence window.
+
+    clear_action_states rewinds ``current_action`` through
+    lifecycle_hooks._reset_finished_pointer, which cannot stamp the watermark
+    (lifecycle_hooks never imports this module).  Without a stamp the new
+    run's action 1 kept the previous run's last window and credited any call
+    made after it, such as that run's late synthesis send: live 2026-12-15 on
+    build #52, a one-step agent's step 1 passed the fabrication gate with
+    only get_user_id run, then [REUSE-VERIFY] found no receipt, gave up and
+    ran a second synthesis round (2 min 19 s).
+
+    The rewind is read from ``run_started_at``, which the rewind always
+    replaces: it also covers a final action that GAVE_UP, where the pointer
+    stays on 1.  A turn that continues a run keeps its window, so a step's
+    earlier ask in that run is still its own.
+    """
+    session = user_tasks.get(user_prompt)
+    run_before = getattr(session, 'run_started_at', None)
+    clear_action_states(user_prompt, user_tasks)
+    if session is not None and getattr(session, 'run_started_at', None) is not run_before:
+        _stamp_action_evidence_watermark(user_prompt)
 
 
 def _stamp_action_result_vacuity(user_prompt, action_id):
@@ -10146,8 +10173,9 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
     _stamp_action_result_vacuity(user_prompt, current_action_id)
     next_id = current_action_id + 1
     user_tasks[user_prompt].current_action = next_id
-    # Stamp the evidence watermark HERE — the one site that writes
-    # current_action — so the window and the action id cannot disagree.
+    # Stamp the evidence watermark HERE, where the advance moves
+    # current_action, so the window and the action id cannot disagree (the
+    # run boundary's rewind stamps in _reuse_start_run).
     _stamp_action_evidence_watermark(user_prompt)
 
     if next_id > len(user_tasks[user_prompt].actions):
@@ -12132,7 +12160,8 @@ def chat_agent(user_id, text, prompt_id, file_id, request_id):
         # state wipe — clear_action_states then rewinds the action pointer too,
         # but only when the previous run went past the end of the recipe.  Both
         # stores, one authority; see its docstring for why that is safe here.
-        clear_action_states(user_prompt, user_tasks)
+        # A rewind also opens the new run's evidence window (_reuse_start_run).
+        _reuse_start_run(user_prompt)
         # Each run gets its own verifier re-asks, whatever its request id
         # (a daemon goal's runs share one; see _reuse_reask_counts).  The
         # agent cache is not a run boundary, so this is the only reset.  The
