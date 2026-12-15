@@ -150,22 +150,11 @@ def test_a_stream_chunk_whose_start_may_pass_is_not_decoded_here(stt):
 
 # ── rv_stt2 F1 and F2 ───────────────────────────────────────────────────
 
-def test_a_worker_that_starts_after_speech_moved_here_is_stopped(stt, monkeypatch):
-    """A request already waiting on the worker when another's start failed:
-    its own start then works.  Its answer is used, and that late worker is
-    stopped, so it holds no second model beside the one in this process."""
-    def _late_call(req):
-        # while this request waited, another one found no worker can start
-        monkeypatch.setattr(wt, '_stt_worker_cannot_start', 'start timed out')
-        stt['worker'].append(req.get('audio_path'))
-        return {'raw_json': HEARD, 'text': 'say ball'}
-    monkeypatch.setattr(wt._stt_tool, 'call', _late_call)
-    assert wt._stt_call({'op': 'transcribe', 'audio_path': 'w.wav'})['text'] == 'say ball'
-    assert stt.get('stops') == [1]
-    # and from now on nothing reaches a worker
-    assert wt.whisper_transcribe('a.wav') == HEARD
-    assert stt['worker'] == ['w.wav'] and stt['here'] == [('a.wav', None)]
-
+# rv_stt2 F1 (a request already waiting on the worker when another's start
+# failed, whose own start then worked and left a second model) had a test here
+# until 2026-12-14.  Requests take turns at _stt_call now (_DecodeTurns), so
+# no request waits on the worker while another decides the move; the branch
+# that stopped that late worker is gone with the case (rv_c2a9 F3).
 
 def test_a_worker_that_answers_normally_is_never_stopped(stt):
     stt['answers'] = [{'raw_json': HEARD, 'text': 'say ball'}]

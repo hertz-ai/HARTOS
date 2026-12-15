@@ -251,7 +251,8 @@ def get_local_backend_url() -> str:
     discovery/federation base).  Otherwise probe the local serve ports and
     return the first that's actually LISTENING — a standalone server serves on
     backend (6777); the bundled desktop serves HARTOS in-process on the Flask
-    port (5000).  Falls back to backend on cold boot.
+    port (5000), and asks that port first.  On cold boot it falls back to the
+    port this node will serve on.
 
     Used by BOTH the channel inbound bridge (flask_integration) and the
     dispatch Tier-2 fallback — ONE resolver, so neither hardcodes a dead
@@ -259,7 +260,15 @@ def get_local_backend_url() -> str:
     env = os.environ.get('HEVOLVE_BASE_URL')
     if env:
         return env.rstrip('/')
-    for svc in ('backend', 'flask'):
+    from core.config_cache import is_bundled
+    # A bundled desktop asks its own flask port first.  It never binds backend, and on
+    # Windows a connect to a port nobody listens on is not refused: it waits out the
+    # probe's 0.25 s, on every resolve.  The chat reply resolves once per spoken
+    # sentence, before its push and its face (#213, journey-validator 12 Dec: 272 ms
+    # from "publishing" to the face session).  The first of the order is also where
+    # this node serves when neither port is listening yet (cold boot, below).
+    order = ('flask', 'backend') if is_bundled() else ('backend', 'flask')
+    for svc in order:
         if _is_port_listening(get_port(svc)):
             return f'http://localhost:{get_port(svc)}'
     # Cold boot: neither port is listening yet. The fallback must match where
@@ -271,12 +280,7 @@ def get_local_backend_url() -> str:
     # (_register_defaults), BEFORE flask binds, so every copilot-routed reuse
     # turn then dialled a dead :6777 socket (WinError 10061 -> _tier:direct
     # stale answer; live-pinned 2026-09-03 with a :6777 socket sniffer).
-    try:
-        from core.config_cache import is_bundled as _is_bundled
-        _cold = 'flask' if _is_bundled() else 'backend'
-    except Exception:
-        _cold = 'backend'
-    return f'http://localhost:{get_port(_cold)}'
+    return f'http://localhost:{get_port(order[0])}'
 
 
 def get_lan_ip() -> str:

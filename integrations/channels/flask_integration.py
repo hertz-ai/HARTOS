@@ -1727,9 +1727,11 @@ def _channel_send_authenticated(req) -> bool:
       * A configured ``HEVOLVE_API_KEY`` presented as ``X-API-Key`` (constant
         time), the shared key the middleware's ``_require_api_key_or_bearer``
         honors.
-      * A valid Bearer JWT, verified by the canonical
-        ``integrations.social.auth.decode_jwt`` (the very function the
-        middleware decodes with — not a second decoder).
+      * A signed-in account that may configure this node
+        (``integrations.social.auth.may_configure_node``, the #121 rule
+        admin_bp's gate applies): on central the operator, elsewhere the
+        one person using it.  Resolved by the same token lookup that gate
+        uses, so a deleted account's token sends nothing.
 
     Fails closed: anything else is unauthenticated.
     """
@@ -1750,16 +1752,21 @@ def _channel_send_authenticated(req) -> bool:
         if presented and _hmac.compare_digest(presented, expected_key):
             return True
 
-    # (3) Bearer JWT — canonical verifier, no parallel decode path.
+    # (3) A signed-in account that may configure this node: on central the
+    #     operator, elsewhere the one person using it -- the #121 rule,
+    #     resolved exactly as admin_bp's gate does.  Any decodable JWT used
+    #     to pass on every tier, so a self-registered account relayed
+    #     through central's bot (#132).  A lookup that raises answers 500,
+    #     as admin_bp's does: refused either way.
     auth_header = req.headers.get('Authorization', '')
     if auth_header.startswith('Bearer '):
+        from integrations.social.auth import _get_user_from_token, may_configure_node
+        user, db = _get_user_from_token(auth_header[7:])
         try:
-            from integrations.social.auth import decode_jwt
-            payload = decode_jwt(auth_header[7:])
-            if payload and payload.get('user_id'):
-                return True
-        except Exception as e:  # never authenticate on a verifier error
-            logger.debug("channel_send bearer verify failed: %s", e)
+            return may_configure_node(user)
+        finally:
+            if db:
+                db.close()
 
     return False
 
