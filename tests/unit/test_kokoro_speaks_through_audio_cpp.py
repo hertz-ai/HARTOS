@@ -460,6 +460,35 @@ def test_the_python_pipeline_is_placed_as_before(placing):
     assert placing.seen == [None] and placing.asked == []
 
 
+# ── One answer to "where does the worker run", Nunba's voice order asks it too ──
+
+@pytest.mark.parametrize('free_gb, place', [(0.76, 'cpu'), (1.2, 'gpu')])
+def test_a_worker_not_running_is_placed_by_the_room_now(placing, free_gb, place):
+    """conf_1215 F-PLACE: Nunba's English order re-derived this rule (can_fit,
+    then the live worker's run_mode) and the copy drifted twice in one night
+    (rv_471c A, rv_bea1 A2).  The rule is public, the one both sides ask."""
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
+    placing.card(free_gb)
+    assert kokoro_tool.kokoro_placement() == place
+    assert placing.asked == ['tts_kokoro']
+
+
+@pytest.mark.parametrize('free_gb', [0.3, 4.0], ids=['full-card', 'room-now'])
+@pytest.mark.parametrize('run_mode', ['cpu', 'gpu'])
+def test_a_running_worker_is_where_it_was_placed_whatever_the_room_now(
+        placing, monkeypatch, run_mode, free_gb):
+    """A worker is placed at its start and keeps that place for its life
+    (kokoro_synthesize places only a worker that is not running): one on the
+    CPU stays behind playback when the card frees up (rv_bea1 A2), and one on
+    the GPU holds its own booking whatever the card reads now."""
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
+    placing.card(free_gb)
+    monkeypatch.setattr(kokoro_tool._tool, 'is_alive', lambda: True)
+    monkeypatch.setattr(kokoro_tool._tool, 'run_mode', run_mode)
+    assert kokoro_tool.kokoro_placement() == run_mode
+    assert placing.asked == []
+
+
 @pytest.mark.parametrize('said, mode, given_back', [('cpu', 'cpu', 1), ('cuda', 'gpu', 0)])
 def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkeypatch,
                                                                   said, mode, given_back):
@@ -471,11 +500,13 @@ def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkey
     gave = []
     monkeypatch.setattr(kokoro_tool._tool, 'synthesize',
                         lambda **kw: json.dumps({'device': said, 'path': 'x.wav'}))
-    monkeypatch.setattr(kokoro_tool._tool, '_release_vram', lambda: gave.append(1))
+    # Through the VRAM book's public release, as phonetic_tool's load gives
+    # its booking back (conf_1215 N5: not ToolWorker's private _release_vram).
+    monkeypatch.setattr(placing.vm.vram_manager, 'release', lambda key: gave.append(key))
     out = json.loads(kokoro_tool.kokoro_synthesize('Hello.'))
     assert out['device'] == said
     assert kokoro_tool._tool.run_mode == mode
-    assert len(gave) == given_back
+    assert gave == ['tts_kokoro'] * given_back
 
 
 def test_kokoros_gpu_budget_is_what_its_gpu_server_measured():

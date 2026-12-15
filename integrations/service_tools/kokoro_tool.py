@@ -463,8 +463,15 @@ _tool = ToolWorker(
 )
 
 
-def _kokoro_placement() -> Optional[str]:
-    """Where the worker starts when Nunba installed a GPU build of audio.cpp:
+def kokoro_placement() -> Optional[str]:
+    """Where the worker runs: the one rule, asked by kokoro_synthesize before
+    each start and by Nunba's voice order (tts_engine's English ladder), which
+    re-derived it and drifted twice (conf_1215 F-PLACE; rv_471c A, rv_bea1 A2).
+
+    A running worker is where it was placed (its run_mode): it is placed at
+    each start, never while it speaks, so one on the CPU stays there when the
+    card frees up and one on the GPU holds its own booking.  Otherwise, when
+    Nunba installed a GPU build of audio.cpp:
     'gpu' when the card has Kokoro's room (vram_manager.can_fit, the test its
     booking is refused by, ToolWorker._allocate_vram), else 'cpu', where the
     worker books no VRAM, stops no other worker and its server runs on the CPU
@@ -475,6 +482,8 @@ def _kokoro_placement() -> Optional[str]:
     it never uses and stops no idle GPU worker for it (rv_daf4 S6).  None
     (placed as before) for the Python pipeline, or a VRAM book that cannot be
     asked."""
+    if _tool.is_alive() and _tool.run_mode:
+        return _tool.run_mode
     env = _tool.env or {}
     if not env.get('AUDIOCPP_SERVER'):
         return None
@@ -521,7 +530,7 @@ def kokoro_synthesize(
     if not _tool.is_alive():
         # Placed at each start, never while it speaks: a move restarts the
         # server (a cold CUDA start answered after 28 s on 14 Dec).
-        place = _kokoro_placement()
+        place = kokoro_placement()
         if place is not None:
             _tool.run_mode = place
             logger.info("kokoro: the worker starts on %s",
@@ -538,15 +547,14 @@ def kokoro_synthesize(
         # server was retried on the CPU (_start_audio_cpp).  As phonetic_tool's
         # load: the booking is given back and a restart books none (rv_67f6 F6:
         # it held 1 GB and stayed a GPU eviction candidate holding nothing).
-        try:
-            said = json.loads(out).get('device')
-        except Exception:
-            said = None
-        if said == 'cpu':
+        # ToolWorker.synthesize always answers a JSON object, so nothing here
+        # is guarded (conf_1215 N5: the catch said nothing).
+        if json.loads(out).get('device') == 'cpu':
             logger.info("kokoro: its GPU start fell back to the CPU, so its GPU "
                         "booking is given back")
             _tool.run_mode = 'cpu'
-            _tool._release_vram()
+            from .vram_manager import vram_manager
+            vram_manager.release(_tool.vram_budget)
     return out
 
 
