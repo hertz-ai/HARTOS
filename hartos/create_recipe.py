@@ -353,6 +353,8 @@ from hartos.lifecycle_hooks import (
     tool_result_is_action_work,   # The action's own tool result -> StatusVerifier (#220)
     send_result_is_action_work,   # The step's send to its person came back -> StatusVerifier
     verdict_the_tool_settles,     # The step's own finish-without refusal settles the verdict
+    committed_answer_words,       # The written answer a step was closed on (#435)
+    user_output_receipt,          # A send that already delivered a step's output (#435)
     RECIPE_CREATE_PROMPT_PREFIX,  # canonical recipe-prompt prefix (single source)
 )
 
@@ -954,7 +956,9 @@ def visual_execution(task_description: str, user_id: int, prompt_id: int):
     return 'done'
 
 def call_visual_task(task_description: str, user_id: int, prompt_id: int):
-    headers = {'Content-Type': 'application/json'}
+    from integrations.agent_engine.dispatch import _internal_auth_headers
+    headers = {'Content-Type': 'application/json',  # credential: see reuse_recipe.execute_python_file
+               **(_internal_auth_headers(user_id=str(user_id), role='user') or {})}
     url = f'{get_local_backend_url()}/visual_agent'  # see reuse_recipe.execute_python_file
 
     now = datetime.now()
@@ -6122,6 +6126,10 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                         # routing are not duplicate state authorities.
                         _verified_action_id = settled_action_id(
                             json_obj.get('action_id'), current_action_id)
+                        # Before the RECIPE/FALLBACK/TERMINATED writes below:
+                        # it sends only while the step reads COMPLETED (#435).
+                        _send_written_answer(user_id, prompt_id, user_prompt,
+                                             _verified_action_id, group_chat)
                         if (not user_tasks[user_prompt].fallback
                                 and not user_tasks[user_prompt].recipe
                                 and prompt_id in task_time):
@@ -7611,6 +7619,54 @@ def _recipe_is_placebo(json_obj) -> bool:
         return False
     except Exception:
         return False
+
+
+def _send_written_answer(user_id, prompt_id, user_prompt, action_id, group_chat):
+    """A build step the completion owner closed on its written answer sends
+    those words to the person once, the way the build's own sends go
+    (send_message_to_user1).  Never raises.
+
+    LIVE 2026-12-14 21:36 IST, agent 1796842952792, request
+    msg_1797264357593_jqssci: action 1 wrote its answer as group text with no
+    send.  The completion gate took that text as the step's receipt
+    ('user_visible_result'), the step completed, and the person saw it only as
+    a "Thinking" bubble (publish_agent_thought); the turn's one message was
+    action 2's send (#435).
+
+    Sends only when all hold:
+      * the step is COMPLETED now: an error verdict reaches the same branch,
+        and the evidence record is written before the COMPLETED write;
+      * its newest evidence is this run's written answer
+        (lifecycle_hooks.committed_answer_words): a step closed by its send
+        or by the person's reply has nothing more to send;
+      * no send in the step's window already delivered its output
+        (lifecycle_hooks.user_output_receipt): a lesson then its send, or a
+        send that told the person then "I have sent it", is decided by the
+        send, not the words.  After a send that ASKED, no line written before
+        the person's answer is ever the accepted answer (the completion gate
+        reads window_asked, rv_941d F1), so that narration is not sent either.
+    The last step is sent too.  The loop cannot know whether its caller
+    answers the turn with those words (build_turn_words, Phase 2 only); a
+    reply that repeats a send of this turn is dropped by the #231 rule (web
+    repeatsShownMessage, speech turn_speech_text)."""
+    log = logging.getLogger(__name__)
+    try:
+        if get_action_state(user_prompt, action_id) != ActionState.COMPLETED:
+            return
+        words = committed_answer_words(user_prompt, action_id)
+        if not words:
+            return
+        if user_output_receipt(user_prompt, action_id, group_chat) is not None:
+            return
+        answer = send_message_to_user1(user_id, words, '', prompt_id)
+        # The send's own answer, as it gave it: send_message_to_user1 returns
+        # its failure text rather than raising (rv_941d F3).
+        log.info('[STEP-ANSWER-SENT] action %s in %s: its written answer '
+                 '(%d chars), send answered: %s', action_id, user_prompt,
+                 len(words), answer)
+    except Exception:
+        log.warning('[STEP-ANSWER-SENT] action %s in %s: its written answer '
+                    'could not be sent', action_id, user_prompt, exc_info=True)
 
 
 def _close_finished_action_asks(user_prompt, prompt_id, action_id=None, flow=None):

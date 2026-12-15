@@ -180,11 +180,6 @@ def test_a_failed_crawl_then_a_refused_second_search_keeps_the_first_results(
     first = [{'title': 'A', 'link': 'https://example.org/a', 'snippet': 'a'},
              {'title': 'B', 'link': 'https://example.org/b', 'snippet': 'b'}]
     monkeypatch.setattr(helper, 'crawl4ai_batch_fetch', lambda urls, max_concurrent=2: [''] * len(urls))
-    monkeypatch.setattr(helper, 'fallback_fetch', lambda url: '')
-
-    def _no_async(urls):
-        raise RuntimeError('no loop')
-    monkeypatch.setattr(helper, 'async_main', _no_async)
     monkeypatch.setattr(helper, '_remember_links', lambda q, l: None, raising=False)
     search = _Search(first, _http_error(401, 'Unauthorized'))
     rig([], search)

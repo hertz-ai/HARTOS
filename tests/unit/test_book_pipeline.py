@@ -25,6 +25,7 @@ from integrations.learning import book_pipeline as bp  # noqa: E402
 from tests.unit.book_fixtures import (  # noqa: E402
     PAGES, make_encrypted_pdf, make_nested_outline_pdf, make_pdf,
 )
+from tests.unit.book_fixtures import wait_for_job as _wait_for_job  # noqa: E402
 
 # book_db / book_uploads / book_node: the real library on a temp SQLite file.
 pytest_plugins = ['tests.unit.book_fixtures']
@@ -75,14 +76,6 @@ def _only_book():
     assert len(books) == 1, books
     return books[0]
 
-
-def _wait_for_job(job_id, seconds=60):
-    deadline = time.time() + seconds
-    job = bp.get_job(job_id)
-    while job['status'] not in ('completed', 'failed') and time.time() < deadline:
-        time.sleep(0.1)
-        job = bp.get_job(job_id)
-    return job
 
 
 # ── A node with NO vision model still produces a readable book ─────────

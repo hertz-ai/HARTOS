@@ -40,7 +40,7 @@ are allowed elsewhere.  If you find yourself writing
 """
 from __future__ import annotations
 import os
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 
 def probe_agent_daemon() -> Dict[str, Any]:
@@ -120,8 +120,13 @@ def probe_agent_daemon() -> Dict[str, Any]:
     return out
 
 
-def probe_llm(include_models: bool = False) -> Dict[str, Any]:
+def probe_llm(include_models: bool = False,
+              url: Optional[str] = None) -> Dict[str, Any]:
     """Return live LLM server state via an HTTP-fidelity probe.
+
+    ``url``: a server the caller already resolved (the draft role's, from
+    ``get_local_draft_url``); without it the main server is asked, at the
+    URL ``get_local_llm_url`` resolves.
 
     Issues an actual HTTP GET to ``<url>/models`` and checks for a 200
     response.  Distinct from the TCP-only ``_probe_llm_endpoint`` in
@@ -140,14 +145,15 @@ def probe_llm(include_models: bool = False) -> Dict[str, Any]:
     instead of "down" with no clue.
     """
     out: Dict[str, Any] = {}
-    try:
-        from core.port_registry import get_local_llm_url
-        url = get_local_llm_url()
-        out['url'] = url
-    except Exception as e:
-        out['status'] = 'probe_error'
-        out['error'] = str(e)
-        return out
+    if url is None:
+        try:
+            from core.port_registry import get_local_llm_url
+            url = get_local_llm_url()
+        except Exception as e:
+            out['status'] = 'probe_error'
+            out['error'] = str(e)
+            return out
+    out['url'] = url
     try:
         from core.http_pool import pooled_get
         # ``get_local_llm_url`` returns the ".../v1" suffix so /models

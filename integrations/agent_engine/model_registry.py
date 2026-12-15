@@ -573,7 +573,8 @@ def _register_claude_code():
     #      (WinError 10061 -> openai APIConnectionError -> '_tier: direct'
     #      fallback, live-pinned 2026-09-03). Same #71 bug the co-pilot daemon
     #      carried (fixed a34b6244); get_local_backend_url is the ONE canonical
-    #      resolver — it probes 'backend' then 'flask' and returns the first
+    #      resolver — it probes the serve ports (bundled: 'flask' first,
+    #      standalone: 'backend' first) and returns the first
     #      ACTUALLY LISTENING (standalone backend:6777 / bundled flask:5000),
     #      with HEVOLVE_BASE_URL winning. No hardcoded port, no parallel path.
     #      Guarded by tests/unit/test_copilot_backend_resolution.py +

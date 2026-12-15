@@ -39,10 +39,13 @@ def _is_recoverable_generation_failure(exc) -> bool:
     mid-generation is the same class of event.  4xx is the caller's request
     (context overflow, auth) and is left to its own handlers.
 
-    Not recoverable: the wire hook's own 502 for a 2xx reply that carried no
-    completion (core.llm_outbound_logger.is_no_completion_answer, read by
-    its error code).  The provider sent nothing, so a re-sample only spends
-    calls; the hook already tells the SDK not to retry it.  Re-sampled, one
+    Not recoverable: the wire hook's own answer that no completion came
+    (core.llm_outbound_logger.is_no_completion_answer, read by its error
+    code): its 502 for a 2xx reply that carried no completion, and its 503
+    for the node's own model still loading when the hook's wait for it ran
+    out (#291E; a re-sample would only wait the same bound again).  The
+    provider sent nothing, so a re-sample only spends calls; the hook
+    already tells the SDK not to retry it.  Re-sampled, one
     entry answering 200 with no choices cost 3 calls and the person got this
     wrapper's fallback sentence as the Assistant's answer (review of
     f8af9b3af); propagated, the turn fails as a failed turn.
@@ -319,10 +322,11 @@ class AgentLightningWrapper:
                         "churn.", _GEN_RETRIES,
                         type(_last_exc).__name__,
                         _describe_llm_failure(_last_exc)[:400])
+                    # States what happened and asks the person for nothing
+                    # (owner ruling 2026-12-02; #291E W2).
                     return (
                         "I had trouble getting a usable response from the "
-                        "model for that step.  Could you rephrase the request, "
-                        "or try breaking it into smaller steps?"
+                        "model for that step."
                     )
 
                 raise

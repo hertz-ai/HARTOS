@@ -17,12 +17,22 @@ WHAT WAS WRONG (audit row H19, parallel path)
 THE RULE
   - a website is read by web_crawler.crawl_url (crawl4ai when it runs, else
     the reader's own plain read) and fitted by web_crawler._fit_for_agent;
-  - a page the reader cannot read is 'URL extraction failed:' and the
+  - a page the reader cannot read is REFUSED (decisions D2): the crawl
+    tools' one refusal, web_crawler.refuse_unread, naming the link and the
     reader's reason; the tool fetches nothing itself;
+  - a reader or a PDF download that raises is not caught here: the
+    executor's one catch answers it (core.tool_logging.refusal_for);
   - a PDF is downloaded and counted, as before;
   - CARRIED OVER, unchanged for every caller: the tool's name, its two
-    arguments, its description, and its three answer shapes ('Extracted from
-    <url>:', 'PDF downloaded (N bytes) ...', 'URL extraction failed: ...').
+    arguments, its description, and its two answer shapes ('Extracted from
+    <url>:', 'PDF downloaded (N bytes) ...').
+
+WHY A REFUSAL, NOT 'URL extraction failed: ...' (#423f, conformance sweep of
+330e79317): core.constants.tool_reply_failed reads only an 'Error:' reply as
+failed, so that text counted as the step's work and a failed read closed the
+step.  The same answer from the crawl tool closed a step live on build #49
+(14 Dec 2026 09:13 IST) and the agent sent weather no tool had returned.  This
+tool is the paper goals' fetch (goal_manager, goal_seeding).
 
     python -m pytest tests/unit/test_data_extraction_reads_through_the_one_page_reader.py -q
 """
@@ -31,6 +41,21 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+
+from core.constants import tool_reply_failed
+from core.tool_refusal import ToolRefused
+
+
+def _refused(call):
+    """The text of the refusal ``call`` raises: what the executor's one catch
+    hands the model (core.tool_logging.refusal_for answers a ToolRefused with
+    its own text).  Fails the test when the call answers instead."""
+    with pytest.raises(ToolRefused) as raised:
+        call()
+    text = str(raised.value)
+    assert tool_reply_failed(text), (
+        'the completion gate must read a failed read as failed: ' + text)
+    return text
 
 URL = 'https://example.org/speech-apps'
 PAGE = ('<html><head><title>Speech apps</title><script>var a = 1;</script>'
@@ -97,9 +122,22 @@ def test_a_pdf_is_downloaded_and_counted_as_before(tool, wire):
                                             'headers': {'User-Agent': 'Mozilla/5.0'}})]
 
 
-def test_a_pdf_download_that_raises_is_answered_as_a_failure(tool, wire):
-    wire.raises = ConnectionError('no route to host')
-    assert tool[1](URL + '.pdf', 'pdf') == 'URL extraction failed: no route to host'
+def _executors_reply(raised):
+    """What the model reads for a tool call that raised: the executor's one
+    catch answers with core.tool_logging.refusal_for (decisions D2)."""
+    from core.tool_logging import refusal_for
+    reply = refusal_for('data_extraction_from_url', raised)
+    assert tool_reply_failed(reply), 'a raised call must read as failed: ' + reply
+    return reply
+
+
+def test_a_pdf_download_that_raises_reaches_the_executors_one_catch(tool, wire):
+    """Not swallowed into a reply the completion gate reads as work."""
+    import requests
+    wire.raises = requests.ConnectionError('no route to host')
+    with pytest.raises(requests.ConnectionError) as raised:
+        tool[1](URL + '.pdf', 'pdf')
+    assert 'no route to host' in _executors_reply(raised.value)
 
 
 # -- the fold: one reader --
@@ -131,54 +169,71 @@ def test_the_tool_asks_no_registry_for_a_crawler(tool, wire, monkeypatch):
     asked = []
     monkeypatch.setattr(st.service_tool_registry, 'get_tool',
                         lambda name: asked.append(name), raising=False)
-    tool[1](URL)
+    _refused(lambda: tool[1](URL))                  # the wire's page: HTTP 404
     assert asked == []
 
 
-# -- a page the reader cannot read is a failure, fetched once (review of
-#    8c595f0db) --
+# -- a page the reader cannot read is refused, fetched once (review of
+#    8c595f0db; #423f) --
 
-def test_a_page_the_reader_cannot_read_fails_in_the_readers_words(tool, wire):
+def test_a_page_the_reader_cannot_read_is_refused_in_the_readers_words(tool, wire):
     wire.page = {'success': False,
                  'error': '404 Client Error: Not Found for url: ' + URL}
-    out = tool[1](URL)
-    assert out == f'URL extraction failed: 404 Client Error: Not Found for url: {URL}'
+    text = _refused(lambda: tool[1](URL))
+    assert f'## {URL}\nFailed: 404 Client Error: Not Found for url: {URL}' in text
     assert wire.crawled == [(URL, 30)]
     assert wire.fetched == [], 'the tool fetches nothing itself'
 
 
+def test_the_refusal_is_the_crawl_tools_own(tool, wire):
+    """One refusal for a failed page read, whichever tool read it: the crawl
+    tools' (web_crawler.refuse_unread), with its what-to-do sentence."""
+    from integrations import web_crawler
+    wire.page = {'success': False, 'error': 'HTTP 404'}
+    text = _refused(lambda: tool[1](URL))
+    with pytest.raises(ToolRefused) as theirs:
+        web_crawler.refuse_unread([(URL, 'HTTP 404')], 'data_extraction_from_url')
+    assert text == str(theirs.value)
+    assert web_crawler._WHAT_TO_DO_ON_A_FAILED_READ.split('.')[0] in text
+
+
 def test_an_error_pages_body_is_never_answered_as_extracted_text(tool, wire):
     wire.body = '<html><body><h1>404</h1><p>This page could not be found.</p></body></html>'
-    out = tool[1](URL)
-    assert not out.startswith('Extracted from'), out
-    assert 'could not be found' not in out
+    text = _refused(lambda: tool[1](URL))
+    assert 'Extracted from' not in text
+    assert 'could not be found' not in text
 
 
-def test_a_reader_answer_with_no_text_is_a_failure(tool, wire):
+def test_a_reader_answer_with_no_text_is_refused(tool, wire):
     wire.page = {'success': True, 'markdown': '', 'word_count': 0}
-    assert tool[1](URL) == 'URL extraction failed: the page had no text to read'
+    assert 'Failed: the page had no text to read' in _refused(lambda: tool[1](URL))
     assert wire.fetched == []
 
 
-def test_a_failed_read_that_still_carries_text_is_a_failure(tool, wire):
+def test_a_failed_read_that_still_carries_text_is_refused(tool, wire):
     wire.page = {'success': False, 'markdown': 'Enable JavaScript to continue.',
                  'error': 'timeout'}
-    out = tool[1](URL)
-    assert out == 'URL extraction failed: timeout'
+    text = _refused(lambda: tool[1](URL))
+    assert 'Failed: timeout' in text
+    assert 'Enable JavaScript' not in text
 
 
-def test_a_reader_that_raises_is_answered_as_a_failure(tool, monkeypatch):
+def test_a_reader_that_raises_reaches_the_executors_one_catch(tool, monkeypatch):
+    """Not swallowed into a reply: the executor's catch answers it
+    (core.tool_logging.refusal_for, an 'Error:' reply read as failed)."""
     from integrations import web_crawler
 
     def boom(url, timeout=30):
         raise RuntimeError('no event loop')
     monkeypatch.setattr(web_crawler, 'crawl_url', boom)
-    assert tool[1](URL) == 'URL extraction failed: no event loop'
+    with pytest.raises(RuntimeError, match='no event loop') as raised:
+        tool[1](URL)
+    assert 'no event loop' in _executors_reply(raised.value)
 
 
 def test_through_the_readers_own_plain_read_a_dead_host_is_asked_once(tool, monkeypatch):
     """The whole path with crawl4ai absent: one requests.get, then the
-    failure.  It was two (the reader's, then the tool's)."""
+    refusal.  It was two (the reader's, then the tool's)."""
     import requests
     from integrations import web_crawler
     asked = []
@@ -189,8 +244,8 @@ def test_through_the_readers_own_plain_read_a_dead_host_is_asked_once(tool, monk
     monkeypatch.setattr(requests, 'get', dead)
     monkeypatch.setattr(web_crawler, '_crawler_available', False)
     monkeypatch.setattr(web_crawler, '_offer_setup', lambda log: None)
-    out = tool[1](URL)
-    assert out == 'URL extraction failed: Max retries exceeded: host is down'
+    text = _refused(lambda: tool[1](URL))
+    assert 'Max retries exceeded: host is down' in text
     assert asked == [URL]
 
 
@@ -223,16 +278,17 @@ def test_a_page_that_was_read_says_why_it_came_without_javascript(tool, wire, mo
 def test_a_page_that_failed_says_why_the_setup_failed_too(tool, wire, monkeypatch):
     _setup_failed(monkeypatch)
     wire.page = {'success': False, 'error': 'Too little content extracted'}
-    assert tool[1](URL) == f'URL extraction failed: Too little content extracted\n[{WHY}]'
+    text = _refused(lambda: tool[1](URL))
+    assert 'Failed: Too little content extracted' in text and WHY in text
 
 
-def test_with_no_failed_setup_both_answers_are_as_before(tool, wire, monkeypatch):
+def test_with_no_failed_setup_nothing_is_added(tool, wire, monkeypatch):
     """Carried over: nothing is added when there is nothing to say."""
     _setup_failed(monkeypatch, note='')
     wire.page = {'success': True, 'markdown': 'Words of the page.', 'word_count': 4}
     assert tool[1](URL) == f'Extracted from {URL}:\nWords of the page.'
     wire.page = {'success': False, 'error': 'HTTP 404'}
-    assert tool[1](URL) == 'URL extraction failed: HTTP 404'
+    assert 'crawl4ai could not be set up' not in _refused(lambda: tool[1](URL))
 
 
 def test_a_pdf_answer_carries_no_note(tool, wire, monkeypatch):
@@ -250,6 +306,6 @@ def test_the_tool_reads_the_readers_real_line(tool, wire, monkeypatch):
     monkeypatch.setattr(web_crawler, '_setup_failure', 'setting crawl4ai up failed: X.',
                         raising=False)
     wire.page = {'success': False, 'error': 'HTTP 404'}
-    assert tool[1](URL) == (
-        'URL extraction failed: HTTP 404\n[crawl4ai could not be set up on this computer, '
-        'so this page is read without JavaScript. setting crawl4ai up failed: X.]')
+    assert ('crawl4ai could not be set up on this computer, so this page is read '
+            'without JavaScript. setting crawl4ai up failed: X.') in _refused(
+                lambda: tool[1](URL))
