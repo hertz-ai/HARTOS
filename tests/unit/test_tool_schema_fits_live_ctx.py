@@ -223,6 +223,30 @@ class ToolSchemaFitsLiveCtx(unittest.TestCase):
         fit_schema_to_ctx(helper)
         self.assertIn('request_tools', _names(helper))
 
+    def test_a_protected_set_that_fills_the_room_still_fits_with_request_tools(self):
+        """request_tools stays whatever the fit decides, so the room must be
+        charged for it FIRST (the docstring's keep order 1).  Ranked with the
+        protected names by registration order, a request_tools registered
+        after them was left uncounted once they filled the room, and the
+        schema went over it (rv_200c N1: 2641 tok against a 2560 room on a
+        4,096 window, the timed job's Helper)."""
+        _pin_ctx(self._restore, 4096)
+        from core.llm_outbound_logger import schema_token_room
+        room = schema_token_room()
+        named = [f'named_{i:02d}' for i in range(40)]
+        helper = _FakeAgent(named)
+        # Registered last, and a little wider than one protected entry, as
+        # the live one is.
+        helper.llm_config['tools'].append(_entry('request_tools', 4))
+        self.assertGreater(_schema_tokens(helper), room,
+                           'fixture must make the protected set overflow')
+        fit_schema_to_ctx(helper, protect=set(named))
+        self.assertIn('request_tools', _names(helper))
+        self.assertLessEqual(
+            _schema_tokens(helper), room,
+            f'the kept schema must fit the room ({room} tok) with '
+            f'request_tools counted in it')
+
     def test_the_actions_own_named_tools_are_kept_first(self):
         """``attach_for_names`` attached them because the action's recipe
         names them; pruning must not undo the one authoritative selector."""

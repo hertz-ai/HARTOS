@@ -158,7 +158,9 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_indic_parler":     (2.0,  1.8),    # 21 Indic languages + English
     "tts_cosyvoice3":       (4.0,  3.5),    # zh/ja/ko/de/es/fr/it/ru, zero-shot
     "tts_chatterbox_ml":    (14.0, 12.0),   # 23 languages, needs 16GB+
-    "tts_kokoro":           (0.5,  0.2),    # 82M neural English, CPU or GPU
+    "tts_kokoro":           (1.0,  0.2),    # 82M neural English, CPU or GPU; audio.cpp
+                                             # CUDA 12.4 measured 941 MB whole-process
+                                             # while speaking (RTX 3070 Laptop, 14 Dec)
     "tts_neutts":           (0.7,  0.4),    # NeuTTS Air 748M, Q4 GGUF ~600MB
                                              # — CPU-friendly (RTF<0.5 on i5),
                                              # GPU optional.  Budget covers

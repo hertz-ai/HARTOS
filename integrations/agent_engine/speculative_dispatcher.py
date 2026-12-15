@@ -2415,10 +2415,13 @@ class SpeculativeDispatcher:
                 }
                 _draft_start = time.time()
                 # resend=False: one send, so the wait is the budget named
-                # above.  pooled_post re-sends once after a read timeout inside
+                # above (pooled_post re-sends once after a read timeout inside
                 # the scheduler slot, which on the main port made the draft
-                # wait 2.1x its timeout (~240 s on a no-GPU box; review of
-                # HARTOS #165, S1).
+                # wait 2.1x its timeout: ~240 s on a no-GPU box; review of
+                # HARTOS #165, S1), and a model still loading is not waited on
+                # here (#291E W1e).  This is a fast first guess; a person's
+                # casual turn falls through on '' to the casual call, which
+                # does the one wait.
                 resp = _pooled_post(
                     _draft_url,
                     json=_draft_body,

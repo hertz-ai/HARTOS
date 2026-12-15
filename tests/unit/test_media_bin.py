@@ -67,9 +67,13 @@ VERSION_TEXT = ("ffmpeg version 7.1-essentials_build-www.gyan.dev Copyright (c) 
 
 
 @pytest.fixture(autouse=True)
-def _fresh_caches():
+def _fresh_caches(monkeypatch):
     """get_ffmpeg / ffmpeg_filters / ffmpeg_caps are process-cached; every
-    test starts cold."""
+    test starts cold, with no filter declared.  The process's own declared
+    filters come back afterwards (monkeypatch): render declares drawtext once,
+    at import, so a floor cleared here would leave every later reel test in
+    this pytest worker on a binary without drawtext."""
+    monkeypatch.setattr(media_bin, '_needed', frozenset())
     caches = (media_bin.get_ffmpeg, media_bin.ffmpeg_filters, media_bin.ffmpeg_caps)
     for cached in caches:
         cached.cache_clear()
@@ -212,22 +216,45 @@ def test_parse_caps_on_empty_text_finds_nothing():
     assert caps.version == ''
 
 
-class _ScriptedFFmpeg:
-    """Stands in for run_bounded: answers the listings, records every call."""
+def _key(path):
+    return os.path.normcase(os.path.abspath(path))
 
-    def __init__(self, *, encoders=ENCODERS_TEXT, nvenc_rc=0, listing_rc=0, filters_rc=0):
+
+class _ScriptedFFmpeg:
+    """Stands in for run_bounded: answers the listings, records every call.
+
+    ``filters_by_exe`` answers ``-filters`` per binary (cmd[0]): a listing
+    text, a BoundedResult, or an exception to raise; any other binary gets
+    FILTERS_TEXT."""
+
+    def __init__(self, *, encoders=ENCODERS_TEXT, nvenc_rc=0, listing_rc=0, filters_rc=0,
+                 filters_by_exe=None):
         self.calls = []
         self.encoders = encoders
         self.nvenc_rc = nvenc_rc
         self.listing_rc = listing_rc
         self.filters_rc = filters_rc
+        self.filters_by_exe = {}
+        for exe, answer in (filters_by_exe or {}).items():
+            self.answer_filters(exe, answer)
+
+    def answer_filters(self, exe, answer):
+        self.filters_by_exe[_key(exe)] = answer
+
+    def _filters(self, exe):
+        answer = self.filters_by_exe.get(_key(exe), FILTERS_TEXT)
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, BoundedResult):
+            return answer
+        return BoundedResult(self.filters_rc, answer, '')
 
     def __call__(self, cmd, timeout=5.0, **kwargs):
         self.calls.append((list(cmd), timeout, kwargs))
         if '-encoders' in cmd:
             return BoundedResult(self.listing_rc, self.encoders, '')
         if '-filters' in cmd:
-            return BoundedResult(self.filters_rc, FILTERS_TEXT, '')
+            return self._filters(cmd[0])
         if '-version' in cmd:
             return BoundedResult(0, VERSION_TEXT, '')
         if 'h264_nvenc' in cmd:
@@ -318,6 +345,221 @@ def test_a_failed_filter_listing_raises_and_is_not_remembered(monkeypatch):
     fake.filters_rc = 0
     assert 'zscale' in media_bin.ffmpeg_filters()
     assert 'zscale' in media_bin.ffmpeg_caps().filters
+
+
+# ── a declared filter picks between the candidates ────────────────────────
+#
+# The Linux imageio-ffmpeg wheel (7.0.2) has no drawtext, so every reel with
+# hook text exited 8 on the CI runner (hartos-c9 ci_1211 causes, row B),
+# while the distribution's ffmpeg on PATH has it.  render declares drawtext
+# (prefer_ffmpeg); the locator keeps imageio-then-PATH order and passes over
+# a candidate whose -filters listing lacks a declared filter.
+
+FILTERS_NO_DRAWTEXT = '\n'.join(l for l in FILTERS_TEXT.splitlines() if 'drawtext' not in l)
+
+
+def _same(a, b):
+    return a is not None and _key(a) == _key(b)
+
+
+def _two_candidates(tmp_path, monkeypatch, *, bundled_filters, path_filters):
+    """imageio's bundle and an ffmpeg on PATH, each answering its own
+    -filters; returns (bundled, on_path, the scripted run_bounded)."""
+    bundled = _fake_binary(tmp_path, 'ffmpeg-bundled')
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    on_path = _fake_binary(bin_dir)
+    monkeypatch.delenv('IMAGEIO_FFMPEG_EXE', raising=False)
+    monkeypatch.setenv('PATH', str(bin_dir))
+    fake = _ScriptedFFmpeg(filters_by_exe={bundled: bundled_filters, on_path: path_filters})
+    monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', fake)
+    return bundled, on_path, fake
+
+
+def _imageio_finds(path, asked=None):
+    """imageio_ffmpeg swapped for one whose lookup answers ``path`` (and
+    counts each lookup in ``asked``, a list, when given)."""
+    def _lookup():
+        if asked is not None:
+            asked.append(path)
+        return path
+    return swap_modules({'imageio_ffmpeg': _fake_imageio(_lookup)})
+
+
+def test_a_declared_filter_passes_over_a_bundled_binary_without_it(tmp_path, monkeypatch):
+    bundled, on_path, fake = _two_candidates(tmp_path, monkeypatch,
+                                             bundled_filters=FILTERS_NO_DRAWTEXT,
+                                             path_filters=FILTERS_TEXT)
+    media_bin.prefer_ffmpeg({'drawtext'})
+    with _imageio_finds(bundled):
+        found = media_bin.get_ffmpeg()
+    assert _same(found, on_path)
+    assert 'drawtext' in media_bin.ffmpeg_filters()
+    listed = sorted(_key(c[0][0]) for c in fake.listings('-filters'))
+    assert listed == sorted([_key(bundled), _key(on_path)])   # ffmpeg_filters reused PATH's
+
+
+def test_nothing_declared_keeps_todays_order_and_runs_no_ffmpeg(tmp_path, monkeypatch):
+    """An STT-only process declares nothing: the first candidate, as before,
+    and no listing at all."""
+    bundled, _on_path, fake = _two_candidates(tmp_path, monkeypatch,
+                                              bundled_filters=FILTERS_NO_DRAWTEXT,
+                                              path_filters=FILTERS_TEXT)
+    with _imageio_finds(bundled):
+        assert _same(media_bin.get_ffmpeg(), bundled)
+    assert fake.calls == []
+
+
+def test_when_no_candidate_has_the_filter_the_first_is_kept_and_one_warning_says_why(
+        tmp_path, monkeypatch, caplog):
+    bundled, on_path, _fake = _two_candidates(tmp_path, monkeypatch,
+                                              bundled_filters=FILTERS_NO_DRAWTEXT,
+                                              path_filters=FILTERS_NO_DRAWTEXT)
+    media_bin.prefer_ffmpeg({'drawtext'})
+    with _imageio_finds(bundled), caplog.at_level('INFO', logger=media_bin.logger.name):
+        assert _same(media_bin.get_ffmpeg(), bundled)
+    warnings = [r.getMessage() for r in caplog.records
+                if r.name == media_bin.logger.name and r.levelname == 'WARNING']
+    assert len(warnings) == 1
+    said = os.path.normcase(warnings[0])
+    assert 'drawtext' in said
+    assert os.path.normcase(bundled) in said and os.path.normcase(on_path) in said
+
+
+def test_the_explicit_override_wins_and_is_never_listed(tmp_path, monkeypatch):
+    exe = _fake_binary(tmp_path, 'my-ffmpeg')
+    monkeypatch.setenv('IMAGEIO_FFMPEG_EXE', exe)
+    fake = _ScriptedFFmpeg(filters_by_exe={exe: FILTERS_NO_DRAWTEXT})
+    monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', fake)
+    media_bin.prefer_ffmpeg({'drawtext'})
+    with swap_modules({'imageio_ffmpeg': _fake_imageio(_imageio_must_not_be_asked)}):
+        assert media_bin.get_ffmpeg() == exe
+    assert fake.calls == []
+
+
+def test_a_grown_floor_picks_again_and_ffmpeg_filters_follows(tmp_path, monkeypatch):
+    bundled, on_path, fake = _two_candidates(tmp_path, monkeypatch,
+                                             bundled_filters=FILTERS_NO_DRAWTEXT,
+                                             path_filters=FILTERS_TEXT)
+    with _imageio_finds(bundled):
+        assert _same(media_bin.get_ffmpeg(), bundled)
+        assert 'drawtext' not in media_bin.ffmpeg_filters()
+        media_bin.prefer_ffmpeg({'drawtext'})
+        assert _same(media_bin.get_ffmpeg(), on_path)
+        assert 'drawtext' in media_bin.ffmpeg_filters()
+    # The bundle's listing was made once and reused by the second pick.
+    assert len(fake.listings('-filters')) == 2
+
+
+def test_declaring_runs_no_ffmpeg_and_repeating_a_declaration_keeps_the_pick(tmp_path,
+                                                                            monkeypatch):
+    bundled, _on_path, fake = _two_candidates(tmp_path, monkeypatch,
+                                              bundled_filters=FILTERS_TEXT,
+                                              path_filters=FILTERS_TEXT)
+    asked = []
+    with _imageio_finds(bundled, asked):
+        media_bin.prefer_ffmpeg({'drawtext'})
+        media_bin.prefer_ffmpeg({'drawtext', 'scale'})
+        assert fake.calls == [] and asked == []
+        assert _same(media_bin.get_ffmpeg(), bundled)
+        media_bin.prefer_ffmpeg({'drawtext'})           # nothing new: the pick stands
+        assert _same(media_bin.get_ffmpeg(), bundled)
+    assert len(asked) == 1
+    assert len(fake.listings('-filters')) == 1
+
+
+def test_each_binary_is_listed_once_per_process(tmp_path, monkeypatch):
+    bundled, on_path, fake = _two_candidates(tmp_path, monkeypatch,
+                                             bundled_filters=FILTERS_NO_DRAWTEXT,
+                                             path_filters=FILTERS_TEXT)
+    media_bin.prefer_ffmpeg({'drawtext'})
+    with _imageio_finds(bundled):
+        assert _same(media_bin.get_ffmpeg(), on_path)
+        media_bin.get_ffmpeg.cache_clear()              # a pick forgotten, not its listings
+        assert _same(media_bin.get_ffmpeg(), on_path)
+    assert len(fake.listings('-filters')) == 2
+
+
+@pytest.mark.parametrize('failure', [
+    PermissionError(13, 'Permission denied'),           # a noexec mount, a locked file
+    OSError(8, 'Exec format error'),                    # a binary for another machine
+    FileNotFoundError(2, 'No such file or directory'),  # gone since it was found
+    BoundedResult(1, '', 'Segmentation fault'),         # it ran and failed
+    BoundedResult(-1, '', '', timed_out=True),          # it hung past the bound
+], ids=['permission', 'exec_format', 'vanished', 'exit_1', 'timed_out'])
+def test_a_candidate_that_cannot_list_is_passed_over_and_listed_again_next_time(
+        tmp_path, monkeypatch, caplog, failure):
+    bundled, on_path, fake = _two_candidates(tmp_path, monkeypatch,
+                                             bundled_filters=failure,
+                                             path_filters=FILTERS_TEXT)
+    media_bin.prefer_ffmpeg({'drawtext'})
+    with _imageio_finds(bundled), caplog.at_level('INFO', logger=media_bin.logger.name):
+        assert _same(media_bin.get_ffmpeg(), on_path)
+        fake.answer_filters(bundled, FILTERS_TEXT)
+        media_bin.get_ffmpeg.cache_clear()
+        assert _same(media_bin.get_ffmpeg(), bundled)   # the failure was not kept
+    assert any(os.path.normcase(bundled) in os.path.normcase(r.getMessage())
+               for r in caplog.records if r.levelname == 'INFO')
+
+
+def test_a_filter_declared_while_a_locate_runs_is_applied(tmp_path, monkeypatch):
+    """The lock's job (design review H6): an STT chunk starts a locate with
+    nothing declared; render's import declares drawtext before that locate
+    ends.  The pick made without the floor must not be the one that stays."""
+    bundled, on_path, _fake = _two_candidates(tmp_path, monkeypatch,
+                                              bundled_filters=FILTERS_NO_DRAWTEXT,
+                                              path_filters=FILTERS_TEXT)
+    entered, release = threading.Event(), threading.Event()
+
+    def _slow_lookup():
+        entered.set()
+        release.wait(10)
+        return bundled
+
+    with swap_modules({'imageio_ffmpeg': _fake_imageio(_slow_lookup)}):
+        stt = threading.Thread(target=media_bin.get_ffmpeg, daemon=True)
+        stt.start()
+        assert entered.wait(10)
+        declare = threading.Thread(target=media_bin.prefer_ffmpeg, args=({'drawtext'},),
+                                   daemon=True)
+        declare.start()
+        declare.join(0.5)              # unheld, the declaration lands mid-locate here
+        release.set()
+        stt.join(10)
+        declare.join(10)
+        assert not stt.is_alive() and not declare.is_alive()
+        found = media_bin.get_ffmpeg()
+    assert _same(found, on_path)
+
+
+def test_forgetting_the_pick_while_a_locate_runs_is_not_lost(tmp_path, monkeypatch):
+    """get_ffmpeg.cache_clear() waits for a locate in progress (design review
+    H2), so the binary that locate stores is forgotten too."""
+    bundled, _on_path, _fake = _two_candidates(tmp_path, monkeypatch,
+                                               bundled_filters=FILTERS_TEXT,
+                                               path_filters=FILTERS_TEXT)
+    entered, release = threading.Event(), threading.Event()
+    asked = []
+
+    def _slow_lookup():
+        asked.append(bundled)
+        entered.set()
+        release.wait(10)
+        return bundled
+
+    with swap_modules({'imageio_ffmpeg': _fake_imageio(_slow_lookup)}):
+        first = threading.Thread(target=media_bin.get_ffmpeg, daemon=True)
+        first.start()
+        assert entered.wait(10)
+        forget = threading.Thread(target=media_bin.get_ffmpeg.cache_clear, daemon=True)
+        forget.start()
+        forget.join(0.5)
+        release.set()
+        first.join(10)
+        forget.join(10)
+        assert not first.is_alive() and not forget.is_alive()
+        assert _same(media_bin.get_ffmpeg(), bundled)
+    assert len(asked) == 2             # looked up again after the forget
 
 
 # ── running ───────────────────────────────────────────────────────────────
@@ -418,6 +660,10 @@ _ENDLESS = ['-re', '-f', 'lavfi', '-i', 'testsrc2=size=64x36:rate=30']
 
 @requires_ffmpeg
 def test_real_listings_parse():
+    # What render declares at import (the fixture starts each test with
+    # nothing declared); on Linux the imageio wheel has no drawtext and the
+    # distribution's ffmpeg on PATH does.
+    media_bin.prefer_ffmpeg({'drawtext'})
     enc = media_bin.run_ffmpeg(['-encoders'], timeout_s=60)
     flt = media_bin.run_ffmpeg(['-filters'], timeout_s=60)
     ver = media_bin.run_ffmpeg(['-version'], timeout_s=60)

@@ -123,6 +123,13 @@ ALIASES: tuple = (
     # the phone on the LAN, on the relay and with no internet (owner 12-02).  The URL the phone
     # gets is this row's cloud URL (cloud_url_for); with no desktop linked it goes to central.
     Alias('GET', CLOUD, '/uploads/', '/uploads/'),
+    # A spoken sentence this desktop made (Nunba routes/chatbot_routes.py /tts/audio/<filename>):
+    # the voice event names /tts/audio/<file>, and off the home network the phone cannot reach
+    # the desktop's LAN address.  Measured 13 Dec 18:01:01 on the S23 with the relay link up:
+    # every sentence timed out after 8 s, so the agent was silent over the internet (#282).
+    # The phone asks for it over the device link as for a portrait; a sentence WAV is far
+    # under the adapter's 4 MB.
+    Alias('GET', CLOUD, '/tts/audio/', '/tts/audio/'),
 )
 
 
