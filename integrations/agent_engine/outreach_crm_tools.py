@@ -614,8 +614,9 @@ def verify_outgoing_email(to_email: str, subject: str, html: str) -> Optional[Di
 _prospect_lock = threading.Lock()
 
 # ── Local prospect store (file-backed, works without Erxes) ──
-# In the node's agent-data folder, where its ledgers are, never the code
-# folder: a reinstall replaces that, and on NixOS it is read-only (#386).
+# The node's agent-data folder, as core.cache_loaders._resolve_agent_data_dir
+# decides it (where its ledgers are), never a path built from this file's
+# place (#386).  On central and a dev checkout that is <code root>/agent_data.
 _PROSPECT_FILE = os.path.join(AGENT_DATA_DIR, 'outreach_prospects.json')
 
 

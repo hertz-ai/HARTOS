@@ -645,6 +645,19 @@ def test_the_timeout_exit_answers_a_pause_made_in_the_last_round(create_env, mon
     assert _action_file(env, 2) is None, 'the turn went on past the pause'
 
 
+def _verdict_flows(env, monkeypatch):
+    """The flow the verdict pickup names on each verdict it hands to
+    lifecycle_hook_process_verifier_response, in order."""
+    seen = []
+    real = env.cr.lifecycle_hook_process_verifier_response
+
+    def _spy(user_prompt, json_obj, user_tasks, flow=None):
+        seen.append(flow)
+        return real(user_prompt, json_obj, user_tasks, flow=flow)
+    monkeypatch.setattr(env.cr, 'lifecycle_hook_process_verifier_response', _spy)
+    return seen
+
+
 def test_every_verdict_is_judged_in_the_flow_it_belongs_to(create_env, monkeypatch):
     """rv_f6b3's review of f6b37ae14: a recorded answer stands as a step's
     receipt only in its own flow, and only the create loop knows which flow
@@ -653,13 +666,23 @@ def test_every_verdict_is_judged_in_the_flow_it_belongs_to(create_env, monkeypat
     a pickup that named none would leave every asking step without its
     receipt again (#320)."""
     env = create_env
-    seen = []
-    real = env.cr.lifecycle_hook_process_verifier_response
-
-    def _spy(user_prompt, json_obj, user_tasks, flow=None):
-        seen.append(flow)
-        return real(user_prompt, json_obj, user_tasks, flow=flow)
-    monkeypatch.setattr(env.cr, 'lifecycle_hook_process_verifier_response', _spy)
+    seen = _verdict_flows(env, monkeypatch)
     _run(env)
     assert seen, 'no verdict reached the hook'
     assert all(f == 0 for f in seen), seen
+
+
+def test_a_second_flows_verdicts_are_judged_in_that_flow(create_env, monkeypatch):
+    """rv_a046's review of a046ad3a1: the test above runs flow 0 only, so a
+    pickup that named flow 0 on every verdict passed it.  A two-flow plan
+    run to its end: flow 0's verdicts name flow 0, then flow 1's name 1."""
+    # Imported here: that module imports this harness at its top.
+    from tests.unit.test_an_approved_plan_runs_autonomously import _two_flow_plan
+    env = create_env
+    _two_flow_plan(env)
+    seen = _verdict_flows(env, monkeypatch)
+    replies = _run(env)
+    assert (env.prompts / f'{PROMPT_ID}_1_recipe.json').exists(), (
+        f'the run never finished flow 1; replies {replies!r}')
+    assert 1 in seen, f'no verdict of flow 1 named flow 1: {seen!r}'
+    assert seen == sorted(seen) and set(seen) == {0, 1}, seen
