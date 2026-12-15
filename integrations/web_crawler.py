@@ -650,19 +650,12 @@ def _thin_and_cut(content: str, budget: int, marker: str) -> str:
     return content[:end] + marker
 
 
-# Elements a browser starts on a line or in a box of their own: what one
-# holds is not part of the word before or after it.
-_BLOCK_TAGS = frozenset((
-    'address', 'article', 'aside', 'blockquote', 'br', 'caption', 'dd',
-    'details', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'form',
-    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li', 'main', 'ol', 'option',
-    'p', 'pre', 'section', 'summary', 'table', 'tbody', 'td', 'tfoot', 'th',
-    'thead', 'tr', 'ul'))
-
-
 def _keep_words_apart(soup) -> None:
-    """Put a space on both sides of every block element (_BLOCK_TAGS), so
-    get_text() does not run the words of two boxes together.  A page sent
+    """Put a space on both sides of every element a line starts and ends at
+    (core.constants.HTML_LINE_ELEMENTS, the one list the email reader uses
+    too), so get_text() does not run the words of two boxes together.  This
+    module kept a shorter copy, and "<center>Welcome</center><center>Today
+    </center>" read "WelcomeToday" (fold F-D1-8, 14 Dec 2026).  A page sent
     without line breaks gave "ItemPriceRice42Dal95" for a table and
     "...00000Emailsales@ex.org" for two lines of labels (review of
     8c595f0db, measured on this fallback).  The spaces are collapsed with
@@ -677,8 +670,9 @@ def _keep_words_apart(soup) -> None:
     5fcacc57d).  A label and its value in two neighbouring spans with no
     whitespace between them read joined ("Phone:+91"), as they did before
     5fcacc57d."""
+    from core.constants import HTML_LINE_ELEMENTS
     for el in soup.find_all(True):
-        if el.name in _BLOCK_TAGS:
+        if el.name in HTML_LINE_ELEMENTS:
             el.insert_before(' ')
             el.insert_after(' ')
 
@@ -838,6 +832,21 @@ def _bounded_text(resp) -> tuple:
     return text, len(body), cut
 
 
+#: Markup that makes a browser show more than a page's own text: a script
+#: (or the noscript text shown in its place), a frame, an embedded object,
+#: or a meta refresh (the page reloads, or moves on to another).  A short
+#: page with none of these is all a browser shows of it: live 2026-12-14
+#: (build #49) the whole of wttr.in's one-line weather page was refused as
+#: "too little".  It runs on every short page, and a search holds the GIL,
+#: so it must stay linear on any input (rv_4605): a meta's attributes are
+#: read only up to the next '<' or '>', so two metas' spans never overlap,
+#: and a run of spaces before "refresh" can be split one way only.
+_SHOWS_MORE_IN_A_BROWSER = re.compile(
+    r'<(?:script|noscript|iframe|frame|object|embed)\b'
+    r'|<meta\b[^<>]*\bhttp-equiv\s*=\s*(?:["\']\s*)?refresh\b',
+    re.IGNORECASE)
+
+
 def _fallback_fetch(url: str, timeout: int, log: _ProgressLog) -> dict:
     """Fallback: requests + BeautifulSoup. No browser needed.
 
@@ -870,10 +879,13 @@ def _fallback_fetch(url: str, timeout: int, log: _ProgressLog) -> dict:
 
         cleaned = _page_text(html, getattr(resp, 'url', None) or url)
         # Too little content is judged on the words alone: a page whose HTML
-        # holds only a logo still needs JavaScript to be read.
+        # holds only a logo still needs JavaScript to be read.  Short words
+        # are refused only when the page shows more in a browser
+        # (_SHOWS_MORE_IN_A_BROWSER); otherwise they are the whole page.
         words_only = re.sub(r' ?' + _PICTURE_LINK, '', cleaned).strip()
 
-        if not words_only or len(words_only) < 50:
+        if not words_only or (len(words_only) < 50
+                              and _SHOWS_MORE_IN_A_BROWSER.search(html)):
             log.step("Too little content after cleanup")
             return {'success': False, 'url': url, 'error': 'Too little content extracted'}
 
@@ -1265,38 +1277,63 @@ _WHAT_TO_DO_ON_A_FAILED_READ = (
     "say so plainly instead of answering from memory.")
 
 
-def crawl_url_for_agent(url: str, timeout: int = 30) -> str:
-    """
-    Crawl a URL and return a string for the LangChain agent.
+def _failed_page(url: str, error) -> str:
+    """A page that could not be read, as the crawl tools say it: the page,
+    why, and the links the search gave when no search gave this one."""
+    note = _not_searched_note(url)
+    return f"\n## {url}\nFailed: {error}" + (f"\n{note}" if note else '')
 
-    A page read is the page and then the crawl's progress
-    (agent_page_text); a failed read is the progress, then why it failed
-    and what to do.
+
+def refuse_unread(pages, tool) -> None:
+    """Raise the refusal for a crawl that read no page.  ``pages`` is the
+    (url, error) of each page asked for; ``tool`` is the name the call was
+    made by (core.tool_refusal.refuse names it 'tool' when not given).
+    Public: every tool that reads a page through crawl_url refuses an
+    unread page with it (core.agent_tools.data_extraction_from_url too,
+    #423f), so a failed read says the same thing whichever tool read it.
+
+    A refusal, not an answer (decisions D2: a call that could not be done
+    raises ToolRefused, answered once by the executor's catch).  Returned as
+    text, "FAILED: <url>" read as a call that worked (it is none of the
+    failure forms core.constants.tool_reply_failed reads), so the
+    completion gate took it as the step's work: live on
+    build #49, 14 Dec 2026 09:13 IST (request 1797219769), a step naming
+    crawl4ai closed on two failed reads of wttr.in and the agent sent
+    weather it made up, twice.  A failed crawl4ai setup is said here
+    because the crawl's progress, which carried it, is not part of a
+    refusal (setup_failure_note)."""
+    from core.tool_refusal import RETRY_AFTER_FIX, ToolRefused
+    problem = ("no page could be read:"
+               + ''.join(_failed_page(url, error) for url, error in pages)
+               if pages else "the call named no link")
+    setup = setup_failure_note()
+    if setup:
+        problem += '\n' + setup
+    raise ToolRefused(tool, problem, _WHAT_TO_DO_ON_A_FAILED_READ,
+                      retry=RETRY_AFTER_FIX)
+
+
+def crawl_url_for_agent(url: str, timeout: int = 30,
+                        tool: Optional[str] = None) -> str:
+    """
+    Crawl a URL and return a string for the agent: the page and then the
+    crawl's progress (agent_page_text).  A page that could not be read
+    raises ToolRefused (refuse_unread); ``tool`` is the name the call was
+    made by.
     """
     result = crawl_url(url, timeout)
-    if result['success']:
-        return agent_page_text(result, url)
-
-    parts = []
-    # Intermediate progress: the steps that led to the failure
-    if result.get('progress'):
-        parts.append("--- Progress ---")
-        parts.append(result['progress'])
-        parts.append("--- Result ---")
-
-    parts.append(f"FAILED: {url}")
-    parts.append(f"Error: {result['error']}")
-    parts.append(_WHAT_TO_DO_ON_A_FAILED_READ)
-    note = _not_searched_note(url)
-    if note:
-        parts.append(note)
-    return "\n".join(parts)
+    if not result['success']:
+        refuse_unread([(url, result['error'])], tool)
+    return agent_page_text(result, url)
 
 
-def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
+def crawl_urls_for_agent(urls: List[str], timeout: int = 30,
+                         tool: Optional[str] = None) -> str:
     """
     Crawl multiple URLs and return combined agent-readable output: each
-    page (or why it failed), then the batch's progress.
+    page (or why it failed), then the batch's progress.  A crawl that read
+    none of them raises ToolRefused (refuse_unread); ``tool`` is the name
+    the call was made by.
 
     The pages come first for the reason agent_page_text puts one page
     first: a reader that cuts a long tool result keeps its head.  With the
@@ -1305,17 +1342,16 @@ def crawl_urls_for_agent(urls: List[str], timeout: int = 30) -> str:
     (rv_feed1 on 1d0025e91, task #319).
     """
     results = crawl_urls(urls, timeout)
+    success_count = sum(1 for r in results if r['success'])
+    if not success_count:
+        refuse_unread([(r['url'], r['error']) for r in results], tool)
     parts = []
-    success_count = 0
     for r in results:
         if r['success']:
-            success_count += 1
             content = _fit_for_agent(r['markdown'], 4000, " [truncated]")
             parts.append(f"\n## {r['url']}\nWords: {r['word_count']}\n{content}")
         else:
-            note = _not_searched_note(r['url'])
-            parts.append(f"\n## {r['url']}\nFailed: {r['error']}"
-                         + (f"\n{note}" if note else ''))
+            parts.append(_failed_page(r['url'], r['error']))
     # Said once, after the pages, when one failed (rv_feed1 on c4209c97a:
     # the list said only "Failed: <error>").
     if success_count < len(results):

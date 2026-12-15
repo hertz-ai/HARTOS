@@ -72,6 +72,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from core.tool_refusal import ToolRefused
 from integrations import web_crawler as wc
 
 URL = 'https://www.example.org/post/outcomes'
@@ -315,6 +316,15 @@ def _serve_js_only(monkeypatch):
     return fetched
 
 
+def _refused(url):
+    """What the agent tool tells the model about a page that failed: the
+    refusal it raises (a crawl that read no page is refused since #423,
+    14 Dec 2026)."""
+    with pytest.raises(ToolRefused) as refused:
+        wc.crawl_url_for_agent(url)
+    return str(refused.value)
+
+
 def test_a_page_the_browser_read_and_that_timed_out_fails_honestly(monkeypatch):
     _real_browser(monkeypatch, arun=_timed_out, takes=_page_timeout)
     fetched = _serve_js_only(monkeypatch)
@@ -322,8 +332,8 @@ def test_a_page_the_browser_read_and_that_timed_out_fails_honestly(monkeypatch):
     assert result['success'] is False, result
     assert 'Timeout 30000ms exceeded' in result['error'], result
     assert fetched == [], 'the page was read a second time'
-    out = wc.crawl_url_for_agent(URL)
-    assert 'FAILED' in out and 'enable JavaScript' not in out, out
+    out = _refused(URL)
+    assert 'Failed: ' in out and 'enable JavaScript' not in out, out
 
 
 def test_a_batch_keeps_each_failure_the_browser_read(monkeypatch):
@@ -388,8 +398,8 @@ def test_a_catch_all_at_or_after_the_page_timeout_is_the_page_timing_out(monkeyp
     result = wc.crawl_url(URL)
     assert result['success'] is False and 'Timeout 60000ms exceeded' in result['error'], result
     assert fetched == [], 'the page was read a second time'
-    out = wc.crawl_url_for_agent(URL)
-    assert 'FAILED' in out and 'Timeout 60000ms exceeded' in out, out
+    out = _refused(URL)
+    assert 'Failed: ' in out and 'Timeout 60000ms exceeded' in out, out
     assert 'enable JavaScript' not in out, out
     results = wc.crawl_urls([URL, URL + '/2'])
     assert [r['success'] for r in results] == [False, False] and fetched == [], results

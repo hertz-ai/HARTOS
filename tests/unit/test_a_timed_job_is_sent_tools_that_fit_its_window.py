@@ -28,8 +28,9 @@ from tests.unit.test_create_loop_end_to_end import (  # noqa: F401  (fixture)
 NAMED = 'send_install_link'
 JOB_STEP = f"Send the app's install link to the person's phone with {NAMED}"
 N_CTX = 8192
-#: Three requests in a row; on this window the third took NAMED off when the
-#: kept set was not recorded on the Helper (rv_782d F1).
+#: Three requests in a row; on this window the first ('validate json
+#: response') took NAMED off when the kept set was not recorded on the
+#: Helper (rv_782d F1; measured on 782d2f0fd's code, rv_200c N2).
 REQUESTS = ('validate json response', 'list my upcoming meetings',
             'post to a telegram channel')
 

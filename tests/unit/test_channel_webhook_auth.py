@@ -290,9 +290,28 @@ def _send_client(loop=None, send_impl=None, calls=None):
     return app.test_client(), integration, calls
 
 
+_SEND_ENV = ('NUNBA_BUNDLED', 'HEVOLVE_API_KEY', 'HEVOLVE_TRUST_KONG',
+             'HEVOLVE_NODE_TIER')
+
+
 def _clear_send_env():
-    for k in ('NUNBA_BUNDLED', 'HEVOLVE_API_KEY', 'HEVOLVE_TRUST_KONG'):
+    for k in _SEND_ENV:
         os.environ.pop(k, None)
+
+
+def _account(**attrs):
+    """A users row as the token lookup returns it (the #121 test's _user)."""
+    user = MagicMock()
+    user.id = attrs.pop('id', 7)
+    user.role = attrs.pop('role', 'flat')
+    user.is_admin = attrs.pop('is_admin', False)
+    user.is_moderator = False
+    return user
+
+
+def _signed_jwt(user_id='7'):
+    from integrations.social.auth import generate_jwt
+    return generate_jwt(user_id, 'u' + user_id)
 
 
 class RegisterStatusRoutesOnExistingIntegration(unittest.TestCase):
@@ -363,12 +382,17 @@ class ChannelSendRefusesUnauthenticatedCallers(unittest.TestCase):
     """POST /channels/send is an outbound relay: unauthenticated it lets any
     reachable caller send a message through any registered channel to any
     chat_id. Unlike /channels/webhook it shipped with NO gate and sits in
-    neither middleware protected tuple, so it was public on every tier."""
+    neither middleware protected tuple, so it was public on every tier.
+
+    A signed-in caller sends only if it may configure this node, the #121
+    rule (may_configure_node): on central the operator, elsewhere the one
+    person using it.  Any decodable JWT used to pass on every tier, so a
+    self-registered account relayed through central's bot (#132).  Only the
+    token lookup is stubbed, as in the #121 test; the real route and the
+    real rule run."""
 
     def setUp(self):
-        self._saved = {k: os.environ.get(k)
-                       for k in ('NUNBA_BUNDLED', 'HEVOLVE_API_KEY',
-                                 'HEVOLVE_TRUST_KONG')}
+        self._saved = {k: os.environ.get(k) for k in _SEND_ENV}
         _clear_send_env()
         self._rl = _RealLoop()
 
@@ -413,23 +437,54 @@ class ChannelSendRefusesUnauthenticatedCallers(unittest.TestCase):
         self.assertEqual(401, r.status_code)
         self.assertEqual([], calls)
 
-    def test_a_valid_BEARER_jwt_is_accepted(self):
-        """Reuses the canonical integrations.social.auth.decode_jwt verifier."""
-        with patch('integrations.social.auth.decode_jwt',
-                   return_value={'user_id': '10077', 'scope': 'local'}):
+    def _send_as(self, account, tier, token=None, db=None):
+        """POST /channels/send with a Bearer the lookup resolves to
+        ``account`` on a node of ``tier``.  Returns (response, relayed, db)."""
+        os.environ['HEVOLVE_NODE_TIER'] = tier
+        db = db if db is not None else MagicMock()
+        token = token or _signed_jwt()
+        with patch('integrations.social.auth._get_user_from_token',
+                   return_value=(account, db)):
             c, _integ, calls = _send_client(loop=self._rl.loop)
             r = c.post('/channels/send', data=SEND_BODY,
                        content_type='application/json',
-                       headers={'Authorization': 'Bearer good.jwt.token'})
+                       headers={'Authorization': f'Bearer {token}'})
+        return r, calls, db
+
+    def test_a_signed_in_account_sends_on_a_desktop(self):
+        r, calls, _ = self._send_as(_account(), tier='flat')
         self.assertNotEqual(401, r.status_code)
         self.assertEqual(1, len(calls))
 
+    def test_a_plain_account_cannot_send_through_centrals_channels(self):
+        r, calls, _ = self._send_as(_account(), tier='central')
+        self.assertEqual(401, r.status_code,
+                         "a self-registered account relayed through central's "
+                         "bot to any chat_id (#132)")
+        self.assertEqual([], calls)
+
+    def test_the_operator_sends_on_central(self):
+        r, calls, _ = self._send_as(_account(role='central'), tier='central')
+        self.assertNotEqual(401, r.status_code)
+        self.assertEqual(1, len(calls))
+
+    def test_a_token_whose_account_is_gone_sends_nothing(self):
+        """A signed token for an account the lookup refuses (deleted or
+        banned) used to relay: only the signature was checked."""
+        r, calls, _ = self._send_as(None, tier='flat')
+        self.assertEqual(401, r.status_code)
+        self.assertEqual([], calls)
+
+    def test_the_lookup_session_is_closed_either_way(self):
+        for account in (_account(), _account(role='central')):
+            db = MagicMock()
+            self._send_as(account, tier='central', db=db)
+            db.close.assert_called_once()
+
     def test_a_GARBAGE_bearer_is_rejected(self):
-        """No patch — the real decoder returns {} for a non-JWT string."""
-        c, _integ, calls = _send_client(loop=self._rl.loop)
-        r = c.post('/channels/send', data=SEND_BODY,
-                   content_type='application/json',
-                   headers={'Authorization': 'Bearer not-a-real-jwt'})
+        """The lookup finds nobody for a non-JWT string; stubbed so it opens
+        no database and asks no gateway."""
+        r, calls, _ = self._send_as(None, tier='flat', token='not-a-real-jwt')
         self.assertEqual(401, r.status_code)
         self.assertEqual([], calls)
 

@@ -39,6 +39,15 @@ if ROOT not in sys.path:
 
 _REQ = httpx.Request('POST', 'http://127.0.0.1:8080/v1/chat/completions')
 
+def _is_the_fallback_that_asks_nothing(result):
+    """The wrapper's fallback sentence, which says what happened and asks the
+    person for nothing (owner ruling 2026-12-02: never ask them to rephrase,
+    send or try again; #291E W2)."""
+    low = result.lower()
+    assert 'usable response' in low, result
+    for ask in ('rephrase', 'try again', 'send', 'smaller steps', '?'):
+        assert ask not in low, (ask, result)
+
 _PARSE_500_TEXT = (
     "Error code: 500 - {'error': {'code': 500, 'message': "
     "'Failed to parse tool call arguments as JSON: parse error at "
@@ -151,7 +160,7 @@ def test_exhausted_retries_returns_fallback_and_reports_self_heal():
     # Original + 2 retries = 3 calls, all fail.
     assert agent._calls == 3
     # Graceful fallback string (not the raw 500).
-    assert 'rephrase' in result.lower() or 'smaller steps' in result.lower()
+    _is_the_fallback_that_asks_nothing(result)
     assert '500' not in result
     # Self-heal push fired with the canonical llm.<agent_id> shape.
     assert len(pushes) == 1
@@ -172,7 +181,7 @@ def test_connection_drop_exhaustion_reports_its_own_kind():
                       side_effect=lambda **kw: pushes.append(kw)):
         result = wrapped('hi')
     assert agent._calls == 3
-    assert 'rephrase' in result.lower() or 'smaller steps' in result.lower()
+    _is_the_fallback_that_asks_nothing(result)
     assert pushes[0]['failure_kind'] == 'generation_connection'
 
 
@@ -199,7 +208,7 @@ def test_different_error_on_retry_stops_and_reports():
         result = wrapped('hi')
     # call 1 (5xx) + call 2 (a plain RuntimeError) → break, no call 3.
     assert calls['n'] == 2
-    assert 'rephrase' in result.lower() or 'smaller steps' in result.lower()
+    _is_the_fallback_that_asks_nothing(result)
 
 
 # ── Non-recoverable errors are NOT caught here (must propagate) ───

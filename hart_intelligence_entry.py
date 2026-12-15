@@ -7022,24 +7022,26 @@ class CustomGPT(LLM):
                 _msg = _err.get('message', str(_err)) if isinstance(_err, dict) else str(_err)
                 app.logger.error(f"LLM server error: {_msg}")
                 # Do NOT put the upstream message in the reply.  llama-server
-                # answers 200 with {"error": {"message": "Loading model"}}
-                # while weights load, and that reached the user verbatim as
-                # "I couldn't process that request - Loading model" (live
-                # 2026-08-18, twice on "Hi!").  It leaks internal wording,
-                # reads as permanent when the state is transient, and is
-                # returned as a normal assistant turn, so it landed in
+                # answers HTTP 503 with {"error": {"message": "Loading
+                # model", ...}} while weights load, and that reached the user
+                # verbatim as "I couldn't process that request - Loading
+                # model" (live 2026-08-18, twice on "Hi!").  It leaks internal
+                # wording, reads as permanent when the state is transient, and
+                # is returned as a normal assistant turn, so it landed in
                 # conversation history and was replayed to the model as a
                 # prior turn.  The detail is already in the log line above.
                 from core.constants import (
                     LLM_GENERIC_ERROR_REPLY,
                     LLM_LOADING_REPLY,
-                    LLM_TRANSIENT_LOADING_MARKERS,
                 )
-                _low = (_msg or '').strip().lower()
-                if any(_m in _low for _m in LLM_TRANSIENT_LOADING_MARKERS):
-                    # Same wording routes/chatbot_routes.py sends when the
-                    # server is unreachable, so "down" and "warming up" read
-                    # identically to the user.
+                from core.llm_outbound_logger import is_loading_answer
+                if is_loading_answer(response.status_code, _msg):
+                    # pooled_post already waited for the node's own model to
+                    # load (#291E), so this is a model still loading after
+                    # that wait, or a URL that is not the node's own model.
+                    # The status is asked as core.agent_tools.user_facing_error
+                    # asks it, so both readers call one answer a load or not
+                    # (rv_07ae F1).
                     _err_reply = LLM_LOADING_REPLY
                 else:
                     _err_reply = LLM_GENERIC_ERROR_REPLY
@@ -13854,10 +13856,10 @@ def _chat_view():
     )
 
 
-def _phone_body():
-    """The phone's chat/custom_gpt or chat/teachme2 body, its user_id the
-    account the caller's credential proves, by the rule chat() runs the turn
-    by: the gate's verified payload (a phone the owner allowed, a Hevolve
+def _body_as_its_caller():
+    """The request's JSON body, its user_id the account the caller's
+    credential proves, by the rule chat() runs the turn by: the gate's
+    verified payload (a phone the owner allowed, a Hevolve
     login, a HARTOS JWT), else a Bearer this node's HS256 key decodes.  A
     matched API key names nobody, so its body's user_id stands, as in chat().
 
@@ -13866,7 +13868,12 @@ def _phone_body():
     topic by this id, so the proven account replaces it.  It used to be
     replaced only for the device and Hevolve verdicts: a HARTOS JWT's body
     could name another learner and plant a topic in their Teach Yourself
-    while its own turn ran as itself (review rv_e97b of 0e8a7ef5a)."""
+    while its own turn ran as itself (review rv_e97b of 0e8a7ef5a).
+
+    The phone's chat/custom_gpt and chat/teachme2 read their body through
+    it, and so do /time_agent, /visual_agent and /add_history: they acted
+    on the body's user_id, so one login could add history to, or run a
+    timed or camera turn as, another person (#125, measured 12 Dec)."""
     data = dict(request.get_json(silent=True) or {})
     from security.middleware import GATE_VERIFIED_AUTH
     source = getattr(g, 'auth_source', None)
@@ -13934,7 +13941,7 @@ def chat_custom_gpt():
     core.phone_chat and run by this node's /chat as the caller's login.
     Kong's hartos-chat route brings the phone here once it names this path."""
     from core.phone_chat import custom_gpt_turn, settle_request_id
-    data = _phone_body()
+    data = _body_as_its_caller()
     rid = settle_request_id(data.get('request_id'),
                             str(int(time.time() * 1000)), request.path)
     body, status = custom_gpt_turn(data, rid, _phone_turn_here)
@@ -13948,7 +13955,7 @@ def chat_teachme2():
     node's /chat as the caller's login; each learner's topic is kept in
     core.phone_chat's bounded store under the verified account."""
     from core.phone_chat import settle_request_id, teachme2_turn
-    data = _phone_body()
+    data = _body_as_its_caller()
     rid = settle_request_id(data.get('request_id'),
                             str(int(time.time() * 1000)), request.path)
     body, status = teachme2_turn(data, rid, _phone_turn_here)
@@ -13992,7 +13999,7 @@ def set_flags_to_enter_reuse_mode(no_of_flow, user_id, prompt_id=''):
 @app.route('/time_agent',methods=['POST'])
 def time_agent():
     app.logger.info('GOT REQUEST IN TIME AGENT API')
-    data = request.get_json()
+    data = _body_as_its_caller()
     task_description = data.get('task_description',None)
     user_id = data.get('user_id',None)
     request_from = data.get('request_from',"Reuse")
@@ -14111,7 +14118,7 @@ def vlm_stop():
 @app.route('/visual_agent',methods=['POST'])
 def visual_agent():
     app.logger.info('GOT REQUEST IN Visual AGENT API')
-    data = request.get_json()
+    data = _body_as_its_caller()
     task_description = data.get('task_description',None)
     user_id = data.get('user_id',None)
     request_from = data.get('request_from',"Reuse")
@@ -14452,7 +14459,7 @@ def agent_approval():
 
 @app.route('/add_history', methods=['POST'])
 def history():
-    data = request.get_json()
+    data = _body_as_its_caller()
     human_msg = data['human_msg']
     ai_msg = data['ai_msg']
     try:

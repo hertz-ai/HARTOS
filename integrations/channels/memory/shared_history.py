@@ -383,7 +383,12 @@ def graph_conversation_sink(memory_graph, session_id):
         speaker = msg.get('name', 'Agent') if isinstance(msg, dict) else 'Agent'
         if speaker == 'StatusVerifier':
             return
-        if speaker == 'ChatInstructor' and isinstance(content, str):
+        # A person seat's step line too: a reuse turn's opening order is
+        # posted under the person's seat, and it was stored whole as their
+        # words (193 rows with a window header by 12-08; design_r2 D4).  A
+        # message that is not a step line is stored unchanged.
+        from core.constants import PERSON_SEATS
+        if (speaker == 'ChatInstructor' or speaker in PERSON_SEATS) and isinstance(content, str):
             words = _persons_words_in_step_line(content)
             if words is not None:
                 content, speaker = words, 'User'
