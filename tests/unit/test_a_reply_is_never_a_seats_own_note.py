@@ -273,8 +273,7 @@ class TestTheReplyIsThisTurnsOwnWords:
         from unittest.mock import patch
         from flask import Flask
         user_prompt = f'{_F_USER}_{_F_PROMPT}'
-        action = {'action_id': 1, 'action': action_text,
-                  'can_perform_without_user_input': 'no', 'recipe': []}
+        action = {'action_id': 1, 'action': action_text, 'recipe': []}
         monkeypatch.setattr(rr, 'recipes', {user_prompt: {'actions': [action]}})
         monkeypatch.setattr(rr, 'user_tasks', {user_prompt: rr.Action([action])})
         monkeypatch.setattr(rr, 'user_ledgers', {})
@@ -437,8 +436,15 @@ class TestTheReplyIsThisTurnsOwnWords:
 
     def test_a_real_answer_of_this_turn_still_wins(self, rr, monkeypatch):
         """p4, build 72 through the finaliser: the Assistant's words, not the
-        Helper's note after them, and no steer."""
+        Helper's note after them.
+
+        The reply comes from the walk back past the Helper's note, which is
+        what this test pins.  It no longer pins "no steer": since D3
+        (dceb93196, owner 2026-12-02: whether a step waits for the person is
+        this run's own ask, lifecycle_hooks.send_is_ask, and nothing else) a
+        prose question does not hold the step, so the walk steers on, as
+        test_a_note_on_a_call_after_a_send_that_reached_the_person_is_not_the_reply
+        above already expects."""
         rnd = [_assistant(ASSISTANT_ANSWER), _msg('Helper', HELPER_NOTE), _PENDING]
         reply, steers = self._turn(rr, monkeypatch, [rnd], history=_earlier_turn())
         assert reply == ASSISTANT_ANSWER, (reply, steers)
-        assert steers == []

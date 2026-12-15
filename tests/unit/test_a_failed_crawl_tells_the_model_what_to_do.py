@@ -11,18 +11,25 @@ step was given up and the person was told the crawl "encountered an error".
 Owner rule (2026-11-09): every tool refusal says what was wrong and what to do
 instead.  A failed crawl now says: use a link exactly as the search returned
 it, never a guessed or edited path, and say plainly when no link can be read.
+Since #423 (14 Dec 2026) it says so in a refusal (ToolRefused), not a reply.
 
     python -m pytest tests/unit/test_a_failed_crawl_tells_the_model_what_to_do.py -q --noconftest
 """
+import pytest
+
 import integrations.web_crawler as wc
+from core.tool_refusal import ToolRefused
 
 
 def test_a_404_says_to_use_the_search_results_link_exactly(monkeypatch):
     monkeypatch.setattr(wc, 'crawl_url', lambda url, timeout=30: {
         'success': False, 'url': url, 'markdown': '', 'word_count': 0,
         'error': '404 Client Error: Not Found', 'progress': ''})
-    out = wc.crawl_url_for_agent('https://www.example.org/made-up-path')
-    assert 'FAILED: https://www.example.org/made-up-path' in out
+    with pytest.raises(ToolRefused) as refused:
+        wc.crawl_url_for_agent('https://www.example.org/made-up-path')
+    out = str(refused.value)
+    assert '## https://www.example.org/made-up-path' in out, out
+    assert 'Failed: 404 Client Error: Not Found' in out, out
     assert 'exactly as the search' in out, out
     assert 'guess' in out, out
 
