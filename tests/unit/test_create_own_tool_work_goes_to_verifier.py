@@ -450,6 +450,25 @@ class TestAStepWhoseToolIsTheSendWaitsForItsAnswer:
             _result('s1', SENT)])
         assert s.select() is s.verify
 
+    @pytest.mark.parametrize('after', [
+        [_call('q1', 'google_search', {'query': 'tamil words for kids'}),
+         _result('q1', 'Paal (milk), Thanni (water), Pazham (fruit).')],
+        [TestTheSendThatDeliversANoToolStepIsJudged.NARRATED],
+    ], ids=['a later tool result', 'a narrated @user'])
+    def test_what_follows_its_delivered_send_is_judged(self, build, after):
+        """rv_2619 N1 on 2619e1406, which did not name it: once the step's
+        send has put its output in front of the person, whatever comes back
+        next goes to the verifier, because the delivered send is found
+        anywhere in the step's window (lifecycle_hooks.user_output_receipt),
+        not only in the result that just came back.  Before 2619e1406 a
+        later tool result here went back to the Assistant.  One verifier call
+        per such result; the verdict decides whether the step is done."""
+        s = build(WORD_ACTION, [
+            _dispatch(1, WORD_ACTION),
+            _call('s1', 'send_message_to_user', TOLD_WORD),
+            _result('s1', SENT)] + after)
+        assert s.select() is s.verify
+
     def test_a_failed_send_goes_back_to_the_assistant(self, build):
         s = build(WORD_ACTION, [
             _dispatch(1, WORD_ACTION),

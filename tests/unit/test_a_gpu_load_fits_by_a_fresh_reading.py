@@ -141,3 +141,27 @@ def test_a_row_that_does_not_want_the_gpu_takes_no_new_reading(world, fields):
     assert len(world.loads) == 1
     assert world.refreshes == []
     assert world.probes == []
+
+
+def test_a_swap_that_answers_no_after_freeing_the_room_still_loads_the_face(world, monkeypatch):
+    """#291, installed build #49, 14 Dec 08:47 IST (server.log): the face's step down restarted the
+    4B with its projector on the CPU and the card went from 0.76 to 1.69 GB free, but the step
+    answered False (a second, watchdog restart had declared 'gpu' last) and the lifecycle's swap
+    found nothing to evict.  load() then fitted the face against its 0.76 GB reading from before
+    the swap: 'Cannot load video_gen-avatarforcing: insufficient compute', and video turns were
+    heard only for 10 min.  The fit after any swap attempt reads the card again."""
+    ml = importlib.import_module('integrations.service_tools.model_lifecycle')
+    monkeypatch.setattr(ml, 'get_model_lifecycle_manager',
+                        lambda: types.SimpleNamespace(request_swap=lambda **kw: False))
+
+    def step_down_that_answers_no(needed):
+        world.steps.append(needed.id)
+        world.card.free_gb += 0.93          # 0.76 -> 1.69 GB, as live
+        world.vm._allocations['llm'] = 3.67
+        return False
+    world.orch._step_chat_model_down = step_down_that_answers_no
+    _saved_then_changed(world, 0.76, 0.76)
+    face = world.cat.get(FACE)
+    assert world.orch.load(FACE) is face
+    assert world.steps == [FACE]
+    assert world.loads == [(FACE, 'gpu')]

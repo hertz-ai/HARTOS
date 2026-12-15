@@ -75,13 +75,15 @@ def _lift(names):
 
 def _time_agent_app(run):
     """A Flask app serving the real /time_agent route; `run` stands in for the
-    group chat (time_based_execution)."""
+    group chat (time_based_execution).  The route reads its body through the
+    entry's own _body_as_its_caller (#125), lifted with it."""
     app = flask.Flask(__name__)
     ns = {
         'app': app, 'request': flask.request, 'jsonify': flask.jsonify,
+        'g': flask.g,
         'time_based_execution': run, 'time_execution': run,
     }
-    exec(compile(_lift({'time_agent'}), _SRC, 'exec'), ns)
+    exec(compile(_lift({'_body_as_its_caller', 'time_agent'}), _SRC, 'exec'), ns)
     return app
 
 

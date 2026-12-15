@@ -95,7 +95,8 @@ def backend():
     resolver.
 
     get_local_backend_url() is the existing single resolver for exactly this: it
-    probes 'backend' then 'flask' and returns the first ACTUALLY LISTENING, so
+    probes the serve ports (a bundled node its own 'flask' first, a standalone
+    node 'backend' first) and returns the first ACTUALLY LISTENING, so
     the appliance still resolves 6777 and the desktop resolves 5000 without
     either hardcoding the other's port. Verified on the Samsung appliance
     2026-09-01: 6777 is bound and /api/hive/session/tasks answers

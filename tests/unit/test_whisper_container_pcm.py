@@ -28,6 +28,7 @@ from core import media_bin
 from core.subprocess_safe import BoundedResult
 from integrations.service_tools import whisper_tool
 from tests.unit.reel_media_fixtures import requires_ffmpeg
+from tests.unit.test_media_bin import _fake_binary, _imageio_finds
 
 #: One second of the stream's PCM: 16 kHz, mono, 2 bytes per sample.
 BYTES_PER_S = (whisper_tool.STREAM_SAMPLE_RATE * whisper_tool.STREAM_CHANNELS
@@ -171,6 +172,33 @@ def test_the_conversion_runs_media_bins_ffmpeg_bounded(monkeypatch, private_temp
     assert args[args.index('-f') + 1] == 's16le'
     assert 0 < timeout_s <= 60
     assert os.listdir(private_tempdir) == []
+
+
+def test_a_cold_chunk_in_an_stt_only_process_runs_one_ffmpeg_and_lists_nothing(
+        tmp_path, monkeypatch, no_ffmpeg_on_path, private_tempdir, request):
+    """Nothing in an STT-only process declares a filter (only render does,
+    media_bin.prefer_ffmpeg), so the first chunk pays for no capability
+    listing inside its CONTAINER_DECODE_TIMEOUT_S: one ffmpeg run, the
+    conversion, on the binary imageio found."""
+    bundled = _fake_binary(tmp_path, 'ffmpeg-bundled')
+    ran = []
+
+    def _run_bounded(cmd, timeout=5.0, **kwargs):
+        ran.append(list(cmd))
+        with open(cmd[-1], 'wb') as fh:
+            fh.write(b'\x01\x00' * 8)
+        return BoundedResult(0, '', '')
+
+    monkeypatch.delenv(media_bin.ENV_FFMPEG_EXE, raising=False)
+    monkeypatch.setattr(media_bin, '_needed', frozenset())
+    monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', _run_bounded)
+    media_bin.get_ffmpeg.cache_clear()
+    request.addfinalizer(media_bin.get_ffmpeg.cache_clear)
+    with _imageio_finds(bundled):
+        assert whisper_tool._container_to_pcm(EBML + b'one chunk') == b'\x01\x00' * 8
+    [cmd] = ran
+    assert os.path.normcase(cmd[0]) == os.path.normcase(bundled)
+    assert '-i' in cmd and not {'-filters', '-encoders', '-version'} & set(cmd)
 
 
 @pytest.mark.parametrize('outcome', [

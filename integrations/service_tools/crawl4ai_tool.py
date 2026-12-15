@@ -9,11 +9,14 @@ The agent sees intermediate progress and full extracted content.
 
 import json
 import os
-from .registry import ServiceToolInfo, service_tool_registry
+from .registry import (ServiceToolInfo, endpoint_function_name,
+                       service_tool_registry)
 
 
 def _native_crawl(params_json: str) -> str:
-    """Execute crawl in-process. Returns agent-visible progress + content."""
+    """Execute crawl in-process. Returns agent-visible progress + content;
+    a crawl that read no page raises ToolRefused under the function name
+    the call was made by (crawl4ai_crawl)."""
     from integrations.web_crawler import crawl_url_for_agent, crawl_urls_for_agent
 
     try:
@@ -23,18 +26,24 @@ def _native_crawl(params_json: str) -> str:
 
     # Handle both 'url' and 'urls' param names
     url = params.get('url') or params.get('urls', '')
+    tool = endpoint_function_name(Crawl4AITool.NAME, Crawl4AITool.ENDPOINT)
     if isinstance(url, list):
-        return crawl_urls_for_agent(url)
-    return crawl_url_for_agent(str(url))
+        return crawl_urls_for_agent(url, tool=tool)
+    return crawl_url_for_agent(str(url), tool=tool)
 
 
 class Crawl4AITool:
     """Register web crawling as a native tool (in-process, no Docker)."""
 
+    #: The tool and its one endpoint, as registered (create_tool_info) and
+    #: as a refusal names the call (_native_crawl).
+    NAME = "crawl4ai"
+    ENDPOINT = "crawl"
+
     @classmethod
     def create_tool_info(cls, base_url: str = None) -> ServiceToolInfo:
         return ServiceToolInfo(
-            name="crawl4ai",
+            name=cls.NAME,
             description=(
                 "Web scraping and content extraction. Crawls URLs and converts "
                 "web pages to clean markdown optimized for LLM consumption. "
@@ -43,7 +52,7 @@ class Crawl4AITool:
             ),
             base_url="native://in-process",
             endpoints={
-                "crawl": {
+                cls.ENDPOINT: {
                     "path": "/crawl",
                     "method": "POST",
                     "description": (

@@ -158,26 +158,36 @@ _FILTERS_WITH_ZIMG = """Filters:
 
 @pytest.fixture
 def fresh_filter_listing():
-    """media_bin lists ffmpeg's filters once per process; start and end each test clean."""
+    """media_bin lists ffmpeg's filters once per binary per process; start and end each test clean."""
     media_bin.ffmpeg_filters.cache_clear()
     yield
     media_bin.ffmpeg_filters.cache_clear()
 
 
+def _scripted_ffmpeg(monkeypatch, answers):
+    """media_bin's runner faked where it meets the OS (run_bounded), as
+    test_media_bin does: a pinned binary, and each run takes the next of
+    ``answers``.  Returns the arguments each run was given, media_bin's own
+    -hide_banner/-nostdin left out."""
+    calls = []
+
+    def fake_run_bounded(cmd, timeout=5.0, **kwargs):
+        calls.append([a for a in cmd[1:] if a not in ('-hide_banner', '-nostdin')])
+        return answers.pop(0)
+
+    monkeypatch.setattr(media_bin, 'get_ffmpeg', lambda: 'ffmpeg-under-test')
+    monkeypatch.setattr(media_bin.subprocess_safe, 'run_bounded', fake_run_bounded)
+    return calls
+
+
 def test_the_tonemap_check_lists_filters_only(monkeypatch, fresh_filter_listing):
     # ffmpeg_caps() also runs an h264_nvenc test encode on the GPU; checking
     # for zscale/tonemap must not open an NVENC session as a side effect.
-    calls = []
-
     def no_caps():
         raise AssertionError('the tone-map check must not run ffmpeg_caps (NVENC probe)')
 
-    def fake_run(args, *, timeout_s):
-        calls.append(list(args))
-        return BoundedResult(0, _FILTERS_WITH_ZIMG, '')
-
     monkeypatch.setattr(media_bin, 'ffmpeg_caps', no_caps)
-    monkeypatch.setattr(media_bin, 'run_ffmpeg', fake_run)
+    calls = _scripted_ffmpeg(monkeypatch, [BoundedResult(0, _FILTERS_WITH_ZIMG, '')])
     assert decode._has_tonemap_filters() is True
     assert decode._has_tonemap_filters() is True
     assert calls == [['-filters']]                   # listed once, then remembered
@@ -185,19 +195,13 @@ def test_the_tonemap_check_lists_filters_only(monkeypatch, fresh_filter_listing)
 
 def test_the_tonemap_check_without_zimg_or_after_a_failed_listing(monkeypatch,
                                                                   fresh_filter_listing):
-    answers = [BoundedResult(1, '', 'boom'),
-               BoundedResult(0, _FILTERS_WITH_ZIMG.replace(' .SC zscale', ' .SC zzz'), '')]
-    calls = []
-
-    def fake_run(args, *, timeout_s):
-        calls.append(list(args))
-        return answers.pop(0)
-
     def no_caps():
         raise AssertionError('the tone-map check must not run ffmpeg_caps (NVENC probe)')
 
     monkeypatch.setattr(media_bin, 'ffmpeg_caps', no_caps)
-    monkeypatch.setattr(media_bin, 'run_ffmpeg', fake_run)
+    calls = _scripted_ffmpeg(monkeypatch, [
+        BoundedResult(1, '', 'boom'),
+        BoundedResult(0, _FILTERS_WITH_ZIMG.replace(' .SC zscale', ' .SC zzz'), '')])
     assert decode._has_tonemap_filters() is False    # the listing failed: untoned
     assert decode._has_tonemap_filters() is False    # listed again (a failure is not kept)
     assert len(calls) == 2
@@ -207,13 +211,7 @@ def test_the_tonemap_check_shares_media_bins_one_filter_listing(monkeypatch,
                                                                 fresh_filter_listing):
     # One `ffmpeg -filters` per process, whoever asks first (lane review P7):
     # once media_bin has listed them, decode lists nothing of its own.
-    calls = []
-
-    def fake_run(args, *, timeout_s):
-        calls.append(list(args))
-        return BoundedResult(0, _FILTERS_WITH_ZIMG, '')
-
-    monkeypatch.setattr(media_bin, 'run_ffmpeg', fake_run)
+    calls = _scripted_ffmpeg(monkeypatch, [BoundedResult(0, _FILTERS_WITH_ZIMG, '')])
     assert 'zscale' in media_bin.ffmpeg_filters()
     assert decode._has_tonemap_filters() is True
     assert calls == [['-filters']]

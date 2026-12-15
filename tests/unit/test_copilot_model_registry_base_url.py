@@ -17,7 +17,8 @@ carried the same #71 bug and was missed by the daemon fix (a34b6244):
   autogen call landed on exactly that path).
 
 The fix is the ONE canonical resolver core.port_registry.get_local_backend_url,
-which probes 'backend' then 'flask' and returns the first ACTUALLY LISTENING.
+which probes the serve ports (a bundled node its own 'flask' first, a standalone
+node 'backend' first) and returns the first ACTUALLY LISTENING.
 
 These tests drive _register_defaults() against simulated listeners rather than
 asserting on source text (CLAUDE.md Gate 5).
