@@ -58,6 +58,42 @@ def test_coldboot_falls_back_to_backend(pr, monkeypatch):
     assert pr.get_local_backend_url() == f'http://localhost:{pr.get_port("backend")}'
 
 
+def _bundled_probe(pr, monkeypatch, listening_ports):
+    """A bundled desktop whose listening ports are ``listening_ports``; returns the
+    ports the resolver probed, in order."""
+    import core.config_cache as cc
+    monkeypatch.delenv('HEVOLVE_BASE_URL', raising=False)
+    monkeypatch.setattr(cc, 'is_bundled', lambda: True)
+    probed = []
+
+    def listening(port, *a, **k):
+        probed.append(int(port))
+        return int(port) in listening_ports
+
+    monkeypatch.setattr(pr, '_is_port_listening', listening)
+    return probed
+
+
+def test_bundled_asks_its_own_port_first(pr, monkeypatch):
+    """#213: a bundled desktop serves on the flask port and never binds backend.
+    On Windows a connect to a port nobody listens on is not refused: it waits out
+    the probe's 0.25 s, and this resolve runs on every spoken sentence before its
+    push and its face (journey-validator, 12 Dec).  So the dead backend port is
+    never probed when the app's own port answers."""
+    flask_port = pr.get_port('flask')
+    probed = _bundled_probe(pr, monkeypatch, {flask_port})
+    assert pr.get_local_backend_url() == f'http://localhost:{flask_port}'
+    assert probed == [flask_port]
+
+
+def test_bundled_still_finds_a_live_backend(pr, monkeypatch):
+    """Asking flask first drops nothing: a bundled machine where only backend
+    listens still gets backend.  (Its cold boot: test_copilot_backend_resolution.)"""
+    backend_port = pr.get_port('backend')
+    _bundled_probe(pr, monkeypatch, {backend_port})
+    assert pr.get_local_backend_url() == f'http://localhost:{backend_port}'
+
+
 def test_dispatch_delegates_to_canonical_resolver(monkeypatch):
     """dispatch._local_dispatch_base_url is now a thin delegate — no parallel
     6777-hardcoding path."""

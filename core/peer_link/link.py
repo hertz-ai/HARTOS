@@ -590,7 +590,8 @@ class PeerLink:
                        f"(trust={self.trust.value}, encrypted={self.is_encrypted})")
             return True
         except Exception as e:
-            logger.debug(f"PeerLink accept failed: {e}")
+            # #282: at DEBUG a failed accept of a phone's HELLO was invisible in server.log.
+            logger.warning(f"PeerLink accept failed: {e}")
             self._state = LinkState.DISCONNECTED
             return False
 

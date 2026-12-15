@@ -29,6 +29,8 @@ from integrations.reel_studio.contracts import ClipCapture
 from integrations.reel_studio.media import fonts, render as R
 from integrations.reel_studio.media.probe import probe
 from tests.unit.reel_media_fixtures import make_clip, make_png, requires_ffmpeg
+from tests.unit.test_media_bin import (
+    FILTERS_NO_DRAWTEXT, FILTERS_TEXT, _imageio_finds, _same, _two_candidates)
 
 SMALL = {'w': 216, 'h': 384}
 TAMIL_HOOK = "மணமகள்: 100% 'வாவ்'"
@@ -167,6 +169,28 @@ def test_final_args_with_nvenc_use_constant_quality():
     assert args[args.index('-c:v') + 1] == 'h264_nvenc'
     assert args[args.index('-cq') + 1] == '21' and args[args.index('-b:v') + 1] == '0'
     assert args[args.index('-maxrate') + 1] == '12M'
+
+
+def test_importing_render_makes_the_locator_pass_over_a_binary_without_drawtext(
+        tmp_path, monkeypatch, request):
+    """CI 1211 row B: the Linux imageio-ffmpeg wheel (7.0.2) has no drawtext,
+    so every reel with hook text exited 8.  render declares the filter its
+    pass 2 draws with when it is imported; the locator then takes the
+    distribution's ffmpeg on PATH, which has it.  The two candidates and
+    their listings are test_media_bin's own fakes; nothing here declares
+    the filter, so the pick below is the import's doing."""
+    bundled, on_path, _listings = _two_candidates(tmp_path, monkeypatch,
+                                                  bundled_filters=FILTERS_NO_DRAWTEXT,
+                                                  path_filters=FILTERS_TEXT)
+    for cache in (media_bin.get_ffmpeg, media_bin.ffmpeg_filters):
+        cache.cache_clear()
+        request.addfinalizer(cache.cache_clear)
+    with _imageio_finds(bundled):
+        found = media_bin.get_ffmpeg()
+    assert _same(found, on_path)
+    assert R.TEXT_FILTER in media_bin.ffmpeg_filters()
+    assert R.TEXT_FILTER == 'drawtext'
+    assert ('%s=textfile=' % R.TEXT_FILTER) in ' '.join(_final('libx264'))
 
 
 def test_a_text_overlay_without_a_font_is_left_out_of_the_filter():

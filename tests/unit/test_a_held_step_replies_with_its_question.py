@@ -181,6 +181,25 @@ class TestAHeldStepRepliesWithItsQuestion:
             'the step holds with its question out this turn, and the reply '
             'was the narration written after it')
 
+    def test_a_stale_hold_replaces_a_narration_tail_with_the_question(
+            self, rr, monkeypatch):
+        """rv_e70a F1: a warm session running a finished flow again holds
+        on a stale ledger copy, so the ledger reader finds no held step and
+        person_waits_on_ask_from sees the hold.  The same send and the same
+        narration tail replied with the narration there, and with the
+        question on a fresh ledger.  RED on e70a5f9b1."""
+        monkeypatch.setattr(rr, 'person_waits_on_ask_from',
+                            lambda user_prompt, rid: rid == THIS_TURN,
+                            raising=True)
+        history = _history()[:-1] + [dict(NARRATION)]
+        posted, chat, rec = _run(rr, monkeypatch, held=None, ask=_ask(),
+                                 history=history)
+        assert rec.messages == []
+        assert posted is False
+        assert chat.messages[-1]['content'] == QUESTION, (
+            'the step holds on a stale ledger copy with its question out '
+            'this turn, and the reply was the narration written after it')
+
     def test_a_long_send_replies_with_its_whole_text(self, rr, monkeypatch):
         """Review of f821c3942, MF-2: the ask record keeps the first 1000
         characters of the question (record_ask_delivered), so a 1313-char
@@ -209,6 +228,45 @@ class TestAHeldStepRepliesWithItsQuestion:
         assert chat.messages[-1]['content'] == long_text, (
             'the reply is the record\'s 1000-char cut, and the question at '
             'the end of the send is lost')
+
+    @pytest.mark.parametrize('stale', [False, True], ids=['fresh', 'stale'])
+    def test_a_send_that_carried_a_piece_replies_with_its_messages_words(
+            self, rr, monkeypatch, stale):
+        """rv_cf38 Q3, the #354 rule: the Assistant wrote a whole story as
+        its message's words and sent only the story's last line, the ask.
+        The send never gave the person the story, so the reply is the
+        message's words (_reuse_send_reply_text), as the gate's
+        _reply_with_the_send gives.  The held branch replied with the ask
+        line alone: on a fresh ledger since 18582f23e, and on a stale copy
+        since cf388bff1, where the gate had given the words before it.
+        RED on cf388bff1."""
+        import json
+        piece = 'Did you like the story about the brave little turtle?'
+        story = ('Here is your bedtime story. Little Turtle lived at the '
+                 'bottom of a quiet pond. One sunny morning he pushed his '
+                 'flippers and swam all the way to the lily pads.\n\n' + piece)
+        seed = 'seed of ' + THIS_TURN
+        send = dict(SEND_CALL, content=story, tool_calls=[{
+            'id': 'call_1', 'type': 'function', 'function': {
+                'name': 'send_message_to_user',
+                'arguments': json.dumps({'text': piece,
+                                         'expects_reply': True})}}])
+        history = [{'role': 'user', 'name': 'ChatInstructor', 'content': seed},
+                   dict(DISPATCH), send, dict(RECEIPT), dict(VERDICT)]
+        monkeypatch.setattr(rr, '_reuse_turn_start',
+                            {SESSION: {'seed_text': seed}}, raising=True)
+        if stale:
+            monkeypatch.setattr(rr, 'person_waits_on_ask_from',
+                                lambda user_prompt, rid: rid == THIS_TURN,
+                                raising=True)
+        posted, chat, rec = _run(rr, monkeypatch, held=None if stale else 1,
+                                 ask=_ask(question=piece), history=history)
+        assert rec.messages == []
+        assert posted is False
+        assert chat.messages[-1]['content'] == story, (
+            'the send carried only the last line of the story its message '
+            'wrote, and the reply was that line: the person never gets the '
+            'story')
 
     def test_a_later_send_in_the_turn_is_not_the_question(self, rr, monkeypatch):
         """Review of 6e1c93995: the reply read the turn's NEWEST delivered
