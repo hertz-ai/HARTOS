@@ -4547,7 +4547,23 @@ def _verifier_completion_has_conversation_evidence(
     # and share what I find" was accepted as the read itself (#147).
     if _tools_this_action_names(user_prompt, action_id)[1]:
         return False
-    return agent is None and is_written_answer(message)
+    if not (agent is None and is_written_answer(message)):
+        return False
+    # Nor a line written while the step's question to its person was out: no
+    # line written after a question is the step's output until the answer
+    # (window_asked over the log up to the line, with the answers
+    # step_open_question reads).  rv_941d F1, live 2026-12-14 21:36 IST
+    # (request msg_1797264357593_jqssci, action 2): the step asked, the model
+    # wrote "I have sent the second action to the user ...", the person
+    # answered, and the step closed on that narration and sent it (#435).
+    if window_asked(messages[:index], action_id,
+                    recorded_answer_requests(user_prompt, action_id)):
+        logger.info(
+            "[OPEN-QUESTION] action %s in %s: the written answer at group log "
+            "message %s was written while the step's question was out; it is "
+            "not the step's output", action_id, user_prompt, index)
+        return False
+    return True
 
 
 def _every_named_tool_worked(messages, upto: int, action_id: int,
@@ -4881,7 +4897,11 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
     """The send that delivered a no-tool action's output to the person, as
     evidence, or None.  The one rule both projectors read after their
     written-answer miss (derive_completion_evidence for CREATE,
-    reuse_recipe._reuse_completion_evidence for REUSE).
+    reuse_recipe._reuse_completion_evidence for REUSE), and the one
+    create_recipe._send_written_answer reads before it sends a step's
+    accepted written answer (#435): a send found here already delivered the
+    step's output, so its log lines do not say whether a written answer
+    exists.
 
     None for an action that waits on the person (``waits_on_person``:
     REUSE's run verdict says pending, verdict_waits_on_person): its send is
@@ -4945,17 +4965,17 @@ def user_output_receipt(user_prompt: str, action_id: int, group_chat,
                     if _verifier_completion_has_conversation_evidence(
                             user_prompt, action_id, {'evidence': candidate}):
                         logger.info(
-                            "[COMPLETION-RECEIPT] action %s in %s: no written "
-                            "answer; the send that delivered its output (call "
-                            "%s, %s message %s) stands in", action_id,
+                            "[COMPLETION-RECEIPT] action %s in %s: the send "
+                            "that delivered its output (call %s, %s message "
+                            "%s) stands in", action_id,
                             user_prompt, call_id,
                             'group log' if source is None else
                             f"{source['agent']}->{source['peer']} buffer",
                             index)
                         return candidate
         logger.warning(
-            "[COMPLETION-RECEIPT] action %s in %s: no written answer and no "
-            "send of its output in its window", action_id, user_prompt)
+            "[COMPLETION-RECEIPT] action %s in %s: no send of its output in "
+            "its window", action_id, user_prompt)
     except Exception:
         logger.warning(
             "[COMPLETION-RECEIPT] action %s in %s: the send search failed",

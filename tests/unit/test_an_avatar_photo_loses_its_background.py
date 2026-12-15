@@ -200,3 +200,107 @@ class TestTheCutout:
         src = _photo(tmp_path / 'face.jpg')
         assert bg.remove_background(src) is None
         assert os.path.exists(src)
+
+
+class TestACutoutMadeOntoWhiteIsMadeAgain:
+    """#279 (owner 13 Dec on build #48: "the video background after transparent fix generating
+    white idle and background videos when bg removal is on"): the 7 Dec fix (81f03b48f) changed
+    only cut-outs made after it.  18 cut-outs on the owner's desktop were made on 6 Dec, onto
+    plain white in a PNG with no alpha, and 15 agents use them (agent 13's replies on 12 Dec:
+    every corner 255,255,255).  The one portrait lookup the face engine uses
+    (core.teacher_avatar.image_reference) now has such a cut-out made again from the photo the
+    upload kept beside it, through remove_background, under the same name."""
+
+    @pytest.fixture
+    def net(self, monkeypatch):
+        calls = []
+
+        def predict(rgb):
+            calls.append(rgb.shape)
+            return _person_mask(*rgb.shape[:2])
+        monkeypatch.setattr(bg, '_predict_mask', predict)
+        monkeypatch.setattr(bg, '_model_ready', lambda: True)
+        return calls
+
+    @staticmethod
+    def _onto_white(photo):
+        """A cut-out as the remover made it before 7 Dec: the person on plain white, RGB."""
+        arr = np.asarray(Image.open(photo).convert('RGB')).copy()
+        h, w = arr.shape[:2]
+        keep = _person_mask(h, w) > 0
+        arr[~keep] = 255
+        dst = photo.with_name(photo.stem + bg.CUTOUT_SUFFIX)
+        Image.fromarray(arr).save(dst)
+        return dst
+
+    def test_it_is_cut_again_transparent_under_the_same_name(self, tmp_path, net):
+        old = self._onto_white(_photo(tmp_path / 'abc_image_52.png'))
+        out = bg.current_cutout(old)
+        assert out == old
+        with Image.open(out) as cut:
+            assert cut.mode == 'RGBA'
+            img = np.asarray(cut).astype(int)
+        assert img[2, 2].tolist() == [0, 0, 0, 0]  # clear, no longer white
+        assert net, 'the photo as sent went through the network again'
+
+    def test_the_face_engine_then_reads_black_not_white(self, tmp_path, net):
+        import cv2
+        old = self._onto_white(_photo(tmp_path / 'abc_image_52.png'))
+        assert cv2.imread(str(old))[2, 2].tolist() == [255, 255, 255]  # what agent 13 had
+        assert cv2.imread(str(bg.current_cutout(old)))[2, 2].tolist() == [0, 0, 0]
+
+    def test_a_transparent_cutout_is_left_alone(self, tmp_path, net):
+        cut = bg.remove_background(_photo(tmp_path / 'face.jpg'))
+        net.clear()
+        before = open(cut, 'rb').read()
+        assert bg.current_cutout(cut) == cut
+        assert open(cut, 'rb').read() == before and not net
+
+    def test_a_cutout_whose_photo_is_gone_is_used_as_it_is(self, tmp_path, net):
+        photo = _photo(tmp_path / 'gone.png')
+        old = self._onto_white(photo)
+        photo.unlink()
+        assert bg.current_cutout(old) == old and not net
+        assert Image.open(old).mode == 'RGB'
+
+    def test_a_cutout_that_cannot_be_cut_now_is_used_as_it_is(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bg, '_model_ready', lambda: False)  # no model here
+        old = self._onto_white(_photo(tmp_path / 'abc_image_52.png'))
+        assert bg.current_cutout(old) == old
+        assert Image.open(old).mode == 'RGB'
+
+    def test_a_photo_that_is_no_cutout_is_never_read(self, tmp_path, net, monkeypatch):
+        opened = []
+        monkeypatch.setattr(Image, 'open', lambda *a, **k: opened.append(a) or None)
+        p = tmp_path / 'x.png'
+        assert bg.current_cutout(p) == p and not opened and not net
+
+    def test_the_face_engines_portrait_lookup_asks_for_it(self, tmp_path, net, monkeypatch):
+        import core.teacher_avatar as ta
+        old = self._onto_white(_photo(tmp_path / 'abc_image_52.png'))
+        url = f'/uploads/avatars/{old.name}'
+        monkeypatch.setattr(ta, 'lookup_avatar', lambda a, database_url=None: {'image_url': url})
+        monkeypatch.setattr('integrations.learning.book_pipeline.resolve_upload_url',
+                            lambda u: old if u == url else None)
+        assert ta.image_reference(13) == str(old)
+        assert Image.open(old).mode == 'RGBA'
+
+    def test_a_cut_that_cannot_be_written_leaves_the_old_portrait_whole(self, tmp_path, net,
+                                                                        monkeypatch):
+        """rv_279 N1: the redo replaces a portrait in use.  A failed write (a full disk) must
+        leave the old file as it was, never a torn file that reads as a transparent cut-out."""
+        import core.file_cache as fc
+        old = self._onto_white(_photo(tmp_path / 'abc_image_52.png'))
+        before = open(old, 'rb').read()
+        real = fc._atomic_replace
+
+        def full_disk(path, write, binary):
+            def partial(f):
+                f.write(b'\x89PNG\r\n\x1a\n')  # the start of a PNG, then the disk is full
+                raise OSError(28, 'No space left on device')
+            return real(path, partial, binary)
+        monkeypatch.setattr(fc, '_atomic_replace', full_disk)
+        assert bg.current_cutout(old) == old
+        assert open(old, 'rb').read() == before
+        assert Image.open(old).mode == 'RGB'
+        assert [p.name for p in tmp_path.iterdir() if p.name not in (old.name, 'abc_image_52.png')] == []

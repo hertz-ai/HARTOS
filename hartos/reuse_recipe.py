@@ -364,6 +364,9 @@ from integrations.expert_agents import (
     register_all_experts, get_expert_for_task,
     create_autogen_expert_wrapper, recommend_experts_for_dream
 )
+# A message not for this agent is passed on (rule 11.iii, #363): the rule has
+# one home, beside the ask_agent tool it names.
+from integrations.agentic_router import PASS_IT_ON_RULE
 
 # Add Smart Ledger for persistent task tracking in reuse mode - using agent_ledger package
 try:
@@ -407,7 +410,7 @@ from hartos.lifecycle_hooks import (
     hand_goal_to_its_person,
     mark_action_waiting_for_user, resume_from_user_input,
     record_ask_delivered, ledger_open_ask, asked_part, person_waits_on,
-    is_terminal_state,
+    person_waits_on_ask_from, is_terminal_state,
     record_user_answer, credited_early_send, get_registered_groupchat,
     held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
     ready_tool_jobs,
@@ -1539,8 +1542,15 @@ def execute_python_file(task_description: str, user_id: int, prompt_id: int, act
     reports as failed while the server finishes it.
 
     Guarded by tests/unit/test_scheduled_job_reports_its_run.py.
+
+    The POST carries the node's own credential for the job's person
+    (dispatch._internal_auth_headers, role 'user'): /time_agent runs as the
+    account a credential proves (#125), and central's gate answered the
+    bare POST 401, so the run never happened there.
     """
-    headers = {'Content-Type': 'application/json'}
+    from integrations.agent_engine.dispatch import _internal_auth_headers
+    headers = {'Content-Type': 'application/json',
+               **(_internal_auth_headers(user_id=str(user_id), role='user') or {})}
     # get_local_backend_url(), not get_port("backend"): a bundled desktop serves
     # HARTOS in-process on :5000 and never binds :6777 (core/port_registry.py).
     url = f'{get_local_backend_url()}/time_agent'
@@ -1677,7 +1687,9 @@ def call_visual_task(task_description: str, user_id: int, prompt_id: int,
     if _visual_turn_is_running(user_id, prompt_id):
         return None
 
-    headers = {'Content-Type': 'application/json'}
+    from integrations.agent_engine.dispatch import _internal_auth_headers
+    headers = {'Content-Type': 'application/json',  # credential: see execute_python_file
+               **(_internal_auth_headers(user_id=str(user_id), role='user') or {})}
     url = f'{get_local_backend_url()}/visual_agent'  # see execute_python_file
 
     # Get current time in UTC for comparison
@@ -2661,6 +2673,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         11. Calling Other Agents (Important):
             i. When you need to direct a question or route the conversation to a specific agent, use the @ tag followed by the agent's name. Examples include: @Executor or @Helper or @User
             ii. If you are responding to the user's request or need some clarification/information from user, just tag userproxy agent strictly via `@user {response_format}` or If you need to send data proactively (on your own) while continuing your current action use tools `send_message_to_user`  or `send_message_in_seconds` for sending message to user with delay,  Do not use both to convey the same. Recorded steps below may show `send_message_to_user` without expects_reply. {EXPECTS_REPLY_RULE}
+            iii. {PASS_IT_ON_RULE}
         12. All actions, recipes, and functions provided below have been reviewed and tested. Follow them exactly—do not make assumptions or modify them unless they fail or produce an error.
         13. Always request the next action from the @StatusVerifier agent—do not determine the next action on your own.
         14. the response of Generate_video tool will be conv_id you should save that conv_id along with the text you used to generate video so that the next you can use the conv_id to use the generated video.
@@ -4517,6 +4530,19 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         if helper_fun.yield_between_rounds(groupchat.messages):
             return None
         messages = groupchat.messages
+        # A tool call goes to the agent whose function map holds it, as in the
+        # main group (_agent_that_executes: this selector returns before
+        # autogen's own func_call_filter).  Without it the timer agent's call
+        # went straight to verify1 and never ran: live 14 Dec 01:48 on build
+        # #48, agent 358's daily job proposed fetch_news_feeds three times,
+        # each judged with "(none recorded)", and nothing reached the person.
+        # First, as in the main group: a call is routed whatever text comes
+        # with it (a verdict JSON, @statusverifier or message2userfinal).
+        _ag, _funcs = _agent_that_executes(groupchat, messages[-1])
+        if _ag is not None:
+            current_app.logger.info(
+                f"timer: tool_call {_funcs} -> {_ag.name} (holds the function)")
+            return _ag
         # visual_context = helper_fun.get_visual_context(user_id)
         # if visual_context:
         #     groupchat.messages.insert(-1,{'content':visual_context,'role':'user','name':'helper'})
@@ -6300,11 +6326,12 @@ def _reuse_send_reply_text(user_prompt, messages, sent):
     carried only a piece of them (_reuse_sending_message_words) and the
     answer rules take them (_reuse_message_is_user_answer); else the send.
 
-    The one rule for both places that reply with a send: the synthesis
-    gate's _reply_with_the_send and the finaliser's own send fallback in
-    get_agent_response.  Refused words (a seat's name, an agent mention)
-    leave the send the reply (rv_96a5 F1); a turn whose step gave up and
-    whose steered round wrote nothing gets the words too (rv_96a5 F4)."""
+    The one rule for every place that replies with a send: the synthesis
+    gate's _reply_with_the_send, its held-step branch (the send that asked)
+    and the finaliser's own send fallback in get_agent_response.  Refused
+    words (a seat's name, an agent mention) leave the send the reply
+    (rv_96a5 F1); a turn whose step gave up and whose steered round wrote
+    nothing gets the words too (rv_96a5 F4)."""
     words = _reuse_sending_message_words(user_prompt, messages, sent)
     if words and _reuse_message_is_user_answer(
             {'content': words, 'name': 'Assistant', 'role': 'assistant'}):
@@ -7106,12 +7133,25 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
     # as before.  Appended as the tail like the recoveries below (unless the
     # tail already is it), so the extractor delivers it.
     try:
+        # This turn's id, read as the ask writer reads it
+        # (_reuse_note_ask_and_wait): the session's latest id can be another
+        # arrival's by now (rv_f436 F2).
+        _this_turn = str(_reuse_turn_request_id(user_prompt)
+                         or request_id_list.get(user_prompt) or '')
         _held = _reuse_held_action(user_prompt)
+        # A warm session running a finished flow again holds on a stale
+        # ledger copy: the wait is taken on ActionState only, which the
+        # ledger reader above cannot see (mark_action_waiting_for_user's
+        # known limit).  person_waits_on_ask_from sees it, and a hold never
+        # moves the pointer, so a stale hold is answered like a fresh one
+        # (rv_f436 F1; rv_e70a F1: a sent question followed by the model's
+        # narration replied with the narration).
+        if _held is None and person_waits_on_ask_from(user_prompt, _this_turn):
+            _held = _reuse_current_action_id(user_prompt)
         _ask = (ledger_open_ask(user_prompt, _held,
                                 _reuse_action_flow(user_prompt, _held))
                 if _held is not None else None) or {}
         _question = _ask.get('question')
-        _this_turn = str(request_id_list.get(user_prompt) or '')
         if (isinstance(_question, str) and _question.strip()
                 and _this_turn and str(_ask.get('request_id') or '') == _this_turn
                 and _ask.get('via') in ('send', 'reply')):
@@ -7122,20 +7162,36 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
             # question (review of f821c3942, MF-2: a 1313-char send).  The
             # record's text stays the answer when the window has no send.
             # Only the send that asked it: a later send this turn is not the
-            # question (review of 6e1c93995).
+            # question (review of 6e1c93995).  A send that carried only a
+            # piece of its message's words (a story, then its last line as
+            # the ask) replies with those words, by the one send-reply rule
+            # (_reuse_send_reply_text, #354; rv_cf38 Q3).
+            _words = False
             if _ask.get('via') == 'send':
-                _question = (_reuse_turn_delivered_send(user_prompt, _msgs,
-                                                        starts_with=_question)
-                             or _question)
+                _sent = _reuse_turn_delivered_send(user_prompt, _msgs,
+                                                   starts_with=_question)
+                if _sent:
+                    _question = _reuse_send_reply_text(user_prompt, _msgs, _sent)
+                    _words = _question != _sent
+            elif _ask.get('via') == 'reply':
+                # The same cut for a written answer returned as the reply
+                # (#436): the person gets the whole line the record begins.
+                _written = _reuse_written_answer(group_chat)
+                _whole = _written.get('content') if isinstance(_written, dict) else None
+                if isinstance(_whole, str) and _whole.startswith(_question):
+                    _question = _whole
             if not _msgs or (_msgs[-1] or {}).get('content') != _question:
                 _msgs.append({'content': _question,
                               'name': 'Assistant',
                               'role': 'assistant'})
             try:
+                _what = ("the words its message wrote, of which the send "
+                         "carried only a piece, are" if _words
+                         else "the question is")
                 _ctx_safe_log(
                     'info',
                     f"[SYNTHESIS] action {_held} holds for the person and its "
-                    f"question went out this turn; the question is the reply, "
+                    f"question went out this turn; {_what} the reply, "
                     f"no steer posted (session: {user_prompt}, "
                     f"via={_ask.get('via')}, head={_question[:120]!r})")
             except Exception as _log_err:
@@ -9731,6 +9787,36 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                         f"{reason}: its question is out; the tools its words "
                         f"name are owed after the reply")
                     return None, False
+            # A step whose words name only the send, whose Assistant WROTE its
+            # answer instead of sending it (#436).  The turn returns that
+            # answer to the person (_reuse_synthesis_turn's held branch), so
+            # it reached them, and a delivery that declares nothing is an ask
+            # (#161 High 3; owner 2026-12-02, D3): the step records it via
+            # 'reply' and waits for the person's reply, which closes it as
+            # the reply to a sent ask does.  A re-steer only rewrote the
+            # answer through a send: live 2026-12-14 21:46 IST, Einstein
+            # (agent 1796072370280), a 232-word answer was refused and ~10 s
+            # and two model calls later another text was sent (owner: "over
+            # thinking when answer was already available").  Each bound is
+            # refused as before: the send is the only tool owed and the only
+            # one the words name; a person's own turn by the turn's own id;
+            # the last step of its flow (a line written mid-flow is a check,
+            # not the answer); the Assistant's own line, the receipt finder's
+            # pair (the walker alone returns another seat's tool output).
+            if (set(_fab) == {SEND_TOOL}
+                    and _reuse_names_only_the_ask_tool(_referenced)
+                    and _reuse_request_is_a_person(_turn_request_id)
+                    and current_action_id == len(user_tasks[user_prompt].actions)):
+                _written = _reuse_written_answer(_gc)
+                if (isinstance(_written, dict) and is_written_answer(_written)
+                        and _reuse_note_ask_and_wait(
+                            user_prompt, current_action_id, _gc,
+                            returned_text=_written.get('content'))):
+                    current_app.logger.info(
+                        f"[WRITTEN-ANSWER] action {current_action_id} wrote its "
+                        f"answer instead of sending it; the turn returns it to "
+                        f"the person and the step waits for the reply")
+                    return None, False
             _rk = (user_prompt, current_action_id)
             if _fab:
                 _n = _reuse_resteer_counts.get(_rk, 0)
@@ -10837,8 +10923,8 @@ def _reuse_held_step_gate(user_prompt, request_id, resume=True):
 _CAMERA_WINDOW_HEADER = ("What this person's camera showed in the last 5 minutes "
                          "(captions of the camera, not their words):")
 # The lead of the sing line a spoken turn's seed carries (_reuse_seed_message),
-# for the same reason as the camera's: it sits after "Their words:", and the
-# 4B has read that region as the person's own (reuse_recipe ~4891-4905).
+# for the same reason as the camera's: it rides in the person's message, and
+# the 4B has read that message as the person's own (reuse_recipe ~4891-4905).
 _SING_LINE_HEADER = "How to answer a song on this spoken turn (from the app, not their words):"
 
 
@@ -10977,7 +11063,7 @@ def _reuse_seed_message(user_prompt, message):
     # on the banked recipes (review of 9adccbcaf): action 1's steps alone run
     # to 1547 tokens, and dispatch-first cut the user's request off the wire.
     # The steps are the redundant part (the recipe is also in the system
-    # prompt), so they sit last, where the cap eats them first.
+    # prompt), so they sit after the head, where the cap eats before it.
     # This request's turn start is set below only once its seed is built; a
     # seed that falls back to the bare words leaves none, so
     # _reuse_turn_written_reply never reads the PREVIOUS turn's start and
@@ -11013,7 +11099,7 @@ def _reuse_seed_message(user_prompt, message):
                      f"{_REUSE_REPLY_QUESTION.format(question=_question[:500]) if _question else ''}"
                      f"{_said}")
         # What this person's camera showed in the last five minutes rides
-        # with their words, so a turn sees the child turn away or leave
+        # in the same message, after the steps, so a turn sees the child turn away or leave
         # without the model having to think of calling the camera tool
         # (live 2026-11-10 on build 69: a toy car and an empty chair changed
         # nothing).  Nothing when there are no camera captions, and nothing
@@ -11022,7 +11108,7 @@ def _reuse_seed_message(user_prompt, message):
         # Which voice said what on this person's device (voiceprint), the
         # same rule as the camera: this person's own turn only.
         _voices = _reuse_voice_window(user_prompt, _rid)
-        # A turn the person hears is told how to sing next to their words, by
+        # A turn the person hears is told how to sing in the same message, by
         # the fast path's rule (hart_intelligence_entry.py _sing_line:
         # thread_local_data.get_turn_voice()) and its one text.  The system
         # prompt carries it too, but the seeded action wins: live 12-05 17:48
@@ -11045,10 +11131,22 @@ def _reuse_seed_message(user_prompt, message):
         # this session's ledger (#186): the person's own turn only, once.
         _ready = (ready_tool_jobs(user_prompt, _rid)
                   if _reuse_request_is_a_person(_rid) else '')
-        _seen = '\n\n'.join(w for w in (_camera, _voices, _sing, _ready) if w)
+        # The app's own text follows the steps, so the head the wire trim never
+        # cuts (ContextFit.must_keep_head) is the marker, the action and the
+        # person's words.  In the head, every old order kept its windows and
+        # sing line whole and the trim paid for them with the system prompt
+        # (12-08: 51 of 234 4B bodies; design_r2 D3).
+        # A cut keeps a message's head and its END (ContextFit.keep_head_cut),
+        # so the middle goes first: the end of the steps and the windows
+        # before the last text.  The ready job and the sing line sit last: a
+        # ready job is handed once (ready_tool_jobs marks it here), and the
+        # sing line is how this turn may sing (review of 2a27e41fb, finding
+        # 1).  Still unlike the old head: a cut short enough can reach them,
+        # and the newest windows go before the steps' start.  The camera can
+        # be read again with the camera tool; the voice window has no tool.
+        _seen = '\n\n'.join(w for w in (_camera, _voices, _ready, _sing) if w)
         seeded = _build_reuse_action_message(
-            user_prompt, current_action_id,
-            user_words=f"{words}\n\n{_seen}" if _seen else words)
+            user_prompt, current_action_id, user_words=words, after_steps=_seen)
         # Where this turn starts, for _reuse_turn_written_reply: the seed text
         # itself, found in the group log by exact content.
         _reuse_turn_start[user_prompt] = {'seed_text': seeded}
@@ -11186,15 +11284,20 @@ def _saved_action_without_values(action):
     return dict(action, recipe=shown)
 
 
-def _build_reuse_action_message(user_prompt, action_id, user_words=None):
+def _build_reuse_action_message(user_prompt, action_id, user_words=None, after_steps=None):
     """Build the action execution message for REUSE mode.
 
     ONE format for every dispatch: the marker line first (the only thing
-    ``lifecycle_hooks.dispatch_action_id`` reads), the steps last.
+    ``lifecycle_hooks.dispatch_action_id`` reads), then the steps.
     ``user_words`` is for the opening turn only (``_reuse_seed_message``): it
     goes between the two, so the per-message token cap -- which keeps a
     message's head -- cuts the redundant steps before the user's request.
-    Without it (actions 2..N) the message is byte-identical to before.
+    ``after_steps`` is the opening turn's app text (camera and voice windows,
+    ready jobs, sing line): it follows the steps, outside the head the wire
+    trim never cuts, so no old order keeps it at the system prompt's cost.
+    A cut keeps a message's head and its end, so within it the first text is
+    cut first and the last text last.
+    Without either (actions 2..N) the message is byte-identical to before.
     """
     action_message = user_tasks[user_prompt].get_action(action_id - 1)['action']
     recipe_actions = recipes[user_prompt].get('actions', [])
@@ -11224,7 +11327,10 @@ def _build_reuse_action_message(user_prompt, action_id, user_words=None):
     # to reach the next action only as an old chat turn, which the wire
     # trim drops first.  Unchanged when it depends on nothing.
     from hartos.helper_ledger import order_with_results, session_seats
-    return order_with_results(head, f"{ACTION_STEPS_SEPARATOR}{steps}",
+    tail = f"{ACTION_STEPS_SEPARATOR}{steps}"
+    if after_steps:
+        tail = f"{tail}\n\n{after_steps}"
+    return order_with_results(head, tail,
                               _reuse_session_ledger(user_prompt), recipe_actions,
                               action_id, user_id=str(user_prompt).split('_', 1)[0],
                               seats=session_seats(user_prompt))

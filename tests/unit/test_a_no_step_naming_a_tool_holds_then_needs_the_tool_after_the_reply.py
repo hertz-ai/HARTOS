@@ -265,7 +265,7 @@ def test_the_reply_records_the_calls_made_before_it(walk, monkeypatch):
     for name in ('_reuse_camera_window', '_reuse_voice_window'):
         monkeypatch.setattr(rr, name, lambda *a, **k: '')
     monkeypatch.setattr(rr, '_build_reuse_action_message',
-                        lambda up, aid, user_words='': f'seed: {user_words}')
+                        lambda up, aid, user_words='', after_steps=None: f'seed: {user_words}')
     rr._reuse_pending_reply.pop(SESSION, None)
     with flask.Flask('nostep_seed').app_context():
         seeded = rr._reuse_seed_message(SESSION, REPLY)
@@ -303,7 +303,7 @@ def test_the_seed_says_so_when_it_cannot_read_the_calls(walk, monkeypatch, caplo
     for name in ('_reuse_camera_window', '_reuse_voice_window'):
         monkeypatch.setattr(rr, name, lambda *a, **k: '')
     monkeypatch.setattr(rr, '_build_reuse_action_message',
-                        lambda up, aid, user_words='': f'seed: {user_words}')
+                        lambda up, aid, user_words='', after_steps=None: f'seed: {user_words}')
     rr._reuse_pending_reply.pop(SESSION, None)
     app = flask.Flask('nostep_seed_log')
     with app.app_context(), caplog.at_level(logging.WARNING):
