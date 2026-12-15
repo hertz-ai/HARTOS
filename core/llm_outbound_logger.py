@@ -836,18 +836,20 @@ def _day_cap_refusal(httpx_module, request, body):
                         'message': why}})
 
 
-#: The ``code`` of HARTOS's own answer to a 2xx reply with no completion
-#: (_no_completion_answer).  A reader that retries 5xx replies reads it
-#: through is_no_completion_answer: the provider sent nothing, and asking
-#: again only spends another call (review of f8af9b3af: agent_lightning's
-#: re-sample loop made 3 calls, then returned a fallback sentence as the
-#: Assistant's answer).
+#: The ``code`` of HARTOS's own answer that no completion came
+#: (_no_completion_answer): its 502 for a 2xx reply with no completion, and
+#: its 503 for the node's own model still loading when the wait for it ran
+#: out (wait_while_loading, #291E).  A reader that retries 5xx replies reads
+#: it through is_no_completion_answer: the provider sent nothing, and asking
+#: again only spends another call, or waits the same bound again (review of
+#: f8af9b3af: agent_lightning's re-sample loop made 3 calls, then returned a
+#: fallback sentence as the Assistant's answer).
 NO_COMPLETION_CODE = 'hartos_no_completion'
 
 
 def is_no_completion_answer(exc) -> bool:
     """Is ``exc`` the openai SDK's exception for _no_completion_answer's
-    502?  Read from the error object the SDK keeps (``code``, else
+    502 or 503?  Read from the error object the SDK keeps (``code``, else
     ``body['code']``), never from the message text."""
     code = getattr(exc, 'code', None)
     if code is None:
@@ -924,9 +926,11 @@ def _not_a_completion(response, status) -> Optional[str]:
         return None
 
 
-def _no_completion_answer(httpx_module, request, response, status):
+def _no_completion_answer(httpx_module, request, response, status,
+                          still_loading_s=None):
     """HARTOS's own answer in place of a 2xx reply that carries no
-    completion, or None to return the reply as it came.
+    completion (or, given ``still_loading_s``, of a model's last "Loading
+    model" 503), or None to return the reply as it came.
 
     Measured on central 2026-11-03 (read-only, 72 h of docker logs): 433 of
     2,236 OpenRouter calls answered 200, and 418 times in the same window
@@ -952,18 +956,32 @@ def _no_completion_answer(httpx_module, request, response, status):
     The caller has already fed the breaker and the meter from the real reply:
     a 200 says the account is in good standing, and a reply the provider
     billed was paid for whether or not it held a completion.
+
+    ``still_loading_s``: the node's own model was still answering "Loading
+    model" after the hook waited that many seconds for it
+    (wait_while_loading, #291E W1c).  The answer is then a 503 in place of
+    the engine's last one, by the same mechanism: no completion came, and
+    asking again only waits the same bound again.  Its words keep the
+    engine's "Loading model", so says_loading still reads it as a load
+    (core.agent_tools.user_facing_error gives the person LLM_LOADING_REPLY).
     """
-    why = _not_a_completion(response, status)
-    if why is None:
-        return None
+    if still_loading_s is None:
+        why = _not_a_completion(response, status)
+        if why is None:
+            return None
+        answer_status = 502
+        message = 'the provider answered %s with no completion: %s' % (status, why)
+    else:
+        why = 'still loading after %.0f s' % still_loading_s
+        answer_status = 503
+        message = 'Loading model: the local model was %s' % why
     host = str(getattr(getattr(request, 'url', None), 'host', '') or '')
     try:
         answer = httpx_module.Response(
-            502, request=request,
+            answer_status, request=request,
             headers={'x-should-retry': 'false'},
             json={'error': {'type': 'server_error', 'code': NO_COMPLETION_CODE,
-                            'message': 'the provider answered %s with no completion: %s'
-                                       % (status, why)}})
+                            'message': message}})
     except Exception as e:
         # A hook may never fail an LLM call: the reply goes back as it came.
         logger.warning("[outbound] %s answered %s with no completion (%s); "
@@ -4665,6 +4683,111 @@ def _select_send_client(self, request):
         return self
 
 
+# ─── A local model still loading (#291E) ──────────────────────────────
+# llama-server answers HTTP 503 {"error": {"message": "Loading model", ...}}
+# while its weights load (server.log 14 Dec 2026: 24 s).  A call to the
+# node's own model (_is_target_request) that meets it is sent again until the
+# model serves, for at most core.constants.LLM_LOAD_WAIT_S or the call's own
+# read timeout: the server tries the person's words again itself instead of
+# handing them a failure (owner ruling 2026-12-02).  Two transports call the
+# wait, both through this module at call time: the httpx hook below and
+# core.http_pool.pooled_post.
+
+#: The first pause between sends while the model loads, its growth per send
+#: and the most it grows to: the steps llamacpp_manager._wait_for_health
+#: polls a loading server with (integrations/service_tools/llamacpp_manager
+#: .py _HEALTH_POLL_INTERVAL, _HEALTH_POLL_MAX_INTERVAL), which core cannot
+#: import.
+_LOAD_WAIT_FIRST_S = 0.5
+_LOAD_WAIT_GROWTH = 1.5
+_LOAD_WAIT_MAX_S = 2.0
+
+
+def says_loading(text) -> bool:
+    """Does ``text`` say the model is still loading?  True when it holds any
+    of core.constants.LLM_TRANSIENT_LOADING_MARKERS, case ignored.  No I/O.
+
+    The ONE such check (#291E W1a): the wait below (is_loading_answer),
+    core.agent_tools.user_facing_error and hart_intelligence_entry's mapping
+    of an error body all ask it."""
+    from core.constants import LLM_TRANSIENT_LOADING_MARKERS
+    low = str(text or '').lower()
+    return any(m in low for m in LLM_TRANSIENT_LOADING_MARKERS)
+
+
+def is_loading_answer(status, text) -> bool:
+    """Is a reply with HTTP ``status`` and words ``text`` a model still
+    loading (a 503 that says_loading)?"""
+    return status == 503 and says_loading(text)
+
+
+def load_wait_deadline(read_timeout=None) -> float:
+    """When a call that meets a loading model stops waiting, on
+    ``time.monotonic()``: now plus core.constants.LLM_LOAD_WAIT_S, or plus
+    the call's own ``read_timeout`` when that is shorter (#291E W1d).  No
+    read timeout leaves LLM_LOAD_WAIT_S."""
+    from core.constants import LLM_LOAD_WAIT_S
+    bound = float(LLM_LOAD_WAIT_S)
+    if read_timeout is not None:
+        try:
+            bound = min(bound, float(read_timeout))
+        except (TypeError, ValueError):
+            logger.debug("read timeout %r is not a number; a load is waited "
+                         "on for %.0f s", read_timeout, bound)
+    return time.monotonic() + bound
+
+
+def wait_while_loading(send_once, read_text, deadline, sleep=time.sleep):
+    """``send_once()``'s reply, sent again while it says the model is still
+    loading (#291E W1b).
+
+    ``send_once()`` makes ONE send and returns its response (httpx and
+    requests responses both carry ``status_code`` and ``close()``); each
+    send takes its own scheduler slot there, so no slot is held while this
+    sleeps.  ``read_text(resp)`` gives a reply's words and is called only on
+    a 503, so no 2xx body or stream is read here.  Between sends it sleeps
+    0.5 s growing to 2 s, never past ``deadline`` (``time.monotonic()``),
+    and closes the loading reply that another send replaces.
+
+    Returns the first reply that is not a loading answer, or the last
+    loading answer once the deadline has passed; the caller decides what
+    that becomes (the hook answers in its place, _no_completion_answer;
+    pooled_post returns it as it came).  Nothing is caught: TurnCancelled
+    from ``send_once``'s slot ends the wait at once.
+
+    No shared state: the wait holds only the calling thread."""
+    delay, sends, started = _LOAD_WAIT_FIRST_S, 0, time.monotonic()
+    while True:
+        resp = send_once()
+        sends += 1
+        status = getattr(resp, 'status_code', None)
+        if status != 503 or not is_loading_answer(status, read_text(resp)):
+            if sends > 1:
+                logger.info("[outbound] the model served after %d sends in %.1f s "
+                            "of loading", sends, time.monotonic() - started)
+            return resp
+        left = deadline - time.monotonic()
+        if left <= 0:
+            logger.warning("[outbound] the model was still loading after %d sends "
+                           "in %.1f s; the wait ends", sends, time.monotonic() - started)
+            return resp
+        if sends == 1:
+            logger.info("[outbound] the model is still loading; sending again for "
+                        "up to %.0f s", left)
+        resp.close()
+        sleep(min(delay, left))
+        delay = min(delay * _LOAD_WAIT_GROWTH, _LOAD_WAIT_MAX_S)
+
+
+def _loading_text(response) -> str:
+    """The words of a 503 from the node's own model, for wait_while_loading
+    (the httpx hook's ``read_text``).  A streamed reply is read first:
+    _response_error reads only a buffered body, and a 503 is the error,
+    never the stream the caller is waiting for."""
+    response.read()
+    return _response_error(response, getattr(response, 'status_code', None)) or ''
+
+
 def _install_sync_patch(httpx_module) -> None:
     _orig_send = httpx_module.Client.send
 
@@ -4685,49 +4808,73 @@ def _install_sync_patch(httpx_module) -> None:
             # Trim BEFORE annotating headers so content-length matches.
             body, _ = _apply_trim_to_request(httpx_module, request, body)
             _annotate_request(request, body)
-        # Route autonomous-daemon calls through the closable background client
-        # (after yielding to any live user turn); user turns stay on `self`.
-        # _annotate_request ran above, so the X-HARTOS-Request-ID header the
-        # discriminator reads is already set.
-        send_client = _select_send_client(self, request)
-        # Admit through the slot-aware priority scheduler — the SAME queue the
-        # requests/pooled_post path uses — so this httpx (autogen/langchain/openai)
-        # call is slot-aware: a user turn arriving to a full server preempts an
-        # in-flight daemon; a daemon yields for a slot.  Fail-open to a no-op
-        # context if the scheduler is unavailable, so the send can never be
-        # blocked on a scheduler import error.
-        try:
-            from core.http_pool import close_bg_llm_http_client
-            from core.llama_scheduler import get_scheduler
-            _kind = 'daemon' if _is_background_call(request) else 'user'
-            _slot_cm = get_scheduler().slot(_get_request_id(), _kind,
-                                            cancel_fn=close_bg_llm_http_client,
-                                            timeout=120.0)
-        except Exception:
-            _slot_cm = contextlib.nullcontext()
-        start = time.time()
-        try:
-            with _slot_cm:
-                response = _orig_send(send_client, request, **kwargs)
-            # Local llama-server is a provider too (host 127.0.0.1); feed the
-            # breaker the real status (#106b b) before logging.
-            _status = getattr(response, 'status_code', None)
-            _feed_provider_breaker(request.url, _status, response)
-            _note_finish_reason(response)
-            _meter_response(body, response, _status)
-            elapsed = (time.time() - start) * 1000
-            log_outbound(body or {},
-                         response_status=_status,
-                         latency_ms=round(elapsed, 1),
-                         response_tools=_response_tool_calls(response),
-                         response_error=_response_error(response, _status))
-            return response
-        except Exception as e:
-            elapsed = (time.time() - start) * 1000
-            log_outbound(body or {}, source=(_get_source() or 'httpx-exc'),
-                         response_status=type(e).__name__,
-                         latency_ms=round(elapsed, 1))
-            raise
+
+        def _send_once():
+            # ONE send.  Its client and its slot are chosen afresh for each
+            # send while a model loads (#291E): the slot is single-use, and a
+            # daemon's background client is closed on every foreground edge.
+            # Route autonomous-daemon calls through the closable background
+            # client (after yielding to any live user turn); user turns stay
+            # on `self`.  _annotate_request ran above, so the
+            # X-HARTOS-Request-ID header the discriminator reads is set.
+            send_client = _select_send_client(self, request)
+            # Admit through the slot-aware priority scheduler — the SAME queue
+            # the requests/pooled_post path uses — so this httpx
+            # (autogen/langchain/openai) call is slot-aware: a user turn
+            # arriving to a full server preempts an in-flight daemon; a daemon
+            # yields for a slot.  Fail-open to a no-op context if the
+            # scheduler is unavailable, so the send can never be blocked on a
+            # scheduler import error.
+            try:
+                from core.http_pool import close_bg_llm_http_client
+                from core.llama_scheduler import get_scheduler
+                _kind = 'daemon' if _is_background_call(request) else 'user'
+                _slot_cm = get_scheduler().slot(_get_request_id(), _kind,
+                                                cancel_fn=close_bg_llm_http_client,
+                                                timeout=120.0)
+            except Exception:
+                _slot_cm = contextlib.nullcontext()
+            start = time.time()
+            try:
+                with _slot_cm:
+                    response = _orig_send(send_client, request, **kwargs)
+                # Local llama-server is a provider too (host 127.0.0.1); feed
+                # the breaker the real status (#106b b) before logging.
+                _status = getattr(response, 'status_code', None)
+                _feed_provider_breaker(request.url, _status, response)
+                _note_finish_reason(response)
+                _meter_response(body, response, _status)
+                elapsed = (time.time() - start) * 1000
+                log_outbound(body or {},
+                             response_status=_status,
+                             latency_ms=round(elapsed, 1),
+                             response_tools=_response_tool_calls(response),
+                             response_error=_response_error(response, _status))
+                return response
+            except Exception as e:
+                elapsed = (time.time() - start) * 1000
+                log_outbound(body or {}, source=(_get_source() or 'httpx-exc'),
+                             response_status=type(e).__name__,
+                             latency_ms=round(elapsed, 1))
+                raise
+
+        # A model still loading is sent again until it serves (#291E W1), at
+        # most LLM_LOAD_WAIT_S or this call's read timeout; then the turn gets
+        # HARTOS's own answer that no completion came (W1c).
+        _timeout = (getattr(request, 'extensions', None) or {}).get('timeout')
+        _waited_from = time.monotonic()
+        response = wait_while_loading(
+            _send_once, _loading_text, load_wait_deadline(
+                _timeout.get('read') if isinstance(_timeout, dict) else None))
+        _status = getattr(response, 'status_code', None)
+        if _status == 503 and is_loading_answer(_status, _loading_text(response)):
+            answer = _no_completion_answer(
+                httpx_module, request, response, _status,
+                still_loading_s=time.monotonic() - _waited_from)
+            if answer is not None:
+                response.close()
+                return answer
+        return response
 
     httpx_module.Client.send = _patched_send
 

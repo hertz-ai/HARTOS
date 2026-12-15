@@ -16,7 +16,9 @@ model (a span wherever a window holds a voice):
   * the stream's first second is judged by the labels like every other
     second (C2, pipeline plan 12-03): room in it is cut and never decoded,
     and a first word the labels hear is kept;
-  * no interim decode while the buffer holds no labelled speech;
+  * while the labels act an interim is decoded only once the buffer holds
+    speech they labelled, one at a time, the next as soon as the one before
+    it is done; the turn is one whole decode at the labelled pause;
   * a labelled pause of STREAM_PAUSE_SECONDS ends the utterance;
   * an answer is placed by its own window's time, and acts on nothing once
     the utterance it was asked for has ended;
@@ -202,6 +204,99 @@ class SpeechThenALabelledPause(unittest.TestCase):
         # And the pause that ended it.
         self.assertGreaterEqual(len(finals[-1]) // 2 - 1 - loud[-1],
                                 int(wt.STREAM_PAUSE_SECONDS * RATE) - 1)
+
+    def test_while_the_labels_decide_the_speech_gets_one_final_at_its_pause(self):
+        # Live 2026-12-12, build #43, the owner at the open mic: 233 Whisper
+        # decodes for 78 finals.  The interim tick ran on every second the mic
+        # sent, room or speech; interims took two of every three decodes, each
+        # final waited behind the one that was running (5 to 29 s), and the
+        # chat model beside them on the GPU fell to a fifth of its speed.  The
+        # owner: "when it hears an audio for the last time fully it properly
+        # decodes in target lang".
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames(20.0, ROOM), *_frames(6.0, VOICE), *_frames(3.0, ROOM)]),
+            _labeller(), _transcriber(decodes))
+        self.assertEqual(socket.finals(), [SAID])
+        self.assertEqual([k for k, _ in decodes if k != 'interim'], ['pause'])
+        self.assertEqual(len(_loud(decodes[-1][1])), int(6.0 * RATE), 'the speech was cut')
+
+    def test_live_words_come_only_while_the_labels_hold_speech(self):
+        # The owner 2026-12-12: "i want how android wrks now".  The phone sends
+        # audio only inside an utterance, so its live words are decoded while
+        # the person speaks and at no other time.  On the open mic the labels
+        # say when that is: an interim is decoded once the buffer holds speech
+        # they labelled, never on room alone, and the final stays the one
+        # whole decode at the labelled pause.
+        decodes = []
+        socket = _serve_labelled(
+            _Mic([CONTINUOUS, *_frames(20.0, ROOM), *_frames(6.0, VOICE), *_frames(3.0, ROOM)]),
+            _labeller(), _transcriber(decodes))
+        kinds = [k for k, _ in decodes]
+        self.assertIn('interim', kinds, 'no live words while the person spoke')
+        self.assertEqual(kinds[-1], 'pause', 'the final is the last decode')
+        self.assertEqual([k for k in kinds if k != 'interim'], ['pause'])
+        for kind, audio in decodes:
+            if kind == 'interim':
+                self.assertTrue(len(_loud(audio)), 'an interim decoded room alone')
+        self.assertEqual(socket.finals(), [SAID])
+
+    def test_the_next_interim_starts_when_the_slow_one_is_done(self):
+        # The owner 2026-12-14: "spacing shd not be always , we just queue and
+        # prioritise the segment cancelling old when final segment arrives".
+        # c9eb2fc0b followed an interim that took N seconds of the person's
+        # speech with N seconds of none, to keep Whisper free for the final;
+        # live it left a phone's 3.5 s utterance one live decode (08:46 IST,
+        # build #49).  The final's place is kept by the order requests are
+        # answered in (_DecodeTurns), so the next interim starts on the newest
+        # window as soon as the one before it is done.
+        room, voice = _frames(20.0, ROOM), _frames(14.0, VOICE)
+        first_voice = 1 + len(room)                  # the message a voice starts at
+        release_at = first_voice + int(6.0 * RATE * 2 / FRAME_BYTES)
+        gate, starts = threading.Event(), []
+        mic = _Mic([CONTINUOUS, *room, *voice, *_frames(3.0, ROOM)],
+                   after={release_at: gate.set})
+        plain = _transcriber([])
+
+        def _transcribe(buf, keep_buffer=False, **kw):
+            if keep_buffer:
+                starts.append(mic.consumed)
+                if len(starts) == 1:
+                    gate.wait(5)
+            return plain(buf, keep_buffer=keep_buffer, **kw)
+
+        socket = _serve_labelled(mic, _labeller(), _transcribe)
+        self.assertGreaterEqual(len(starts), 2, 'no interim after the slow one')
+        cost = release_at - starts[0]                # messages the slow interim spanned
+        self.assertGreater(cost, 0)
+        self.assertLess(starts[1] - release_at, cost - 1,
+                        'the next interim waited out the slow one\'s cost')
+        self.assertEqual(socket.finals(), [SAID])
+
+    def test_an_interim_that_decides_the_pause_is_not_spaced_by_its_cost(self):
+        # rv_c9eb F1: on an open mic whose labels do not act, the interim is
+        # what hears the pause (_quiet_heard).  Spacing it by its cost made a
+        # slow decoder miss the pause (the only final was the 60 s flush,
+        # 23.5 s late, in 2 of 12 phases at 2.6 s a decode), so there the next
+        # interim starts on the next second of audio, as before c9eb2fc0b.
+        slow = 10                                     # messages one interim takes
+        mic = _Mic([CONTINUOUS, *_frames(6.0, VOICE), *_frames(12.0, ROOM)])
+        plain, spans = _transcriber([]), []
+
+        def _transcribe(buf, keep_buffer=False, **kw):
+            if keep_buffer:
+                start = mic.consumed
+                until = time.monotonic() + 5
+                while mic.consumed < start + slow and time.monotonic() < until:
+                    time.sleep(0.002)
+                spans.append((start, mic.consumed))
+            return plain(buf, keep_buffer=keep_buffer, **kw)
+
+        _serve_labelled(mic, _labeller(), _transcribe, ready=False)
+        self.assertGreaterEqual(len(spans), 2, 'one interim only')
+        for (_s, done), (start, _d) in zip(spans, spans[1:]):
+            self.assertLess(start - done, slow,
+                            'the pause detector waited out a decode\'s cost')
 
 
 class SkippedTicksNeverStallTheCut(unittest.TestCase):

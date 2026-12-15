@@ -9,17 +9,36 @@ development desktop it is not (measured 2026-10-14; see REMAINING BARE
 CALLERS below).  This module is the one place that answers the question and
 the one way to run the binary.
 
-WHERE THE BINARY COMES FROM (first hit wins)
+WHERE THE BINARY COMES FROM
   1. ``IMAGEIO_FFMPEG_EXE`` -- an explicit override, used when it names an
      existing file (or a name PATH resolves).  A value that names nothing is
-     reported and skipped rather than trusted.
+     reported and skipped rather than trusted.  A usable override always
+     wins and is never listed.
   2. the ``imageio-ffmpeg`` package, which HARTOS already pins
      (requirements.txt) and Nunba already embeds; it ships a static binary
      per platform.
   3. ``shutil.which('ffmpeg')`` over ``subprocess_safe.system_search_path()``
      (a NixOS service does not inherit a login shell's PATH).
-A found binary is kept for the process; a miss is retried on the next call.
-There is no ffprobe anywhere in this stack; callers parse ``ffmpeg -i``.
+With no filter declared, the first of 2 and 3 wins and no ffmpeg runs to
+pick it.  A process that cannot work without a filter declares it once, at
+import (``prefer_ffmpeg``; reel_studio's render declares drawtext).  The
+locator then passes over a candidate whose ``-filters`` listing lacks a
+declared filter, so the Linux imageio-ffmpeg wheel (7.0.2, no drawtext)
+gives way to the distribution's ffmpeg on PATH.  When no candidate has them
+all, the first is kept and one WARNING names what each one lacked.
+A found binary is kept for the process; a miss is retried on the next call;
+a declaration that adds a filter forgets the pick, so the next call picks
+again.  There is no ffprobe anywhere in this stack; callers parse
+``ffmpeg -i``.
+
+CONCURRENCY AND LIMITS
+One locate runs at a time (``_locate_lock``); a warm get_ffmpeg() takes no
+lock.  A locate costs at most imageio's 30 s lookup plus one 30 s listing
+per candidate (two candidates): 90 s, paid once per process, or once more
+when a declaration adds a filter.  Per process: at most two candidates, one
+``-filters`` listing per binary (kept for 4 binaries), and nothing grows
+with users, agents, nodes or data.  Each process locates for itself; a
+second process (the STT worker, a test worker) pays its own locate.
 
 HOW IT RUNS
 -----------
@@ -41,7 +60,8 @@ WHAT IT CAN DO
   "has it zscale and tonemap?".  Nothing else runs.
 * ``ffmpeg_caps()`` -- encoders, the same filters, the version, and
   ``nvenc_ok`` from a 0.2 s h264_nvenc test encode (a GPU encoder session).
-Each is measured once per process; a failed listing is not kept.
+Each is measured once per binary per process (the locator's own listings
+are reused); a failed listing is not kept.
 
 CALLERS
 -------
@@ -173,41 +193,112 @@ def _imageio_candidate() -> Optional[str]:
 #: only have run out of time (antivirus scanning an 88 MB binary on its first
 #: run), and a remembered miss would disable reels until the next restart.
 _located: Optional[str] = None
+#: Filters this process's callers declared they cannot run without
+#: (prefer_ffmpeg).  Only grows.
+_needed: frozenset = frozenset()
+#: Guards _located and _needed: one thread locates while the others wait,
+#: and a declaration or a forget never lands in the middle of a locate.
+#: Never held while anything but the locate itself runs.
+_locate_lock = threading.Lock()
 
 
 def get_ffmpeg() -> Optional[str]:
     """Absolute path of the ffmpeg binary to use, or None when there is none.
 
     A found binary is kept for the process (``get_ffmpeg.cache_clear()``
-    forgets it); a miss is looked up again on the next call.
+    forgets it); a miss is looked up again on the next call.  A warm call
+    takes no lock; a cold one locates under ``_locate_lock``.
     """
     global _located
-    if _located is None:
-        _located = _locate_ffmpeg()
-    return _located
+    found = _located
+    if found is not None:
+        return found
+    with _locate_lock:
+        if _located is None:
+            _located = _locate_ffmpeg(_needed)
+        return _located
 
 
 def _forget_ffmpeg() -> None:
     global _located
-    _located = None
+    with _locate_lock:
+        _located = None
 
 
 get_ffmpeg.cache_clear = _forget_ffmpeg
 
 
-def _locate_ffmpeg() -> Optional[str]:
+def prefer_ffmpeg(filters) -> None:
+    """Declare filters this process cannot run without (render: drawtext).
+
+    The locator then passes over a candidate whose ``-filters`` listing
+    lacks one of them (see WHERE THE BINARY COMES FROM).  Declare at import,
+    before the first ffmpeg run, so one job never mixes binaries.  Runs no
+    ffmpeg; a declaration that adds nothing changes nothing.  One that adds a
+    filter forgets the binary, so the next get_ffmpeg() picks again.
+
+    Waits for a locate in progress (worst case 90 s: imageio's lookup bound
+    plus two listings), so a filter declared while an undeclared locate runs
+    (an STT chunk, say) is never lost: that locate's pick is forgotten.
+    """
+    global _located, _needed
+    want = frozenset(filters)
+    with _locate_lock:
+        if want <= _needed:
+            return
+        _needed = _needed | want
+        _located = None
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _candidates(explicit: str) -> Iterator[str]:
+    """imageio's bundled binary, then PATH's ffmpeg, each once."""
+    bundled = _imageio_candidate()
+    first = None
+    if bundled and bundled != explicit:
+        first = _resolve(bundled)
+        if first:
+            yield first
+    on_path = shutil.which('ffmpeg', path=subprocess_safe.system_search_path())
+    if on_path and not (first and _same_file(first, on_path)):
+        yield on_path
+
+
+def _locate_ffmpeg(needed: frozenset) -> Optional[str]:
+    """The binary to use for a process that needs ``needed`` filters.
+
+    Runs under ``_locate_lock``, so it lists through ``_filters_of(exe)``,
+    which names its binary and never calls back into get_ffmpeg().
+    """
     explicit = os.environ.get(ENV_FFMPEG_EXE, '').strip()
     if explicit:
         found = _resolve(explicit)
         if found:
             return found
         logger.warning('%s=%r names no existing file; ignoring it', ENV_FFMPEG_EXE, explicit)
-    bundled = _imageio_candidate()
-    if bundled and bundled != explicit:
-        found = _resolve(bundled)
-        if found:
-            return found
-    return shutil.which('ffmpeg', path=subprocess_safe.system_search_path())
+    first = None
+    lacking = []
+    for exe in _candidates(explicit):
+        if not needed:
+            return exe
+        first = first or exe
+        try:
+            missing = sorted(needed - _filters_of(exe))
+        except (FFmpegFailed, MediaToolMissing, OSError) as e:
+            why = 'could not list its filters (%s)' % e
+        else:
+            if not missing:
+                return exe
+            why = 'has no %s filter' % ', '.join(missing)
+        logger.info('ffmpeg at %s %s; looking further', exe, why)
+        lacking.append('%s %s' % (exe, why))
+    if first:
+        logger.warning('no ffmpeg found has every filter this process declared (%s): %s; '
+                       'using %s', ', '.join(sorted(needed)), '; '.join(lacking), first)
+    return first
 
 
 def require_ffmpeg() -> str:
@@ -255,8 +346,8 @@ def parse_caps(encoders_text: str, filters_text: str, version_text: str, *,
                       filters=frozenset(filters), nvenc_ok=bool(nvenc_ok))
 
 
-def _listing(flag: str) -> str:
-    result = run_ffmpeg([flag], timeout_s=_CAPS_TIMEOUT_S)
+def _listing(flag: str, exe: str) -> str:
+    result = _run(_command([flag], exe), _CAPS_TIMEOUT_S)
     if result.timed_out or result.returncode != 0:
         raise FFmpegFailed('ffmpeg %s failed' % flag, returncode=result.returncode,
                            stderr_tail=result.stderr[-_STDERR_TAIL_BYTES:],
@@ -264,8 +355,8 @@ def _listing(flag: str) -> str:
     return result.stdout
 
 
-def _nvenc_works() -> bool:
-    result = run_ffmpeg(list(_NVENC_PROBE_ARGS), timeout_s=_NVENC_PROBE_TIMEOUT_S)
+def _nvenc_works(exe: str) -> bool:
+    result = _run(_command(_NVENC_PROBE_ARGS, exe), _NVENC_PROBE_TIMEOUT_S)
     ok = (not result.timed_out) and result.returncode == 0
     if not ok:
         logger.info('h264_nvenc is listed but a 0.2 s test encode failed '
@@ -274,20 +365,42 @@ def _nvenc_works() -> bool:
     return ok
 
 
-@functools.lru_cache(maxsize=1)
+#: Binaries whose listings are kept: the two candidates, an override, and
+#: one spare.  An evicted binary is only listed again.
+_LISTED_BINARIES = 4
+
+
+@functools.lru_cache(maxsize=_LISTED_BINARIES)
+def _filters_of(exe: str) -> frozenset:
+    """Filter names of ``exe`` from one ``-filters`` listing (kept per binary)."""
+    return parse_caps('', _listing('-filters', exe), '').filters
+
+
+@functools.lru_cache(maxsize=_LISTED_BINARIES)
+def _caps_of(exe: str) -> FFmpegCaps:
+    caps = dataclasses.replace(parse_caps(_listing('-encoders', exe), '',
+                                          _listing('-version', exe)),
+                               filters=_filters_of(exe))
+    if 'h264_nvenc' in caps.encoders:
+        caps = dataclasses.replace(caps, nvenc_ok=_nvenc_works(exe))
+    return caps
+
+
 def ffmpeg_filters() -> frozenset:
     """Filter names of the located binary, from one ``-filters`` listing.
 
     THE answer to "does this ffmpeg have filter X?" (zscale and tonemap for
     HDR, say).  It runs nothing else: ffmpeg_caps() would also run its NVENC
     test encode, which opens an encoder session on the GPU.  Listed once per
-    process and shared with ffmpeg_caps(); a failed listing raises
-    FFmpegFailed and is not cached.
+    binary and shared with ffmpeg_caps() and the locator; a failed listing
+    raises FFmpegFailed and is not cached (``cache_clear()`` forgets them).
     """
-    return parse_caps('', _listing('-filters'), '').filters
+    return _filters_of(require_ffmpeg())
 
 
-@functools.lru_cache(maxsize=1)
+ffmpeg_filters.cache_clear = _filters_of.cache_clear
+
+
 def ffmpeg_caps() -> FFmpegCaps:
     """Encoders, filters and version of the located binary, measured once.
 
@@ -295,11 +408,10 @@ def ffmpeg_caps() -> FFmpegCaps:
     comes from one 0.2 s test encode, run only when h264_nvenc is listed.
     A failed listing raises FFmpegFailed and is not cached.
     """
-    caps = dataclasses.replace(parse_caps(_listing('-encoders'), '', _listing('-version')),
-                               filters=ffmpeg_filters())
-    if 'h264_nvenc' in caps.encoders:
-        caps = dataclasses.replace(caps, nvenc_ok=_nvenc_works())
-    return caps
+    return _caps_of(require_ffmpeg())
+
+
+ffmpeg_caps.cache_clear = _caps_of.cache_clear
 
 
 # ── running ───────────────────────────────────────────────────────────────
@@ -320,9 +432,18 @@ def _bound(timeout_s) -> float:
     return seconds
 
 
-def _command(args: Sequence[str]) -> List[str]:
+def _command(args: Sequence[str], exe: Optional[str] = None) -> List[str]:
+    """argv for ``exe`` (the located binary when None) running ``args``."""
     argv = [str(a) for a in args]
-    return [require_ffmpeg()] + [flag for flag in _ALWAYS if flag not in argv] + argv
+    return [exe or require_ffmpeg()] + [flag for flag in _ALWAYS if flag not in argv] + argv
+
+
+def _run(cmd: List[str], seconds: float) -> subprocess_safe.BoundedResult:
+    try:
+        return subprocess_safe.run_bounded(cmd, timeout=seconds,
+                                           encoding='utf-8', errors='replace')
+    except FileNotFoundError as e:
+        raise MediaToolMissing('ffmpeg at %r could not be started: %s' % (cmd[0], e)) from e
 
 
 def run_ffmpeg(args: Sequence[str], *, timeout_s: float) -> subprocess_safe.BoundedResult:
@@ -333,12 +454,7 @@ def run_ffmpeg(args: Sequence[str], *, timeout_s: float) -> subprocess_safe.Boun
     ffmpeg echoes container metadata (Tamil titles, device names) verbatim.
     """
     seconds = _bound(timeout_s)
-    cmd = _command(args)
-    try:
-        return subprocess_safe.run_bounded(cmd, timeout=seconds,
-                                           encoding='utf-8', errors='replace')
-    except FileNotFoundError as e:
-        raise MediaToolMissing('ffmpeg at %r could not be started: %s' % (cmd[0], e)) from e
+    return _run(_command(args), seconds)
 
 
 def ffmpeg_stream(args: Sequence[str], *, frame_bytes: int,
@@ -445,5 +561,6 @@ def _stream_chunks(cmd: List[str], size: int, seconds: float) -> Iterator[bytes]
 
 
 __all__ = ['ENV_FFMPEG_EXE', 'MediaToolMissing', 'FFmpegFailed', 'FFmpegCaps',
-           'get_ffmpeg', 'require_ffmpeg', 'parse_caps', 'ffmpeg_filters', 'ffmpeg_caps',
+           'get_ffmpeg', 'require_ffmpeg', 'prefer_ffmpeg', 'parse_caps', 'ffmpeg_filters',
+           'ffmpeg_caps',
            'run_ffmpeg', 'ffmpeg_stream']

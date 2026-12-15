@@ -1009,6 +1009,47 @@ def forget_refused_answer(name: str) -> None:
     _REFUSED_ANSWERS.pop(str(name).upper(), None)
 
 
+#: What the owner's "I don't have it" on a credential card says, as the
+#: owner's words to the agent and as the agent is told them (consent_api
+#: decline_consent).
+DONT_HAVE_IT = "I don't have it."
+#: The longest reply the owner may type on a credential card instead of the
+#: value: a few sentences to the agent, not a document.
+OWNER_REPLY_MAX = 1000
+#: How long the owner's words wait for the asking agent's next credential
+#: call.  The agent is told them at once as the owner's chat turn; this is
+#: for the call it makes while it answers them.  Words nobody asked for in
+#: that time answer nothing later: an ask an hour on shows the card again.
+OWNER_REPLY_KEEP_S = 3600
+
+#: What the owner said on a credential's card instead of entering it, by the
+#: vault's name for the credential (consent_api records it with the no), with
+#: when (time.monotonic).  The owner's own words, never logged.  In memory: a
+#: restart forgets them, and the ask is then simply asked again.
+_OWNER_REPLIES: Dict[str, tuple] = {}
+
+
+def note_owner_reply(name: str, words: str) -> None:
+    """The owner answered the ask for ``name`` with ``words`` instead of the
+    value: the card's "I don't have it", or a reply of their own.
+    request_credential tells the asking agent once, within
+    OWNER_REPLY_KEEP_S, instead of sending the card again."""
+    import time
+    _OWNER_REPLIES[str(name).upper()] = (str(words)[:OWNER_REPLY_MAX],
+                                         time.monotonic())
+
+
+def take_owner_reply(name: str) -> str:
+    """The owner's words on ``name``'s last card, once: '' when none are
+    waiting or they are older than OWNER_REPLY_KEEP_S.  Taken, so the
+    agent's next ask after hearing them shows the card again."""
+    import time
+    words, at = _OWNER_REPLIES.pop(str(name).upper(), ('', None))
+    if at is None or time.monotonic() - at > OWNER_REPLY_KEEP_S:
+        return ''
+    return words
+
+
 def request_credential(resource_description, agent_id=None, *,
                        tell_alias=True) -> str:
     """Get the agent a credential without the agent ever seeing it.  The
@@ -1085,6 +1126,19 @@ def request_credential(resource_description, agent_id=None, *,
                        name)
         return (f"Could not ask for '{label}': nobody is signed in on this "
                 f"computer who could provide it.")
+
+    # The owner answered the last card with words instead of the value: the
+    # agent hears them once, and no card is sent now.  Before the no is read,
+    # so the owner's words reach the agent even when that answer stands as a
+    # no; a value entered since wins (the words are dropped, "stored" below).
+    replied = take_owner_reply(name)
+    if replied and not (not rejected and not channel
+                        and vault.owner_credential(name)):
+        logger.info("credential %s: the owner answered with words instead of "
+                    "the value; told to the agent, no card sent", name)
+        return (f"The owner did not enter '{label}'. They said instead: "
+                f"\"{replied}\" Answer them. Do not ask for '{label}' again "
+                f"unless they say they have it now.")
 
     reason = ' '.join(filter(None, [
         (f"{label} was rejected when {used_by} tried it; enter it again."
