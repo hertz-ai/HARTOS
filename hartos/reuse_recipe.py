@@ -69,7 +69,7 @@ from PIL import Image
 
 from flask import current_app
 from hartos.helper import ToolMessageHandler, strip_json_values, get_time_based_history, retrieve_json, load_vlm_agent_files, _is_terminate_msg, answered_call_ids, give_judge_view, MEDIA_REPLY_KEY
-from core.llm_outbound_logger import ContextFit
+from core.llm_outbound_logger import ContextFit, wire_fits
 
 
 def _normalize_flow_recipe(config):
@@ -4770,6 +4770,15 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         current_app.logger.debug(
             'group-chat history write-back skipped', exc_info=True)
 
+    # The Helper's one forced model call (#444, _reuse_forced_tool_reply).
+    # position=-1 puts it just ahead of autogen's generate_oai_reply, the
+    # last of the list (ConversableAgent.__init__ registers it first): the
+    # termination check and tool execution keep their turn, so only what
+    # would be the Helper's model call is forced.  Its group chat rides as
+    # the reply's config, as autogen hands run_chat its group.
+    helper.register_reply([autogen.Agent, None], _reuse_forced_tool_reply,
+                          position=-1, config=group_chat)
+
     manager = autogen.GroupChatManager(
         groupchat=group_chat,
         llm_config={"cache_seed": None, "config_list": config_list},
@@ -5637,6 +5646,9 @@ _reuse_fab_pending = {}
 # for each "or" choice of the step none of whose tools has a real result,
 # which came back empty, which failed and which were never called, so the
 # re-steer can say that either will do and name what is left (rv_bc53 F2).
+# A lone tool with no real result gets the same entry (a one-tool choice),
+# whose 'untried' says it was never called (#444, _reuse_tool_to_force); the
+# re-steer text reads the "or" choices only.
 _reuse_fab_choices = {}
 
 
@@ -5654,6 +5666,8 @@ def _reuse_fab_steer_message(user_prompt, current_action_id):
     """
     tools = _reuse_fab_pending.pop((user_prompt, current_action_id), None)
     choices = _reuse_fab_choices.pop((user_prompt, current_action_id), None) or []
+    # A lone tool's entry is #444's never-called record, not a choice.
+    choices = [c for c in choices if len(c['choice']) > 1]
     if not tools:
         return None
     if list(tools)[:1] == [_REUSE_OTHER_ACTION_SENTINEL]:
@@ -7639,6 +7653,84 @@ def _reuse_complete_pending_subtask(user_prompt, action_id, ledgers=None):
     return done
 
 
+def _reuse_tool_to_force(user_prompt, action_id):
+    """``(helper, tool)`` when the re-steer about to be posted owes ONE tool
+    that the session's Helper must call on its next model call (#444), else
+    None.  Read before _reuse_fab_steer_message pops the gate's records.
+
+    All of these hold: the refusal is exactly one real tool (no sentinel, no
+    "or" choice); the gate's record says it was never called in this step
+    (its 'untried'; a tool that ran and failed keeps the model free to report
+    the failure, as the steer asks); the Helper's schema holds it (a forced
+    name the server was not given is refused); and every Helper model entry
+    is the node's own llama-server (wire_fits): hosted models refuse a forced
+    choice with HTTP 400, and on [hosted, local] autogen hands the refused
+    call on to the local entry unseen.  Live 15 Dec 2026 (cause.md): the
+    Helper answered three such re-steers with a verdict object, never the
+    send, and the step gave up."""
+    key = (user_prompt, action_id)
+    tools = [str(t) for t in (_reuse_fab_pending.get(key) or ())]
+    if len(tools) != 1 or tools[0] in (_REUSE_NO_OUTPUT_SENTINEL,
+                                       _REUSE_OTHER_ACTION_SENTINEL):
+        return None
+    tool = tools[0]
+    lone = [c for c in (_reuse_fab_choices.get(key) or ())
+            if list(c.get('choice') or ()) == [tool]]
+    if not lone or tool not in (lone[0].get('untried') or ()):
+        return None
+    agents = user_agents.get(user_prompt)
+    helper = agents[4] if agents and len(agents) > 4 else None
+    from core.agent_tool_menu import helper_tool_names
+    if tool not in helper_tool_names(helper):
+        return None
+    if not wire_fits((getattr(helper, 'llm_config', None) or {}).get('config_list')):
+        return None
+    return helper, tool
+
+
+def _reuse_forced_tool_reply(recipient, messages=None, sender=None, config=None):
+    """The Helper's one forced model call (#444): an autogen reply function,
+    registered on each REUSE Helper by create_agents_for_user just ahead of
+    autogen's own generate_oai_reply, with the session's group chat as
+    ``config``.
+
+    Does nothing unless the Helper holds a mark (_reuse_tool_to_force, armed
+    by _advance_or_steer for one steered round).  With one, the mark is
+    dropped FIRST, so it is one call whatever that call does, and the call
+    carries tool_choice naming the tool (never "required": it lets any tool
+    be called, and ran to 2,048 tokens with no call in 2 of 3 measured runs).
+    The reply is read by its call names (_agent_that_executes, the router's
+    reader).  One call, of the forced tool: it goes on ALONE, its content
+    dropped, so a verdict written beside it cannot end the round
+    (_reuse_group_terminate reads content first) before the call runs.
+    Anything else runs no tool: its calls are dropped, a WARNING says what
+    came back, and its text goes on as today's text reply, or "" when it has
+    none (autogen refuses a message with neither text nor a call)."""
+    tool = getattr(recipient, '_hart_forced_tool', None)
+    if not tool:
+        return False, None
+    recipient._hart_forced_tool = None
+    client = recipient.client
+    if client is None:
+        return False, None
+    from types import SimpleNamespace
+    choice = {'type': 'function', 'function': {'name': tool}}
+    # The smallest client generate_oai_reply(config=...) uses: its two calls.
+    forced = SimpleNamespace(
+        create=lambda **params: client.create(tool_choice=choice, **params),
+        extract_text_or_completion_object=client.extract_text_or_completion_object)
+    _final, reply = recipient.generate_oai_reply(messages=messages, sender=sender,
+                                                 config=forced)
+    _executor, funcs = _agent_that_executes(config, reply)
+    if funcs == [tool]:
+        return True, dict(reply, content=None)
+    _reuse_log('warning', (
+        f"[FORCED-TOOL] the Helper was forced to call {tool}; the model "
+        + (f"called {', '.join(funcs)}; not run" if funcs else "called no tool")))
+    text = reply.get('content') if isinstance(reply, dict) else reply
+    return True, (text if text is not None else '')
+
+
 def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
                       manager, chat_instructor,
                       claimed_action_id=None, advanced_latch=None):
@@ -7772,14 +7864,30 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
         # refusal wants the tool actually run, a no-output refusal wants the
         # text written, a misnumbered verdict wants the verifier to judge
         # this action.  Steer instead of ending the turn.
+        # A steer owing one never-called tool binds the Helper's next model
+        # call to it (#444); read before the steer text pops the records.
+        _forced = _reuse_tool_to_force(user_prompt, action_id)
         steer_message = _reuse_fab_steer_message(user_prompt, action_id)
         if not steer_message:
             return False
         if advanced_latch is not None:
             advanced_latch.discard(action_id)
-        chat_instructor.initiate_chat(
-            recipient=manager, message=steer_message,
-            clear_history=False, silent=False)
+        _forced_seat = None
+        if _forced is not None:
+            _forced_seat, _forced_tool = _forced
+            _forced_seat._hart_forced_tool = _forced_tool
+            current_app.logger.info(
+                f"[FORCED-TOOL] action {action_id}: the Helper's next model call "
+                f"must call {_forced_tool} for session: {user_prompt}")
+        try:
+            chat_instructor.initiate_chat(
+                recipient=manager, message=steer_message,
+                clear_history=False, silent=False)
+        finally:
+            # The mark never outlives the steered round: the Helper may not
+            # have spoken in it, or the round raised first.
+            if _forced_seat is not None:
+                _forced_seat._hart_forced_tool = None
         return True
 
     chat_instructor.initiate_chat(
@@ -8247,9 +8355,11 @@ def _reuse_fabricated_tools(user_prompt, current_action, group_chat, agents):
         # (lifecycle_hooks.unrun_named_tools, the one "or" rule; owner
         # 20 Nov 2026).
         unrun = unrun_named_tools(text, referenced, executed)
-        # For the re-steer: each choice still owed, and what came of its tools.
+        # For the re-steer: each choice still owed, and what came of its
+        # tools.  A lone tool too: its 'untried' tells the steer door whether
+        # it was ever called (#444, _reuse_tool_to_force).
         _left = [c for c in named_tool_choices(text, referenced)
-                 if len(c) > 1 and set(c) <= set(unrun)]
+                 if set(c) <= set(unrun)]
         if _left:
             _reuse_fab_choices[(user_prompt, current_action)] = [
                 {'choice': c,
