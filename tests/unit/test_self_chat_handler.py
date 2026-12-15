@@ -215,6 +215,11 @@ def test_a_note_kept_for_the_running_turn_gets_no_line(mock_post, handler,
     assert handler.handle(fake_message, session) is None
     handler.registry.send_to_channel.assert_not_called()
     session.add_message.assert_called_once_with("user", fake_message.content)
+    # Review rv_e55a N2: the note is still on the owner's record, as a note
+    # that got a reply is.
+    handler.response_router.log_user_message.assert_called_once_with(
+        10077, "whatsapp", fake_message.content,
+    )
 
 
 @patch("integrations.channels.self_chat.pooled_post")

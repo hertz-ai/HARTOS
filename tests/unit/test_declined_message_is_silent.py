@@ -136,6 +136,21 @@ def test_a_message_kept_for_the_running_turn_sends_nothing_to_the_channel():
     fi._response_router.route_response.assert_not_called()
 
 
+def test_a_kept_message_is_still_on_the_persons_record():
+    """Review rv_e55a N2: the person's message is logged and their channel
+    binding kept exactly as for a message that got a reply (once each), while
+    still nothing is sent.  The kept branch had returned before both."""
+    sent, fi = _route_a_chat_answer(
+        {'text': '', 'response': '', 'kept': True, 'request_id': 'r1'})
+    replied_sent, replied = _route_a_chat_answer({'response': 'pong'})
+    assert sent == [] and replied_sent == ['pong']
+    for call in ('log_user_message', 'upsert_binding'):
+        kept_calls = getattr(fi._response_router, call).call_args_list
+        assert len(kept_calls) == 1, f'{call}: {len(kept_calls)} for a kept message'
+        assert kept_calls == getattr(replied._response_router, call).call_args_list
+    fi._response_router.log_user_message.assert_called_once_with(1, 'discord', 'hello')
+
+
 def test_a_chat_answer_with_no_words_that_is_not_kept_still_gets_the_fallback():
     """ANTI-VACUITY: only the kept mark makes an empty answer a silent one."""
     from core.agent_tools import is_user_facing_error

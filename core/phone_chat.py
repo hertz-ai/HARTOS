@@ -119,7 +119,10 @@ def agent_reply_body(turn_body, request_id, dynamic_data=None):
         'request_id': str(request_id),
         'dynamic_data': data,
     })
-    if body.get('kept') is True:
+    # The one reader of the kept mark (as turn_outcome, which passed this
+    # body, reads it).
+    from integrations.channels.chat_contract import chat_turn_kept
+    if chat_turn_kept(200, body):
         # A message kept for the turn the agent is still answering
         # (turn_outcome): no words by design, so no reply row.  Android
         # drops a message with nothing to show only when it has no

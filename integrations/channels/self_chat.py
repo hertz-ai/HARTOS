@@ -199,6 +199,9 @@ class SelfChatHandler:
             # one: /chat kept it and answers it with that turn.  Nothing is
             # said for it, not even "✓ noted" (owner 2026-12-15; review
             # rv_a14d F5).  None: nothing was sent, nothing is to be sent.
+            # The note is on the owner's record all the same, as a note that
+            # got a reply is (review rv_e55a N2).
+            self._log_the_note(message)
             logger.info("self-chat note kept for the agent's running turn; "
                         "nothing sent")
             return None
@@ -212,12 +215,7 @@ class SelfChatHandler:
             except Exception:  # noqa: BLE001
                 logger.debug("self-chat session.add_message assistant failed",
                              exc_info=True)
-        try:
-            self.response_router.log_user_message(
-                self.owner_user_id, message.channel, message.content,
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug("self-chat log_user_message failed", exc_info=True)
+        self._log_the_note(message)
 
         # 5. Reply in the same WhatsApp thread (chat_id = owner @c.us).
         #    We reach into the adapter directly — fan_out=False is
@@ -227,6 +225,17 @@ class SelfChatHandler:
         return reply
 
     # ── Internals ─────────────────────────────────────────────────
+    def _log_the_note(self, message: "Message") -> None:
+        """The owner's note on their conversation log, for a note that got a
+        reply and for one kept for the agent's running turn alike (handle).
+        Never raises: the log is not what the note waits on."""
+        try:
+            self.response_router.log_user_message(
+                self.owner_user_id, message.channel, message.content,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("self-chat log_user_message failed", exc_info=True)
+
     def _persist_note(self, message: "Message") -> None:
         """Write the note to MemoryGraph with memory_type='self_note'."""
         try:
