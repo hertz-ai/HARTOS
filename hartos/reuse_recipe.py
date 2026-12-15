@@ -4595,8 +4595,14 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                     pass
                 return verify1 if last_speaker is time_agent else time_agent
 
-        if messages[-1]["role"] == 'function':
-            current_app.logger.info('The last speaker was function returning assistant')
+        # A tool's result goes back to the timer agent, which writes the
+        # answer from it (its prompt: "@user ..." to send).  Autogen files a
+        # result as role 'tool' with tool_responses, so a 'function'-only
+        # check sent it to the default below: live 16 Dec 04:53 on build #52
+        # (c450-198d09d937b2) the page went to verify1, its verdict ended
+        # the round, and nothing reached the person.
+        if _reuse_is_tool_result(messages[-1]):
+            current_app.logger.info('timer: tool result -> time_agent')
             return time_agent
         if 'exitcode:' in messages[-1]["content"]:
             current_app.logger.info('Got exitcode in text returning assistant')
