@@ -435,10 +435,11 @@ _send_counts = threading.local()
 @contextlib.contextmanager
 def counting_sends():
     """The sends pooled_post makes on this thread inside the block, as a list
-    with one entry per send (pooled_post can send a local model call twice:
-    see ``resend``).  For a caller that logs its call and must log each send
-    (core.llm_json, which the outbound hook does not see).  A pooled_post
-    that was never reached leaves it empty."""
+    with one entry per send (pooled_post can send a local model call more
+    than once: again after a send that failed, and again and again while the
+    model loads; see ``resend``).  For a caller that logs its call and must
+    log each send (core.llm_json, which the outbound hook does not see).  A
+    pooled_post that was never reached leaves it empty."""
     sends, before = [], getattr(_send_counts, 'sends', None)
     _send_counts.sends = sends
     try:
@@ -453,6 +454,30 @@ def _note_send():
         sends.append(time.monotonic())
 
 
+def _send_while_loading(url, timeout, resend, send_once):
+    """``send_once()``'s reply; for a chat completion to the node's own
+    model, sent again while that model answers "Loading model" (#291E W1e).
+
+    Who waits is the outbound hook's own rule (_is_target_request: the main
+    and draft ports, path /v1/chat/completions), one "is this the local
+    engine" rule for both transports.  It is asked only for a
+    '/chat/completions' URL: its port set is re-resolved every 30 s, which
+    can probe the draft URL, so every other POST pays one substring test.
+    ``resend=False`` never waits.  The bound is LLM_LOAD_WAIT_S or
+    ``timeout``'s read part (a scalar is the read timeout), whichever is
+    shorter.  The hook's functions are read from its module at call time:
+    the two modules import each other only inside functions."""
+    if not (resend and '/chat/completions' in str(url)):
+        return send_once()
+    from urllib.parse import urlsplit
+    from core import llm_outbound_logger as hook
+    if not hook._is_target_request(urlsplit(str(url)), 'POST'):
+        return send_once()
+    read = timeout[1] if isinstance(timeout, tuple) else timeout
+    return hook.wait_while_loading(send_once, lambda resp: resp.text,
+                                   hook.load_wait_deadline(read))
+
+
 def pooled_post(url: str, timeout=DEFAULT_TIMEOUT, resend: bool = True,
                 resend_after_timeout: bool = True,
                 **kwargs) -> requests.Response:
@@ -465,11 +490,18 @@ def pooled_post(url: str, timeout=DEFAULT_TIMEOUT, resend: bool = True,
     (closing the bg session aborts it) to take a slot immediately.  Any non-llama
     POST is unchanged.
 
-    ``resend=False``: a local model call whose send failed is not sent a
-    second time (the fail-open path below re-sends it once, so a caller's
-    ``timeout`` could be waited twice: measured 2 sends in 2.03 s for a 1.0 s
-    timeout, review of c53452437).  A scheduler that could not give a slot
-    still fails open into the one send.
+    A chat completion to the node's own model that answers 503 "Loading
+    model" is sent again until the model serves, each send in a slot of its
+    own and no slot held between sends, for at most
+    core.constants.LLM_LOAD_WAIT_S or ``timeout``'s read part; past that the
+    last loading reply is returned as it came (_send_while_loading, #291E).
+
+    ``resend=False`` means two things.  A local model call whose send failed
+    is not sent a second time (the fail-open path below re-sends it once, so
+    a caller's ``timeout`` could be waited twice: measured 2 sends in 2.03 s
+    for a 1.0 s timeout, review of c53452437).  And a loading model is not
+    waited on: one send, its reply as it came.  A scheduler that could not
+    give a slot still fails open into the one send.
 
     ``resend_after_timeout=False``: narrower.  A send whose READ timed out is
     not sent again (the server just took the whole read budget; a second
@@ -482,40 +514,49 @@ def pooled_post(url: str, timeout=DEFAULT_TIMEOUT, resend: bool = True,
     the re-send after a reset measurably saves a turn and the timeout re-send
     only doubled the wait."""
     if not _is_llama_completion_url(url):
-        _note_send()
-        return get_http_session().post(url, timeout=timeout, **kwargs)
+        def send_once():
+            _note_send()
+            return get_http_session().post(url, timeout=timeout, **kwargs)
+        return _send_while_loading(url, timeout, resend, send_once)
 
     rid, kind = _classify_llama_call()
     _body = kwargs.get('json')
     if rid and isinstance(_body, dict) and not _body.get('user'):
         _body['user'] = rid                       # carry the rid on the wire
-    session = _llama_session_for(kind)
     from core.llama_scheduler import TurnCancelled
-    sent = False
-    try:
-        from core.llama_scheduler import get_scheduler
-        with get_scheduler().slot(rid, kind,
-                                  cancel_fn=close_bg_llm_requests_session,
-                                  timeout=_SCHED_ACQUIRE_TIMEOUT_S):
-            sent = True
+
+    def send_once():
+        # ONE send.  Its session and its slot are chosen afresh for each send
+        # while a model loads: the slot is single-use, and a preempt closes a
+        # daemon's background session.
+        session = _llama_session_for(kind)
+        sent = False
+        try:
+            from core.llama_scheduler import get_scheduler
+            with get_scheduler().slot(rid, kind,
+                                      cancel_fn=close_bg_llm_requests_session,
+                                      timeout=_SCHED_ACQUIRE_TIMEOUT_S):
+                sent = True
+                _note_send()
+                return session.post(url, timeout=timeout, **kwargs)
+        except TurnCancelled:
+            raise   # the turn's caller stopped waiting: never fail open into a call
+        except Exception as exc:
+            if sent and not resend:
+                raise   # the caller asked for one send, and it was made
+            if (sent and not resend_after_timeout
+                    and isinstance(exc, requests.exceptions.ReadTimeout)):
+                raise   # its read timed out; the caller does not want that wait twice
+            # A scheduler error (not a cancel) fails OPEN: never block the
+            # call on the queue.  Note this also re-sends when session.post
+            # itself raised inside the slot; the retry is the historical
+            # behaviour.  TurnCancelled is imported unguarded above:
+            # core.llama_scheduler is part of this package, and a stand-in
+            # that lacks it is a broken stand-in (review of f97b6bed8, F5).
             _note_send()
-            resp = session.post(url, timeout=timeout, **kwargs)
-    except TurnCancelled:
-        raise   # the turn's caller stopped waiting: never fail open into a call
-    except Exception as exc:
-        if sent and not resend:
-            raise   # the caller asked for one send, and it was made
-        if (sent and not resend_after_timeout
-                and isinstance(exc, requests.exceptions.ReadTimeout)):
-            raise   # its read timed out; the caller does not want that wait twice
-        # A scheduler error (not a cancel) fails OPEN: never block the call
-        # on the queue.  Note this also re-sends when session.post itself
-        # raised inside the slot; the retry is the historical behaviour.
-        # TurnCancelled is imported unguarded above: core.llama_scheduler is
-        # part of this package, and a stand-in that lacks it is a broken
-        # stand-in (review of f97b6bed8, F5).
-        _note_send()
-        resp = session.post(url, timeout=timeout, **kwargs)
+            return session.post(url, timeout=timeout, **kwargs)
+
+    resp = _send_while_loading(url, timeout, resend, send_once)
     # Log LLM input/output for observability
     if '/chat/completions' in url:
         try:

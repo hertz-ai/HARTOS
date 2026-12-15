@@ -88,6 +88,20 @@ class ProbeLlmTest(unittest.TestCase):
             out = health_probe.probe_llm(include_models=True)
         self.assertEqual(out.get('models'), ['qwen-4b', 'qwen-0.8b'])
 
+    def test_a_given_url_is_asked_without_the_resolver(self):
+        """A caller that already holds a server's URL (the draft role's,
+        from get_local_draft_url) asks that server through the same probe,
+        and the main resolver is not consulted."""
+        from core import health_probe
+        with patch('core.port_registry.get_local_llm_url',
+                   side_effect=AssertionError('resolver consulted')), \
+             patch('core.http_pool.pooled_get',
+                   return_value=_make_response(200, {'data': []})) as mocked:
+            out = health_probe.probe_llm(url='http://draft.test:9/v1')
+        self.assertEqual(out['status'], 'up')
+        self.assertEqual(out['url'], 'http://draft.test:9/v1')
+        self.assertEqual(mocked.call_args.args[0], 'http://draft.test:9/v1/models')
+
     def test_probe_error_when_url_resolution_fails(self):
         from core import health_probe
         with patch('core.port_registry.get_local_llm_url',

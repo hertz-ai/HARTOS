@@ -401,11 +401,16 @@ def test_the_4b_moves_back_up_when_the_face_unloads(world, running_loop):
     _step_down(world)
     assert [e['name'] for e in world.mlm._swap_queue] == ['llm']
     _face_loads(world)
-    started = time.monotonic()
+    # Which thread runs the 4B's restart.  Until 2026-12-14 this was a 1 s bound on the unload
+    # call; in a fresh process the call builds the model catalog once (2.6-3.0 s measured by
+    # avatar-lowvram, twice), which is no restart, so the bound failed on a correct product.
+    restarted_on = []
+    world.during_start = lambda: restarted_on.append(threading.current_thread().name)
     _face_unloads(world)
-    assert time.monotonic() - started < 1.0           # the unload only wakes the loop
     assert _until(lambda: world.starts == ['cpu_projector', 'gpu']), (
         f"the 4B did not move back up before the tick interval: {world.starts}")
+    assert restarted_on == ['lifecycle-under-test'], (
+        f'the unload only wakes the loop; the restart ran on {restarted_on}')
     assert world.vm.llm_mode() == 'gpu'
     assert _until(lambda: list(world.mlm._swap_queue) == [])   # given back: the entry leaves
     assert world.notices[-1][0] == 'Rerouting compute'

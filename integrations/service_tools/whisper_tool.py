@@ -504,7 +504,6 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
             "to '%s' on CPU (int8) until the process holding the model "
             "restarts (the STT worker, or the app where it decodes itself)",
             model_size, e, STT_CPU_MODEL_SIZE)
-        _faster_whisper_cuda_error = f"load: {e}"
         device, compute_type, loaded_size = "cpu", "int8", STT_CPU_MODEL_SIZE
         try:
             _faster_whisper_model = WhisperModel(
@@ -515,6 +514,10 @@ def _get_faster_whisper_model(model_size: str = STT_CPU_MODEL_SIZE):
             logger.warning(reason)
             _record_whisper_failure(reason)
             raise
+        # Marked only once the CPU rung loaded: a load that fails on both
+        # devices (a locked model drive at boot, 2026-12-12) says nothing
+        # about cuda, and the next load tries it again.
+        _faster_whisper_cuda_error = f"load: {e}"
     _faster_whisper_model_size = model_size
     _faster_whisper_model_device = device
     _faster_whisper_model_loaded_size = loaded_size
@@ -680,6 +683,21 @@ def _decode_on_faster_whisper(model_size: str, decode):
 # still decoded, only its text is dropped, so it still costs decode time.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
+# Whisper's own repetition score for a segment (how far its text compresses):
+# over this it calls the decode failed.  In the library the only action on it
+# is a retry at a higher temperature, which the first-pass-only ruling took
+# away (see the decode params below), so a looped segment was kept: live on
+# build #49, 2026-12-14, one word and "please" ten times (2.93) and a Tamil
+# compound repeated to the length limit reached the agent as the person's
+# words (owner: "lets remove loop since it always makes it worse").  Known
+# costs: faster-whisper scores one 30 s window's text as a whole and gives
+# every segment of it that score, so real words said in the same window as a
+# loop go with it (another window of a long final is kept); and a drill that
+# repeats one short word many times in one window can score over the line
+# and is dropped with the loops.  Clean Tamil finals replayed that day
+# scored 1.2 to 2.0.  Read on what is sent on, not on a caption (see
+# _faster_whisper_transcribe).
+COMPRESSION_RATIO_MAX = 2.4   # openai-whisper's default compression_ratio_threshold
 # Whisper's own language guess is used for a window when it is at least this
 # sure (owner 2026-12-05 ~10:02 IST: "0.65 is confid3nce threshold for this
 # ajto lang detect").  A less sure guess is narrowed to the person's languages
@@ -691,13 +709,29 @@ AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 LANGUAGE_CONFIDENT_MIN = 0.65
 
 
-def _segment_is_speech(no_speech_prob, avg_logprob) -> bool:
+def _segment_is_speech(no_speech_prob, avg_logprob, compression_ratio=None) -> bool:
     """Whisper's own line for one segment: the one test both transcribe paths
     keep text by and the pause is timed by, so a segment it drops can never
     count as the last word said.  A missing signal counts as speech."""
     nsp = no_speech_prob if no_speech_prob is not None else 0.0
     alp = avg_logprob if avg_logprob is not None else 0.0
-    return nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
+    return (nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
+            and not _segment_looped(compression_ratio))
+
+
+def _segment_looped(compression_ratio) -> bool:
+    """Whisper's own repetition line: the segment's text repeats itself."""
+    return compression_ratio is not None and compression_ratio > COMPRESSION_RATIO_MAX
+
+
+def _speech_decoded_badly(no_speech_prob, avg_logprob, compression_ratio=None) -> bool:
+    """A segment Whisper scored as speech and its own checks then failed (its
+    log probability, or its repetition): something was said and this decode
+    did not get it, which is what a decode in the wrong language looks like.
+    Room sound it scored as no speech is not this."""
+    nsp = no_speech_prob if no_speech_prob is not None else 0.0
+    return (nsp <= NO_SPEECH_PROB_MAX
+            and not _segment_is_speech(no_speech_prob, avg_logprob, compression_ratio))
 
 
 def _signal(value) -> str:
@@ -741,18 +775,28 @@ def _segments_text(texts) -> str:
 
 
 def _narrowed_language(model, audio_path, languages):
-    """(audio, code): the window, read once, and the language to decode it
-    in, by the owner's 12-05 rule: Whisper's own guess when it is at least
+    """(audio, code, next_code): the window, read once, the language to decode
+    it in, and, when Whisper was unsure, the one of ``languages`` it scored
+    next (None when it was sure or there is no other): the one more language
+    a final that decoded badly is tried in (_faster_whisper_transcribe).  The
+    code, by the owner's 12-05 rule: Whisper's own guess when it is at least
     LANGUAGE_CONFIDENT_MIN sure, else whichever of ``languages`` (the
     person's languages and English, core.user_lang.stt_languages) Whisper
     scores highest, so a language they are learning is chosen when it scores
     highest, as the one they speak is.  code None decodes the window as
-    before, from the same array: a window longer than the model's own 30 s
-    segment keeps the per-segment detection multilingual gives it, a model
-    with no language head has nothing to choose, and a person whose own
+    before, from the same array: a model with no language head has nothing
+    to choose, and a person whose own
     language Whisper cannot decode (Konkani, Odia, ...) keeps Whisper's own
     guess instead of being pushed into English (owner 2026-12-05: the
     narrower "shd not penalise" a person's language).
+
+    A window longer than the model's own 30 s segment is decoded by the same
+    rule (live 2026-12-13: left to per-segment detection, such windows were
+    decoded in nn and jw and looped).  Two costs: the whole window gets one
+    code, so a turn that changes language after a segment is decoded in the
+    first language; and the code is chosen from the window's first 30 s
+    (what detect_language scores), so when those hold only room sound the
+    choice rests on it.
 
     Costs what the decode it replaces did: one encoder pass for the guess and
     one for the decode, which no longer guesses (faster-whisper detects
@@ -761,23 +805,24 @@ def _narrowed_language(model, audio_path, languages):
     from faster_whisper.audio import decode_audio
     extractor = model.feature_extractor
     audio = decode_audio(audio_path, sampling_rate=extractor.sampling_rate)
-    if len(audio) > extractor.n_samples or not getattr(model.model, 'is_multilingual', False):
-        return audio, None
+    if not getattr(model.model, 'is_multilingual', False):
+        return audio, None, None
     known = set(model.supported_languages)
     allowed = [code for code in languages if code in known]
     if len(allowed) < len(languages):
-        return audio, None
+        return audio, None, None
     top, sure, scores = model.detect_language(audio=audio)
     scores = dict(scores)
-    code = top
+    code, next_code = top, None
     if sure < LANGUAGE_CONFIDENT_MIN:
-        code = max(allowed, key=lambda c: scores.get(c, 0.0))
+        ranked = sorted(allowed, key=lambda c: scores.get(c, 0.0), reverse=True)
+        code, next_code = ranked[0], (ranked[1] if len(ranked) > 1 else None)
     # faster-whisper says this line itself when it guesses; it does not guess
     # once given a language, so the line is said here, in its words
     # (build_28\stt_live_stats.py and the live baselines read it).
     logger.info("Detected language '%s' with probability %.2f; decoded in '%s' (%.2f) of %s",
                 top, sure, code, scores.get(code, 0.0), ','.join(allowed) or '-')
-    return audio, code
+    return audio, code, next_code
 
 
 def _faster_whisper_transcribe(audio_path: str, language: str = None,
@@ -872,16 +917,13 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # language is forced: as before.
     narrow = [] if language else [c for c in (languages or ()) if c]
 
-    def _decode(model):
-        audio, options = source, kwargs
-        if narrow:
-            audio, code = _narrowed_language(model, source, narrow)
-            if code is not None:
-                options = dict(kwargs, language=code)
-                options.pop('multilingual', None)
+    def _one_decode(model, audio, options):
+        """One decode of the window: (text, info, end of its last kept word,
+        its kept word rows, whether Whisper scored a segment as speech that
+        its own checks then failed)."""
         segments, info = model.transcribe(audio, **options)
         last_word_end = [None]
-        kept_words.clear()
+        rows, failed = [], [False]
 
         def _counted():
             for seg in segments:
@@ -889,13 +931,20 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 end = words[-1].end if words else getattr(seg, 'end', None)
                 seg_signals = (getattr(seg, 'no_speech_prob', None),
                                getattr(seg, 'avg_logprob', None))
+                # The repetition line is read on what is sent on (a final, an
+                # upload), not on a caption: where speech labels do not act
+                # (a call) the pause is timed from a caption's text, and a
+                # window that keeps looping would never hear its pause.
+                ratio = getattr(seg, 'compression_ratio', None) if closed else None
                 # A segment with text that Whisper's own line keeps is a word
                 # said: the pause is timed from the last one, as the text
                 # keeps it.
                 said = bool((seg.text or '').strip())
-                kept = said and _segment_is_speech(*seg_signals)
+                kept = said and _segment_is_speech(*seg_signals, ratio)
                 if said and not kept:
                     _log_dropped_segment(seg, info)
+                    if _speech_decoded_badly(*seg_signals, ratio):
+                        failed[0] = True
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -913,12 +962,42 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                             if all(isinstance(v, (int, float)) and not isinstance(v, bool)
                                    for v in signals):
                                 row += [round(float(v), 4) for v in signals]
-                            kept_words.append(row)
+                            rows.append(row)
                 yield seg.text if kept else ''
 
         # Consumed HERE: the encode runs while the segments iterate.
         text = _segments_text(_counted())
-        return text, info, (last_word_end[0] if text else None)
+        return text, info, (last_word_end[0] if text else None), rows, failed[0]
+
+    def _decode(model):
+        audio, options, next_code = source, kwargs, None
+        if narrow:
+            audio, code, next_code = _narrowed_language(model, source, narrow)
+            if code is not None:
+                options = dict(kwargs, language=code)
+                options.pop('multilingual', None)
+        text, info, word_end, rows, failed = _one_decode(model, audio, options)
+        # A final Whisper was unsure of, whose decode kept nothing and failed
+        # Whisper's own checks on a segment it scored as speech, is decoded
+        # once more in the person's next language, and that decode is the
+        # final when it kept words (live 2026-12-14, build #49: Tamil guessed
+        # tl 0.53 was decoded in English, scored as speech at a log
+        # probability of -1.06 and dropped; replayed in Tamil it kept clean
+        # words at -0.61).  A final whose first decode kept any words is
+        # never replaced: those words are the person's (rv_95e7 F1).  A
+        # caption is never decoded twice, nor is a window whose first decode
+        # was called no speech, so room sound costs what it did.  One more
+        # decode at most.
+        if next_code and failed and not text and closed in STREAM_FINAL_KINDS:
+            first_code = options.get('language')
+            again = _one_decode(model, audio, dict(options, language=next_code))
+            logger.info("Decoded again in '%s': Whisper's checks failed the decode in '%s' "
+                        "on a segment it scored as speech; kept '%s'",
+                        next_code, first_code, next_code if again[0] else first_code)
+            if again[0]:
+                text, info, word_end, rows = again[:4]
+        kept_words[:] = rows
+        return text, info, word_end
 
     try:
         text, info, word_end = _decode_on_faster_whisper(
@@ -1327,7 +1406,8 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if segs:
             text = _segments_text(
                 s.get("text", "") for s in segs
-                if _segment_is_speech(s.get("no_speech_prob"), s.get("avg_logprob")))
+                if _segment_is_speech(s.get("no_speech_prob"), s.get("avg_logprob"),
+                                      s.get("compression_ratio")))
         else:
             text = (result.get("text") or "").strip()
         return json.dumps({
@@ -2021,11 +2101,111 @@ def _ask_for_gpu_room(model_size: str, vram_key: str) -> None:
         logger.warning("STT: GPU room was not asked for %s", vram_key, exc_info=True)
 
 
+class _LiveTurn:
+    """One live decode's place in the line (_DecodeTurns).  Its stream gives
+    it up when the utterance's final is asked; ``undecoded`` says the decode
+    was still waiting then and never ran."""
+    __slots__ = ('given_up', 'undecoded')
+
+    def __init__(self):
+        self.given_up = False
+        self.undecoded = False
+
+
+class _DecodeTurns:
+    """Whose audio the one Whisper decodes next.
+
+    The worker answers one request at a time and took them in whatever order
+    its lock handed out, so a final could wait behind another stream's live
+    decodes.  c9eb2fc0b kept Whisper free for the final by spacing live
+    decodes out by their own cost; live 2026-12-14 08:46 IST that left a
+    phone's 3.5 s utterance one live decode.  Owner 2026-12-14: "spacing shd
+    not be always , we just queue and prioritise the segment cancelling old
+    when final segment arrives".
+
+    One request is answered at a time, as before.  A request whose words
+    someone waits for (a final, an upload, a language detect) goes before
+    every waiting live decode, in the order asked; live decodes go in the
+    order asked when no such request waits.  A live decode still waiting when
+    its stream gave it up is never decoded: the final holds the same audio
+    and more.  One the worker has begun is not stopped (it cannot be), and
+    its words are true.
+
+    Scalability: two short lists under one condition; a stream has at most
+    one live decode waiting, so the lists are as long as the open streams.
+    """
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._decoding = False
+        self._waited_for = []
+        self._live = []
+
+    @staticmethod
+    def live() -> _LiveTurn:
+        return _LiveTurn()
+
+    def take(self, turn: Optional[_LiveTurn] = None, live: bool = False) -> bool:
+        """Wait for this request's turn.  False: a live decode given up while
+        it waited (nothing is held, done() is not owed)."""
+        place = object()
+        line = self._live if live else self._waited_for
+        with self._changed:
+            line.append(place)
+            try:
+                while True:
+                    if turn is not None and turn.given_up:
+                        turn.undecoded = True
+                        return False
+                    if (not self._decoding and line[0] is place
+                            and not (live and self._waited_for)):
+                        self._decoding = True
+                        return True
+                    self._changed.wait()
+            finally:
+                line.remove(place)
+                self._changed.notify_all()
+
+    def done(self) -> None:
+        with self._changed:
+            self._decoding = False
+            self._changed.notify_all()
+
+    def give_up(self, turn: _LiveTurn) -> None:
+        with self._changed:
+            turn.given_up = True
+            self._changed.notify_all()
+
+
+_stt_turns = _DecodeTurns()
+
+#: In an answer from _stt_call: the request was a live decode given up before
+#: its turn, so nothing was decoded (_DecodeTurns).
+UNDECODED = 'undecoded'
+
+
 def _stt_call(req: dict) -> dict:
     """The ONE parent-side entry to the STT worker.
 
     Every STT request (file transcribe, language detect, the streaming
-    buffer) goes through here so each carries the faster-whisper size the
+    buffer) goes through here, in its turn (_DecodeTurns): a live decode
+    (a transcribe with ``closed`` False) gives way to every other request,
+    and carries its stream's _LiveTurn on this thread (_decode_timing).
+    """
+    live = req.get('op') == 'transcribe' and req.get('closed') is False
+    turn = getattr(_decode_timing, 'live_turn', None) if live else None
+    if not _stt_turns.take(turn, live):
+        return {'text': '', UNDECODED: True}
+    try:
+        return _stt_answer(req)
+    finally:
+        _stt_turns.done()
+
+
+def _stt_answer(req: dict) -> dict:
+    """One STT request answered, at the size and in the place decided here.
+
+    Each request carries the faster-whisper size the
     parent decided for this worker, and the worker's VRAM booking key
     matches that size before the spawn books it.
 
@@ -2069,21 +2249,10 @@ def _stt_call(req: dict) -> dict:
         req['model_size'] = _stt_worker_size
         result = _stt_tool.call(req)
         if not _worker_cannot_start(result):
-            if (_stt_worker_cannot_start is not None
-                    and not result.get('start_failed')):
-                # This request was already waiting on the worker when
-                # another one's start failed and moved STT into this
-                # process; its own start then worked.  Its answer is good,
-                # but the worker it started would hold a second model
-                # beside the one here until its idle stop (review of
-                # 8681582db, rv_stt2, F1: 2 starts, 2 models).
-                logger.info("STT: stopping a worker that started after "
-                            "speech moved into this process")
-                try:
-                    _stt_tool.stop()
-                except Exception:
-                    logger.warning("STT: the late worker did not stop",
-                                   exc_info=True)
+            # No second request can have moved STT into this process while this
+            # one waited on the worker (rv_stt2 F1's two starts, two models):
+            # requests take turns here (_DecodeTurns), and the move is decided
+            # inside a turn.
             return result
         _stt_worker_cannot_start = str(
             result.get('cause') or result.get('error') or 'unknown')
@@ -2515,7 +2684,8 @@ def _cut_head(buf, nbytes: int) -> None:
 async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                       kind: str = 'final', carry_into=None, heard=None,
                       end: Optional[int] = None, lane=None, tail=None,
-                      closed=None, record=None, clip: bool = False) -> bool:
+                      closed=None, record=None, clip: bool = False,
+                      live=None) -> bool:
     """Transcribe the FULL accumulated buffer and emit one final result.
 
     Single source for finalization, shared by the {control:final}, 60 s
@@ -2627,14 +2797,25 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     start_s = (end - len(pcm)) / bytes_per_s if end is not None else None
     # On a thread, not the loop: the loop also reads every stream's audio and
     # answers its keepalive, and a decode held it (owner's mic 2026-11-24
-    # 14:39: audio arrived in bursts, then the socket closed unseen).  The STT
-    # worker client queues concurrent calls under its own lock.
+    # 14:39: audio arrived in bursts, then the socket closed unseen).  Requests
+    # take turns at _stt_call (_DecodeTurns), a final before any live decode.
     decode_from = time.perf_counter()
     text, lang, kept, failed = await loop.run_in_executor(None, functools.partial(
         _transcribe_final, audio_buffer, language=stt_lang, kind=kind,
         person=user_id if user_id and not call_id else None))
     decoded_at = time.perf_counter()
     notice = _stt_last_notice
+    # ``live``: this utterance's interim, when one was still in flight as the
+    # final was asked.  The final asked for Whisper without waiting for it
+    # (_finalize), and Whisper answered the interim first; but the two answers
+    # come back on two threads, so the final's could reach this loop first
+    # (rv_bce3 A1: 11 of 150 finals were sent before their own interim, and 2
+    # of 100 wordless finals left the late live words on the page).  Nothing
+    # of this final is sent until that interim has sent or dropped its own.
+    # An interim that is done already is not waited for: asyncio.wait gives
+    # the loop a pass even then, and the final goes on as if it had none.
+    if live is not None and not live.done():
+        await asyncio.wait({live})
     # The 60 s ceiling (kind 'flush') is cut in the longest quiet the model
     # heard, never where the bytes ran out: the words and audio before the
     # cut are this final, the audio after it goes in front of the next
@@ -3933,6 +4114,9 @@ async def _stt_stream_handler(websocket):
     # time beside it, a window it could not start is skipped for a newer one;
     # finals run beside it too and leave in the order spoken.
     interim_task = None
+    # The newest interim's place in Whisper's line (_DecodeTurns): given up
+    # when its utterance's final is asked, so one still waiting is not decoded.
+    interim_turn = None
     final_task = None
     received = 0
     ended_by = None
@@ -4007,9 +4191,19 @@ async def _stt_stream_handler(websocket):
         # Every open-mic final is judged by its labels, the stream's first
         # second too (C2).
         nonlocal final_task
-        # A final leaves after the final before it and after any interim
-        # still decoding, so a stale interim never lands after its final.
-        before = [t for t in (final_task, interim_task) if t is not None]
+        # The interim still waiting for Whisper is given up: this final holds
+        # its audio and more.  One already decoding goes on, and the final
+        # asks for Whisper without waiting for it, so it stands in the line
+        # when that interim ends and is next, before any other stream's live
+        # decode (rv_c2a9 F1: held behind its own interim it was not in the
+        # line, and another stream's was taken first).  The stale interim
+        # still never lands after its final: the final waits for it after its
+        # own decode, before it sends anything (_emit_final, ``live``).
+        if interim_turn is not None:
+            _stt_turns.give_up(interim_turn)
+        live_now = interim_task
+        # A final leaves after the final before it.
+        before = [t for t in (final_task,) if t is not None]
         lang_now = stt_lang
         clip_now = clip
         utterance = _close_utterance()
@@ -4037,7 +4231,7 @@ async def _stt_stream_handler(websocket):
                                          heard=heard, end=end,
                                          lane=labels if heard is not None else None,
                                          tail=tail, closed=closed, record=record,
-                                         clip=clip_now)
+                                         clip=clip_now, live=live_now)
             except Exception as e:
                 logger.warning(f"STT stream: a final was not sent: {e}")
             await _end_shown(utterance, sent)
@@ -4194,8 +4388,8 @@ async def _stt_stream_handler(websocket):
             # Pause-finalize: the pause is the model's own.  An interim decode
             # said its words have been stopped for STREAM_PAUSE_SECONDS
             # (_quiet_heard); the final is flushed here, in the reader, never
-            # inside the interim's own task (a final waits for the interim
-            # that is running).  No loudness rule decides it (owner
+            # inside the interim's own task (a final sends nothing until the
+            # interim that is running has).  No loudness rule decides it (owner
             # 2026-11-30: "ideally the pause shd decide them"); until
             # 2026-12-01 a loudness meter still ran on every chunk here with
             # its answer thrown away.
@@ -4273,9 +4467,17 @@ async def _stt_stream_handler(websocket):
 
             # Interim transcription every STREAM_CHUNK_BYTES.
             #
-            # Rule 2 of the labels: while they act, no interim is decoded for a
-            # buffer that holds no labelled speech, so room sound never reaches
-            # Whisper on the way.
+            # Rule 2 of the labels: while they act, an interim is decoded only
+            # once the buffer holds speech they labelled.  They decide the pause
+            # then, so the interim only shows words early, as the phone does
+            # while a person speaks (owner 2026-12-12: "i want how android wrks
+            # now"); a buffer of room alone never reaches Whisper, and the turn
+            # stays the one whole decode at the labelled pause.  The room kept
+            # in front of the speech (Rule 1) is in an interim's window as it is
+            # in the final's.  Live 2026-12-12, build #43: the tick ran on every
+            # second received, room or speech; interims were two of every three
+            # decodes, each final waited behind the one running (5 to 29 s), and
+            # the chat model on the same GPU slowed with them.
             #
             # Realtime fix: decode ONLY the most-recent
             # STREAM_INTERIM_WINDOW_BYTES of audio, not the whole buffer
@@ -4287,18 +4489,26 @@ async def _stt_stream_handler(websocket):
             # interim is still decoding, no second one starts: the next starts
             # on the newest window once it is done, so interims never queue up
             # behind the speaker.
+            #
+            # Nothing spaces the interims further (c9eb2fc0b followed each by
+            # as much audio as it took to come back, which left a phone's
+            # 3.5 s utterance one live decode, 2026-12-14).  Whisper is kept
+            # for the final by the order requests are answered in: a final
+            # goes before every waiting live decode, and this stream's own is
+            # given up when its final is asked (_DecodeTurns, _finalize).
             if (not clip and buf_size - last_transcribe_size >= STREAM_CHUNK_BYTES
                     and (interim_task is None or interim_task.done())
-                    and not (labels_act and not labels.holds_speech(received - buf_size))):
+                    and (not labels_act or labels.holds_speech(received - buf_size))):
                 interim_buf = _tail_window_buffer(
                     audio_buffer, STREAM_INTERIM_WINDOW_BYTES)
                 last_transcribe_size = buf_size
+                interim_turn = _stt_turns.live()
                 interim_task = asyncio.ensure_future(_send_interim(
                     websocket, interim_buf, stt_lang,
                     on_words=functools.partial(_words_shown, shown['utterance']),
                     on_quiet=functools.partial(_quiet_heard, shown['utterance']),
                     person=user_id if user_id and not call_id else None,
-                    record=record, end=received))
+                    record=record, end=received, turn=interim_turn))
 
     except Exception as e:
         ended_by = e
@@ -4333,32 +4543,47 @@ async def _stt_stream_handler(websocket):
 
 
 async def _send_interim(websocket, interim_buf, stt_lang, on_words=None,
-                        on_quiet=None, person=None, record=None, end=None) -> None:
+                        on_quiet=None, person=None, record=None, end=None,
+                        turn=None) -> None:
     """Decode one interim window on a thread and send its words, if any.
 
     Runs beside the stream's reader (see _stt_stream_handler), never in it.
-    ``on_words``: called once the words are sent, so the handler knows the
-    page was shown words for this utterance.  ``person``: the user whose own
+    ``on_words``: called as the words are sent (just before the send), so the
+    handler knows the page was shown words for this utterance.  ``person``: the user whose own
     mic this is, None for a call (_narrowing_languages).  ``record``: the
     stream's hearing record (#336), told where the window ends in the
-    connection (``end``, bytes) and how many words it decoded."""
+    connection (``end``, bytes) and how many words it decoded.  ``turn``:
+    this decode's place in Whisper's line (_DecodeTurns); given up while it
+    waited, nothing was decoded and nothing is recorded."""
     import asyncio
-    import functools
+
+    def _decode():
+        # The turn rides this thread to _stt_call, as the decode's timing
+        # rides it back; the thread is the pool's, so it is cleared after.
+        _decode_timing.live_turn = turn
+        try:
+            return _transcribe_with_quiet(interim_buf, stt_lang, person=person)
+        finally:
+            _decode_timing.live_turn = None
     try:
         text, lang, quiet = await asyncio.get_running_loop().run_in_executor(
-            None, functools.partial(_transcribe_with_quiet, interim_buf, stt_lang,
-                                    person=person))
+            None, _decode)
+        if turn is not None and turn.undecoded:
+            return
         nbytes = interim_buf.getbuffer().nbytes
         # ``on_quiet``: how long the model's words have been stopped; the
         # handler ends the utterance on it (STREAM_PAUSE_SECONDS).
         if (text or '').strip() and quiet is not None and on_quiet is not None:
             on_quiet(quiet)
         if text:
+            # Told before the send, not after it: the utterance's final may be
+            # decoding by now, and it ends what the page was shown
+            # (_end_shown) only if it knows of these words.
+            if on_words is not None:
+                on_words()
             await websocket.send(json.dumps({
                 'text': text, 'language': lang, 'is_final': False,
             }))
-            if on_words is not None:
-                on_words()
         if record is not None and end is not None:
             record.interim(end, nbytes, text, lang)
     except Exception as e:
@@ -4475,7 +4700,9 @@ _decode_timing = threading.local()
 def _transcribe_with_quiet(audio_buffer, language=None, person=None):
     """One interim decode: (words, language, quiet seconds after the last word).
     ``person`` as for _transcribe_final, so a caption and the final it turns
-    into are decoded in the same language."""
+    into are narrowed to the same languages (the final alone is decoded once
+    more, in the person's next language, when its first decode failed
+    Whisper's own checks on speech)."""
     text, lang = _transcribe_buffer(audio_buffer, keep_buffer=True, language=language,
                                     languages=_narrowing_languages(person, language))
     return text, lang, getattr(_decode_timing, 'quiet_s', None)
@@ -4552,6 +4779,10 @@ def _transcribe_buffer(audio_buffer, keep_buffer: bool = False,
             # replace.
             'closed': False if keep_buffer else kind,
         })
+        if result.get(UNDECODED):
+            # A live decode given up before its turn: nothing was decoded, so
+            # the last answer's notice stands.
+            return ('', 'unknown')
         _stt_last_notice = None
         # The phone route's own rule (voice_transcribe, hart_intelligence_
         # entry): an error with no words is a failed decode, whatever its

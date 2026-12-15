@@ -13,7 +13,7 @@ inline raw-error f-string.
 from pathlib import Path
 import unittest
 
-from core.agent_tools import user_facing_error
+from core.agent_tools import _SNAG_REPLY, user_facing_error
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,7 +26,9 @@ class UserFacingError(unittest.TestCase):
         out = user_facing_error(Exception(raw))
         self.assertNotIn('Context size', out)
         self.assertNotIn('500', out)
-        self.assertIn('try again', out)
+        # The snag sentence asks the person for nothing (owner ruling
+        # 2026-12-02; #291E W3).
+        self.assertEqual(out, _SNAG_REPLY)
 
     def test_short_benign_reason_is_kept(self):
         out = user_facing_error(ValueError('recipe file missing'))
