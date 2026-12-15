@@ -153,6 +153,18 @@ def test_the_gateway_and_livekit_keep_the_binding_hook():
         assert mod._Supervisor._on_started is ProcessSupervisor._on_started, mod.__name__
 
 
+def test_the_kokoro_workers_audio_cpp_server_keeps_the_binding_hook():
+    """The kokoro worker's audio.cpp server (kokoro_tool) dies with the worker
+    through the default binding: in the worker, the process's one job is the
+    worker's own.  Measured on Windows 11 (15 Dec): a worker bound to its
+    parent binds a child with bind_to_parent; killing the worker ended the
+    child, and the parent's os._exit ended both.  It took a second job class
+    for this before (hevolveai_supervisor.JobHandle(memory_ceiling=False))."""
+    from integrations.service_tools import kokoro_tool
+    assert (kokoro_tool._AudioCppServer._on_started
+            is ProcessSupervisor._on_started)
+
+
 def test_a_failed_binding_does_not_stop_the_spawn(monkeypatch):
     import core.child_lifecycle as cl
 

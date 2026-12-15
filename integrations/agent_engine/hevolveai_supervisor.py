@@ -80,7 +80,7 @@ logger = logging.getLogger('hevolve_agent_engine')
 # The Job Object helper and its constants live in core.child_lifecycle (one
 # home for them).  This module keeps its OWN job: it caps the child's CPU
 # rate job-wide (set_cpu_rate) and its memory at the child's RAM share
-# (JobHandle below), which must never touch the shared lifecycle job that
+# (_JobHandle below), which must never touch the shared lifecycle job that
 # llama-server and the GPU workers are bound to.
 # The three JOB_OBJECT_LIMIT names are not used here: they keep the names
 # this module exported before, which tests/unit/test_hevolveai_stays_in_its_share.py
@@ -90,7 +90,7 @@ from core.child_lifecycle import (
     JOB_OBJECT_LIMIT_BREAKAWAY_OK as _JOB_OBJECT_LIMIT_BREAKAWAY_OK,  # noqa: F401
     JOB_OBJECT_LIMIT_JOB_MEMORY as _JOB_OBJECT_LIMIT_JOB_MEMORY,  # noqa: F401
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,  # noqa: F401
-    JobHandle as _LifecycleJob,
+    JobHandle,
 )
 
 _CREATE_NO_WINDOW          = 0x08000000
@@ -584,7 +584,7 @@ def _port_in_use(port: int) -> bool:
         return False
 
 
-class JobHandle(_LifecycleJob):
+class _JobHandle(JobHandle):
     """The HevolveAI child's own job (core.child_lifecycle.JobHandle):
     kill-on-close, breakaway, the CPU rate cap, and a memory ceiling at the
     child's RAM share of the machine (JOB_MEMORY; owner, 27 Nov: HevolveAI
@@ -594,22 +594,17 @@ class JobHandle(_LifecycleJob):
     allocation refused inside native code can end the child, which the
     supervisor restarts).  The share is read when the limits are set.
 
-    ``memory_ceiling`` (on for hevolveai) is that ceiling; another child tied
-    to its parent's life (the kokoro worker's audio.cpp server, kokoro_tool)
-    takes the job without it.
-
     Keep one instance alive in module scope for the lifetime of the parent
     process -- releasing the last reference closes the handle, which kills
     every assigned process.  Do NOT call ``.close()`` from restart code.
     """
 
-    def __init__(self, memory_ceiling: bool = True) -> None:
+    def __init__(self) -> None:
         super().__init__(owner='hevolveai_supervisor',
-                         memory_limit=((lambda: _hevolveai_ram_limit_bytes())
-                                       if memory_ceiling else None))
+                         memory_limit=lambda: _hevolveai_ram_limit_bytes())
 
 
-_JOB = JobHandle()
+_JOB = _JobHandle()
 
 
 # -- Supervisor lifecycle ---------------------------------------------
