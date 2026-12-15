@@ -284,6 +284,65 @@ def is_user_pause(reply) -> bool:
     return reply.strip().startswith(PAUSED_FOR_USER_REPLY_PREFIX)
 
 
+def silent_turn_reply():
+    """The reply of a turn whose own model chose to say nothing (stay_silent;
+    hartos.helper.answer_the_pause writes it at the turn loop's exits): no
+    words, and not a failure.  It is the one no-words reply the chat
+    contract already has (integrations.channels.chat_contract.TURN_KEPT), so
+    there is no second one; /chat answers it with the kept shape."""
+    from integrations.channels.chat_contract import TURN_KEPT
+    return TURN_KEPT
+
+
+def is_silent_turn(reply) -> bool:
+    """True when ``reply`` is silent_turn_reply, by identity.  An empty or
+    missing reply is not: that is a turn that failed to answer, and it is
+    answered as a failure is."""
+    return reply is silent_turn_reply()
+
+
+def stay_silent() -> str:
+    """The tool a turn's own model calls to end the turn with nothing shown
+    or said, on words the open mic heard that were not said to it (owner
+    2026-12-15: the agent decides, from the context it has).  No arguments.
+
+    It sets the second value of the turn's mark (hartos.helper
+    .choose_silence), so the round ends at the next speaker choice and the
+    turn loop's exits answer with no words; no step, ledger or re-steer
+    state moves.  Silence needs this call: a turn that never calls it, or
+    whose call raises, is answered as before.  Two turns are answered
+    whatever is called, and the result says so: one whose words were typed
+    and sent (thread_local_data.get_open_mic is False), and one in which
+    words already reached the person."""
+    from hartos.helper import choose_silence
+    from hartos.threadlocal import thread_local_data
+    if not thread_local_data.get_open_mic():
+        return ("This message was typed and sent to you, so this turn is "
+                "answered. Nothing changed.")
+    if not choose_silence():
+        return ("Words already reached the person in this turn, so it is "
+                "answered. Nothing changed.")
+    return "This turn ends now with nothing shown or said."
+
+
+#: What the model reads about stay_silent on its tool menu: what calling it
+#: does, and that it takes nothing.
+STAY_SILENT_DESCRIPTION = (
+    "Ends this turn with nothing shown or said to the person. For words the "
+    "always-on microphone heard that were not said to you. Takes no arguments.")
+
+
+def stay_silent_closure():
+    """stay_silent as the (name, description, function) tuple the attach
+    paths take (attach_for_names' ``core_tools``).  Not built by
+    build_core_tool_closures, on purpose: every leg, CREATE's per-step
+    attach and request_tools read that list, and this tool reaches only a
+    REUSE turn whose words the open mic heard (reuse_recipe
+    ._reuse_offer_silence)."""
+    from core.agent_tool_menu import STAY_SILENT_TOOL
+    return STAY_SILENT_TOOL, STAY_SILENT_DESCRIPTION, stay_silent
+
+
 def held_for_another_turn_reply() -> str:
     """The sentence a turn answers when it did not start because another turn
     of the same conversation is still running (core.constants

@@ -47,11 +47,19 @@ def chat_reply(result: Any, default: str = "") -> str:
 
 
 def chat_turn_kept(status: int, body: Any) -> bool:
-    """Whether a /chat answer says the message was KEPT: it came while the
-    agent was still answering an earlier message of the same conversation,
-    so it is read with that turn and answered there, and this answer has no
-    words by design (hart_intelligence_entry._admit_chat_turn; Nunba's /chat
-    passes the mark on).  Neither a reply nor a failure: the caller says and
+    """Whether a /chat answer says the message was KEPT: this answer has no
+    words by design.  Two meanings, told apart only by the answer's
+    ``reason`` (hart_intelligence_entry._kept_reply writes both; Nunba's
+    /chat passes the mark on):
+
+      * the message came while the agent was still answering an earlier
+        message of the same conversation, so it is read with that turn and
+        answered there (_admit_chat_turn);
+      * the open mic heard the words and the turn's own model chose to say
+        nothing (core.agent_tools.stay_silent): the words stay in the
+        conversation as context, and no answer to them follows.
+
+    Either way it is neither a reply nor a failure: the caller says and
     sends nothing for it, and never answers it some other way.  The one
     reader of the mark for every caller of /chat on a person's behalf."""
     return status == 200 and isinstance(body, dict) and body.get('kept') is True
@@ -68,8 +76,9 @@ class _TurnKept(str):
 
 #: What a reader of a turn's reply hands back for a kept message
 #: (chat_turn_kept), where it hands back the words or None for "no reply"
-#: (agentic_router.agent_turn_reply).  Told apart by identity,
-#: ``reply is TURN_KEPT``: no words, and not a failure either.
+#: (agentic_router.agent_turn_reply), and what a turn whose model chose to say
+#: nothing returns to /chat (core.agent_tools.silent_turn_reply).  Told apart
+#: by identity, ``reply is TURN_KEPT``: no words, and not a failure either.
 TURN_KEPT = _TurnKept()
 
 

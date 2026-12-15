@@ -1421,6 +1421,9 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
                     'info',
                     f'Message published locally with request_id: {intermediate_request_id}')
                 _reuse_spoke(user_prompt, (original_request_id, response))
+                # This turn reached the person, so it is answered: it cannot
+                # also end unsaid (helper_fun.choose_silence).
+                helper_fun.words_reached_the_person()
                 return sent
             _ctx_safe_log(
                 'error',
@@ -1457,6 +1460,7 @@ def send_message_to_user1(user_id, response, inp, prompt_id, reset_tracking_dela
             'info',
             f'Message sent with request_id: {intermediate_request_id}, tracking will reset in {reset_tracking_delay}s')
         _reuse_spoke(user_prompt, (original_request_id, response))
+        helper_fun.words_reached_the_person()
         return sent
     finally:
         _settle_send_mark(user_prompt, unique_message_key, outcome)
@@ -8574,6 +8578,10 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                 # _advance_or_steer, the one door every advance goes through.
                 # It is also where the set is bounded to the live n_ctx, so it
                 # goes LAST of the three.
+                # Before it, so the same fit bounds it: a turn whose words
+                # the open mic heard carries stay_silent, any other turn
+                # does not (_reuse_offer_silence).
+                _reuse_offer_silence(user_prompt)
                 _attach_named_tools_for_action(user_prompt)
         except Exception as _e:
             # WARNING, not debug -- same class as d6495f499.  This handler
@@ -11068,6 +11076,65 @@ _CAMERA_WINDOW_HEADER = ("What this person's camera showed in the last 5 minutes
 # the 4B has read that message as the person's own (reuse_recipe ~4891-4905).
 _SING_LINE_HEADER = "How to answer a song on this spoken turn (from the app, not their words):"
 
+from core.agent_tool_menu import STAY_SILENT_TOOL as _STAY_SILENT_TOOL  # noqa: E402
+
+# The one line a turn's seed carries when the open mic heard its words
+# (_reuse_seed_message): facts only, led like the sing line by whose text it
+# is.  Who the words were for is the model's to decide, from the whole
+# conversation and its windows (owner 2026-12-15: "it shd be ai native"); the
+# line says how the words arrived and what the tool does, nothing else.  Its
+# wording is not yet measured on the local model: the live replay gate on a
+# held-out set (rv_silent R3) is owed before this ships.  The tool's name is
+# written out, not read from _STAY_SILENT_TOOL: tests lift this module's
+# _REUSE_ constants out on their own, and
+# test_the_agent_may_stay_silent_on_speech_not_for_it.py holds the two equal.
+_REUSE_OPEN_MIC_LINE = (
+    "About this turn (from the app, not their words): the always-on "
+    "microphone heard these words and nobody pressed send. Calling "
+    "stay_silent ends this turn with nothing shown or said.")
+
+
+def _reuse_offer_silence(user_prompt):
+    """Put stay_silent on this session's Helper and Assistant for a turn
+    whose words the open mic heard, and take it off their schemas for any
+    other turn; True when this turn carries it.
+
+    Per turn, by the turn's own fact (thread_local_data.get_open_mic, set by
+    /chat), through the one named attach (attach_for_names): the tool is on
+    no always-on set (core.agent_tool_menu.ON_NEED_TOOLS), so CREATE, the
+    time and visual legs and a typed turn never read it, and no recipe can
+    bank it (rv_silent R2).  The seats are cached across turns, so a typed
+    turn defers what an earlier open-mic turn attached; the callable stays
+    runnable, and called on a typed turn it changes nothing (core.agent_tools
+    .stay_silent).  The schema fit keeps it on an open-mic turn
+    (_attach_named_tools_for_action's protect).  Never raises: a turn that
+    cannot be offered silence is answered, as before."""
+    try:
+        agents = user_agents.get(user_prompt)
+        if not agents:
+            return False
+        assistant, helper = agents[0], agents[4]
+        if not thread_local_data.get_open_mic():
+            from core.agent_tool_menu import defer_helper_schema
+            for _seat in (helper, assistant):
+                defer_helper_schema(_seat, {_STAY_SILENT_TOOL})
+            return False
+        attached = getattr(assistant, '_hart_attached_tools', None)
+        if attached is None:
+            return False
+        from core.agent_tools import attach_for_names, stay_silent_closure
+        from integrations.service_tools import service_tool_registry
+        attach_for_names([_STAY_SILENT_TOOL], helper, assistant,
+                         service_tool_registry, attached,
+                         core_tools=[stay_silent_closure()])
+        return True
+    except Exception as err:
+        _ctx_safe_log('warning',
+                      f"open-mic turn: {_STAY_SILENT_TOOL} could not be offered "
+                      f"({err!r}); the turn is answered as before, for "
+                      f"session: {user_prompt}")
+        return False
+
 
 def _reuse_camera_window(user_prompt, request_id):
     """This person's camera captions from the last five minutes, as the one
@@ -11285,7 +11352,23 @@ def _reuse_seed_message(user_prompt, message):
         # 1).  Still unlike the old head: a cut short enough can reach them,
         # and the newest windows go before the steps' start.  The camera can
         # be read again with the camera tool; the voice window has no tool.
-        _seen = '\n\n'.join(w for w in (_camera, _voices, _ready, _sing) if w)
+        # The open mic heard this turn's words and the turn carries the tool
+        # that ends it unsaid (_reuse_offer_silence): the facts, last of all,
+        # where a cut reaches them last.  Any other turn: nothing, so its
+        # seed is byte for byte as before.
+        _heard = ''
+        if thread_local_data.get_open_mic():
+            try:
+                from core.agent_tool_menu import helper_tool_names
+                if _STAY_SILENT_TOOL in helper_tool_names(
+                        (user_agents.get(user_prompt) or (None,))[0]):
+                    _heard = _REUSE_OPEN_MIC_LINE
+            except Exception:
+                current_app.logger.warning(
+                    f"[REUSE-SEED] {user_prompt}: the open-mic line could not "
+                    f"be read; this turn is seeded without it", exc_info=True)
+                _heard = ''
+        _seen = '\n\n'.join(w for w in (_camera, _voices, _ready, _sing, _heard) if w)
         seeded = _build_reuse_action_message(
             user_prompt, current_action_id, user_words=words, after_steps=_seen)
         # Where this turn starts, for _reuse_turn_written_reply: the seed text
@@ -11991,6 +12074,15 @@ def _attach_named_tools_for_action(user_prompt):
             # parent's "move her to flash cards" never reaches it (hartos-16).
             if 'move_person_to_flow' in (getattr(assistant, '_function_map', None) or {}):
                 _protect.add('move_person_to_flow')
+            # stay_silent on a turn whose words the open mic heard
+            # (_reuse_offer_silence): no saved step names it either, so the
+            # fit would defer it first.  Not on any other turn, though the
+            # cached seats can still run it.  Inline imports, as above.
+            from core.agent_tool_menu import STAY_SILENT_TOOL as _silent_tool
+            from hartos.threadlocal import thread_local_data as _turn_facts
+            if (_turn_facts.get_open_mic() and _silent_tool in (
+                    getattr(assistant, '_function_map', None) or {})):
+                _protect.add(_silent_tool)
             # A step whose recipe names its tools carries those, the send
             # tool and the leg's own set; the rest is deferred whatever the
             # room (fit_schema_to_ctx: the News Channel turn of 28 Nov).

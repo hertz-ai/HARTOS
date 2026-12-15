@@ -21,6 +21,12 @@ tool_logger = logging.getLogger('tool_execution')
 #: the model to use it, so none of them can name a tool that is not there.
 ASK_PERSON_TOOL = 'ask_person'
 
+#: The name of the tool a turn's own model calls to end the turn with nothing
+#: shown or said, on words the open mic heard (core.agent_tools.stay_silent).
+#: Read by the turn's mark, the REUSE seed line that names it and the per-turn
+#: attach, so none of them can name a tool that is not there.
+STAY_SILENT_TOOL = 'stay_silent'
+
 #: How an ask is shaped, as the ask tool's component parameter tells the model
 #: (integrations.agent_engine.person_ask.ask_person_tool): a reason always, and
 #: no agent's purpose held up as the example.  "type" is named first: opening
@@ -167,8 +173,13 @@ COMMAND_TOOLS = frozenset({'Shell_Command'})
 #: schema tokens a leg).  command_tools() still hands a coding goal only the
 #: command tools.  ask_agent (integrations.agentic_router.ask_agent_tool) too:
 #: a step that names it gets it; rv_ask F1 on d89ba714c, it rode the time and
-#: visual legs at 637 schema characters a leg.
-ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser', 'ask_agent'})
+#: visual legs at 637 schema characters a leg.  stay_silent (STAY_SILENT_TOOL)
+#: too: only a REUSE turn whose words the open mic heard attaches it, for
+#: that turn (reuse_recipe._reuse_offer_silence).  On the always-on set it
+#: would reach CREATE, whose trace banker saves a called tool as a step, and
+#: REUSE would then owe that step the tool: silence by rote (rv_silent F2).
+ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser', 'ask_agent',
+                                           STAY_SILENT_TOOL})
 
 CREATE_LEG_EXTRA_TOOLS = frozenset({
     'create_code_shard', 'get_coding_benchmarks',
