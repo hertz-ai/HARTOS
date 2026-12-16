@@ -10222,11 +10222,18 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # the device a turn came from (a client drops its own turns by
             # it) and the agent it was for.
             _req_body = {}
+            # The person's side: the caller's words, else the words /chat
+            # kept on the request for a person's own message (PERSONS_WORDS),
+            # taken off it here so one request saves them once.
+            _said = _prompt
             try:
                 from flask import has_request_context
                 from flask import request as _flask_req
                 if has_request_context():
                     _req_body = _flask_req.get_json(silent=True) or {}
+                    from core.constants import PERSONS_WORDS
+                    _kept_words = _flask_req.environ.pop(PERSONS_WORDS, '')
+                    _said = _said or _kept_words
             except Exception:
                 _req_body = {}
             _dev = payload.get('device_id') or _req_body.get('device_id')
@@ -10243,9 +10250,9 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # preserves existing behaviour for every other caller.
             _chan_type = (payload.get('channel_type')
                           or _req_body.get('channel_type') or 'chat')
-            if _prompt:
+            if _said:
                 _cm.persist_and_publish_async(
-                    str(user_id), 'user', _prompt,
+                    str(user_id), 'user', _said,
                     agent_id=_agent, prompt_id=_prompt_id,
                     request_id=_rid, device_id=_dev,
                     lang=_lang_hint, attachments=_atts,
@@ -12241,6 +12248,19 @@ def _chat_view():
     # Measured in the review of 8c9abe070: the gather path re-read the raw
     # body, so a user's 'sk-...' reached gather_info's LLM and the mirror.
     _guarded_prompt = prompt
+    # The words of a message a person wrote in an app, kept on the request so
+    # the one reply exit (_chat_reply) saves them beside the reply even when
+    # its caller passes none: a saved agent's turn saved its reply and not
+    # what the person said (#302b, 16 Dec 2026).  Not a background goal,
+    # another agent's ask, a channel's message (the channel saves it), a
+    # probe or an intermediate call, and not a non-chat thread such as an
+    # interview, whose prompt is its own wrapped question.
+    from core.constants import PERSONS_WORDS
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    if (_guarded_prompt and is_genuine_user_request(request_id)
+            and not channel_context and not probe and not intermediate
+            and (data.get('channel_type') or 'chat') == 'chat'):
+        request.environ[PERSONS_WORDS] = _guarded_prompt
 
     # BUDGET GATE: estimate and log LLM cost before execution
     if prompt:
