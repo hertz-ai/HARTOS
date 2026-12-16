@@ -461,6 +461,34 @@ def allowed_device_account(token: str):
     return device_token_user(verdict.get('payload')) if verdict else None
 
 
+def account_allowed_on_this_desktop(account) -> bool:
+    """Whether another machine may use this desktop signed in as ``account``:
+    its owner, or an account a phone they allowed is signed in as
+    (ConsentService.device_allowed_as).  Owner 2026-11-23: "if there is
+    another account allowed then treat as the user trusted users for same
+    machine to leverage the compute of local first".
+
+    The API gate asks it for a sign-in (security.middleware, #52): anyone on
+    the network can make an account here, so the sign-in alone says nothing
+    about the owner.  False with no owner, and when the grants cannot be
+    read (logged)."""
+    from integrations.agent_engine.capability_setup import setup_owner
+    owner = setup_owner()
+    if not owner or not account:
+        return False
+    if account == owner:
+        return True
+    try:
+        from .consent_service import ConsentService
+        from .models import db_session
+        with db_session(commit=False) as db:
+            return ConsentService.device_allowed_as(db, owner, account) is not None
+    except Exception:
+        logger.warning("whether account %s is allowed on this desktop could not "
+                       "be read; it is refused", account, exc_info=True)
+        return False
+
+
 def allowed_device_owner(token: str):
     """This desktop's owner, when ``token`` is from a phone they allowed and
     signed as them; else None.  Never files an ask (the API gate does, on
