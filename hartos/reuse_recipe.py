@@ -11485,9 +11485,11 @@ def _reuse_seed_message(user_prompt, message):
 _TRACE_RECIPE_SOURCE = 'execution_trace'
 
 
-def _step_without_values(step):
+def _step_without_values(step, names_sorted=False):
     """``step`` with its saved call shown as "tool(arg, arg)", or
-    "tool(...)" when the saved arguments do not parse (cut at 400)."""
+    "tool(...)" when the saved arguments do not parse (cut at 400).
+    ``names_sorted``: the names in one order, to tell whether two saved
+    calls are the same call (_saved_action_without_values)."""
     tool = step.get('tool_name') if isinstance(step, dict) else None
     if not tool:
         return step
@@ -11500,7 +11502,8 @@ def _step_without_values(step):
         except ValueError:
             args = None
         if isinstance(args, dict):
-            names = ', '.join(str(k) for k in args)
+            keys = [str(k) for k in args]
+            names = ', '.join(sorted(keys) if names_sorted else keys)
     return dict(step, steps=f'{tool}({names})')
 
 
@@ -11547,18 +11550,23 @@ def _saved_action_without_values(action):
     crawls in a row (prompts/1795883185646_0_3.json), and every replay was
     told "crawl4ai_crawl(url)" seven times, 1,351 characters of a turn left
     about 1,000 tokens (29 Nov 2026 01:59 IST).  A call repeated around
-    another (write, read, write) is kept as saved."""
+    another (write, read, write) is kept as saved.  Two calls are compared
+    with their argument names in one order and shown as the first was
+    saved: Weather Buddy's sends, saved as (text, expects_reply) and
+    (expects_reply, text), reached a replay as two steps (build #52,
+    16 Dec 2026, request c450-8e67874ce8d9)."""
     if not isinstance(action, dict) or action.get('recipe_source') != _TRACE_RECIPE_SOURCE:
         return action
     from core.constants import NO_TOOL_STEP_RECORD
-    shown = []
+    shown, last = [], None
     for s in action.get('recipe') or []:
         if (isinstance(s, dict) and s.get('steps') == NO_TOOL_STEP_RECORD
                 and not s.get('tool_name')):
             continue
-        s = _step_without_values(s)
-        if not shown or s != shown[-1]:
-            shown.append(s)
+        same = _step_without_values(s, names_sorted=True)
+        if not shown or same != last:
+            shown.append(_step_without_values(s))
+        last = same
     return dict(action, recipe=shown)
 
 
