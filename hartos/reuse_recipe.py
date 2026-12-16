@@ -11133,10 +11133,14 @@ _SING_LINE_HEADER = "How to answer a song on this spoken turn (from the app, not
 from core.agent_tool_menu import STAY_SILENT_TOOL as _STAY_SILENT_TOOL  # noqa: E402
 
 # The one line a turn's seed carries when the open mic heard its words
-# (_reuse_seed_message): facts only, led like the sing line by whose text it
-# is.  Who the words were for is the model's to decide, from the whole
-# conversation and its windows (owner 2026-12-15: "it shd be ai native"); the
-# line says how the words arrived and what the tool does, nothing else.  Its
+# (_reuse_seed_message), led like the sing line by whose text it is.  Who the
+# words were for is the model's to decide, from the whole conversation and
+# its windows (owner 2026-12-15: "it shd be ai native"); the line says how
+# the words arrived, what the tool does, and what each answer to "who for"
+# leads to: said to it or not placed, answered as on any other turn; not
+# about its goal and for another agent or the computer, passed on; said to
+# no agent, the tool (rv_f6ed F-A: without the first, the pass-on sentence
+# read on the agent's own words too).  Its
 # wording is not yet measured on the local model: the live replay gate on a
 # held-out set (rv_silent R3) is owed before this ships.  The tool's name is
 # written out, not read from _STAY_SILENT_TOOL: tests lift this module's
@@ -11151,9 +11155,10 @@ _REUSE_OPEN_MIC_LINE = (
     "About this turn (from the app, not their words): the always-on "
     "microphone heard these words and nobody pressed send. Calling "
     "stay_silent ends this turn with nothing shown or said; it is only for "
-    "words said to no agent and not to this computer. Words meant for "
-    "another agent or for this computer are passed on with ask_agent, as "
-    "your instructions say.")
+    "words said to no agent and not to this computer. Words said to you are "
+    "answered as on any other turn, and so are words you cannot place. Words "
+    "that are not about your goal and were meant for another agent or for "
+    "this computer are passed on with ask_agent, as your instructions say.")
 
 
 def _reuse_offer_silence(user_prompt):

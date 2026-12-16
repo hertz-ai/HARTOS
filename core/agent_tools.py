@@ -320,7 +320,6 @@ def stay_silent() -> str:
     returned as plain text it read as the step's work
     (core.constants.tool_reply_is_step_work; sweep conf_1216 F2)."""
     from core.agent_tool_menu import STAY_SILENT_TOOL
-    from core.tool_refusal import ToolRefused
     from hartos.helper import choose_silence
     from hartos.threadlocal import thread_local_data
     if not thread_local_data.get_open_mic():
@@ -352,8 +351,10 @@ def stay_silent() -> str:
 STAY_SILENT_DESCRIPTION = (
     "Ends this turn with nothing shown or said to the person. Only for words "
     "the always-on microphone heard that were said to no agent and not to "
-    "this computer. Words meant for another agent or for this computer are "
-    "passed on with ask_agent, as your instructions say. Takes no arguments.")
+    "this computer. Words said to you are answered as on any other turn, and "
+    "so are words you cannot place. Words that are not about your goal and "
+    "were meant for another agent or for this computer are passed on with "
+    "ask_agent, as your instructions say. Takes no arguments.")
 
 
 def stay_silent_closure():

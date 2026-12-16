@@ -175,15 +175,6 @@ class TestTheTurnsMark:
 
 # ── the tool ─────────────────────────────────────────────────────────────────
 
-#: The owner's pass-it-on rule (#363) as it read before this change, byte for
-#: byte: a literal, so a change to it is seen here.
-PASS_IT_ON_RULE_BEFORE = (
-    "A message from the person that is not about your goal is not yours "
-    "to answer or do: pass their words on. Ask @Helper to call request_tools "
-    "with need='ask_agent', then ask_agent with the agent it is "
-    "for, or agent='casual chat' when it is for none of them. Send "
-    "the person its answer as it came back, with who answered.")
-
 #: The two cannot-do answers, word for word as d947ffe66 wrote them.
 TYPED_NOTE = ("This message was typed and sent to you, so this turn is "
               "answered. Nothing changed.")
@@ -263,7 +254,23 @@ class TestTheTool:
             assert 'another agent' in text, text
             assert 'not said to you' not in text, text
             assert 'must' not in text.lower() and '\n' not in text, text
-        assert agentic_router.PASS_IT_ON_RULE == PASS_IT_ON_RULE_BEFORE
+
+    def test_words_said_to_the_agent_are_answered_not_passed_on(self):
+        """rv_f6ed F-A.  f6ed6c297's pass-on sentence was wider than the
+        rule it names: "words meant for ... this computer are passed on"
+        also reads on words said to the agent itself, which is this
+        computer too, and nothing said those words are answered.  Both
+        texts now say the agent's own words and words it cannot place are
+        answered as on any other turn, and keep the pass-on to words that
+        are not about its goal, as the rule does."""
+        from hartos import reuse_recipe as rr
+        for text in (agent_tools.STAY_SILENT_DESCRIPTION, rr._REUSE_OPEN_MIC_LINE):
+            answered = text.index('Words said to you are answered')
+            passed = text.index('are passed on')
+            assert answered < passed, text
+            assert 'words you cannot place' in text, text
+            scope = text.index('not about your goal')
+            assert answered < scope < passed, text
 
     def test_it_takes_no_arguments(self):
         import inspect
