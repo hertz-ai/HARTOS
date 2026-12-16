@@ -5952,7 +5952,7 @@ def _reuse_refused_step_has_its_answer(user_prompt, action_id, group_chat,
         _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
         and verdict_names_another_action(
             user_prompt, action_id, claimed_action_id) is not None
-        and SEND_TOOL not in _reuse_step_referenced_tools(
+        and not _reuse_step_names_the_ask_tool(
             user_prompt, action_id, group_chat)
         and _reuse_answered_after_a_refusal(group_chat, action_id))
 
@@ -7541,12 +7541,14 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
     # the incomplete steer here gave the group another round, in which a
     # Helper handed the refusal saved over the person's list all the same
     # (measured 16 Dec 2026: 9 model calls after the answer).
+    _refused_step_waits = False
     try:
         _aid = _reuse_current_action_id(user_prompt)
         if _reuse_refused_step_has_its_answer(
                 user_prompt, _aid, group_chat,
                 (_reuse_latest_verdict(group_chat) or {}).get('action_id')):
             _unrun, _unfinished = [], []
+            _refused_step_waits = True
     except Exception as _ans_err:
         _say('warning', f"[SYNTHESIS] refused-step read failed: {_ans_err!r}; "
                         f"going on as before")
@@ -7616,7 +7618,9 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
         # Below the no-data report (its honest sentence outranks a send that
         # may have filled the gap), above the recovery (which reads the
         # group's words about the sends; see _reply_with_the_send).
-        if _reply_with_the_send('and every step it ran finished'):
+        if _reply_with_the_send(
+                'and the step the verifier refused waits for its own message'
+                if _refused_step_waits else 'and every step it ran finished'):
             return False
 
         # THE ACTION MAY HAVE ALREADY WRITTEN THE ANSWER.  Only asked once
@@ -11342,9 +11346,7 @@ from core.agent_tool_menu import STAY_SILENT_TOOL as _STAY_SILENT_TOOL  # noqa: 
 # the computer, passed on; said to no agent, the tool (rv_f6ed F-A: without
 # the first, the pass-on sentence read on the agent's own words too; rv_bc40
 # F1: without the goal scope, an off-goal request said to the agent read as
-# its own to answer, the #359 case behind the owner's #363).  Its
-# wording is not yet measured on the local model: the live replay gate on a
-# held-out set (rv_silent R3) is owed before this ships.  The tool's name is
+# its own to answer, the #359 case behind the owner's #363).  The tool's name is
 # written out, not read from _STAY_SILENT_TOOL: tests lift this module's
 # _REUSE_ constants out on their own, and
 # test_the_agent_may_stay_silent_on_speech_not_for_it.py holds the two equal,

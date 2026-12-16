@@ -389,6 +389,27 @@ def test_the_turns_reply_is_the_answer_to_their_question(lists):
         f'not the answer {ANSWER!r}; messages sent: {r.told}')
 
 
+def test_the_exit_log_does_not_call_the_refused_step_finished(lists, monkeypatch):
+    """The turn ends on the answer while the refused step stays in progress,
+    so the exit's log line must not say every step finished (rv_1502 N2).
+
+    RED before: the line reads "and every step it ran finished"."""
+    lists.say_on_goal(ON_GOAL, ITEM)
+    lines = []
+    real = lists.rr._ctx_safe_log
+
+    def _keep(level, msg):
+        lines.append(str(msg))
+        return real(level, msg)
+    monkeypatch.setattr(lists.rr, '_ctx_safe_log', _keep)
+    r = lists.say_off_goal(ORDERED)
+    assert r.reply == ANSWER, f'precondition: {r.reply!r}'
+    said = [l for l in lines if 'reached the person through the send tool' in l]
+    assert said, f'the exit never logged the send as the reply: {lines[-5:]}'
+    assert not any('every step it ran finished' in l for l in said), said
+    assert any('the step the verifier refused waits' in l for l in said), said
+
+
 def test_the_answer_is_sent_once_and_nothing_else_is(lists):
     """One message reaches the person in that turn: the answer, once.
     Nothing was saved for them, so nothing says it was.
