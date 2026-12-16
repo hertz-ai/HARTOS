@@ -9,7 +9,6 @@ existing TemplateEngine to fill it — no new storage, no new formatter, no new
 parallel path.  RED before generate_receipt exists.
 """
 import json
-import re
 import unittest
 from unittest.mock import Mock
 
@@ -98,24 +97,6 @@ class GenerateReceiptTool(unittest.TestCase):
         out = gen(service='Bridal makeup', amount='5000',
                   event_timing='ready by 6am, event at 11am')
         self.assertIn('ready by 6am, event at 11am', out)
-
-    def test_image_render_appends_media_marker(self):
-        try:
-            import PIL  # noqa: F401
-        except ImportError:
-            self.skipTest('Pillow not installed')
-        import os
-        import tempfile
-        from unittest.mock import patch as _patch
-        tmp = tempfile.mkdtemp(prefix='receipt_gen_')
-        gen = _find(build_core_tool_closures(_ctx({})), 'generate_receipt')
-        with _patch('integrations.service_tools.receipt_image._receipts_dir',
-                    return_value=tmp):
-            out = gen(service='Party makeup', amount='8000', advance='2000',
-                      event_timing='7pm', render='image')
-        m = re.search(r'\[\[MEDIA:(.+?)\]\]', out)
-        self.assertIsNotNone(m, f'no media marker in: {out[-200:]}')
-        self.assertTrue(os.path.isfile(m.group(1)))
 
 
 class SetReceiptLogoTool(unittest.TestCase):

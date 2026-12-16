@@ -3473,8 +3473,14 @@ def build_core_tool_closures(ctx):
         Balance is computed HERE (total - advance), never by the model -
         money math is deterministic code. render='image' additionally
         produces the branded PNG (logo saved once via set_receipt_logo)
-        and appends a [[MEDIA:<path>]] marker that the channel reply path
-        converts into a real image attachment on the same channel.
+        and puts it in the person's outbox for the turn this call runs in,
+        so that turn's reply carries it as ``media``, whatever the model
+        writes; a channel reply sends it as an image on the same channel.
+        The model is given no path: on build #52 it left the old
+        [[MEDIA:]] marker out of its message and later made a link up.  A
+        run with no turn (a scheduled one) has no reply to carry it, so it
+        is given the picture's /uploads URL and told to show it the way
+        its prompt shows (reuse_recipe.response_format_template).
 
         Reuses the memory tools' store (save_data_in_memory / get_data_by_key,
         the person's own memory for this agent: memory_view) as the "template
@@ -3485,7 +3491,7 @@ def build_core_tool_closures(ctx):
         over the same channel the request arrived on (WhatsApp, etc.).
         """
         from integrations.service_tools.receipt_image import (
-            compute_balance, render_receipt_png)
+            compute_balance, receipt_picture, render_receipt_png)
         balance = compute_balance(amount, advance) or ""
         # The template as saved: the get_data_by_key tool pages what the model
         # reads, and a paged template printed its page note into the receipt.
@@ -3515,7 +3521,19 @@ def build_core_tool_closures(ctx):
         if not png:
             return (text + "\n(Image receipt unavailable on this install - "
                     "sent as text instead.)")
-        return text + "\n[[MEDIA:" + png + "]]"
+        from core.llm_outbound_logger import turn_request_id
+        from hartos.helper import MEDIA_REPLY_KEY, media_items_for
+        picture = receipt_picture(png)
+        turn = turn_request_id()
+        if not turn:
+            return (text + "\nThe receipt picture is ready. To show it, add "
+                    + json.dumps(picture) + ' to the "' + MEDIA_REPLY_KEY
+                    + '" list of your message.')
+        if media_items_for(user_id, [picture], prompt_id=prompt_id,
+                           request_id=turn):
+            return text + "\n(The receipt picture goes with your reply.)"
+        return (text + "\n(The receipt picture could not be attached, so "
+                "the receipt goes in words only.)")
 
     tools.append((
         "generate_receipt",
