@@ -127,11 +127,29 @@ def test_the_worker_loads_the_server_on_the_cpu_and_no_python_pipeline(server, m
     assert server.started[0].args[3:] == [
         '--host', '127.0.0.1', '--port', port, '--backend', 'cpu', '--no-ui',
         '--task', 'tts', '--family', 'kokoro_tts', '--mode', 'offline',
-        '--model', str(server.gguf), '--model-id', 'kokoro', '--threads', threads]
+        '--model', str(server.gguf), '--model-id', 'kokoro', '--threads', threads,
+        # The predictor arenas sized for the CPU build (#305, rv_jvtts F9).
+        '--session-option', 'kokoro_tts.predictor_duration_graph_arena_mb=96',
+        '--session-option', 'kokoro_tts.predictor_text_graph_arena_mb=64',
+        '--session-option', 'kokoro_tts.predictor_tail_graph_arena_mb=160']
     # Started and kept by core.process_supervisor's ProcessSupervisor (#110).
     from core.process_supervisor import ProcessSupervisor
     assert isinstance(model['supervisor'], ProcessSupervisor)
     assert model['supervisor'].proc is server.started[0]
+
+
+@pytest.mark.parametrize('backend, device', [('cpu', None), ('cuda', None)])
+def test_a_long_line_has_room_on_every_backend(backend, device):
+    """The three predictor arenas go to every start, the GPU's and the CPU
+    retry's alike: one size measured on both builds (rv_jvtts F8).  The
+    weights arena is never set: audio.cpp takes it only when the GGUF's
+    contract lists it, and a refused option would leave the worker on the
+    Python pipeline for its whole life (rv_jvtts F7)."""
+    cmd, _ = kokoro_tool._AudioCppServer('srv.exe', 'kokoro.gguf', 1, backend, device)._build_popen()
+    options = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--session-option']
+    assert options == ['kokoro_tts.predictor_duration_graph_arena_mb=96',
+                       'kokoro_tts.predictor_text_graph_arena_mb=64',
+                       'kokoro_tts.predictor_tail_graph_arena_mb=160']
 
 
 @pytest.mark.parametrize('req, voice', [

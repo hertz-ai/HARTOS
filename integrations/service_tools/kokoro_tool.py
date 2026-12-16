@@ -191,6 +191,27 @@ _AUDIO_CPP_START_S = 40.0
 # answered 28 s after a cold CUDA start on 14 Dec.  It and one CPU retry fit
 # the ToolWorker's startup_timeout.
 _AUDIO_CPP_GPU_START_S = 45.0
+# The server's three predictor graph arenas, in MiB (duration, text, tail; the
+# tail size is taken three times).  audio.cpp cuts a line into 240-character
+# chunks and sizes these graphs for the largest one.  Measured 15 Dec 2026 on
+# the owner's desktop, with the app running and 4.3-5.3 GB of free commit,
+# build v0.9.8-mr3-acemusic, kokoro-82m-q8_0.gguf, speed 0.90 (#305; file
+# D:/claude_scratch/60687043/fixers/kokoro_arena_measured.md):
+# - on the CPU build the arenas are claimed in full once lines are spoken, not
+#   at the start; there the defaults (384, 256, 640) could not speak one
+#   217-240 character line (its compute buffers failed to allocate, the server
+#   exited; that commit ran out is inferred, not sampled at the moment);
+# - 12/8/20 aborts (GGML_ASSERT obj_new); 24/16/40 is the smallest size that
+#   spoke phoneme-dense 240-character chunks on the CPU and on CUDA, and these
+#   sizes are 4x that.
+# The same sizes for every backend (rv_jvtts F8); the weights arena keeps its
+# default, as audio.cpp takes it only when the GGUF's contract lists it (F7).
+# A newer audio.cpp tag may change its defaults or keys: measure again then.
+_AUDIO_CPP_PREDICTOR_ARENAS_MB = (
+    ('predictor_duration_graph_arena_mb', 96),
+    ('predictor_text_graph_arena_mb', 64),
+    ('predictor_tail_graph_arena_mb', 160),
+)
 # A GPU start that failed sends this worker's later starts to the CPU at once.
 _GPU_START_FAILED = False
 # One job for every server this worker starts: the server ends when this
@@ -239,6 +260,8 @@ class _AudioCppServer(ProcessSupervisor):
                '--backend', self.backend, '--no-ui', '--task', 'tts', '--family', 'kokoro_tts',
                '--mode', 'offline', '--model', self.gguf,
                '--model-id', _AUDIO_CPP_MODEL_ID, '--threads', str(threads)]
+        for arena, mb in _AUDIO_CPP_PREDICTOR_ARENAS_MB:
+            cmd += ['--session-option', f'kokoro_tts.{arena}={mb}']
         if self.device_name:
             cmd += ['--device-name', self.device_name]
         # Its own stdin: this worker's stdin and stdout are the parent's protocol.
