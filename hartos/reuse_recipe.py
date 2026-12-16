@@ -4524,6 +4524,41 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # knows, and that call runs outside the AgentLightningWrapper, so
             # any engine failure inside it ends the whole turn (measured
             # 2026-09-03 23:26 on the installed build).
+            #
+            # One hop is not taken: a tool's result with the step's question
+            # already out to the person.  The same rule as the 'pending'
+            # verdict above (_reuse_window_holds_an_ask), applied before the
+            # verifier is asked instead of after.  The Assistant holds the
+            # send itself, so the send's receipt reached this line and went
+            # to the StatusVerifier: one more model call (1.8 to 32.9 s on
+            # the 4B, 5 of 5 measured turns, 16 Dec 2026) whose words reached
+            # nobody, while the person waited on a turn that had already
+            # asked them.  Owner, 16 Dec: "the turn stops without any
+            # additional rounds when a response is sent".  The round ends;
+            # the turn's exit records the ask and holds the step
+            # (_reuse_hold_ask_at_turn_exit).  The tail is a tool result, so
+            # every call of the message that asked has run.
+            # A person's own turn only, by the turn's own id: a goal's turn
+            # keeps its verdict and its hand-off at the gate.
+            # Not on the turn that carries the person's reply to this step's
+            # earlier question (_reuse_reply_evidence): there the verdict is
+            # what records that reply and decides between "asked again,
+            # wait on the new question" and "done on the reply in hand"
+            # (_reuse_completion_evidence's S2b rule; the gate's reply
+            # branch).  Ended here, the reply stayed unrecorded and the step
+            # was held on its old question; a step naming a read waited
+            # again on an answer it already had (both shown red by
+            # test_a_turn_ends_when_its_question_is_out.py).
+            _asked_aid = user_tasks[user_prompt].current_action
+            if (_reuse_is_tool_result(messages[-1])
+                    and _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
+                    and _reuse_window_holds_an_ask(user_prompt, _asked_aid, groupchat)
+                    and _reuse_reply_evidence(user_prompt, _asked_aid, messages) is None):
+                current_app.logger.info(
+                    f'reuse: tool result for action {_asked_aid} with its '
+                    f'question out -> ending the round; the turn holds it '
+                    f'for the person')
+                return None
             return verify if last_speaker is assistant else assistant
         except Exception as e:
             current_app.logger.error(f"Error in state_transition: {e}")
@@ -9938,16 +9973,11 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                     # answered: whatever its other tools did before the
                     # answer is owed again after it, so the step records the
                     # ask and waits, the hold _reuse_completion_evidence gives
-                    # an ask step.
-                    _msgs = list(getattr(_gc, 'messages', None) or [])
-                    _reuse_record_ask_in_window(
-                        user_prompt, current_action_id, _gc, _msgs,
-                        _reuse_latest_dispatch_index(_msgs, current_action_id),
-                        written_counts=False, request_id=_turn_request_id)
-                    _reuse_wait_for_the_person(
-                        user_prompt, current_action_id,
-                        f"{reason}: its question is out; the tools its words "
-                        f"name are owed after the reply")
+                    # an ask step.  The hold itself is the one every turn
+                    # exit takes (_reuse_note_ask_and_wait), so a round that
+                    # ends at the question without a verdict holds the step
+                    # the same way.
+                    _reuse_note_ask_and_wait(user_prompt, current_action_id, _gc)
                     return None, False
             # A step whose words name only the send, whose Assistant WROTE its
             # answer instead of sending it (#436).  The turn returns that
@@ -10873,7 +10903,9 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
     step's window delivered, if any, and take the canonical wait when an ask
     is open.  The written answer counts as the ask on a pending verdict, or
     for a step whose words name the send tool, never otherwise (Critical 1,
-    High 3).  False on any other turn, so a daemon turn holds nothing, and
+    High 3).  A step that names another tool is held too, on a send in its
+    window that asked and on nothing it wrote (the hold the fabrication gate
+    calls this for).  False on any other turn, so a daemon turn holds nothing, and
     for a step that is over or gave up: its window is no longer a question
     (hartos-00's review of c26ae7932, item 2: a FAILED step kept an open ask
     recorded from the model's "Arjun replied.").
@@ -10917,23 +10949,38 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
             return False
         if is_terminal_state(get_action_state(user_prompt, action_id)):
             return False
-        if not _reuse_ask_only_step(user_prompt, action_id, group_chat,
-                                    returned_text=returned_text):
+        ask_step = _reuse_ask_only_step(user_prompt, action_id, group_chat,
+                                        returned_text=returned_text)
+        # A step that names another tool holds too once a send in its window
+        # asked the person: the tools it names are owed after the reply
+        # (lifecycle_hooks.tools_owed_after_reply).  This was the
+        # fabrication gate's own copy of the hold, reached only on a
+        # 'completed' verdict; a round that ends at the question has no
+        # verdict, and without the hold here the next turn's words were not
+        # read as the reply and the step asked again (Cafe Flow, 24 Nov
+        # 2026; rv_turn_end F1).  Only a send counts for it, never words the
+        # model wrote, as at the gate.
+        if not ask_step and not _reuse_window_holds_an_ask(
+                user_prompt, action_id, group_chat):
             return False
         if answered is not None:
             record_user_answer(user_prompt, action_id, answered.get('reply'),
                                answered.get('flow'))
         messages = list(getattr(group_chat, 'messages', None) or [])
-        written_counts = (_reuse_verdict_is_pending(group_chat)
-                          or _reuse_step_names_the_ask_tool(user_prompt, action_id, group_chat))
+        written_counts = ask_step and (
+            _reuse_verdict_is_pending(group_chat)
+            or _reuse_step_names_the_ask_tool(user_prompt, action_id, group_chat))
         _reuse_record_ask_in_window(
             user_prompt, action_id, group_chat, messages,
             _reuse_latest_dispatch_index(messages, action_id), written_counts,
             returned_text=returned_text, request_id=turn_request_id)
         if ledger_open_ask(user_prompt, action_id,
                            _reuse_action_flow(user_prompt, action_id)):
-            return _reuse_wait_for_the_person(user_prompt, action_id,
-                                              'question out, no reply yet')
+            return _reuse_wait_for_the_person(
+                user_prompt, action_id,
+                'question out, no reply yet' if ask_step else
+                'its question is out; the tools its words name are owed '
+                'after the reply')
         return False
     except Exception as _err:
         current_app.logger.warning(
@@ -11006,10 +11053,11 @@ def _reuse_stay_waiting_on_silence(user_prompt, group_chat):
     (_reuse_hold_ask_at_turn_exit) records an ask this turn put out, takes
     the canonical wait and forgets the captured reply.
 
-    That hook holds only a step whose words name no tool but the send
-    (_reuse_ask_only_step).  A step that names another tool and waits on
-    its question (a drill that asks, then saves the attempt; the holds at
-    the fabrication gate) is not one, and the hook left it running: shown by
+    That hook holds a step whose words name no tool but the send
+    (_reuse_ask_only_step), and a step naming another tool only when THIS
+    turn's window holds its asking send.  A step that names another tool and
+    waits on a question an earlier turn sent (a drill that asks, then saves
+    the attempt) is neither, and the hook left it running: shown by
     the drill case of test_the_agent_may_stay_silent_on_speech_not_for_it.py
     with the hook alone.  So a step whose question is still open and that no
     longer reads as waiting takes the same canonical wait directly

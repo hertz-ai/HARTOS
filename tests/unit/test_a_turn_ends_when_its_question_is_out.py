@@ -1,0 +1,426 @@
+"""A person's own REUSE turn ends when its question to them has gone out.
+
+Owner, 16 Dec 2026: "the turn stops without any additional rounds when a
+response is sent rather than saying future responses are computed and not
+allowed to reach the person, unless there is a genuine reason to loop and ask
+question repeatedly within seconds in same groupchat turn".
+
+WHAT RAN BEFORE (review rv_turn_end, 5 of 5 measured turns): the Assistant
+holds send_message_to_user itself, so the send's receipt is the Assistant's
+own message, and the selector's last line sent it to the StatusVerifier.
+That one model call (1.8 to 32.9 s on the 4B) answered "completed", which was
+the only thing that took the turn into the fabrication gate, where the step
+was held for the person.  Its words reached nobody.  It is NOT an Assistant
+closing line: no such line exists.
+
+NOW: the selector's own "question out, ending the round" rule also applies
+at that hop.  The tail is a tool result, the turn is a person's own, the
+step's window holds a delivered send that asks, and the turn does not carry
+the person's reply to an earlier ask of this step: the round ends with no
+further model call.  The turn's exit then records the ask under the turn's
+own request id and takes the wait, for a step that names another tool too
+(the fabrication gate's hold, folded into _reuse_note_ask_and_wait).
+
+Scope: the asking send on a person's own REUSE turn.  A plain answer
+(expects_reply false), CREATE, the timer, visual and persona groups and the
+default assistant are unchanged, and the cases below pin that.
+
+The turn tests drive the REAL group rr.create_agents_for_user builds, its
+real selector, real autogen and the real wire hook through rr.chat_agent;
+the model server is the Wire of
+test_a_steered_helper_is_made_to_call_the_tool_it_owes.py (a fake HTTP
+transport that keeps every request body), so model calls are counted and no
+test can reach a model.  The route tests ask the same real selector who
+speaks after one receipt.
+
+    python -m pytest tests/unit/test_a_turn_ends_when_its_question_is_out.py -q
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import pytest  # noqa: E402
+
+pytest.importorskip('autogen', reason='autogen not installed')
+pytest.importorskip('httpx')
+
+from core import agent_tools  # noqa: E402
+from hartos import helper as hh  # noqa: E402
+from hartos.lifecycle_hooks import (  # noqa: E402
+    SEND_DELIVERED_PREFIX, SEND_UNCONFIRMED_REPLY, ledger_open_ask,
+    person_waits_on)
+from tests.unit.loading_engine import turn  # noqa: E402
+from tests.unit.test_create_loop_end_to_end import (  # noqa: E402,F401  (fixture)
+    PROMPT_ID, USER_ID, create_env)
+from tests.unit.test_a_steered_helper_is_made_to_call_the_tool_it_owes import (  # noqa: E402,F401
+    PARENT_LONE_SEND_STEER, RID, SEND, _client_code, every_list, h, in_order,
+    last_text, results_of, steer_texts)
+from tests.unit.test_the_agent_may_stay_silent_on_speech_not_for_it import (  # noqa: E402,F401
+    HEARD, _a_clean_thread, real)
+
+RID_REPLY = 'rq-turnend-reply-2'
+DAEMON_RID = 'daemon_goal-turnend-1'
+VERIFIER = 'StatusVerifier'
+READ, SAVE, SILENT = 'get_data_by_key', 'save_data_in_memory', 'stay_silent'
+
+#: A step whose words name no tool but the send (reuse_recipe._reuse_ask_only_step).
+ASK_STEP = ('send_message_to_user: ask the person which city they want the '
+            'weather for and wait for their answer')
+#: Cafe Flow's shape (24 Nov): a read banked in the recipe, and the step asks.
+READ_STEP = ("get_data_by_key: key 'home_city'; if it is missing, ask the "
+             "person which city they live in")
+BANKED_READ = [{'steps': 'get_data_by_key({"key": "home_city"})', 'tool_name': READ}]
+#: The drill's shape: ask, wait, then save what the person said.
+DRILL_STEP = ("send_message_to_user: ask the person to say 'ba' and wait for "
+              "them to try, then save_data_in_memory what they said under the "
+              "key attempt")
+
+Q_CITY = 'Which city would you like the weather for?'
+Q_HOME = 'Which city do you live in?'
+Q_BA = "Can you say 'ba' for me?"
+Q_AGAIN = 'And which part of that city are you in?'
+STATEMENT = 'Today in Chennai it is 31 degrees and humid.'
+#: Words no turn may reach: the Assistant is asked again only if a model
+#: call ran after the question went out.
+AGAIN = 'CALLED-AGAIN-AFTER-THE-QUESTION-WENT-OUT'
+LATE_WORDS = 'and please give it in Celsius'
+
+READ_CALL = (READ, {'key': 'home_city'})
+SAVE_CALL = (SAVE, {'key': 'attempt', 'value': 'ba'})
+
+
+def _ask(text):
+    return (SEND, {'text': text, 'expects_reply': True})
+
+
+def _message(*calls):
+    return {'content': None, 'calls': list(calls)}
+
+
+def _then_wrong(*calls):
+    """The Assistant's one message of calls; any later call says AGAIN."""
+    return in_order(_message(*calls), {'content': AGAIN})
+
+
+@pytest.fixture
+def chat(real):
+    """The real REUSE turn on the real group, for one step under test (it is
+    action 1 of two, so never its flow's last step)."""
+    h_, rr = real.h, real.rr
+
+    def build(step, banked=None):
+        s = real.build(step)
+        if banked is not None:
+            rr._reuse_action_at(s.up, 1)['recipe'] = banked
+            assert rr._reuse_action_declares_tool(s.up, 1), (
+                'precondition: the step did not read as banking a tool')
+        return s
+
+    def say(s, words, request_id=RID, open_mic=False):
+        told = len(h_.person)
+        r = real.say(s, words, open_mic=open_mic, request_id=request_id)
+        r.seats = [x.seat for x in r.sent]
+        r.told = [p.get('message') for p in h_.person[told:]]
+        return r
+
+    def flow(s):
+        return rr._reuse_action_flow(s.up, 1)
+
+    def route(s, receipt, request_id=RID, expects_reply=True):
+        """Who the real selector picks after the Assistant's own send
+        receipt ``receipt`` in step 1's window."""
+        rr.user_tasks[s.up].current_action = 1
+        rr.request_id_list[s.up] = request_id
+        with h_.env.app.app_context(), turn(request_id):
+            s.group.messages[:] = [
+                {'role': 'user', 'name': 'ChatInstructor',
+                 'content': rr._build_reuse_action_message(s.up, 1)},
+                {'role': 'assistant', 'name': 'Assistant', 'content': None,
+                 'tool_calls': [{'id': 'call_route_1', 'type': 'function', 'function': {
+                     'name': SEND, 'arguments': json.dumps(
+                         {'text': Q_CITY, 'expects_reply': expects_reply})}}]},
+                {'role': 'tool', 'name': 'Assistant', 'content': receipt,
+                 'tool_responses': [{'tool_call_id': 'call_route_1', 'role': 'tool',
+                                     'content': receipt}]}]
+            return s.group.speaker_selection_method(s.assistant, s.group)
+
+    def verifier(s):
+        return next(a for a in s.group.agents if a.name == VERIFIER)
+
+    return SimpleNamespace(h=h_, rr=rr, build=build, say=say, flow=flow,
+                           route=route, verifier=verifier, wire=h_.wire)
+
+
+def _delivered(request_id=RID):
+    """The send tool's own success reply (reuse_recipe.send_message_to_user1)."""
+    return f'{SEND_DELIVERED_PREFIX} with request_id: {request_id}'
+
+
+def _ended_at_its_question(chat, s, r, question, request_id=RID):
+    """The four things a person's turn that asked must show: no model call
+    after the send, the question as the reply, the step waiting, and the ask
+    recorded under this turn's own request id."""
+    assert r.told == [question], f'precondition: the question went out once: {r.told}'
+    assert r.seats == ['Assistant'], (
+        f'a model was asked again after the question went out: {r.seats}')
+    assert AGAIN not in json.dumps([x.body for x in r.sent])
+    assert r.reply == question, repr(r.reply)
+    assert chat.rr.user_tasks[s.up].current_action == 1, 'the step moved'
+    assert person_waits_on(s.up, 1, chat.flow(s)), 'the step does not wait for the person'
+    ask = ledger_open_ask(s.up, 1, chat.flow(s)) or {}
+    assert ask.get('request_id') == request_id and ask.get('via') == 'send', ask
+    assert str(ask.get('question') or '').startswith(question[:40]), ask
+
+
+# ── 1. an ask-only step ──────────────────────────────────────────────────────
+
+def test_1_an_ask_step_ends_its_turn_at_the_question(chat):
+    """RED before: the send's receipt went to the StatusVerifier, one more
+    model call whose words reached nobody."""
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_CITY))
+    r = chat.say(s, 'hello')
+    _ended_at_its_question(chat, s, r, Q_CITY)
+
+
+def test_1_the_selector_ends_the_round_at_a_delivered_asking_send(chat):
+    """The same hop, asked of the real selector alone.  RED before: it
+    answered the StatusVerifier."""
+    s = chat.build(ASK_STEP)
+    assert chat.route(s, _delivered()) is None
+
+
+# ── 2. a tool step that asked (rv_turn_end F1) ───────────────────────────────
+
+@pytest.mark.parametrize('step, banked, calls, question, owed', [
+    (READ_STEP, BANKED_READ, (READ_CALL, _ask(Q_HOME)), Q_HOME, READ),
+    (DRILL_STEP, None, (_ask(Q_BA), SAVE_CALL), Q_BA, SAVE),
+], ids=['a banked read, then the question', 'the question, then a named save'])
+def test_2_a_tool_step_that_asked_ends_its_turn_and_is_held(
+        chat, step, banked, calls, question, owed):
+    """The 24 Nov Cafe Flow defect, kept fixed: the round now ends without a
+    verdict, so the fabrication gate (the only place that held a step naming
+    another tool) is never reached.  The turn's exit holds it instead.
+    Without that the step is not held, the next turn's words are not read as
+    the reply, and the step asks again.
+
+    RED before: one StatusVerifier call after the send."""
+    rr = chat.rr
+    s = chat.build(step, banked)
+    assert not rr._reuse_names_only_the_ask_tool(
+        rr._reuse_step_referenced_tools(s.up, 1, s.group)), (
+        'precondition: the step names a tool besides the send')
+    chat.wire.answers['Assistant'] = _then_wrong(*calls)
+    r = chat.say(s, 'hello')
+    assert results_of(every_list(s), owed), f'precondition: {owed} ran beside the question'
+    _ended_at_its_question(chat, s, r, question)
+
+    # The next turn: the person's words are the reply to that question, and
+    # the tool that ran beside the question is owed again after it.
+    chat.wire.answers['Assistant'] = in_order({'content': 'Thank you, I have noted that.'})
+    r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
+    assert rr._REUSE_REPLY_PREFACE in last_text(r2.sent[0].body), (
+        "the next turn's words were not taken as the reply to the open question")
+    assert question not in r2.told, 'the person was asked the same question again'
+    steers = steer_texts(r2.messages)
+    assert steers and owed in steers[0], (
+        f'{owed} ran before the person answered and was not owed again: {steers[:1]}')
+
+
+# ── 3. the question and another call in one message ──────────────────────────
+
+def test_3_another_call_in_the_same_message_still_runs(chat):
+    """Nothing is cut between a call and its execution: both calls of the
+    one message run, then the round ends.  RED before: one more model call."""
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_CITY), READ_CALL)
+    r = chat.say(s, 'hello')
+    assert len(results_of(every_list(s), READ)) >= 1, 'the call beside the send never ran'
+    assert r.told == [Q_CITY]
+    assert r.seats == ['Assistant'], r.seats
+    assert person_waits_on(s.up, 1, chat.flow(s))
+
+
+# ── 4. a send that did not reach the person ──────────────────────────────────
+
+@pytest.mark.parametrize('receipt', [
+    f'Failed to send message to user with request_id: {RID}',
+    f'{SEND_UNCONFIRMED_REPLY}: a send of these same words in this request '
+    f'is not confirmed yet',
+    'Error: Function send_message_to_user not found.',
+], ids=['failed', 'unconfirmed', 'never ran'])
+def test_4_a_send_that_reached_nobody_does_not_end_the_round(chat, receipt):
+    s = chat.build(ASK_STEP)
+    assert chat.route(s, receipt) is chat.verifier(s)
+
+
+# ── 5. a plain answer mid-flow ───────────────────────────────────────────────
+
+def test_5_a_send_that_asks_nothing_still_goes_to_the_verifier(chat):
+    s = chat.build(ASK_STEP)
+    assert chat.route(s, _delivered(), expects_reply=False) is chat.verifier(s)
+
+
+def test_5_a_plain_send_mid_flow_is_judged_and_the_next_step_runs(chat):
+    """expects_reply false on step 1 of two: the verifier is still asked,
+    and step 2 is dispatched in the same turn."""
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = in_order(
+        _message((SEND, {'text': STATEMENT, 'expects_reply': False})),
+        {'content': 'Wear light cotton today, and carry an umbrella after 4 pm.'})
+    r = chat.say(s, 'hello')
+    assert r.told[:1] == [STATEMENT], r.told
+    assert r.seats[:2] == ['Assistant', VERIFIER], r.seats
+    assert any('Action #2:' in str(m.get('content') or '') for m in r.messages
+               if isinstance(m, dict)), 'the next step was not started in the same turn'
+    assert not person_waits_on(s.up, 1, chat.flow(s))
+
+
+# ── 6. a turn nobody can answer ──────────────────────────────────────────────
+
+@pytest.mark.parametrize('request_id', [DAEMON_RID, ''], ids=['goal turn', 'no id'])
+def test_6_a_turn_that_is_not_a_persons_keeps_its_route(chat, request_id):
+    """A goal's turn, and a timed run that carries no id: as before."""
+    s = chat.build(ASK_STEP)
+    assert chat.route(s, _delivered(request_id), request_id=request_id) is chat.verifier(s)
+
+
+def test_6_a_goal_turn_makes_the_same_calls_and_the_same_hand_off(
+        chat, monkeypatch, idle_desktop):
+    """idle_desktop: a goal's turn stops between rounds while a person uses
+    this computer, which is not what is under test."""
+    rr = chat.rr
+    handed = []
+    monkeypatch.setattr(rr, '_reuse_hand_background_ask',
+                        lambda up, aid, asked, *a, **k: handed.append((aid, k.get('request_id'))))
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_CITY))
+    r = chat.say(s, 'tick', request_id=DAEMON_RID)
+    assert r.seats[:2] == ['Assistant', VERIFIER], r.seats
+    assert handed and set(handed) == {(1, DAEMON_RID)}, handed
+
+
+# ── 7. words the person sent while the turn ran ──────────────────────────────
+
+def test_7_words_sent_while_busy_are_read_once_and_not_lost(chat):
+    """They arrive at the very round boundary where the question's receipt
+    is the tail.  A person's new words are a genuine reason to go on: they
+    join the turn as the person's message and the Assistant reads them, once.
+    Had the selection ended the round on them, they would go back to the
+    waiting turn (helper.joins_kept_words); either way one home, never none."""
+    rr = chat.rr
+    s = chat.build(ASK_STEP)
+    kept = [{'words': LATE_WORDS, 'open_mic': False}]
+    given_back = []
+
+    def take(user_prompt):
+        tail = s.group.messages[-1] if s.group.messages else None
+        if kept and rr._reuse_is_tool_result(tail) and results_of([list(s.group.messages)], SEND):
+            return [((user_prompt, 'chat'), kept.pop())]
+        return []
+
+    chat.wire.answers['Assistant'] = in_order(
+        _message(_ask(Q_CITY)), {'content': 'I will give it in Celsius.'})
+    with mock.patch.object(hh, 'take_kept_words', side_effect=take), \
+            mock.patch.object(hh, 'give_back_kept_words', side_effect=given_back.extend):
+        r = chat.say(s, 'hello')
+    assert not kept, 'precondition: the words arrived at the round after the send'
+    joined = [m for m in s.group.messages
+              if isinstance(m, dict) and m.get('content') == LATE_WORDS]
+    assert len(joined) == 1 and not given_back, (len(joined), given_back)
+    readers = [x for x in r.sent if LATE_WORDS in json.dumps(x.body.get('messages'))]
+    assert readers and readers[0].seat == 'Assistant', r.seats
+    assert r.told[:1] == [Q_CITY]
+
+
+# ── 8. a round the loop starts later in the same turn ────────────────────────
+
+@pytest.mark.parametrize('steer', ['fab', 'synthesis', 'nudge'])
+def test_8_a_round_started_after_the_question_still_gets_its_model_call(chat, steer):
+    """The question's receipt ends ITS round only.  A round the turn loop
+    starts afterwards (a refused completion's steer, the synthesis steer,
+    the autonomy nudge) begins with that line as the tail, so its seat is
+    still asked."""
+    rr = chat.rr
+    text = {'fab': PARENT_LONE_SEND_STEER, 'synthesis': rr._REUSE_SYNTHESIS_STEER,
+            'nudge': rr._REUSE_AUTONOMY_NUDGE}[steer]
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = in_order(
+        _message(_ask(Q_CITY)), {'content': 'The question is with the person.'})
+    first = chat.say(s, 'hello')
+    assert first.told == [Q_CITY], 'precondition: the question is in the window'
+    asked = chat.h.ask_helper(s, text=text)
+    assert asked, 'the round started after the question got no model call'
+
+
+# ── 9. a silent turn, and the typed refusal ──────────────────────────────────
+
+def test_9_a_silent_turn_and_a_typed_refusal_are_unchanged(chat):
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = in_order(_message((SILENT, {})), {'content': AGAIN})
+    r = chat.say(s, HEARD, open_mic=True)
+    assert agent_tools.is_silent_turn(r.reply), repr(r.reply)
+    assert r.seats == ['Assistant'] and r.told == [], (r.seats, r.told)
+
+    # A typed turn that calls the tool anyway: the refusal is a tool result
+    # with no question out, so the round goes on and the turn is answered.
+    chat.wire.answers['Assistant'] = in_order(
+        _message((SILENT, {})), {'content': 'It is 31 degrees and humid in Chennai.'})
+    r2 = chat.say(s, 'what is the weather?', request_id='rq-turnend-typed-3')
+    assert not agent_tools.is_silent_turn(r2.reply), 'a typed turn went silent'
+    assert len(r2.seats) >= 2, f'the turn ended on the refused call: {r2.seats}'
+    assert isinstance(r2.reply, str) and r2.reply.strip()
+
+
+# ── the turn that carries the person's reply is left as it was ───────────────
+#
+# Not in the review's nine.  On the turn that carries the reply to the step's
+# earlier question, the verifier's verdict is what records that reply and
+# decides between "asked again, wait" and "done on the reply in hand"
+# (_reuse_completion_evidence's S2b rule; the gate's reply branch).  Ending
+# that round at a new question would leave the first reply unrecorded and
+# the step held on its old ask, and for a step that names a read it opens
+# the name-ask loop rv_382c traced.  So the early end is for a turn that
+# carries no such reply; these two pin the reply turn as it is today.
+
+def test_a_reply_turn_that_asks_again_is_still_judged_by_the_verifier(chat):
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_CITY))
+    _ended_at_its_question(chat, s, chat.say(s, 'hello'), Q_CITY)
+
+    chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_AGAIN))
+    r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
+    assert r2.told[:1] == [Q_AGAIN], r2.told
+    assert chat.rr.user_tasks[s.up].current_action == 1
+    assert person_waits_on(s.up, 1, chat.flow(s))
+    # The outcome first, then the route that gives it.
+    ask = ledger_open_ask(s.up, 1, chat.flow(s)) or {}
+    assert ask.get('request_id') == RID_REPLY, (
+        f'the step is not held on the question the person saw last: {ask}')
+    assert str(ask.get('question') or '').startswith(Q_AGAIN[:30]), ask
+    assert r2.seats[:2] == ['Assistant', VERIFIER], r2.seats
+
+
+def test_a_read_step_that_asks_again_on_the_reply_is_done_on_the_reply(chat):
+    """Pinned by test_a_tool_step_that_asked_holds_for_the_reply.py at the
+    gate; here through the real selector: the answer is in hand and the read
+    ran after it, so the step completes instead of waiting on a second ask."""
+    s = chat.build(READ_STEP, BANKED_READ)
+    chat.wire.answers['Assistant'] = _then_wrong(READ_CALL, _ask(Q_HOME))
+    _ended_at_its_question(chat, s, chat.say(s, 'hello'), Q_HOME)
+
+    chat.wire.answers['Assistant'] = in_order(
+        _message(READ_CALL, _ask(Q_AGAIN)), {'content': 'Thank you, noted.'})
+    r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
+    assert not person_waits_on(s.up, 1, chat.flow(s)), (
+        'the step waits again although the person already answered')
+    assert chat.rr.user_tasks[s.up].current_action > 1, 'the step did not complete on the reply'
+    assert r2.seats[:2] == ['Assistant', VERIFIER], r2.seats
