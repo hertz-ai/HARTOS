@@ -1086,9 +1086,9 @@ def memory_view(agent_data, prompt_id, user_prompt):
 
 def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
     """The refusal of a save that would replace the text saved at ``keys`` in
-    ``store`` with a flag, with an object that only wraps that same text, or
-    with an object (or a list of objects) that holds the key's own name beside
-    other values; None for every other save.
+    ``store`` with a flag, with an empty text, with an object that only wraps
+    that same text, or with an object (or a list of objects) that holds the
+    key's own name beside other values; None for every other save.
 
     A saved text keeps its kind (#282, #295).  Live on the speech agent
     95568353503 (CREATE on the local 4B, 25-26 Nov 2026): the child said
@@ -1103,6 +1103,15 @@ def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
     list or a number stays allowed: an object that adds anything to the saved
     text (a draft gaining its content, a target word its syllable count, a tip
     its word) is a real upgrade, and a list may grow from one item.
+
+    An empty text (or one of only spaces, the same blank this reads at the
+    saved side) is refused too.  Live on 16 Dec 2026, installed build #52: a
+    list agent's save step sent "" over the key that held the person's list,
+    after a refused step, and the list was gone.  Over this desktop's 9,342
+    memory-graph saves an empty value went over a saved text 10 times: ""
+    that once, and null 9 times, 6 of them a practice agent clearing a result
+    key that it saved again later (within a minute in 4).  So null stays
+    allowed, the way to clear a key, and the reply says so.
 
     Never splits the object into keys: an invented record that holds its own
     key (last_attempt {"child_name": "Liam", "home_language": "English", ...})
@@ -1126,6 +1135,12 @@ def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
                    f"replace it with a flag")
         fix = ("Save the value itself as text under this key, or save the flag "
                "under a key of its own")
+    elif isinstance(value, str) and not value.strip():
+        problem = (f"{key} holds the text {said}, and the value you sent is an "
+                   f"empty text, which would erase it")
+        fix = ("Save the new text under this key if there is one, else save "
+               "nothing here. Only if the person asked to clear it, save null "
+               "under this key")
     elif (isinstance(value, dict) and len(value) == 1
           and next(iter(value.values())) == saved):
         problem = (f"{key} holds the text {said}, and the value you sent only wraps "
