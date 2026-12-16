@@ -156,6 +156,10 @@ def test_a_desktop_nobody_owns_takes_no_sign_in_from_outside(desktop, monkeypatc
 
 def test_it_is_refused_when_the_allowed_accounts_cannot_be_read(
         desktop, monkeypatch, caplog):
+    """Refused, and the log gives the one true reason: the grants could not
+    be read.  Not also "not this desktop's owner, nor an account they allowed
+    a phone as", which sends whoever reads it after the wrong cause (review
+    rv_52 N1)."""
     _allowed_phone()
 
     def broken(*_a, **_k):
@@ -163,8 +167,10 @@ def test_it_is_refused_when_the_allowed_accounts_cannot_be_read(
     monkeypatch.setattr('integrations.social.models.db_session', broken)
     with caplog.at_level(logging.WARNING, logger='hevolve_social'):
         assert _call(desktop, ALLOWED, 'json', ALLOWED).status_code == 403
-    assert any(ALLOWED in r.getMessage() for r in caplog.records
-               if r.levelno >= logging.WARNING), 'the log says why'
+    said = [r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING]
+    assert any(ALLOWED in m and 'could not be read' in m for m in said), said
+    assert not any('nor an account they allowed' in m for m in said), said
 
 
 def test_it_is_refused_when_the_check_itself_cannot_run(desktop, monkeypatch,
