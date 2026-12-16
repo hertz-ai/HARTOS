@@ -287,7 +287,7 @@ class FlaskChannelIntegration:
                 # Route response: WAMP desktop + fan-out to bound channels + log.
                 # NOT the originating chat: returning agent_reply below hands it
                 # to ChannelRegistry._route_to_agent, which is the one sender
-                # for this chat.
+                # for this chat, with the files the reply shows.
                 self._response_router.route_response(
                     user_id=user_id,
                     response_text=agent_reply,
@@ -296,7 +296,8 @@ class FlaskChannelIntegration:
                     reply_to_origin=False,
                 )
 
-                return agent_reply
+                from .registry import media_markers
+                return agent_reply + media_markers(user_id, result)
             else:
                 logger.error(f"Agent API error: {status} - {result}")
                 return "Sorry, I encountered an error processing your request."

@@ -52,7 +52,7 @@ def fake_registry(fake_adapter_with_owner):
     reg.get.return_value = fake_adapter_with_owner
     async def _send(*args, **kwargs):
         return MagicMock(success=True, message_id="out-1")
-    reg.send_to_channel.side_effect = _send
+    reg.send_reply.side_effect = _send
     return reg
 
 
@@ -159,9 +159,9 @@ def test_handle_persists_dispatches_and_replies(mock_post, handler,
     )
     handler.response_router.route_response.assert_not_called()  # no fan-out
 
-    handler.registry.send_to_channel.assert_called_once()
-    args = handler.registry.send_to_channel.call_args.args
-    assert args[0] == "whatsapp"
+    handler.registry.send_reply.assert_called_once()
+    args = handler.registry.send_reply.call_args.args
+    assert args[0] is handler.registry.get("whatsapp")
     assert args[1] == fake_message.chat_id
     assert args[2] == "✓ reminder set for 6pm"
 
@@ -213,7 +213,7 @@ def test_a_note_kept_for_the_running_turn_gets_no_line(mock_post, handler,
     )
     session = MagicMock()
     assert handler.handle(fake_message, session) is None
-    handler.registry.send_to_channel.assert_not_called()
+    handler.registry.send_reply.assert_not_called()
     session.add_message.assert_called_once_with("user", fake_message.content)
     # Review rv_e55a N2: the note is still on the owner's record, as a note
     # that got a reply is.
@@ -235,8 +235,8 @@ def test_handle_timeout_still_replies_in_thread(mock_post, handler,
     reply = handler.handle(fake_message, None)
 
     assert reply == "(timed out — try again)"
-    handler.registry.send_to_channel.assert_called_once()
-    args = handler.registry.send_to_channel.call_args.args
-    assert args[0] == "whatsapp"
+    handler.registry.send_reply.assert_called_once()
+    args = handler.registry.send_reply.call_args.args
+    assert args[0] is handler.registry.get("whatsapp")
     assert args[1] == fake_message.chat_id
     assert args[2] == "(timed out — try again)"

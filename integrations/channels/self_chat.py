@@ -221,7 +221,9 @@ class SelfChatHandler:
         #    We reach into the adapter directly — fan_out=False is
         #    explicit: the self-chat is private and must not leak to
         #    other channels the owner has bound (Telegram, Discord…).
-        self._send_reply_in_thread(message, reply)
+        from .registry import media_markers
+        self._send_reply_in_thread(
+            message, reply + media_markers(self.owner_user_id, body))
         return reply
 
     # ── Internals ─────────────────────────────────────────────────
@@ -263,15 +265,16 @@ class SelfChatHandler:
             logger.debug("self-chat persist failed: %s", e)
 
     def _send_reply_in_thread(self, message: "Message", reply: str) -> None:
-        """Send ``reply`` via ``registry.send_to_channel`` onto the
-        integration's asyncio loop. No fan-out — this is a private thread.
+        """Send ``reply`` via ``registry.send_reply`` (its words and files)
+        onto the integration's asyncio loop. No fan-out — this is a private
+        thread.
         """
         adapter = self.registry.get(message.channel)
         if adapter is None:
             logger.warning("self-chat: adapter '%s' gone", message.channel)
             return
         chat_id = message.chat_id or message.sender_id
-        coro = self.registry.send_to_channel(message.channel, chat_id, reply)
+        coro = self.registry.send_reply(adapter, chat_id, reply)
 
         loop = self._get_loop()
         if loop is not None and loop.is_running():
