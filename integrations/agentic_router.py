@@ -15,6 +15,7 @@ the Agentic_Router tool — no keyword heuristics needed.
 import json
 import logging
 import os
+import re
 import threading
 from typing import Annotated, Dict, List, Optional
 
@@ -69,8 +70,13 @@ def find_matching_agent(prompt: str, prompts_dir: str = None) -> Optional[Dict]:
         if text.upper() == 'NONE' or not text:
             return None
 
+        # The id as a whole word: a plain `in` read an answer naming
+        # 1794820266612 as agent 82, whose row comes first (82 of 1,000).
+        # A row with no id is never the match; an id may be an int.
         for a in agent_summaries:
-            if a['id'] in text:
+            row_id = '' if a['id'] is None else str(a['id']).strip()
+            if row_id and re.search(
+                    rf"(?<![\w-]){re.escape(row_id)}(?![\w-])", text):
                 return {
                     'agent_id': a['id'],
                     'name': a['name'],
@@ -186,7 +192,6 @@ def generate_plan_steps(prompt: str, matched_agent: Optional[Dict] = None) -> Li
         )
 
         text = result.content if hasattr(result, 'content') else str(result)
-        import re
         match = re.search(r'\[.*\]', text, re.DOTALL)
         if match:
             steps = json.loads(match.group())
