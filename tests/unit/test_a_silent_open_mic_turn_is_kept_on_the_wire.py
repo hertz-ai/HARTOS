@@ -182,9 +182,12 @@ def test_an_open_mic_turn_that_does_not_call_the_tool_is_answered(hie, chat):
 def test_the_tool_and_a_delivered_send_is_an_answered_turn(hie, chat):
     """A turn that also sent the person words is answered, whichever came
     first: the send or the call."""
+    from core.tool_refusal import ToolRefused
+
     def send_then_call():
         chat.helper.words_reached_the_person()       # the send tool, delivered
-        chat.agent_tools.stay_silent()
+        with pytest.raises(ToolRefused):             # the executor answers the model
+            chat.agent_tools.stay_silent()
 
     def call_then_send():
         chat.agent_tools.stay_silent()
@@ -198,8 +201,15 @@ def test_the_tool_and_a_delivered_send_is_an_answered_turn(hie, chat):
 
 
 def test_a_typed_turn_that_calls_the_tool_is_answered(hie, chat):
+    from core.tool_refusal import ToolRefused
     out = []
-    chat.state.turn = lambda: out.append(chat.agent_tools.stay_silent())
+
+    def call():
+        try:
+            chat.agent_tools.stay_silent()
+        except ToolRefused as refused:               # the executor answers the model
+            out.append(str(refused))
+    chat.state.turn = call
     r = chat.post('what is the weather in Chennai today?')
     assert r.status == 200 and r.body.get('response') == ANSWER, r.body
     assert 'kept' not in r.body

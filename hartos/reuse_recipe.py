@@ -11142,10 +11142,18 @@ from core.agent_tool_menu import STAY_SILENT_TOOL as _STAY_SILENT_TOOL  # noqa: 
 # written out, not read from _STAY_SILENT_TOOL: tests lift this module's
 # _REUSE_ constants out on their own, and
 # test_the_agent_may_stay_silent_on_speech_not_for_it.py holds the two equal.
+# Silence is for words said to no agent.  Words meant for another agent or for
+# this computer follow the pass-it-on rule this seat's prompt already carries
+# (PASS_IT_ON_RULE, owner #363): the line names it by its tool, written out
+# for the same reason and held equal to agentic_router.ASK_AGENT_TOOL by the
+# same test, and does not restate it (sweep conf_1216 F1).
 _REUSE_OPEN_MIC_LINE = (
     "About this turn (from the app, not their words): the always-on "
     "microphone heard these words and nobody pressed send. Calling "
-    "stay_silent ends this turn with nothing shown or said.")
+    "stay_silent ends this turn with nothing shown or said; it is only for "
+    "words said to no agent and not to this computer. Words meant for "
+    "another agent or for this computer are passed on with ask_agent, as "
+    "your instructions say.")
 
 
 def _reuse_offer_silence(user_prompt):

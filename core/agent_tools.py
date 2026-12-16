@@ -312,25 +312,48 @@ def stay_silent() -> str:
     turn loop's exits answer with no words; no step, ledger or re-steer
     state moves.  Silence needs this call: a turn that never calls it, or
     whose call raises, is answered as before.  Two turns are answered
-    whatever is called, and the result says so: one whose words were typed
-    and sent (thread_local_data.get_open_mic is False), and one in which
-    words already reached the person."""
+    whatever is called: one whose words were typed and sent
+    (thread_local_data.get_open_mic is False), and one in which words
+    already reached the person.  There the call cannot be done, so it is
+    refused the way every tool refuses (core.tool_refusal.ToolRefused, the
+    shape of person_ask's ask_in_the_chat), with the sentence as its note:
+    returned as plain text it read as the step's work
+    (core.constants.tool_reply_is_step_work; sweep conf_1216 F2)."""
+    from core.agent_tool_menu import STAY_SILENT_TOOL
+    from core.tool_refusal import ToolRefused
     from hartos.helper import choose_silence
     from hartos.threadlocal import thread_local_data
     if not thread_local_data.get_open_mic():
-        return ("This message was typed and sent to you, so this turn is "
-                "answered. Nothing changed.")
+        raise ToolRefused(
+            STAY_SILENT_TOOL, 'the turn was not ended (typed_message)',
+            'Follow the note', fields={
+                'status': 'refused', 'refused': 'typed_message',
+                'note': ("This message was typed and sent to you, so this "
+                         "turn is answered. Nothing changed.")})
     if not choose_silence():
-        return ("Words already reached the person in this turn, so it is "
-                "answered. Nothing changed.")
+        raise ToolRefused(
+            STAY_SILENT_TOOL, 'the turn was not ended (words_already_sent)',
+            'Follow the note', fields={
+                'status': 'refused', 'refused': 'words_already_sent',
+                'note': ("Words already reached the person in this turn, so "
+                         "it is answered. Nothing changed.")})
     return "This turn ends now with nothing shown or said."
 
 
 #: What the model reads about stay_silent on its tool menu: what calling it
-#: does, and that it takes nothing.
+#: does, which words it is for, and that it takes nothing.  Silence is kept
+#: apart from the owner's pass-it-on rule in the same prompt (#363,
+#: integrations.agentic_router.PASS_IT_ON_RULE): words meant for another
+#: agent or for this computer are passed on, and the rule is named here by
+#: the tool it uses, not restated (sweep conf_1216 F1).  The tool's name is
+#: written out because core does not import integrations;
+#: test_the_agent_may_stay_silent_on_speech_not_for_it.py holds it equal to
+#: agentic_router.ASK_AGENT_TOOL.
 STAY_SILENT_DESCRIPTION = (
-    "Ends this turn with nothing shown or said to the person. For words the "
-    "always-on microphone heard that were not said to you. Takes no arguments.")
+    "Ends this turn with nothing shown or said to the person. Only for words "
+    "the always-on microphone heard that were said to no agent and not to "
+    "this computer. Words meant for another agent or for this computer are "
+    "passed on with ask_agent, as your instructions say. Takes no arguments.")
 
 
 def stay_silent_closure():

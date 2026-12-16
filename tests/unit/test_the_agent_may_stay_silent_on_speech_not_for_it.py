@@ -175,7 +175,60 @@ class TestTheTurnsMark:
 
 # ── the tool ─────────────────────────────────────────────────────────────────
 
+#: The owner's pass-it-on rule (#363) as it read before this change, byte for
+#: byte: a literal, so a change to it is seen here.
+PASS_IT_ON_RULE_BEFORE = (
+    "A message from the person that is not about your goal is not yours "
+    "to answer or do: pass their words on. Ask @Helper to call request_tools "
+    "with need='ask_agent', then ask_agent with the agent it is "
+    "for, or agent='casual chat' when it is for none of them. Send "
+    "the person its answer as it came back, with who answered.")
+
+#: The two cannot-do answers, word for word as d947ffe66 wrote them.
+TYPED_NOTE = ("This message was typed and sent to you, so this turn is "
+              "answered. Nothing changed.")
+SENT_NOTE = ("Words already reached the person in this turn, so it is "
+             "answered. Nothing changed.")
+
+
+def _refused():
+    """stay_silent called where it cannot be done: the refusal it raises
+    (core.tool_refusal.ToolRefused), as (reply the model reads, its fields)."""
+    import json
+    from core.tool_refusal import ToolRefused
+    with pytest.raises(ToolRefused) as caught:
+        agent_tools.stay_silent()
+    assert caught.value.tool == TOOL
+    return str(caught.value), json.loads(str(caught.value))
+
+
 class TestTheTool:
+
+    @pytest.mark.parametrize('open_mic, sent, note, code', [
+        (False, False, TYPED_NOTE, 'typed_message'),
+        (True, True, SENT_NOTE, 'words_already_sent'),
+    ], ids=['typed turn', 'words already sent'])
+    def test_a_call_that_cannot_be_done_is_a_refusal_not_step_work(
+            self, open_mic, sent, note, code):
+        """Sweep conf_1216 F2: the two cannot-do answers were returned as
+        plain text, which a completion gate reads as the step's work
+        (core.constants.tool_reply_is_step_work).  They are raised as a
+        refusal, with the same sentence."""
+        from core.constants import tool_reply_failed, tool_reply_is_step_work
+        _open_mic(open_mic)
+        if sent:
+            hh.words_reached_the_person()
+        text, fields = _refused()
+        assert fields['note'] == note
+        assert fields['status'] == 'refused' and fields['refused'] == code
+        assert tool_reply_failed(text)
+        assert not tool_reply_is_step_work(text, TOOL)
+        assert hh.silence_chosen() is False and hh.pause_requested() is False
+
+    def test_the_call_that_works_is_not_a_refusal(self):
+        from core.constants import tool_reply_failed
+        _open_mic(True)
+        assert not tool_reply_failed(agent_tools.stay_silent())
 
     def test_on_an_open_mic_turn_the_call_chooses_silence(self):
         _open_mic(True)
@@ -185,17 +238,32 @@ class TestTheTool:
 
     def test_on_a_typed_turn_the_call_changes_nothing_and_says_it_was_typed(self):
         _open_mic(False)
-        out = agent_tools.stay_silent()
-        assert 'typed' in out
+        assert 'typed' in _refused()[1]['note']
         assert hh.silence_chosen() is False
         assert hh.pause_requested() is False
 
     def test_after_a_send_reached_the_person_the_call_changes_nothing(self):
         _open_mic(True)
         hh.words_reached_the_person()
-        out = agent_tools.stay_silent()
-        assert isinstance(out, str) and out.strip()
+        assert _refused()[1]['note'].strip()
         assert hh.silence_chosen() is False
+
+    def test_silence_is_set_apart_from_passing_a_message_on(self):
+        """Sweep conf_1216 F1.  The same prompt tells the agent to pass on a
+        message that is not about its goal (owner 2026-12-12, #363,
+        agentic_router.PASS_IT_ON_RULE, by ask_agent).  The tool's
+        description and the seed line offered silence for words "not said
+        to you", which also reads on a spoken request for another agent.
+        Both now keep silence to words said to no agent, and name the
+        pass-it-on route by its tool; the rule itself is unchanged."""
+        from hartos import reuse_recipe as rr
+        from integrations import agentic_router
+        for text in (agent_tools.STAY_SILENT_DESCRIPTION, rr._REUSE_OPEN_MIC_LINE):
+            assert agentic_router.ASK_AGENT_TOOL in text, text
+            assert 'another agent' in text, text
+            assert 'not said to you' not in text, text
+            assert 'must' not in text.lower() and '\n' not in text, text
+        assert agentic_router.PASS_IT_ON_RULE == PASS_IT_ON_RULE_BEFORE
 
     def test_it_takes_no_arguments(self):
         import inspect
@@ -267,7 +335,7 @@ class TestATypedMessageJoinsTheRunningTurn:
         _open_mic(True)
         _join([{'words': 'and what about tomorrow?', 'open_mic': False}])
         assert tld.get_open_mic() is False
-        assert 'typed' in agent_tools.stay_silent()
+        assert _refused()[1]['note'] == TYPED_NOTE
         assert hh.silence_chosen() is False
 
     def test_one_typed_message_among_finals_is_enough(self):
