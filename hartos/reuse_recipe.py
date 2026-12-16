@@ -25,6 +25,8 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     SCHEDULER_JOB_DEFAULTS,
     TOOL_OBSERVATION_MAX_CHARS,
     VERDICT_COMPLETION_STATUSES,
+    VERDICT_ERROR,
+    VERDICT_PENDING,
     tool_name_in,
     tool_reply_failed,
     tool_reply_is_step_work,
@@ -4536,7 +4538,7 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # 10 model calls where 2 and 6 were due).  The Assistant holds the
             # send itself, so the send's receipt reached this line and went
             # to the StatusVerifier: one more model call (1.8 to 32.9 s on
-            # the 4B, 5 of 5 measured turns, 16 Dec 2026) whose words reached
+            # the 4B, 4 of 5 measured turns, 16 Dec 2026) whose words reached
             # nobody, while the person waited on a turn that had already
             # asked them.  Owner, 16 Dec: "the turn stops without any
             # additional rounds when a response is sent".  The round ends;
@@ -4555,12 +4557,34 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # branch completes it on the reply in hand, and ended here a
             # step naming a read waited again on an answer it already had
             # (pinned by test_a_turn_ends_when_its_question_is_out.py).
+            # Nor does a step the verifier split, while it has sub-steps
+            # still to run (_reuse_has_substeps_to_run: the ledger reader
+            # _advance_or_steer asks).  A sub-step is closed only on a
+            # verdict, so ended here the sub-step the reply finished stayed
+            # in progress, the next turn's verdict closed it, and the loop
+            # ordered the sub-step whose question the person had just
+            # answered (rv_90ab finding 1: asked "which part" twice).
+            # That verdict is owed once: when this turn's reply has had its
+            # 'completed' already (a verdict after the reply's seed, the
+            # index _reuse_reply_evidence gives), the sub-step it finished
+            # is closed, and the round ends at the new question like an
+            # unsplit step's.  Kept for every verdict, a turn whose agent
+            # wrote a line before its question took two: the second closed
+            # the sub-step that had just asked, and the next turn closed the
+            # last one unrun, so the person was never thanked (hartos-94's
+            # ruling on rv_90ab, 16 Dec 2026).
             _asked_aid = user_tasks[user_prompt].current_action
             if (_reuse_is_tool_result(messages[-1])
                     and _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
                     and not _reuse_runs_alone(user_prompt, _asked_aid, groupchat)
-                    and (_reuse_reply_evidence(user_prompt, _asked_aid, messages) is None
-                         or _reuse_ask_only_step(user_prompt, _asked_aid, groupchat))):
+                    and ((_reply := _reuse_reply_evidence(
+                              user_prompt, _asked_aid, messages)) is None
+                         or (_reuse_ask_only_step(user_prompt, _asked_aid, groupchat)
+                             and (not _reuse_has_substeps_to_run(user_prompt, _asked_aid)
+                                  or any(str((_reuse_parsed_verdict(_m) or {}).get(
+                                             'status', '')).lower()
+                                         in VERDICT_COMPLETION_STATUSES
+                                         for _m in messages[_reply['message_index'] + 1:]))))):
                 current_app.logger.info(
                     f'reuse: tool result for action {_asked_aid} with its '
                     f'question out -> ending the round; the turn holds it '
@@ -5879,6 +5903,58 @@ def _reuse_parsed_verdict(msg):
     except Exception:
         return None
     return parsed if isinstance(parsed, dict) and 'status' in parsed else None
+
+
+def _reuse_answered_after_a_refusal(group_chat, action_id):
+    """Whether, in this action's latest dispatch window, the verifier refused
+    the action ('pending' or 'error') and a send then delivered a text to
+    the person.  Read off the group log: the verdicts by
+    _reuse_parsed_verdict, the send by its proposing call (tool_call_names)
+    and its own success reply (delivered_text).  Not _reuse_output_send:
+    that reader takes a send as the step's OUTPUT, and refuses one for a
+    step that names another tool.  Never raises; False when unreadable."""
+    try:
+        messages = list(getattr(group_chat, 'messages', None) or [])
+        start = _reuse_latest_dispatch_index(messages, action_id)
+        if start is None:
+            return False
+        from hartos.lifecycle_hooks import _tool_results
+        names = tool_call_names([messages])
+        refused = False
+        for msg in messages[start + 1:]:
+            if not isinstance(msg, dict):
+                continue
+            verdict = _reuse_parsed_verdict(msg)
+            if verdict is not None:
+                refused = refused or str(verdict.get('status', '')).lower() in (
+                    VERDICT_PENDING, VERDICT_ERROR)
+            elif refused and msg.get('role') == 'tool':
+                if any(name == SEND_TOOL and delivered_text(messages, call_id, body)
+                       for call_id, name, body in _tool_results(msg, names)):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def _reuse_refused_step_has_its_answer(user_prompt, action_id, group_chat,
+                                       claimed_action_id):
+    """Whether this turn ends on the answer it gave instead of driving
+    ``action_id`` on (rv_forcedsave M1).  All of: a person's own turn, by the
+    turn's own id; the verdict (``claimed_action_id``) names another action
+    of the flow; this action's words name no send (a step that sends may
+    have sent its own work); the verifier refused this action earlier in
+    this window and a send delivered a text after that refusal
+    (_reuse_answered_after_a_refusal).  ONE reading for the completion gate,
+    which then orders no tool, and for the turn's exit, which then replies
+    with that send and asks the model nothing more."""
+    return bool(
+        _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
+        and verdict_names_another_action(
+            user_prompt, action_id, claimed_action_id) is not None
+        and SEND_TOOL not in _reuse_step_referenced_tools(
+            user_prompt, action_id, group_chat)
+        and _reuse_answered_after_a_refusal(group_chat, action_id))
 
 
 # Prefixes that mean a message is addressed to ANOTHER AGENT, not the user.
@@ -7457,6 +7533,24 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
     except Exception:
         _unfinished = ['the state of the actions could not be read']
 
+    # A step the verifier refused, whose person already has their answer and
+    # whose last verdict names another step, owes nothing more this turn: the
+    # completion gate ordered no tool for it (_reuse_refused_step_has_its_answer,
+    # the one rule), so no tool of it is "not run" and it did not fail to
+    # finish.  The reply is the send that answered them (the branch below);
+    # the incomplete steer here gave the group another round, in which a
+    # Helper handed the refusal saved over the person's list all the same
+    # (measured 16 Dec 2026: 9 model calls after the answer).
+    try:
+        _aid = _reuse_current_action_id(user_prompt)
+        if _reuse_refused_step_has_its_answer(
+                user_prompt, _aid, group_chat,
+                (_reuse_latest_verdict(group_chat) or {}).get('action_id')):
+            _unrun, _unfinished = [], []
+    except Exception as _ans_err:
+        _say('warning', f"[SYNTHESIS] refused-step read failed: {_ans_err!r}; "
+                        f"going on as before")
+
     if _unrun or _unfinished:
         # A SEND ENDS AN UNFINISHED TURN ONLY AS THE QUESTION IT WAITS ON: the
         # action is still working and the newest send asks the person (the
@@ -7643,6 +7737,16 @@ def _reuse_log(level, message):
         getattr(current_app.logger, level)(message)
     except Exception:
         getattr(logging.getLogger(__name__), level, logging.getLogger(__name__).info)(message)
+
+
+def _reuse_has_substeps_to_run(user_prompt, action_id):
+    """Whether this action was split and has sub-steps still to run, by the
+    ledger reader _advance_or_steer asks (get_pending_subtasks).  For the
+    speaker selector, which only needs the yes or no: it never sees the
+    verdict that carries the sub-steps, and the reader of that verdict stays
+    the one scope that also writes them
+    (tests/unit/test_breakdown_persists_where_it_reads.py)."""
+    return bool(get_pending_subtasks(user_prompt, int(action_id), user_ledgers))
 
 
 def _reuse_complete_pending_subtask(user_prompt, action_id, ledgers=None):
@@ -10016,6 +10120,31 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                         f"answer instead of sending it; the turn returns it to "
                         f"the person and the step waits for the reply")
                     return None, False
+            # A step the verifier already refused, whose person has their
+            # answer, is not driven on by a verdict for ANOTHER step.  Live
+            # 16 Dec 2026 01:30 IST (request h91live_480c1f56, a list agent's
+            # save step, a general question): 'pending', 'error', the answer
+            # sent, then 'completed' naming step 2 (it judged the send).  The
+            # check below read that as a claim for step 1, ordered its save,
+            # and the answer was saved over the person's list and "saved"
+            # sent (rv_forcedsave M1).  All of: a person's own turn; the
+            # verdict names another step of the flow; this step's words name
+            # no send (a step that sends may have sent its own work); the
+            # verifier refused this step earlier in this window; a send
+            # delivered a text after that refusal.  Nothing is left pending,
+            # so the turn ends on the answer it gave (owner, 16 Dec: "the
+            # turn stops without any additional rounds when a response is
+            # sent").  Every other case goes on to the gate as before.  The
+            # turn's exit reads the same rule and replies with that send
+            # (_reuse_synthesis_turn).
+            if _reuse_refused_step_has_its_answer(
+                    user_prompt, current_action_id, _gc, claimed_action_id):
+                current_app.logger.info(
+                    f"[REUSE-VERIFY] action {current_action_id} was refused by "
+                    f"the verifier, the person has their answer, and the "
+                    f"verdict names another action: ending the turn on that "
+                    f"answer, no tool ordered")
+                return None, False
             _rk = (user_prompt, current_action_id)
             if _fab:
                 _n = _reuse_resteer_counts.get(_rk, 0)
@@ -11208,28 +11337,27 @@ from core.agent_tool_menu import STAY_SILENT_TOOL as _STAY_SILENT_TOOL  # noqa: 
 # words were for is the model's to decide, from the whole conversation and
 # its windows (owner 2026-12-15: "it shd be ai native"); the line says how
 # the words arrived, what the tool does, and what each answer to "who for"
-# leads to: said to it or not placed, answered as on any other turn; not
-# about its goal and for another agent or the computer, passed on; said to
-# no agent, the tool (rv_f6ed F-A: without the first, the pass-on sentence
-# read on the agent's own words too).  Its
+# leads to: said to it about its goal, or not placed, answered as on any
+# other turn; not about its goal, whether for it, for another agent or for
+# the computer, passed on; said to no agent, the tool (rv_f6ed F-A: without
+# the first, the pass-on sentence read on the agent's own words too; rv_bc40
+# F1: without the goal scope, an off-goal request said to the agent read as
+# its own to answer, the #359 case behind the owner's #363).  Its
 # wording is not yet measured on the local model: the live replay gate on a
 # held-out set (rv_silent R3) is owed before this ships.  The tool's name is
 # written out, not read from _STAY_SILENT_TOOL: tests lift this module's
 # _REUSE_ constants out on their own, and
-# test_the_agent_may_stay_silent_on_speech_not_for_it.py holds the two equal.
-# Silence is for words said to no agent.  Words meant for another agent or for
-# this computer follow the pass-it-on rule this seat's prompt already carries
-# (PASS_IT_ON_RULE, owner #363): the line names it by its tool, written out
-# for the same reason and held equal to agentic_router.ASK_AGENT_TOOL by the
-# same test, and does not restate it (sweep conf_1216 F1).
+# test_the_agent_may_stay_silent_on_speech_not_for_it.py holds the two equal,
+# and holds the pass-on tool's name equal to agentic_router.ASK_AGENT_TOOL.
 _REUSE_OPEN_MIC_LINE = (
     "About this turn (from the app, not their words): the always-on "
     "microphone heard these words and nobody pressed send. Calling "
     "stay_silent ends this turn with nothing shown or said; it is only for "
-    "words said to no agent and not to this computer. Words said to you are "
-    "answered as on any other turn, and so are words you cannot place. Words "
-    "that are not about your goal and were meant for another agent or for "
-    "this computer are passed on with ask_agent, as your instructions say.")
+    "words said to no agent and not to this computer. Words said to you "
+    "about your goal are answered as on any other turn, and so are words you "
+    "cannot place. Words that are not about your goal and were meant for "
+    "you, for another agent or for this computer are passed on with "
+    "ask_agent, as your instructions say.")
 
 
 def _reuse_offer_silence(user_prompt):
@@ -11491,8 +11619,9 @@ def _reuse_seed_message(user_prompt, message):
         # and the newest windows go before the steps' start.  The camera can
         # be read again with the camera tool; the voice window has no tool.
         # The open mic heard this turn's words and the turn carries the tool
-        # that ends it unsaid (_reuse_offer_silence): the facts, last of all,
-        # where a cut reaches them last.  Any other turn: nothing, so its
+        # that ends it unsaid (_reuse_offer_silence): how the words arrived
+        # and where each kind of them goes, last of all, where a cut reaches
+        # it last.  Any other turn: nothing, so its
         # seed is byte for byte as before.
         _heard = ''
         if thread_local_data.get_open_mic():

@@ -255,8 +255,16 @@ class TestTheTool:
             assert 'not said to you' not in text, text
             assert 'must' not in text.lower() and '\n' not in text, text
 
-    def test_words_said_to_the_agent_are_answered_not_passed_on(self):
-        """rv_f6ed F-A.  f6ed6c297's pass-on sentence was wider than the
+    def test_on_goal_words_are_answered_and_off_goal_words_are_passed_on(self):
+        """rv_bc40 F1, on top of rv_f6ed F-A.  The answer sentence had no
+        goal scope ("Words said to you are answered"), so a request said TO
+        the agent that is not about its goal (#359, the live case behind the
+        owner's #363) read as its own to answer; the pass-on sentence named
+        only words for another agent or for this computer.  Both texts now
+        scope the answer to the agent's goal and name words "meant for you"
+        in the pass-on.
+
+        rv_f6ed F-A.  f6ed6c297's pass-on sentence was wider than the
         rule it names: "words meant for ... this computer are passed on"
         also reads on words said to the agent itself, which is this
         computer too, and nothing said those words are answered.  Both
@@ -265,12 +273,17 @@ class TestTheTool:
         are not about its goal, as the rule does."""
         from hartos import reuse_recipe as rr
         for text in (agent_tools.STAY_SILENT_DESCRIPTION, rr._REUSE_OPEN_MIC_LINE):
-            answered = text.index('Words said to you are answered')
+            answered = text.index(
+                'Words said to you about your goal are answered')
             passed = text.index('are passed on')
             assert answered < passed, text
             assert 'words you cannot place' in text, text
             scope = text.index('not about your goal')
             assert answered < scope < passed, text
+            assert ('Words that are not about your goal and were meant for '
+                    'you, for another agent or for this computer are passed '
+                    'on with ask_agent') in text, text
+            assert 'Words said to you are answered' not in text, text
 
     def test_it_takes_no_arguments(self):
         import inspect

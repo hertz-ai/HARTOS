@@ -5,7 +5,7 @@ response is sent rather than saying future responses are computed and not
 allowed to reach the person, unless there is a genuine reason to loop and ask
 question repeatedly within seconds in same groupchat turn".
 
-WHAT RAN BEFORE (review rv_turn_end, 5 of 5 measured turns): the Assistant
+WHAT RAN BEFORE (review rv_turn_end, 4 of 5 measured turns): the Assistant
 holds send_message_to_user itself, so the send's receipt is the Assistant's
 own message, and the selector's last line sent it to the StatusVerifier.
 That one model call (1.8 to 32.9 s on the 4B) answered "completed", which was
@@ -547,3 +547,152 @@ def test_a_read_step_that_asks_again_on_the_reply_is_done_on_the_reply(chat):
         'the step waits again although the person already answered')
     assert chat.rr.user_tasks[s.up].current_action > 1, 'the step did not complete on the reply'
     assert r2.seats[:2] == ['Assistant', VERIFIER], r2.seats
+
+
+# ── a step the verifier split into sub-steps (rv_90ab finding 1) ─────────────
+#
+# A sub-step is closed only on a verdict (_reuse_complete_pending_subtask,
+# from _advance_or_steer).  An ask-only step that ends its reply turn's round
+# at a new question gets none, so the sub-step the reply finished stayed in
+# progress, and the next turn's verdict closed IT and ordered the sub-step
+# whose question the person had just answered.  A step with sub-steps still
+# to run keeps its verdict on the reply turn; one with none ends at its new
+# question as above.
+
+SPLIT_STEP = ('send_message_to_user: ask the person which city they want the '
+              'weather for, then which part of that city they are in, then '
+              'thank them')
+SPLIT_SAVE_STEP = (SPLIT_STEP + ', and save_data_in_memory what they said under '
+                   'the key home_city')
+SUB_STEPS = [
+    {'subtask_id': '1.1', 'description': 'Ask the person which city they want'},
+    {'subtask_id': '1.2', 'description': 'Ask the person which part of that city they are in'},
+    {'subtask_id': '1.3', 'description': 'Thank the person for telling you'}]
+THANKS = 'Thank you, that is all I need.'
+RID_PART = 'rq-turnend-reply-3'
+
+
+def _splits_the_step(body):
+    """The verifier's 'requires_breakdown' with its sub-steps (the shape the
+    loop's [BREAKDOWN] block persists)."""
+    return {'content': json.dumps({'status': 'requires_breakdown', 'action_id': 1,
+                                   'subtasks': SUB_STEPS, 'message': 'split'})}
+
+
+def _does_the_newest_order(rr, opening):
+    """An Assistant that does a "Work on subtask: ..." order as written, and
+    answers a turn's first message with ``opening``."""
+    order = rr._REUSE_SUBTASK_STEER_PREFIX
+
+    def answer(body, n):
+        text = last_text(body)
+        if order in text:
+            what = text.rsplit(order, 1)[1]
+            if 'which city' in what:
+                return _message(_ask(Q_CITY))
+            if 'which part' in what:
+                return _message(_ask(Q_AGAIN))
+            return _message(_plain(THANKS))
+        if 'Action #2:' in text:
+            return {'content': 'Wear light cotton today.'}
+        return opening
+    return answer
+
+
+def _sub_steps(rr, s):
+    return {t.task_id: str(getattr(t.status, 'name', t.status))
+            for t in rr.user_ledgers.get(s.up).tasks.values()
+            if getattr(t, 'parent_task_id', None) == 'action_1'}
+
+
+@pytest.mark.parametrize('step', [SPLIT_STEP, SPLIT_SAVE_STEP],
+                         ids=['names only the send', 'names a save too'])
+def test_a_split_step_never_asks_again_what_the_person_just_answered(chat, step):
+    """Three turns of a step split into 1.1 ask the city, 1.2 ask which part,
+    1.3 thank.  Turn 1 asks the city.  Turn 2 brings the answer and the agent
+    asks which part at once.  Turn 3 brings that answer: the person is
+    thanked, and is not asked which part a second time.
+
+    RED before, for the step that names only the send: turn 2's round ended
+    at the new question with no verdict, 1.1 stayed in progress, and turn 3's
+    verdict closed 1.1 and ordered "Ask the person which part of that city
+    they are in" again.  The step that also names a save is the control: it
+    kept its verdict on turn 2 and was never asked twice."""
+    rr = chat.rr
+    s = chat.build(step)
+    chat.wire.answers['Assistant'] = _does_the_newest_order(
+        rr, {'content': 'I will start with the city.'})
+    chat.wire.answers['Helper'] = in_order({'content': 'Working on it.'})
+    chat.wire.answers[VERIFIER] = in_order(_splits_the_step, chat.h.verdict('completed'))
+    r1 = chat.say(s, 'hello')
+    assert r1.told == [Q_CITY] and person_waits_on(s.up, 1, chat.flow(s)), (
+        f'precondition: turn 1 asked the city and waits: {r1.told}, {r1.seats}')
+    assert _sub_steps(rr, s).get('1.1') == 'IN_PROGRESS', _sub_steps(rr, s)
+
+    chat.wire.answers['Assistant'] = _does_the_newest_order(rr, _message(_ask(Q_AGAIN)))
+    chat.wire.answers[VERIFIER] = in_order(chat.h.verdict('completed'))
+    r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
+    assert r2.told[-1:] == [Q_AGAIN], f'precondition: turn 2 asked which part: {r2.told}'
+    after_two = _sub_steps(rr, s)
+
+    chat.wire.answers['Assistant'] = _does_the_newest_order(
+        rr, {'content': 'T. Nagar, noted.'})
+    r3 = chat.say(s, 'T. Nagar', request_id=RID_PART)
+    orders = [str(m.get('content')) for m in r3.messages if isinstance(m, dict)
+              and str(m.get('content') or '').startswith(rr._REUSE_SUBTASK_STEER_PREFIX)]
+    assert Q_AGAIN not in r3.told, (
+        f'the person answered "which part" and was asked it again: told '
+        f'{r3.told}, orders {orders}, sub-steps after turn 2 {after_two}')
+    assert VERIFIER in r2.seats, (
+        f'a step with sub-steps still to run got no verdict on its reply '
+        f'turn: {r2.seats}')
+    assert after_two.get('1.1') == 'COMPLETED', (
+        f'the sub-step the reply finished was not closed on that turn: {after_two}')
+
+
+def test_a_split_step_that_writes_a_line_before_its_question_is_thanked_on_the_reply(chat):
+    """The same three turns when the agent writes a line to the group before
+    it asks "which part".  That line gets the turn's verdict, which closes
+    the answered sub-step (1.1); the new question then ends the round with
+    no second verdict, so its own sub-step (1.2) stays open for the answer.
+    Turn 3 brings that answer: nobody is asked twice, the person is thanked,
+    and no sub-step is closed without having run.
+
+    RED on the first cut of rv_90ab's fix (hartos-94's ruling, 16 Dec): a
+    split step kept EVERY verdict on its reply turn, so turn 2 took two.
+    The second closed 1.2 while its question was still unanswered, and turn
+    3's verdict closed the thank-you (1.3) unrun: the person was sent
+    nothing.  The verdict is kept only while this turn's reply has had no
+    'completed' verdict yet."""
+    rr = chat.rr
+    s = chat.build(SPLIT_STEP)
+    chat.wire.answers['Assistant'] = _does_the_newest_order(
+        rr, {'content': 'I will start with the city.'})
+    chat.wire.answers['Helper'] = in_order({'content': 'Working on it.'})
+    chat.wire.answers[VERIFIER] = in_order(_splits_the_step, chat.h.verdict('completed'))
+    r1 = chat.say(s, 'hello')
+    assert r1.told == [Q_CITY], f'precondition: {r1.told}'
+
+    chat.wire.answers['Assistant'] = _does_the_newest_order(rr, {'content': 'Chennai, noted.'})
+    chat.wire.answers[VERIFIER] = in_order(chat.h.verdict('completed'))
+    r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
+    assert r2.told[-1:] == [Q_AGAIN], f'precondition: turn 2 asked which part: {r2.told}'
+    after_two = _sub_steps(rr, s)
+
+    chat.wire.answers['Assistant'] = _does_the_newest_order(
+        rr, {'content': 'T. Nagar, noted.'})
+    r3 = chat.say(s, 'T. Nagar', request_id=RID_PART)
+    after_three = _sub_steps(rr, s)
+    record = (f'verdicts on turn 2 = {r2.seats.count(VERIFIER)}, sub-steps after '
+              f'turn 2 = {after_two}, told on turn 3 = {r3.told}, sub-steps '
+              f'after turn 3 = {after_three}')
+    print(f'LINE-FIRST record: {record}')
+    assert Q_AGAIN not in r3.told, (
+        f'the person answered "which part" and was asked it again: {record}')
+    assert after_two.get('1.2') != 'COMPLETED', (
+        f'the sub-step that asked "which part" was closed on the turn that '
+        f'asked it, before the person answered: {record}')
+    assert THANKS in r3.told, (
+        f'the person answered the last question and was not thanked: {record}')
+    assert after_three.get('1.3') == 'COMPLETED', (
+        f'the thank-you sub-step did not finish on the turn that sent it: {record}')

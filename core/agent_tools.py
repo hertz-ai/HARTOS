@@ -304,8 +304,10 @@ def is_silent_turn(reply) -> bool:
 
 def stay_silent() -> str:
     """The tool a turn's own model calls to end the turn with nothing shown
-    or said, on words the open mic heard that were not said to it (owner
-    2026-12-15: the agent decides, from the context it has).  No arguments.
+    or said, on words the open mic heard that were said to no agent and not
+    to this computer (owner 2026-12-15: the agent decides, from the context
+    it has).  Words for another agent are passed on, not silenced.  No
+    arguments.
 
     It sets the second value of the turn's mark (hartos.helper
     .choose_silence), so the round ends at the next speaker choice and the
@@ -342,19 +344,23 @@ def stay_silent() -> str:
 #: What the model reads about stay_silent on its tool menu: what calling it
 #: does, which words it is for, and that it takes nothing.  Silence is kept
 #: apart from the owner's pass-it-on rule in the same prompt (#363,
-#: integrations.agentic_router.PASS_IT_ON_RULE): words meant for another
-#: agent or for this computer are passed on, and the rule is named here by
-#: the tool it uses, not restated (sweep conf_1216 F1).  The tool's name is
+#: integrations.agentic_router.PASS_IT_ON_RULE): words about the agent's
+#: goal, and words it cannot place, are answered; words not about its goal,
+#: whether meant for it, for another agent or for this computer, are passed
+#: on.  The text carries the rule's condition ("not about your goal") and
+#: names its tool (rv_bc40 F1: without the goal scope, an off-goal request
+#: said to the agent read as its own to answer).  The tool's name is
 #: written out because core does not import integrations;
 #: test_the_agent_may_stay_silent_on_speech_not_for_it.py holds it equal to
 #: agentic_router.ASK_AGENT_TOOL.
 STAY_SILENT_DESCRIPTION = (
     "Ends this turn with nothing shown or said to the person. Only for words "
     "the always-on microphone heard that were said to no agent and not to "
-    "this computer. Words said to you are answered as on any other turn, and "
-    "so are words you cannot place. Words that are not about your goal and "
-    "were meant for another agent or for this computer are passed on with "
-    "ask_agent, as your instructions say. Takes no arguments.")
+    "this computer. Words said to you about your goal are answered as on any "
+    "other turn, and so are words you cannot place. Words that are not about "
+    "your goal and were meant for you, for another agent or for this computer "
+    "are passed on with ask_agent, as your instructions say. Takes no "
+    "arguments.")
 
 
 def stay_silent_closure():
@@ -2576,7 +2582,7 @@ def build_core_tool_closures(ctx):
             _kept = _saved_text_refusal(key, keys, d, validated_value)
             if _kept:
                 tool_logger.warning(f"save_data_in_memory refused: {key!r} holds "
-                                    f"text, and the value would replace its kind")
+                                    f"text, and the value would replace it")
                 raise _kept
             for k in keys[:-1]:
                 d = d.setdefault(k, {})
