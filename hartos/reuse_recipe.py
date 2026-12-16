@@ -4526,9 +4526,14 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # 2026-09-03 23:26 on the installed build).
             #
             # One hop is not taken: a tool's result with the step's question
-            # already out to the person.  The same rule as the 'pending'
-            # verdict above (_reuse_window_holds_an_ask), applied before the
-            # verifier is asked instead of after.  The Assistant holds the
+            # already out to the person.  "Asked" is what the send itself
+            # declared (_reuse_runs_alone, the reader the loop's nudge and
+            # its no-driver break read), never this run's verdict: 'pending'
+            # is also a plain "not done yet", and read as a question it
+            # ended the round on a message that asked nothing, so nothing
+            # was held and the loop nudged the agent on (rv_9c04 finding A;
+            # replay of the live turn 16 Dec 2026 01:33 IST: 6 messages and
+            # 10 model calls where 2 and 6 were due).  The Assistant holds the
             # send itself, so the send's receipt reached this line and went
             # to the StatusVerifier: one more model call (1.8 to 32.9 s on
             # the 4B, 5 of 5 measured turns, 16 Dec 2026) whose words reached
@@ -4540,20 +4545,22 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
             # every call of the message that asked has run.
             # A person's own turn only, by the turn's own id: a goal's turn
             # keeps its verdict and its hand-off at the gate.
-            # Not on the turn that carries the person's reply to this step's
-            # earlier question (_reuse_reply_evidence): there the verdict is
-            # what records that reply and decides between "asked again,
-            # wait on the new question" and "done on the reply in hand"
-            # (_reuse_completion_evidence's S2b rule; the gate's reply
-            # branch).  Ended here, the reply stayed unrecorded and the step
-            # was held on its old question; a step naming a read waited
-            # again on an answer it already had (both shown red by
-            # test_a_turn_ends_when_its_question_is_out.py).
+            # On the turn that carries the person's reply to this step's
+            # earlier question (_reuse_reply_evidence), only a step whose
+            # words name no tool but the send ends here
+            # (_reuse_ask_only_step): the turn's exit records the reply and
+            # holds the new question (_reuse_hold_ask_at_turn_exit; rv_9c04
+            # finding C, 31 of 56 questions held live).  A step that names
+            # another tool keeps its verdict on that turn: the gate's reply
+            # branch completes it on the reply in hand, and ended here a
+            # step naming a read waited again on an answer it already had
+            # (pinned by test_a_turn_ends_when_its_question_is_out.py).
             _asked_aid = user_tasks[user_prompt].current_action
             if (_reuse_is_tool_result(messages[-1])
                     and _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
-                    and _reuse_window_holds_an_ask(user_prompt, _asked_aid, groupchat)
-                    and _reuse_reply_evidence(user_prompt, _asked_aid, messages) is None):
+                    and not _reuse_runs_alone(user_prompt, _asked_aid, groupchat)
+                    and (_reuse_reply_evidence(user_prompt, _asked_aid, messages) is None
+                         or _reuse_ask_only_step(user_prompt, _asked_aid, groupchat))):
                 current_app.logger.info(
                     f'reuse: tool result for action {_asked_aid} with its '
                     f'question out -> ending the round; the turn holds it '
@@ -10959,9 +10966,12 @@ def _reuse_note_ask_and_wait(user_prompt, action_id, group_chat, returned_text=N
         # verdict, and without the hold here the next turn's words were not
         # read as the reply and the step asked again (Cafe Flow, 24 Nov
         # 2026; rv_turn_end F1).  Only a send counts for it, never words the
-        # model wrote, as at the gate.
-        if not ask_step and not _reuse_window_holds_an_ask(
-                user_prompt, action_id, group_chat):
+        # model wrote, as at the gate, and only a send that itself declared
+        # a question (_reuse_runs_alone), never this run's verdict: on a
+        # 'pending' verdict a progress line ("One moment, I am looking that
+        # up") was held as the step's question and the person's next
+        # message read as its answer (rv_9c04 finding B).
+        if not ask_step and _reuse_runs_alone(user_prompt, action_id, group_chat):
             return False
         if answered is not None:
             record_user_answer(user_prompt, action_id, answered.get('reply'),
@@ -11029,11 +11039,24 @@ def _reuse_hold_ask_at_turn_exit(user_prompt, group_chat, returned_text=None):
     recorded and the reply turn asked again.  One hook at the loop's returns
     (which pass the text they return to the person) and once after it,
     where every break lands.  It also forgets the turn's captured reply: the
-    person's words do not outlive the turn."""
+    person's words do not outlive the turn.
+
+    A round that ended at a tool's result ended with no verdict (the
+    selector's early end at a question).  When that question came after this
+    turn's reply, the reply is recorded first and the new question held, by
+    the rule a sub-step's question follows
+    (_reuse_hold_substeps_for_the_reply); otherwise the reply stayed
+    unrecorded and the step was held on its old question (rv_9c04 finding
+    C).  Any other exit, or nothing held there, takes the call below as
+    before."""
     try:
+        action_id = _reuse_current_action_id(user_prompt)
+        messages = getattr(group_chat, 'messages', None) or []
+        if (messages and _reuse_is_tool_result(messages[-1])
+                and _reuse_hold_substeps_for_the_reply(user_prompt, action_id, group_chat)):
+            return
         _reuse_note_ask_and_wait(
-            user_prompt, _reuse_current_action_id(user_prompt), group_chat,
-            returned_text=returned_text)
+            user_prompt, action_id, group_chat, returned_text=returned_text)
     finally:
         _reuse_pending_reply.pop(user_prompt, None)
 

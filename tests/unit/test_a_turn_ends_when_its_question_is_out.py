@@ -14,12 +14,17 @@ was held for the person.  Its words reached nobody.  It is NOT an Assistant
 closing line: no such line exists.
 
 NOW: the selector's own "question out, ending the round" rule also applies
-at that hop.  The tail is a tool result, the turn is a person's own, the
-step's window holds a delivered send that asks, and the turn does not carry
-the person's reply to an earlier ask of this step: the round ends with no
-further model call.  The turn's exit then records the ask under the turn's
-own request id and takes the wait, for a step that names another tool too
-(the fabrication gate's hold, folded into _reuse_note_ask_and_wait).
+at that hop.  The tail is a tool result, the turn is a person's own, and the
+step's window holds a delivered send that itself declared a question
+(_reuse_runs_alone; a 'pending' verdict makes no message a question here,
+rv_9c04 findings A and B): the round ends with no further model call.  The
+turn's exit then records the ask under the turn's own request id and takes
+the wait, for a step that names another tool too (the fabrication gate's
+hold, folded into _reuse_note_ask_and_wait).  On the turn that carries the
+person's reply to the step's earlier question this holds for a step whose
+words name no tool but the send (the reply is recorded, then the new
+question held, rv_9c04 finding C); a step naming another tool keeps its
+verdict there.
 
 Scope: the asking send on a person's own REUSE turn.  A plain answer
 (expects_reply false), CREATE, the timer, visual and persona groups and the
@@ -56,7 +61,7 @@ from core import agent_tools  # noqa: E402
 from hartos import helper as hh  # noqa: E402
 from hartos.lifecycle_hooks import (  # noqa: E402
     SEND_DELIVERED_PREFIX, SEND_UNCONFIRMED_REPLY, ledger_open_ask,
-    person_waits_on)
+    person_waits_on, recorded_answers)
 from tests.unit.loading_engine import turn  # noqa: E402
 from tests.unit.test_create_loop_end_to_end import (  # noqa: E402,F401  (fixture)
     PROMPT_ID, USER_ID, create_env)
@@ -83,6 +88,13 @@ DRILL_STEP = ("send_message_to_user: ask the person to say 'ba' and wait for "
               "them to try, then save_data_in_memory what they said under the "
               "key attempt")
 
+#: A step that only saves: nothing in it asks or sends (the live turn of
+#: 16 Dec 01:33 IST that rv_9c04 replayed for its finding A).
+SAVE_STEP = "save_data_in_memory: save the person's home city under the key home_city"
+#: A line that asks nothing (expects_reply false).
+PROGRESS = 'One moment, I am looking that up for you.'
+HOME_SAVE_CALL = (SAVE, {'key': 'home_city', 'value': 'Chennai'})
+
 Q_CITY = 'Which city would you like the weather for?'
 Q_HOME = 'Which city do you live in?'
 Q_BA = "Can you say 'ba' for me?"
@@ -99,6 +111,10 @@ SAVE_CALL = (SAVE, {'key': 'attempt', 'value': 'ba'})
 
 def _ask(text):
     return (SEND, {'text': text, 'expects_reply': True})
+
+
+def _plain(text):
+    return (SEND, {'text': text, 'expects_reply': False})
 
 
 def _message(*calls):
@@ -284,6 +300,87 @@ def test_5_a_plain_send_mid_flow_is_judged_and_the_next_step_runs(chat):
     assert not person_waits_on(s.up, 1, chat.flow(s))
 
 
+# ── 5b. a message that asks nothing, with a 'pending' verdict behind it ──────
+#
+# rv_9c04, findings A and B.  'pending' is also a step's plain "not done
+# yet".  The reader that counts a declared delivery as a question on a
+# 'pending' verdict (_reuse_window_holds_an_ask) ended the round on a message
+# that asked nothing, and held a step on a statement.  Both places now read
+# what the send itself declared (_reuse_runs_alone), as the loop's nudge and
+# its no-driver break do.
+
+@pytest.mark.parametrize('nudged', ['writes a line', 'sends again'])
+def test_5_a_plain_send_then_pending_then_the_steps_save_is_judged(chat, nudged, caplog):
+    """The live order of 16 Dec 01:33 IST: a plain message, 'pending', then
+    the step's own save.  The save's result goes to the verifier, which
+    closes the step: no round ends "with its question out", nothing nudges
+    the agent, and the person gets one message for the step.
+
+    RED before: the save's result ended the round, nothing was held, the
+    loop nudged and the agent ran again (and sent again, when it is a model
+    that sends when nudged)."""
+    rr = chat.rr
+    s = chat.build(SAVE_STEP)
+    n = {'i': 0}
+
+    def later(body):
+        n['i'] += 1
+        if nudged == 'sends again':
+            return _message(_plain(f'Here is the joke once more ({n["i"]}).'))
+        return {'content': f'The city is saved ({n["i"]}).'}
+
+    chat.wire.answers['Assistant'] = in_order(
+        _message(_plain('Why did the cloud stay home? It felt under the weather.')), later)
+    chat.wire.answers['Helper'] = in_order(
+        _message(HOME_SAVE_CALL), {'content': 'The save ran.'})
+    chat.wire.answers[VERIFIER] = in_order(
+        chat.h.verdict('pending'), chat.h.verdict('completed'))
+    with caplog.at_level('INFO'):
+        r = chat.say(s, 'my home city is Chennai, tell me a joke')
+    assert results_of(every_list(s), SAVE), 'precondition: the save ran'
+    step2 = next((i for i, m in enumerate(r.messages) if isinstance(m, dict)
+                  and 'Action #2:' in str(m.get('content') or '')), None)
+    assert step2 is not None, f'the verifier never closed the step: {r.seats}'
+    step1 = r.messages[:step2]
+    ended = [x.getMessage() for x in caplog.records
+             if 'with its question out' in x.getMessage()]
+    assert not ended, f'a round ended on a message that asked nothing: {ended}'
+    nudges = sum(1 for m in step1 if isinstance(m, dict)
+                 and m.get('content') == rr._REUSE_AUTONOMY_NUDGE)
+    assert nudges == 0, f'{nudges} nudge(s) after the save: {r.seats}'
+    assert r.seats[:4] == ['Assistant', VERIFIER, 'Helper', VERIFIER], r.seats
+    assert len(results_of([step1], SEND)) == 1, (
+        f'the person got more than one message for the step: {r.told}')
+
+
+def test_5_a_statement_is_never_the_question_a_tool_step_waits_on(chat):
+    """A progress line, 'pending', the Helper, then the agent's final answer:
+    nobody was asked anything, so the step is not held, no question is open,
+    and the person's next message is not handed over as a reply to it.
+
+    RED before: the turn's exit recorded the progress line as the step's
+    question and blocked the step."""
+    rr = chat.rr
+    s = chat.build(SAVE_STEP)
+    chat.wire.answers['Assistant'] = in_order(
+        _message(_plain(PROGRESS)),
+        {'content': '@user {"message2userfinal": "I will keep Chennai as your home city."}'})
+    chat.wire.answers['Helper'] = in_order({'content': 'Working on it.'})
+    chat.wire.answers[VERIFIER] = in_order(chat.h.verdict('pending'))
+    r = chat.say(s, 'my home city is Chennai')
+    assert r.told[:1] == [PROGRESS], f'precondition: the progress line went out: {r.told}'
+    assert r.seats[:2] == ['Assistant', VERIFIER], r.seats
+    assert not person_waits_on(s.up, 1, chat.flow(s)), (
+        'a step that asked nothing waits for the person')
+    assert not ledger_open_ask(s.up, 1, chat.flow(s)), (
+        f'a statement was recorded as the question: {ledger_open_ask(s.up, 1, chat.flow(s))}')
+
+    chat.wire.answers['Assistant'] = in_order({'content': 'It is ten past four.'})
+    r2 = chat.say(s, 'what time is it?', request_id=RID_REPLY)
+    assert rr._REUSE_REPLY_PREFACE not in last_text(r2.sent[0].body), (
+        "the person's next message was read as a reply to the progress line")
+
+
 # ── 6. a turn nobody can answer ──────────────────────────────────────────────
 
 @pytest.mark.parametrize('request_id', [DAEMON_RID, ''], ids=['goal turn', 'no id'])
@@ -380,33 +477,59 @@ def test_9_a_silent_turn_and_a_typed_refusal_are_unchanged(chat):
     assert isinstance(r2.reply, str) and r2.reply.strip()
 
 
-# ── the turn that carries the person's reply is left as it was ───────────────
+# ── the turn that carries the person's reply ─────────────────────────────────
 #
-# Not in the review's nine.  On the turn that carries the reply to the step's
-# earlier question, the verifier's verdict is what records that reply and
-# decides between "asked again, wait" and "done on the reply in hand"
-# (_reuse_completion_evidence's S2b rule; the gate's reply branch).  Ending
-# that round at a new question would leave the first reply unrecorded and
-# the step held on its old ask, and for a step that names a read it opens
-# the name-ask loop rv_382c traced.  So the early end is for a turn that
-# carries no such reply; these two pin the reply turn as it is today.
+# Not in the review's nine.  A step whose words name no tool but the send,
+# asking again on the turn that carries the reply to its earlier question
+# (rv_9c04 finding C: 31 of 56 questions held live, 15 to 16 Dec): the turn
+# ends at the new question too.  The turn's exit records the reply first and
+# then holds the new question, by the rule a sub-step's question already
+# follows (_reuse_hold_substeps_for_the_reply), so the next reply answers
+# the question the person saw last.
+# A step that names another tool keeps its verdict on that turn: it
+# completes on the reply in hand once its tool has run after it (pinned
+# since 24 Nov), and ending its round at a second question opens the
+# name-ask loop rv_382c traced.
 
-def test_a_reply_turn_that_asks_again_is_still_judged_by_the_verifier(chat):
+def test_a_reply_turn_that_asks_again_ends_at_the_new_question(chat):
+    """RED before: one StatusVerifier call after the second question."""
     s = chat.build(ASK_STEP)
     chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_CITY))
     _ended_at_its_question(chat, s, chat.say(s, 'hello'), Q_CITY)
 
     chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_AGAIN))
     r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
-    assert r2.told[:1] == [Q_AGAIN], r2.told
-    assert chat.rr.user_tasks[s.up].current_action == 1
-    assert person_waits_on(s.up, 1, chat.flow(s))
-    # The outcome first, then the route that gives it.
-    ask = ledger_open_ask(s.up, 1, chat.flow(s)) or {}
-    assert ask.get('request_id') == RID_REPLY, (
-        f'the step is not held on the question the person saw last: {ask}')
-    assert str(ask.get('question') or '').startswith(Q_AGAIN[:30]), ask
+    _ended_at_its_question(chat, s, r2, Q_AGAIN, request_id=RID_REPLY)
+    said = [str(a) for a in (recorded_answers(s.up, 1, chat.flow(s)) or [])]
+    assert said == ['Chennai'], f'the first reply was not recorded: {said}'
+
+    # The next turn's words answer the question the person saw last.
+    chat.wire.answers['Assistant'] = in_order({'content': 'Thank you, that is all I need.'})
+    r3 = chat.say(s, 'T. Nagar', request_id='rq-turnend-reply-3')
+    seed = last_text(r3.sent[0].body)
+    assert chat.rr._REUSE_REPLY_PREFACE in seed and Q_AGAIN in seed, (
+        'the third turn was not read against the second question')
+    assert Q_CITY not in seed, 'the third turn was read against the first question'
+    assert chat.rr.user_tasks[s.up].current_action > 1, (
+        'the step did not complete on the reply to its second question')
+
+
+def test_a_reply_turn_that_only_thanks_is_judged_and_the_step_completes(chat):
+    """The reply turn of the same step, with a message that asks nothing:
+    the earlier question is not a question of THIS turn, so the round does
+    not end on it; the verifier is asked and the step completes on the
+    reply."""
+    s = chat.build(ASK_STEP)
+    chat.wire.answers['Assistant'] = _then_wrong(_ask(Q_CITY))
+    _ended_at_its_question(chat, s, chat.say(s, 'hello'), Q_CITY)
+
+    chat.wire.answers['Assistant'] = in_order(
+        _message(_plain('Thank you, Chennai it is.')), {'content': 'Wear light cotton today.'})
+    r2 = chat.say(s, 'Chennai', request_id=RID_REPLY)
     assert r2.seats[:2] == ['Assistant', VERIFIER], r2.seats
+    assert not person_waits_on(s.up, 1, chat.flow(s)), (
+        'the step still waits although the person answered')
+    assert chat.rr.user_tasks[s.up].current_action > 1, 'the step did not complete on the reply'
 
 
 def test_a_read_step_that_asks_again_on_the_reply_is_done_on_the_reply(chat):
