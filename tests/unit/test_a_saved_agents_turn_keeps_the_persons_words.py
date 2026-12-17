@@ -17,6 +17,10 @@ tuner saw.
     are not saved here: a background goal, another agent's ask, a channel
     message, a probe, an interview's wrapped question.
   * The tuner saves no chat row; what it hands to the learner is unchanged.
+  * Which words are the person's own, and keeping them on the request for
+    the reply exit, belong to the module that keeps every chat row
+    (integrations/social/chat_messages.py), not to the /chat entry file
+    (owner 17 Dec 2026: SRP, one owner per concern).
 
 The real /chat, REUSE ladder: the ``chat`` fixture of
 test_a_silent_open_mic_turn_is_kept_on_the_wire.py (the agent's own turn is the
@@ -124,13 +128,42 @@ def test_what_a_turn_is_remembered_by_is_unchanged(hie, chat, monkeypatch):  # n
 def test_a_reply_that_names_the_words_itself_saves_them_once(hie, chat):  # noqa: F811
     """Plain chat and CREATE hand _chat_reply the words; the request carries
     them too.  One row, in the caller's words."""
-    from core.constants import PERSONS_WORDS
+    from integrations.social.chat_messages import keep_persons_words
     with hie.app.test_request_context('/chat', method='POST',
                                       json={'prompt_id': int(chat.pid)}):
         from flask import request
-        request.environ[PERSONS_WORDS] = ASKED
+        keep_persons_words(request.environ, ASKED, 'msg_once')
         hie._chat_reply(PERSON, 'msg_once', ANSWER, user_prompt=ASKED)
     assert [row['content'] for row in _saved('user')] == [ASKED]
+
+
+# -- the rule, kept with the chat rows --------------------------------------------------
+
+def test_the_chat_rows_module_keeps_a_persons_words_for_one_save():
+    from integrations.social import chat_messages
+    environ = {}
+    chat_messages.keep_persons_words(environ, ASKED, 'msg_1', channel_type='chat')
+    assert chat_messages.take_persons_words(environ) == ASKED
+    assert chat_messages.take_persons_words(environ) == '', 'one request saves them once'
+
+
+@pytest.mark.parametrize('why, request_id, kind', [
+    ('a background goal', 'daemon_goal-7', {}),
+    ('another agent asked', 'msg_1',
+     {'channel_context': {'source_kind': 'agent', 'source_id': '54'}}),
+    ('the channel saved it', 'msg_1',
+     {'channel_context': {'channel': 'whatsapp', 'chat_id': 'c1'}}),
+    ('a probe', 'msg_1', {'probe': True}),
+    ('an intermediate call', 'msg_1', {'intermediate': True}),
+    ('an interview wraps the question', 'msg_1', {'channel_type': 'interview'}),
+])
+def test_the_chat_rows_module_keeps_no_words_that_are_not_a_persons_own(
+        why, request_id, kind):
+    from integrations.social import chat_messages
+    environ = {}
+    chat_messages.keep_persons_words(environ, ASKED, request_id, **kind)
+    assert environ == {}, why
+    assert chat_messages.take_persons_words(environ) == ''
 
 
 def test_messages_kept_for_a_later_turn_are_saved_when_it_reads_them(

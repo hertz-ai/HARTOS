@@ -10222,17 +10222,15 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # the device a turn came from (a client drops its own turns by
             # it) and the agent it was for.
             _req_body = {}
-            # The person's side: the caller's words, else the words /chat
-            # kept on the request for a person's own message (PERSONS_WORDS),
-            # taken off it here so one request saves them once.
+            # The person's side: the caller's words, else those /chat kept on
+            # the request (chat_messages.take_persons_words, taken once).
             _said = _prompt
             try:
                 from flask import has_request_context
                 from flask import request as _flask_req
                 if has_request_context():
                     _req_body = _flask_req.get_json(silent=True) or {}
-                    from core.constants import PERSONS_WORDS
-                    _kept_words = _flask_req.environ.pop(PERSONS_WORDS, '')
+                    _kept_words = _cm.take_persons_words(_flask_req.environ)
                     _said = _said or _kept_words
             except Exception:
                 _req_body = {}
@@ -12248,19 +12246,13 @@ def _chat_view():
     # Measured in the review of 8c9abe070: the gather path re-read the raw
     # body, so a user's 'sk-...' reached gather_info's LLM and the mirror.
     _guarded_prompt = prompt
-    # The words of a message a person wrote in an app, kept on the request so
-    # the one reply exit (_chat_reply) saves them beside the reply even when
-    # its caller passes none: a saved agent's turn saved its reply and not
-    # what the person said (#302b, 16 Dec 2026).  Not a background goal,
-    # another agent's ask, a channel's message (the channel saves it), a
-    # probe or an intermediate call, and not a non-chat thread such as an
-    # interview, whose prompt is its own wrapped question.
-    from core.constants import PERSONS_WORDS
-    from integrations.agent_engine.dispatch import is_genuine_user_request
-    if (_guarded_prompt and is_genuine_user_request(request_id)
-            and not channel_context and not probe and not intermediate
-            and (data.get('channel_type') or 'chat') == 'chat'):
-        request.environ[PERSONS_WORDS] = _guarded_prompt
+    # The person's side of the turn, for _chat_reply to save beside the reply
+    # (#302b); which words count is chat_messages' rule.
+    from integrations.social.chat_messages import keep_persons_words
+    keep_persons_words(request.environ, _guarded_prompt, request_id,
+                       channel_context=channel_context, probe=probe,
+                       intermediate=intermediate,
+                       channel_type=data.get('channel_type'))
 
     # BUDGET GATE: estimate and log LLM cost before execution
     if prompt:

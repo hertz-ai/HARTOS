@@ -47,6 +47,12 @@ Public API
 
     record_question_outcome(user_id, ask_id, outcome) -> bool
         How an agent's question (person_ask) ended, on its saved message.
+
+    keep_persons_words(environ, words, request_id, **kind) -> None
+    take_persons_words(environ) -> str
+        The person's side of a /chat turn: kept on the request when the
+        message is the person's own, taken once by the reply exit that
+        saves both rows.
 """
 
 from __future__ import annotations
@@ -546,3 +552,48 @@ def persist_external_room_event(
         attachments=[attachment],
         channel_type=f'{platform}:{room_id}',
     )
+
+
+# The person's side of a /chat turn (#302b).  /chat's one reply exit
+# (hart_intelligence_entry._chat_reply) saves both rows of a turn, but most
+# of its callers hand it no words: a saved agent's turn saved its reply and
+# not what the person said.  /chat keeps the words on the request, in the
+# request's WSGI environ, so they live and die with that one request; the
+# reply exit takes them once.
+PERSONS_WORDS = 'hartos.persons_words'
+
+
+def is_persons_own_message(request_id, *, channel_context=None, probe=False,
+                           intermediate=False, channel_type=None) -> bool:
+    """True when a /chat message is words a person wrote in an app to the
+    agent, so this module saves them as the person's row of the turn.
+
+    False for words that are not the person's or that their own door saved:
+    a background goal (dispatch.is_genuine_user_request), another agent's ask
+    or a channel's message (``channel_context``; the channel saved it), a
+    probe, an intermediate call, and a thread other than 'chat', such as an
+    interview, whose prompt is its own wrapped question.  O(1).
+    """
+    if channel_context or probe or intermediate:
+        return False
+    if (channel_type or 'chat') != 'chat':
+        return False
+    # Imported here: this module stays import-cheap (see _models).
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    return is_genuine_user_request(request_id)
+
+
+def keep_persons_words(environ, words, request_id, **kind) -> None:
+    """Keep ``words`` on the request (``environ``) for the reply exit when
+    is_persons_own_message(request_id, **kind) holds.  The words are the
+    prompt as /chat's input gates left it (guardrail, secret redactor)."""
+    if words and is_persons_own_message(request_id, **kind):
+        environ[PERSONS_WORDS] = words
+
+
+def take_persons_words(environ) -> str:
+    """The words keep_persons_words kept on this request, taken off it so
+    one request saves them once; '' when none were kept."""
+    if environ is None:
+        return ''
+    return environ.pop(PERSONS_WORDS, '') or ''

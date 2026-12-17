@@ -2026,13 +2026,3 @@ def known_agent_id(agent_id):
     """
     text = '' if agent_id is None else str(agent_id).strip()
     return None if text in ('', '0', 'None') else text
-
-
-# Where /chat keeps a person's words for the turn they start, as the guardrail
-# gate and the secret redactor left them: a key in the request's WSGI environ
-# (the place _ADMITTED_CHAT_TURN uses), read by the one reply exit,
-# hart_intelligence_entry._chat_reply, so the words are saved beside the reply
-# under the same agent and request id even when its caller hands it none (a
-# saved agent's turn).  Set only for a message a person wrote in an app; see
-# _chat_view(), the body of /chat.
-PERSONS_WORDS = 'hartos.persons_words'
