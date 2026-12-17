@@ -2737,12 +2737,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     ``heard``: an open mic's speech labels for this final, snapshotted when
     it closed (_HeardSpeech), and ``end``: where its audio ends in the
     connection, in bytes.  The final keeps the words they place in labelled
-    speech, drops those in audio they settled silent, and has the words
-    they leave undecided (near speech, or not yet settled) judged by
+    speech, does not send those in audio they settled silent, and has the
+    words they leave undecided (near speech, or not yet settled) judged by
     speech_confidence (C13, _speech_or_not); after the send the camera may
-    teach it about those (_taught_by_sight).  Its start is taken here, after
-    the finals before it are done, since a ceiling final may have carried
-    audio in front of it.
+    teach it about those (_taught_by_sight).  The words it does not send
+    are not lost: on a signed-in person's own mic they go, once a final and
+    off its path, to that person's voice window as heard and not sent
+    (_heard_unsent; voiceprint.heard_unsent), on a '?' line.  They are
+    never in the final, its tags, its log line or its record.  Its start is
+    taken here, after the finals before it are done, since a ceiling final
+    may have carried audio in front of it.
     Its voice is heard by the labelled speech in it (_HeardSpeech.speech_of,
     C8): the voiceprint never takes the room around the speech, and the
     phones still hear all of it.  A final with labelled speech that Whisper
@@ -2887,9 +2891,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # judged by cross-modal confidence learned on this device (C13,
     # _speech_or_not, on a thread).  A final with no labels, or no word
     # times, is sent as the model wrote it.
-    undecided, judged_out = [], 0
+    undecided, judged_out, unsent = [], 0, []
     if heard is not None and words and text and start_s is not None:
-        said, undecided, judged_out = await loop.run_in_executor(
+        said, undecided, judged_out, unsent = await loop.run_in_executor(
             None, _speech_or_not, heard, start_s, words)
         if len(said) < len(words):
             text = ''.join(w[2] for w in said).strip()
@@ -3036,6 +3040,12 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # (transcribe_clip) answers it as a failure, so the phone falls back
         # as before.
         await websocket.send(json.dumps({'error': failed}))
+    # The words this final did not send, on a signed-in person's own mic:
+    # kept once in their voice window as heard and not sent (owner 12-17,
+    # 12-07), after the send and never waited for.  A call's are not kept.
+    if unsent and user_id and not call_id:
+        loop.run_in_executor(None, _heard_unsent, user_id,
+                             ''.join(str(w[2]) for w in unsent))
     # C13: the camera, where an agent already has it on, teaches speech or
     # not about the words NeMo left undecided, kept or dropped: after the
     # send, off the final's path, as the stream's one camera question in
@@ -3114,6 +3124,18 @@ def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None)
         return None
 
 
+def _heard_unsent(user_id, words: str) -> None:
+    """voiceprint.heard_unsent for one final, on a thread: the words it
+    decoded and did not send stay in ``user_id``'s voice window as heard and
+    not sent.  A failure is logged by its class alone (an error's text could
+    hold the words), never raised."""
+    try:
+        from integrations.audio import voiceprint
+        voiceprint.heard_unsent(str(user_id), words)
+    except Exception as e:
+        logger.warning('STT stream: the unsent words were not kept (%s)', type(e).__name__)
+
+
 def _bind_by_sight(user_id, voiced: bytes, seen_from: float, seen_to: float):
     """ResonanceIdentifier.bind_by_sight for one final's voice, on a thread
     (C11): ``voiced`` its labelled speech, ``seen_from``..``seen_to`` its
@@ -3140,12 +3162,15 @@ def _speech_or_not(heard, start_s: float, words):
         GENERATED;
       * a word NeMo leaves undecided (near labelled speech but not in it, or
         in audio too few windows answered over) is judged by the
-        discriminator's reading, taken before this final teaches it: dropped
-        only on a reading of generated, kept with none (as before C13).
+        discriminator's reading, taken before this final teaches it: not
+        sent only on a reading of generated, kept with none (as before C13).
+    A word that is not sent is not thrown away: it is returned, and
+    _emit_final keeps it in the person's voice window as heard and not sent
+    (voiceprint.heard_unsent).
     Returns (the words sent, the undecided words, how many of those were
-    dropped)."""
+    not sent, every word not sent, in the order decoded)."""
     from integrations.audio import speech_confidence
-    said, undecided, lessons, dropped = [], [], [], 0
+    said, undecided, lessons, dropped, unsent = [], [], [], 0, []
     for w in words:
         s, e = start_s + w[0], start_s + w[1]
         x = speech_confidence.signals(w)
@@ -3154,14 +3179,16 @@ def _speech_or_not(heard, start_s: float, words):
             lessons.append((x, speech_confidence.REAL))
         elif not heard.keeps(s, e):
             lessons.append((x, speech_confidence.GENERATED))
+            unsent.append(w)
         else:
             undecided.append(w)
             if speech_confidence.judge(x) is False:
                 dropped += 1
+                unsent.append(w)
             else:
                 said.append(w)
     speech_confidence.teach(lessons)
-    return said, undecided, dropped
+    return said, undecided, dropped, unsent
 
 
 def _taught_by_sight(user_id, signals, seen_from: float, seen_to: float):

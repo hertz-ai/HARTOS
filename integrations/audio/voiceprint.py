@@ -536,6 +536,46 @@ def _hear(person: str, audio_path, words: str = '', voiced=None,
     return {'voice': best['letter'], 'score': nearest, 'new': new}
 
 
+class _Unsent(tuple):
+    """A _heard row of words the microphone heard that were not sent as the
+    person's message (heard_unsent).  It has the five fields of any row, so
+    whatever reads a row reads it as one; it is told apart by its type, never
+    by a field (a sixth field means a persona)."""
+    __slots__ = ()
+
+
+def heard_unsent(person: str, words: str) -> None:
+    """Keep ``words`` in ``person``'s voice window as heard and not sent: the
+    words an open mic's final decoded and did not send as the person's
+    message (whisper_tool._speech_or_not; owner 2026-12-17: the room is
+    transcribed word for word; owner 2026-12-07: other speech is kept as
+    context).  One line a final, always '?': nothing here knows who spoke or
+    who was spoken to.
+
+    Its own writer, apart from hear(), which returns before any row when it
+    has no speaker model and no phones.  No audio is read and no voiceprint
+    taken, no voice is added or moved, and the person's clock (_last_seen)
+    stays where it is, so these lines never keep a set of voices alive.
+    Memory only, in the same rows as the voices: a room that talks on can
+    push placed lines out of them (MAX_HEARD).
+
+    hear() ages out only the people it has placed a voice for (_last_seen),
+    and these lines never put anyone there.  So this writer clears, as it
+    writes, the lines of anyone hear() never saw whose newest line the
+    window no longer reads (WINDOW_S): nothing a reader could still be
+    given, and the store does not grow with every name that passes."""
+    words = str(words or '').strip()
+    if not person or not words:
+        return
+    now = time.time()
+    with _lock:
+        for other in [p for p, rows in _heard.items()
+                      if p not in _last_seen and (not rows or now - rows[-1][0] > WINDOW_S)]:
+            del _heard[other]
+        _heard.setdefault(person, deque(maxlen=MAX_HEARD)).append(
+            _Unsent((now, '?', 0.0, words, '')))
+
+
 #: Says what the lines are and no more.  Live 2026-11-28 12:37 the header
 #: read "Voices heard on this person's account ... work out who each voice is
 #: from the conversation": an order inside the person's turn, which the local
@@ -550,6 +590,12 @@ VOICE_WINDOW_PHONES = ("The sounds in [brackets] are what the phonetic model hea
 VOICE_WINDOW_UNPLACED = ("A line marked ? means the app could not tell whose voice or "
                          "sound it was; it may be the person, someone else, or a noise, "
                          "and a noise can carry sounds in [brackets] too.")
+#: A fact about the lines heard_unsent wrote, never an order to the reader.
+#: It names them by having no sounds: a speech agent's reader also gets the
+#: '?' lines hear() wrote for a voice it could not place, which hold words
+#: that WERE sent and always carry their sounds (rv_heardctx_code 1).
+VOICE_WINDOW_UNSENT = ("A ? line with no sounds in [brackets] holds words the microphone "
+                       "heard that were not sent to you as the person's message.")
 
 
 def voice_window(person: str, phones: bool = False) -> str:
@@ -568,19 +614,29 @@ def voice_window(person: str, phones: bool = False) -> str:
     window in which only the second known voice spoke no longer says "this
     is the other voice now".
     Lines keep their order and carry no clock time: nothing reads the time,
-    and it is one more thing to recite."""
+    and it is one more thing to recite.
+
+    Words that were heard and not sent as the person's message
+    (heard_unsent) are always given, to either reader, on '?' lines: the
+    turn does not hold them.  They are counted as no voice, and the other
+    lines beside them are given or held back by the rule above, as if they
+    were not there.  A window with none of them reads as it always did."""
     now = time.time()
     with _lock:
         rows = [r for r in (_heard.get(person) or ()) if now - r[0] <= WINDOW_S]
+    unsent = [r for r in rows if isinstance(r, _Unsent)]
+    rows = [r for r in rows if not isinstance(r, _Unsent)]
     if not phones:
         # A reader without sounds (the open-mic judge) sees only lines with
         # words from a placed voice: a line kept for its sounds alone says
         # nothing to it, and a '?' must not read as another speaker (v3, B4).
         rows = [r for r in rows if r[1] != '?' and str(r[3]).strip()]
-    if not rows:
-        return ''
     if (len({row[1] for row in rows}) < 2
             and not (phones and any(row[4] for row in rows))):
+        rows = []
+    if unsent:
+        rows = sorted(rows + unsent, key=lambda row: row[0])
+    if not rows:
         return ''
     # A voice that matched one of the agent's personas is named by it (C9);
     # its row carries a sixth field.
@@ -590,8 +646,10 @@ def voice_window(person: str, phones: bool = False) -> str:
     header = VOICE_WINDOW_HEADER
     if phones and any(row[4] for row in rows):
         header += '\n' + VOICE_WINDOW_PHONES
-    if phones and any(row[1] == '?' for row in rows):
+    if unsent or (phones and any(row[1] == '?' for row in rows)):
         header += '\n' + VOICE_WINDOW_UNPLACED
+    if unsent:
+        header += '\n' + VOICE_WINDOW_UNSENT
     return header + '\n' + '\n'.join(lines)
 
 
