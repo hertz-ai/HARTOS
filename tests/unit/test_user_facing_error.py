@@ -44,14 +44,16 @@ class UserFacingError(unittest.TestCase):
         assistant rows on the desktop, 2026-08-22..11-24), and the builder's
         read-back (gather_agentdetails._read_back_conversation) skips stored
         failed turns by is_user_facing_error: the old wording must still
-        read as one, and the generic sentence's prefix must not catch an
-        ordinary reply."""
+        read as one.  Only the whole sentence is the prefix: the same words
+        without the full stop, going on into an ordinary reply, are not a
+        failed turn.  (The new sentence alone is pinned beside the other
+        canonical replies in test_worker_failed_turn_is_not_a_result.py.)"""
         from core.agent_tools import is_user_facing_error
         from core.constants import LLM_GENERIC_ERROR_REPLY
         self.assertTrue(is_user_facing_error(
             'I ran into a problem handling that. Please try again.'))
-        self.assertTrue(is_user_facing_error(LLM_GENERIC_ERROR_REPLY))
-        self.assertFalse(is_user_facing_error('I ran into a friend today.'))
+        self.assertFalse(is_user_facing_error(
+            LLM_GENERIC_ERROR_REPLY.rstrip('.') + ' file; here it is.'))
 
     def test_no_chokepoint_returns_raw_error_fstring(self):
         """Drift-guard: the three reply chokepoints must route through

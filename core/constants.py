@@ -846,9 +846,11 @@ LLM_LOAD_WAIT_S: float = 90
 # What a person reads when their turn failed for a reason with no more
 # specific sentence.  It states what happened and asks for nothing: the
 # server keeps the words (owner ruling 2026-12-02; #453 removed the old
-# "Please try again.").  Replies stored in the old wording still read as a
-# failed turn: core.agent_tools.is_user_facing_error matches this sentence
-# as a prefix.
+# "Please try again."), except on a full channel pool
+# (integrations/channels/registry.py, "channel agent pool full"), which
+# still drops the message (channels lane).  Replies stored in the old
+# wording still read as a failed turn: core.agent_tools.is_user_facing_error
+# matches this sentence as a prefix.
 LLM_GENERIC_ERROR_REPLY: str = (
     "I ran into a problem handling that."
 )
