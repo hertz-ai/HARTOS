@@ -61,10 +61,10 @@ MODE_LADDER: Dict[str, Tuple[str, ...]] = {
     'whisper_large': ('gpu', 'cpu'),
 }
 #: A live session (a person watching) needs this real-time factor or better: frames made per
-#: frame shown.  Below it the face lags its voice, which is worse than the voice alone.
+#: frame shown.  A mode that cannot reach it here is not started for a live turn (_live_enough).
 LIVE_RTF = 1.0
-#: The 'gpu' mode's speed gates a live face only once this many runs are kept (typical_rtf: their
-#: median); fewer, and the mode is judged by its fit alone, as an unmeasured 'gpu' always was.
+#: A live mode's speed gates it only once this many runs are kept (_live_enough); fewer, and the
+#: mode is judged by its fit alone, as an unmeasured 'gpu' always was.
 MIN_RUNS_FOR_SPEED = 3
 #: A 'gpu' mode refused only for its typical speed is tried again this often, for this long
 #: (_speed_probe_open): new runs can then replace old slow readings.
@@ -1011,12 +1011,20 @@ class VRAMManager:
         return runs[mid] if len(runs) % 2 else (runs[mid - 1] + runs[mid]) / 2
 
     def _live_enough(self, tool_name: str, mode: str) -> bool:
-        """``mode`` may take a live turn: its typical speed is real time or better (typical_rtf);
-        or it is not measured enough yet, so its first runs measure it; or its hourly retry is open
-        (_speed_probe_open).  The 'gpu' mode's rule, for any mode that is judged the same way (the
-        integrated GPU), so the rule is not copied."""
-        rtf = self.typical_rtf(tool_name, mode)
-        if rtf is None or rtf >= LIVE_RTF:
+        """``mode`` may take a live turn: two of its kept runs reached real time (the second-best
+        run); or it is not measured enough yet (MIN_RUNS_FOR_SPEED), so its first runs measure it;
+        or its hourly retry is open (_speed_probe_open).  The 'gpu' mode's rule, for any mode that
+        is judged the same way (the integrated GPU), so the rule is not copied.
+
+        Not the median (typical_rtf): a run shares the card with whatever else runs then, and
+        sharing only ever makes it slower, so the fast runs are what the card can do.  On the
+        desktop, 17 Dec 2026, the face made 37.4 fps while the chat model was quiet and 17.1 fps
+        while it wrote (it needs 25); three slow runs of five refused it with memory free (#316).
+        Two runs, not one: one reading covers a few seconds of one reply.  A reply made while the
+        card is shared can still lag its voice; that is the cost.  The CPU rule (cpu_keeps_up,
+        owner 30 Nov) still reads the typical run."""
+        runs = sorted((self._mode_row(tool_name, mode) or {}).get('rtf') or [])
+        if len(runs) < MIN_RUNS_FOR_SPEED or runs[-2] >= LIVE_RTF:
             return True
         return self._speed_probe_open(tool_name, mode)
 
