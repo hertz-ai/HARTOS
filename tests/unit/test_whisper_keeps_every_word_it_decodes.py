@@ -146,3 +146,24 @@ def test_a_caption_is_never_decoded_twice():
                           'ta': [_segment(' the words', 0.3, -0.61, 1.2)]},
                          closed=False, languages=['ta', 'en'], scores={'en': 0.2, 'ta': 0.1})
     assert calls == ['en']
+
+
+def test_a_final_whose_first_decode_only_looped_takes_the_next_languages_words():
+    # rv_87c6 F1.  Replay of 2026-12-17: the Tamil decode looped (nothing
+    # kept) and the English one wrote unlooped text Whisper's checks did not
+    # pass (no_speech 0.44, logprob -1.42, ratio 1.25).  The final went out
+    # empty; the words the next language decoded are the final.
+    out, calls = _decode({'ta': [_segment(' la la la la', 0.46, -0.11, 10.63)],
+                          'en': [_segment(' words said', 0.44, -1.42, 1.25)]},
+                         languages=['ta', 'en'], scores={'ta': 0.3, 'en': 0.2})
+    assert calls == ['ta', 'en']
+    assert out['text'] == 'words said'
+    assert out['language'] == 'en'
+
+
+def test_a_final_whose_both_decodes_looped_is_empty():
+    out, calls = _decode({'ta': [_segment(' la la la la', 0.46, -0.11, 10.63)],
+                          'en': [_segment(' na na na na', 0.3, -0.2, 6.0)]},
+                         languages=['ta', 'en'], scores={'ta': 0.3, 'en': 0.2})
+    assert calls == ['ta', 'en']
+    assert out['text'] == ''

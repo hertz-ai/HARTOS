@@ -657,7 +657,8 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-# Whisper's own "is this speech?" line, back as it was until 2026-11-30
+# Whisper's own "is this speech?" line: history, and what is left of it.
+# It came back on 2026-12-04 as it was until 2026-11-30
 # (owner 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc";
 # OUR filters stay out: loudness floor, quiet-audio trim, the Silero
 # pre-check, the token cap).  Its built-in speech detector (vad_filter) stays
@@ -756,9 +757,9 @@ def _signal(value) -> str:
 
 
 def _log_dropped_segment(seg, info) -> None:
-    """One line for a segment with text that Whisper's line dropped: the
-    signals it was dropped on and how many characters it had, never its
-    words (C1).  So a segment the line drops names the check that dropped
+    """One line for a segment with text that was dropped (since 2026-12-17
+    only a looped one): its signals and how many characters it had, never
+    its words (C1).  So a dropped segment names the check that dropped
     it (owner 2026-12-05: two lines before "I'm Satish" went missing, and
     nothing said why).  A window faster-whisper skips by itself, before any
     segment exists, leaves no line here."""
@@ -950,7 +951,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 # (a call) the pause is timed from a caption's text, and a
                 # window that keeps looping would never hear its pause.
                 ratio = getattr(seg, 'compression_ratio', None) if closed else None
-                # A segment with text that Whisper's own line keeps is a word
+                # A segment with text that is kept (_segment_is_speech) is a word
                 # said: the pause is timed from the last one, as the text
                 # keeps it.
                 said = bool((seg.text or '').strip())
@@ -1000,19 +1001,28 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
         # is the final when something in it passed (live 2026-12-14, build
         # #49: Tamil guessed tl 0.53 was decoded in English at a log
         # probability of -1.06; replayed in Tamil it gave clean words at
-        # -0.61).  A final whose first decode has a segment that passed is
+        # -0.61), or when the first decode kept no words at all and this one
+        # kept some.  A final whose first decode has a segment that passed is
         # never replaced: those words are the person's (rv_95e7 F1).  A
         # caption is never decoded twice, nor is a window whose first decode
         # was called no speech, so room sound costs what it did.  One more
         # decode at most.
         if next_code and failed and not passed and closed in STREAM_FINAL_KINDS:
             first_code = options.get('language')
-            again = _one_decode(model, audio, dict(options, language=next_code))
+            (again_text, again_info, again_word_end, again_rows,
+             _again_failed, again_passed) = _one_decode(
+                 model, audio, dict(options, language=next_code))
+            # The next language's decode is the final when something in it
+            # passed, or when the first decode kept no words (it only
+            # looped) and this one kept some (rv_87c6 F1: such a final went
+            # out empty).
+            take_next = again_passed or (not text and bool(again_text))
             logger.info("Decoded again in '%s': Whisper's checks failed the decode in '%s' "
                         "on a segment it scored as speech; kept '%s'",
-                        next_code, first_code, next_code if again[5] else first_code)
-            if again[5]:
-                text, info, word_end, rows = again[:4]
+                        next_code, first_code, next_code if take_next else first_code)
+            if take_next:
+                text, info, word_end, rows = (again_text, again_info,
+                                              again_word_end, again_rows)
         kept_words[:] = rows
         return text, info, word_end
 
@@ -1416,7 +1426,7 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if language:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        # The segments Whisper's own line keeps (_segment_is_speech), joined
+        # The segments that are kept (_segment_is_speech), joined
         # as the faster-whisper path joins them; with no segments, its raw
         # text.
         segs = result.get("segments") or []
