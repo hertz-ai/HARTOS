@@ -71,9 +71,9 @@ MIN_RUNS_FOR_SPEED = 3
 SPEED_PROBE_EVERY_S = 3600.0
 SPEED_PROBE_WINDOW_S = 600.0
 #: The speed kept per (model, mode) is the MINIMUM of the last RTF_SAMPLES runs on this machine:
-#: one slow run (a busy CPU) is enough to keep a live face off an OFFLOAD mode.  The 'gpu' mode is
-#: gated by typical_rtf instead (the median, after MIN_RUNS_FOR_SPEED runs): the minimum let one
-#: slow run turn the live face off for good, since no later run could replace it.
+#: one slow run (a busy CPU) is enough to keep a live face off an OFFLOAD mode.  The 'gpu' and
+#: 'igpu' modes are gated by the second-best kept run instead (_live_enough, after
+#: MIN_RUNS_FOR_SPEED runs): the minimum let one slow run turn the live face off for good.
 RTF_SAMPLES = 5
 #: Over a mode's measured CUDA peak (torch's allocated peak): activations beyond the steady peak --
 #: the same 0.3 GB get_effective_budget allows over a measured model size.  It does NOT cover the
@@ -871,7 +871,7 @@ class VRAMManager:
         """A run of ``tool_name`` in ``mode`` on this machine: its peak (the MAX seen is kept; CUDA
         memory for a CUDA mode, system RAM for 'igpu' and 'cpu': mode_footprint_gb) and its
         real-time factor (the last RTF_SAMPLES are kept; for a live face the minimum decides an
-        offload mode, the median (typical_rtf) the 'gpu' mode).
+        offload mode, the second-best run (_live_enough) the 'gpu' and 'igpu' modes).
         Out-of-range values are ignored, as record_actual_usage ignores them.
 
         ``absent``: a start in ``mode`` found no device of its kind here (an 'igpu' start whose
@@ -998,7 +998,8 @@ class VRAMManager:
         """The speed ``tool_name`` usually runs at in ``mode`` here: the median of the kept runs,
         once at least MIN_RUNS_FOR_SPEED are kept; None before that (unmeasured).
 
-        For the live 'gpu' gate (_suggest_measured_mode).  The minimum let one slow run decide:
+        For the CPU rule (cpu_keeps_up); the live 'gpu' gate asks _live_enough.  The minimum let
+        one slow run decide:
         a face made while the chat model wrote the next message, or the first run of a cold model
         (the warm session after setup), measured under real time, the gpu mode was then skipped,
         nothing else qualified, the face was never set up again, and no new run could replace the
