@@ -13,6 +13,7 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     AUTOGEN_HISTORY_LIMIT,
     HELP_EXPERT_REPLY_PREFIX,
     HELP_PAUSED_REPLY_PREFIX,
+    LLM_GENERIC_ERROR_REPLY,
     SCHEDULER_JOB_DEFAULTS,
     USER_INPUT_GATE_AWAITING_REPLY,
     USER_INPUT_GATE_HUMAN_REQUIRED,
@@ -6824,7 +6825,7 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
 
                 if len(group_chat.messages) == 0:
                     current_app.logger.warning("No messages in group chat after processing")
-                    return "I encountered an issue processing your request. Please try again."
+                    return LLM_GENERIC_ERROR_REPLY  # the failed-turn sentence (#455)
 
                 last_message = group_chat.messages[-1]
                 if _is_terminate(last_message['content']) and len(group_chat.messages) > 1:
@@ -6892,8 +6893,13 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
         messages[user_prompt] = group_chat.messages
 
         if len(group_chat.messages) == 0:
+            # A turn with nothing to answer from failed: the one failed-turn
+            # sentence, which asks the person for nothing (owner 2026-12-02)
+            # and which every reader of a failed turn knows
+            # (core.agent_tools.is_user_facing_error).  Its own sentence here
+            # ended "Please try again." and was read as an answer (#455).
             current_app.logger.warning("No messages in group chat after processing")
-            return "I encountered an issue processing your request. Please try again."
+            return LLM_GENERIC_ERROR_REPLY
 
         last_message = group_chat.messages[-1]
         if _is_terminate(last_message['content']) and len(group_chat.messages) > 1:

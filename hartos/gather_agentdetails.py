@@ -641,10 +641,13 @@ def get_agent_response(assistant: autogen.AssistantAgent, user_proxy: autogen.Us
         if _last.get('role') == 'assistant' and _last.get('content') == enhanced_message:
             # The last entry is this send's own message (autogen keeps what
             # an agent sent as 'assistant'): the writer gave no answer.  The
-            # person reads what happened and what to do, in their words (the
-            # message is kept, so sending it again is answered).
-            raise ValueError('no answer came back to your message. Please '
-                             'send the same message again.')
+            # person reads what happened, in their words, and is asked for
+            # nothing: the message is kept, once and unanswered, so the
+            # writer reads it with their next one (owner 2026-11-26 on
+            # "Please send the same message again": "it shd be automatically
+            # associated and understood in n context"; owner 2026-12-02:
+            # never ask a person to say it again).
+            raise ValueError('no answer came back to your message.')
         if _finishes and _finishes[-1] == 'length':
             # The model stopped at max_tokens: the reply is cut off.  Read as
             # a reply, retrieve_json's repair made it valid JSON, and a plan

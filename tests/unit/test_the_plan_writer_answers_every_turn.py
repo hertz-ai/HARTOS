@@ -181,10 +181,14 @@ def test_a_long_creation_is_answered_on_every_turn(writer):
 def test_a_message_the_writer_does_not_answer_is_not_read_as_its_answer(writer):
     """When the writer gives no reply, the turn says so; the person's words
     are never handed on as the plan (FAILS BEFORE THE FIX: they were).  It
-    says it in the person's words: what happened and what to do, send the
-    same message again, which the kept message makes true.  FAILS ON
-    7112a12f7: "the plan writer gave no answer to that message" named a part
-    the person never sees and asked nothing of them (review of 8871f98a4)."""
+    says it in the person's words, what happened, and names no part the
+    person never sees (FAILS ON 7112a12f7: "the plan writer gave no answer
+    to that message", review of 8871f98a4).  It asks for nothing: the
+    message is kept, once and unanswered, so the writer reads it with the
+    person's next one (owner 2026-11-26 on "Please send the same message
+    again": "it shd be automatically associated and understood in n
+    context"; owner 2026-12-02: never ask a person to say it again).  FAILS
+    ON 77d73d739, which asked them to send it again."""
     from core.agent_tools import is_user_facing_error
     assistant, user_proxy = writer
     assistant.update_max_consecutive_auto_reply(0, user_proxy)  # it will not answer
@@ -192,7 +196,7 @@ def test_a_message_the_writer_does_not_answer_is_not_read_as_its_answer(writer):
     assert reply != LAST_ANSWER
     assert is_user_facing_error(reply), reply
     assert 'no answer' in reply, reply
-    assert 'send the same message again' in reply, reply
+    assert 'again' not in reply.lower(), reply
     assert 'plan writer' not in reply, reply
     assert WriterModel.asked == []
     # The message stays once, unanswered, as a failed send leaves it.
