@@ -8033,10 +8033,12 @@ class CustomConvoOutputParser(AgentOutputParser):
     def _action(self, action, action_input, text):
         """The format says action_input is a string.  A one-input tool refuses an
         object it cannot read as one value ("Too many arguments", live 15 Dec on
-        Request_Resource), so such an object goes to it as JSON text."""
+        Request_Resource), so such an object goes to it as JSON text, with
+        Tamil or Hindi kept as written: tools such as google_search use the
+        text as it is."""
         if (action in self.one_input_tools and isinstance(action_input, dict)
                 and len(action_input) != 1):
-            action_input = json.dumps(action_input)
+            action_input = json.dumps(action_input, ensure_ascii=False)
         return AgentAction(action, action_input, text)
 
     def parse(self, text: str) -> Union[AgentAction, AgentFinish]:

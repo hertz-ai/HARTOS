@@ -86,6 +86,18 @@ def test_an_object_for_a_one_input_tool_reaches_it_as_json_text(turn):
     assert json.loads(received['Request_Resource']) == ASK
 
 
+def test_tamil_and_hindi_in_the_object_reach_the_tool_as_written(turn):
+    # One-input tools such as google_search and Shell_Command use the text as
+    # it is, so a \u escape would search or run something the person never
+    # wrote (rv_6337 N1).
+    parser, tools, received = turn
+    words = {'query': 'சென்னை வானிலை', 'lang': 'हिन्दी'}
+    _run(parser, tools, _models_text('Request_Resource', words))
+    assert 'சென்னை வானிலை' in received['Request_Resource']
+    assert 'हिन्दी' in received['Request_Resource']
+    assert json.loads(received['Request_Resource']) == words
+
+
 def test_text_for_a_one_input_tool_reaches_it_unchanged(turn):
     parser, tools, received = turn
     as_text = json.dumps(ASK)
