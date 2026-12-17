@@ -36,7 +36,7 @@ Public API
         inserted row or None on failure.
 
     pull_since(user_id, since_id=0, *, limit=None, channel_type=None,
-               agent_id=None) -> list[dict]
+               agent_id=None, prompt_id=None) -> list[dict]
         Cursor pull.
 
     publish_new(row_dict) -> None
@@ -262,6 +262,7 @@ def pull_since(
     limit: int | None = None,
     channel_type: str | None = None,
     agent_id: str | None = None,
+    prompt_id: str | None = None,
 ) -> list[dict]:
     """Return ConversationEntry rows with ``id > since_id`` for this user.
 
@@ -272,6 +273,11 @@ def pull_since(
 
     Words the open mic overheard (heard()) are another device's chat
     only when ``channel_type`` asks for HEARD_CHANNEL; otherwise skipped.
+
+    ``prompt_id`` keeps one agent's turns: /chat's reply exit saves both
+    rows of a turn under the agent's prompt_id, and leaves agent_id empty
+    (hart_intelligence_entry._chat_reply).  The plan writer reads its
+    conversation back by it (hartos.gather_agentdetails, F1).
     """
     try:
         from core.constants import (
@@ -316,6 +322,8 @@ def pull_since(
             q = q.filter(not_heard(ConversationEntry))
         if agent_id:
             q = q.filter(ConversationEntry.agent_id == agent_id)
+        if prompt_id:
+            q = q.filter(ConversationEntry.prompt_id == str(prompt_id))
         q = q.order_by(ConversationEntry.id.asc()).limit(row_cap)
 
         out: list[dict] = []

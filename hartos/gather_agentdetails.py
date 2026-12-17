@@ -462,6 +462,63 @@ def _history_lengths(agent) -> dict:
             for peer, history in (getattr(agent, 'chat_messages', None) or {}).items()}
 
 
+def _read_back_conversation(assistant, user_proxy, user_id, prompt_id) -> int:
+    """Read a person's conversation with this agent's builder back from the
+    chat rows into a writer just built, so the build goes on where they left
+    it (F1).  Live 10 Dec 2026 (installed Nunba #40): after an overnight
+    restart the writer's first turn asked for the agent's name again (turn
+    1/12); its conversation lived only in memory (user_agents).
+
+    /chat's one reply exit saves both rows of every builder turn under the
+    agent's prompt_id (hart_intelligence_entry._chat_reply ->
+    integrations.social.chat_messages), on whichever device the person used,
+    so they are read by user and prompt_id (owner 17 Dec 2026: "Chat rows").
+    The person's words go into both histories as theirs, and each reply they
+    read as the writer's own, in its JSON shape for a question (its rules
+    ask for JSON replies only), with the names autogen gives each side.  A
+    reply that was a failed turn (core.agent_tools.is_user_facing_error) is
+    left out, as get_agent_response takes a failed send back; the person's
+    words of that turn stay.  At most the reader's caps (pull_since: 500
+    rows, 2 MB); a build is at most MAX_GATHER_TURNS (12) turns.
+
+    Returns how many rows were read back.  A read that fails leaves the
+    writer empty, as before: pull_since logs a database failure at DEBUG and
+    answers no rows, and a reader that cannot be imported is a WARNING here."""
+    import json
+    import logging
+    try:
+        from integrations.social.chat_messages import pull_since
+        rows = pull_since(user_id, prompt_id=prompt_id)
+    except ImportError as e:
+        logging.getLogger(__name__).warning(
+            'plan writer %s_%s: its conversation was not read back (%s); it '
+            'starts empty', user_id, prompt_id, e)
+        return 0
+    from core.agent_tools import is_user_facing_error
+    to_writer = assistant.chat_messages[user_proxy]
+    to_proxy = user_proxy.chat_messages[assistant]
+    kept = 0
+    for row in rows:
+        text, role = row.get('content'), row.get('role')
+        if not text:
+            continue
+        if role == 'user':
+            to_writer.append({'content': text, 'role': 'user', 'name': user_proxy.name})
+            to_proxy.append({'content': text, 'role': 'assistant', 'name': user_proxy.name})
+        elif role == 'assistant' and not is_user_facing_error(text):
+            reply = json.dumps({'status': 'pending', 'question': text})
+            to_writer.append({'content': reply, 'role': 'assistant', 'name': assistant.name})
+            to_proxy.append({'content': reply, 'role': 'user', 'name': assistant.name})
+        else:
+            continue
+        kept += 1
+    if kept:
+        logging.getLogger(__name__).info(
+            'plan writer %s_%s: %d turns of its conversation read back from the '
+            'chat rows (F1)', user_id, prompt_id, kept)
+    return kept
+
+
 def _take_back_history(agent, lengths, keep=None) -> None:
     """Cut each of ``agent``'s histories back to ``lengths``
     (_history_lengths).  A history begun after them is emptied.  ``keep``,
@@ -711,6 +768,11 @@ def gather_info(user_id, user_message, prompt_id, autonomous=False, goal_tags=()
                     initial_description=user_message if autonomous else None,
                     goal_tags=goal_tags,
                 )
+                # A person's build goes on after a restart (F1); an
+                # autonomous writer replans from its task, as before.
+                if not autonomous:
+                    _read_back_conversation(*user_agents[user_prompt],
+                                            user_id, prompt_id)
 
             # The writer is picked up the one way a turn picks up a cached group
             # (helper.group_turn): it runs on THIS turn's model (#172; create_recipe
