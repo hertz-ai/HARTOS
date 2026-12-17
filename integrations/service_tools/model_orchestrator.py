@@ -369,11 +369,9 @@ class ModelOrchestrator:
         tool = self._runtime_tool_name(entry)
         if tool and entry.supports_gpu and entry.vram_gb > 0:
             from integrations.service_tools.runtime_manager import TOOL_CONFIGS
-            from integrations.service_tools.vram_manager import MODE_LADDER, vram_manager
-            key = self._vram_key(entry)
-            if ((TOOL_CONFIGS.get(tool) or {}).get('offload_need') == 'live'
-                    and key in MODE_LADDER):
-                room_helps = vram_manager.live_turn_can_use_gpu_room(key)
+            from integrations.service_tools.vram_manager import vram_manager
+            if (TOOL_CONFIGS.get(tool) or {}).get('offload_need') == 'live':
+                room_helps = vram_manager.live_turn_can_use_gpu_room(self._vram_key(entry))
                 if not room_helps:
                     logger.info(f"No room made for {model_id}: none of its GPU modes keeps real "
                                 f"time here yet (its live start would be refused)")
