@@ -666,21 +666,14 @@ def _decode_on_faster_whisper(model_size: str, decode):
 # words (whole "I want the red ball." on both voices, "apple", "dog", "Hello")
 # and the line alone kept all 44 the decode got without it.  Do not turn the
 # detector back on without a held-out bench that loses no words.
-#   - a segment is kept only when its no_speech_prob is at most 0.6 and its
-#     avg_logprob at least -1.0, Whisper's own default thresholds.  This line
-#     is STRICTER than the library's own skip, which drops a segment only
-#     when both fail (faster-whisper 1.2.1 transcribe.py:1215-1226).  It
-#     stays by the owner's 12-04 ruling: do not fold it into the library's
-#     rule.
-#   - faster-whisper gives every segment of one 30 s decode window the same
-#     two scores, so the line keeps or drops a whole utterance (an interim,
-#     most finals), not single words.
-# Without the line room sound became turns on 12-04 (Japanese "thank you for
-# watching", Korean, Chinese, number strings; room noise decodes at
-# no_speech 0.81-0.88).  Real speech from a TV scores as speech and still
-# passes.  Known costs, told to the owner: an utterance Whisper scores over
-# 0.6 no-speech is dropped whole (build #20's real "Mama", 0.75); and noise is
-# still decoded, only its text is dropped, so it still costs decode time.
+# Whisper's own two scores for a segment, at its default thresholds.  Until
+# 2026-12-17 a segment was kept only when both passed (owner 12-04 "Line
+# only", after room sound became turns: "thank you for watching", number
+# strings, at no_speech 0.81-0.88).  That line dropped real words wholesale
+# (build #53, see _segment_is_speech) and the owner retired it.  The scores
+# now only say whether a decode got the words (_segment_passed_whispers_checks),
+# which decides the one more decode in the person's next language, and they
+# still travel with each kept word (KEPT_WORDS) for whatever judges after.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 # Whisper's own repetition score for a segment (how far its text compresses):
@@ -710,9 +703,29 @@ LANGUAGE_CONFIDENT_MIN = 0.65
 
 
 def _segment_is_speech(no_speech_prob, avg_logprob, compression_ratio=None) -> bool:
-    """Whisper's own line for one segment: the one test both transcribe paths
-    keep text by and the pause is timed by, so a segment it drops can never
-    count as the last word said.  A missing signal counts as speech."""
+    """Whether a segment's text is kept: the one test both transcribe paths
+    keep text by and the pause is timed by.  Every segment with text is kept
+    unless it looped (owner 2026-12-17: "transcribing the room word for word
+    for what any one says"; "ypur rules are only ever hrting").  The no-speech
+    and log-probability scores no longer drop text: on build #53 that line
+    left 20 words of 61 finals, and a replay of the 69 recorded finals kept
+    132 words in 22 finals without it against 31 in 10 with it, while no
+    English segment failed both scores.  Deliberately retired with it, on
+    every path with no speech labels (push to talk, an upload, a phone clip,
+    the openai-whisper path) and for captions too: the 12-04 "room sound
+    scored no speech is dropped" behaviour, and "language unknown" for such
+    text.  Room sound Whisper writes text for is now in the transcript and
+    can time a pause; where speech labels act they still decide after."""
+    return not _segment_looped(compression_ratio)
+
+
+def _segment_passed_whispers_checks(no_speech_prob, avg_logprob,
+                                    compression_ratio=None) -> bool:
+    """Whisper's own verdict on one segment (its default thresholds): scored
+    as speech, decoded with enough confidence, not looped.  It drops nothing;
+    it says only whether this decode got the words, which is what the one
+    more decode in the person's next language is decided by.  A missing
+    signal counts as passed."""
     nsp = no_speech_prob if no_speech_prob is not None else 0.0
     alp = avg_logprob if avg_logprob is not None else 0.0
     return (nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
@@ -731,7 +744,8 @@ def _speech_decoded_badly(no_speech_prob, avg_logprob, compression_ratio=None) -
     Room sound it scored as no speech is not this."""
     nsp = no_speech_prob if no_speech_prob is not None else 0.0
     return (nsp <= NO_SPEECH_PROB_MAX
-            and not _segment_is_speech(no_speech_prob, avg_logprob, compression_ratio))
+            and not _segment_passed_whispers_checks(
+                no_speech_prob, avg_logprob, compression_ratio))
 
 
 def _signal(value) -> str:
@@ -904,7 +918,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # 2026-11-30, as he meant it on 12-04: no Silero pre-check refusing a
     # window, no 8-token cap, no 0.3 no-speech line, no loudness floor), and
     # not Whisper's own detector either (owner 12-04 "Line only").  Whisper's
-    # own segment line decides afterwards (_segment_is_speech).
+    # own repetition line alone decides afterwards (_segment_is_speech).
     source = audio_path
 
     # The words of the segments the model returned, with their times: a
@@ -920,10 +934,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     def _one_decode(model, audio, options):
         """One decode of the window: (text, info, end of its last kept word,
         its kept word rows, whether Whisper scored a segment as speech that
-        its own checks then failed)."""
+        its own checks then failed, whether any segment passed them)."""
         segments, info = model.transcribe(audio, **options)
         last_word_end = [None]
-        rows, failed = [], [False]
+        rows, failed, passed = [], [False], [False]
 
         def _counted():
             for seg in segments:
@@ -943,8 +957,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 kept = said and _segment_is_speech(*seg_signals, ratio)
                 if said and not kept:
                     _log_dropped_segment(seg, info)
-                    if _speech_decoded_badly(*seg_signals, ratio):
-                        failed[0] = True
+                if said and _speech_decoded_badly(*seg_signals, ratio):
+                    failed[0] = True
+                if said and _segment_passed_whispers_checks(*seg_signals, ratio):
+                    passed[0] = True
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -967,7 +983,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
         # Consumed HERE: the encode runs while the segments iterate.
         text = _segments_text(_counted())
-        return text, info, (last_word_end[0] if text else None), rows, failed[0]
+        return (text, info, (last_word_end[0] if text else None), rows,
+                failed[0], passed[0])
 
     def _decode(model):
         audio, options, next_code = source, kwargs, None
@@ -976,25 +993,25 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             if code is not None:
                 options = dict(kwargs, language=code)
                 options.pop('multilingual', None)
-        text, info, word_end, rows, failed = _one_decode(model, audio, options)
-        # A final Whisper was unsure of, whose decode kept nothing and failed
-        # Whisper's own checks on a segment it scored as speech, is decoded
-        # once more in the person's next language, and that decode is the
-        # final when it kept words (live 2026-12-14, build #49: Tamil guessed
-        # tl 0.53 was decoded in English, scored as speech at a log
-        # probability of -1.06 and dropped; replayed in Tamil it kept clean
-        # words at -0.61).  A final whose first decode kept any words is
+        text, info, word_end, rows, failed, passed = _one_decode(model, audio, options)
+        # A final Whisper was unsure of, in whose decode nothing passed
+        # Whisper's own checks and a segment it scored as speech failed them,
+        # is decoded once more in the person's next language, and that decode
+        # is the final when something in it passed (live 2026-12-14, build
+        # #49: Tamil guessed tl 0.53 was decoded in English at a log
+        # probability of -1.06; replayed in Tamil it gave clean words at
+        # -0.61).  A final whose first decode has a segment that passed is
         # never replaced: those words are the person's (rv_95e7 F1).  A
         # caption is never decoded twice, nor is a window whose first decode
         # was called no speech, so room sound costs what it did.  One more
         # decode at most.
-        if next_code and failed and not text and closed in STREAM_FINAL_KINDS:
+        if next_code and failed and not passed and closed in STREAM_FINAL_KINDS:
             first_code = options.get('language')
             again = _one_decode(model, audio, dict(options, language=next_code))
             logger.info("Decoded again in '%s': Whisper's checks failed the decode in '%s' "
                         "on a segment it scored as speech; kept '%s'",
-                        next_code, first_code, next_code if again[0] else first_code)
-            if again[0]:
+                        next_code, first_code, next_code if again[5] else first_code)
+            if again[5]:
                 text, info, word_end, rows = again[:4]
         kept_words[:] = rows
         return text, info, word_end
