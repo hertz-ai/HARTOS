@@ -253,9 +253,10 @@ def build_asgi_app(wsgi_app: Any) -> Any:
             broadcast (desktop, 16 Dec 2026: 86 streams listed, 13 sockets).  Here that queue
             is read while the app answers, and the next piece of the stream raises in the
             app's thread: run_app's finally closes the generator, whose own cleanup runs, as
-            it does under waitress.  hypercorn queues http.disconnect only for a closed
-            socket, so a slow or silent client is not cut.  A reply in one piece is answered
-            as before: nothing of it is left running.
+            it does under waitress.  hypercorn queues http.disconnect when it reads the end
+            of the client's side, so a slow or silent client is not cut; one that ends its
+            side on purpose and still reads (a half-close) gets no further piece.  A reply in
+            one piece is answered as before: nothing of it is left running.
             """
             gone = threading.Event()
             watcher = None
