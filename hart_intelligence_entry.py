@@ -8024,8 +8024,20 @@ def top5_results(query):
 class CustomConvoOutputParser(AgentOutputParser):
     """Output parser for the conversational agent."""
 
+    # Names of the turn's one-input tools (LangChain Tool), set by get_ans.
+    one_input_tools: frozenset = frozenset()
+
     def get_format_instructions(self) -> str:
         return FORMAT_INSTRUCTIONS
+
+    def _action(self, action, action_input, text):
+        """The format says action_input is a string.  A one-input tool refuses an
+        object it cannot read as one value ("Too many arguments", live 15 Dec on
+        Request_Resource), so such an object goes to it as JSON text."""
+        if (action in self.one_input_tools and isinstance(action_input, dict)
+                and len(action_input) != 1):
+            action_input = json.dumps(action_input)
+        return AgentAction(action, action_input, text)
 
     def parse(self, text: str) -> Union[AgentAction, AgentFinish]:
         try:
@@ -8034,7 +8046,7 @@ class CustomConvoOutputParser(AgentOutputParser):
             if action == "Final Answer" or action == "Final_Answer":
                 return AgentFinish({"output": action_input}, text)
             else:
-                return AgentAction(action, action_input, text)
+                return self._action(action, action_input, text)
         except Exception as e:
             # str = ""
             app.logger.info(text)
@@ -8075,7 +8087,7 @@ class CustomConvoOutputParser(AgentOutputParser):
                         app.logger.info(
                             "Caught inner Exception: {innerException}")
                         return AgentFinish({"output": text}, text)
-                    return AgentAction(action, action_input, text)
+                    return self._action(action, action_input, text)
                     # raise OutputParserException(f"Could not parse LLM output: {text}") from e
             except Exception as e:
                 app.logger.info(f"Encounter an except {e} for ai msg")
@@ -8627,7 +8639,8 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         # memory=memory
     )
 
-    custom_parser = CustomConvoOutputParser()
+    custom_parser = CustomConvoOutputParser(
+        one_input_tools=frozenset(t.name for t in tools if isinstance(t, Tool)))
 
     agent = ConversationalChatAgent(
         llm_chain=llm_chain,
