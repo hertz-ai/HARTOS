@@ -219,7 +219,9 @@ def is_user_facing_error(reply) -> bool:
 
     Recognises exactly the strings this codebase emits for a failure, by
     reference to where they are defined, so rewording one cannot silently stop
-    this check from matching it.
+    this check from matching it.  LLM_GENERIC_ERROR_REPLY is matched as a
+    prefix: replies stored before #453 end "... Please try again." and the
+    builder's read-back (hartos.gather_agentdetails) must still skip them.
     """
     if not isinstance(reply, str):
         return False
@@ -234,7 +236,8 @@ def is_user_facing_error(reply) -> bool:
     # build into work, and nothing shorter is matched.
     if text.startswith(BUILD_INCOMPLETE_REPLY.strip()):
         return True
-    return text in (LLM_LOADING_REPLY.strip(), LLM_GENERIC_ERROR_REPLY.strip())
+    return (text == LLM_LOADING_REPLY.strip()
+            or text.startswith(LLM_GENERIC_ERROR_REPLY.strip()))
 
 
 def is_help_pause(reply) -> bool:
