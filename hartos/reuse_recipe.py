@@ -10073,6 +10073,14 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                     _referenced,
                     _reply.get('calls_before'),
                     steers_spent=_reuse_steers_spent(user_prompt, current_action_id))
+                if _fab:
+                    # The forced re-steer (#444, _reuse_tool_to_force) reads
+                    # the never-called record this writes.  Without it a
+                    # reply turn's owed tool was asked for in words only
+                    # (live 18 Dec 2026, speech agent, a first visit: a
+                    # refused lookup step took 288 s to close; the next step,
+                    # on the branch below, was forced and took 13 s).
+                    _reuse_fabricated_tools(user_prompt, current_action_id, _gc, _agents)
             else:
                 _fab = _reuse_fabricated_tools(user_prompt, current_action_id, _gc, _agents)
                 if (_fab and ((_ask_step and _turn_is_a_persons)

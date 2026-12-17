@@ -885,3 +885,96 @@ def test_t10_a_verdict_beside_the_forced_send_neither_ends_the_round_nor_reaches
     assert h.rr.user_tasks[s.up].current_action == 2, 'step 1 did not advance'
     assert len(steer_texts(s.group.messages)) == 1, 'step 1 was re-steered again'
     assert len(h.person) == 1, f'{len(h.person)} messages reached the person'
+
+
+# --- T11: the turn that carries the person's reply ---------------------------------------------------
+
+LOOKUP = 'get_data_by_key'
+STEP_LOOKUP = 'get_data_by_key: child_name'
+FORCED_LOOKUP = {'type': 'function', 'function': {'name': LOOKUP}}
+LOOKUP_CALL = (LOOKUP, {'key': 'child_name'})
+QUESTION = "What is your child's name?"
+RID_REPLY = 'rq-f444-weather-2'            # the person's next turn, their reply
+
+
+def _asked_then_replied(h, reply='amma', step_text=STEP_LOOKUP):
+    """The live shape (18 Dec 2026, speech agent 95568353503 step 1, a first
+    visit): the step only looks a key up, the agent asked the person instead
+    in the turn before, and this turn's words are their reply."""
+    s = h.build(step_text=step_text)
+    h.wire.answers['Assistant'] = in_order(
+        {'content': None, 'calls': [_send_call(QUESTION, expects_reply=True)]},
+        {'content': '@Helper please carry on with this step.'})
+    h.dispatch(s)
+    rr, env = h.rr, h.env
+    with env.app.app_context(), turn(s.rid):
+        rr._reuse_hold_ask_at_turn_exit(s.up, s.group)
+    ask = rr.ledger_open_ask(s.up, 1, 0)
+    assert ask and ask.get('question') == QUESTION, (
+        f'precondition: the question is not the step\'s open ask: {ask!r}')
+    s.rid = RID_REPLY
+    rr.request_id_list[s.up] = s.rid
+    with env.app.app_context(), turn(s.rid):
+        # The person's turn takes the step off hold and starts it, as chat_agent does.
+        assert rr._reuse_held_step_gate(s.up, s.rid) is None, 'precondition: the turn was held'
+        assert rr._start_reuse_action(s.up, 1, 'test: after the held-step gate'), (
+            'precondition: the resumed step did not start')
+        seed = rr._reuse_seed_message(s.up, reply)
+        s.ci.initiate_chat(recipient=s.manager, message=seed,
+                           clear_history=False, silent=True)
+    assert rr._reuse_reply_evidence(s.up, 1, s.group.messages), (
+        'precondition: this turn does not carry the reply to the open ask')
+    return s
+
+
+def test_t11_a_reply_turns_never_called_lookup_is_forced(h):
+    """T11.  On the turn that carries the person's reply the gate refuses a
+    'completed' whose named lookup never ran, as on any other turn, and the
+    steered Helper call names that lookup: it runs once and the step ends.
+
+    RED on the parent: the reply branch of the gate keeps no never-called
+    record, so the Helper is asked in words only (live: 34 more model calls before step 1 closed)."""
+    def helper(body, n):
+        if forced(body) == LOOKUP:
+            return {'content': None, 'calls': [LOOKUP_CALL]}
+        return {'content': HELPER_VERDICT}
+    h.wire.answers['Helper'] = helper
+    s = _asked_then_replied(h)
+    assert results_of([s.group.messages], LOOKUP) == [], 'precondition: the lookup never ran'
+    r = h.steer(s)
+    assert r.error is None, repr(r.error)
+    assert steer_texts(r.messages), 'precondition: the gate did not re-steer step 1'
+    steered = h.wire.of('Helper', r.sent)
+    assert steered, 'the re-steer never reached the Helper'
+    assert steered[0].body.get('tool_choice') == FORCED_LOOKUP, (
+        'on the reply turn the steered Helper call is not made to call the lookup it '
+        f"owes: tool_choice={steered[0].body.get('tool_choice')!r}")
+    assert len(results_of([r.messages], LOOKUP)) == 1, 'the lookup did not run once'
+    r2 = h.steer(s)
+    assert r2.error is None, repr(r2.error)
+    assert h.rr.user_tasks[s.up].current_action == 2, 'step 1 did not advance'
+
+
+def test_t11_a_lookup_that_ran_on_the_reply_turn_is_not_forced_again(h):
+    """T11, unchanged: the lookup ran after the reply, so nothing is owed and
+    the step advances with no re-steer."""
+    h.wire.answers['Helper'] = in_order({'content': None, 'calls': [LOOKUP_CALL]},
+                                        {'content': HELPER_VERDICT})
+    s = _asked_then_replied(h)
+    assert len(results_of([s.group.messages], LOOKUP)) == 1, 'precondition: the lookup ran once'
+    r = h.steer(s)
+    assert r.error is None, repr(r.error)
+    assert steer_texts(r.messages) == [], 'a step whose lookup ran was re-steered'
+    assert all('tool_choice' not in b.body for b in r.sent), 'a call was forced with nothing owed'
+    assert h.rr.user_tasks[s.up].current_action == 2, 'step 1 did not advance'
+
+
+def test_t11_an_answered_ask_step_is_not_forced(h):
+    """T11, unchanged: a step that names only the send owes no other tool
+    once the person replied, so nothing is forced.  (When such a step ends is
+    test_a_step_that_asks_again_after_the_reply_waits.py's.)"""
+    s = _asked_then_replied(h, step_text="send_message_to_user: ask the parent the child's name")
+    r = h.steer(s)
+    assert r.error is None, repr(r.error)
+    assert steer_texts(r.messages) == [], 'an answered ask step was re-steered'
+    assert all('tool_choice' not in b.body for b in r.sent), 'a call was forced with nothing owed'
