@@ -12283,6 +12283,32 @@ def _attach_named_tools_for_action(user_prompt):
         assistant = agents[0]
         helper = agents[4]
 
+        # Every function the completion check will demand of the current
+        # action: what its WORDS name (lifecycle_hooks.action_named_tools),
+        # which the banked steps and the title below need not.  Read once,
+        # for the attach and for the fit's protect set.  Protecting alone
+        # was enough while a seat always carried the leg's own set; since
+        # 17 Dec 2026 a step that names its tools drops that set from the
+        # cached seats, and the fit only removes, so "Use get_chat_history
+        # to read the last five messages" over a banked send step was held
+        # to a tool neither seat offered (rv_windowfit_code; 21 of 1,666
+        # saved actions on the owner's desktop).  CREATE's step attach has
+        # handed a step these names since agent 358
+        # (create_recipe._attach_named_for_create_step).
+        _demanded = []
+        try:
+            _task = user_tasks.get(user_prompt)
+            _cur = getattr(_task, 'current_action', None) if _task else None
+            if _cur:
+                _demanded = action_named_tools(
+                    [assistant, helper],
+                    action_own_text(_task.get_action(int(_cur) - 1)))[1]
+        except Exception as _perr:
+            _ctx_safe_log('warning', (
+                f"named attach: could not read the tools the action's words "
+                f"name ({_perr}); only its banked steps and title are read "
+                f"for session: {user_prompt}"))
+
         def _fit(named=()):
             # The live-n_ctx reconciliation, run WHETHER OR NOT the named
             # attach below ran.  It used to sit at the tail, behind the two
@@ -12293,7 +12319,17 @@ def _attach_named_tools_for_action(user_prompt):
             # and getting HTTP 400.  The fit only removes a tool from the
             # schema, and only when the schema does not fit.
             from core.agent_tools import fit_schema_to_ctx
-            _protect = set(named or ()) | {SEND_TOOL}
+            # What every step reaches without asking for it, whatever it
+            # names: the send tool, the ask tool (a step that needs the
+            # person) and the read-back of what the wire cut out of the
+            # request (its note tells the model to call it).  A step that
+            # names its tools no longer carries the leg's own set
+            # (fit_schema_to_ctx, 17 Dec 2026), so these names are the ONE
+            # list of what such a step keeps beside its own; the rest of
+            # this function adds to it.  Inline import, as below.
+            from core.agent_tool_menu import (
+                ASK_PERSON_TOOL as _ask_tool, GET_DATA_BY_KEY_TOOL as _read_tool)
+            _protect = set(named or ()) | {SEND_TOOL, _ask_tool, _read_tool}
             _named_fns = set()
             # What the attach handed those names to, and every function the
             # completion check will demand of the current action: deferring
@@ -12308,12 +12344,7 @@ def _attach_named_tools_for_action(user_prompt):
                 _named_fns = set(
                     named_function_names(named or (), _svc_registry))
                 _protect |= _named_fns
-                _task = user_tasks.get(user_prompt)
-                _cur = getattr(_task, 'current_action', None) if _task else None
-                if _cur:
-                    _protect |= set(action_named_tools(
-                        [assistant, helper],
-                        action_own_text(_task.get_action(int(_cur) - 1)))[1])
+                _protect |= set(_demanded)
             except Exception as _perr:
                 _ctx_safe_log('warning', (
                     f"schema fit: could not resolve the action's own tools to "
@@ -12360,9 +12391,10 @@ def _attach_named_tools_for_action(user_prompt):
             if (_turn_facts.get_open_mic() and _silent_tool in (
                     getattr(assistant, '_function_map', None) or {})):
                 _protect.add(_silent_tool)
-            # A step whose recipe names its tools carries those, the send
-            # tool and the leg's own set; the rest is deferred whatever the
-            # room (fit_schema_to_ctx: the News Channel turn of 28 Nov).
+            # A step whose recipe names its tools carries those and what is
+            # protected above; the rest, the leg's own set with it, is
+            # deferred whatever the room (fit_schema_to_ctx: the News
+            # Channel turn of 28 Nov, the 8,192 window of 17 Dec).
             # "Names a tool" means a tool these seats hold, on a schema or
             # in a function map: a recipe's tool_name field also carries
             # words that are no tool ('None', 'Summarize'; 274 of 1,588
@@ -12394,6 +12426,9 @@ def _attach_named_tools_for_action(user_prompt):
 
         from integrations.service_tools import service_tool_registry
         _named = _reuse_action_tool_names(user_prompt, _aid)
+        # ...and what its words name, so the one attach below hands the step
+        # every tool the check will hold it to, on both seats.
+        _named = _named + [n for n in _demanded if n not in _named]
         _nn = 0
         if _named:
             from core.agent_tools import attach_for_names

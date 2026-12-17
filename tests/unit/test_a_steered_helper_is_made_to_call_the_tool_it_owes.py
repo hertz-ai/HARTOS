@@ -532,10 +532,16 @@ def test_t2_two_owed_tools_an_or_choice_leave_the_body_unchanged(h):
         [x.body.get('tool_choice') for x in steered])
 
 
-def test_t2_a_helper_whose_schema_lacks_the_tool_is_not_forced(h):
-    """T2b.  The step's words name the send; the Helper's schema does not
-    hold it (the Assistant does, so the gate still owes it).  GREEN on the
-    parent."""
+def test_t2_a_helper_that_lost_the_tool_its_step_names_is_handed_it_back(h):
+    """T2b.  The step's words name the send; the Helper's schema has lost it
+    (the Assistant holds it, so the gate still owes it).
+
+    Until 17 Dec 2026 this state stood: the door attached only what a step's
+    tool_name fields named, so the Helper was re-steered to a tool it did not
+    offer, and this test pinned that such a call is not forced.  The door now
+    hands a step the tools its completion check will hold it to
+    (reuse_recipe._attach_named_tools_for_action), so the steered Helper call
+    offers the send again and is never forced to a tool it does not offer."""
     s = h.build(STEP_SEND_IN_WORDS)
     s.helper.update_tool_signature(SEND, is_remove=True)
     h.dispatch(s)
@@ -546,7 +552,34 @@ def test_t2_a_helper_whose_schema_lacks_the_tool_is_not_forced(h):
     assert steered, 'the re-steer never reached the Helper'
     offered = {((t or {}).get('function') or {}).get('name')
                for t in steered[0].body.get('tools') or []}
-    assert SEND not in offered, f'precondition: the Helper still offers {SEND}'
+    assert SEND in offered, (
+        f'the Helper is re-steered to {SEND} and does not offer it: {sorted(offered)}')
+    forced = [x.body.get('tool_choice') for x in steered if 'tool_choice' in x.body]
+    assert all(f == FORCED_SEND for f in forced), forced
+
+
+ONLY_THE_ASSISTANT_RUNS_IT = 'only_the_assistant_runs_it'
+
+
+def test_t2_a_helper_whose_schema_lacks_the_tool_is_not_forced(h):
+    """T2b, the invariant.  The step's words name a tool the Assistant can run
+    and the door has nothing to attach (no registry entry, not in the leg's
+    own set), so the Helper's schema does not hold it.  The gate still owes
+    it; the steered Helper call is not forced to a tool it does not offer
+    (reuse_recipe._reuse_tool_to_force).  Shape from the re-review of the
+    17 Dec door change (reviews/hevolve-66e6/rv_windowfit_code.md, nit 1)."""
+    tool = ONLY_THE_ASSISTANT_RUNS_IT
+    s = h.build("Tell the person today's weather in Chennai with " + tool)
+    s.assistant.register_function({tool: lambda **kw: 'done'})
+    h.dispatch(s)
+    r = h.steer(s)
+    assert r.error is None, repr(r.error)
+    assert tool in _first_steer(r), 'precondition: the gate owes the tool'
+    steered = h.wire.of('Helper', r.sent)
+    assert steered, 'the re-steer never reached the Helper'
+    offered = {((t or {}).get('function') or {}).get('name')
+               for t in steered[0].body.get('tools') or []}
+    assert tool not in offered, f'precondition: the Helper offers {tool}'
     assert all('tool_choice' not in x.body for x in steered), (
         [x.body.get('tool_choice') for x in steered])
 
