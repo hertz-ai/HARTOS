@@ -18,9 +18,14 @@ research account's username and password stay on the consent card
 (daily_job.ask_for_account), never in the chat.
 
 Real here: the reel tools as her Reel Studio agent gets them, the trending
-read, the daily job's readiness, the credential card's path, the executor's
-one catch and CREATE's verdict reader.  Faked: the data dir, the node tier,
-the network, the consent table and its push (the fixtures named below).
+read, the daily job's readiness, the credential card's path, the patched
+autogen executor with its one catch, and CREATE's verdict reader.  Faked:
+the data dir, the node tier, the network, the consent table and its push,
+and the CREATE step's registries (the fixtures named below).  The executor
+and the CREATE step are the shared harnesses, not copies (review rv_369code
+F1, F2): ``executor``/``_executed`` of test_a_tool_failure_is_raised_and_
+caught_once, ``completion`` of test_a_step_its_tool_lets_finish_completes_
+in_create with test_completion_needs_real_work's ``_call``/``_result``.
 
 Design and review: D:/HART/lanes/reviews/hartos-c9/design_369/ (rev 2,
 rv_d369 GO-WITH-CHANGES).
@@ -35,6 +40,11 @@ import pytest
 
 from core.tool_refusal import (RETRY_FINISH_WITHOUT, TELL_THE_PERSON, ToolRefused,
                                refusal_lets_step_finish)
+from tests.unit.test_a_step_its_tool_lets_finish_completes_in_create import (  # noqa: F401
+    completion)
+from tests.unit.test_a_tool_failure_is_raised_and_caught_once import (  # noqa: F401
+    _executed, executor)
+from tests.unit.test_completion_needs_real_work import _call, _result
 from tests.unit.test_reel_tools import (PID, REAL_TRENDING, UID, _ok, _tools,  # noqa: F401
                                         env)
 from tests.unit.test_trends_daily_job import _asks, cards, job  # noqa: F401  (fixtures)
@@ -72,17 +82,6 @@ def _refused(call, **kw):
     return refused.value, json.loads(str(refused.value))
 
 
-def _executor_reply(run, name, **kw):
-    """What the group chat's executor answers for one call: the tool's own
-    reply, or for a refusal the one catch's text (hartos.helper.
-    executor_refusal), as autogen's executor answers it."""
-    from hartos.helper import executor_refusal
-    try:
-        return run[name](**kw)
-    except ToolRefused as exc:
-        return executor_refusal(name, run, raised=exc)
-
-
 # ── no Instagram accounts chosen: the default install ────────────────────
 
 def test_with_no_accounts_chosen_it_refuses_and_names_how_to_ask_for_them(fresh):
@@ -105,14 +104,15 @@ def test_with_no_accounts_chosen_it_refuses_and_names_how_to_ask_for_them(fresh)
     assert refusal_lets_step_finish(str(exc), TOOL)
 
 
-def test_the_executor_answers_the_refusal_as_the_steps_finish_without_receipt(fresh):
-    """The one catch (hartos.helper.executor_refusal) hands the model the
-    refusal word for word, a failed call that the completion gates still
-    take as the step's receipt."""
+def test_the_executor_answers_the_refusal_as_the_steps_finish_without_receipt(
+        fresh, executor):
+    """The patched autogen executor's one catch (hartos.helper.
+    executor_refusal) hands the model the refusal word for word, a failed
+    call that the completion gates still take as the step's receipt."""
     from core.constants import tool_reply_failed, tool_reply_is_step_work
     t = _tools(fresh)
     exc, _reply = _refused(t.run[TOOL])
-    answered = _executor_reply(t.run, TOOL)
+    answered = _executed(executor, {TOOL: t.run[TOOL]}, TOOL)
     assert answered == str(exc)
     assert tool_reply_failed(answered)
     assert refusal_lets_step_finish(answered, TOOL)
@@ -201,82 +201,41 @@ def test_her_answer_saved_with_reel_watchlist_moves_the_ask_to_the_consent_card(
 
 
 # ── the owner's symptom, on CREATE's verdict path ────────────────────────
+# The step's log is the shared CREATE harness's (``completion``: the real
+# lifecycle hook and state machine, the registries faked); the reply in it
+# is the real tool's, through the real executor.
 
 _ASKING_SEND = json.dumps({'text': 'Which Instagram accounts should your trending songs '
                                    'come from?', 'expects_reply': True})
 _SENT = 'Message sent successfully to user with request_id: r1'
 
 
-@pytest.fixture
-def song_step(fresh, monkeypatch):
-    """Agent 342's step 2 as CREATE runs it on a default install (the shape
-    of test_reel_tools.create_action): the session's group log and ledger
-    registered, the step in progress, its Assistant serving the real reel
-    tools.  ``log(ask)`` puts the dispatch, the Assistant's call and the
-    executor's answer in the log, and with ``ask`` the agent's asking send
-    after it."""
-    lh = pytest.importorskip('hartos.lifecycle_hooks')
-    up = 'reelsongstepsession'      # no '_': the ledger registry makes nothing on disk
-    t = _tools(fresh)
-    serving = SimpleNamespace(name='Assistant', llm_config={'tools': []},
-                              _function_map=dict(t.run, send_message_to_user=lambda **k: _SENT))
-    group = SimpleNamespace(messages=[], agents=[serving])
-    ledger = SimpleNamespace(
-        tasks={'action_2': SimpleNamespace(description=STEP_342, context={})},
-        save=lambda: True)
-    monkeypatch.setattr(lh, 'get_registered_groupchat', lambda _up: group)
-    monkeypatch.setattr(lh, 'get_registered_ledger', lambda _up: ledger)
-    lh.action_states.pop(up, None)
-    lh.retry_tracker.reset_count(up, 2)
-    lh.set_action_state(up, 2, lh.ActionState.IN_PROGRESS, 'test')
-
-    def log(ask=False):
-        reply = _executor_reply(t.run, TOOL)
-        msgs = [{'role': 'user', 'name': 'ChatInstructor',
-                 'content': 'Execute Action 2: %s ,Latest User message: Make a 20 second '
-                            'reel.' % STEP_342},
-                {'role': 'assistant', 'name': 'Assistant', 'content': None,
-                 'tool_calls': [{'id': 'c1', 'type': 'function',
-                                 'function': {'name': TOOL, 'arguments': '{}'}}]},
-                {'role': 'tool', 'name': 'Assistant', 'content': reply,
-                 'tool_responses': [{'tool_call_id': 'c1', 'role': 'tool', 'content': reply}]}]
-        if ask:
-            msgs += [{'role': 'assistant', 'name': 'Assistant', 'content': None,
-                      'tool_calls': [{'id': 'c2', 'type': 'function',
-                                      'function': {'name': 'send_message_to_user',
-                                                   'arguments': _ASKING_SEND}}]},
-                     {'role': 'tool', 'name': 'Assistant', 'content': _SENT,
-                      'tool_responses': [{'tool_call_id': 'c2', 'role': 'tool',
-                                          'content': _SENT}]}]
-        group.messages[:] = msgs
-        return reply
-    yield SimpleNamespace(lh=lh, up=up, log=log)
-    lh.action_states.pop(up, None)
-    lh.retry_tracker.reset_count(up, 2)
-
-
-def test_the_song_step_finishes_without_a_song_instead_of_tell_me_more(song_step):
+def test_the_song_step_finishes_without_a_song_instead_of_tell_me_more(
+        fresh, executor, completion):
     """The StatusVerifier's 'error' (said three times on 15 Dec, then the
     generic line) settles to 'completed' on the tool's own refusal."""
-    lh = song_step.lh
-    reply = song_step.log()
-    settled = lh.verdict_the_tool_settles(
-        song_step.up, 2, {'status': 'error', 'action_id': 2, 'message': 'no song found'})
+    reply = _executed(executor, {TOOL: _tools(fresh).run[TOOL]}, TOOL)
+    case = completion(STEP_342, reply, TOOL)
+    settled = case.lh.verdict_the_tool_settles(
+        case.h.UP, 1, {'status': 'error', 'action_id': 1, 'message': 'no song found'})
     assert settled['status'] == 'completed', (settled, reply[:200])
     assert settled['evidence']['message_index'] == 2
     assert settled['evidence']['kind'] == 'tool_receipt'
 
 
-def test_when_her_agent_asks_her_for_the_accounts_the_step_waits_for_her_answer(song_step):
+def test_when_her_agent_asks_her_for_the_accounts_the_step_waits_for_her_answer(
+        fresh, executor, completion):
     """The ask framework's settled hold (lifecycle_hooks._verdict_the_question
     _holds, owner 12-04): an asking send after the refusal keeps the step
     open for her answer, whatever the verifier says."""
-    lh = song_step.lh
-    song_step.log(ask=True)
-    assert lh.step_open_question(song_step.up, 2) is not None
-    stays = lh.verdict_the_tool_settles(song_step.up, 2, {'status': 'error', 'action_id': 2})
+    reply = _executed(executor, {TOOL: _tools(fresh).run[TOOL]}, TOOL)
+    case = completion(STEP_342, reply, TOOL)
+    case.h.gc.messages += [_call('c2', 'send_message_to_user', _ASKING_SEND),
+                           _result('c2', _SENT)]
+    assert case.lh.step_open_question(case.h.UP, 1) is not None
+    stays = case.lh.verdict_the_tool_settles(case.h.UP, 1, {'status': 'error', 'action_id': 1})
     assert stays['status'] == 'error'
-    held = lh.verdict_the_tool_settles(
-        song_step.up, 2, {'status': 'completed', 'action_id': 2,
-                          'evidence': {'message_index': 2, 'kind': 'tool_receipt'}})
+    held = case.lh.verdict_the_tool_settles(
+        case.h.UP, 1, {'status': 'completed', 'action_id': 1,
+                       'evidence': {'message_index': 2, 'kind': 'tool_receipt'}})
     assert held['status'] == 'pending'
