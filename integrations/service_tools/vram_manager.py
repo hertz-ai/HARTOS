@@ -1034,8 +1034,9 @@ class VRAMManager:
     def _mode_keeps_live(self, tool_name: str, mode: str, stamp: bool = True) -> bool:
         """The speed half of a live ask of ``mode``: 'gpu' and 'igpu' by _live_enough, 'cpu' by
         the CPU rule (cpu_keeps_up), any other mode (a CUDA offload) by the minimum of its kept
-        runs at real time or better, never guessed.  ``stamp`` False: an hourly retry that is due
-        answers True without being opened, for a caller that only asks (live_turn_can_use_gpu_room)."""
+        runs at real time or better, never guessed.  ``stamp`` False ('gpu' and 'igpu' only; the
+        CPU rule always stamps): an hourly retry that is due answers True without being opened,
+        for a caller that only asks (live_turn_can_use_gpu_room, which never asks 'cpu')."""
         if mode in ('gpu', 'igpu'):
             return self._live_enough(tool_name, mode, stamp=stamp)
         if mode == 'cpu':

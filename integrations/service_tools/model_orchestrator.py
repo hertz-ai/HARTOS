@@ -443,8 +443,9 @@ class ModelOrchestrator:
             if fit == 'impossible':
                 why = ('Insufficient compute' if room_helps else
                        'No GPU mode of it keeps real time here yet')
-                logger.error(f"Cannot load {model_id}: {why.lower()} "
-                             f"(need {entry.vram_gb}GB VRAM or {entry.ram_gb}GB RAM)")
+                logger.error(f"Cannot load {model_id}: {why.lower()}"
+                             + (f" (need {entry.vram_gb}GB VRAM or {entry.ram_gb}GB RAM)"
+                                if room_helps else ""))
                 if undo_owed:
                     self._undo_swap(entry, 'it still does not fit')
                 self._catalog.mark_error(model_id, why)

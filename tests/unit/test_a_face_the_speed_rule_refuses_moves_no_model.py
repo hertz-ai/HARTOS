@@ -135,6 +135,7 @@ def test_a_roomy_card_and_a_slow_face_step_nothing_down(setup):
     _retry_used(setup)
     setup.orch.load(FACE)
     assert setup.life.steps == []
+    assert setup.loader.modes == ['gpu']            # a face that fits the card still loads
 
 
 def test_a_face_that_kept_real_time_twice_still_gets_its_room(setup):
