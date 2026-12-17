@@ -967,7 +967,7 @@ class VRAMManager:
             return True
         return self._speed_probe_open(tool_name, 'cpu')
 
-    def _speed_probe_open(self, tool_name: str, mode: str = 'gpu') -> bool:
+    def _speed_probe_open(self, tool_name: str, mode: str = 'gpu', stamp: bool = True) -> bool:
         """The 'gpu' mode fits but its typical speed is under real time: try it once per
         SPEED_PROBE_EVERY_S anyway, for SPEED_PROBE_WINDOW_S (long enough for the setup's own
         second look), so new runs can replace old readings.  Without a way back, a machine whose
@@ -988,6 +988,8 @@ class VRAMManager:
         if opened is not None and now - opened < SPEED_PROBE_WINDOW_S:
             return True
         if opened is None or now - opened >= SPEED_PROBE_EVERY_S:
+            if not stamp:
+                return True
             probe[key] = now
             logger.info(f"{tool_name}: its {mode} mode measured under real time here; trying it "
                         f"once more to measure it again")
@@ -1011,7 +1013,7 @@ class VRAMManager:
         mid = len(runs) // 2
         return runs[mid] if len(runs) % 2 else (runs[mid - 1] + runs[mid]) / 2
 
-    def _live_enough(self, tool_name: str, mode: str) -> bool:
+    def _live_enough(self, tool_name: str, mode: str, stamp: bool = True) -> bool:
         """``mode`` may take a live turn: two of its kept runs reached real time (the second-best
         run); or it is not measured enough yet (MIN_RUNS_FOR_SPEED), so its first runs measure it;
         or its hourly retry is open (_speed_probe_open).  The 'gpu' mode's rule, for any mode that
@@ -1027,7 +1029,32 @@ class VRAMManager:
         runs = sorted((self._mode_row(tool_name, mode) or {}).get('rtf') or [])
         if len(runs) < MIN_RUNS_FOR_SPEED or runs[-2] >= LIVE_RTF:
             return True
-        return self._speed_probe_open(tool_name, mode)
+        return self._speed_probe_open(tool_name, mode, stamp=stamp)
+
+    def _mode_keeps_live(self, tool_name: str, mode: str, stamp: bool = True) -> bool:
+        """The speed half of a live ask of ``mode``: 'gpu' and 'igpu' by _live_enough, 'cpu' by
+        the CPU rule (cpu_keeps_up), any other mode (a CUDA offload) by the minimum of its kept
+        runs at real time or better, never guessed.  ``stamp`` False: an hourly retry that is due
+        answers True without being opened, for a caller that only asks (live_turn_can_use_gpu_room)."""
+        if mode in ('gpu', 'igpu'):
+            return self._live_enough(tool_name, mode, stamp=stamp)
+        if mode == 'cpu':
+            return self.cpu_keeps_up(tool_name)
+        _peak, rtf = self.mode_measurement(tool_name, mode)
+        return rtf is not None and rtf >= LIVE_RTF
+
+    def live_turn_can_use_gpu_room(self, tool_name: str) -> bool:
+        """True when a live turn of ``tool_name`` could run in GPU room made for it: one of its
+        CUDA modes (MODE_LADDER, not 'igpu' or 'cpu') keeps real time by the speed half the start
+        asks (_mode_keeps_live).  A tool with no ladder is not judged here (True).  Asked before
+        room is made, so a start the speed rule will refuse moves no other model (#319: 17 Dec
+        the chat model was restarted twice, 36 s and 27 s, for a face refused at its start).
+        Opens no hourly retry: the start does, within its window."""
+        modes = MODE_LADDER.get(tool_name)
+        if not modes:
+            return True
+        return any(self._mode_keeps_live(tool_name, m, stamp=False)
+                   for m in modes if m not in ('igpu', 'cpu'))
 
     def vulkan_present(self) -> Optional[Tuple[int, int]]:
         """The Vulkan loader's (size, mtime_ns) when a GPU driver installed one here, else None.
@@ -1903,13 +1930,13 @@ class VRAMManager:
                     continue
                 if not self._ram_covers(tool_name, mode, _ram()):
                     continue
-                if need == 'live' and not self._live_enough(tool_name, mode):
+                if need == 'live' and not self._mode_keeps_live(tool_name, mode):
                     continue
                 return mode
             if mode == 'cpu':
                 if not self._ram_covers(tool_name, mode, _ram()):
                     continue
-                if need == 'live' and not self.cpu_keeps_up(tool_name):
+                if need == 'live' and not self._mode_keeps_live(tool_name, mode):
                     continue
                 return mode
             if not cuda:
@@ -1927,14 +1954,8 @@ class VRAMManager:
             if ((self._mode_row(tool_name, mode) or {}).get('share_gb')
                     and not self._ram_covers(tool_name, mode, _ram())):
                 continue
-            if need == 'live':
-                if mode == 'gpu':
-                    if not self._live_enough(tool_name, mode):
-                        continue
-                else:
-                    _peak, rtf = self.mode_measurement(tool_name, mode)
-                    if rtf is None or rtf < LIVE_RTF:
-                        continue
+            if need == 'live' and not self._mode_keeps_live(tool_name, mode):
+                continue
             return mode
         return "cpu_only"
 
