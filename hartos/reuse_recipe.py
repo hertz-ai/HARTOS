@@ -9625,8 +9625,10 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                     f"this turn wrote nothing for the person; delivering the "
                     f"could-not-finish reply instead (session: {user_prompt})")
                 from core.agent_tools import user_facing_error
+                # Asks the person for nothing (owner 12-02; #456): the
+                # server keeps their message.
                 return user_facing_error(RuntimeError(
-                    'I did not get an answer ready for you. Please ask me again.'))
+                    'I did not get an answer ready for you.'))
         # len>1 matters: a lone TERMINATE would send [-2] off the front.
         if last_message['content'] == 'TERMINATE' and len(group_chat.messages) > 1:
             last_message = group_chat.messages[-2]

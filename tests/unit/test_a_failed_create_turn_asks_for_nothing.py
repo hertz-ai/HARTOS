@@ -15,10 +15,25 @@ twice on the owner's desktop (conversation_entries, 2026-08-20; sweep 7,
 18 Dec).  The turn now answers core.constants.LLM_GENERIC_ERROR_REPLY, the
 one sentence for a failed turn with no more specific reason.
 
+Two more exits of the same function made their own sentence for a raise
+(#456).  Agents that could not be built answered "Error creating agents:
+<the exception>": 3271 stored assistant rows on the owner's desktop,
+2026-06-01 to 2026-10-25.  The exception there was the session key
+('guest_...'), which the owner heard read aloud on 2026-08-29 (#716;
+Nunba's chatbot_routes keeps a reply opening with those words from being
+spoken).  A round that raised, after its recovery round, answered "I've
+encountered an issue but I'm trying to auto heal and recover": 32 rows,
+2026-08-20 to 2026-11-27.  Neither sentence is known to
+is_user_facing_error, so a reader of the turn took it for an answer.  Both
+now answer LLM_GENERIC_ERROR_REPLY, as the entry's own failed model call
+does, and carry none of the exception's text: user_facing_error would have
+put the short key back in the reply, behind an opening Nunba speaks.
+
 Drives the REAL get_response_group with REAL autogen agents through the
-harness of test_turn_runs_on_its_own_model; only the model call is captured.
+harness of test_turn_runs_on_its_own_model; only the model call and, for the
+build exit, the agent builder are the boundary.
 """
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -26,6 +41,7 @@ pytest.importorskip('autogen', reason='autogen not installed')
 
 from hartos import create_recipe as cr  # noqa: E402
 from hartos import helper as helper_fun  # noqa: E402
+from hartos.helper import Action  # noqa: E402
 from hartos.lifecycle_hooks import (  # noqa: E402
     ActionState, clear_action_states, get_action_state, set_action_state)
 from hartos.threadlocal import thread_local_data  # noqa: E402
@@ -70,6 +86,75 @@ def test_a_create_turn_whose_chat_ends_empty_asks_the_person_for_nothing(emptied
     assert emptied_turn.g.gc.messages == [], 'the round left something in the chat'
     assert reply == LLM_GENERIC_ERROR_REPLY, reply
     assert 'again' not in reply.lower(), reply
-    # Every reader of a failed turn knows it: never stored or counted as an
-    # answer, never a goal's result.
+    # Every reader of a failed turn knows it: stored, but never read back as
+    # an answer and never a goal's result.
+    assert is_user_facing_error(reply), reply
+
+
+@pytest.fixture
+def unbuildable_session(mock_flask_app):
+    """A CREATE session with no agents yet, whose agent build raises."""
+    thread_local_data.clear_model_config_override()
+    clear_action_states(UP)
+    err = KeyError('guest_123_456')
+    build = MagicMock(side_effect=err)
+    patches = [patch.object(cr, 'user_tasks', {UP: Action(['Do the step'])}),
+               patch.object(cr, 'user_agents', {}),
+               patch.object(cr, 'messages', {}),
+               patch.object(cr, 'create_agents', build)]
+    for p in patches:
+        p.start()
+    try:
+        yield err, build
+    finally:
+        _stop(patches)
+        clear_action_states(UP)
+        thread_local_data.clear_model_config_override()
+
+
+def test_a_create_turn_whose_agents_cannot_be_built_speaks_no_internals(
+        unbuildable_session):
+    """FAILS BEFORE THE FIX: the reply was "Error creating agents:
+    'guest_123_456'", the session key read aloud (#716)."""
+    from core.agent_tools import is_user_facing_error
+    from core.constants import LLM_GENERIC_ERROR_REPLY
+    err, build = unbuildable_session
+    reply = cr.get_response_group(USER, 'take the step', PROMPT)
+    assert build.call_count == 1, 'the turn never tried to build its agents'
+    assert reply == LLM_GENERIC_ERROR_REPLY, reply
+    assert 'guest_123_456' not in reply, reply
+    assert is_user_facing_error(reply), reply
+
+
+@pytest.fixture
+def raising_round(mock_flask_app):
+    """A cached CREATE session whose round raises, as autogen does when the
+    model calls two tools at once; the Helper's recovery round runs."""
+    thread_local_data.clear_model_config_override()
+    s = _create_session(mock_flask_app)
+    err = RuntimeError('two tool calls in one message')
+    s.starter.initiate_chat.side_effect = err
+    recovery = patch.object(s.g.h, 'initiate_chat')
+    s.recovery = recovery.start()
+    try:
+        yield s, err
+    finally:
+        recovery.stop()
+        _stop(s.patches)
+        clear_action_states(UP)
+        thread_local_data.clear_model_config_override()
+
+
+def test_a_create_turn_whose_round_raises_answers_a_failed_turn(raising_round):
+    """FAILS BEFORE THE FIX: the reply was "I've encountered an issue but I'm
+    trying to auto heal and recover", which no reader knew as a failed turn."""
+    from core.agent_tools import is_user_facing_error
+    from core.constants import LLM_GENERIC_ERROR_REPLY
+    s, err = raising_round
+    reply = cr.get_response_group(USER, 'take the step', PROMPT)
+    assert s.starter.initiate_chat.call_count == 1, 'the round never ran'
+    # The recovery round still runs: only the reply changes.
+    assert s.recovery.call_count == 1, s.recovery.call_args_list
+    assert reply == LLM_GENERIC_ERROR_REPLY, reply
+    assert str(err) not in reply, reply
     assert is_user_facing_error(reply), reply
