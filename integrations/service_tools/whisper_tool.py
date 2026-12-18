@@ -657,7 +657,8 @@ def _decode_on_faster_whisper(model_size: str, decode):
                 logger.warning("faster-whisper cuda library: %s", report)
 
 
-# Whisper's own "is this speech?" line, back as it was until 2026-11-30
+# Whisper's own "is this speech?" line: history, and what is left of it.
+# It came back on 2026-12-04 as it was until 2026-11-30
 # (owner 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc";
 # OUR filters stay out: loudness floor, quiet-audio trim, the Silero
 # pre-check, the token cap).  Its built-in speech detector (vad_filter) stays
@@ -666,21 +667,14 @@ def _decode_on_faster_whisper(model_size: str, decode):
 # words (whole "I want the red ball." on both voices, "apple", "dog", "Hello")
 # and the line alone kept all 44 the decode got without it.  Do not turn the
 # detector back on without a held-out bench that loses no words.
-#   - a segment is kept only when its no_speech_prob is at most 0.6 and its
-#     avg_logprob at least -1.0, Whisper's own default thresholds.  This line
-#     is STRICTER than the library's own skip, which drops a segment only
-#     when both fail (faster-whisper 1.2.1 transcribe.py:1215-1226).  It
-#     stays by the owner's 12-04 ruling: do not fold it into the library's
-#     rule.
-#   - faster-whisper gives every segment of one 30 s decode window the same
-#     two scores, so the line keeps or drops a whole utterance (an interim,
-#     most finals), not single words.
-# Without the line room sound became turns on 12-04 (Japanese "thank you for
-# watching", Korean, Chinese, number strings; room noise decodes at
-# no_speech 0.81-0.88).  Real speech from a TV scores as speech and still
-# passes.  Known costs, told to the owner: an utterance Whisper scores over
-# 0.6 no-speech is dropped whole (build #20's real "Mama", 0.75); and noise is
-# still decoded, only its text is dropped, so it still costs decode time.
+# Whisper's own two scores for a segment, at its default thresholds.  Until
+# 2026-12-17 a segment was kept only when both passed (owner 12-04 "Line
+# only", after room sound became turns: "thank you for watching", number
+# strings, at no_speech 0.81-0.88).  That line dropped real words wholesale
+# (build #53, see _segment_is_speech) and the owner retired it.  The scores
+# now only say whether a decode got the words (_segment_passed_whispers_checks),
+# which decides the one more decode in the person's next language, and they
+# still travel with each kept word (KEPT_WORDS) for whatever judges after.
 NO_SPEECH_PROB_MAX = 0.6   # openai-whisper's default no_speech_threshold
 AVG_LOGPROB_MIN = -1.0     # openai-whisper's default logprob_threshold
 # Whisper's own repetition score for a segment (how far its text compresses):
@@ -710,9 +704,29 @@ LANGUAGE_CONFIDENT_MIN = 0.65
 
 
 def _segment_is_speech(no_speech_prob, avg_logprob, compression_ratio=None) -> bool:
-    """Whisper's own line for one segment: the one test both transcribe paths
-    keep text by and the pause is timed by, so a segment it drops can never
-    count as the last word said.  A missing signal counts as speech."""
+    """Whether a segment's text is kept: the one test both transcribe paths
+    keep text by and the pause is timed by.  Every segment with text is kept
+    unless it looped (owner 2026-12-17: "transcribing the room word for word
+    for what any one says"; "ypur rules are only ever hrting").  The no-speech
+    and log-probability scores no longer drop text: on build #53 that line
+    left 20 words of 61 finals, and a replay of the 69 recorded finals kept
+    132 words in 22 finals without it against 31 in 10 with it, while no
+    English segment failed both scores.  Deliberately retired with it, on
+    every path with no speech labels (push to talk, an upload, a phone clip,
+    the openai-whisper path) and for captions too: the 12-04 "room sound
+    scored no speech is dropped" behaviour, and "language unknown" for such
+    text.  Room sound Whisper writes text for is now in the transcript and
+    can time a pause; where speech labels act they still decide after."""
+    return not _segment_looped(compression_ratio)
+
+
+def _segment_passed_whispers_checks(no_speech_prob, avg_logprob,
+                                    compression_ratio=None) -> bool:
+    """Whisper's own verdict on one segment (its default thresholds): scored
+    as speech, decoded with enough confidence, not looped.  It drops nothing;
+    it says only whether this decode got the words, which is what the one
+    more decode in the person's next language is decided by.  A missing
+    signal counts as passed."""
     nsp = no_speech_prob if no_speech_prob is not None else 0.0
     alp = avg_logprob if avg_logprob is not None else 0.0
     return (nsp <= NO_SPEECH_PROB_MAX and alp >= AVG_LOGPROB_MIN
@@ -731,7 +745,8 @@ def _speech_decoded_badly(no_speech_prob, avg_logprob, compression_ratio=None) -
     Room sound it scored as no speech is not this."""
     nsp = no_speech_prob if no_speech_prob is not None else 0.0
     return (nsp <= NO_SPEECH_PROB_MAX
-            and not _segment_is_speech(no_speech_prob, avg_logprob, compression_ratio))
+            and not _segment_passed_whispers_checks(
+                no_speech_prob, avg_logprob, compression_ratio))
 
 
 def _signal(value) -> str:
@@ -742,9 +757,9 @@ def _signal(value) -> str:
 
 
 def _log_dropped_segment(seg, info) -> None:
-    """One line for a segment with text that Whisper's line dropped: the
-    signals it was dropped on and how many characters it had, never its
-    words (C1).  So a segment the line drops names the check that dropped
+    """One line for a segment with text that was dropped (since 2026-12-17
+    only a looped one): its signals and how many characters it had, never
+    its words (C1).  So a dropped segment names the check that dropped
     it (owner 2026-12-05: two lines before "I'm Satish" went missing, and
     nothing said why).  A window faster-whisper skips by itself, before any
     segment exists, leaves no line here."""
@@ -904,7 +919,7 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     # 2026-11-30, as he meant it on 12-04: no Silero pre-check refusing a
     # window, no 8-token cap, no 0.3 no-speech line, no loudness floor), and
     # not Whisper's own detector either (owner 12-04 "Line only").  Whisper's
-    # own segment line decides afterwards (_segment_is_speech).
+    # own repetition line alone decides afterwards (_segment_is_speech).
     source = audio_path
 
     # The words of the segments the model returned, with their times: a
@@ -920,10 +935,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
     def _one_decode(model, audio, options):
         """One decode of the window: (text, info, end of its last kept word,
         its kept word rows, whether Whisper scored a segment as speech that
-        its own checks then failed)."""
+        its own checks then failed, whether any segment passed them)."""
         segments, info = model.transcribe(audio, **options)
         last_word_end = [None]
-        rows, failed = [], [False]
+        rows, failed, passed = [], [False], [False]
 
         def _counted():
             for seg in segments:
@@ -936,15 +951,17 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
                 # (a call) the pause is timed from a caption's text, and a
                 # window that keeps looping would never hear its pause.
                 ratio = getattr(seg, 'compression_ratio', None) if closed else None
-                # A segment with text that Whisper's own line keeps is a word
+                # A segment with text that is kept (_segment_is_speech) is a word
                 # said: the pause is timed from the last one, as the text
                 # keeps it.
                 said = bool((seg.text or '').strip())
                 kept = said and _segment_is_speech(*seg_signals, ratio)
                 if said and not kept:
                     _log_dropped_segment(seg, info)
-                    if _speech_decoded_badly(*seg_signals, ratio):
-                        failed[0] = True
+                if said and _speech_decoded_badly(*seg_signals, ratio):
+                    failed[0] = True
+                if said and _segment_passed_whispers_checks(*seg_signals, ratio):
+                    passed[0] = True
                 if kept and end is not None:
                     last_word_end[0] = end
                 if kept:
@@ -967,7 +984,8 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
         # Consumed HERE: the encode runs while the segments iterate.
         text = _segments_text(_counted())
-        return text, info, (last_word_end[0] if text else None), rows, failed[0]
+        return (text, info, (last_word_end[0] if text else None), rows,
+                failed[0], passed[0])
 
     def _decode(model):
         audio, options, next_code = source, kwargs, None
@@ -976,26 +994,35 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
             if code is not None:
                 options = dict(kwargs, language=code)
                 options.pop('multilingual', None)
-        text, info, word_end, rows, failed = _one_decode(model, audio, options)
-        # A final Whisper was unsure of, whose decode kept nothing and failed
-        # Whisper's own checks on a segment it scored as speech, is decoded
-        # once more in the person's next language, and that decode is the
-        # final when it kept words (live 2026-12-14, build #49: Tamil guessed
-        # tl 0.53 was decoded in English, scored as speech at a log
-        # probability of -1.06 and dropped; replayed in Tamil it kept clean
-        # words at -0.61).  A final whose first decode kept any words is
+        text, info, word_end, rows, failed, passed = _one_decode(model, audio, options)
+        # A final Whisper was unsure of, in whose decode nothing passed
+        # Whisper's own checks and a segment it scored as speech failed them,
+        # is decoded once more in the person's next language, and that decode
+        # is the final when something in it passed (live 2026-12-14, build
+        # #49: Tamil guessed tl 0.53 was decoded in English at a log
+        # probability of -1.06; replayed in Tamil it gave clean words at
+        # -0.61), or when the first decode kept no words at all and this one
+        # kept some.  A final whose first decode has a segment that passed is
         # never replaced: those words are the person's (rv_95e7 F1).  A
         # caption is never decoded twice, nor is a window whose first decode
         # was called no speech, so room sound costs what it did.  One more
         # decode at most.
-        if next_code and failed and not text and closed in STREAM_FINAL_KINDS:
+        if next_code and failed and not passed and closed in STREAM_FINAL_KINDS:
             first_code = options.get('language')
-            again = _one_decode(model, audio, dict(options, language=next_code))
+            (again_text, again_info, again_word_end, again_rows,
+             _again_failed, again_passed) = _one_decode(
+                 model, audio, dict(options, language=next_code))
+            # The next language's decode is the final when something in it
+            # passed, or when the first decode kept no words (it only
+            # looped) and this one kept some (rv_87c6 F1: such a final went
+            # out empty).
+            take_next = again_passed or (not text and bool(again_text))
             logger.info("Decoded again in '%s': Whisper's checks failed the decode in '%s' "
                         "on a segment it scored as speech; kept '%s'",
-                        next_code, first_code, next_code if again[0] else first_code)
-            if again[0]:
-                text, info, word_end, rows = again[:4]
+                        next_code, first_code, next_code if take_next else first_code)
+            if take_next:
+                text, info, word_end, rows = (again_text, again_info,
+                                              again_word_end, again_rows)
         kept_words[:] = rows
         return text, info, word_end
 
@@ -1399,7 +1426,7 @@ def _legacy_transcribe(audio_path: str, language: str = None) -> Optional[str]:
         if language:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        # The segments Whisper's own line keeps (_segment_is_speech), joined
+        # The segments that are kept (_segment_is_speech), joined
         # as the faster-whisper path joins them; with no segments, its raw
         # text.
         segs = result.get("segments") or []
@@ -2710,12 +2737,16 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     ``heard``: an open mic's speech labels for this final, snapshotted when
     it closed (_HeardSpeech), and ``end``: where its audio ends in the
     connection, in bytes.  The final keeps the words they place in labelled
-    speech, drops those in audio they settled silent, and has the words
-    they leave undecided (near speech, or not yet settled) judged by
+    speech, does not send those in audio they settled silent, and has the
+    words they leave undecided (near speech, or not yet settled) judged by
     speech_confidence (C13, _speech_or_not); after the send the camera may
-    teach it about those (_taught_by_sight).  Its start is taken here, after
-    the finals before it are done, since a ceiling final may have carried
-    audio in front of it.
+    teach it about those (_taught_by_sight).  The words it does not send
+    are not lost: on a signed-in person's own mic they go, once a final and
+    off its path, to that person's voice window as heard and not sent
+    (_heard_unsent; voiceprint.heard_unsent), on a '?' line.  They are
+    never in the final, its tags, its log line or its record.  Its start is
+    taken here, after the finals before it are done, since a ceiling final
+    may have carried audio in front of it.
     Its voice is heard by the labelled speech in it (_HeardSpeech.speech_of,
     C8): the voiceprint never takes the room around the speech, and the
     phones still hear all of it.  A final with labelled speech that Whisper
@@ -2751,8 +2782,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
 
     ``record``: the stream's hearing record (#336), or None.  It is given the
     bytes Whisper decoded, the labelled speech the voiceprint was given, each
-    voice's audio after who spoke when, and this final's counts and tags
-    (the log line's, never its words).
+    voice's audio after who spoke when, this final's counts and tags (the
+    log line's), and the text that was sent, when something was.
 
     ``closed``: (time.monotonic(), the connection bytes received) when the
     final closed, so its connection seconds map to the camera's frame times
@@ -2860,9 +2891,9 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
     # judged by cross-modal confidence learned on this device (C13,
     # _speech_or_not, on a thread).  A final with no labels, or no word
     # times, is sent as the model wrote it.
-    undecided, judged_out = [], 0
+    undecided, judged_out, unsent = [], 0, []
     if heard is not None and words and text and start_s is not None:
-        said, undecided, judged_out = await loop.run_in_executor(
+        said, undecided, judged_out, unsent = await loop.run_in_executor(
             None, _speech_or_not, heard, start_s, words)
         if len(said) < len(words):
             text = ''.join(w[2] for w in said).strip()
@@ -3009,6 +3040,12 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
         # (transcribe_clip) answers it as a failure, so the phone falls back
         # as before.
         await websocket.send(json.dumps({'error': failed}))
+    # The words this final did not send, on a signed-in person's own mic:
+    # kept once in their voice window as heard and not sent (owner 12-17,
+    # 12-07), after the send and never waited for.  A call's are not kept.
+    if unsent and user_id and not call_id:
+        loop.run_in_executor(None, _heard_unsent, user_id,
+                             ''.join(str(w[2]) for w in unsent))
     # C13: the camera, where an agent already has it on, teaches speech or
     # not about the words NeMo left undecided, kept or dropped: after the
     # send, off the final's path, as the stream's one camera question in
@@ -3027,8 +3064,10 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                 None, _taught_by_sight, user_id, signals,
                 closed[0] - (back - s), closed[0] - (back - e))
     if record is not None:
-        # #336: this final's audio as each model got it, and the log line's
-        # counts and tags (never its words), written after the send.
+        # #336: this final's audio as each model got it, the log line's
+        # counts and tags, and the text the page got as the person's message
+        # (only when something was sent: a tag is checked against its words;
+        # words that were not sent stay out), written after the send.
         record.final(
             decoded_pcm, end, len(pcm), labelled,
             heard.spans_in(start_s, start_s + len(pcm) / bytes_per_s)
@@ -3036,7 +3075,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             voices=voices, kind=kind, decoded=decoded, sent=sent, language=lang,
             tags=tags, undecided=len(undecided), judged_out=judged_out,
             tail=judged, voiceprint=handed, person=bool(user_id),
-            **({'prints': prints} if prints else {}))
+            **({'prints': prints} if prints else {}),
+            **({'sent_text': shown} if text else {}))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
@@ -3087,6 +3127,18 @@ def _hear_voice(user_id, pcm: bytes, words: str, voiced: Optional[bytes] = None)
         return None
 
 
+def _heard_unsent(user_id, words: str) -> None:
+    """voiceprint.heard_unsent for one final, on a thread: the words it
+    decoded and did not send stay in ``user_id``'s voice window as heard and
+    not sent.  A failure is logged by its class alone (an error's text could
+    hold the words), never raised."""
+    try:
+        from integrations.audio import voiceprint
+        voiceprint.heard_unsent(str(user_id), words)
+    except Exception as e:
+        logger.warning('STT stream: the unsent words were not kept (%s)', type(e).__name__)
+
+
 def _bind_by_sight(user_id, voiced: bytes, seen_from: float, seen_to: float):
     """ResonanceIdentifier.bind_by_sight for one final's voice, on a thread
     (C11): ``voiced`` its labelled speech, ``seen_from``..``seen_to`` its
@@ -3113,12 +3165,15 @@ def _speech_or_not(heard, start_s: float, words):
         GENERATED;
       * a word NeMo leaves undecided (near labelled speech but not in it, or
         in audio too few windows answered over) is judged by the
-        discriminator's reading, taken before this final teaches it: dropped
-        only on a reading of generated, kept with none (as before C13).
+        discriminator's reading, taken before this final teaches it: not
+        sent only on a reading of generated, kept with none (as before C13).
+    A word that is not sent is not thrown away: it is returned, and
+    _emit_final keeps it in the person's voice window as heard and not sent
+    (voiceprint.heard_unsent).
     Returns (the words sent, the undecided words, how many of those were
-    dropped)."""
+    not sent, every word not sent, in the order decoded)."""
     from integrations.audio import speech_confidence
-    said, undecided, lessons, dropped = [], [], [], 0
+    said, undecided, lessons, dropped, unsent = [], [], [], 0, []
     for w in words:
         s, e = start_s + w[0], start_s + w[1]
         x = speech_confidence.signals(w)
@@ -3127,14 +3182,16 @@ def _speech_or_not(heard, start_s: float, words):
             lessons.append((x, speech_confidence.REAL))
         elif not heard.keeps(s, e):
             lessons.append((x, speech_confidence.GENERATED))
+            unsent.append(w)
         else:
             undecided.append(w)
             if speech_confidence.judge(x) is False:
                 dropped += 1
+                unsent.append(w)
             else:
                 said.append(w)
     speech_confidence.teach(lessons)
-    return said, undecided, dropped
+    return said, undecided, dropped, unsent
 
 
 def _taught_by_sight(user_id, signals, seen_from: float, seen_to: float):

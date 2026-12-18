@@ -21,7 +21,10 @@ crafted filters which fails"), and their code on 2026-12-01.  On 2026-12-04
 Whisper's own segment line came back (no_speech_prob <= 0.6 and avg_logprob
 >= -1.0; owner: "on Nov 30th I meant we remove our loudness filter etc"),
 and its built-in detector stays off (owner 12-04 "Line only": it lost 14 of
-48 words on the room clips).  Our pre-check, the sure line and the
+48 words on the room clips).  On 2026-12-17 that segment line stopped
+dropping text (owner: "transcribing the room word for word"; only a looped
+segment is dropped now, see test_whisper_keeps_every_word_it_decodes.py).
+Our pre-check, the sure line and the
 post-filter stay out.
 What this file still pins is that every caller says whether an utterance is closed,
 and how it ended, all the way to the decode (the decode answers the

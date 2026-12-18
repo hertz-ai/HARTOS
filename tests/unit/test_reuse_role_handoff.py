@@ -184,7 +184,9 @@ def test_replay_completes_and_delivers_answer(replay, journey, prompt_id):
     assert reply == 'Observed values: 10 and 20.'
     assert run.executed == [1, 2]
     assert run.dispatched == [1, 2]
-    assert 'Reader; run the saved work' in run.steers[0]
+    # Guard: the person's words reach the first order once, whichever way
+    # the session came to be (a role pick, a stored session, one persona).
+    assert run.steers[0].count('Reader; run the saved work') == 1
     assert run.steers[0].count(run.rr._REUSE_ACTION_MESSAGE_PREFIX) == 1
     assert run.rr.user_tasks[run.key].current_action == 3
     assert run.lifecycle.get_registered_groupchat(run.key) is run.gc
@@ -195,6 +197,57 @@ def test_replay_completes_and_delivers_answer(replay, journey, prompt_id):
     assert run.rr.recent_file_id[run.user_id] == 'file-7'
     assert run.rr.llm_call_track[run.key] == {'count': 0, 'original_prompt': True}
     run.get_role.assert_called_with(run.user_id, prompt_id)
+
+
+def _role_chat_as_autogen_keeps_it(run, settles):
+    """The persona chat's log as autogen leaves it: each turn's text is one
+    message of the user agent, then the assistant's question, or (``settles``)
+    update_persona's 'terminate' and the chat's TERMINATE."""
+    run.role_proxy.name = 'user'
+
+    def turn(*_a, **k):
+        log = run.role_chat.messages
+        log.append({'name': 'user', 'role': 'user', 'content': k['message']})
+        if settles(k['message']):
+            log.append({'name': 'Helper', 'role': 'tool', 'content': 'terminate'})
+            log.append({'name': 'assistant', 'role': 'assistant', 'content': 'TERMINATE'})
+        else:
+            log.append({'name': 'assistant', 'role': 'assistant',
+                        'content': 'Which role would you like?'})
+    run.role_proxy.initiate_chat.side_effect = turn
+
+
+def test_what_a_person_said_before_picking_a_role_reaches_the_first_order(replay):
+    """Live 18 Dec 2026 (installed #55 and #56, a first visit to the speech
+    agent): the person gave their name, was asked which persona they were,
+    answered, and was asked for the name.  The persona answer's request built
+    the main group and handed it that answer alone: the name stood in 0 of 7
+    and 0 of 24 main-group bodies.
+
+    RED on the parent: the first order carries 'Reader' only."""
+    run = replay()
+    _role_chat_as_autogen_keeps_it(run, settles=lambda said: said == 'Reader')
+
+    asked = run.rr.chat_agent(run.user_id, 'Hi, I am Zoey', run.prompt_id, None, 'request-12')
+    assert asked == 'Which role would you like?'
+    run.create_main.assert_not_called()
+
+    reply = run.rr.chat_agent(run.user_id, 'Reader', run.prompt_id, None, 'request-13')
+    assert reply == 'Observed values: 10 and 20.'
+    first_order = run.steers[0]
+    assert first_order.count('Hi, I am Zoey') == 1
+    assert first_order.index('Hi, I am Zoey') < first_order.index('Reader')
+    assert first_order.count(run.rr._REUSE_ACTION_MESSAGE_PREFIX) == 1
+
+
+def test_a_role_given_in_the_first_message_reaches_the_first_order_once(replay):
+    """Guard (passes on the parent): one message that also picks the role is
+    carried once, not doubled by the persona chat's copy of it."""
+    run = replay()
+    _role_chat_as_autogen_keeps_it(run, settles=lambda said: True)
+
+    run.rr.chat_agent(run.user_id, 'I am Zoey, the Reader', run.prompt_id, None, 'request-14')
+    assert run.steers[0].count('I am Zoey, the Reader') == 1
 
 
 def test_selected_role_cannot_bypass_tool_evidence(replay):

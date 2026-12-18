@@ -71,6 +71,31 @@ def test_the_timer_agents_call_goes_to_an_agent_that_runs_it(reuse_agents):
         f'it, so the call is never executed')
 
 
+def test_the_timer_agents_tool_result_goes_back_to_it(reuse_agents):
+    """The call ran: its result goes back to the timer agent, which writes
+    the answer from it.
+
+    Live 16 Dec 2026 04:53 IST, installed build #52, a POST /time_agent for
+    the Weather Buddy agent (request c450-198d09d937b2): time_agent called
+    crawl4ai_crawl, ran it and got the page, and the selector then sent the
+    RESULT to the StatusVerifier.  Autogen files a tool's result as role
+    'tool' with tool_responses; the selector checked role 'function' only,
+    so the result fell to "the timer agent's plain turn -> verify1".  The
+    timer agent never wrote the answer, the run returned 'done', and
+    nothing reached the person.
+    """
+    env, _rr, built = reuse_agents[:3]
+    time_agent = built[TIME_AGENT]
+    page = 'URL: https://wttr.in/Chennai?format=3\n\nChennai: +28C'
+    nxt = _next_speaker(reuse_agents, {
+        'role': 'tool', 'content': page,
+        'tool_responses': [{'tool_call_id': 'AX7w', 'role': 'tool',
+                            'content': page}]})
+    assert nxt is time_agent, (
+        f'the result of the timer agent\'s own call went to '
+        f'{getattr(nxt, "name", nxt)}, so nobody writes the answer from it')
+
+
 def test_the_timer_agents_plain_turn_is_still_judged(reuse_agents):
     """No call: the step's work is done, so the verifier judges it, as before."""
     nxt = _next_speaker(reuse_agents, {
