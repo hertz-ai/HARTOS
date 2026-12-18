@@ -354,6 +354,15 @@ class TestAStatusReadWaitsNoLongerThanItsCaller:
         assert got['status'] in ma.MEDIA_FAILED_STATUSES and got['unreachable'] is True
         assert ma._reads_as_still_waking(got['error'])
 
+    def test_a_caller_with_more_time_than_a_read_still_waits_no_longer_than_a_read(self, monkeypatch):
+        """rv_sing2 R1: a 120 s part's first read on a loading singer was handed all 120 s and
+        held the speech worker 122.4 s; before F1 that read gave up at 30 s.  The caller's time
+        can only shorten a read, never lengthen it."""
+        composer = _Composer(monkeypatch, 'silent')
+        ma.read_media_status('acestep_t1', timeout=120.0)
+        assert composer.submits == [('http://127.0.0.1:1/query_result', ma.STATUS_READ_TIMEOUT_S)], (
+            f'a read waits no longer than its own limit; sent {composer.submits}')
+
     def test_a_caller_that_names_no_time_still_waits_30_s(self, monkeypatch):
         """Game sounds, kids music and the agent's own poll are unchanged."""
         composer = _Composer(monkeypatch, 'silent')

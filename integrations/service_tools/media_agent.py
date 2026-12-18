@@ -1207,10 +1207,17 @@ def check_media_status(
     return read_media_status(task_id)
 
 
-def read_media_status(task_id: str, timeout: float = 30) -> str:
+#: The longest a status read waits.  A caller's own deadline can only make
+#: it shorter (rv_sing2 R1: replacing it with the caller's time left let a
+#: 120 s part's first read on a loading singer wait 120 s instead of 30 s).
+STATUS_READ_TIMEOUT_S = 30
+
+
+def read_media_status(task_id: str, timeout: float = STATUS_READ_TIMEOUT_S) -> str:
     """check_media_status's answer, read within the caller's ``timeout``.
 
-    A caller with a deadline passes the time it has left.  The first job
+    A caller with a deadline passes the time it has left; the read still
+    never waits longer than STATUS_READ_TIMEOUT_S.  The first job
     after a singer start is answered only once AceStep has loaded its models
     on its own event loop, so its status read answers nothing for minutes,
     and the fixed 30 s read ran past the caller's deadline (rv_sing F1: a
@@ -1260,7 +1267,7 @@ def read_media_status(task_id: str, timeout: float = 30) -> str:
             f"{base_url}{check_path}",
             json=body,
             headers={'Content-Type': 'application/json'},
-            timeout=timeout,
+            timeout=min(timeout, STATUS_READ_TIMEOUT_S),
         )
         if resp.status_code == 200:
             data = _unwrap_envelope(resp.json(), task_id=raw_id)
