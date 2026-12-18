@@ -63,6 +63,11 @@ def route():
         # The selector asks helper_fun.yield_between_rounds first (#129); the
         # real one, which answers False on a turn that is not a daemon's.
         'helper_fun': __import__('importlib').import_module('hartos.helper'),
+        # The last hop asks whether the tail is a tool's result before it
+        # reads anything else (a question already out ends the round there);
+        # the real reader.
+        '_reuse_is_tool_result': __import__('importlib').import_module(
+            'hartos.reuse_recipe')._reuse_is_tool_result,
     }
     exec(compile(ast.Module(body=[_main_group_selector()], type_ignores=[]),
                  SRC, 'exec'), ns)

@@ -11,8 +11,11 @@ minutes; writing the file again sets a new end.  Nothing in the app writes it.
 A person's own mic is recorded: the device's mic streams, and a phone's clip,
 which the stream hears as that person's own mic (whisper_tool.transcribe_clip,
 labelled by the phone's 'source').  Never a call (a call carries other
-people's voices).  No words are written anywhere, only counts and tags
-(C1): the audio is what the owner listens to.
+people's voices).  A final's line holds the text that was sent as the
+person's message ('sent_text', as the page got it, only when something was
+sent), so each speaker tag can be checked against the words it was given.
+Words a final did not send, and a caption's words, are written nowhere: those
+lines have counts and tags only (C1).  The audio is what the owner listens to.
 
 One folder per recording, ``<data dir>/hearing_record/<when>_<kind>/``:
 
@@ -228,8 +231,8 @@ class Record:
         ``speech`` the speech its labels placed in the kept part (None: no
         labels; b'': none); ``spans`` those labels' speech spans in
         connection seconds; ``voices`` (tag, audio) for each voice after who
-        spoke when (S4); ``counts``: numbers and tags only (decoded, sent,
-        voiceprint, ...)."""
+        spoke when (S4); ``counts``: the line's numbers and tags (decoded,
+        sent, voiceprint, ...), and 'sent_text' when something was sent."""
         try:
             voices = [(tag, clip) for tag, clip in voices if clip]
             size = len(audio) + len(speech or b'') + sum(len(c) for _, c in voices)

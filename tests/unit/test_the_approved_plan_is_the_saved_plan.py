@@ -338,11 +338,19 @@ class _Writer:
 def real_gather(run, hie, monkeypatch):
     """The real hartos.gather_agentdetails.gather_info, its autogen agents
     faked, so a model failure comes back the way it does live: a sentence.
-    ``run`` put a stub in sys.modules under the planner's name; it is taken
-    out so the real module is the one imported (and put back after)."""
+    ``run`` put a stub in sys.modules under the planner's name; the real
+    module takes its place (and the stub is put back after).  A planner
+    already loaded is reused, never loaded a second time: a second copy
+    stayed on the hartos package after the test, so a later test patched
+    the copy while /chat read the first (#429)."""
     import importlib
-    monkeypatch.delitem(sys.modules, 'hartos.gather_agentdetails')
-    gad = importlib.import_module('hartos.gather_agentdetails')
+    import hartos
+    gad = getattr(hartos, 'gather_agentdetails', None)
+    if gad is None:
+        monkeypatch.delitem(sys.modules, 'hartos.gather_agentdetails')
+        gad = importlib.import_module('hartos.gather_agentdetails')
+    else:
+        monkeypatch.setitem(sys.modules, 'hartos.gather_agentdetails', gad)
     assert hasattr(gad, 'user_agents'), 'the planner stub, not the planner'
     monkeypatch.setattr(gad, 'autogen', SimpleNamespace(AssistantAgent=object,
                                                         UserProxyAgent=object))
@@ -374,6 +382,24 @@ def test_the_real_planner_failing_on_round_three_saves_nothing(real_gather, down
     assert 'Agent details gathered' not in reply and 'waits for your approval' in reply
     assert _actions(_held(run)[0]) == ROUNDS[2]
     assert len(proxy.sent) == 4, 'the loop kept calling a model that is down'
+
+
+def test_the_real_planner_is_the_copy_already_loaded(request):
+    """#429: real_gather loaded a second copy of the planner when one was
+    already loaded.  pytest put the first back in sys.modules afterwards,
+    but the copy stayed on the hartos package, so a later
+    `import hartos.gather_agentdetails as gad` patched the copy while /chat's
+    `from hartos.gather_agentdetails import gather_info` read the first, and
+    the real planner ran (test_the_plan_writer_answers_every_turn.py after
+    test_a_plan_run_that_saved_nothing_leaves_nothing_behind.py and this
+    file, measured 17 Dec)."""
+    import importlib
+    import hartos
+    loaded = importlib.import_module('hartos.gather_agentdetails')
+    request.getfixturevalue('real_gather')
+    assert sys.modules['hartos.gather_agentdetails'] is loaded, (
+        'real_gather loaded a second copy of the planner')
+    assert hartos.gather_agentdetails is loaded
 
 
 def test_a_self_marked_completed_plan_that_was_rejected_is_never_saved(run):

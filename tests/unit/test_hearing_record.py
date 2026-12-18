@@ -13,7 +13,11 @@ the open-mic and long-cut harnesses of the tests next to this one):
     exact bytes Whisper decoded (a 60 s cut says how much went on), the
     speech file the labelled speech, each voice its own clip, and the line
     says what the voiceprint got (voices, speech, or the whole final when
-    the speech is too short); the index has counts and tags, never a word;
+    the speech is too short); a final's line holds the text that was sent
+    as the person's message, exactly as the page got it ('sent_text', only
+    when something was sent), so a tag can be checked against its words;
+    a caption's line has its count, words a final did not send are on no
+    line, and no log line has a word;
   * it stops when the switch's minutes are up, and before the free disk where
     it writes falls under half of what it was; then no recording, this
     stream's or a reconnected one's, until the switch is written again;
@@ -44,8 +48,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from integrations.audio import hearing_record as hr  # noqa: E402
 from integrations.service_tools import whisper_tool as wt  # noqa: E402
+from tests.unit.test_a_final_keeps_whispers_words_inside_labelled_speech import (  # noqa: E402
+    _far, _inside, _open_mic_with_a_blip)
 from tests.unit.test_each_voice_of_a_final_reaches_the_voice_window import (  # noqa: E402
-    Diarizer, _open_mic, _runs, _two_voices)
+    GROUPED, Diarizer, _open_mic, _runs, _two_voices)
 from tests.unit.test_the_desktop_mic_stream_stays_alive import (  # noqa: E402
     CONTINUOUS, ROOM, VOICE, _frames)
 from tests.unit.test_the_long_cut_never_splits_a_sentence import (  # noqa: E402
@@ -169,7 +175,8 @@ class OnItKeepsWhatEachModelGot(_Base):
         rec.final(data, end, len(data), speech, [[2.0, 3.0]],
                   voices=[('A', data[:RATE * WIDTH]), ('Child', data[RATE * WIDTH:])],
                   kind='pause', decoded=5, sent=5, language='en', tags=['A', 'Child'],
-                  undecided=0, judged_out=0, tail=True, voiceprint='voices', person=True)
+                  undecided=0, judged_out=0, tail=True, voiceprint='voices', person=True,
+                  sent_text=SAID)
         rec.close()
 
         (folder,) = self.recordings()
@@ -200,7 +207,10 @@ class OnItKeepsWhatEachModelGot(_Base):
         # The labels' spans, from connection seconds to stream.wav seconds.
         self.assertEqual(final['speech_spans'], [[1.0, 2.0]])
         self.assertEqual(lines[5]['why'], 'stream ended')
-        self.assertNotIn(SAID, _every_file_text(folder))
+        # The text sent is on the final's line and nowhere else: the caption
+        # was given the same words and kept their count.
+        self.assertEqual(final['sent_text'], SAID)
+        self.assertEqual(_every_file_text(folder).count(SAID), 1)
 
     def test_a_flush_cut_says_how_much_went_to_the_next_utterance(self):
         self.switch('5')
@@ -360,7 +370,11 @@ class ThroughTheStream(_Base):
         self.assertEqual((finals[0]['start'], finals[0]['end']), (0.0, 3.0))
         self.assertTrue([x for x in lines if x['event'] == 'interim'])
         self.assertEqual(lines[-1]['why'], 'stream ended')
-        self.assertNotIn(SAID, _every_file_text(folder))
+        # The final's line holds the text the page got, once; no caption line
+        # and no log line holds a word of it.
+        self.assertEqual(finals[0]['sent_text'], self.PAGE[0]['text'])
+        self.assertEqual(_every_file_text(folder).count(SAID), 1)
+        self.assertFalse([m for m in logs.output if SAID in m or 'hel' in m.split()])
 
     def test_off_it_writes_nothing_and_the_page_gets_its_final(self):
         # The path every mic stream runs while nobody records: exactly the
@@ -424,7 +438,8 @@ class ThroughTheOpenMic(_Base):
     def _open(self, messages):
         self.switch('5')
         with mock.patch.object(hr, 'root', lambda: self.root):
-            _s, finals, _i, heard, _l = _open_mic(self, messages, Diarizer())
+            socket, finals, _i, heard, _l = _open_mic(self, messages, Diarizer())
+        self.page = socket.finals()
         (folder,) = self.recordings()
         (line,) = [x for x in _index(folder) if x['event'] == 'final']
         (decoded,) = [d for d in finals if _runs(d)]
@@ -447,6 +462,10 @@ class ThroughTheOpenMic(_Base):
                          [pcm for _u, pcm, _w in heard])
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))
         self.assertEqual({v for _s, _e, v in _runs(speech)}, {0, 1})
+        # The line's text is the one final the page got, grouped by voice, so
+        # each tag can be read against the words it was given.
+        self.assertEqual(self.page, [GROUPED])
+        self.assertEqual(line['sent_text'], GROUPED)
 
     def test_one_voice_is_heard_from_its_labelled_speech(self):
         folder, line, _h = self._open(
@@ -468,6 +487,34 @@ class ThroughTheOpenMic(_Base):
         speech = _wav_bytes(os.path.join(folder, line['speech_file']))
         self.assertEqual([v for _s, _e, v in _runs(speech)], [0])
         self.assertLess(len(speech), wt.STREAM_SAMPLE_RATE * WIDTH // 2)
+
+
+class WordsAFinalDidNotSend(_Base):
+    """The open mic of test_a_final_keeps_whispers_words_inside_labelled_speech
+    (the real handler; the labels drop a word Whisper placed in settled
+    silence), recording: the line holds what was sent, never the decode."""
+
+    def _blip(self, placed):
+        self.switch('5')
+        with mock.patch.object(hr, 'root', lambda: self.root):
+            page = _open_mic_with_a_blip(placed)
+        (folder,) = self.recordings()
+        (line,) = [x for x in _index(folder) if x['event'] == 'final']
+        return page, line, _every_file_text(folder)
+
+    def test_a_dropped_word_is_not_in_the_text_kept(self):
+        page, line, written = self._blip(lambda s, e: _far(s, e) + _inside(s, e))
+        self.assertEqual(page, ['Mama'])
+        self.assertEqual((line['decoded'], line['sent']), (2, 1))
+        self.assertEqual(line['sent_text'], 'Mama')
+        self.assertNotIn('Hello', written)
+
+    def test_a_final_that_sent_nothing_keeps_no_text(self):
+        page, line, written = self._blip(_far)
+        self.assertEqual(page, [])
+        self.assertEqual((line['decoded'], line['sent']), (1, 0))
+        self.assertNotIn('sent_text', line)
+        self.assertNotIn('Hello', written)
 
 
 class ThroughALongCut(_Base):

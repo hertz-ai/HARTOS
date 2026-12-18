@@ -219,7 +219,9 @@ def is_user_facing_error(reply) -> bool:
 
     Recognises exactly the strings this codebase emits for a failure, by
     reference to where they are defined, so rewording one cannot silently stop
-    this check from matching it.
+    this check from matching it.  LLM_GENERIC_ERROR_REPLY is matched as a
+    prefix: replies stored before #453 end "... Please try again." and the
+    builder's read-back (hartos.gather_agentdetails) must still skip them.
     """
     if not isinstance(reply, str):
         return False
@@ -234,7 +236,8 @@ def is_user_facing_error(reply) -> bool:
     # build into work, and nothing shorter is matched.
     if text.startswith(BUILD_INCOMPLETE_REPLY.strip()):
         return True
-    return text in (LLM_LOADING_REPLY.strip(), LLM_GENERIC_ERROR_REPLY.strip())
+    return (text == LLM_LOADING_REPLY.strip()
+            or text.startswith(LLM_GENERIC_ERROR_REPLY.strip()))
 
 
 def is_help_pause(reply) -> bool:
@@ -284,27 +287,110 @@ def is_user_pause(reply) -> bool:
     return reply.strip().startswith(PAUSED_FOR_USER_REPLY_PREFIX)
 
 
-def held_for_another_turn_reply(kept=False) -> str:
+def silent_turn_reply():
+    """The reply of a turn whose own model chose to say nothing (stay_silent;
+    hartos.helper.answer_the_pause writes it at the turn loop's exits): no
+    words, and not a failure.  It is the one no-words reply there is
+    (core.constants.TURN_KEPT, which the chat contract hands on to the
+    readers of /chat), so there is no second one; /chat answers it with the
+    kept shape."""
+    from core.constants import TURN_KEPT
+    return TURN_KEPT
+
+
+def is_silent_turn(reply) -> bool:
+    """True when ``reply`` is silent_turn_reply, by identity.  An empty or
+    missing reply is not: that is a turn that failed to answer, and it is
+    answered as a failure is."""
+    return reply is silent_turn_reply()
+
+
+def stay_silent() -> str:
+    """The tool a turn's own model calls to end the turn with nothing shown
+    or said, on words the open mic heard that were said to no agent and not
+    to this computer (owner 2026-12-15: the agent decides, from the context
+    it has).  Words for another agent are passed on, not silenced.  No
+    arguments.
+
+    It sets the second value of the turn's mark (hartos.helper
+    .choose_silence), so the round ends at the next speaker choice and the
+    turn loop's exits answer with no words; no step, ledger or re-steer
+    state moves.  Silence needs this call: a turn that never calls it, or
+    whose call raises, is answered as before.  Two turns are answered
+    whatever is called: one whose words were typed and sent
+    (thread_local_data.get_open_mic is False), and one in which words
+    already reached the person.  There the call cannot be done, so it is
+    refused the way every tool refuses (core.tool_refusal.ToolRefused, the
+    shape of person_ask's ask_in_the_chat), with the sentence as its note:
+    returned as plain text it read as the step's work
+    (core.constants.tool_reply_is_step_work; sweep conf_1216 F2)."""
+    from core.agent_tool_menu import STAY_SILENT_TOOL
+    from hartos.helper import choose_silence
+    from hartos.threadlocal import thread_local_data
+    if not thread_local_data.get_open_mic():
+        raise ToolRefused(
+            STAY_SILENT_TOOL, 'the turn was not ended (typed_message)',
+            'Follow the note', fields={
+                'status': 'refused', 'refused': 'typed_message',
+                'note': ("This message was typed and sent to you, so this "
+                         "turn is answered. Nothing changed.")})
+    if not choose_silence():
+        raise ToolRefused(
+            STAY_SILENT_TOOL, 'the turn was not ended (words_already_sent)',
+            'Follow the note', fields={
+                'status': 'refused', 'refused': 'words_already_sent',
+                'note': ("Words already reached the person in this turn, so "
+                         "it is answered. Nothing changed.")})
+    return "This turn ends now with nothing shown or said."
+
+
+#: What the model reads about stay_silent on its tool menu: what calling it
+#: does, which words it is for, and that it takes nothing.  Silence is kept
+#: apart from the owner's pass-it-on rule in the same prompt (#363,
+#: integrations.agentic_router.PASS_IT_ON_RULE): words about the agent's
+#: goal, and words it cannot place, are answered; words not about its goal,
+#: whether meant for it, for another agent or for this computer, are passed
+#: on.  The text carries the rule's condition ("not about your goal") and
+#: names its tool (rv_bc40 F1: without the goal scope, an off-goal request
+#: said to the agent read as its own to answer).  The tool's name is
+#: written out because core does not import integrations;
+#: test_the_agent_may_stay_silent_on_speech_not_for_it.py holds it equal to
+#: agentic_router.ASK_AGENT_TOOL.
+STAY_SILENT_DESCRIPTION = (
+    "Ends this turn with nothing shown or said to the person. Only for words "
+    "the always-on microphone heard that were said to no agent and not to "
+    "this computer. Words said to you about your goal are answered as on any "
+    "other turn, and so are words you cannot place. Words that are not about "
+    "your goal and were meant for you, for another agent or for this computer "
+    "are passed on with ask_agent, as your instructions say. Takes no "
+    "arguments.")
+
+
+def stay_silent_closure():
+    """stay_silent as the (name, description, function) tuple the attach
+    paths take (attach_for_names' ``core_tools``).  Not built by
+    build_core_tool_closures, on purpose: every leg, CREATE's per-step
+    attach and request_tools read that list, and this tool reaches only a
+    REUSE turn whose words the open mic heard (reuse_recipe
+    ._reuse_offer_silence)."""
+    from core.agent_tool_menu import STAY_SILENT_TOOL
+    return STAY_SILENT_TOOL, STAY_SILENT_DESCRIPTION, stay_silent
+
+
+def held_for_another_turn_reply() -> str:
     """The sentence a turn answers when it did not start because another turn
     of the same conversation is still running (core.constants
     .HELD_FOR_ANOTHER_TURN_REASON).  It asks for the same message again: the
     held turn read nothing, and its message is in no history (review of
     0ad43fef4).  Written here, beside the predicate that recognises it.
 
-    ``kept``: the person's message was kept (hartos.helper.admit_turn).  The
-    running turn reads it at its next round (hartos.helper.joins_kept_words)
-    and answers it in its own reply, or, when that turn cannot take it, the
-    conversation's next turn reads it once the running one ends.  So the
-    sentence promises an answer along with that one or right after it, not a
-    separate message (review rv_4c0b F3), and asks for nothing.  Owner 2026-11-26 on "Please send the same message again": "it
-    shd be automatically associated and understood in n context".  Same
-    marker either way, so every reader of a hold reads this one as held."""
+    A person's message that was KEPT (hartos.helper.admit_turn) has no
+    sentence: the running turn reads it at its next round (hartos.helper
+    .joins_kept_words) or the conversation's next turn does, and /chat
+    answers it with nothing said (hart_intelligence_entry._admit_chat_turn).
+    Owner 2026-12-15: the app never speaks a canned line for it."""
     from core.constants import (HELD_FOR_ANOTHER_TURN_REASON,
                                 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX)
-    if kept:
-        return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}. "
-                f"I have this message too and will answer it along with that one, "
-                f"or right after it.")
     return (f"{HELD_FOR_ANOTHER_TURN_REPLY_PREFIX} {HELD_FOR_ANOTHER_TURN_REASON}, "
             f"so this message was not read. Please send the same message again "
             f"once that answer arrives.")
@@ -1009,9 +1095,9 @@ def memory_view(agent_data, prompt_id, user_prompt):
 
 def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
     """The refusal of a save that would replace the text saved at ``keys`` in
-    ``store`` with a flag, with an object that only wraps that same text, or
-    with an object (or a list of objects) that holds the key's own name beside
-    other values; None for every other save.
+    ``store`` with a flag, with an empty text, with an object that only wraps
+    that same text, or with an object (or a list of objects) that holds the
+    key's own name beside other values; None for every other save.
 
     A saved text keeps its kind (#282, #295).  Live on the speech agent
     95568353503 (CREATE on the local 4B, 25-26 Nov 2026): the child said
@@ -1026,6 +1112,15 @@ def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
     list or a number stays allowed: an object that adds anything to the saved
     text (a draft gaining its content, a target word its syllable count, a tip
     its word) is a real upgrade, and a list may grow from one item.
+
+    An empty text (or one of only spaces, the same blank this reads at the
+    saved side) is refused too.  Live on 16 Dec 2026, installed build #52: a
+    list agent's save step sent "" over the key that held the person's list,
+    after a refused step, and the list was gone.  Over this desktop's 9,342
+    memory-graph saves an empty value went over a saved text 10 times: ""
+    that once, and null 9 times, 6 of them a practice agent clearing a result
+    key that it saved again later (within a minute in 4).  So null stays
+    allowed, the way to clear a key, and the reply says so.
 
     Never splits the object into keys: an invented record that holds its own
     key (last_attempt {"child_name": "Liam", "home_language": "English", ...})
@@ -1049,6 +1144,12 @@ def _saved_text_refusal(key, keys, store, value) -> Optional[ToolRefused]:
                    f"replace it with a flag")
         fix = ("Save the value itself as text under this key, or save the flag "
                "under a key of its own")
+    elif isinstance(value, str) and not value.strip():
+        problem = (f"{key} holds the text {said}, and the value you sent is an "
+                   f"empty text, which would erase it")
+        fix = ("Save the new text under this key if there is one, else save "
+               "nothing here. Only if the person asked to clear it, save null "
+               "under this key")
     elif (isinstance(value, dict) and len(value) == 1
           and next(iter(value.values())) == saved):
         problem = (f"{key} holds the text {said}, and the value you sent only wraps "
@@ -2484,7 +2585,7 @@ def build_core_tool_closures(ctx):
             _kept = _saved_text_refusal(key, keys, d, validated_value)
             if _kept:
                 tool_logger.warning(f"save_data_in_memory refused: {key!r} holds "
-                                    f"text, and the value would replace its kind")
+                                    f"text, and the value would replace it")
                 raise _kept
             for k in keys[:-1]:
                 d = d.setdefault(k, {})
@@ -3375,8 +3476,14 @@ def build_core_tool_closures(ctx):
         Balance is computed HERE (total - advance), never by the model -
         money math is deterministic code. render='image' additionally
         produces the branded PNG (logo saved once via set_receipt_logo)
-        and appends a [[MEDIA:<path>]] marker that the channel reply path
-        converts into a real image attachment on the same channel.
+        and puts it in the person's outbox for the turn this call runs in,
+        so that turn's reply carries it as ``media``, whatever the model
+        writes; a channel reply sends it as an image on the same channel.
+        The model is given no path: on build #52 it left the old
+        [[MEDIA:]] marker out of its message and later made a link up.  A
+        run with no turn (a scheduled one) has no reply to carry it, so it
+        is given the picture's /uploads URL and told to show it the way
+        its prompt shows (reuse_recipe.response_format_template).
 
         Reuses the memory tools' store (save_data_in_memory / get_data_by_key,
         the person's own memory for this agent: memory_view) as the "template
@@ -3387,7 +3494,7 @@ def build_core_tool_closures(ctx):
         over the same channel the request arrived on (WhatsApp, etc.).
         """
         from integrations.service_tools.receipt_image import (
-            compute_balance, render_receipt_png)
+            compute_balance, receipt_picture, render_receipt_png)
         balance = compute_balance(amount, advance) or ""
         # The template as saved: the get_data_by_key tool pages what the model
         # reads, and a paged template printed its page note into the receipt.
@@ -3417,7 +3524,19 @@ def build_core_tool_closures(ctx):
         if not png:
             return (text + "\n(Image receipt unavailable on this install - "
                     "sent as text instead.)")
-        return text + "\n[[MEDIA:" + png + "]]"
+        from core.llm_outbound_logger import turn_request_id
+        from hartos.helper import MEDIA_REPLY_KEY, media_items_for
+        picture = receipt_picture(png)
+        turn = turn_request_id()
+        if not turn:
+            return (text + "\nThe receipt picture is ready. To show it, add "
+                    + json.dumps(picture) + ' to the "' + MEDIA_REPLY_KEY
+                    + '" list of your message.')
+        if media_items_for(user_id, [picture], prompt_id=prompt_id,
+                           request_id=turn):
+            return text + "\n(The receipt picture goes with your reply.)"
+        return (text + "\n(The receipt picture could not be attached, so "
+                "the receipt goes in words only.)")
 
     tools.append((
         "generate_receipt",

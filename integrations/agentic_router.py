@@ -15,6 +15,7 @@ the Agentic_Router tool — no keyword heuristics needed.
 import json
 import logging
 import os
+import re
 import threading
 from typing import Annotated, Dict, List, Optional
 
@@ -69,8 +70,13 @@ def find_matching_agent(prompt: str, prompts_dir: str = None) -> Optional[Dict]:
         if text.upper() == 'NONE' or not text:
             return None
 
+        # The id as a whole word: a plain `in` read an answer naming
+        # 1794820266612 as agent 82, whose row comes first (82 of 1,000).
+        # A row with no id is never the match; an id may be an int.
         for a in agent_summaries:
-            if a['id'] in text:
+            row_id = '' if a['id'] is None else str(a['id']).strip()
+            if row_id and re.search(
+                    rf"(?<![\w-]){re.escape(row_id)}(?![\w-])", text):
                 return {
                     'agent_id': a['id'],
                     'name': a['name'],
@@ -186,7 +192,6 @@ def generate_plan_steps(prompt: str, matched_agent: Optional[Dict] = None) -> Li
         )
 
         text = result.content if hasattr(result, 'content') else str(result)
-        import re
         match = re.search(r'\[.*\]', text, re.DOTALL)
         if match:
             steps = json.loads(match.group())
@@ -414,7 +419,12 @@ def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
                      who: str, request_id: Optional[str] = None) -> Optional[str]:
     """What agent ``prompt_id`` answers ``prompt``, asked as ``person_id`` on
     this node's own /chat, or None (with a warning starting ``who``) when
-    /chat is not reached or gives no reply.
+    /chat is not reached or gives no reply, or TURN_KEPT (channels
+    .chat_contract; ``reply is TURN_KEPT``) when /chat kept the words for
+    the turn that conversation is still answering: no words now, and no
+    failure, since that turn answers them.  Every caller tells the three
+    apart: for TURN_KEPT it says nothing, answers no other way and asks for
+    nothing again (owner 2026-12-15; review rv_kept F2).
 
     The turn is built by the contract every turn sent for a person uses
     (channels.chat_contract) and sent by the one /chat client
@@ -436,7 +446,8 @@ def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
     from core.chat_client import post_chat
     from core.port_registry import get_local_backend_url
     from integrations.channels.chat_contract import (
-        agent_turn_timeout, chat_turn_answer, chat_turn_request, chat_turn_result)
+        TURN_KEPT, agent_turn_timeout, chat_turn_answer, chat_turn_kept,
+        chat_turn_request, chat_turn_result)
     payload, headers = chat_turn_request(
         person_id, prompt_id, prompt, create_agent=False, media_mode='text',
         channel_context=channel_context,
@@ -448,6 +459,10 @@ def agent_turn_reply(person_id, prompt_id, prompt: str, channel_context: Dict,
     except Exception as e:
         logger.warning("%s: /chat not reached (%s)", who, e)
         return None
+    if chat_turn_kept(status, body):
+        logger.info("%s: /chat kept the words for the turn it is still "
+                    "answering; no reply now", who)
+        return TURN_KEPT
     reply = chat_turn_answer(status, body)
     if reply is None:
         logger.warning("%s: /chat answered %s with no reply (%s)", who, status,
@@ -598,6 +613,12 @@ def ask_agent_tool(user_id, prompt_id):
                     _waiting_on_an_ask[(person, asker)] = left
                 else:
                     _waiting_on_an_ask.pop((person, asker), None)
+        from integrations.channels.chat_contract import TURN_KEPT
+        if reply is TURN_KEPT:
+            return (f"{name} is in the middle of a turn for this person, and "
+                    f"your question joined that turn: it is answered there, "
+                    f"not here. Do not ask it again. Carry on with your own "
+                    f"part.")
         if reply is None:
             return (f"{name} did not answer (its turn failed or this "
                     f"computer's model was busy). Ask it once more, or do this "
@@ -651,7 +672,10 @@ def _dispatch_to_agent_worker(agent_id: str, prompt: str, context: Dict):
     #
     # When /chat gives no reply (_call_turn_reply returns None and says
     # why), the plain model below answers, so the person is not met with
-    # silence.
+    # silence.  When /chat KEPT the words for the turn the agent is still
+    # answering (TURN_KEPT), that turn answers them: nothing is said or
+    # posted here, and the plain model is not asked for a second answer
+    # (review rv_kept F2; Nunba's /chat stops the same way, rv_36c0 F1).
     reply_text: Optional[str] = None
     use_chat = (
         os.environ.get('HEVOLVE_FLAG_DISPATCH_VIA_CHAT', '').strip().lower()
@@ -659,6 +683,9 @@ def _dispatch_to_agent_worker(agent_id: str, prompt: str, context: Dict):
     )
     if (context or {}).get('source_kind') == 'call' or use_chat:
         reply_text = _call_turn_reply(agent_id, rewritten, context or {})
+        from integrations.channels.chat_contract import TURN_KEPT
+        if reply_text is TURN_KEPT:
+            return
 
     if not reply_text:
         try:

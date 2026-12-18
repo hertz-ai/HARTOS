@@ -177,10 +177,10 @@ def test_with_no_measurement_live_takes_gpu_by_the_budget_only(vm):
     assert vm.suggest_offload_mode('avatarforcing', need='async') == 'cpu_only'
 
 
-def _probe_just_closed(vm):
+def _probe_just_closed(vm, tool='avatarforcing', mode='gpu'):
     """A speed probe was opened and its window has passed: the next one is an hour away."""
     import time
-    vm._speed_probes = {('avatarforcing', 'gpu'): time.time() - vm_mod.SPEED_PROBE_WINDOW_S - 1}
+    vm._speed_probes = {(tool, mode): time.time() - vm_mod.SPEED_PROBE_WINDOW_S - 1}
 
 
 def test_a_gpu_measured_under_real_time_is_not_live(vm):
@@ -232,6 +232,44 @@ def test_a_slow_gpu_is_tried_again_once_an_hour_so_new_runs_can_replace_old_ones
     assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'  # window over
     now[0] += vm_mod.SPEED_PROBE_EVERY_S
     assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'  # an hour on: again
+
+
+# ── #316: shared runs are slow runs, and a shared card is not a slow card ─────────────────────
+# Desktop build #54, 17 Dec 2026, 18 live replies: the face made 37.4 fps while the chat model was
+# quiet and 17.1 fps while it wrote on the same card (it needs 25).  The owner's agent was voice
+# only at 11:42 and 11:54 with 1.5 GB free for a 1.0 GB start.
+
+def test_a_card_that_kept_real_time_twice_may_start_the_face_though_shared_runs_were_slow(vm):
+    for r in (0.682, 1.183, 0.688, 0.463, 1.09):     # the five runs kept on the desktop that day
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.525, rtf=r)
+    _probe_just_closed(vm)
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'gpu'
+
+
+def test_one_fast_run_alone_does_not_make_a_slow_card_live(vm):
+    for r in (0.682, 1.183, 0.688, 0.463, 0.9):
+        vm.record_mode_measurement('avatarforcing', 'gpu', peak_gb=0.525, rtf=r)
+    _probe_just_closed(vm)
+    assert vm.suggest_offload_mode('avatarforcing', need='live') == 'cpu_only'
+
+
+def test_the_cpu_rule_still_asks_the_typical_run(vm):
+    """Owner 30 Nov: inference on the CPU that is not real time is not used for a live task."""
+    for r in (0.682, 1.183, 0.688, 0.463, 1.09):
+        vm.record_mode_measurement('avatarforcing', 'cpu', rtf=r)
+    _probe_just_closed(vm, mode='cpu')
+    assert vm.cpu_keeps_up('avatarforcing') is False
+
+
+@pytest.mark.parametrize('mode,kept', [
+    ('gpu', (88.3, 65.2, 26.6, 97.2, 41.2)), ('igpu', (23.9, 7.4, 21.3, 5.1, 13.9))])
+def test_the_speech_labellers_measured_runs_stay_live(vm, mode, kept):
+    """The same rule judges it; these are its runs kept on the desktop, 17 Dec."""
+    from integrations.audio.speaker_turns import TURNS_MODEL_ID
+    for r in kept:
+        vm.record_mode_measurement(TURNS_MODEL_ID, mode, rtf=r)
+    _probe_just_closed(vm, TURNS_MODEL_ID, mode)
+    assert vm._live_enough(TURNS_MODEL_ID, mode) is True
 
 
 def test_no_cuda_is_heard_and_never_tries_a_mode(vm):
