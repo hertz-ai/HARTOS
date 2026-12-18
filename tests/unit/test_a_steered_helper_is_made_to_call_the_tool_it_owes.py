@@ -362,11 +362,14 @@ def h(_client_code, create_env, tmp_path, monkeypatch):
                 cache.pop(up, None)
         lh._groupchat_registry.pop(up, None)
 
-    def write_flow(step_text):
-        flow = [{'action': step_text, 'action_id': 1, 'persona': 'Planner',
-                 'can_perform_without_user_input': 'yes', 'recipe': []},
-                {'action': STEP_NEXT, 'action_id': 2, 'persona': 'Planner',
-                 'can_perform_without_user_input': 'yes', 'recipe': []}]
+    def write_flow(step_text, next_step=STEP_NEXT):
+        # ``next_step=None`` writes a one-step flow: the step under test is
+        # then the flow's last, the only place the #436 written-answer hold
+        # reads (test_a_step_that_ignores_its_named_tool_is_made_to_call_it).
+        steps = [step_text] + ([next_step] if next_step else [])
+        flow = [{'action': text, 'action_id': i, 'persona': 'Planner',
+                 'can_perform_without_user_input': 'yes', 'recipe': []}
+                for i, text in enumerate(steps, 1)]
         (env.prompts / f'{PROMPT_ID}.json').write_text(json.dumps({
             'personas': [{'name': 'Planner', 'description': 'plans the day'}],
             'goal': "Tell the person today's weather", 'agent_name': 'weather.buddy',
@@ -380,8 +383,8 @@ def h(_client_code, create_env, tmp_path, monkeypatch):
                 json.dumps(dict(action, status='done')), encoding='utf-8')
 
     def build(step_text=STEP_SEND, config=(LOCAL_ENTRY,), user_id=USER_ID,
-              request_id=RID):
-        write_flow(step_text)
+              request_id=RID, next_step=STEP_NEXT):
+        write_flow(step_text, next_step)
         assert set_persona(user_id, PROMPT_ID, 'Planner', ['Planner']) == 'Planner'
         up = f'{user_id}_{PROMPT_ID}'
         _forget(up)

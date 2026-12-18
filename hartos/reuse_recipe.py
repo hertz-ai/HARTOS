@@ -4937,6 +4937,42 @@ def _reuse_steers_spent(user_prompt, action_id):
     fabrication gate, its receipt pick and the commit, on one counter."""
     return _reuse_resteer_counts.get((user_prompt, action_id), 0) >= _REUSE_FAB_STEER_MAX
 
+
+def _reuse_record_tool_refusal(user_prompt, action_id, tools):
+    """Spend one of the action's re-steers and record the tools it still
+    owes, for _reuse_fab_steer_message and _reuse_tool_to_force to read.
+    Returns the attempt number, or 0 with nothing written when the re-steers
+    are spent; what a spent budget means is the caller's to decide.
+
+    The one writer of a tool refusal.  The fabrication gate
+    (_advance_reuse_action) calls it when a 'completed' verdict is checked
+    and gives the step up when it answers 0.  The round loop
+    (get_agent_response) calls it where it would post the autonomy nudge,
+    and posts the nudge when it answers 0: live 18 Dec 2026, a step naming
+    get_data_by_key made 15 identical ask_person calls, 12 of them refused,
+    and got 3 identical nudges before any verdict was checked."""
+    _rk = (user_prompt, action_id)
+    _n = _reuse_resteer_counts.get(_rk, 0)
+    if _n >= _REUSE_FAB_STEER_MAX:
+        return 0
+    _reuse_resteer_counts[_rk] = _n + 1
+    _reuse_fab_pending[_rk] = list(tools)
+    return _n + 1
+
+
+def _reuse_take_back_tool_refusal(user_prompt, action_id):
+    """Undo one _reuse_record_tool_refusal that no re-steer was posted for:
+    the record goes and its re-steer is given back.  For the round loop,
+    which records first because _reuse_tool_to_force reads the record, and
+    posts the nudge instead where that answers None."""
+    _rk = (user_prompt, action_id)
+    _reuse_fab_pending.pop(_rk, None)
+    _n = _reuse_resteer_counts.get(_rk, 0)
+    if _n > 1:
+        _reuse_resteer_counts[_rk] = _n - 1
+    else:
+        _reuse_resteer_counts.pop(_rk, None)
+
 # Re-asks of the verifier per (user_prompt, action_id): a verdict that names
 # another action of the flow is asked again up to _REUSE_FAB_STEER_MAX times
 # per run.  Its own budget, not the fabrication gate's: re-asks spent on
@@ -7893,6 +7929,46 @@ def _reuse_forced_tool_reply(recipient, messages=None, sender=None, config=None)
     return True, (text if text is not None else '')
 
 
+def _reuse_post_resteer(user_prompt, action_id, manager, chat_instructor,
+                        advanced_latch=None):
+    """Post the re-steer for the refusal recorded on this action, binding
+    the Helper's next model call to the one tool it owes where #444 allows
+    (_reuse_tool_to_force).  True when a re-steer was posted and its round
+    ran; False, posting nothing, when no refusal is recorded.
+
+    The one poster of a re-steer and the one place the Helper's mark is set
+    and cleared.  _advance_or_steer calls it when the gate refused an
+    advance.  The round loop (get_agent_response) calls it in place of the
+    autonomy nudge, for a step that asked nobody and never called the one
+    tool it names (live 18 Dec 2026: such a step was nudged 3 times in the
+    same words while the model made 15 identical calls of another tool)."""
+    # A steer owing one never-called tool binds the Helper's next model
+    # call to it (#444); read before the steer text pops the records.
+    _forced = _reuse_tool_to_force(user_prompt, action_id)
+    steer_message = _reuse_fab_steer_message(user_prompt, action_id)
+    if not steer_message:
+        return False
+    if advanced_latch is not None:
+        advanced_latch.discard(action_id)
+    _forced_seat = None
+    if _forced is not None:
+        _forced_seat, _forced_tool = _forced
+        _forced_seat._hart_forced_tool = _forced_tool
+        current_app.logger.info(
+            f"[FORCED-TOOL] action {action_id}: the Helper's next model call "
+            f"must call {_forced_tool} for session: {user_prompt}")
+    try:
+        chat_instructor.initiate_chat(
+            recipient=manager, message=steer_message,
+            clear_history=False, silent=False)
+    finally:
+        # The mark never outlives the steered round: the Helper may not
+        # have spoken in it, or the round raised first.
+        if _forced_seat is not None:
+            _forced_seat._hart_forced_tool = None
+    return True
+
+
 def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
                       manager, chat_instructor,
                       claimed_action_id=None, advanced_latch=None):
@@ -8026,31 +8102,8 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
         # refusal wants the tool actually run, a no-output refusal wants the
         # text written, a misnumbered verdict wants the verifier to judge
         # this action.  Steer instead of ending the turn.
-        # A steer owing one never-called tool binds the Helper's next model
-        # call to it (#444); read before the steer text pops the records.
-        _forced = _reuse_tool_to_force(user_prompt, action_id)
-        steer_message = _reuse_fab_steer_message(user_prompt, action_id)
-        if not steer_message:
-            return False
-        if advanced_latch is not None:
-            advanced_latch.discard(action_id)
-        _forced_seat = None
-        if _forced is not None:
-            _forced_seat, _forced_tool = _forced
-            _forced_seat._hart_forced_tool = _forced_tool
-            current_app.logger.info(
-                f"[FORCED-TOOL] action {action_id}: the Helper's next model call "
-                f"must call {_forced_tool} for session: {user_prompt}")
-        try:
-            chat_instructor.initiate_chat(
-                recipient=manager, message=steer_message,
-                clear_history=False, silent=False)
-        finally:
-            # The mark never outlives the steered round: the Helper may not
-            # have spoken in it, or the round raised first.
-            if _forced_seat is not None:
-                _forced_seat._hart_forced_tool = None
-        return True
+        return _reuse_post_resteer(user_prompt, action_id, manager,
+                                   chat_instructor, advanced_latch)
 
     chat_instructor.initiate_chat(
         recipient=manager,
@@ -9217,14 +9270,57 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
 
                 # The step has not asked the person this run, so it runs on
                 # its own (_reuse_runs_alone: the coin rule, owner 2026-12-02).
-                if _reuse_runs_alone(
-                        user_prompt, user_tasks[user_prompt].current_action, group_chat):
-                    current_app.logger.info('step has asked nobody this run: nudging it on')
-                    message = _REUSE_AUTONOMY_NUDGE
-                    # chat_instructor, not helper — same reason as the
-                    # StatusVerifier injection above: instructions must enter
-                    # the group as user-role turns.
-                    chat_instructor.initiate_chat(recipient=manager, message=message, clear_history=False, silent=False)
+                _alone_action = user_tasks[user_prompt].current_action
+                if _reuse_runs_alone(user_prompt, _alone_action, group_chat):
+                    # A step that owes ONE tool it never called is not nudged
+                    # in general words again: this round is a re-steer naming
+                    # the tool, with the Helper's next call bound to it
+                    # (#444), through the gate's own writer and the advance
+                    # door's own poster.  Live 18 Dec 2026 (request
+                    # walk1218_1797562722186): a step naming get_data_by_key
+                    # made 15 identical ask_person calls, 12 of them refused
+                    # the same way, under 3 identical nudges; #444 first
+                    # fired at call 19, when a 'completed' verdict was
+                    # checked.  The seed round was the model's own chance.
+                    # Only where #444 itself forces (_reuse_tool_to_force:
+                    # not a choice of tools, a tool that ran and failed, a
+                    # hosted Helper or a tool it does not hold); anywhere
+                    # else the record is taken back and the nudge is posted
+                    # as before.  Not the #436 step, whose written answer the
+                    # turn returns.  It spends the gate's one re-steer
+                    # budget; with that spent the nudge is posted, and the
+                    # step is never given up here: that is decided only when
+                    # a verdict is checked (_advance_reuse_action).
+                    _owed = _reuse_outstanding_tools(user_prompt, _alone_action, group_chat)
+                    _resteered = False
+                    if (_owed
+                            and _reuse_written_answer_stands(
+                                user_prompt, _alone_action, group_chat, _owed,
+                                _reuse_step_referenced_tools(
+                                    user_prompt, _alone_action, group_chat),
+                                _reuse_turn_request_id(user_prompt)) is None):
+                        _attempt = _reuse_record_tool_refusal(
+                            user_prompt, _alone_action, _owed)
+                        if _attempt and _reuse_tool_to_force(
+                                user_prompt, _alone_action) is None:
+                            _reuse_take_back_tool_refusal(user_prompt, _alone_action)
+                        elif _attempt:
+                            current_app.logger.info(
+                                f"[REUSE-NUDGE] action {_alone_action} asked nobody "
+                                f"and never called {_owed[0]}, the one tool its "
+                                f"step names: re-steering it to that tool in "
+                                f"place of the nudge (re-steer {_attempt}/"
+                                f"{_REUSE_FAB_STEER_MAX}) for session: {user_prompt}")
+                            _resteered = _reuse_post_resteer(
+                                user_prompt, _alone_action, manager,
+                                chat_instructor, _reuse_advanced_actions)
+                    if not _resteered:
+                        current_app.logger.info('step has asked nobody this run: nudging it on')
+                        message = _REUSE_AUTONOMY_NUDGE
+                        # chat_instructor, not helper — same reason as the
+                        # StatusVerifier injection above: instructions must enter
+                        # the group as user-role turns.
+                        chat_instructor.initiate_chat(recipient=manager, message=message, clear_history=False, silent=False)
 
             except Exception as e:
                 # A rate limit is not a round to retry.  The shared endpoint
@@ -9905,6 +10001,30 @@ def _start_reuse_action(user_prompt, action_id, reason):
                           f"{reason}: starting")
 
 
+def _reuse_written_answer_stands(user_prompt, action_id, group_chat, owed,
+                                 referenced, turn_request_id):
+    """The Assistant's written answer, when it stands as this step's
+    delivery (#436), else None.  All of: the send is the only tool owed
+    (``owed``) and the only one the step's words name (``referenced``); a
+    person's own turn, by the turn's own id; the last step of its flow; and
+    the answer is the Assistant's own line (the receipt finder's pair).  The
+    reasons for each bound are at the gate's call in _advance_reuse_action.
+
+    One rule for the two places that would otherwise order a send of an
+    answer the turn already returns: the gate, which then holds the step for
+    the person's reply, and the round loop's nudge site, which then posts
+    the nudge and forces no send (review rv_wrongtool1218_design, R2)."""
+    if not (set(owed) == {SEND_TOOL}
+            and _reuse_names_only_the_ask_tool(referenced)
+            and _reuse_request_is_a_person(turn_request_id)
+            and action_id == len(user_tasks[user_prompt].actions)):
+        return None
+    _written = _reuse_written_answer(group_chat)
+    if isinstance(_written, dict) and is_written_answer(_written):
+        return _written
+    return None
+
+
 def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt_id=None,
                           claimed_action_id=None):
     """
@@ -10120,20 +10240,18 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
             # the last step of its flow (a line written mid-flow is a check,
             # not the answer); the Assistant's own line, the receipt finder's
             # pair (the walker alone returns another seat's tool output).
-            if (set(_fab) == {SEND_TOOL}
-                    and _reuse_names_only_the_ask_tool(_referenced)
-                    and _reuse_request_is_a_person(_turn_request_id)
-                    and current_action_id == len(user_tasks[user_prompt].actions)):
-                _written = _reuse_written_answer(_gc)
-                if (isinstance(_written, dict) and is_written_answer(_written)
-                        and _reuse_note_ask_and_wait(
-                            user_prompt, current_action_id, _gc,
-                            returned_text=_written.get('content'))):
-                    current_app.logger.info(
-                        f"[WRITTEN-ANSWER] action {current_action_id} wrote its "
-                        f"answer instead of sending it; the turn returns it to "
-                        f"the person and the step waits for the reply")
-                    return None, False
+            _written = _reuse_written_answer_stands(
+                user_prompt, current_action_id, _gc, _fab, _referenced,
+                _turn_request_id)
+            if (_written is not None
+                    and _reuse_note_ask_and_wait(
+                        user_prompt, current_action_id, _gc,
+                        returned_text=_written.get('content'))):
+                current_app.logger.info(
+                    f"[WRITTEN-ANSWER] action {current_action_id} wrote its "
+                    f"answer instead of sending it; the turn returns it to "
+                    f"the person and the step waits for the reply")
+                return None, False
             # A step the verifier already refused, whose person has their
             # answer, is not driven on by a verdict for ANOTHER step.  Live
             # 16 Dec 2026 01:30 IST (request h91live_480c1f56, a list agent's
@@ -10161,10 +10279,9 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                 return None, False
             _rk = (user_prompt, current_action_id)
             if _fab:
-                _n = _reuse_resteer_counts.get(_rk, 0)
-                if _n < _REUSE_FAB_STEER_MAX:
-                    _reuse_resteer_counts[_rk] = _n + 1
-                    _reuse_fab_pending[_rk] = list(_fab)
+                _attempt = _reuse_record_tool_refusal(
+                    user_prompt, current_action_id, _fab)
+                if _attempt:
                     # "no real result" not "never executed": since a6fd615e5
                     # this also holds a tool that RAN and returned one of
                     # TOOL_FAILURE_RESULTS.  Live 2026-09-07 03:03:12 the
@@ -10176,7 +10293,7 @@ def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt
                         f"{current_action_id}: its tool(s) {_fab} produced no real "
                         f"result (never called, or ran and returned a failure) "
                         f"— re-steering the agent to run "
-                        f"them (attempt {_n + 1}/{_REUSE_FAB_STEER_MAX})")
+                        f"them (attempt {_attempt}/{_REUSE_FAB_STEER_MAX})")
                     return None, False
                 current_app.logger.error(
                     f"[FABRICATED-COMPLETE] action {current_action_id} still claims "

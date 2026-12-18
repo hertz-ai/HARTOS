@@ -61,10 +61,61 @@ class ReuseFabricationResteers(unittest.TestCase):
                          "the one-shot budget must not come back — it is what "
                          "let a fabricated completion advance on the 2nd claim")
 
+    def _function(self, name):
+        found = [n for n in ast.walk(self.tree)
+                 if isinstance(n, ast.FunctionDef) and n.name == name]
+        self.assertEqual(len(found), 1, f"{name} must be defined exactly once")
+        return found[0]
+
+    @staticmethod
+    def _names_called(func):
+        return {n.func.id for n in ast.walk(func)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+
+    @staticmethod
+    def _pending_writes(node):
+        """Every `_reuse_fab_pending[...] = value` under ``node``."""
+        return [n for n in ast.walk(node)
+                if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Subscript)
+                        and getattr(t.value, 'id', None) == '_reuse_fab_pending'
+                        for t in n.targets)]
+
     def test_gate_records_unrun_tools_for_the_caller(self):
-        self.assertIn('_reuse_fab_pending[_rk] = list(_fab)', self.src,
+        # Each refusal must record WHICH tools never ran so the caller can
+        # name them when steering.  The record has one writer,
+        # _reuse_record_tool_refusal, and the gate goes through it.
+        self.assertIn('_reuse_fab_pending[_rk] = list(tools)', self.src,
                       "each refusal must record WHICH tools never ran so the "
                       "caller can name them when steering")
+        writer = self._function('_reuse_record_tool_refusal')
+        self.assertEqual(
+            len(self._pending_writes(writer)), 1,
+            "_reuse_record_tool_refusal must write the record exactly once")
+        self.assertIn(
+            '_reuse_record_tool_refusal',
+            self._names_called(self._function('_advance_reuse_action')),
+            "the fabrication gate must record its refusal through the one "
+            "writer")
+        # The only other writes are the two sentinel records the gate already
+        # made (no output / another action named): a list literal that opens
+        # with a *_SENTINEL name.  Any other write is a second writer of the
+        # tool record.
+        writer_writes = {id(n) for n in self._pending_writes(writer)}
+        others = [n for n in self._pending_writes(self.tree)
+                  if id(n) not in writer_writes]
+        for node in others:
+            first = (node.value.elts[0]
+                     if isinstance(node.value, ast.List) and node.value.elts
+                     else None)
+            self.assertTrue(
+                isinstance(first, ast.Name) and first.id.endswith('_SENTINEL'),
+                f"line {node.lineno} writes _reuse_fab_pending outside "
+                f"_reuse_record_tool_refusal — a second writer is back")
+        self.assertEqual(
+            len(others), 2,
+            f"expected the two sentinel records only; found {len(others)} "
+            f"writes outside _reuse_record_tool_refusal")
 
     def test_exhausted_evidence_records_retryable_failure(self):
         self.assertIn('ActionState.GAVE_UP', self.src,
@@ -101,7 +152,7 @@ class ReuseFabricationResteers(unittest.TestCase):
         self.assertEqual(
             n_steer, 1,
             f"_reuse_fab_steer_message must have exactly ONE caller "
-            f"(_advance_or_steer); found {n_steer} — an inline copy is back")
+            f"(_reuse_post_resteer); found {n_steer} — an inline copy is back")
 
     def test_helper_is_the_only_advance_caller(self):
         # Prove by AST that the one call sits inside _advance_or_steer, not
@@ -116,7 +167,30 @@ class ReuseFabricationResteers(unittest.TestCase):
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
         }
         self.assertIn('_advance_reuse_action', called)
-        self.assertIn('_reuse_fab_steer_message', called)
+        # The steer is posted by the one poster, _reuse_post_resteer, which
+        # _advance_or_steer calls on a refusal; the steer text has exactly
+        # one caller and it is that poster.
+        self.assertIn('_reuse_post_resteer', called)
+        self.assertIn(
+            '_reuse_fab_steer_message',
+            self._names_called(self._function('_reuse_post_resteer')),
+            "_reuse_post_resteer must be the caller of the steer text")
+        steer_callers = [
+            f.name for f in ast.walk(self.tree)
+            if isinstance(f, ast.FunctionDef)
+            and '_reuse_fab_steer_message' in self._names_called(f)]
+        self.assertEqual(
+            steer_callers, ['_reuse_post_resteer'],
+            f"_reuse_fab_steer_message must be called only from "
+            f"_reuse_post_resteer; found {steer_callers}")
+        advance_callers = [
+            f.name for f in ast.walk(self.tree)
+            if isinstance(f, ast.FunctionDef)
+            and '_advance_reuse_action' in self._names_called(f)]
+        self.assertEqual(
+            advance_callers, ['_advance_or_steer'],
+            f"_advance_reuse_action must be called only from "
+            f"_advance_or_steer; found {advance_callers}")
 
     def test_hallucination_check_is_not_duplicated(self):
         # Four reuse sites each had their own copy of this warning, and the
