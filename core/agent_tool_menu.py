@@ -21,6 +21,20 @@ tool_logger = logging.getLogger('tool_execution')
 #: the model to use it, so none of them can name a tool that is not there.
 ASK_PERSON_TOOL = 'ask_person'
 
+#: The name of the tool a turn's own model calls to end the turn with nothing
+#: shown or said, on words the open mic heard (core.agent_tools.stay_silent).
+#: Read by the turn's mark, the REUSE seed line that names it and the per-turn
+#: attach, so none of them can name a tool that is not there.
+STAY_SILENT_TOOL = 'stay_silent'
+
+#: The name of the tool that reads back what is saved at a key
+#: (core.agent_tools.build_core_tool_closures).  It is also how a model reads
+#: the text the wire cut out of its request: the wire's note names it
+#: (core.llm_outbound_logger, the elided pointers).  Read by this menu and by
+#: the per-action schema fit, which keeps it on every step
+#: (reuse_recipe._attach_named_tools_for_action).
+GET_DATA_BY_KEY_TOOL = 'get_data_by_key'
+
 #: How an ask is shaped, as the ask tool's component parameter tells the model
 #: (integrations.agent_engine.person_ask.ask_person_tool): a reason always, and
 #: no agent's purpose held up as the example.  "type" is named first: opening
@@ -88,7 +102,7 @@ def register_dual(helper, executor, func, name: str, description: str):
 # reuse_recipe (see the #511 name-collision note at its definition).
 MAIN_LEG_CORE_TOOLS = frozenset({
     'txt2img', 'img2txt', 'save_data_in_memory', 'get_saved_metadata',
-    'get_data_by_key', 'get_user_id', 'get_prompt_id', 'Generate_video',
+    GET_DATA_BY_KEY_TOOL, 'get_user_id', 'get_prompt_id', 'Generate_video',
     'get_user_uploaded_file', 'get_user_camera_inp', 'get_chat_history',
     'search_visual_history', 'search_long_term_memory',
     'save_to_long_term_memory',
@@ -167,8 +181,13 @@ COMMAND_TOOLS = frozenset({'Shell_Command'})
 #: schema tokens a leg).  command_tools() still hands a coding goal only the
 #: command tools.  ask_agent (integrations.agentic_router.ask_agent_tool) too:
 #: a step that names it gets it; rv_ask F1 on d89ba714c, it rode the time and
-#: visual legs at 637 schema characters a leg.
-ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser', 'ask_agent'})
+#: visual legs at 637 schema characters a leg.  stay_silent (STAY_SILENT_TOOL)
+#: too: only a REUSE turn whose words the open mic heard attaches it, for
+#: that turn (reuse_recipe._reuse_offer_silence).  On the always-on set it
+#: would reach CREATE, whose trace banker saves a called tool as a step, and
+#: REUSE would then owe that step the tool: silence by rote (rv_silent F2).
+ON_NEED_TOOLS = COMMAND_TOOLS | frozenset({'Agent_Browser', 'ask_agent',
+                                           STAY_SILENT_TOOL})
 
 CREATE_LEG_EXTRA_TOOLS = frozenset({
     'create_code_shard', 'get_coding_benchmarks',
@@ -529,23 +548,42 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
          ``attach_for_names`` attached precisely because the recipe names them.
          Pruning them would undo the one authoritative selector.
       3. ``MAIN_LEG_CORE_TOOLS`` — the set the leg is built around and the
-         only set the passing bodies carry.
+         only set the passing bodies carry.  Kept ahead of group 4 on a step
+         that names no tool; on a step that names its tools it is deferred
+         with group 4 (below).
       4. everything else, in the order the agent already holds it (stable, so
          two turns with the same geometry prune the same way).
 
     A STEP THAT NAMES ITS TOOLS (``step_names_tools=True``, the per-action
     door when the step's own recipe names at least one tool) keeps groups 1
-    to 3 and defers group 4 whether or not it fits.  The room above is what
-    the schema MAY take, measured against a fixed floor for the messages; it
-    says nothing of what this step's messages need.  Live 28 Nov 2026, build
-    #8, News Channel agent, request 1795887518 (hartos-3b's RCA #319): the
-    crawl step named one tool ("Tier-1 named attach: action 1 names
-    ['crawl4ai_crawl'] -> 1 tools") and was sent 54, about 6.3k tokens of a
-    12,288 window, because 54 fit under the 8,704 room.  The wire trim then
-    cut the step's own crawl result to its 64-token floor, and the model
+    and 2 and defers groups 3 and 4 whether or not they fit.  The room above
+    is what the schema MAY take, measured against a fixed floor for the
+    messages; it says nothing of what this step's messages need.  Live 28 Nov
+    2026, build #8, News Channel agent, request 1795887518 (hartos-3b's RCA
+    #319): the crawl step named one tool ("Tier-1 named attach: action 1
+    names ['crawl4ai_crawl'] -> 1 tools") and was sent 54, about 6.3k tokens
+    of a 12,288 window, because 54 fit under the 8,704 room.  The wire trim
+    then cut the step's own crawl result to its 64-token floor, and the model
     wrote three stories with links that do not exist.  The recipe is the
     authority on what the step uses; everything else stays executable and
     comes back through ``request_tools``.
+
+    GROUP 3 WAS KEPT ON SUCH A STEP until 17 Dec 2026, whatever the step
+    named.  Live that day on the owner's desktop, the 4B on an 8,192-token
+    window: every tool-carrying call sat on a step that names a tool, and
+    carried the leg's whole set, a 26-tool menu of 3,521 tokens.  The log
+    was read twice that day and had grown between the readings: 394 such
+    calls at the first, 431 at the second.  At the first, the wire had cut
+    the system prompt on 352 of the 394 and the current order on 148, and
+    a typed 2-character turn took 11 model calls.  With the menu a send
+    step needs, the prompt and the order go out whole
+    (tests/unit/test_wire_trim_keeps_the_newest_order.py).  What every step
+    must still reach without asking is group 2, named in ONE place, the
+    door's protect set (reuse_recipe._attach_named_tools_for_action): the
+    send tool, the ask tool, the read-back of what the wire cut, and what
+    that function lists beside them.  The cost: any other tool of the leg's
+    own set is one ``request_tools`` call away on such a step (at the
+    second reading, 58 of the 431 calls were to such a tool).
 
     WHAT THE AGENT WAS HANDED STAYS.  A fit that is not the per-action door
     (``turn_protect`` False: request_tools, and the attach a turn's own words
@@ -641,10 +679,11 @@ def fit_schema_to_ctx(agent, protect=(), room=None, *, turn_protect=False,
             name = ((entry.get('function') or {}).get('name')
                     if isinstance(entry, dict) else None)
             if (step_names_tools and name and name not in given
-                    and _rank((_idx, entry))[0] == 2):
-                # Not named by the step, not in the leg's own set, not
-                # handed to the agent since: deferred whatever the room, so
-                # the step's messages keep theirs.
+                    and _rank((_idx, entry))[0] > 0):
+                # Not the way back, not named by the step or protected by
+                # its door, not handed to the agent since: deferred whatever
+                # the room, so the step's messages keep theirs.  The leg's
+                # own set too (rank 1), since 17 Dec 2026: see the docstring.
                 drop.add(name)
                 by_step.add(name)
                 continue

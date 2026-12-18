@@ -1,5 +1,5 @@
 """The speech model decides what is speech: no rule of ours stands in front of
-it or behind it, and Whisper's own segment line does.
+it or behind it, and every word it writes is kept unless the segment looped.
 
 Owner, 2026-11-30: "its filtering out geunine speech"; "remove all the
 frigging hand crafted filters which fails".
@@ -14,17 +14,26 @@ once more after the decode when the VAD had heard nothing.
 
 Owner, 2026-12-04: "on Nov 30th I meant we remove our loudness filter etc".
 So OUR rules stay out (the Silero pre-check that refused a window, the
-8-token cap, the 0.3 no-speech line, the loudness floor), and Whisper's own
-segment line is back as it was until 2026-11-30 (keep a segment only when
-no_speech_prob <= 0.6 and avg_logprob >= -1.0).  Without it room sound became
-turns on 12-04 (Japanese "thank you for watching", Korean, Chinese).
+8-token cap, the 0.3 no-speech line, the loudness floor).  Whisper's own
+segment line (keep a segment only when no_speech_prob <= 0.6 and avg_logprob
+>= -1.0) came back that day, after room sound became turns (Japanese "thank
+you for watching", Korean, Chinese).
 Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
-~22:35 IST picked "Line only" after a bench of this decode on the 20 recorded
-room clips, where the detector lost 14 of 48 words ("I want the red ball."
-whole, twice) and the line alone lost none.
-Known cost, told to the owner: every segment of one decode window carries the
-same two scores, so the line keeps or drops the whole utterance; one Whisper
-scores over 0.6 no-speech, like build #20's "Mama" (0.75), is lost whole.
+~22:35 IST, after a bench of this decode on the 20 recorded room clips, where
+the detector lost 14 of 48 words ("I want the red ball." whole, twice).
+
+Owner, 2026-12-17, on installed build #53: "the cuyrrent whisper is
+discarding lots of real speech words decoded"; "it shd be like transcribing
+the room word for word for what any one says with speech tagging".  Every
+segment of one decode window carries the same two scores, so that line kept
+or dropped a whole utterance, and it left 53 of 61 finals with no words.  It
+is retired: a segment with text is kept whatever its two scores, for a final
+and a caption alike, and reports its language; only a segment that looped
+(Whisper's repetition line) is dropped and logged.  Retired with it, by
+name: "room sound scored no speech is dropped" (12-04) and "language unknown"
+for such text.  The scores still say whether a decode got the words, which
+decides the one more decode in the person's next language.  More cases:
+test_whisper_keeps_every_word_it_decodes.py.
 """
 import json
 import os
@@ -71,7 +80,8 @@ class _Passes:
         return iter(segments), types.SimpleNamespace(language='en', language_probability=0.27)
 
 
-class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
+class TheDecodeKeepsEveryWordWhisperWrites(unittest.TestCase):
+    # Until 2026-12-17: TheDecodeKeepsWhatWhispersOwnChecksKeep.
 
     def _decode(self, segments, **call):
         model = _Model(segments)
@@ -126,7 +136,8 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
         self.assertEqual(out['text'], 'ball')
 
     def test_text_is_kept_by_whispers_own_line_not_a_stricter_one(self):
-        # 0.5 is under Whisper's 0.6 and over our removed 0.3 "sure" line.
+        # 0.5 is over our removed 0.3 "sure" line (and under Whisper's 0.6,
+        # which drops no text either since 2026-12-17).
         _, out = self._decode([_segment(' water', 0.5)], closed='pause')
         self.assertEqual(out['text'], 'water')
 
@@ -136,23 +147,28 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
         self.assertNotIn('no_speech_threshold', kw)
         self.assertNotIn('log_prob_threshold', kw)
 
-    def test_room_noise_whisper_scored_as_no_speech_is_dropped(self):
-        # The 12-04 shape: room sound decoded with confidence (log
-        # probability -0.15) at a no-speech probability of 0.85.  RED before
-        # 2026-12-04: it went out as a turn.
+    def test_text_whisper_scored_as_no_speech_is_kept_with_its_language(self):
+        # The 12-04 shape: text decoded with confidence (log probability
+        # -0.15) at a no-speech probability of 0.85.  From 12-04 it was
+        # dropped as room sound, and real words at the same scores went with
+        # it.  Owner 2026-12-17 retired that by name: whatever Whisper writes
+        # is in the transcript, with its language.  RED before: '' and
+        # 'unknown'.
         _, out = self._decode([_segment(' Thank you for watching.', 0.85, avg_logprob=-0.15)],
                               closed='pause')
-        self.assertEqual(out['text'], '')
-        self.assertEqual(out['language'], 'unknown')
+        self.assertEqual(out['text'], 'Thank you for watching.')
+        self.assertEqual(out['language'], 'en')
 
-    def test_a_segment_over_whispers_no_speech_line_is_dropped(self):
-        # The known cost: build #20's real "Mama" scored 0.75 and goes too.
+    def test_a_segment_over_whispers_no_speech_line_is_kept(self):
+        # Owner 2026-12-17: build #20's real "Mama" scored 0.75 and was lost
+        # whole; it is kept.  RED before: ''.
         _, out = self._decode([_segment(' Mama', 0.75)])
-        self.assertEqual(out['text'], '')
+        self.assertEqual(out['text'], 'Mama')
 
-    def test_a_segment_under_whispers_log_probability_line_is_dropped(self):
+    def test_a_segment_under_whispers_log_probability_line_is_kept(self):
+        # Owner 2026-12-17.  RED before: ''.
         _, out = self._decode([_segment(' garbled', 0.2, avg_logprob=-1.2)])
-        self.assertEqual(out['text'], '')
+        self.assertEqual(out['text'], 'garbled')
 
     def test_a_segment_on_both_lines_is_kept(self):
         _, out = self._decode([_segment(' ball', 0.6, avg_logprob=-1.0)])
@@ -166,30 +182,42 @@ class TheDecodeKeepsWhatWhispersOwnChecksKeep(unittest.TestCase):
 
 class ThePauseIsTimedFromAWordTheModelKept(unittest.TestCase):
     # Review rv_36c0 F5: the quiet after the words was timed from the last
-    # segment with text, including one the line dropped.  The quiet is timed
-    # from the last segment Whisper's own line keeps, as the text keeps it.
+    # segment with text, including one that was dropped.  The quiet is timed
+    # from the last segment the text keeps.  Since 2026-12-17 the only
+    # segment a final drops is one that looped.
 
-    def _quiet(self, segments, duration):
+    def _quiet(self, segments, duration, closed=False):
         model = _Model(segments)
         model.transcribe = lambda source, **kw: (
             iter(segments), types.SimpleNamespace(language='en', duration=duration))
         with mock.patch.object(wt, '_decode_on_faster_whisper',
                                lambda size, decode: decode(model)),                 mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'):
-            return json.loads(wt._faster_whisper_transcribe('clip.wav'))
+            return json.loads(wt._faster_whisper_transcribe('clip.wav', closed=closed))
 
-    def _seg(self, text, end, no_speech_prob, avg_logprob=-0.3):
-        seg = _segment(text, no_speech_prob, avg_logprob)
+    def _seg(self, text, end, no_speech_prob, avg_logprob=-0.3, ratio=None):
+        seg = _segment(text, no_speech_prob, avg_logprob, ratio)
         seg.end = end
         seg.words = [types.SimpleNamespace(end=end)]
         return seg
 
     def test_the_quiet_is_timed_from_the_last_word_the_text_keeps(self):
-        # ' Thank you.' at no-speech 0.9 is dropped, so the 5 s after
+        # The looped segment of this final is dropped, so the 5 s after
         # 'hello' are quiet.
         out = self._quiet([self._seg(' hello', 1.0, 0.1),
-                           self._seg(' Thank you.', 5.5, 0.9)], 6.0)
+                           self._seg(' you you you you you', 5.5, 0.1, ratio=6.0)],
+                          6.0, closed='pause')
         self.assertEqual(out['text'], 'hello')
         self.assertEqual(out[wt.QUIET_AFTER_WORDS], 5.0)
+
+    def test_text_whisper_scored_as_no_speech_is_a_word_the_quiet_is_timed_from(self):
+        # Owner 2026-12-17: the text is kept, so the pause is timed from it,
+        # on a caption and on a final.  Until then ' Thank you.' at no-speech
+        # 0.9 was dropped and the quiet read 5.0.
+        for closed in (False, 'pause'):
+            out = self._quiet([self._seg(' hello', 1.0, 0.1),
+                               self._seg(' Thank you.', 5.5, 0.9)], 6.0, closed=closed)
+            self.assertEqual(out['text'], 'hello Thank you.', closed)
+            self.assertEqual(out[wt.QUIET_AFTER_WORDS], 0.5, closed)
 
     def test_a_kept_last_word_is_what_the_quiet_is_timed_from(self):
         out = self._quiet([self._seg(' hello', 1.0, 0.1), self._seg(' there', 5.5, 0.1)], 6.0)
@@ -425,8 +453,10 @@ class ADroppedSegmentSaysWhy(unittest.TestCase):
     # Owner 2026-12-05: "before i said I'm satish two actual speech were
     # filtered out and I'm not sure what filtered that out".  The log had only
     # decoded=0 and decode times of 9.4 s and 5.9 s.  Each segment with text
-    # that the line drops now leaves one line with the scores it was dropped
-    # on, never its words (C1).  RED on e3ebac097: no such line.
+    # that is dropped leaves one line with the scores it was dropped on,
+    # never its words (C1).  RED on e3ebac097: no such line.  Since
+    # 2026-12-17 (owner: every decoded word is kept) only a looped segment is
+    # dropped, so only a loop leaves the line.
 
     def _decode(self, segments):
         model = _Passes(segments)
@@ -438,19 +468,35 @@ class ADroppedSegmentSaysWhy(unittest.TestCase):
         return out, [m for m in logs.output if 'STT segment dropped' in m]
 
     def test_a_dropped_segment_is_logged_by_its_scores_not_its_words(self):
-        seg = _segment(' my child is Arjun', 0.85, -0.15, ratio=1.1)
+        # The one segment still dropped is a looped one (ratio over 2.4).
+        seg = _segment(' my child is Arjun', 0.85, -0.15, ratio=3.1)
         seg.temperature, seg.start, seg.end = 0.0, 0.0, 2.5
         out, lines = self._decode([seg])
         self.assertEqual(out['text'], '')
         self.assertEqual(len(lines), 1)
         line = lines[0]
-        for part in ('no_speech=0.85', 'logprob=-0.15', 'ratio=1.10', 'temperature=0.00',
+        for part in ('no_speech=0.85', 'logprob=-0.15', 'ratio=3.10', 'temperature=0.00',
                      'language=en start=', 'characters=17'):
             self.assertIn(part, line)
         # rv_L2 P2: no probability, which read (1.00) on every narrowed window.
         self.assertNotIn('(0.27)', line)
         self.assertNotIn('Arjun', line)
         self.assertNotIn('child', line)
+
+    def test_a_segment_kept_over_whispers_two_lines_is_not_logged_as_dropped(self):
+        # Owner 2026-12-17: the same scores without a loop are kept, and a
+        # kept segment leaves no "dropped" line.  Until then this was the
+        # logged drop.
+        seg = _segment(' my child is Arjun', 0.85, -1.15, ratio=1.1)
+        seg.temperature, seg.start, seg.end = 0.0, 0.0, 2.5
+        model = _Passes([seg])
+        with mock.patch.object(wt, '_decode_on_faster_whisper',
+                               lambda size, decode: decode(model)), \
+                mock.patch.object(wt, 'faster_whisper_model_size', lambda: 'small'), \
+                mock.patch.object(wt.logger, 'info') as info:
+            out = json.loads(wt._faster_whisper_transcribe('clip.wav', closed='pause'))
+        self.assertEqual(out['text'], 'my child is Arjun')
+        self.assertFalse([c for c in info.call_args_list if 'dropped' in str(c.args[:1])])
 
     def test_a_kept_segment_is_not_logged_as_dropped(self):
         seg = _segment(' hello', 0.1, -0.2, ratio=0.7)
@@ -613,8 +659,12 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
     # English loop.  Replayed, the same clips decoded in Tamil kept clean
     # words at -0.61.  So a final Whisper was unsure of, whose decode failed
     # Whisper's own checks on a segment it scored as speech, is decoded once
-    # more in the person's next language and the better decode is kept.
-    # RED on edb3032d4: one decode, the failed one.
+    # more in the person's next language.  RED on edb3032d4: one decode, the
+    # failed one.
+    # Since 2026-12-17 (owner: every decoded word is kept) the checks drop no
+    # text, they only judge the decode: the second decode runs when nothing
+    # in the first passed the checks, and it replaces the first only when
+    # something in it passed; otherwise the first decode's words are sent.
 
     SCORES = {'tl': 0.53, 'en': 0.10, 'ta': 0.08}
 
@@ -654,26 +704,33 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         self.assertEqual((out['text'], out['language']), ('', 'unknown'))
         self.assertNotIn(wt.KEPT_WORDS, out)
 
-    def test_a_final_that_kept_words_is_never_replaced(self):
-        # rv_95e7 F1: a long final whose first decode kept 5 words in one
-        # window and failed another is not decoded again, however well the
-        # next language would score on what little it kept: the words the
-        # first decode kept are the person's and are sent.
+    def test_a_final_with_a_window_that_passed_is_never_replaced(self):
+        # rv_95e7 F1: a long final whose first decode passed Whisper's checks
+        # on 5 words in one window and failed another is not decoded again,
+        # however well the next language would score on what little it kept:
+        # the words of the first decode are the person's and are sent.
+        # Owner 2026-12-17: the window that failed is sent with them (it was
+        # dropped until then).
         model = self._model(en=[_worded(' I want the red ball', 0.1, -0.45, ratio=1.0),
                                 _worded(' garbled', 0.4, -1.2, ratio=0.6)],
                             ta=[_worded(' ஐ வான்ட்', 0.3, -0.2, ratio=1.2)])
         out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual(out['text'], 'I want the red ball')
+        self.assertEqual(out['text'], 'I want the red ball garbled')
         self.assertEqual(out['language'], 'en')
         self.assertEqual(len(model.calls), 1)
         self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
-                         [' I', ' want', ' the', ' red', ' ball'])
+                         [' I', ' want', ' the', ' red', ' ball', ' garbled'])
 
-    def test_a_second_decode_that_kept_nothing_changes_nothing(self):
+    def test_a_second_decode_that_passed_nothing_leaves_the_first_decodes_words(self):
+        # Owner 2026-12-17: neither decode passed Whisper's checks, so the
+        # first one's words are sent (until then: '' and 'unknown').
         model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
                             ta=[_worded(' garbled', 0.4, -1.3)])
         out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual((out['text'], out['language'], len(model.calls)), ('', 'unknown', 2))
+        self.assertEqual((out['text'], out['language'], len(model.calls)),
+                         ('tamil up a summer', 'en', 2))
+        self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
+                         [' tamil', ' up', ' a', ' summer'])
 
     def test_a_caption_is_decoded_once(self):
         model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
@@ -682,11 +739,13 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         self.assertEqual(len(model.calls), 1)
 
     def test_room_sound_whisper_did_not_score_as_speech_is_decoded_once(self):
-        # Most finals of an open mic: no-speech over the line.  No second decode.
+        # Most finals of an open mic: no-speech over the line.  No second
+        # decode; owner 2026-12-17: its text is kept (until then: '').
         model = self._model(en=[_worded(' Thank you.', 0.88, -0.99)],
                             ta=[_worded(' நன்றி', 0.2, -0.4)])
         out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual((out['text'], len(model.calls)), ('', 1))
+        self.assertEqual((out['text'], out['language'], len(model.calls)),
+                         ('Thank you.', 'en', 1))
 
     def test_a_clean_first_decode_is_decoded_once(self):
         model = self._model(en=[_worded(' hello there', 0.1, -0.3, ratio=0.8)],
@@ -695,11 +754,14 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         self.assertEqual((out['text'], len(model.calls)), ('hello there', 1))
 
     def test_a_sure_guess_is_decoded_once(self):
+        # Owner 2026-12-17: the one decode's text is kept though it failed
+        # Whisper's log-probability check (until then: '').
         model = self._model(en=[_worded(' hello', 0.1, -0.2)], ta=[_worded(' ok', 0.1, -0.2)],
                             top='fr', sure=0.91, scores={'fr': 0.91, 'en': 0.05, 'ta': 0.01},
                             fr=[_worded(' bonjour', 0.5, -1.2)])
         out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual((out['text'], len(model.calls)), ('', 1))
+        self.assertEqual((out['text'], out['language'], len(model.calls)),
+                         ('bonjour', 'fr', 1))
 
     def test_one_more_decode_at_most_whatever_the_set(self):
         bad = [_worded(' garbled', 0.4, -1.2)]

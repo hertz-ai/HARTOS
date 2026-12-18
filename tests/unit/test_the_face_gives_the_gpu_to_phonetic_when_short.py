@@ -16,6 +16,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.face_start_marks import start_marks as _start_marks
+
 mc = importlib.import_module('integrations.service_tools.model_catalog')
 mo = importlib.import_module('integrations.service_tools.model_orchestrator')
 ma = importlib.import_module('integrations.service_tools.media_agent')
@@ -452,10 +454,8 @@ class _Inline:
 class _CudaRtm:
     """runtime_tool_manager as the reply path sees it: a CUDA GPU, the face not running."""
 
-    class vram:
-        @staticmethod
-        def detect_gpu():
-            return {'cuda_available': True}
+    def __init__(self):
+        self.vram = _start_marks(detect_gpu=lambda: {'cuda_available': True})
 
     def tool_enabled(self, t):
         return True

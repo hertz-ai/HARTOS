@@ -96,7 +96,11 @@ def test_this_machine_is_trusted_as_before(desktop, path):
     assert desktop.get(path, environ_base=LOOPBACK).status_code == 200
 
 
-def test_a_valid_token_lets_another_machine_in(desktop):
+def test_the_owners_token_lets_another_machine_in(desktop, env):
+    """The owner's, or an account they allowed a phone as: anyone on the
+    network can make an account here (#52,
+    test_a_sign_in_needs_the_owners_yes_on_a_desktop.py)."""
+    env.setenv('HEVOLVE_OWNER_USER_ID', 'u1')
     with patch('integrations.social.auth.decode_jwt', return_value={'user_id': 'u1'}):
         r = desktop.post('/chat', environ_base=LAN,
                          headers={'Authorization': 'Bearer good'})
