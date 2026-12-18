@@ -505,9 +505,13 @@ def test_a_pinned_voice_a_lifecycle_phase_unloaded_still_yields_to_pressure(
 # 'gpu' only, so a voice that said 'cuda' was booked nowhere on the GPU and
 # recorded as on the CPU, which the keep rule holds through idle and through
 # VRAM pressure.  notify_loaded is the one place the word is translated.
+# Kokoro on audio.cpp names the build its server runs on (kokoro_tool's
+# _start_audio_cpp): 'vulkan' and 'metal' are GPUs too, booked by its worker
+# like 'cuda' (conf_1215 K1).
 
 @pytest.mark.parametrize('said, on', [
-    ('cuda', 'gpu'), ('cuda:0', 'gpu'), ('gpu', 'gpu'), ('cpu', 'cpu')])
+    ('cuda', 'gpu'), ('cuda:0', 'gpu'), ('gpu', 'gpu'), ('cpu', 'cpu'),
+    ('vulkan', 'gpu'), ('metal', 'gpu')])
 def test_a_voice_that_says_cuda_is_on_the_gpu_in_all_three_books(
         mlm, orch, monkeypatch, said, on):
     from integrations.service_tools.vram_manager import vram_manager

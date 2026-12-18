@@ -1497,15 +1497,10 @@ def adopt_agent(prompts_dir, prompt_id):
                 f"built it, another person's account, not this desktop's "
                 f"owner {owner}")
     try:
-        from .models import UserConsent, db_session
+        from .consent_service import ConsentService
+        from .models import db_session
         with db_session(commit=False) as db:
-            phone = db.query(UserConsent.id).filter(
-                UserConsent.user_id == owner,
-                UserConsent.consent_type == 'device_access',
-                UserConsent.paired_user_id == builder,
-                UserConsent.granted == True,  # noqa: E712 (SQL)
-                UserConsent.revoked_at.is_(None),
-            ).first()
+            phone = ConsentService.device_allowed_as(db, owner, builder)
     except Exception as e:
         return (f"agent {pid} is not adopted: whether a phone on this desktop "
                 f"is allowed as account {builder} could not be read "

@@ -1541,6 +1541,16 @@ class RuntimeToolManager:
                 proc.kill()
             logger.info(f"Killed {tool_name} server (PID {proc.pid})")
 
+    def has_live_process(self, tool_name: str) -> bool:
+        """This manager holds a process for ``tool_name`` that has not exited.
+        False is certain: nothing serves (none recorded, or the lifecycle has
+        already popped it, or it exited).  True is NOT "serving": a launcher
+        can outlive its dead child for a while (crash handling, 15 Dec ~22 s),
+        and a loading sidecar may not accept yet (_is_server_alive asks that).
+        The one exit rule _is_server_alive starts from."""
+        proc = self._processes.get(tool_name)
+        return proc is not None and proc.poll() is None
+
     def _is_server_alive(self, tool_name: str) -> bool:
         """Is the sidecar SERVING — not merely "did the process I spawned
         survive".
@@ -1581,10 +1591,7 @@ class RuntimeToolManager:
                     return False
             return False
 
-        proc = self._processes.get(tool_name)
-        if proc is None:
-            return False
-        if proc.poll() is not None:
+        if not self.has_live_process(tool_name):
             return False
 
         port = self._ports.get(tool_name)

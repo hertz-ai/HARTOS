@@ -512,7 +512,10 @@ class WeChatAdapter(ChannelAdapter):
         try:
             # Build message based on content type
             if media and len(media) > 0:
-                return await self._send_media_message(chat_id, media[0], text)
+                sent = await self._send_media_message(chat_id, media[0], text)
+                # A WeChat file message has no caption: the words follow.
+                if not (sent.success and text):
+                    return sent
 
             # Send text message
             payload = {
