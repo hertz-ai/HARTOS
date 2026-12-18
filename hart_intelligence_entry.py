@@ -1,15 +1,9 @@
 # Fix Windows encoding for non-ASCII characters (Telugu, emojis, etc.)
 import sys
-# Windows: use the SelectorEventLoop policy process-wide.  autobahn's asyncio
-# WAMP transport breaks on the default Windows ProactorEventLoop — the
-# EventBus WAMP bridge (core/platform/events.py connect_wamp) opens the TCP
-# socket to the relay but the session never joins (on_join never fires), so
-# the internet relay stays dark on Windows while a macOS/Linux peer connects
-# fine.  autobahn resolves its loop through the global policy, so this must be
-# set before any loop is created; hypercorn serves cleanly on a selector loop.
-if sys.platform == 'win32':
-    import asyncio as _asyncio_boot
-    _asyncio_boot.set_event_loop_policy(_asyncio_boot.WindowsSelectorEventLoopPolicy())
+# Every loop in this process is a selector loop on Windows; it must be chosen
+# before any loop exists (the reason is in the function's docstring).
+from core.event_loop import use_selector_loop_policy
+use_selector_loop_policy()
 from core.subprocess_safe import run_bounded
 from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
