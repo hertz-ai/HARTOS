@@ -205,3 +205,46 @@ def test_a_model_authored_recipe_keeps_its_repeated_steps(monkeypatch):
     action = dict(_news_combine_action())
     action.pop('recipe_source')
     assert _message(monkeypatch, action) == _old_message(action)
+
+
+# -- ... with its argument names saved in another order (16 Dec 2026) -------
+# Live on build #52, request c450-8e67874ce8d9 (Weather Buddy, action 1, saved
+# from the trace): three sends back to back, the last saved with its argument
+# names the other way round, reached the dispatch as two steps,
+# 'send_message_to_user(text, expects_reply)' then
+# 'send_message_to_user(expects_reply, text)'.  The model sees no values, so
+# the two read as the same call; they are compared with the names in one order.
+
+def _send(arguments):
+    return dict(_SEND_STEP, steps='send_message_to_user(' + arguments + ')')
+
+
+def _weather_action():
+    return {'action_id': 1, 'recipe_source': 'execution_trace', 'recipe': [
+        _send('{"text":"Hello","expects_reply":false}'),
+        _send('{"text":"It is sunny","expects_reply":false}'),
+        _send('{"expects_reply":true,"text":"Which city next?"}')]}
+
+
+def test_a_call_saved_back_to_back_with_its_names_in_another_order_is_shown_once(
+        monkeypatch):
+    steps = _message(monkeypatch, _weather_action()).split(
+        ACTION_STEPS_SEPARATOR, 1)[1]
+    assert steps.count('send_message_to_user(') == 1, steps
+    # Shown as the first of them was saved.
+    assert 'send_message_to_user(text, expects_reply)' in steps, steps
+
+
+def test_the_prompts_recipe_block_shows_it_once_as_first_saved():
+    shown = rr._saved_action_without_values(_weather_action())
+    assert [s['steps'] for s in shown['recipe']] == [
+        'send_message_to_user(text, expects_reply)']
+
+
+def test_a_call_with_other_argument_names_back_to_back_stays_two_steps():
+    shown = rr._saved_action_without_values({
+        'action_id': 1, 'recipe_source': 'execution_trace', 'recipe': [
+            _send('{"text":"Hello"}'),
+            _send('{"text":"Which city?","expects_reply":true}')]})
+    assert [s['steps'] for s in shown['recipe']] == [
+        'send_message_to_user(text)', 'send_message_to_user(text, expects_reply)']

@@ -1,12 +1,14 @@
-"""No word Whisper keeps is lost, and no room sound becomes a turn (build #20
-RCA, 12-02).
+"""No word Whisper writes is lost, and on an open mic the speech labels decide
+which words are sent (build #20 RCA, 12-02).
 
-1. The decode keeps a segment only when no_speech_prob <= 0.6 AND avg_logprob
-   >= -1.0, Whisper's own default thresholds.  Removed 12-02, back 12-04:
-   owner, "on Nov 30th I meant we remove our loudness filter etc", so
-   Whisper's own checks were never meant to go; without them room sound
-   became turns.  Its known cost: build #20's interim "Mama" (0.2) showed,
-   and its final (no_speech 0.75) comes back without the word.
+1. The decode keeps every segment with text, whatever its no_speech_prob and
+   avg_logprob (owner 2026-12-17: "the cuyrrent whisper is discarding lots of
+   real speech words decoded").  From 12-04 to 12-17 it kept a segment only
+   when no_speech_prob <= 0.6 AND avg_logprob >= -1.0 (Whisper's default
+   thresholds), and build #20's "Mama" showed as an interim (0.2) while its
+   final (no_speech 0.75) came back without the word; that line is retired,
+   and "room sound scored no speech is dropped" with it.  Only a segment
+   that looped is dropped.
 2. Word times come with every stream final ('pause', 'client', 'flush'), not
    only the 60 s ceiling; an interim and the upload route still get none.
 3. A final keeps the words whose Whisper times lie in the Nemotron speech
@@ -46,7 +48,7 @@ def _segment(text, words, no_speech_prob, avg_logprob=-0.3):
 
 def _decode(segments, closed, duration=2.0):
     """The worker's real decode (_faster_whisper_transcribe) over a model that
-    returns ``segments``: what Whisper kept."""
+    returns ``segments``: what the decode keeps of them."""
     model = types.SimpleNamespace(transcribe=lambda source, **kw: (
         iter(segments), types.SimpleNamespace(language='en', duration=duration)))
     with mock.patch.object(wt, '_decode_on_faster_whisper', lambda size, decode: decode(model)), \
@@ -56,14 +58,15 @@ def _decode(segments, closed, duration=2.0):
         return json.loads(wt._faster_whisper_transcribe('clip.wav', closed=closed))
 
 
-# ── 1. Whisper's own checks decide which segments are kept ─────────────────
+# ── 1. Every segment with text is kept, whatever Whisper's two scores ──────
 
 class AWordWhisperKeepsIsSent(unittest.TestCase):
 
-    def test_a_final_whisper_scores_over_its_no_speech_line_drops_the_word(self):
-        """The known cost, as the owner chose on 12-04: an interim "Mama"
-        (no_speech 0.2) shows, and its final, whose decode returned the same
-        segment at no_speech 0.75, goes out without it."""
+    def test_a_final_whisper_scores_over_its_no_speech_line_keeps_the_word(self):
+        """Owner 2026-12-17: an interim "Mama" (no_speech 0.2) shows, and its
+        final, whose decode returned the same segment at no_speech 0.75, is
+        sent with the word.  RED before that day (build #20's cost, chosen on
+        12-04): the final went out without it."""
         def _stt_call(req):
             closed = req.get('closed')
             nsp = 0.75 if closed else 0.2
@@ -75,20 +78,28 @@ class AWordWhisperKeepsIsSent(unittest.TestCase):
             _serve(socket)
         self.assertIn('Mama', [m.get('text') for m in socket.sent if not m.get('is_final')],
                       'no interim showed the word')
-        self.assertNotIn('Mama', socket.finals())
+        self.assertIn('Mama', socket.finals())
 
-    def test_only_segments_whispers_own_line_keeps_are_in_the_answer(self):
+    def test_every_segment_with_text_is_in_the_answer_but_a_looped_one(self):
+        # Owner 2026-12-17: the segments over Whisper's no-speech line and
+        # under its log-probability line are in the answer (RED before: only
+        # 'hello').  The looped one is the only one left out.
+        looped = _segment(' la la la la', [(2.0, 2.8, ' la')], 0.1)
+        looped.compression_ratio = 6.0
         out = _decode([_segment(' hello', [(0.1, 0.4, ' hello')], 0.05),
                        _segment(' Mama', [(1.0, 1.4, ' Mama')], 0.75),
-                       _segment(' there', [(1.5, 1.8, ' there')], 0.1, avg_logprob=-1.2)],
+                       _segment(' there', [(1.5, 1.8, ' there')], 0.1, avg_logprob=-1.2),
+                       looped],
                       'client')
-        self.assertEqual(out['text'], 'hello')
+        self.assertEqual(out['text'], 'hello Mama there')
         self.assertEqual(out['language'], 'en')
-        self.assertEqual([w[2] for w in out[wt.KEPT_WORDS]], [' hello'])
+        self.assertEqual([w[2] for w in out[wt.KEPT_WORDS]], [' hello', ' Mama', ' there'])
 
-    def test_whispers_own_segment_line_is_back(self):
-        # RED before 2026-12-04: the names were gone.
-        for name in ('_segment_is_speech', 'NO_SPEECH_PROB_MAX', 'AVG_LOGPROB_MIN'):
+    def test_whispers_own_scores_and_the_one_keep_are_there(self):
+        # RED before 2026-12-04: the names were gone.  Since 2026-12-17 the
+        # two thresholds drop no text; they judge a decode.
+        for name in ('_segment_is_speech', 'NO_SPEECH_PROB_MAX', 'AVG_LOGPROB_MIN',
+                     '_segment_passed_whispers_checks'):
             self.assertTrue(hasattr(wt, name), name)
 
 

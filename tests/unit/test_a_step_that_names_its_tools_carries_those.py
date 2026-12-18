@@ -14,9 +14,16 @@ to its 64-token floor, the model never saw the feed's items, and its reply
 named three stories with links that do not exist.
 
 The room says what the schema MAY take.  It does not know what the step's
-messages need.  The recipe does know what the step uses: its named tools, the
-send tool, and the leg's own set.  The rest is deferred, still runnable, and
-comes back through request_tools.
+messages need.  The recipe does know what the step uses: its named tools and
+the names the door protects (the send tool, the ask tool, the read-back of
+what the wire cut).  The rest is deferred, still runnable, and comes back
+through request_tools.
+
+The leg's own set (MAIN_LEG_CORE_TOOLS) is part of "the rest" since 17 Dec
+2026.  It was kept whatever the step named, and on the 4B's 8,192 window the
+26-tool menu a send step carried was 3,521 tokens: the wire cut the system
+prompt on 352 of 394 calls that day and the current order on 148, and a typed
+2-character turn took 11 model calls (rv_windowfit_design).
 
     python -m pytest tests/unit/test_a_step_that_names_its_tools_carries_those.py -q
 """
@@ -32,6 +39,9 @@ if _HARTOS not in sys.path:
 
 import core.llm_outbound_logger as wire  # noqa: E402
 from core.agent_tool_menu import MAIN_LEG_CORE_TOOLS, fit_schema_to_ctx  # noqa: E402
+from tests.unit.test_create_loop_end_to_end import create_env  # noqa: E402,F401  (fixture)
+from tests.unit.test_reel_tools_wired_both_pipelines import (  # noqa: E402,F401  (fixture)
+    UP, schema, seats)
 
 _ENV_KEYS = ('HEVOLVE_NODE_TIER', 'HEVOLVE_ACTIVE_CLOUD_PROVIDER',
              'HEVOLVE_LLM_ENDPOINT_URL', 'HEVOLVE_LLM_MODEL_NAME',
@@ -60,8 +70,9 @@ class _Seat:
     leg's own set, request_tools, the crawl tool the step names, and the
     families a helper accumulates."""
 
-    def __init__(self):
-        names = _OTHERS + _CORE + ['request_tools', 'crawl4ai_crawl']
+    def __init__(self, names=None):
+        if names is None:
+            names = _OTHERS + _CORE + ['request_tools', 'crawl4ai_crawl']
         self.llm_config = {'config_list': None, 'cache_seed': None,
                            'tools': [_entry(n) for n in names]}
 
@@ -94,14 +105,78 @@ def test_the_live_shape_fits_the_room_and_was_sent_whole(wide_slot):
     assert len(_names(seat)) == 54
 
 
-def test_a_step_that_names_its_tools_keeps_them_and_the_legs_own_set(wide_slot):
+def test_a_step_that_names_its_tools_keeps_them_and_defers_the_legs_own_set(wide_slot):
+    """Flipped 17 Dec 2026: this pinned the leg's own set as kept."""
     seat = _Seat()
     deferred = fit_schema_to_ctx(seat, protect={'crawl4ai_crawl'},
                                  turn_protect=True, step_names_tools=True)
-    assert deferred == set(_OTHERS)
-    kept = _names(seat)
-    assert kept == set(_CORE) | {'request_tools', 'crawl4ai_crawl'}
-    assert len(kept) < 54 / 2
+    assert deferred == set(_OTHERS) | set(_CORE)
+    assert _names(seat) == {'request_tools', 'crawl4ai_crawl'}
+
+
+# ── The main leg's own menu on a step that names its tool ─────────────
+
+_SEND = 'send_message_to_user'
+#: What the door protects on every action beside the send tool
+#: (reuse_recipe._attach_named_tools_for_action; pinned through the door
+#: below).  Written out: the test names what must stay, on its own.
+_ALWAYS = {'ask_person', 'get_data_by_key'}
+_SILENT = 'stay_silent'
+
+
+def _main_leg(*more):
+    """The main leg's schema as REUSE builds it: its own set, the way back,
+    and whatever a turn attached on top."""
+    return _Seat(_CORE + ['request_tools'] + list(more))
+
+
+def test_a_send_step_on_the_main_leg_keeps_the_send_the_way_back_and_what_is_protected(wide_slot):
+    seat = _main_leg()
+    protect = {_SEND} | _ALWAYS
+    deferred = fit_schema_to_ctx(seat, protect=protect, turn_protect=True,
+                                 step_names_tools=True)
+    assert _names(seat) == protect | {'request_tools'}
+    assert deferred == set(_CORE) - protect
+    assert {'google_search', 'get_saved_metadata', 'txt2img'} <= deferred
+
+
+def test_a_main_leg_step_that_names_no_tool_keeps_the_whole_menu(wide_slot):
+    seat = _main_leg(_SILENT)
+    assert fit_schema_to_ctx(seat, protect={_SEND} | _ALWAYS,
+                             turn_protect=True,
+                             step_names_tools=False) == set()
+    assert _names(seat) == set(_CORE) | {'request_tools', _SILENT}
+
+
+def test_a_main_leg_tool_the_model_asked_back_survives_the_next_door(wide_slot):
+    """The way back for the leg's own set: ask, re-steer, still there.  A
+    rule that honours what was handed over for the families only would take
+    it again."""
+    seat = _main_leg()
+    protect = {_SEND} | _ALWAYS
+    fit_schema_to_ctx(seat, protect=protect, turn_protect=True,
+                      step_names_tools=True)
+    assert 'google_search' not in _names(seat)
+    # request_tools: the tool is attached again, then its own fit.
+    seat.llm_config['tools'].append(_entry('google_search'))
+    fit_schema_to_ctx(seat, protect={'google_search'})
+    # ...and the door, again, for the same action.
+    deferred = fit_schema_to_ctx(seat, protect=protect, turn_protect=True,
+                                 step_names_tools=True)
+    assert deferred == set()
+    assert _names(seat) == protect | {'request_tools', 'google_search'}
+
+
+def test_silence_is_offered_only_when_the_door_protects_it(wide_slot):
+    """The door protects stay_silent on an open-mic turn only."""
+    heard = _main_leg(_SILENT)
+    fit_schema_to_ctx(heard, protect={_SEND, _SILENT} | _ALWAYS,
+                      turn_protect=True, step_names_tools=True)
+    assert _SILENT in _names(heard)
+    typed = _main_leg(_SILENT)
+    fit_schema_to_ctx(typed, protect={_SEND} | _ALWAYS, turn_protect=True,
+                      step_names_tools=True)
+    assert _SILENT not in _names(typed)
 
 
 def test_the_way_back_is_never_deferred(wide_slot):
@@ -176,7 +251,8 @@ def test_what_was_handed_over_still_yields_to_the_room(monkeypatch):
 
 def _door(named, held):
     """reuse_recipe's own per-action door, lifted from its source, run with
-    a spy for the fit: what it passes for each seat."""
+    a spy for the fit: what it passes for each seat, the names it protects
+    among it."""
     import ast
     import io
     from types import SimpleNamespace
@@ -191,7 +267,7 @@ def _door(named, held):
     calls = []
 
     def fit(agent, protect=(), room=None, **kw):
-        calls.append((agent.name, dict(kw)))
+        calls.append((agent.name, dict(kw, protect=set(protect))))
         return set()
 
     def seat(name):
@@ -227,6 +303,75 @@ def test_the_door_tells_both_seats_when_the_step_names_a_tool_they_hold():
     for _name, kw in calls:
         assert kw.get('step_names_tools') is True
         assert kw.get('turn_protect') is True
+
+
+@pytest.mark.parametrize('named', [[_SEND], ['None']])
+def test_the_door_protects_the_ask_and_the_read_back_on_both_seats(named):
+    """A step that needs the person, and one whose order the wire cut (its
+    note tells the model to call get_data_by_key), must not have to ask for
+    the tool first.  The names live in the door's one protect set, beside
+    the send tool."""
+    calls = _door(named, [_SEND, 'ask_person', 'get_data_by_key',
+                          'google_search'])
+    assert {name for name, _ in calls} == {'helper', 'assistant'}
+    for name, kw in calls:
+        assert _ALWAYS | {_SEND} <= kw['protect'], (name, kw['protect'])
+        assert 'google_search' not in kw['protect']
+
+
+def test_a_step_whose_words_name_a_leg_tool_is_given_it_on_both_seats(
+        seats, monkeypatch):
+    """The completion check holds a step to every tool its WORDS name
+    (lifecycle_hooks.action_named_tools), and the door protects those names.
+    Protecting is not enough once an earlier naming step narrowed the cached
+    seats: the fit only removes, so the tool has to be attached again.  The
+    real REUSE seats and the real door (rv_windowfit_code, must fix 1): on
+    the owner's desktop 21 of 1,666 saved actions have this shape, such as
+    "get_chat_history to retrieve Arjun's latest attempt text" over a banked
+    step that names another tool."""
+    monkeypatch.setattr(wire, 'schema_token_room', lambda: 6000)
+    built = seats('reuse')
+    rr = built.module
+    rr.user_agents[UP] = built.built
+    both = (built.helper, built.assistant)
+
+    def door():
+        with seats.env.app.app_context():
+            return rr._attach_named_tools_for_action(UP)
+
+    # Action 1 names google_search: both seats drop the leg's own set.
+    door()
+    for seat in both:
+        assert 'google_search' in schema(seat), seat.name
+        assert not {'get_chat_history', 'get_saved_metadata'} & schema(seat), (
+            'the premise: the first naming step narrows the seat', seat.name)
+
+    # Action 2: its words name one leg tool, its banked step names another.
+    words = ('Use get_chat_history to read the last five messages, then '
+             'tell the person what was decided')
+    banked = [{'steps': 's', 'tool_name': _SEND}]
+    task = rr.user_tasks[UP]
+    task.actions[1] = dict(task.actions[1], action=words, recipe=banked)
+    task.current_action = 2
+    saved = rr.recipes[UP]
+    saved['actions'][1] = dict(saved['actions'][1], action=words,
+                               recipe=banked)
+    assert rr._reuse_action_tool_names(UP, 2) == [_SEND], (
+        'the premise: the banked step and the title do not name it')
+    from hartos.lifecycle_hooks import action_named_tools, action_own_text
+    assert action_named_tools(
+        list(both), action_own_text(task.get_action(1)))[1] \
+        == ['get_chat_history'], 'the premise: the check demands it'
+
+    door()
+    for seat in both:
+        on = schema(seat)
+        assert 'get_chat_history' in on, (
+            f'the {seat.name} is held to get_chat_history and does not '
+            f'offer it: {sorted(on)}')
+        # Only what this step names comes back, not the leg's own set.
+        assert 'get_saved_metadata' not in on, (seat.name, sorted(on))
+        assert 'google_search' not in on, (seat.name, sorted(on))
 
 
 @pytest.mark.parametrize('words', [['None'], ['Summarize'], ['window_focus']])
