@@ -12693,6 +12693,14 @@ def chat_agent(user_id, text, prompt_id, file_id, request_id):
                 return _reuse_role_reply(group_chat.messages, _role_turn_start,
                                          prompt_id)
 
+            # What the person said in the persona chat goes on to their
+            # session, not this request's words alone: the session's first
+            # order was built from the persona answer only (live 18 Dec 2026,
+            # a first visit to the speech agent: the name given before the
+            # persona question stood in 0 of 24 main-group bodies, and the
+            # agent asked for it).  The words are the model's to read.
+            user_message = _reuse_persons_words(
+                group_chat.messages, user_proxy.name) or user_message
             user_agents[user_prompt] = create_agents_for_user(user_id, prompt_id)
             user_journey[user_prompt] = 'UseBot'
             create_schedule(prompt_id, user_id)
