@@ -283,6 +283,16 @@ def send_request_id(session_turn) -> str:
 # device until the turn ended.
 _turn_spoken: 'dict[str, list]' = {}
 
+# The WSGI environ key of a /chat request that replays a person's kept
+# messages (hart_intelligence_entry._replay_chat).  Its value is a record the
+# replay's _chat_reply fills: 'voiced' when it spoke the reply voiced under
+# its request id, or the reply was already heard as the turn's last send.
+# _read_kept_messages then publishes the reply marked 'voiced', so the page
+# waits for that voice instead of saying the reply itself (live 18 Dec 2026
+# 19:48:44 IST: pushed unmarked, the page said the reply and then its clip
+# played).
+KEPT_REPLAY_ENVIRON = 'hartos.kept_replay'
+
 
 def turn_voice(body, request_id):
     """How the turn ``request_id`` whose /chat body is ``body`` is spoken:
@@ -518,6 +528,7 @@ def publish_agent_message(
     inp: Any = '',
     media: Any = None,
     skip_crossbar: bool = False,
+    voiced: bool = False,
 ) -> bool:
     """Deliver an agent's message to the user on the local chat topic.
 
@@ -561,6 +572,10 @@ def publish_agent_message(
     person hears it once, in the turn's voice, however long it is (#386).
     What of it is not said is told to that client in the clip's place
     ({'voice_failed': True}, _speak_send), so the client waits on no clock.
+    A mid-turn send earns it here (_send_voice).  ``voiced`` True is the
+    caller saying the same of a message it speaks itself, voiced: a kept
+    turn's reply, spoken by the replay's _chat_reply under this request_id
+    (hart_intelligence_entry._read_kept_messages).
 
     Returns True only when the publisher was resolved and returned without
     raising; False for empty text or user, an unresolvable publisher, or a
@@ -601,8 +616,9 @@ def publish_agent_message(
     persona = persona_of(user_id, prompt_id)
     if persona:
         payload['persona'] = persona
-    voice = _send_voice(request_id, text_str)
-    if voice:
+    # A caller that speaks the message itself (voiced) is not spoken here too.
+    voice = None if voiced else _send_voice(request_id, text_str)
+    if voiced or voice:
         payload['voiced'] = True
     items = [dict(m) for m in media if isinstance(m, Mapping)] \
         if isinstance(media, (list, tuple)) else []
