@@ -57,6 +57,8 @@ from tests.unit.test_a_steered_helper_is_made_to_call_the_tool_it_owes import ( 
     FORCED_LOOKUP, HOSTED_ENTRY, LOCAL_ENTRY, LOOKUP, LOOKUP_CALL, RID, SEND,
     SEND_TEXT, STEP_LOOKUP, STEP_OR, STEP_PROSE, STEP_SEND, _client_code,
     _send_call, every_list, forced, h, last_text, results_of)
+from tests.unit.test_reuse_reply_is_evidence import (  # noqa: E402,F401  (fixture)
+    ASK_LINE, speech)
 
 ASK = 'ask_person'
 #: The live wrong call: a file request whose purpose is the step's own words.
@@ -387,6 +389,101 @@ def test_the_same_send_step_in_the_middle_of_a_flow_is_forced(loop):
         f'the Helper was not made to call the send: {_summary(loop, s, r)}')
     assert [p.get('message') for p in h.person] == [SEND_TEXT], (
         f'{len(h.person)} message(s) reached the person, not the one send')
+
+
+# --- the reply turn of a rebuilt session ------------------------------------------------
+
+def test_a_reply_to_an_ask_the_rebuilt_session_no_longer_holds_forces_no_send(
+        speech, monkeypatch):  # noqa: F811
+    """The first reply after a restart (rv_99b1, the reviewer's open check).
+    Step 1 only asks the person, and its question went out on the turn
+    before.  The session's agents then leave the cache: the group is rebuilt
+    with an empty log, so the ask's send is in no list the gate reads, and
+    the ledger still holds the open ask.  The person's reply arrives and the
+    verifier says 'pending' after the reply's seed round, so the round loop
+    reaches its nudge site with a local Helper that holds the send.
+
+    The gate lets the person's reply stand in for the send
+    (reuse_recipe._reuse_reply_receipt).  The nudge site must read the same
+    rule: no refusal recorded from the round loop, no send forced, and the
+    person is not asked the question they just answered."""
+    import sys
+    from hartos import reuse_recipe
+
+    def pending_for_the_replys_seed_round(state, aid, content):
+        """'pending' on the reply turn until the round loop has posted its
+        nudge or a re-steer for step 1: the whole seed round, no longer."""
+        posted = any(s == reuse_recipe._REUSE_AUTONOMY_NUDGE or s.startswith(STEER_1)
+                     for s in state['steers'])
+        if aid == 1 and state['turn'] == 'reply' and not posted:
+            state['reply_pending_said'] = True
+            return json.dumps({'status': 'pending', 'action_id': 1,
+                               'message': 'checking the attempt'})
+        return None
+
+    run = speech(ask_verdict='pending', verdict_script=pending_for_the_replys_seed_round)
+    rr = run.rr
+    assert run.turn('hi, I am ready', 'request-1') == ASK_LINE
+    assert run.state['sends'] == [ASK_LINE] and rr.user_tasks[run.key].current_action == 1
+
+    # The restart: the rebuilt group starts with an empty log, on a Helper
+    # whose one model entry is the node's own server and whose schema holds
+    # the send (what #444 needs to force it).
+    agents = rr.user_agents[run.key]
+    helper = agents[4]
+    helper.llm_config = {
+        'config_list': [dict(LOCAL_ENTRY)],
+        'tools': [{'type': 'function', 'function': {'name': SEND}}]}
+    for seat in list(run.gc.agents) + [agents[3]]:
+        seat.clear_history()
+    run.gc.messages.clear()
+
+    recorded, would_force, owed_at_site = [], [], []
+    record, to_force, outstanding = (rr._reuse_record_tool_refusal,
+                                     rr._reuse_tool_to_force,
+                                     rr._reuse_outstanding_tools)
+
+    def spy_record(user_prompt, action_id, tools):
+        recorded.append((sys._getframe(1).f_code.co_name, action_id, list(tools)))
+        return record(user_prompt, action_id, tools)
+
+    def spy_to_force(user_prompt, action_id):
+        found = to_force(user_prompt, action_id)
+        if found is not None:
+            would_force.append((sys._getframe(1).f_code.co_name, found[1]))
+        return found
+
+    def spy_outstanding(user_prompt, action_id, group_chat):
+        owed = outstanding(user_prompt, action_id, group_chat)
+        if sys._getframe(1).f_code.co_name == 'get_agent_response':
+            owed_at_site.append((action_id, list(owed)))
+        return owed
+
+    monkeypatch.setattr(rr, '_reuse_record_tool_refusal', spy_record)
+    monkeypatch.setattr(rr, '_reuse_tool_to_force', spy_to_force)
+    monkeypatch.setattr(rr, '_reuse_outstanding_tools', spy_outstanding)
+
+    mark = len(run.state['steers'])
+    reply = run.cold_turn('ba', 'request-2', kind='reply')
+    steers = run.state['steers'][mark:]
+    print(f'owed at the nudge site={owed_at_site} recorded={recorded} '
+          f'would_force={would_force} sends={run.state["sends"]} '
+          f'action={rr.user_tasks[run.key].current_action} reply={str(reply)[:60]!r}')
+
+    assert run.state.get('reply_pending_said'), (
+        "precondition: the verifier never said 'pending' on the reply turn")
+    assert (1, [SEND]) in owed_at_site, (
+        'precondition: the round loop did not reach step 1 with the send read '
+        f'as outstanding on the rebuilt session: {owed_at_site}')
+    from_the_loop = [r for r in recorded if r[0] == 'get_agent_response']
+    assert from_the_loop == [], (
+        'the round loop recorded a refusal for an ask-only step whose person '
+        f'had just answered: {from_the_loop}')
+    assert would_force == [], f'a send was about to be forced: {would_force}'
+    assert getattr(helper, '_hart_forced_tool', None) is None
+    assert not any(s.startswith(STEER_1) for s in steers), (
+        f'step 1 was re-steered to send again: {[s[:80] for s in steers if s.startswith(STEER_1)]}')
+    assert run.state['sends'] == [ASK_LINE], 'the person was asked again'
 
 
 # --- the budget ---------------------------------------------------------------------------

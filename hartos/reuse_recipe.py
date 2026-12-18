@@ -4944,9 +4944,13 @@ def _reuse_record_tool_refusal(user_prompt, action_id, tools):
     Returns the attempt number, or 0 with nothing written when the re-steers
     are spent; what a spent budget means is the caller's to decide.
 
-    The one writer of a tool refusal.  The fabrication gate
-    (_advance_reuse_action) calls it when a 'completed' verdict is checked
-    and gives the step up when it answers 0.  The round loop
+    The one writer of a refusal that names the tools a step owes.  The gate
+    still writes its two sentinel records itself: the no-output refusal
+    (_REUSE_NO_OUTPUT_SENTINEL), with its own inline spend of this budget,
+    and the verdict that names another action (_REUSE_OTHER_ACTION_SENTINEL),
+    on its own budget (_reuse_reask_counts).  The
+    fabrication gate (_advance_reuse_action) calls this when a 'completed'
+    verdict is checked and gives the step up when it answers 0.  The round loop
     (get_agent_response) calls it where it would post the autonomy nudge,
     and posts the nudge when it answers 0: live 18 Dec 2026, a step naming
     get_data_by_key made 15 identical ask_person calls, 12 of them refused,
@@ -9292,12 +9296,33 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                     # step is never given up here: that is decided only when
                     # a verdict is checked (_advance_reuse_action).
                     _owed = _reuse_outstanding_tools(user_prompt, _alone_action, group_chat)
+                    _referenced = (_reuse_step_referenced_tools(
+                        user_prompt, _alone_action, group_chat) if _owed else None)
+                    # On the turn that carries the person's reply to this
+                    # step's earlier ask, what the step owes is what the
+                    # gate's own reply rule says it owes since that reply
+                    # (_reuse_reply_receipt, as the receipt finder reads it):
+                    # nothing for a step that only asks.  The ask's send may
+                    # be in no list read here, on a session rebuilt after its
+                    # agents left the cache (the first reply after a
+                    # restart), and it then read as never called: the round
+                    # loop forced the send of a question the person had just
+                    # answered (rv_99b1's open check, reproduced 18 Dec 2026
+                    # in the test of that name).
+                    if _owed and _reuse_turn_carries_a_reply(user_prompt, _alone_action):
+                        _reply, _owed_since_reply = _reuse_reply_receipt(
+                            user_prompt, _alone_action, group_chat,
+                            action_own_text(user_tasks[user_prompt].get_action(
+                                _alone_action - 1)),
+                            _referenced,
+                            list(getattr(group_chat, 'messages', None) or []))
+                        if _reply:
+                            _owed = _owed_since_reply
                     _resteered = False
                     if (_owed
                             and _reuse_written_answer_stands(
                                 user_prompt, _alone_action, group_chat, _owed,
-                                _reuse_step_referenced_tools(
-                                    user_prompt, _alone_action, group_chat),
+                                _referenced,
                                 _reuse_turn_request_id(user_prompt)) is None):
                         _attempt = _reuse_record_tool_refusal(
                             user_prompt, _alone_action, _owed)

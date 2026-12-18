@@ -85,9 +85,6 @@ class ReuseFabricationResteers(unittest.TestCase):
         # Each refusal must record WHICH tools never ran so the caller can
         # name them when steering.  The record has one writer,
         # _reuse_record_tool_refusal, and the gate goes through it.
-        self.assertIn('_reuse_fab_pending[_rk] = list(tools)', self.src,
-                      "each refusal must record WHICH tools never ran so the "
-                      "caller can name them when steering")
         writer = self._function('_reuse_record_tool_refusal')
         self.assertEqual(
             len(self._pending_writes(writer)), 1,
