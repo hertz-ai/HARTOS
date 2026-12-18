@@ -2082,6 +2082,10 @@ def yield_between_rounds(messages=None):
     """
     if messages and has_pending_tool_calls(messages):
         return False
+    # The turn's own model chose to say nothing (choose_silence): the round
+    # ends here, before another model call, and the same exits answer it.
+    if silence_chosen():
+        return True
     try:
         from integrations.agent_engine.dispatch import background_work_must_yield
         if not background_work_must_yield():
@@ -2104,8 +2108,11 @@ def pause_requested():
     chat_agent).  A read does not clear it: once a turn was asked to stop it
     answers only the pause, so an outer frame of create's recursive turn sees
     the pause its inner frame answered.  It stays set until the next turn on
-    this thread begins (clear_pause_request)."""
-    return bool(getattr(_turn_pause, 'requested', False))
+    this thread begins (clear_pause_request).
+
+    True too when the turn's own model chose to say nothing (silence_chosen):
+    the second value of the same mark, read at the same exits."""
+    return bool(getattr(_turn_pause, 'requested', False)) or silence_chosen()
 
 
 def clear_pause_request():
@@ -2114,8 +2121,39 @@ def clear_pause_request():
     Called where a turn begins (create_recipe.recipe, reuse_recipe.chat_agent)
     and nowhere else: a pooled request thread can still carry the mark of an
     earlier turn, one that set it after its last read and answered with
-    something else."""
+    something else.  The silence one turn chose goes with it, so it can
+    never keep the next turn from answering."""
     _turn_pause.requested = False
+    _turn_pause.silent = False
+    _turn_pause.sent = False
+
+
+def choose_silence():
+    """The turn running on this thread ends with nothing shown or said: its
+    own model called core.agent_tools.stay_silent on words the open mic
+    heard (owner 2026-12-15).  The second value of the turn's mark: the next
+    speaker choice ends the round (yield_between_rounds) and every exit of
+    the turn loop answers it (answer_the_pause), touching no action or
+    ledger state.  False, and nothing set, when words already reached the
+    person in this turn (words_reached_the_person): that turn is answered."""
+    if getattr(_turn_pause, 'sent', False):
+        return False
+    _turn_pause.silent = True
+    return True
+
+
+def silence_chosen():
+    """True when the turn running on this thread chose to say nothing
+    (choose_silence) and no words reached the person since."""
+    return bool(getattr(_turn_pause, 'silent', False))
+
+
+def words_reached_the_person():
+    """A send of the turn running on this thread reached the person: the
+    turn is answered, so a silence it chose before is withdrawn and one it
+    asks for later is not taken (choose_silence)."""
+    _turn_pause.sent = True
+    _turn_pause.silent = False
 
 
 def answer_the_pause(session, action_id, where):
@@ -2124,7 +2162,18 @@ def answer_the_pause(session, action_id, where):
     dispatchers hold for later (dispatch._turn_failure, the hive worker's
     DeferredForRetry) and never count as a result or a failure.  The caller
     has touched no action or ledger state, so the goal's next dispatch
-    resumes the session where it stopped."""
+    resumes the session where it stopped.
+
+    For a turn whose model chose to say nothing (silence_chosen): the reply
+    with no words that /chat answers kept (core.agent_tools.silent_turn_reply),
+    and the one log line of that outcome, with ids only."""
+    if silence_chosen():
+        from core.agent_tool_menu import STAY_SILENT_TOOL
+        from core.agent_tools import camera_task_id, silent_turn_reply
+        _safe_log('info',
+                  f"[SILENT-TURN] {where}: outcome=silent tool={STAY_SILENT_TOOL} "
+                  f"session={session} action={action_id} request={camera_task_id()}")
+        return silent_turn_reply()
     _safe_log('info',
               f"[YIELD-TO-USER] {where}: action {action_id} of {session} paused "
               f"for the person; it resumes on the next dispatch")
@@ -5098,12 +5147,13 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
         if not taken:
             return select(last_speaker, groupchat)
         from hartos.create_recipe import _same_message
-        words, sent = [], 0
+        words, sent, typed = [], 0, False
         for _key, one in taken:
             said = str((one or {}).get('words') or '')
             if not said.strip():
                 continue
             sent += 1
+            typed = typed or not (one or {}).get('open_mic')
             if not any(_same_message(said, w) for w in words):
                 words.append(said)
         if not words:
@@ -5119,6 +5169,12 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
             for agent in groupchat.agents:
                 if agent != seat:
                     manager.send(message, agent, request_reply=False, silent=True)
+            if typed:
+                # The turn now holds words the person typed and sent to the
+                # agent, so it is no longer only what the open mic heard: it
+                # is answered (core.agent_tools.stay_silent reads this).
+                from hartos.threadlocal import thread_local_data
+                thread_local_data.set_open_mic(False)
             _safe_log('info', f'[TURN] {user_prompt}: {sent} message(s) sent while '
                               f'busy joined the running turn')
             chosen = select(seat, groupchat)

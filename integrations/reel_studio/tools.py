@@ -43,8 +43,9 @@ The seven (REEL_TOOL_NAMES):
   number, read from the same constant.  The animated overlays she chose
   with reel_motion (her profile's motion_overlays) ride every reel.
 * ``reel_trending_songs``: trending songs in her language
-  (integrations.trends.trending_songs_client; with none, its reason and
-  note, after asking the owner for the research account when that is why).
+  (integrations.trends.trending_songs_client).  With none it refuses (see
+  below), saying why in the list's own note, after the read has asked the
+  owner for the research account when that is why.
 * ``reel_check_caption``: igkit's caption lint, how machine-written it
   reads, and a cleaned-up version, with her own emoji and words kept.
 * ``reel_score_hooks``: weak-hook flags (verdict and weakest check only; no
@@ -91,6 +92,20 @@ next line.  core.constants.tool_reply_failed is the one rule the CREATE
 recipe banker, the REUSE fabrication gate and the completion gate read, so
 a reel that was not made is never banked or verified as made.
 
+reel_trending_songs with no song for her RAISES core.tool_refusal.
+ToolRefused (the owner's D1: a call that cannot be done raises; the
+executor catches it once) with RETRY_FINISH_WITHOUT: the list's JSON with
+status 'refused', its reason, and a note giving why and what to do, so the
+step may finish without a song and the person hears why.  It used to answer
+an OK reply with no songs, and the step it was called for could never
+finish: the owner, 16 Dec 2026 (#369), saw the build ask "Tell me more about
+how this step should work" instead.  With no Instagram accounts chosen
+('no_watchlist') the note tells her agent to ask her for them with the ask
+tool and save them with reel_watchlist (owner ruling A17b; "agent shd ask
+the account info via the consent or password or liquidui framework"); the
+research account's password stays on the consent card.  A stale list that
+still has songs is an answer, not a refusal.
+
 Importing this module is cheap: no cv2, numpy, ffmpeg or autogen.  The first
 registration in a process sweeps jobs a restart interrupted
 (jobs.sweep_once).
@@ -102,6 +117,7 @@ import re
 from typing import Annotated, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from core.constants import TOOL_ERROR_REPLY_PREFIXES
+from core.tool_refusal import NOTE_KEY, RETRY_FINISH_WITHOUT, ToolRefused
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +141,25 @@ UNLISTED_SONG_NOTE = ("The song named for this reel is not on this computer's tr
 NO_SONG_NOTE = ("Today's trending-song list on this computer has no song in the reel's "
                 "language.")
 UNREAD_LIST_NOTE = "The trending-song list on this computer could not be read."
+#: What reel_trending_songs' refusal tells her agent to do when it has no
+#: song for her (see the module note), by the list's reason.  Every reason
+#: but 'no_watchlist' needs nothing from her agent: the job makes the list
+#: on its own, and the research account's card is already filed by the
+#: read (daily_job.ask_for_account).
+NO_SONG_FIX = ("Make the reel without a trending song this time; the person can choose one "
+               "in Instagram.")
+#: With no Instagram accounts chosen, ask her for them and save her answer
+#: with reel_watchlist, the one writer of the list (owner ruling A17b; owner
+#: 16 Dec 2026, #369).  ``{ask}`` is the ask tool's registered name
+#: (core.agent_tool_menu.ASK_PERSON_TOOL), which routes the question by the
+#: ask framework's own rule.  Asking again after she named them would make
+#: her repeat herself (owner 12-02).
+NO_WATCHLIST_FIX = (
+    "Ask the person with {ask} which Instagram accounts trending songs should come from. If "
+    "they already named the accounts in this conversation, save those with reel_watchlist "
+    "and do not ask again. Save their answer with reel_watchlist; if it is not in your tools, "
+    "call request_tools with need=\"reel_watchlist\" first. Never ask for an Instagram "
+    "password in the chat. Make the reel without a trending song this time.")
 #: What every reel_watchlist reply tells her agent to do with it.
 WATCHLIST_MESSAGE = ("Tell her which Instagram accounts are tracked for her trending songs now, "
                      "any handle not taken and why, and the trending note when there is one. "
@@ -361,6 +396,22 @@ def _trending(langs=None, limit: int = DEFAULT_SONG_LIMIT) -> Dict[str, Any]:
         doc = None
     return doc if isinstance(doc, dict) else {'songs': [], 'stale': True, 'reason': 'error',
                                               'note': UNREAD_LIST_NOTE}
+
+
+def _no_song_refusal(doc: Mapping[str, Any]) -> ToolRefused:
+    """What reel_trending_songs raises for a trending read ``doc`` with no
+    song for her: the read's own fields with status 'refused', and a note
+    built from why (the list's note, else NO_SONG_NOTE: a current list with
+    no song in her language has no note of its own) and what to do (asking
+    her for the accounts when none are chosen, else NO_SONG_FIX), with
+    RETRY_FINISH_WITHOUT so the step may finish without a song."""
+    fix = NO_SONG_FIX
+    if doc.get('reason') == 'no_watchlist':
+        from core.agent_tool_menu import ASK_PERSON_TOOL
+        fix = NO_WATCHLIST_FIX.format(ask=ASK_PERSON_TOOL)
+    return ToolRefused('reel_trending_songs', doc.get('note') or NO_SONG_NOTE, fix,
+                       retry=RETRY_FINISH_WITHOUT,
+                       fields={k: v for k, v in doc.items() if k != NOTE_KEY})
 
 
 def _song_from(entry: Mapping) -> Dict[str, Any]:
@@ -613,10 +664,16 @@ def build_reel_tools(user_id, *, prompt_id,
         language: Annotated[str, "ta, hi, pa, en; '' = hers"] = '',
         limit: Annotated[int, 'Max songs'] = DEFAULT_SONG_LIMIT,
     ) -> str:
-        """Trending Instagram reel songs in her language, with start times."""
+        """Trending Instagram reel songs in her language, with start times.
+
+        With none it raises ToolRefused, finish-without (_no_song_refusal).
+        """
         profile, _note = _profile(turn.user_id)
         language = _text(language).lower() or _style(turn, profile)['language']
-        return _ok_reply(_trending(language or None, _int(limit) or DEFAULT_SONG_LIMIT))
+        doc = _trending(language or None, _int(limit) or DEFAULT_SONG_LIMIT)
+        if doc.get('songs'):
+            return _ok_reply(doc)
+        raise _no_song_refusal(doc)
 
     def reel_check_caption(
         caption: Annotated[str, 'Caption'],

@@ -8035,8 +8035,22 @@ def top5_results(query):
 class CustomConvoOutputParser(AgentOutputParser):
     """Output parser for the conversational agent."""
 
+    # Names of the turn's one-input tools (LangChain Tool), set by get_ans.
+    one_input_tools: frozenset = frozenset()
+
     def get_format_instructions(self) -> str:
         return FORMAT_INSTRUCTIONS
+
+    def _action(self, action, action_input, text):
+        """The format says action_input is a string.  A one-input tool refuses an
+        object it cannot read as one value ("Too many arguments", live 15 Dec on
+        Request_Resource), so such an object goes to it as JSON text, with
+        Tamil or Hindi kept as written: tools such as google_search use the
+        text as it is."""
+        if (action in self.one_input_tools and isinstance(action_input, dict)
+                and len(action_input) != 1):
+            action_input = json.dumps(action_input, ensure_ascii=False)
+        return AgentAction(action, action_input, text)
 
     def parse(self, text: str) -> Union[AgentAction, AgentFinish]:
         try:
@@ -8045,7 +8059,7 @@ class CustomConvoOutputParser(AgentOutputParser):
             if action == "Final Answer" or action == "Final_Answer":
                 return AgentFinish({"output": action_input}, text)
             else:
-                return AgentAction(action, action_input, text)
+                return self._action(action, action_input, text)
         except Exception as e:
             # str = ""
             app.logger.info(text)
@@ -8086,7 +8100,7 @@ class CustomConvoOutputParser(AgentOutputParser):
                         app.logger.info(
                             "Caught inner Exception: {innerException}")
                         return AgentFinish({"output": text}, text)
-                    return AgentAction(action, action_input, text)
+                    return self._action(action, action_input, text)
                     # raise OutputParserException(f"Could not parse LLM output: {text}") from e
             except Exception as e:
                 app.logger.info(f"Encounter an except {e} for ai msg")
@@ -8638,7 +8652,8 @@ def get_ans(casual_conv, req_tool, user_id, query, custom_prompt, preferred_lang
         # memory=memory
     )
 
-    custom_parser = CustomConvoOutputParser()
+    custom_parser = CustomConvoOutputParser(
+        one_input_tools=frozenset(t.name for t in tools if isinstance(t, Tool)))
 
     agent = ConversationalChatAgent(
         llm_chain=llm_chain,
@@ -10233,11 +10248,16 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # the device a turn came from (a client drops its own turns by
             # it) and the agent it was for.
             _req_body = {}
+            # The person's side: the caller's words, else those /chat kept on
+            # the request (chat_messages.take_persons_words, taken once).
+            _said = _prompt
             try:
                 from flask import has_request_context
                 from flask import request as _flask_req
                 if has_request_context():
                     _req_body = _flask_req.get_json(silent=True) or {}
+                    _kept_words = _cm.take_persons_words(_flask_req.environ)
+                    _said = _said or _kept_words
             except Exception:
                 _req_body = {}
             _dev = payload.get('device_id') or _req_body.get('device_id')
@@ -10254,9 +10274,9 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # preserves existing behaviour for every other caller.
             _chan_type = (payload.get('channel_type')
                           or _req_body.get('channel_type') or 'chat')
-            if _prompt:
+            if _said:
                 _cm.persist_and_publish_async(
-                    str(user_id), 'user', _prompt,
+                    str(user_id), 'user', _said,
                     agent_id=_agent, prompt_id=_prompt_id,
                     request_id=_rid, device_id=_dev,
                     lang=_lang_hint, attachments=_atts,
@@ -11348,9 +11368,17 @@ _CHAT_TURN_GROUP = 'chat'
 #: by its Host (core.auth_local._is_local_request), review rv_303 round 2.
 _NOT_REPLAYED_HEADERS = frozenset({'content-length', 'content-type',
                                    'connection', 'transfer-encoding'})
-#: What the page shows under a final the open mic heard while the agent was
-#: answering an earlier message: kept, and read in the conversation's next turn.
-_KEPT_FINAL_REASON = 'heard while answering; answered next'
+#: Why a /chat request got a reply with no words by design (`kept`, written
+#: by _kept_reply): one of the two reasons below.  A field for clients and
+#: logs; no page shows it to the person.
+#: This one: a person's message, typed or heard by the open mic, came while
+#: the agent was answering an earlier one.  It is kept, and read by the
+#: running turn or the conversation's next one.
+_KEPT_FINAL_REASON = 'received while answering an earlier message; answered with it'
+#: This one: the open mic heard the words, the turn ran, and its own model
+#: chose to say nothing (core.agent_tools.stay_silent).  The words stay in
+#: the conversation as context; no answer to them follows.
+_SILENT_FINAL_REASON = 'heard by the open mic; the agent chose to say nothing'
 #: Where a /chat request keeps the conversation it was admitted to (_admit_
 #: chat_turn), released with that request (_leave_the_admitted_chat_turn).
 #: On the request's own environ, not on g: a /chat run in-process inside
@@ -11375,6 +11403,17 @@ def _kept_request(data, request_id, words, *, open_mic=False):
             'peer': peer_address(),
             'headers': {k: v for k, v in request.headers.items()
                         if k.lower() not in _NOT_REPLAYED_HEADERS}}
+
+
+def _kept_reply(request_id, reason):
+    """The /chat answer with no words by design, as (response, status): the
+    one writer of the `kept` shape here, for a message kept while the
+    conversation was busy (_KEPT_FINAL_REASON) and for a turn whose model
+    chose to say nothing (_SILENT_FINAL_REASON).  Nothing is spoken and no
+    chat row is written for it; every reader of /chat reads the mark the one
+    way (integrations.channels.chat_contract.chat_turn_kept)."""
+    return jsonify({'text': '', 'response': '', 'kept': True,
+                    'reason': reason, 'request_id': request_id}), 200
 
 
 def _replay_chat(body, headers, remote_addr=None):
@@ -11408,8 +11447,10 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     conversation is still answering an earlier message, so this message was
     not read. Please send the same message again": "it shd be automatically
     associated and understood in n context".  So a person's message that
-    finds the conversation busy is kept: answered at once with what happens
-    to it (held_for_another_turn_reply(kept=True)), its files bound to the
+    finds the conversation busy is kept: answered at once with nothing said
+    (no words, `kept` true; owner 2026-12-15: the app speaks no canned line,
+    "This conversation is still answering an earlier message. I have this
+    message too ..." is gone), its files bound to the
     agent now, and read with every other message kept meanwhile, by the
     running turn at its next round (hartos.helper.joins_kept_words) or in
     ONE turn once the conversation is free (_read_kept_messages, started by
@@ -11421,10 +11462,10 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
     and read exactly as a typed message is: no "is this for me?" judge
     decides it and nothing is recorded heard (agreed with the owner
     2026-11-30 19:34 IST; owner 2026-12-01: "i still see Heard - not for me,
-    i thought we already removed as per yesterday's discussion").  Kept, it
-    is answered at once with nothing to say or speak, so the agent does not
-    talk over the room for each final (the busy stretch's one still-working
-    line is _say_the_kept_messages_wait).  A person's message is never
+    i thought we already removed as per yesterday's discussion").  Kept,
+    either one is answered at once with nothing to say or speak, so the
+    agent does not talk over the room for each final (the busy stretch's one
+    still-working line is _say_the_kept_messages_wait).  A person's message is never
     held, and never asked for again (owner 12-02): when no thread can start
     to read the kept words, the leaving turn's own thread reads them
     (hartos.helper.leave_admitted_turn)."""
@@ -11452,22 +11493,23 @@ def _admit_chat_turn(data, user_id, prompt_id, request_id, prompt_text):
         # would bind them, under this request (rv_465f F2).
         from core.chat_attachments import bind_inbound, parse_inbound
         bind_inbound(user_id, prompt_id, request_id, parse_inbound(data['attachments']))
-    if open_mic and verdict == 'kept':
-        # A final the open mic heard, kept: read in the conversation's next
-        # turn as a typed message is, with nothing said now.  Every final is
-        # the person's turn (hartos-91 on 056c57d0e; owner 11-29: ignoring
-        # speech is the worst error), so it is never held (owner 12-02).
-        logger.info(f"open-mic final heard while the conversation is busy, "
-                    f"kept (request_id={request_id})")
-        return jsonify({'text': '', 'response': '', 'kept': True,
-                        'reason': _KEPT_FINAL_REASON, 'request_id': request_id}), 200
+    if verdict == 'kept':
+        # A person's message, typed or heard by the open mic, kept: read by
+        # the running turn or the conversation's next one, with nothing said
+        # now (owner 2026-12-15: no canned line for a typed one either).
+        # Every final is the person's turn (hartos-91 on 056c57d0e; owner
+        # 11-29: ignoring speech is the worst error), so it is never held
+        # (owner 12-02).  `kept` types the reply on the wire: a client reads
+        # it to show and say nothing and to keep the running turn current.
+        logger.info(f"{'open-mic final heard' if open_mic else 'message received'} "
+                    f"while the conversation is busy, kept (request_id={request_id})")
+        return _kept_reply(request_id, _KEPT_FINAL_REASON)
     # `held` types the reply on the wire: the person's words lose the held
     # marker in _chat_reply, so a client reads this field, not the words, to
     # keep the running turn current (rv_36c0 on 524b01f7 / ac7e4ba91: the
     # page took a held open-mic final's reply as the turn and cut the
     # running answer's voice).
-    return _chat_reply(user_id, request_id,
-                       held_for_another_turn_reply(kept=verdict == 'kept'),
+    return _chat_reply(user_id, request_id, held_for_another_turn_reply(),
                        intent=['FINAL_ANSWER'], req_token_count=0, res_token_count=0,
                        history_request_id=[], prompt_id=prompt_id, held=True)
 
@@ -11515,7 +11557,9 @@ def _read_kept_messages(user_id, prompt_id, kept):
     message): the requests that carried the words were answered when they
     came, so no socket waits for it.  Each kept message's files were bound
     by the door when it kept the message (_admit_chat_turn), so the replay
-    carries none."""
+    carries none.  The replay says the open mic heard its words only when
+    that is true of EVERY message it reads; then its model may stay silent
+    (core.agent_tools.stay_silent), and nothing is published for it."""
     from hartos.create_recipe import _same_message
     words, read = [], []
     for one in kept:
@@ -11532,6 +11576,11 @@ def _read_kept_messages(user_id, prompt_id, kept):
     body = {k: v for k, v in first['body'].items()
             if k not in ('open_mic', 'input_text', 'attachments')}
     body.update(prompt='\n'.join(words), request_id=newest['request_id'])
+    if all(one.get('open_mic') for one in read):
+        # Every message read here was heard by the open mic, so their turn
+        # is an open-mic turn.  One typed message among them was sent to
+        # the agent: that turn carries no mark and is answered (rv_silent R5).
+        body['open_mic'] = True
     headers = {k: (newest['request_id'] if k.lower() == 'x-hartos-request-id' else v)
                for k, v in first['headers'].items()}
     status, reply = _replay_chat(body, headers, first.get('peer'))
@@ -11550,6 +11599,15 @@ def _read_kept_messages(user_id, prompt_id, kept):
                                      request_id=newest['request_id'], prompt_id=prompt_id):
             logger.warning(f'kept messages of {user_id}_{prompt_id}: the line that '
                            f'they were not read could not be published')
+        return
+    from integrations.channels.chat_contract import chat_turn_kept
+    if chat_turn_kept(status, reply):
+        # Their turn has no words by design: its model chose to say nothing
+        # on what the open mic heard, or it found the conversation busy
+        # again and was kept once more.  Nothing to publish.
+        logger.info(f'kept messages of {user_id}_{prompt_id}: their turn was '
+                    f'answered with no words by design ({len(read)} read, '
+                    f'reason {reply.get("reason")!r})')
         return
     text = reply.get('response') or reply.get('text')
     if not isinstance(text, str) or not text.strip():
@@ -11605,10 +11663,15 @@ def _a_turns_model_ends_with_its_request(_exc=None):
 
     So does the turn's voice (thread_local_data.set_turn_voice, set by
     /chat): a later request on a reused thread that never sets one must not
-    speak its sends in an ended turn's voice (rv_voice F9)."""
+    speak its sends in an ended turn's voice (rv_voice F9).
+
+    And whether the open mic heard the turn's words (thread_local_data
+    .set_open_mic, set by /chat): a typed turn on a reused thread must never
+    be seeded, or offered silence, as an open-mic one (rv_silent F9)."""
     thread_local_data.clear_model_config_override()
     thread_local_data.set_request_id(None)
     thread_local_data.set_turn_voice(None)
+    thread_local_data.set_open_mic(False)
 
 
 @app.route('/chat', methods=['POST'])
@@ -12027,6 +12090,11 @@ def _chat_view():
         thread_local_data.set_turn_voice(None)
         app.logger.warning(f"chat: the turn's sends will not be spoken as "
                            f"they are sent: {_tv_err}")
+    # Whether the page's always-on microphone heard these words with nobody
+    # pressing send (always set, False included, like the voice above): the
+    # REUSE seed states it and the turn's own model may then stay silent
+    # (core.agent_tools.stay_silent).
+    thread_local_data.set_open_mic(data.get('open_mic'))
     # Which device asked (always set, like channel_context): connecting
     # WhatsApp on the phone itself needs a pair code, not a QR that phone
     # cannot scan (_start_gateway_qr_pair_push).
@@ -12204,6 +12272,13 @@ def _chat_view():
     # Measured in the review of 8c9abe070: the gather path re-read the raw
     # body, so a user's 'sk-...' reached gather_info's LLM and the mirror.
     _guarded_prompt = prompt
+    # The person's side of the turn, for _chat_reply to save beside the reply
+    # (#302b); which words count is chat_messages' rule.
+    from integrations.social.chat_messages import keep_persons_words
+    keep_persons_words(request.environ, _guarded_prompt, request_id,
+                       channel_context=channel_context, probe=probe,
+                       intermediate=intermediate,
+                       channel_type=data.get('channel_type'))
 
     # BUDGET GATE: estimate and log LLM cost before execution
     if prompt:
@@ -12867,7 +12942,14 @@ def _chat_view():
                             # "the calling agent" (its own vote) must see
                             # _mid, not this request's prompt_id.
                             with thread_local_data.turn_of(_mid):
-                                return chat_agent(user_id, prompt, _mid, file_id, request_id)
+                                response = chat_agent(user_id, prompt, _mid, file_id, request_id)
+                            # The same REUSE turn as the one below: a turn
+                            # whose model chose to say nothing is answered
+                            # kept, not as an empty body (rv_d947 F2).
+                            from core.agent_tools import is_silent_turn
+                            if is_silent_turn(response):
+                                return _kept_reply(request_id, _SILENT_FINAL_REASON)
+                            return response
                 except Exception as _me:
                     app.logger.debug(f'Agent matching skipped: {_me}')
 
@@ -13587,6 +13669,13 @@ def _chat_view():
             )
 
         response = chat_agent(user_id,prompt,prompt_id,file_id,request_id)
+        # The turn's own model chose to say nothing on what the open mic
+        # heard (the turn loop's exits answered it, hartos.helper
+        # .answer_the_pause, which logs the outcome): no words, typed `kept`
+        # with its own reason, nothing spoken and no chat row.
+        from core.agent_tools import is_silent_turn
+        if is_silent_turn(response):
+            return _kept_reply(request_id, _SILENT_FINAL_REASON)
 
         # --- Step 17: Check if the reuse agent intelligently decided to create a new agent ---
         # Two detection mechanisms:
@@ -13982,6 +14071,11 @@ def evaluate_agent_after_creation_in_review(file_id, prompt, prompt_id, request_
             history_request_id=[], Agent_status='Evaluation Mode',
         )
     response = chat_agent(user_id, prompt, prompt_id, file_id, request_id)
+    # The same REUSE turn as chat()'s: a turn whose model chose to say
+    # nothing on what the open mic heard is answered kept, not as a failure.
+    from core.agent_tools import is_silent_turn
+    if is_silent_turn(response):
+        return _kept_reply(request_id, _SILENT_FINAL_REASON)
     _record_lifecycle('Evaluation Mode', user_id, prompt_id, 'Agent being evaluated after creation')
     _resonance = _tune_resonance_after_chat(user_id, prompt, response)
     return _chat_reply(

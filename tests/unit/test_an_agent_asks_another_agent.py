@@ -182,6 +182,87 @@ def test_a_turn_that_gave_no_answer_says_so(node, status, body):
     assert 'once more' in out and 'yourself' in out
 
 
+# -- a question kept for the other agent's running turn ----------------------
+#
+# Owner 2026-12-15: a message that reaches a conversation while its agent is
+# still answering an earlier one is kept and answered with that turn; /chat
+# answers it with no words and `kept` true.  Review rv_kept F2: the one reader
+# of a turn's reply (agent_turn_reply) could not tell that from "no reply",
+# so the asking agent was told to ask once more, and a call's kept words were
+# answered a second time by the plain model, spoken into the room.
+
+KEPT = {'text': '', 'response': '', 'kept': True, 'request_id': 'r1'}
+
+
+def test_the_turns_reader_tells_kept_from_no_reply(node):
+    from integrations import agentic_router
+    from integrations.channels.chat_contract import TURN_KEPT
+    _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
+    node['chat'].update(status=200, body=dict(KEPT))
+    kept = agentic_router.agent_turn_reply(PERSON, NARRATOR, 'and a poem', {}, 'test')
+    assert kept is TURN_KEPT
+    assert kept == '', 'a kept turn carries words'
+    node['chat'].update(status=200, body={'response': '   '})
+    assert agentic_router.agent_turn_reply(PERSON, NARRATOR, 'hi', {}, 'test') is None
+    # A failed turn is never read as kept, whatever it carries.
+    node['chat'].update(status=503, body=dict(KEPT))
+    assert agentic_router.agent_turn_reply(PERSON, NARRATOR, 'hi', {}, 'test') is None
+
+
+def test_a_question_kept_for_the_agents_running_turn_is_not_asked_again(node):
+    _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
+    node['chat'].update(status=200, body=dict(KEPT))
+    out = _ask('Story Narrator')
+    assert 'did not answer' not in out and 'once more' not in out, out
+    assert 'answered:' not in out, 'a kept question was passed off as an answer'
+    assert 'Story Narrator' in out
+    assert 'Do not ask it again' in out, out
+    assert len(node['posts']) == 1
+
+
+def _a_call_turn(node, monkeypatch):
+    """One call turn through the real worker, with the agent's /chat turn
+    asked by the real reader (the lookup of who spoke, a database read, is
+    stood in for).  Returns what the plain model was asked and what was said
+    into the call."""
+    import core.safe_hartos_attr
+    from integrations import agentic_router
+    _agent(node['folder'], NARRATOR, 'Story Narrator', PERSON)
+    asked, said = [], []
+
+    def plain_model(**_k):
+        return Mock(invoke=lambda prompt: asked.append(prompt)
+                    or Mock(content='the plain model answers'))
+
+    monkeypatch.setattr(core.safe_hartos_attr, 'safe_hartos_attr',
+                        lambda name: plain_model)
+    monkeypatch.setattr(
+        agentic_router, '_call_turn_reply',
+        lambda agent_id, prompt, context: agentic_router.agent_turn_reply(
+            PERSON, NARRATOR, prompt, {}, 'test call turn'))
+    monkeypatch.setattr(agentic_router, '_post_agent_reply',
+                        lambda agent_id, context, text: said.append(text))
+    agentic_router._dispatch_to_agent_worker(
+        'agent-user-1', 'and what about tomorrow',
+        {'source_kind': 'call', 'source_id': 'call-1', 'author_id': PERSON})
+    return asked, said
+
+
+def test_words_kept_in_a_call_are_not_answered_by_the_plain_model(node, monkeypatch):
+    node['chat'].update(status=200, body=dict(KEPT))
+    asked, said = _a_call_turn(node, monkeypatch)
+    assert asked == [], 'the plain model answered words the agent kept'
+    assert said == [], 'something was said into the call for kept words'
+
+
+def test_a_call_turn_with_no_reply_still_falls_to_the_plain_model(node, monkeypatch):
+    """ANTI-VACUITY: only the kept mark stops the fallback."""
+    node['chat'].update(status=503, body={'error': 'busy'})
+    asked, said = _a_call_turn(node, monkeypatch)
+    assert asked == ['and what about tomorrow']
+    assert said == ['the plain model answers']
+
+
 def test_a_background_turns_ask_stays_background(node, monkeypatch):
     """FAILS BEFORE THE FIX (review of d89ba714c, rv_ask F2).  A goal's or a
     scheduled turn's ask went out with a fresh id, a person's turn: it

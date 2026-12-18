@@ -217,14 +217,25 @@ def test_a_setup_it_starts_says_so_and_one_already_running_says_so(bundle, audio
     assert _turn(bundle, audio) is False
     (line,) = _why(caplog)
     assert 'setting it up' in line and node == ['avatarforcing']
+    vram = rm.runtime_tool_manager.vram
+    gone = threading.Event()  # that setup ends (no port) on its warm thread, which ends its mark
+    for _ in range(100):
+        if not vram.start_under_way(af.TOOL):
+            gone.set()
+            break
+        gone.wait(0.05)
+    assert gone.is_set()
     caplog.clear()
-    pending = Future()  # a setup still running
-    monkeypatch.setitem(af._setup, 'future', pending)
-    assert _turn(bundle, audio) is False
+    # A setup still running: #305's start mark, held from the load until the model is ready
+    # (rv_jvface F1); the load's future alone ended once the server was up.
+    vram.start_began(af.TOOL)
+    try:
+        assert _turn(bundle, audio) is False
+    finally:
+        vram.start_ended(af.TOOL)  # ended a moment ago: the retry window
     (line,) = _why(caplog)
     assert 'its setup is still running' in line and node == ['avatarforcing']
     caplog.clear()
-    pending.set_result({'port': 4321})  # ended a moment ago: the retry window
     assert _turn(bundle, audio) is False
     (line,) = _why(caplog)
     assert 'the last setup began' in line and node == ['avatarforcing']

@@ -77,8 +77,8 @@ def _send_accepts(send, **kwargs) -> bool:
     except ValueError:  # no signature to read: offer the call as before
         return True
 
-# ``[[MEDIA:<path>]]`` — the contract between agent tools that produce a
-# file (generate_receipt render='image' is the first) and the channel
+# ``[[MEDIA:<path>]]`` — the contract between whoever has a file for the
+# person (a /chat reply's files: media_markers; a tool's own) and the channel
 # reply path.  The marker is stripped from the text and becomes a real
 # MediaAttachment on the SAME channel the request arrived on.  Only
 # files under the app's own data dir are honoured: the marker text
@@ -151,6 +151,35 @@ def extract_media_markers(text):
             file_name=os.path.basename(path)))
     clean = _MEDIA_MARKER.sub('', text).strip()
     return clean, media
+
+
+def media_markers(user_id, answer) -> str:
+    """The [[MEDIA:]] markers of the files a /chat reply shows ``user_id``
+    (its ``media``, core.chat_attachments.take_outbound), to put after the
+    reply's words; '' when it shows none.  extract_media_markers reads them
+    back on the way out.
+
+    The path is the store's own record of that person's file, never a word of
+    the reply: an item they do not hold is left out, and logged."""
+    items = answer.get('media') if isinstance(answer, dict) else None
+    if not isinstance(items, (list, tuple)):
+        return ''
+    from core.user_file_store import get_user_file_store
+    marked = []
+    for item in items:
+        xid = item.get('xid') if isinstance(item, dict) else None
+        try:
+            held = get_user_file_store().resolve(user_id, xid, box='out')
+        except (OSError, ValueError) as e:
+            logger.warning('a file of the reply to %s could not be read, '
+                           'left out: %s', user_id, e)
+            continue
+        if held is None:
+            logger.warning('a file of the reply to %s is not theirs or is '
+                           'gone, left out: %s', user_id, xid)
+            continue
+        marked.append(f'\n[[MEDIA:{held.path}]]')
+    return ''.join(marked)
 
 
 def normalize_account(account) -> Optional[str]:
@@ -378,29 +407,8 @@ class ChannelRegistry:
             # returned '' and simply vanished.  Silence is the worst possible
             # failure mode on a chat channel; say something instead.
             if response and str(response).strip():
-                # Send response back to channel.  Tool-produced files ride
-                # [[MEDIA:...]] markers (generate_receipt render='image');
-                # they become real attachments here, on the same channel.
-                clean_text, media = extract_media_markers(response)
-                # The person reads the words, never a <sing>/<music> tag
-                # (owner 28 Nov 2026, singing; design review 1, 2c).
-                from integrations.channels.media.tts_text_normalizer import (
-                    words_without_media_tags)
-                _reply = dict(
-                    chat_id=message.chat_id,
-                    text=words_without_media_tags(clean_text or response),
-                    reply_to=message.id,
-                    media=media or None,
-                )
-                if not _send_accepts(adapter.send_message, **_reply):
-                    # An adapter predating the media kwarg still gets the
-                    # text — never lose the reply over an attachment.
-                    _reply.pop('media')
-                    logger.warning(
-                        "%s send_message takes no media kwarg; sending text "
-                        "only%s", message.channel,
-                        f", {len(media)} attachment(s) dropped" if media else "")
-                await adapter.send_message(**_reply)
+                await self.send_reply(adapter, message.chat_id, response,
+                                      reply_to=message.id)
             elif response is None:
                 # None means the handler DELIBERATELY declined this message --
                 # currently a group message with no bot mention, skipped under
@@ -451,6 +459,45 @@ class ChannelRegistry:
                     "Could not even tell %s/%s about that error; the user "
                     "got no reply at all: %s", message.channel,
                     message.chat_id, send_err)
+
+    async def send_reply(self, adapter: ChannelAdapter, chat_id: str,
+                         response: str, reply_to: Optional[str] = None) -> SendResult:
+        """Send an agent's reply on ``adapter``: its words, and the files its
+        [[MEDIA:...]] markers name as attachments of the same message.  The
+        one way a reply leaves for the chat it answers (_route_to_agent, and
+        the owner's self-chat).
+
+        The words are never the price of a file: an adapter that takes no
+        file gets the words alone, and so does a channel that refused the
+        message with its file (WhatsApp's gateway answers 413 over 5 MB of
+        request).  Here and not in send_to_channel: a post whose video was
+        refused must not go out as bare words."""
+        clean_text, media = extract_media_markers(response)
+        # The person reads the words, never a <sing>/<music> tag
+        # (owner 28 Nov 2026, singing; design review 1, 2c).
+        from integrations.channels.media.tts_text_normalizer import (
+            words_without_media_tags)
+        reply = dict(
+            chat_id=chat_id,
+            text=words_without_media_tags(clean_text or response),
+            reply_to=reply_to,
+            media=media or None,
+        )
+        if not _send_accepts(adapter.send_message, **reply):
+            # An adapter predating the media kwarg still gets the
+            # text — never lose the reply over an attachment.
+            reply.pop('media')
+            logger.warning(
+                "%s send_message takes no media kwarg; sending text "
+                "only%s", adapter.name,
+                f", {len(media)} attachment(s) dropped" if media else "")
+        sent = await adapter.send_message(**reply)
+        if reply.get('media') and isinstance(sent, SendResult) and not sent.success:
+            logger.warning(
+                "%s refused a reply with %d file(s) (%s); sending its words "
+                "alone", adapter.name, len(media), sent.error)
+            sent = await adapter.send_message(**dict(reply, media=None))
+        return sent
 
     async def send_to_channel(
         self,

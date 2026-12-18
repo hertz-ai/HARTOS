@@ -119,6 +119,17 @@ def agent_reply_body(turn_body, request_id, dynamic_data=None):
         'request_id': str(request_id),
         'dynamic_data': data,
     })
+    # The one reader of the kept mark (as turn_outcome, which passed this
+    # body, reads it).
+    from integrations.channels.chat_contract import chat_turn_kept
+    if chat_turn_kept(200, body):
+        # A message kept for the turn the agent is still answering
+        # (turn_outcome): no words by design, so no reply row.  Android
+        # drops a message with nothing to show only when it has no
+        # priority; with one it adds an empty row and closes the running
+        # turn's thinking card (review rv_a14d F3).  The rule
+        # core.peer_link.crossbar_publish follows for a send with no words.
+        del body['priority']
     if 'teachme' in data:
         body['teachme'] = bool(data['teachme'])
     return body
@@ -191,12 +202,21 @@ def turn_outcome(body, status):
     alone), nor `media` (a reel can be the whole answer), comes back as an
     empty body with a non-2xx status; why stays in the log, never in the
     reply.
+
+    A reply marked `kept` is answered too, with no words by design: the
+    message came while the agent was answering an earlier one, it is kept,
+    and its answer comes with that turn's (hart_intelligence_entry
+    ._admit_chat_turn; owner 2026-12-15: nothing is said for it).
     """
     body = body if isinstance(body, dict) else {}
     if status >= 400:
         return {}, status
+    # The one reader of the kept mark, shared with the channel, call and
+    # ask readers of a /chat answer.
+    from integrations.channels.chat_contract import chat_turn_kept
     if not (reply_parts(body) or body.get('dynamic_layout')
-            or body.get('dynamic_data') or body.get('media')):
+            or body.get('dynamic_data') or body.get('media')
+            or chat_turn_kept(status, body)):
         return {}, 502
     return body, status
 

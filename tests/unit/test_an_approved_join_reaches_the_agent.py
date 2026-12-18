@@ -104,6 +104,10 @@ def asks(monkeypatch):
 class _RoleGroup:
     """The persona-selection group the joiner's asking turn went to."""
 
+    # It also stands for the chat's user agent, whose name the hand-over
+    # reads (create_agents_for_role names it 'user').
+    name = 'user'
+
     def __init__(self):
         self.messages, self.calls = [], []
 
