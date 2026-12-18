@@ -22,6 +22,8 @@ import types
 
 import pytest
 
+from tests.unit.face_start_marks import start_marks as _start_marks
+
 af = importlib.import_module('integrations.service_tools.avatarforcing_tool')
 ml = importlib.import_module('integrations.service_tools.model_lifecycle')
 rm = importlib.import_module('integrations.service_tools.runtime_manager')
@@ -61,6 +63,8 @@ def test_a_setup_that_starts_the_face_keeps_it_through_idle(mlm, monkeypatch):
     monkeypatch.setattr(af, '_begin_load', lambda: fut)
 
     class _R:
+        vram = _start_marks()
+
         def get_tool_port(self, tool):
             return 5123
     assert not _kept(mlm)
@@ -75,7 +79,8 @@ def test_a_failed_setup_sets_no_keep(mlm, monkeypatch):
     """A load that returned no row started nothing: nothing to keep."""
     fut = concurrent.futures.Future()
     monkeypatch.setattr(af, '_begin_load', lambda: fut)
-    af._start_setup(types.SimpleNamespace(get_tool_port=lambda t: None), 'req1', 7)
+    af._start_setup(types.SimpleNamespace(get_tool_port=lambda t: None, vram=_start_marks()),
+                    'req1', 7)
     fut.set_result(None)
     assert not _kept(mlm)
 

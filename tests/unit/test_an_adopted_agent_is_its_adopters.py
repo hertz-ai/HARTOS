@@ -26,7 +26,7 @@ import json
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 
 os.environ.setdefault('HEVOLVE_DB_PATH', ':memory:')
 os.environ.setdefault('HEVOLVE_CACHE_DIR', tempfile.mkdtemp())
@@ -171,6 +171,20 @@ def test_a_phone_no_longer_allowed_does_not_hold_it(desk):
                            granted=True, granted_at=datetime.utcnow(),
                            revoked_at=datetime.utcnow(),
                            paired_user_id=KAVITHA))
+    assert sync_engine.adopt_agent(str(desk), PID) == ''
+
+
+def test_a_phone_that_moved_to_another_account_does_not_hold_it(desk):
+    """A grant is append-only: the phone's old row stays granted, and its
+    newest says which account it is (ConsentService.active_grant)."""
+    now = datetime.utcnow()
+    with db_session() as db:
+        for row_id, account, granted_at in (
+                ('c3', KAVITHA, now - timedelta(hours=1)), ('c4', '40021', now)):
+            db.add(UserConsent(id=row_id, user_id=OWNER, agent_id=None,
+                               consent_type='device_access', scope='device:ef56',
+                               granted=True, granted_at=granted_at,
+                               paired_user_id=account))
     assert sync_engine.adopt_agent(str(desk), PID) == ''
 
 

@@ -115,6 +115,7 @@ def node(tmp_path, monkeypatch):
     monkeypatch.setattr(af, '_warm_when_ready', lambda rtm_, port, aid: None)
     monkeypatch.setattr(af, '_setup', {'future': None, 'started_at': 0.0, 'failed': False})
     yield rtm, spawned
+    rtm.vram.start_ended(af.TOOL)  # the patched warm never ends the setup's start mark
     for child in spawned:
         child.kill()
 

@@ -36,8 +36,12 @@ Public API
         inserted row or None on failure.
 
     pull_since(user_id, since_id=0, *, limit=None, channel_type=None,
-               agent_id=None) -> list[dict]
+               agent_id=None, prompt_id=None) -> list[dict]
         Cursor pull.
+
+    pull_conversation(user_id, prompt_id) -> list[dict]
+        One person's conversation with one agent, in the order it was
+        said: each turn's words before its reply.
 
     publish_new(row_dict) -> None
         Synchronous (but internally fast) WAMP publish.
@@ -47,6 +51,12 @@ Public API
 
     record_question_outcome(user_id, ask_id, outcome) -> bool
         How an agent's question (person_ask) ended, on its saved message.
+
+    keep_persons_words(environ, words, request_id, **kind) -> None
+    take_persons_words(environ) -> str
+        The person's side of a /chat turn: kept on the request when the
+        message is the person's own, taken once by the reply exit that
+        saves both rows.
 """
 
 from __future__ import annotations
@@ -256,6 +266,7 @@ def pull_since(
     limit: int | None = None,
     channel_type: str | None = None,
     agent_id: str | None = None,
+    prompt_id: str | None = None,
 ) -> list[dict]:
     """Return ConversationEntry rows with ``id > since_id`` for this user.
 
@@ -266,6 +277,12 @@ def pull_since(
 
     Words the open mic overheard (heard()) are another device's chat
     only when ``channel_type`` asks for HEARD_CHANNEL; otherwise skipped.
+
+    ``prompt_id`` keeps one agent's turns: /chat's reply exit saves both
+    rows of a turn under the agent's prompt_id, and leaves agent_id empty
+    (hart_intelligence_entry._chat_reply).  The plan writer reads its
+    conversation back through pull_conversation (hartos.gather_agentdetails,
+    F1).
     """
     try:
         from core.constants import (
@@ -310,6 +327,8 @@ def pull_since(
             q = q.filter(not_heard(ConversationEntry))
         if agent_id:
             q = q.filter(ConversationEntry.agent_id == agent_id)
+        if prompt_id:
+            q = q.filter(ConversationEntry.prompt_id == str(prompt_id))
         q = q.order_by(ConversationEntry.id.asc()).limit(row_cap)
 
         out: list[dict] = []
@@ -337,6 +356,44 @@ def pull_since(
                 db.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def _words_before_their_reply(rows: list[dict]) -> list[dict]:
+    """``rows`` with each turn's words before its reply.
+
+    A turn is a request_id, the column that pairs its two rows.  /chat's
+    reply exit gives them to _EXECUTOR as two jobs
+    (persist_and_publish_async), so the reply can take the lower id: 54 of
+    200 turns on the real writer (review rv_e109, 17 Dec 2026).  Two
+    neighbouring rows of one request_id, a person's words and a reply, are
+    one turn: words first, and the pair is passed, so a request_id sent
+    twice ([words, reply, words, reply]) keeps its order.  Every other row
+    stays where it is: a row moves one place at most, never past another
+    turn's row or a row with no request_id.  O(n) time, one copy of the
+    list."""
+    said = list(rows)
+    i = 0
+    while i + 1 < len(said):
+        first, second = said[i], said[i + 1]
+        turn = first.get('request_id')
+        if (turn and turn == second.get('request_id')
+                and {first.get('role'), second.get('role')} == {'user', 'assistant'}):
+            if first.get('role') == 'assistant':
+                said[i], said[i + 1] = second, first
+            i += 2
+        else:
+            i += 1
+    return said
+
+
+def pull_conversation(user_id: str, prompt_id: str | int) -> list[dict]:
+    """One person's conversation with one agent (``prompt_id``), in the
+    order it was said: pull_since's rows for that agent, each turn's words
+    before its reply (_words_before_their_reply).  pull_since keeps the id
+    order, the cursor the devices sync by.  The same caps
+    (CHAT_CURSOR_PULL_MAX_ROWS 500, CHAT_CURSOR_PULL_MAX_BYTES 2 MB) and the
+    same empty list on a failure."""
+    return _words_before_their_reply(pull_since(user_id, prompt_id=prompt_id))
 
 
 def publish_new(row_dict: dict) -> None:
@@ -546,3 +603,48 @@ def persist_external_room_event(
         attachments=[attachment],
         channel_type=f'{platform}:{room_id}',
     )
+
+
+# The person's side of a /chat turn (#302b).  /chat's one reply exit
+# (hart_intelligence_entry._chat_reply) saves both rows of a turn, but most
+# of its callers hand it no words: a saved agent's turn saved its reply and
+# not what the person said.  /chat keeps the words on the request, in the
+# request's WSGI environ, so they live and die with that one request; the
+# reply exit takes them once.
+PERSONS_WORDS = 'hartos.persons_words'
+
+
+def is_persons_own_message(request_id, *, channel_context=None, probe=False,
+                           intermediate=False, channel_type=None) -> bool:
+    """True when a /chat message is words a person wrote in an app to the
+    agent, so this module saves them as the person's row of the turn.
+
+    False for words that are not the person's or that their own door saved:
+    a background goal (dispatch.is_genuine_user_request), another agent's ask
+    or a channel's message (``channel_context``; the channel saved it), a
+    probe, an intermediate call, and a thread other than 'chat', such as an
+    interview, whose prompt is its own wrapped question.  O(1).
+    """
+    if channel_context or probe or intermediate:
+        return False
+    if (channel_type or 'chat') != 'chat':
+        return False
+    # Imported here: this module stays import-cheap (see _models).
+    from integrations.agent_engine.dispatch import is_genuine_user_request
+    return is_genuine_user_request(request_id)
+
+
+def keep_persons_words(environ, words, request_id, **kind) -> None:
+    """Keep ``words`` on the request (``environ``) for the reply exit when
+    is_persons_own_message(request_id, **kind) holds.  The words are the
+    prompt as /chat's input gates left it (guardrail, secret redactor)."""
+    if words and is_persons_own_message(request_id, **kind):
+        environ[PERSONS_WORDS] = words
+
+
+def take_persons_words(environ) -> str:
+    """The words keep_persons_words kept on this request, taken off it so
+    one request saves them once; '' when none were kept."""
+    if environ is None:
+        return ''
+    return environ.pop(PERSONS_WORDS, '') or ''

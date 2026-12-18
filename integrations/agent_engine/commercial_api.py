@@ -625,6 +625,15 @@ def _metered_backend_chat(prompt: str, label: str):
             f"Metered {label} /chat returned HTTP {status}")
         return False, '', status
 
+    # A `kept` answer (chat_contract.chat_turn_kept: the message joined a
+    # turn its conversation was still answering) cannot come back here: this
+    # turn names no agent, and /chat keeps a message only for an agent's
+    # conversation (hart_intelligence_entry._admit_chat_turn; this post goes
+    # to the backend port, never Nunba's /chat).  Were one to arrive, it has
+    # no words and reads as None below: 502, unbilled, the documented "the
+    # backend answered, not with an answer" (_metered_backend_failure).  A
+    # status of its own for it is not added for a case that cannot happen
+    # (review rv_kept F2).
     text = chat_turn_answer(status, data)
     if text is None:
         shown = data.get('response') or data.get('error')

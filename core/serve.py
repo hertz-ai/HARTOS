@@ -41,7 +41,9 @@ Imports are lazy on purpose: a caller that reaches these functions inside its
 own `try` must still see ImportError when hypercorn is absent, so its existing
 waitress fallback fires unchanged.
 """
+import asyncio
 import sys
+import threading
 from typing import Any, List, Optional, Sequence
 
 # Every entry point set these to the same values before this module existed.
@@ -197,6 +199,10 @@ def caller_capped_request(base: Any) -> Any:
     return CallerCappedRequest
 
 
+class _ClientGone(ConnectionResetError):
+    """The client of a response still being sent has closed its connection."""
+
+
 def build_asgi_app(wsgi_app: Any) -> Any:
     """Wrap a WSGI app so `/peer_link` websockets are served and HTTP is not.
 
@@ -234,7 +240,58 @@ def build_asgi_app(wsgi_app: Any) -> Any:
         tests/unit/test_serve_empty_body_responses.py drives 304, HEAD and 204
         through the real middleware; on the node it is red on the shipped
         wrapper and green on this one.
+
+        And a stream ends when its client goes (handle_http).
         """
+
+        async def handle_http(self, scope, receive, send, sync_spawn, call_soon) -> None:
+            """hypercorn's own handling, plus: a stream whose client has gone is closed.
+
+            hypercorn swallows a write to a dead socket and queues http.disconnect instead,
+            which its wrapper never reads once the request body is in.  So a live-update
+            stream outlived its client for good, with one worker thread and a place in every
+            broadcast (desktop, 16 Dec 2026: 86 streams listed, 13 sockets).  Here that queue
+            is read while the app answers, and the next piece of the stream raises in the
+            app's thread: run_app's finally closes the generator, whose own cleanup runs, as
+            it does under waitress.  hypercorn queues http.disconnect when it reads the end
+            of the client's side, so a slow or silent client is not cut; one that ends its
+            side on purpose and still reads (a half-close) gets no further piece.  A reply in
+            one piece is answered as before: nothing of it is left running.
+            """
+            gone = threading.Event()
+            watcher = None
+            streaming = False
+
+            async def watch() -> None:
+                while (await receive())["type"] != "http.disconnect":
+                    pass
+                gone.set()
+
+            async def receive_then_watch():
+                nonlocal watcher
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    gone.set()
+                elif not message.get("more_body"):
+                    watcher = asyncio.ensure_future(watch())
+                return message
+
+            def send_unless_gone(func, *args):
+                nonlocal streaming
+                if args and args[0]["type"] == "http.response.body":
+                    if streaming and gone.is_set():
+                        raise _ClientGone("the client closed the connection")
+                    streaming = True
+                return call_soon(func, *args)
+
+            try:
+                await super().handle_http(
+                    scope, receive_then_watch, send, sync_spawn, send_unless_gone)
+            except _ClientGone:
+                pass    # the stream is closed; there is nobody to answer
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
 
         def run_app(self, environ: dict, send: Any) -> None:
             headers: List[tuple] = []

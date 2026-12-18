@@ -843,8 +843,16 @@ LLM_LOADING_REPLY: str = (
 # a load failed.
 LLM_LOAD_WAIT_S: float = 90
 
+# What a person reads when their turn failed for a reason with no more
+# specific sentence.  It states what happened and asks for nothing: the
+# server keeps the words (owner ruling 2026-12-02; #453 removed the old
+# "Please try again."), except on a full channel pool
+# (integrations/channels/registry.py, "channel agent pool full"), which
+# still drops the message (channels lane).  Replies stored in the old
+# wording still read as a failed turn: core.agent_tools.is_user_facing_error
+# matches this sentence as a prefix.
 LLM_GENERIC_ERROR_REPLY: str = (
-    "I ran into a problem handling that. Please try again."
+    "I ran into a problem handling that."
 )
 
 # What create_recipe replies when an agent build ends without its flow-0
@@ -895,6 +903,26 @@ PAUSED_FOR_USER_REPLY_PREFIX: str = "Paused for the user:"
 #: core.agent_tools.is_held_for_another_turn recognises it by this prefix;
 #: held_for_another_turn_reply writes it.
 HELD_FOR_ANOTHER_TURN_REPLY_PREFIX: str = "Held for another turn:"
+
+
+class _TurnKept(str):
+    """The type of TURN_KEPT: a string with no words, so a caller that only
+    says or sends what it was given says and sends nothing."""
+    __slots__ = ()
+
+    def __repr__(self):
+        return 'TURN_KEPT'
+
+
+#: The reply with no words that is not a failure, told apart by identity
+#: (``reply is TURN_KEPT``).  Two writers: a reader of /chat hands it back for
+#: a message /chat kept (integrations.channels.chat_contract.chat_turn_kept;
+#: agentic_router.agent_turn_reply, where words or None mean a reply or no
+#: reply), and a turn whose own model chose to say nothing returns it to
+#: /chat (core.agent_tools.silent_turn_reply).  Here, beside the other
+#: reply-kind markers, so core reads it without importing integrations;
+#: chat_contract hands on this same object.
+TURN_KEPT = _TurnKept()
 #: Why a turn was held, in plain words: held_for_another_turn_reply, the
 #: dispatcher's held reason and the hive worker's deferral all read it, so
 #: they never disagree.  It names no cause beyond the earlier turn, because

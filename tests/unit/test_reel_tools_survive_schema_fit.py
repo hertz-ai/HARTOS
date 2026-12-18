@@ -26,9 +26,13 @@ from tests.unit.test_reel_tools_wired_both_pipelines import (  # noqa: F401  (fi
     HER_GOAL, PIPELINES, UP, reel_names, runs, schema, seats)
 
 #: What the door protects whatever the session: the escape that re-arms a
-#: deferral, the delivery tool, and the tool the action's recipe names (the
-#: harness recipe names google_search).
-ALWAYS_KEPT = {'request_tools', 'send_message_to_user', 'google_search'}
+#: deferral, the delivery tool, the ask tool and the read-back of what the
+#: wire cut (both since 17 Dec 2026, when a step that names its tools stopped
+#: carrying the leg's own set: they sit in the door's protect set, so the
+#: window that holds "exactly the protected set" holds them too), and the
+#: tool the action's recipe names (the harness recipe names google_search).
+ALWAYS_KEPT = {'request_tools', 'send_message_to_user', 'ask_person',
+               'get_data_by_key', 'google_search'}
 
 
 def _entries(agent, names):
