@@ -39,6 +39,10 @@ Public API
                agent_id=None, prompt_id=None) -> list[dict]
         Cursor pull.
 
+    pull_conversation(user_id, prompt_id) -> list[dict]
+        One person's conversation with one agent, in the order it was
+        said: each turn's words before its reply.
+
     publish_new(row_dict) -> None
         Synchronous (but internally fast) WAMP publish.
 
@@ -277,7 +281,8 @@ def pull_since(
     ``prompt_id`` keeps one agent's turns: /chat's reply exit saves both
     rows of a turn under the agent's prompt_id, and leaves agent_id empty
     (hart_intelligence_entry._chat_reply).  The plan writer reads its
-    conversation back by it (hartos.gather_agentdetails, F1).
+    conversation back through pull_conversation (hartos.gather_agentdetails,
+    F1).
     """
     try:
         from core.constants import (
@@ -351,6 +356,44 @@ def pull_since(
                 db.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def _words_before_their_reply(rows: list[dict]) -> list[dict]:
+    """``rows`` with each turn's words before its reply.
+
+    A turn is a request_id, the column that pairs its two rows.  /chat's
+    reply exit gives them to _EXECUTOR as two jobs
+    (persist_and_publish_async), so the reply can take the lower id: 54 of
+    200 turns on the real writer (review rv_e109, 17 Dec 2026).  Two
+    neighbouring rows of one request_id, a person's words and a reply, are
+    one turn: words first, and the pair is passed, so a request_id sent
+    twice ([words, reply, words, reply]) keeps its order.  Every other row
+    stays where it is: a row moves one place at most, never past another
+    turn's row or a row with no request_id.  O(n) time, one copy of the
+    list."""
+    said = list(rows)
+    i = 0
+    while i + 1 < len(said):
+        first, second = said[i], said[i + 1]
+        turn = first.get('request_id')
+        if (turn and turn == second.get('request_id')
+                and {first.get('role'), second.get('role')} == {'user', 'assistant'}):
+            if first.get('role') == 'assistant':
+                said[i], said[i + 1] = second, first
+            i += 2
+        else:
+            i += 1
+    return said
+
+
+def pull_conversation(user_id: str, prompt_id: str | int) -> list[dict]:
+    """One person's conversation with one agent (``prompt_id``), in the
+    order it was said: pull_since's rows for that agent, each turn's words
+    before its reply (_words_before_their_reply).  pull_since keeps the id
+    order, the cursor the devices sync by.  The same caps
+    (CHAT_CURSOR_PULL_MAX_ROWS 500, CHAT_CURSOR_PULL_MAX_BYTES 2 MB) and the
+    same empty list on a failure."""
+    return _words_before_their_reply(pull_since(user_id, prompt_id=prompt_id))
 
 
 def publish_new(row_dict: dict) -> None:

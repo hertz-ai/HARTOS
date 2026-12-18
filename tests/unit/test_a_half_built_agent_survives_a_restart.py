@@ -100,15 +100,17 @@ def writer(table, monkeypatch):
             return gather_agentdetails.gather_info(PERSON, message, AGENT,
                                                    autonomous=autonomous)
 
-    def turn(message, reply, shown):
+    def turn(message, reply, shown, reply_first=False):
         """One builder turn, then its two rows as _chat_reply saves them:
-        the person's words and the text the person read."""
+        the person's words and the text the person read, under one
+        request_id.  _chat_reply hands them to the chat-row pool as two jobs,
+        so either can be saved first: ``reply_first`` saves the reply first."""
         answer = gather(message, reply)
         rid = f'req_{len(state.calls)}'
-        table.persist(PERSON, 'user', message, prompt_id=AGENT, request_id=rid,
-                      channel_type='chat')
-        table.persist(PERSON, 'assistant', shown, prompt_id=AGENT, request_id=rid,
-                      channel_type='chat')
+        rows = [('user', message), ('assistant', shown)]
+        for role, text in (rows[::-1] if reply_first else rows):
+            table.persist(PERSON, role, text, prompt_id=AGENT, request_id=rid,
+                          channel_type='chat')
         return answer
 
     state.gather, state.turn = gather, turn
@@ -145,6 +147,28 @@ def test_after_a_restart_the_next_turn_carries_the_whole_build_conversation(writ
     assert order == sorted(order)
     assert all(len(_said(sent, text)) == 1 for text in (REQUEST, ASKED, NAME, SHOWN))
     assert contents[-1] == 'yes'
+
+
+def test_a_turn_saved_reply_first_is_read_back_in_the_order_it_was_said(writer):
+    """/chat saves a turn's two rows as two jobs on the chat-row pool, so the
+    reply can take the lower id: 54 of 200 turns on the real writer (review
+    rv_e109, 17 Dec 2026).  Read back, each answer still follows the question
+    it answered, and the request the build began with is still the writer's
+    first message, the one its trim keeps as the task."""
+    writer.turn(REQUEST, QUESTION, ASKED, reply_first=True)
+    writer.turn(NAME, REVIEW, SHOWN, reply_first=True)
+    writer.restart()
+
+    writer.gather('yes', NEXT)
+
+    contents = [str(m.get('content')) for m in writer.calls[-1]]
+    order = [next(i for i, c in enumerate(contents) if text in c)
+             for text in (REQUEST, ASKED, NAME, SHOWN)]
+    assert order == sorted(order), 'a reply was read back before the words it answered'
+    from hartos import gather_agentdetails
+    assistant, proxy = gather_agentdetails.user_agents[writer.key]
+    assert assistant.chat_messages[proxy][0]['content'] == REQUEST, (
+        "the writer's first message is not the request the build began with")
 
 
 def test_the_builder_reads_back_its_own_turns_in_its_reply_shape(writer):
@@ -227,3 +251,39 @@ def test_the_chat_row_reader_takes_one_agents_rows(table):
     assert [r['content'] for r in rows] == [REQUEST]
     assert [r['content'] for r in table.pull_since(PERSON)] == [
         REQUEST, 'a turn with another agent']
+
+
+def test_a_conversation_reads_each_turns_words_before_its_reply(table):
+    """The store saves a turn's two rows as two jobs on its pool
+    (persist_and_publish_async), so the reply can take the lower id.  Its
+    conversation reader gives each turn's words before its reply; the cursor
+    reader keeps the id order the devices sync by."""
+    table.persist(PERSON, 'assistant', ASKED, prompt_id=AGENT, request_id='t1')
+    table.persist(PERSON, 'user', REQUEST, prompt_id=AGENT, request_id='t1')
+    table.persist(PERSON, 'user', NAME, prompt_id=AGENT, request_id='t2')
+    table.persist(PERSON, 'assistant', SHOWN, prompt_id=AGENT, request_id='t2')
+
+    said = [r['content'] for r in table.pull_conversation(PERSON, AGENT)]
+
+    assert said == [REQUEST, ASKED, NAME, SHOWN]
+    assert [r['content'] for r in table.pull_since(PERSON, prompt_id=AGENT)] == [
+        ASKED, REQUEST, NAME, SHOWN]
+
+
+def test_a_conversation_never_moves_a_row_out_of_its_turn(table):
+    """Only a reply saved just before its own turn's words moves, by one
+    place.  A reply never passes another turn's words or a row with no
+    request_id, and a message the page sent twice under one request_id
+    (measured 19 Oct: one request_id arrived 11 times) keeps its order."""
+    rows = [('assistant', 'a reply whose words were never saved', 'r0'),
+            ('user', 'words 1', 'r1'), ('assistant', 'reply 1', 'r1'),
+            ('assistant', 'a reply with no request_id', None),
+            ('user', 'words with no request_id', None),
+            ('user', 'sent twice', 'r4'), ('assistant', 'first answer', 'r4'),
+            ('user', 'sent twice', 'r4'), ('assistant', 'second answer', 'r4')]
+    for role, text, rid in rows:
+        table.persist(PERSON, role, text, prompt_id=AGENT, request_id=rid)
+
+    said = [r['content'] for r in table.pull_conversation(PERSON, AGENT)]
+
+    assert said == [text for _role, text, _rid in rows]

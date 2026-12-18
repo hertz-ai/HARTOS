@@ -472,43 +472,42 @@ def _read_back_conversation(assistant, user_proxy, user_id, prompt_id) -> int:
     /chat's one reply exit saves both rows of every builder turn under the
     agent's prompt_id (hart_intelligence_entry._chat_reply ->
     integrations.social.chat_messages), on whichever device the person used,
-    so they are read by user and prompt_id (owner 17 Dec 2026: "Chat rows").
-    The person's words go into both histories as theirs, and each reply they
-    read as the writer's own, in its JSON shape for a question (its rules
-    ask for JSON replies only), with the names autogen gives each side.  A
+    so they are read by user and prompt_id (owner 17 Dec 2026: "Chat rows"),
+    in the order they were said (chat_messages.pull_conversation; a turn's
+    reply can be saved before its words).  Each row is recorded the way a
+    live turn records it, by autogen's own send with no reply asked and
+    nothing printed, as hartos.helper's busy-words join does: the person's
+    words as the proxy's, and each reply they read as the writer's own, in
+    its JSON shape for a question (its rules ask for JSON replies only).  A
     reply that was a failed turn (core.agent_tools.is_user_facing_error) is
     left out, as get_agent_response takes a failed send back; the person's
-    words of that turn stay.  At most the reader's caps (pull_since: 500
-    rows, 2 MB); a build is at most MAX_GATHER_TURNS (12) turns.
+    words of that turn stay.  At most the reader's caps (500 rows, 2 MB); a
+    build is at most MAX_GATHER_TURNS (12) turns.
 
     Returns how many rows were read back.  A read that fails leaves the
-    writer empty, as before: pull_since logs a database failure at DEBUG and
+    writer empty, as before: the reader logs a database failure at DEBUG and
     answers no rows, and a reader that cannot be imported is a WARNING here."""
     import json
     import logging
     try:
-        from integrations.social.chat_messages import pull_since
-        rows = pull_since(user_id, prompt_id=prompt_id)
+        from integrations.social.chat_messages import pull_conversation
+        rows = pull_conversation(user_id, prompt_id)
     except ImportError as e:
         logging.getLogger(__name__).warning(
             'plan writer %s_%s: its conversation was not read back (%s); it '
             'starts empty', user_id, prompt_id, e)
         return 0
     from core.agent_tools import is_user_facing_error
-    to_writer = assistant.chat_messages[user_proxy]
-    to_proxy = user_proxy.chat_messages[assistant]
     kept = 0
     for row in rows:
         text, role = row.get('content'), row.get('role')
         if not text:
             continue
         if role == 'user':
-            to_writer.append({'content': text, 'role': 'user', 'name': user_proxy.name})
-            to_proxy.append({'content': text, 'role': 'assistant', 'name': user_proxy.name})
+            user_proxy.send(text, assistant, request_reply=False, silent=True)
         elif role == 'assistant' and not is_user_facing_error(text):
-            reply = json.dumps({'status': 'pending', 'question': text})
-            to_writer.append({'content': reply, 'role': 'assistant', 'name': assistant.name})
-            to_proxy.append({'content': reply, 'role': 'user', 'name': assistant.name})
+            assistant.send(json.dumps({'status': 'pending', 'question': text}),
+                           user_proxy, request_reply=False, silent=True)
         else:
             continue
         kept += 1
