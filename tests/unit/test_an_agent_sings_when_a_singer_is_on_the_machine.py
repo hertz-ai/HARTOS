@@ -339,6 +339,35 @@ class TestASungPartDoesNotWaitForASingerThatDoesNotAnswer:
         assert got['status'] == 'pending' and got['task_id'] == 'acestep_t1'
 
 
+class TestAStatusReadWaitsNoLongerThanItsCaller:
+    """rv_sing F1: the first job after a singer starts is answered only once AceStep has loaded its
+    models on its own event loop, so the status read waited its full 30 s past a sung part's
+    deadline.  A 15 s part held the speech worker 32 s (probe); live on build #56 a job accepted
+    at 08:40:01.675 had its words spoken at 08:40:38.243.  The caller's own time bounds the read."""
+
+    def test_a_status_read_waits_no_longer_than_the_caller_gives_it(self, monkeypatch):
+        composer = _Composer(monkeypatch, 'silent')
+        got = json.loads(ma.read_media_status('acestep_t1', timeout=13.0))
+        assert composer.submits == [('http://127.0.0.1:1/query_result', 13.0)], (
+            f'the read must end when the caller stops waiting; sent {composer.submits}')
+        # The answer every reader already takes for "never reached the composer".
+        assert got['status'] in ma.MEDIA_FAILED_STATUSES and got['unreachable'] is True
+        assert ma._reads_as_still_waking(got['error'])
+
+    def test_a_caller_that_names_no_time_still_waits_30_s(self, monkeypatch):
+        """Game sounds, kids music and the agent's own poll are unchanged."""
+        composer = _Composer(monkeypatch, 'silent')
+        ma.check_media_status('acestep_t1')
+        ma.read_media_status('acestep_t1')
+        assert composer.submits == [('http://127.0.0.1:1/query_result', 30)] * 2
+
+    def test_the_agents_tool_still_takes_only_the_task_id(self):
+        """check_media_status is an LLM tool (register_media_tools): its signature is the schema
+        the model sees, so the read's time is not offered to the model."""
+        import inspect
+        assert list(inspect.signature(ma.check_media_status).parameters) == ['task_id']
+
+
 class TestTheRefusalIsLogged:
     def test_why_a_music_request_was_not_made_is_in_the_log(self, monkeypatch, caplog):
         monkeypatch.setattr(ma, '_node_has_any', lambda *a, **k: False)

@@ -1199,6 +1199,25 @@ def check_media_status(
 
     Parses the tool prefix from task_id and queries the correct backend.
     Returns JSON with status, progress percentage, and URL when done.
+
+    The agent's tool (register_media_tools): its signature is the schema the
+    model sees, so it takes only the task id.  Code that has a deadline of
+    its own calls read_media_status.
+    """
+    return read_media_status(task_id)
+
+
+def read_media_status(task_id: str, timeout: float = 30) -> str:
+    """check_media_status's answer, read within the caller's ``timeout``.
+
+    A caller with a deadline passes the time it has left.  The first job
+    after a singer start is answered only once AceStep has loaded its models
+    on its own event loop, so its status read answers nothing for minutes,
+    and the fixed 30 s read ran past the caller's deadline (rv_sing F1: a
+    15 s sung part held Nunba's one speech worker 32 s; live on build #56 a
+    job accepted at 08:40:01.675 had its words spoken at 08:40:38.243).  A
+    read that times out answers as it always did: status 'error' with
+    'unreachable' (the except branch below).
     """
     if '_' not in task_id:
         return json.dumps({'status': 'error',
@@ -1241,7 +1260,7 @@ def check_media_status(
             f"{base_url}{check_path}",
             json=body,
             headers={'Content-Type': 'application/json'},
-            timeout=30,
+            timeout=timeout,
         )
         if resp.status_code == 200:
             data = _unwrap_envelope(resp.json(), task_id=raw_id)
