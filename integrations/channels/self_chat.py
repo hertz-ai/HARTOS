@@ -140,7 +140,7 @@ class SelfChatHandler:
 
         # 3. Dispatch to agent API with is_self_chat marker
         from .chat_contract import (
-            chat_request_fields, chat_reply, agent_turn_timeout)
+            chat_request_fields, chat_reply, chat_turn_kept, agent_turn_timeout)
         payload = {
             "user_id": self.owner_user_id,
             "prompt_id": self.owner_prompt_id,
@@ -191,9 +191,21 @@ class SelfChatHandler:
             return None
 
         try:
-            reply = chat_reply(resp.json() or {})  # 'response' (HARTOS) or 'text' (Nunba)
+            body = resp.json() or {}
         except Exception:  # noqa: BLE001
-            reply = ""
+            body = {}
+        if chat_turn_kept(resp.status_code, body):
+            # The note came while the agent was still answering an earlier
+            # one: /chat kept it and answers it with that turn.  Nothing is
+            # said for it, not even "✓ noted" (owner 2026-12-15; review
+            # rv_a14d F5).  None: nothing was sent, nothing is to be sent.
+            # The note is on the owner's record all the same, as a note that
+            # got a reply is (review rv_e55a N2).
+            self._log_the_note(message)
+            logger.info("self-chat note kept for the agent's running turn; "
+                        "nothing sent")
+            return None
+        reply = chat_reply(body)  # 'response' (HARTOS) or 'text' (Nunba)
         reply = reply or "✓ noted"
 
         # 4. Track assistant turn + log user message (no fan-out: private)
@@ -203,6 +215,22 @@ class SelfChatHandler:
             except Exception:  # noqa: BLE001
                 logger.debug("self-chat session.add_message assistant failed",
                              exc_info=True)
+        self._log_the_note(message)
+
+        # 5. Reply in the same WhatsApp thread (chat_id = owner @c.us).
+        #    We reach into the adapter directly — fan_out=False is
+        #    explicit: the self-chat is private and must not leak to
+        #    other channels the owner has bound (Telegram, Discord…).
+        from .registry import media_markers
+        self._send_reply_in_thread(
+            message, reply + media_markers(self.owner_user_id, body))
+        return reply
+
+    # ── Internals ─────────────────────────────────────────────────
+    def _log_the_note(self, message: "Message") -> None:
+        """The owner's note on their conversation log, for a note that got a
+        reply and for one kept for the agent's running turn alike (handle).
+        Never raises: the log is not what the note waits on."""
         try:
             self.response_router.log_user_message(
                 self.owner_user_id, message.channel, message.content,
@@ -210,14 +238,6 @@ class SelfChatHandler:
         except Exception:  # noqa: BLE001
             logger.debug("self-chat log_user_message failed", exc_info=True)
 
-        # 5. Reply in the same WhatsApp thread (chat_id = owner @c.us).
-        #    We reach into the adapter directly — fan_out=False is
-        #    explicit: the self-chat is private and must not leak to
-        #    other channels the owner has bound (Telegram, Discord…).
-        self._send_reply_in_thread(message, reply)
-        return reply
-
-    # ── Internals ─────────────────────────────────────────────────
     def _persist_note(self, message: "Message") -> None:
         """Write the note to MemoryGraph with memory_type='self_note'."""
         try:
@@ -245,15 +265,16 @@ class SelfChatHandler:
             logger.debug("self-chat persist failed: %s", e)
 
     def _send_reply_in_thread(self, message: "Message", reply: str) -> None:
-        """Send ``reply`` via ``registry.send_to_channel`` onto the
-        integration's asyncio loop. No fan-out — this is a private thread.
+        """Send ``reply`` via ``registry.send_reply`` (its words and files)
+        onto the integration's asyncio loop. No fan-out — this is a private
+        thread.
         """
         adapter = self.registry.get(message.channel)
         if adapter is None:
             logger.warning("self-chat: adapter '%s' gone", message.channel)
             return
         chat_id = message.chat_id or message.sender_id
-        coro = self.registry.send_to_channel(message.channel, chat_id, reply)
+        coro = self.registry.send_reply(adapter, chat_id, reply)
 
         loop = self._get_loop()
         if loop is not None and loop.is_running():

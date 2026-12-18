@@ -3278,10 +3278,20 @@ def test_a_reset_on_the_way_to_the_composer_is_still_waited_for():
                     'error': "('Connection aborted.', ConnectionResetError(10054))"})
     import integrations.service_tools.media_agent as real
     media._reads_as_still_waking = real._reads_as_still_waking
-    with _agent(agent_data, media) as tools, \
-            patch('time.sleep', lambda *_a, **_k: None):
+    # The clock moves by what the poll sleeps.  With a sleep that does nothing
+    # and a real clock this composer, which never finishes, was polled flat
+    # out for 90 real seconds, and the mock kept every call: gigabytes.
+    real_time, slept = time.time, {'s': 0.0}
+
+    def sleep(seconds):
+        slept['s'] += seconds
+
+    with _agent(agent_data, media) as tools, patch('time.sleep', sleep), \
+            patch.object(agent_tools.time, 'time', lambda: real_time() + slept['s']):
         out = json.loads(tools['bind_game_sound']('eng-01', 'happy', 'spelling', 'correct'))
     assert out['status'] == 'composing', out
+    # every 3 s for 90 s: it is waited for, and not polled flat out
+    assert 1 < media.check_media_status.call_count <= 30
 
 
 def test_a_timed_out_submit_reads_as_composing_to_the_route_too():

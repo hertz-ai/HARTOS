@@ -84,6 +84,14 @@ class TTSEngineSpec:
                                              # on the tool module; None for
                                              # CPU-only engines that have no
                                              # subprocess worker.
+    tool_placement: Optional[str] = None     # function on the tool module,
+                                             # no arguments, saying where its
+                                             # worker runs now: 'gpu', 'cpu'
+                                             # or None (cannot tell).  Nunba's
+                                             # voice order asks it instead of
+                                             # re-deriving the rule (conf_1215
+                                             # F-PLACE); None here = the order
+                                             # gives the voice no GPU room.
     required_package: Optional[str] = None   # pip package name that must be
                                              # importable at runtime; None
                                              # for engines whose deps are
@@ -482,6 +490,7 @@ ENGINE_REGISTRY: Dict[str, TTSEngineSpec] = {
         tool_module='integrations.service_tools.kokoro_tool',
         tool_function='kokoro_synthesize',
         tool_worker_attr='_tool',
+        tool_placement='kokoro_placement',
         required_package='kokoro',
         pip_install_plan=(
             _HF_HUB_PIN,

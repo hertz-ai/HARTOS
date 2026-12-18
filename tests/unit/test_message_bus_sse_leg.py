@@ -23,8 +23,9 @@ This test fails if any future change:
   - inverts the skip_sse default (must remain False so existing
     callers gain the leg without opt-in)
   - drops the SSE call when skip_sse=False
-  - reverses the trust assumption (SSE must remain unredacted —
-    same-machine same-trust as LOCAL)
+  - redacts the copy a page gets (the person reads their own words)
+  - sends a message that names nobody to every page, when its topic is not
+    everyone's (core.platform.events.topic_audience)
 """
 import sys
 from unittest.mock import patch
@@ -102,7 +103,7 @@ def test_publish_default_skip_sse_is_false():
         return True
 
     with patch('core.platform.events.broadcast_sse_safe', _fake_broadcast):
-        bus.publish('any.topic', {'k': 'v'})  # no skip_sse kwarg
+        bus.publish('any.topic', {'k': 'v'}, user_id='u1')  # no skip_sse kwarg
 
     assert sse_called['count'] == 1, (
         "Default publish() (no skip_sse passed) must hit the SSE leg. If this "
@@ -195,3 +196,31 @@ def test_publish_sse_uses_resolved_user_id_not_data_field():
         "fan-out) and the explicit user_id when scoped (per-user fan-out). "
         "Empty-string user_id must be normalised to None to avoid an SSE "
         "broker treating '' as a literal user_id key.")
+
+
+@pytest.mark.parametrize('topic, data', [
+    ('task.confirmation', {'user_id': 'u1', 'text': ['my own words'],
+                           'topic_name': 'com.hertzai.hevolve.chat.u1'}),
+    ('com.hevolve.encounter.match.u1', {'user_a': 'u1', 'user_b': 'u2',
+                                        'lat': 13.08, 'lng': 80.27}),
+])
+def test_a_message_that_names_nobody_reaches_no_page(topic, data):
+    """With no user named, the broker sends to every page of every person.
+
+    Measured on build #52 (2026-12-16): a page listening under no name got
+    another person's words and id in 15 of 17 turns, as the task.confirmation
+    copy publish_async makes of each reply.  The encounter row holds both
+    people and where they met.  The user the PAYLOAD names is not asked: the
+    reply's own message reaches that page already, so a copy sent there too
+    would show the reply twice."""
+    bus = MessageBus()
+    pages, in_process = [], []
+    bus.subscribe(topic, lambda _topic, row: in_process.append(row))
+
+    with patch('core.platform.events.broadcast_sse_safe',
+               lambda event_type, row, user_id=None: pages.append(event_type) or True):
+        bus.publish(topic, data, skip_crossbar=True)
+
+    assert pages == [], 'a message that names nobody went to every page'
+    assert bus.get_stats()['delivered_sse'] == 0
+    assert in_process == [data], 'this node\'s own listeners still get it'

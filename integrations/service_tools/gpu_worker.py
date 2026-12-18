@@ -2091,6 +2091,11 @@ class ToolWorker:
                 # again, neither the size nor the booked key (rv_333c M1).
                 if not moving:
                     self._worker = started
+                # Its booking is held while it starts, so a placement asked
+                # meanwhile does not take the room it is about to fill (#305);
+                # the finally below ends the hold however the start ends.
+                from integrations.service_tools.vram_manager import get_vram_manager
+                said = get_vram_manager().start_began(self.vram_budget)
                 try:
                     started.start()
                 except (WorkerError, OSError) as e:
@@ -2139,6 +2144,9 @@ class ToolWorker:
                         # again and not a doubled one.
                         self._start_backoff.record_success(move_key)
                     spawned = True
+                finally:
+                    if said:
+                        get_vram_manager().start_ended(self.vram_budget)
             worker = self._worker
         if spawned:
             # Fire observer event OUTSIDE the lock so callbacks can

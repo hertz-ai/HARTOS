@@ -428,6 +428,10 @@ class ResonanceTuner:
 
             # Embed resonance metadata in the experience payload
             # HevolveAI's learning pipeline picks this up automatically
+            # No chat row: /chat saves the turn under its own agent and request
+            # id (hart_intelligence_entry._chat_reply).  This copy, under the
+            # agent 'resonance_tuning' and cut to 500 characters, was the only
+            # one of 396 of 570 person messages in 5 days (#302b, 16 Dec 2026).
             bridge.record_interaction(
                 user_id=profile.user_id,
                 prompt_id='resonance_tuning',
@@ -437,6 +441,7 @@ class ResonanceTuner:
                 latency_ms=0,
                 node_id=None,
                 goal_id=None,
+                persist_conversation=False,
             )
 
             # If oscillation detected, request explicit correction

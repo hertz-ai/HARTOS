@@ -176,6 +176,36 @@ class TestALoadOrUnloadInvalidatesTheMemo(_Manager):
             self.mgr.detect_gpu()
         self.assertEqual(len(self.probes), 1)
 
+    def _starts(self):
+        """The start marks (start_began / start_ended) this bare manager lacks."""
+        import threading
+        self.mgr._alloc_lock = threading.RLock()
+        self.mgr._starts_under_way = set()
+
+    def test_a_start_ending_invalidates_too(self):
+        """#305 (rv_305h F1): a start that ends has put its model on the card,
+        so a reading taken while it loaded no longer shows the card."""
+        self._starts()
+        self.mgr._allocations['avatarforcing'] = 1.0
+        self.mgr.start_began('avatarforcing')
+        with patch.object(self.mgr, '_probe_gpu', self._fresh):
+            self.mgr.detect_gpu()              # read while the face loads
+            self.probes.clear()
+            self.mgr.start_ended('avatarforcing')
+            self.mgr.detect_gpu()
+        self.assertEqual(len(self.probes), 1)
+
+    def test_ending_a_start_never_marked_changes_nothing(self):
+        """start_ended is safe to call again (the face's warm ends its mark
+        at ready and in its finally): the second call lands nothing."""
+        self._starts()
+        with patch.object(self.mgr, '_probe_gpu', self._fresh):
+            self.mgr.detect_gpu()
+            self.probes.clear()
+            self.mgr.start_ended('avatarforcing')
+            self.mgr.detect_gpu()
+        self.assertEqual(self.probes, [])
+
     def test_popping_a_row_that_was_never_booked_changes_nothing(self):
         self._at(5)
         self.mgr._allocations.pop('llm', 0)
