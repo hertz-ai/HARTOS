@@ -208,7 +208,10 @@ def test_two_lan_addresses_are_two_callers(node, monkeypatch):
 
 
 def test_two_signed_in_users_are_two_callers(node, monkeypatch):
+    """On a multi-user server: a personal desktop takes no sign-in but its
+    owner's and those they allowed (#52)."""
     from unittest.mock import patch
+    monkeypatch.setenv('HEVOLVE_NODE_TIER', 'regional')
     remote = {'REMOTE_ADDR': '198.51.100.23'}
     users = {'Bearer alice': {'user_id': 'alice'},
              'Bearer bob': {'user_id': 'bob'}}

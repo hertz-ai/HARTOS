@@ -197,10 +197,10 @@ class ModelOrchestrator:
         cs = self._get_compute_state()
         budget_vram_gb = cs['vram_free_gb']
         if model_type != 'llm':
-            # Room for a chat model that is on its way to the GPU and not
-            # up yet (vram_manager.llm_reserve_gb, the same figure can_fit
-            # holds back).  Zero once its server has booked its row, zero
-            # where no chat model was decided for this GPU.  See the
+            # Room for models on their way to the GPU and not up yet
+            # (vram_manager.llm_reserve_gb, the same figure can_fit holds
+            # back): a chat model starting, zero once its server has booked
+            # its row; and every booked row whose start is under way (#305).  See the
             # "llm_main" row in vram_manager.VRAM_BUDGETS for the
             # 2026-08-18 incident that boot order caused without it.
             try:
@@ -361,11 +361,25 @@ class ModelOrchestrator:
         # down) is given back on every exit where the load does not end on the GPU (review
         # rv_face5 G1).
         undo_owed = False
+        # #319: a live tool (TOOL_CONFIGS offload_need 'live', the face) whose start the speed rule
+        # will refuse gets no room: no step, no swap.  17 Dec the chat model was restarted twice
+        # (36 s, 27 s) for a face refused at its start.  The rule is the start's own
+        # (vram_manager.live_turn_can_use_gpu_room); a row that takes no live turns is not asked.
+        room_helps = True
+        tool = self._runtime_tool_name(entry)
+        if tool and entry.supports_gpu and entry.vram_gb > 0:
+            from integrations.service_tools.runtime_manager import TOOL_CONFIGS
+            from integrations.service_tools.vram_manager import vram_manager
+            if (TOOL_CONFIGS.get(tool) or {}).get('offload_need') == 'live':
+                room_helps = vram_manager.live_turn_can_use_gpu_room(self._vram_key(entry))
+                if not room_helps:
+                    logger.info(f"No room made for {model_id}: none of its GPU modes keeps real "
+                                f"time here yet (its live start would be refused)")
         # #181: a row with no CPU arm (the face, media_agent.py) that fits the card but would leave
         # it over the lifecycle's pressure line is unloaded by pressure once idle (live 12-08:
         # replies heard, not seen).  Its load asks Step 1 first (the 4B's projector to the CPU,
         # owner 12-02 "projector first"); a row with a CPU arm loads as before.
-        if (fit == 'gpu' and entry.supports_gpu and entry.vram_gb > 0
+        if (room_helps and fit == 'gpu' and entry.supports_gpu and entry.vram_gb > 0
                 and entry.model_type != 'llm' and not entry.pinned
                 and not (entry.supports_cpu or entry.supports_cpu_offload)):
             from integrations.service_tools.model_lifecycle import get_model_lifecycle_manager
@@ -413,7 +427,7 @@ class ModelOrchestrator:
                 self._catalog.mark_error(model_id, f'No GPU room beside {holder.id}')
                 return None
         if fit == 'impossible':
-            if cs['gpu_available'] and entry.vram_gb > 0:
+            if room_helps and cs['gpu_available'] and entry.vram_gb > 0:
                 swapped = self._attempt_swap(entry, cs)
                 if swapped:
                     undo_owed = True
@@ -425,11 +439,14 @@ class ModelOrchestrator:
                     cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
 
             if fit == 'impossible':
-                logger.error(f"Cannot load {model_id}: insufficient compute "
-                             f"(need {entry.vram_gb}GB VRAM or {entry.ram_gb}GB RAM)")
+                why = ('Insufficient compute' if room_helps else
+                       'No GPU mode of it keeps real time here yet')
+                logger.error(f"Cannot load {model_id}: {why.lower()}"
+                             + (f" (need {entry.vram_gb}GB VRAM or {entry.ram_gb}GB RAM)"
+                                if room_helps else ""))
                 if undo_owed:
                     self._undo_swap(entry, 'it still does not fit')
-                self._catalog.mark_error(model_id, 'Insufficient compute')
+                self._catalog.mark_error(model_id, why)
                 return None
 
         logger.info(f"Loading {model_id} ({entry.model_type}) in {fit} mode...")
@@ -1288,10 +1305,13 @@ class ModelOrchestrator:
         """Called by subsystems that loaded a model outside the orchestrator.
 
         ``device`` may be torch's word, as a voice's reply names it ('cuda',
-        'cuda:0': gpu_worker, Nunba's read-aloud route).  It is read here,
-        once, as 'gpu', the word the catalog row, the VRAM book and the
-        lifecycle record each read."""
-        if isinstance(device, str) and device.startswith('cuda'):
+        'cuda:0': gpu_worker, Nunba's read-aloud route), or the GPU build
+        audio.cpp's server runs on ('vulkan', 'metal': kokoro_tool, whose
+        worker books its GPU room as for 'cuda').  It is read here, once, as
+        'gpu', the word the catalog row, the VRAM book and the lifecycle
+        record each read."""
+        if isinstance(device, str) and (device.startswith('cuda')
+                                        or device in ('vulkan', 'metal')):
             device = 'gpu'
         entry = self._find_entry_by_name(model_type, model_name)
         if not entry:

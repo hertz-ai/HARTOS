@@ -343,10 +343,18 @@ class TestANoStepNamingAnotherToolStillNeedsItsReceipt:
                                  'action_id': 1, 'can_perform_without_user_input': 'no',
                                  'recipe': [{'steps': 'read', 'tool_name': 'read_item'}]})
         run.turn('go', 'request-1')
-        # Its send is not an ask either: the step is never held for a reply
-        # (REUSE's branch choice, hartos-f9's mutant M1a).
-        assert run.L.ledger_open_ask(run.key, 1, 0) is None
-        assert _task(run, 1).status != TaskStatus.BLOCKED
+        # Its question reached the person by a send, so the step waits for
+        # them like any tool step that asked (the 24 Nov 2026 rule,
+        # test_a_tool_step_that_asked_holds_for_the_reply.py).  Until 16 Dec
+        # only a 'completed' verdict took that hold, at the fabrication
+        # gate; this turn's verdict is 'pending', and it pinned "no ask, not
+        # held" here.  The hold is now the turn exit's
+        # (_reuse_note_ask_and_wait; rv_turn_end F1), whatever the verdict.
+        # What this test is for stays below: the reply alone never
+        # completes a step that names another tool.
+        ask = run.L.ledger_open_ask(run.key, 1, 0) or {}
+        assert ask.get('via') == 'send' and ask.get('request_id') == 'request-1', ask
+        assert _task(run, 1).status == TaskStatus.BLOCKED
         run.turn('yes, confirmed', 'request-2', kind='reply')
         assert run.state['read'] == [], 'precondition: the tool never ran in this script'
         assert _task(run, 1).status not in (TaskStatus.COMPLETED, TaskStatus.TERMINATED)

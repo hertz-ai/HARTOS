@@ -364,6 +364,10 @@ class TestTheReplyIsThisTurnsOwnWords:
         assert is_user_facing_error(reply), (reply, steers)
         assert '"status"' not in str(reply) and EARLIER_REPLY not in str(reply)
         assert reply not in steers
+        # It asks the person for nothing (owner 2026-12-02: never "ask me
+        # again"; the server has the words).  It ended "Please ask me
+        # again." until #456: 48 stored replies on the owner's desktop.
+        assert 'again' not in str(reply).lower(), reply
 
     def test_a_question_sent_through_the_send_tool_is_the_reply(self, rr, monkeypatch):
         """hartos-16's criticism: an ask sent mid-turn through

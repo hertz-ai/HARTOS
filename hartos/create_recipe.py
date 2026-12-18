@@ -13,6 +13,7 @@ from core.constants import (  # noqa: E402  (after io_guard, intentional)
     AUTOGEN_HISTORY_LIMIT,
     HELP_EXPERT_REPLY_PREFIX,
     HELP_PAUSED_REPLY_PREFIX,
+    LLM_GENERIC_ERROR_REPLY,
     SCHEDULER_JOB_DEFAULTS,
     USER_INPUT_GATE_AWAITING_REPLY,
     USER_INPUT_GATE_HUMAN_REQUIRED,
@@ -5697,7 +5698,11 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
         except Exception as e:
             current_app.logger.error(f"Failed to create agents for user_prompt={user_prompt}: {e}")
             current_app.logger.error(traceback.format_exc())
-            return f"Error creating agents: {str(e)}"
+            # The one failed-turn sentence, never the exception (#456,
+            # #716): a short KeyError read "Error creating agents:
+            # 'guest_...'" aloud.  Not user_facing_error: it keeps short
+            # text, which Nunba's TTS gate does not silence.
+            return LLM_GENERIC_ERROR_REPLY
     else:
         current_app.logger.info(f"Using existing agents for user_prompt={user_prompt}")
         author, assistant_agent, executor, group_chat, manager, chat_instructor,agents_object = user_agents[user_prompt]
@@ -5799,7 +5804,10 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                 message = user_tasks[user_prompt].get_action(user_tasks[user_prompt].current_action - 1)
                 text = f'Execute Action {user_tasks[user_prompt].current_action}: {message}'
                 result = agents_object['helper'].initiate_chat(recipient=manager, message=text, clear_history=True,silent=False)
-                return "I've encountered an issue but I'm trying to auto heal and recover"
+                # The round raised: a failed turn, said in the one
+                # sentence is_user_facing_error knows, so no goal
+                # completes on it (#456).
+                return LLM_GENERIC_ERROR_REPLY
 
 
         else:
@@ -6824,7 +6832,7 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
 
                 if len(group_chat.messages) == 0:
                     current_app.logger.warning("No messages in group chat after processing")
-                    return "I encountered an issue processing your request. Please try again."
+                    return LLM_GENERIC_ERROR_REPLY  # the failed-turn sentence (#455)
 
                 last_message = group_chat.messages[-1]
                 if _is_terminate(last_message['content']) and len(group_chat.messages) > 1:
@@ -6892,8 +6900,13 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
         messages[user_prompt] = group_chat.messages
 
         if len(group_chat.messages) == 0:
+            # A turn with nothing to answer from failed: the one failed-turn
+            # sentence, which asks the person for nothing (owner 2026-12-02)
+            # and which every reader of a failed turn knows
+            # (core.agent_tools.is_user_facing_error).  Its own sentence here
+            # ended "Please try again." and was read as an answer (#455).
             current_app.logger.warning("No messages in group chat after processing")
-            return "I encountered an issue processing your request. Please try again."
+            return LLM_GENERIC_ERROR_REPLY
 
         last_message = group_chat.messages[-1]
         if _is_terminate(last_message['content']) and len(group_chat.messages) > 1:

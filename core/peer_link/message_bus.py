@@ -376,12 +376,13 @@ class MessageBus:
         blocks the others):
 
           1. LOCAL    — same-process subscribers + EventBus       (always)
-          2. SSE      — same-machine Flask → frontend, no network (always)
+          2. SSE      — this node's Flask → its open pages         (see below)
           3. PEERLINK — P2P device-to-device (BLE / local Wi-Fi)  (best-effort)
           4. CROSSBAR — WAMP / cross-network                       (best-effort)
 
-        SSE is treated like LOCAL trust-wise (same-machine, loopback
-        only, MCP-token gated) so payloads pass through unredacted.
+        A page gets the payload unredacted: it is the person's own.  So it
+        goes to the pages of ``user_id``, and with no ``user_id`` to no page,
+        unless the topic is everyone's (``_route_sse``).
         The outbound legs (PEERLINK + CROSSBAR) carry
         ``security.edge_privacy.scrub_for_egress`` only where a recipient is
         not owned by the message's user (``PeerLink.owned_by``,
@@ -446,8 +447,7 @@ class MessageBus:
         # 1. LOCAL — always deliver (unredacted, same process)
         self._route_local(topic, data, msg_id)
 
-        # 2. SSE — same-machine cross-process, unredacted (same trust as LOCAL —
-        #    loopback only, MCP-token gated, same user).  Always attempted; the
+        # 2. SSE — cross-process, unredacted, to user_id's pages only.  The
         #    helper no-ops gracefully if the SSE broker hasn't been set up yet
         #    (e.g. tests, or pre-Flask boot).  This is the leg that keeps the
         #    local UI working when Crossbar / WAMP is down.
@@ -769,14 +769,26 @@ class MessageBus:
         directly with their legacy event_type — this bus leg is purely
         additive for callers that didn't have an SSE leg before.
 
+        With no user the broker sends to every page of every person, so a
+        message that names nobody goes to none unless its topic is everyone's
+        (``topic_audience``, the rule EventBus.emit asks for its own SSE
+        leg).  Measured on build #52, 2026-12-16: the task.confirmation copy
+        of each reply, its words and the person's id, reached a page that
+        listened under no name (#171).
+
         Best-effort — never raises.  An SSE failure must not block the
         outbound legs (PEERLINK / CROSSBAR) or the LOCAL deliveries that
         already happened.
         """
         try:
-            from core.platform.events import broadcast_sse_safe
+            from core.platform.events import (
+                AUDIENCE_EVERYONE, broadcast_sse_safe, topic_audience)
         except Exception:
             return  # core.platform.events not importable — fail-closed silent
+        if not user_id and topic_audience(topic) != AUDIENCE_EVERYONE:
+            logger.debug(f"SSE: {topic} names no user and is not everyone's; "
+                         f"no page gets it")
+            return
         try:
             delivered = broadcast_sse_safe(
                 topic, data, user_id=(user_id or None))

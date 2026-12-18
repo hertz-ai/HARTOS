@@ -52,7 +52,7 @@ def fake_registry(fake_adapter_with_owner):
     reg.get.return_value = fake_adapter_with_owner
     async def _send(*args, **kwargs):
         return MagicMock(success=True, message_id="out-1")
-    reg.send_to_channel.side_effect = _send
+    reg.send_reply.side_effect = _send
     return reg
 
 
@@ -159,9 +159,9 @@ def test_handle_persists_dispatches_and_replies(mock_post, handler,
     )
     handler.response_router.route_response.assert_not_called()  # no fan-out
 
-    handler.registry.send_to_channel.assert_called_once()
-    args = handler.registry.send_to_channel.call_args.args
-    assert args[0] == "whatsapp"
+    handler.registry.send_reply.assert_called_once()
+    args = handler.registry.send_reply.call_args.args
+    assert args[0] is handler.registry.get("whatsapp")
     assert args[1] == fake_message.chat_id
     assert args[2] == "✓ reminder set for 6pm"
 
@@ -201,6 +201,28 @@ def test_handle_empty_reply_falls_back_to_noted(mock_post, handler,
 
 
 @patch("integrations.channels.self_chat.pooled_post")
+def test_a_note_kept_for_the_running_turn_gets_no_line(mock_post, handler,
+                                                       fake_message):
+    """Owner 2026-12-15, review rv_a14d F5: a message that reaches the agent
+    while it is still answering an earlier one is kept and answered with that
+    turn (/chat: no words, `kept` true).  Nothing is said for it, so the
+    owner's thread gets no "✓ noted" and no other line."""
+    mock_post.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {"text": "", "response": "", "kept": True},
+    )
+    session = MagicMock()
+    assert handler.handle(fake_message, session) is None
+    handler.registry.send_reply.assert_not_called()
+    session.add_message.assert_called_once_with("user", fake_message.content)
+    # Review rv_e55a N2: the note is still on the owner's record, as a note
+    # that got a reply is.
+    handler.response_router.log_user_message.assert_called_once_with(
+        10077, "whatsapp", fake_message.content,
+    )
+
+
+@patch("integrations.channels.self_chat.pooled_post")
 def test_handle_timeout_still_replies_in_thread(mock_post, handler,
                                                  fake_message):
     """Found live 2026-08-31: a timed-out agent call returned the
@@ -213,8 +235,8 @@ def test_handle_timeout_still_replies_in_thread(mock_post, handler,
     reply = handler.handle(fake_message, None)
 
     assert reply == "(timed out — try again)"
-    handler.registry.send_to_channel.assert_called_once()
-    args = handler.registry.send_to_channel.call_args.args
-    assert args[0] == "whatsapp"
+    handler.registry.send_reply.assert_called_once()
+    args = handler.registry.send_reply.call_args.args
+    assert args[0] is handler.registry.get("whatsapp")
     assert args[1] == fake_message.chat_id
     assert args[2] == "(timed out — try again)"

@@ -1629,7 +1629,7 @@ def hosted_models(config_list):
     return models
 
 
-def _wire_fits(config_list) -> bool:
+def wire_fits(config_list) -> bool:
     """True when EVERY entry of ``config_list`` calls the node's own
     llama-server (:func:`endpoint_is_local_target`), so the wire fits every
     request of the turn to the served window and is the one dropper (D6
@@ -1637,7 +1637,9 @@ def _wire_fits(config_list) -> bool:
     [expert, local] included: autogen sends the hosted entry first and the
     wire never trims it -- and for anything that is not a non-empty list.
     :func:`hosted_models` asks "is ANY entry local" (the window governs);
-    this asks "is EVERY entry local" (nothing else sees the body)."""
+    this asks "is EVERY entry local" (nothing else sees the body).  Public:
+    REUSE's forced tool call reads it too (#444,
+    hartos.reuse_recipe._reuse_tool_to_force)."""
     if not isinstance(config_list, list) or not config_list:
         return False
     return all(isinstance(e, dict) and endpoint_is_local_target(e.get('base_url'))
@@ -3225,7 +3227,7 @@ class ContextFit:
 
         ``config_list``: a callable returning the turn's model list (the
         registering module's get_llm_config()['config_list']).  When every
-        entry is the local llama-server (_wire_fits) the history transform
+        entry is the local llama-server (wire_fits) the history transform
         passes everything and the token transform caps bundled results (T4)
         and bounds the history to one slot (fit_seat_history): the wire is
         the one dropper.  Otherwise, and always without a reader (the
@@ -3950,7 +3952,7 @@ class ContextFit:
 # message (and any other orphan).  So the one correction is to put the newest
 # message back; the window is otherwise autogen's own.
 #
-# On a turn the local llama-server alone serves (_wire_fits of the seat's
+# On a turn the local llama-server alone serves (wire_fits of the seat's
 # model list) neither window applies: the wire fits every request of that
 # turn to the served window, so the history transform passes everything and
 # the token transform only caps bundled results and bounds the history to one
@@ -3968,13 +3970,13 @@ _AUTOGEN_TEXT_COUNTER = 'autogen transforms_util.count_text_tokens'
 
 def _seat_fits_wire(reader) -> bool:
     """The seat's turn is served only by the local llama-server
-    (:func:`_wire_fits` of ``reader()``).  No reader (a speaker-selection
+    (:func:`wire_fits` of ``reader()``).  No reader (a speaker-selection
     view) or an unreadable list: False, the configured window, said as a
     warning."""
     if reader is None:
         return False
     try:
-        return _wire_fits(reader())
+        return wire_fits(reader())
     except Exception as e:
         logger.warning("[SEAT-WINDOW] model list unreadable, configured window "
                        "kept: %s", e)
