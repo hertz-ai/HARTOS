@@ -197,17 +197,29 @@ def dispatch_morphable_turn(user_id: str, prompt: str,
     # inline.  (Routing a specialist turn to its OWN persona is a
     # follow-up: _match_specialist returns a name and that id mapping
     # needs verifying.)
+    #
+    # TURN_KEPT: /chat kept the words for the turn it is still answering
+    # for this person (a bundled desktop's /chat gives its default agent a
+    # turn of one at a time).  That turn answers them, so the heuristic must
+    # not answer a second time: the reply is '' with 'kept' in the metadata
+    # (review rv_kept F2).  The caller (ConversationService.send_message)
+    # embeds the reply as given and has no other word for "nothing to say".
     reply: Optional[str] = None
+    kept = False
     try:
         from integrations import agentic_router
+        from integrations.channels.chat_contract import TURN_KEPT
         reply = agentic_router.agent_turn_reply(
             user_id, None, prompt or '', None,
             f"morphable_agent: Nunba chat turn for user {user_id}")
+        kept = reply is TURN_KEPT
     except Exception as e:
         logger.warning(
             "morphable_agent: /chat dispatch failed, using heuristic: %s", e)
         reply = None
-    if not reply:
+    if kept:
+        reply = ''
+    elif not reply:
         reply = _heuristic_reply(new_state, specialist, prompt or '')
 
     metadata = {
@@ -216,4 +228,6 @@ def dispatch_morphable_turn(user_id: str, prompt: str,
         'persona': specialist if new_state == 'specialist'
                    else PERSONA_CHAT_INSTRUCTOR,
     }
+    if kept:
+        metadata['kept'] = True
     return reply, metadata

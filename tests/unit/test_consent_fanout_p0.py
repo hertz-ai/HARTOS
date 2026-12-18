@@ -9,10 +9,11 @@ The earlier text-scan tests were a fair pushback target — they only
 proved that strings hadn't been reverted from disk.  Those have been
 replaced here with real behavioural assertions.
 
-Two text-scan-style checks survive at the bottom, but only as
-**source-shape guards** explicitly labelled — they catch DRY
-regressions (legacy strings creeping back via merge) that a
+One text-scan-style check survives at the bottom, but only as a
+**source-shape guard** explicitly labelled — it catches a DRY
+regression (a legacy string creeping back via merge) that a
 behavioural test for a SINGLE callsite can't catch on its own.
+The phone's half of P0-D is pinned in the phone repo (see P0-D below).
 
 Run:
     pytest tests/unit/test_consent_fanout_p0.py -v --noconftest
@@ -231,55 +232,17 @@ console.log('OK');
     )
 
 
-# ─── P0-D: ConsentOverlayService Intent shape ────────────────────────
-def test_p0d_autobahn_dispatches_consent_to_overlay_service():
-    """Android-side behaviour cannot be unit-tested from Python; the
-    smallest honest assertion is that the source contains the wire
-    — the exact Intent extras and target class — that
-    ConsentOverlayService.onStartCommand expects.  Marked as a
-    source-shape guard, not a behavioural test."""
-    here = os.path.dirname(__file__)
-    java_path = os.path.abspath(os.path.join(
-        here, '..', '..', '..', '..',
-        'StudioProjects/Hevolve_React_Native/android/app/src/main/java/'
-        'com/hertzai/hevolve/managers/AutobahnConnectionManager.java'))
-    if not os.path.exists(java_path):
-        pytest.skip(f"AutobahnConnectionManager.java not present at {java_path}")
-    with open(java_path, encoding='utf-8') as fh:
-        src = fh.read()
-    # The Intent must target ConsentOverlayService.class AND pass each
-    # extra that the service reads in its onStartCommand (verified by
-    # reading ConsentOverlayService.java:61-65).
-    required_extras = (
-        'EXTRA_REQUEST_ID', 'EXTRA_USER_ID', 'EXTRA_TITLE',
-        'EXTRA_BODY', 'EXTRA_TOPIC_REPLY',
-    )
-    for extra in required_extras:
-        assert (
-            f'ConsentOverlayService.{extra}' in src
-            or f'service.ConsentOverlayService.{extra}' in src), (
-            f"P0-D: AutobahnConnectionManager must set "
-            f"ConsentOverlayService.{extra} on the Intent — the "
-            f"service reads it in onStartCommand."
-        )
-    # Since Android cc2dd6161 the consent check is the one consent rule,
-    # AgentUiEnvelope.isConsentPush(payload): the push's own type starts with
-    # CONSENT_TYPE_PREFIX, which is "consent.".
-    assert 'AgentUiEnvelope.isConsentPush(' in src, (
-        "P0-D: AutobahnConnectionManager must pick a consent push by "
-        "AgentUiEnvelope.isConsentPush, the one consent rule.")
-    envelope_path = os.path.join(os.path.dirname(java_path), 'AgentUiEnvelope.java')
-    with open(envelope_path, encoding='utf-8') as fh:
-        envelope = fh.read()
-    assert 'CONSENT_TYPE_PREFIX = "consent."' in envelope
-    start = envelope.find('boolean isConsentPush(')
-    assert start >= 0, 'P0-D: AgentUiEnvelope must define isConsentPush.'
-    rule = envelope[start:envelope.find('}', start)]
-    assert 'optString("type"' in rule and '.startsWith(CONSENT_TYPE_PREFIX)' in rule, (
-        f"P0-D: isConsentPush must test the push's own type against "
-        f"CONSENT_TYPE_PREFIX; it reads:\n{rule}")
-    assert ('startForegroundService' in src
-            or 'startService(overlayIntent)' in src)
+# ─── P0-D: the phone opens the consent card ──────────────────────────
+# Pinned in the phone repo (Hevolve_React_Native, android/app/src/test),
+# by behaviour, where the Java and Kotlin run:
+#   service/ConsentLaunchTest.kt: a HARTOS ask by Firebase and by WAMP
+#     builds the same card extras (ConsentOverlayService.extrasFor /
+#     askIn), the user id included; other consent.* rows open no card.
+#   managers/AgentUiEnvelopeTest.java: AgentUiEnvelope.isConsentPush
+#     takes a push of type consent.request only.
+# The text scan of AutobahnConnectionManager.java that stood here went
+# stale twice: the service now sets EXTRA_USER_ID itself (RN 4c737b342)
+# and the rule is the type consent.request, not the consent. prefix.
 
 
 # ─── P0-E: fleet publish goes through the canonical message_bus ──────

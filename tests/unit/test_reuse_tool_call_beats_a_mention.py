@@ -63,6 +63,9 @@ def route():
         'chat_instructor': agents['ChatInstructor'],
         'current_app': app,
         '_agent_that_executes': rr._agent_that_executes,      # the real rule
+        # The last hop asks whether the tail is a tool's result before it
+        # reads anything else (a question already out ends the round there).
+        '_reuse_is_tool_result': rr._reuse_is_tool_result,
         'retrieve_json': lambda text: None,
         'user_tasks': {'u1_p1': SimpleNamespace(current_action=1)},
         'individual_recipe': [],

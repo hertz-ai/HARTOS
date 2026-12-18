@@ -514,6 +514,14 @@ def _warm_when_ready(rtm, port, avatar_id) -> None:
     starts warm.  Not ready within WARM_READY_WAIT_S, or a sidecar that stops answering: the setup
     FAILED (_setup_did_not_finish).  Runs on its own daemon thread, never under _lock and never on
     the single session worker, so a real reply is never queued behind it."""
+    try:
+        _wait_until_ready(rtm, port, avatar_id)
+    finally:
+        rtm.vram.start_ended(TOOL)  # #305: the setup's start is over, however it ended
+
+
+def _wait_until_ready(rtm, port, avatar_id) -> None:
+    """_warm_when_ready's body."""
     from core.http_pool import pooled_get
     port = port or rtm.get_tool_port(TOOL)
     if not port:
@@ -532,20 +540,26 @@ def _warm_when_ready(rtm, port, avatar_id) -> None:
             refused = 0
         except Exception as e:
             ready = False
-            # Only a REFUSED connection is a dead server: a read timeout is a load holding the
-            # GIL (unpickling, prepare_graphs) on a slow machine, not death (review of the fix).
-            if _refused(e):
+            # Only a REFUSED connection, or no live process at all, is a dead server: a read
+            # timeout is a load holding the GIL (unpickling, prepare_graphs) on a slow machine,
+            # not death (review of the fix).  No live process (exited, or the lifecycle popped
+            # it) counts too: 15 Dec the dead face's port was polled for 300 s (rv_jvface F3).
+            if _refused(e) or not rtm.has_live_process(TOOL):
                 refused += 1
             logger.debug(f"{TOOL}: /health not read (refused {refused}): {e}")
             if refused >= DEAD_AFTER_REFUSALS and not said_failed:
                 said_failed = True
                 _setup_did_not_finish(f"the face server on port {port} stopped before its model "
                                       f"was ready")
+                rtm.vram.start_ended(TOOL)  # #305: failed; a lifecycle restart books its own
         if ready:
             if said_failed:  # the lifecycle's restart came up after all
                 with _lock:
                     _setup['failed'] = False
             logger.info(f"{TOOL}: ready on port {port}; the next video turn has a face")
+            # #305: the model is up; ending the mark moves the ledger revision, so the next
+            # placement reads a fresh GPU probe that shows it (rv_305h F1).
+            rtm.vram.start_ended(TOOL)
             if avatar_id is not None:
                 from .avatarforcing_idle import warm_session
                 warm_session(avatar_id, port)
@@ -668,9 +682,14 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
     ``avatar_id``: the face this turn asked for; once the setup succeeds and the model is ready,
     one warm session is run for it (_warm_when_ready)."""
     now = time.time()
+    vram = rtm.vram
     with _lock:
         wait = SETUP_RETRY_AFTER_FAILURE_S if _setup['failed'] else SETUP_RETRY_S
-        running = _setup['future'] is not None and not _setup['future'].done()
+        # The setup runs from the load until the model is ready (or the setup failed): #305's
+        # start mark, begun below and ended by _done / _warm_when_ready.  The load's future alone
+        # ended when the server was up, so a turn 120 s on began a second setup while the first
+        # was still loading its model (15 Dec 11:51:41, rv_jvface F1).
+        running = vram.start_under_way(TOOL)
         since = now - _setup['started_at']
         if running or since < wait:
             _say(request_id, "not running; "
@@ -689,21 +708,33 @@ def _start_setup(rtm, request_id=None, avatar_id=None) -> None:
         failed = entry is None
         with _lock:
             _setup['failed'] = failed
-        if failed:
-            logger.warning(f"{TOOL}: setup failed; video turns are heard for "
-                           f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: "
-                           f"{why or 'the orchestrator could not load it (no room it could make, or its setup failed)'}")
-        else:
-            # Up, not yet ready: the model loads in the background.  The setup counts only once
-            # /health says ready (_warm_when_ready); a server that dies first is a failed setup.
-            port = rtm.get_tool_port(TOOL)
-            logger.info(f"{TOOL}: started on port {port}; loading its model")
-            _keep_face(True, face=avatar_id)  # #181: started for a video agent in use
-            threading.Thread(target=_warm_when_ready, args=(rtm, port, avatar_id),
-                             name='avatar-warm', daemon=True).start()
+        warming = False
+        try:
+            if failed:
+                logger.warning(f"{TOOL}: setup failed; video turns are heard for "
+                               f"{SETUP_RETRY_AFTER_FAILURE_S / 60:.0f} min: "
+                               f"{why or 'the orchestrator could not load it (no room it could make, or its setup failed)'}")
+            else:
+                # Up, not yet ready: the model loads in the background.  The setup counts only
+                # once /health says ready (_warm_when_ready); a server that dies first is a
+                # failed setup.
+                port = rtm.get_tool_port(TOOL)
+                logger.info(f"{TOOL}: started on port {port}; loading its model")
+                _keep_face(True, face=avatar_id)  # #181: started for a video agent in use
+                threading.Thread(target=_warm_when_ready, args=(rtm, port, avatar_id),
+                                 name='avatar-warm', daemon=True).start()
+                warming = True  # the warm ends the mark
+        finally:
+            if not warming:  # failed, or no warm thread: nothing else would end it
+                vram.start_ended(TOOL)
 
     _say(request_id, "not running; setting it up for the next video turns")
-    future = _begin_load()
+    vram.start_began(TOOL)
+    try:
+        future = _begin_load()
+    except BaseException:
+        vram.start_ended(TOOL)
+        raise
     with _lock:
         _setup['future'] = future
     future.add_done_callback(_done)

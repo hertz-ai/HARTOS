@@ -390,6 +390,18 @@ class ThreadLocalData:
     def get_turn_voice(self):
         return getattr(self._local, 'turn_voice', None)
 
+    # --- Whether this request's words were heard by the open mic ---
+    # Set by the /chat handler on EVERY request (False included) and cleared
+    # with the request, exactly as the turn's voice is: the page's always-on
+    # microphone heard the words and nobody pressed send (the body's
+    # open_mic).  Read by the REUSE seed and by core.agent_tools.stay_silent.
+
+    def set_open_mic(self, heard):
+        self._local.open_mic = bool(heard)
+
+    def get_open_mic(self):
+        return bool(getattr(self._local, 'open_mic', False))
+
     def set_client_user_agent(self, user_agent):
         """The User-Agent of the request this thread serves ('' when none):
         what a tool reads to tell a phone from a desktop."""

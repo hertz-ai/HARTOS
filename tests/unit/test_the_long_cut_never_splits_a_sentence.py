@@ -233,13 +233,19 @@ class TheDecodeGivesItsKeptWords(unittest.TestCase):
         seg.end = words[-1][1]
         return seg
 
-    def test_the_words_of_every_segment_whispers_own_line_keeps(self):
-        # Whisper's own line is back (owner 12-04): a segment it scored at
-        # no_speech 0.9 is not a word said, so its words are not kept.
+    def test_the_words_of_every_segment_with_text_but_a_looped_one(self):
+        # Owner 2026-12-17: every decoded word is kept, so the words of a
+        # segment Whisper scored at no_speech 0.9 are among the kept words
+        # (from 12-04 until then they were not).  A looped segment's words
+        # are still not kept.
+        looped = self._seg(' la la la', [(5.2, 5.4, ' la'), (5.5, 5.7, ' la')], 0.1)
+        looped.compression_ratio = 6.0
         out = self._decode([self._seg(' hello there', [(0.2, 0.6, ' hello'), (0.7, 1.0, ' there')], 0.1),
                             self._seg(' Thank you.', [(4.0, 4.5, ' Thank'), (4.5, 5.0, ' you.')],
-                                      0.9)], 6.0)
-        self.assertEqual(out[wt.KEPT_WORDS], [[0.2, 0.6, ' hello'], [0.7, 1.0, ' there']])
+                                      0.9),
+                            looped], 6.0)
+        self.assertEqual(out[wt.KEPT_WORDS], [[0.2, 0.6, ' hello'], [0.7, 1.0, ' there'],
+                                              [4.0, 4.5, ' Thank'], [4.5, 5.0, ' you.']])
 
     def test_every_stream_final_gets_them_and_nothing_else_does(self):
         # rv_85b8 N2: every answer with text carried them, so the agents'
