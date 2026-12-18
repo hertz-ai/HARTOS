@@ -2782,8 +2782,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
 
     ``record``: the stream's hearing record (#336), or None.  It is given the
     bytes Whisper decoded, the labelled speech the voiceprint was given, each
-    voice's audio after who spoke when, and this final's counts and tags
-    (the log line's, never its words).
+    voice's audio after who spoke when, this final's counts and tags (the
+    log line's), and the text that was sent, when something was.
 
     ``closed``: (time.monotonic(), the connection bytes received) when the
     final closed, so its connection seconds map to the camera's frame times
@@ -3064,8 +3064,10 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
                 None, _taught_by_sight, user_id, signals,
                 closed[0] - (back - s), closed[0] - (back - e))
     if record is not None:
-        # #336: this final's audio as each model got it, and the log line's
-        # counts and tags (never its words), written after the send.
+        # #336: this final's audio as each model got it, the log line's
+        # counts and tags, and the text the page got as the person's message
+        # (only when something was sent: a tag is checked against its words;
+        # words that were not sent stay out), written after the send.
         record.final(
             decoded_pcm, end, len(pcm), labelled,
             heard.spans_in(start_s, start_s + len(pcm) / bytes_per_s)
@@ -3073,7 +3075,8 @@ async def _emit_final(websocket, audio_buffer, stt_lang, call_id, user_id,
             voices=voices, kind=kind, decoded=decoded, sent=sent, language=lang,
             tags=tags, undecided=len(undecided), judged_out=judged_out,
             tail=judged, voiceprint=handed, person=bool(user_id),
-            **({'prints': prints} if prints else {}))
+            **({'prints': prints} if prints else {}),
+            **({'sent_text': shown} if text else {}))
     # One line per final, counts and tags only, never its words (C1).
     logger.info(
         "STT final (%s): start=%s end=%s decoded=%d sent=%d tail=%s voices=%d tags=%s "
