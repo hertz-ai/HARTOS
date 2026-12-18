@@ -679,7 +679,10 @@ def test_on_a_default_install_the_reel_says_why_and_names_no_song(env, monkeypat
     d73704a5e: every install's default also has no watchlist (nothing writes
     one), so that is the reason she is told, in words she can act on, and no
     research account is asked for.  Here the real trending read and the real
-    job, a fresh vault, no watchlist and nobody on this computer to ask."""
+    job, a fresh vault, no watchlist and nobody on this computer to ask.
+    reel_trending_songs refuses with that reason (#369, its own tests:
+    test_a_tool_missing_its_setup_asks.py); reel_make still makes the reel."""
+    from core.tool_refusal import RETRY_FINISH_WITHOUT, ToolRefused
     from hartos import ai_key_vault
     from integrations.trends import trending_songs_client as tsc
     monkeypatch.setattr(tsc, 'get_trending_songs', REAL_TRENDING)
@@ -689,16 +692,20 @@ def test_on_a_default_install_the_reel_says_why_and_names_no_song(env, monkeypat
         monkeypatch.delenv(name, raising=False)
     _upload(env, b'clip' * 500)
     t = _tools(env)
-    listed = _ok(t.run['reel_trending_songs']())
+    with pytest.raises(ToolRefused) as refused:
+        t.run['reel_trending_songs']()
+    listed = json.loads(str(refused.value))
     assert listed['songs'] == [] and listed['reason'] == 'no_watchlist'
-    assert listed['note'] == tsc.note_for('no_watchlist')
+    assert listed['retry'] == RETRY_FINISH_WITHOUT
+    note = tsc.note_for('no_watchlist')
+    assert note in listed['note']
     body = _ok(t.run['reel_make']())
     assert body['media']['song'] is None
-    assert listed['note'] in body['notes']
-    assert 'song to add' not in body['message'] and listed['note'] in body['message']
+    assert note in body['notes']
+    assert 'song to add' not in body['message'] and note in body['message']
     (_topic, payload, _flags), = _media_pushes(env)
     assert 'No song is suggested' in payload['text'][0]
-    assert listed['note'] in payload['text'][0]
+    assert note in payload['text'][0]
 
 
 def test_a_song_key_the_list_does_not_hold_is_not_offered_as_a_song(env):
@@ -797,7 +804,11 @@ def test_a_value_her_profile_refuses_is_reported_not_raised(env):
 
 
 def test_trending_songs_default_to_her_caption_language(env, monkeypatch):
+    """With no song the call is refused (#369), and the refusal keeps the
+    list's reason; a list that gave no note says the reel's own why."""
+    from core.tool_refusal import ToolRefused
     from integrations.reel_studio import voice_profile
+    from integrations.reel_studio.tools import NO_SONG_NOTE
     from integrations.trends import trending_songs_client as tsc
     voice_profile.update_field(UID, 'caption_language', 'pa')
     asked = []
@@ -806,7 +817,11 @@ def test_trending_songs_default_to_her_caption_language(env, monkeypatch):
                         {'schema': C.TRENDING_CLIENT_SCHEMA, 'songs': [], 'stale': True,
                          'reason': 'no_central'})
     t = _tools(env)
-    body = _ok(t.run['reel_trending_songs']())
+    with pytest.raises(ToolRefused) as refused:
+        t.run['reel_trending_songs']()
+    body = json.loads(str(refused.value))
     assert asked == [('pa', 5)] and body['reason'] == 'no_central'
-    _ok(t.run['reel_trending_songs'](language='ta', limit=3))
+    assert NO_SONG_NOTE in body['note']
+    with pytest.raises(ToolRefused):
+        t.run['reel_trending_songs'](language='ta', limit=3)
     assert asked[-1] == ('ta', 3)

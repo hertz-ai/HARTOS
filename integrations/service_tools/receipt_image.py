@@ -5,9 +5,11 @@ business logo composited, for delivery over the same channel the request
 arrived on (WhatsApp etc., via MediaAttachment).
 
 Lives in service_tools because it is a CAPABILITY (what the agent can
-produce), not channel machinery — it never imports an adapter and the
-reply path only ever sees the file path via a [[MEDIA:]] marker
-(owner placement ruling, 2026-09-01). Deliberately mirrors
+produce), not channel machinery: it never imports an adapter (owner
+placement ruling, 2026-09-01: channels/ is transport). The picture is
+written under uploads/, and generate_receipt puts it in the person's
+outbox, so the turn's reply carries it as ``media`` and a channel reply
+sends it from there (registry.media_markers). Deliberately mirrors
 integrations/social/og_image.py — the one existing PIL
 composition in the tree (optional Pillow import, font ladder, wrapped text,
 brand footer) — rather than introducing a second image stack or a PDF
@@ -22,6 +24,7 @@ import os
 import re
 import textwrap
 import time
+import uuid
 from typing import Dict, Optional
 
 logger = logging.getLogger('tool_execution')
@@ -75,10 +78,19 @@ def _font_cached(size, bold=False):
 
 
 def _receipts_dir() -> str:
-    from core.platform_paths import get_data_dir
-    base = os.path.join(get_data_dir(), 'receipts')
+    """uploads/receipts: a file there has a /uploads URL, which is how a
+    reply names a picture it shows (hartos.helper.media_items_for)."""
+    from core.platform_paths import get_uploads_dir
+    base = os.path.join(get_uploads_dir(), 'receipts')
     os.makedirs(base, exist_ok=True)
     return base
+
+
+def receipt_picture(png_path) -> Dict[str, str]:
+    """The reply ``media`` reference of a drawn receipt, in the shape
+    hartos.helper.media_items_for takes: its /uploads URL."""
+    from integrations.learning.book_pipeline import upload_url_for
+    return {'type': 'image', 'url': upload_url_for(png_path)}
 
 
 def parse_amount(value) -> Optional[float]:
@@ -232,6 +244,11 @@ def render_receipt_png(fields: Dict[str, str],
 
     out_dir = out_dir or _receipts_dir()
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f'receipt_{receipt_no}.png')
+    # A receipt number can repeat (two receipts in one second), and the
+    # desktop serves uploads/ to everyone signed in on it, so the name also
+    # carries 48 random bits: no receipt overwrites another, and none is
+    # found by guessing its number.
+    out_path = os.path.join(out_dir,
+                            f'receipt_{receipt_no}_{uuid.uuid4().hex[:12]}.png')
     img.save(out_path, 'PNG', optimize=True)
     return out_path

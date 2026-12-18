@@ -2149,6 +2149,31 @@ class ConsentService:
         ).order_by(UserConsent.granted_at.desc()).first()
 
     @staticmethod
+    def device_allowed_as(db, user_id: str, account: str):
+        """The standing grant by which ``user_id`` allowed a phone signed in
+        as ``account`` (paired_user_id, #306), or None.
+
+        A phone is one account at a time, and active_grant says which: a
+        grant is append-only, so a phone that moved to another account keeps
+        its older row granted.  The one reader of "is this account allowed
+        here": the desktop's gate for a sign-in from another machine
+        (auth.account_allowed_on_this_desktop, #52) and the adoption of an
+        agent (sync_engine.adopt_agent)."""
+        scopes = db.query(UserConsent.scope).filter(
+            UserConsent.user_id == user_id,
+            UserConsent.consent_type == 'device_access',
+            UserConsent.paired_user_id == account,
+            UserConsent.granted == True,
+            UserConsent.revoked_at.is_(None),
+        ).distinct().all()
+        for (scope,) in scopes:
+            grant = ConsentService.active_grant(db, user_id, 'device_access',
+                                                scope=scope)
+            if grant is not None and grant.paired_user_id == account:
+                return grant
+        return None
+
+    @staticmethod
     def check_consent(db, user_id: str, consent_type: str,
                       scope: str = '*', agent_id=None) -> bool:
         """Check if user has active consent.

@@ -13,7 +13,9 @@ before it writes): when the key holds non-empty text, a value that is true or
 false, an object with one entry holding exactly that text (child_name
 {"value": "Zoey"}, live 20:35 IST on the repaired store), or an object (or a
 list of objects) holding the key's own name, is not written, in memory, on
-disk or in the memory graph.  The reply says what is saved and offers the
+disk or in the memory graph.  Nor is an empty text (16 Dec 2026, installed
+build #52: a list agent's empty save erased a person's list); null still
+clears a key.  The reply says what is saved and offers the
 model's own values as calls, only for keys that hold nothing or a bare flag.
 Every other save is untouched: text over text, any value where no text is,
 and text replaced by an object that adds something or a list (real upgrades,
@@ -100,6 +102,11 @@ def _refused(reply):
     return str(reply).startswith('Error:')
 
 
+def _on_disk():
+    """The person's store as the file holds it, read fresh."""
+    return cache_loaders.load_agent_data(f'{PERSON}_{AGENT}')
+
+
 def test_a_flag_never_replaces_saved_text(box):
     save, read, _graph, _file = box
     assert not _refused(save('home_language', 'Tamil'))
@@ -176,8 +183,59 @@ def test_an_object_that_only_wraps_the_saved_text_never_replaces_it(box, wrapper
     assert read('child_name') == 'Zoey'
 
 
+@pytest.mark.parametrize('empty', ['', '   ', '\n\t '])
+def test_an_empty_text_never_replaces_saved_text(box, empty):
+    """Live 16 Dec 2026, installed build #52: a list agent's save step sent
+    an empty text over the key that held the person's list, after a refused
+    step, and the list was gone."""
+    save, read, _graph, _file = box
+    save('reading_list', 'Dune')
+    reply = save('reading_list', empty)
+    assert _refused(reply), reply
+    # What is saved, and the one way to clear it.
+    assert '"Dune"' in reply and 'null' in reply, reply
+    assert read('reading_list') == 'Dune'
+
+
+def test_an_empty_text_under_a_nested_key_follows_the_same_rule(box):
+    save, read, _graph, _file = box
+    save('lists.reading', 'Dune')
+    reply = save('lists.reading', '')
+    assert _refused(reply), reply
+    assert 'lists.reading holds the text "Dune"' in reply, reply
+    assert read('lists.reading') == 'Dune'
+
+
+def test_null_still_clears_saved_text(box):
+    """The reset path: a practice agent clears a result key and saves it
+    again later (6 of the 9 null saves over text measured on this desktop's
+    memory graphs, 4 of them saved again within a minute)."""
+    save, _read, _graph, _file = box
+    save('last_result', 'ball: said clearly')
+    reply = save('last_result', None)
+    assert not _refused(reply), reply
+    stored = _on_disk()
+    assert 'last_result' in stored and stored['last_result'] is None
+    assert not _refused(save('last_result', 'ball: said clearly'))
+
+
+@pytest.mark.parametrize('first', [
+    None,                       # nothing saved yet
+    '',                         # an empty text
+    True, 3, ['Dune'], {'title': 'Dune'},
+])
+def test_an_empty_text_is_still_saved_where_no_text_is(box, first):
+    save, _read, _graph, _file = box
+    if first is not None:
+        save('reading_list', first)
+    reply = save('reading_list', '')
+    assert not _refused(reply), reply
+    assert _on_disk()['reading_list'] == ''
+
+
 @pytest.mark.parametrize('value', [
-    True, {'child_name': 'Vikram', 'home_language': 'English'}, {'value': 'Zoey'}])
+    True, {'child_name': 'Vikram', 'home_language': 'English'}, {'value': 'Zoey'},
+    '', '  '])
 def test_a_refused_save_writes_no_file_and_no_memory_row(box, value):
     save, _read, graph, file = box
     save('child_name', 'Zoey')

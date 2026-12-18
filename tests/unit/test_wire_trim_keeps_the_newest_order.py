@@ -33,19 +33,40 @@ in the one rule both cuts share (core.llm_outbound_logger):
      text between them is what goes
   2. a turn holding one order is cut exactly as before
 
+Live 17 Dec 2026, the 4B on an 8,192-token window: the newest order was cut
+on 148 of 394 calls and the system prompt on 352, because the 26-tool menu a
+send step carried took 3,521 tokens.  Pinned at the end, through the real
+schema fit and this trim:
+  3. with the menu fitted to a step that names its tool, the system prompt
+     and the order go out whole; with the whole menu the same body is cut
+
     python -m pytest tests/unit/test_wire_trim_keeps_the_newest_order.py -q
 """
+import copy
 import os
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 import core.llm_outbound_logger as lol  # noqa: E402
 from core.constants import (  # noqa: E402
     ACTION_STEPS_SEPARATOR, WIRE_TRIM_MARKER, WIRE_TRIM_SAFETY_MARGIN_TOKENS)
+from tests.unit.test_create_loop_end_to_end import create_env  # noqa: E402,F401  (fixture)
+from tests.unit.test_reel_tools_wired_both_pipelines import (  # noqa: E402,F401  (fixture)
+    schema, seats)
 
 _MAX_TOKENS = 64
 _WORDS = 'What is evaporation in one sentence'
+
+
+@pytest.fixture(autouse=True)
+def _no_server_to_ask(monkeypatch):
+    """No test here asks a running llama-server what it would bill: a body
+    about to be cut is sized with the fixed margin, as where there is no
+    server.  The one test that needs the server's answer gives its own."""
+    monkeypatch.setattr(lol, '_server_prompt_tokens', lambda body: None)
 
 
 def _order(n, what, words=None, n_steps=60):
@@ -204,3 +225,135 @@ def test_the_prefix_is_the_one_the_producer_writes():
              and any(getattr(t, 'id', None) == '_REUSE_ACTION_MESSAGE_PREFIX'
                      for t in node.targets)]
     assert found == [ACTION_DISPATCH_PREFIX]
+
+
+# ── 3. the menu a step carries decides whether its order goes out whole ──
+
+#: The 4B's window on the owner's desktop, one slot, and the max_tokens its
+#: agent calls name (live 17 Dec 2026).
+_SLOT = 8192
+_SEND_MAX_TOKENS = 2048
+#: The most the server was measured to count above the wire
+#: (core.llm_outbound_logger._PROMPT_OVERHEAD_TOKENS's note).  The server
+#: stood in for here answers with that, the least room it ever left.
+_SERVER_OVER = 407
+#: The Assistant's prompt that day: 15,912 to 16,959 characters, 3,585 to
+#: 3,867 tokens by the wire's count (19 uncut copies, rv_windowfit_design).
+_PROMPT_CHARS = 16000
+_PROMPT_TOKENS = (3585, 3867)
+_ORDER_CHARS = 528
+
+_PROMPT_RULES = (
+    "{n}. You are the Assistant of this agent; the Helper runs a tool when "
+    "you tag it with @Helper and names the tool it ran in its reply.\n"
+    "    ➜ To save something for later call \"save_data_in_memory\" with a "
+    "key such as {{'notes.<topic>': '<value>'}}; read \"get_saved_metadata\" "
+    "first so a key that exists is not written twice.\n"
+    "    ➜ Reply to the person only with send_message_to_user(text=\"...\", "
+    "avatar_id=\"\", should_speak=true); never print the reply as plain "
+    "text, and never tell the person their user_id ({n}{n}0{n}).\n"
+    "    ➜ When the step is done answer with "
+    "{{\"status\": \"completed\", \"action\": \"action {n}\", "
+    "\"action_id\": {n}, \"message\": \"<what was done>\"}} and nothing "
+    "else; if it cannot be done say why in \"message\" and set \"status\" "
+    "to \"error\".\n"
+    "    Speak to the person the way a patient friend would, in the language "
+    "they wrote or spoke in, and keep each reply to what they asked. When "
+    "something they said can be read two ways, ask one short question "
+    "before you act on it. Do not repeat what was already said earlier in "
+    "the conversation, and do not describe your own steps to them; they "
+    "see the reply, not the work behind it. When a step gives you nothing "
+    "to say, say nothing rather than fill the silence. Stay with the goal "
+    "of this agent and with the action you were given, finish it before "
+    "you start on the next one, and leave the choice of what comes after "
+    "to the one who gives the actions out.\n")
+
+
+def _assistant_prompt():
+    """A prompt of the live one's size and kind: numbered rules, tool names,
+    JSON shapes.  Never a run of one word, which the tokenizer would count
+    far below what the real prompt costs."""
+    text, n = 'You are a helpful agent on this computer.\n', 1
+    while len(text) < _PROMPT_CHARS:
+        text += _PROMPT_RULES.format(n=n)
+        n += 1
+    return text[:_PROMPT_CHARS]
+
+
+def _send_order():
+    """The order of a step that names the send tool, as the live turn's:
+    marker, the person's two typed characters, the separator, the step."""
+    head = ('Perform this action -> Action #1:Greet the person and answer '
+            'what they said, in their language.\n\nhi' + ACTION_STEPS_SEPARATOR)
+    step = ("[{'step 1.0': {'tool_name': 'send_message_to_user', "
+            "'code': '', 'description': '%s'}}]")
+    fill = ('Write the reply in one or two short sentences and send it with '
+            'the send tool; keep to what the person asked. ' * 8)
+    room = _ORDER_CHARS - len(head) - len(step % '')
+    return head + step % fill[:room]
+
+
+def test_a_send_steps_fitted_menu_sends_the_prompt_and_the_order_whole(
+        seats, monkeypatch):
+    """Row 0 of the live typed 'hi' turn: [system, the order].  The same
+    body is sent twice through the real trim, once with the whole menu and
+    once with the menu the real fit leaves a step that names the send tool.
+    Only the menu differs, so the menu is what cuts.
+
+    The menu is the Assistant's own, as the product's REUSE constructor
+    builds it (the ``seats`` harness): the real schemas at their real size,
+    so a tool added to the leg's registration is in this test too.  Uniform
+    stubs would fit at any menu size."""
+    from core.agent_tool_menu import ASK_PERSON_TOOL, fit_schema_to_ctx
+    from core.token_utils import count_tokens_for_messages
+    monkeypatch.setattr(lol, '_get_budget_per_slot', lambda: _SLOT)
+    monkeypatch.setattr(
+        lol, '_server_prompt_tokens',
+        lambda body: (count_tokens_for_messages(body['messages'], None)
+                      + lol._schema_tokens(body) + _SERVER_OVER))
+
+    assistant = seats('reuse').assistant
+    whole_menu = copy.deepcopy(assistant.llm_config['tools'])
+    kept = {'send_message_to_user', ASK_PERSON_TOOL, 'get_data_by_key'}
+    assert kept | {'request_tools'} < schema(assistant), (
+        'the premise: the built seat carries more than a send step keeps')
+
+    prompt, order = _assistant_prompt(), _send_order()
+    assert len(prompt) == _PROMPT_CHARS and len(order) == _ORDER_CHARS
+    prompt_tokens = count_tokens_for_messages(
+        [{'role': 'system', 'content': prompt}], None)
+    assert _PROMPT_TOKENS[0] <= prompt_tokens <= _PROMPT_TOKENS[1], (
+        'the fixture prompt costs %d tokens, outside what the live one '
+        'cost (%d to %d)' % ((prompt_tokens,) + _PROMPT_TOKENS))
+
+    def _sent(tools):
+        body = {'model': 'llama', 'max_tokens': _SEND_MAX_TOKENS,
+                'messages': [{'role': 'system', 'content': prompt},
+                             {'role': 'user', 'name': 'User',
+                              'content': order}],
+                'tools': copy.deepcopy(tools)}
+        out, n_dropped, n_cut_chars, _, _, _ = lol.ContextFit.trim_to_budget(body)
+        return out['messages'], n_dropped, n_cut_chars
+
+    # The whole menu, as every step carried it: the body is cut.
+    whole_tokens = lol._schema_tokens({'tools': whole_menu})
+    cut, _, n_cut_chars = _sent(whole_menu)
+    assert n_cut_chars > 0, (
+        'the whole %d-token menu left this body uncut: the fixture is not '
+        'the live shape' % whole_tokens)
+    assert _text(cut[0]) != prompt, 'the system prompt was expected to be cut'
+
+    # The menu the per-action door leaves a step that names the send tool
+    # (its protect set on a typed turn; pinned through the door in
+    # test_a_step_that_names_its_tools_carries_those.py).
+    fit_schema_to_ctx(assistant, protect=kept, turn_protect=True,
+                      step_names_tools=True)
+    assert schema(assistant) == kept | {'request_tools'}
+    fitted = assistant.llm_config['tools']
+    fitted_tokens = lol._schema_tokens({'tools': fitted})
+    whole, n_dropped, n_cut_chars = _sent(fitted)
+    assert (n_dropped, n_cut_chars) == (0, 0), (
+        'a send step still carries %d tools, %d tokens of the %d the whole '
+        'menu costs, and its body was cut by %d characters'
+        % (len(fitted), fitted_tokens, whole_tokens, n_cut_chars))
+    assert [_text(m) for m in whole] == [prompt, order]

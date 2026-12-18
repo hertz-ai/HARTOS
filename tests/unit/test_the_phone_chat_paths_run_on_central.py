@@ -176,6 +176,37 @@ def test_a_failed_turn_is_non_2xx_and_never_leaks(hie, monkeypatch):
     assert resp.get_json()['answerList'] == [TURN_FAILED_TEXT]
 
 
+def test_a_message_kept_for_the_running_turn_is_not_a_failed_turn(hie, monkeypatch):
+    """Owner 2026-12-15: a message sent while the agent answers an earlier one
+    is kept and answered with nothing said (/chat: no words, `kept` true).
+    The phone gets that as a 200 with no words, never a 502 and never
+    "Sorry, I couldn't answer that just now"; the answer comes with the
+    running turn's."""
+    from core.phone_chat import TURN_FAILED_TEXT
+    chat, _ = _recording_chat(({'text': '', 'response': '', 'kept': True,
+                                'request_id': 'phone-r1-abc'}, 200))
+    resp = _post(hie, monkeypatch, '/chat/custom_gpt', ANDROID_TURN, chat=chat)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body['kept'] is True
+    assert body['text'] == '' and body['answerList'] == [''], body
+    assert TURN_FAILED_TEXT not in resp.get_data(as_text=True)
+    # Review rv_a14d F3: Android drops a message with no words only when it
+    # has no priority; with one it adds an empty row and closes the running
+    # turn's thinking card.  So a kept reply carries none (the rule
+    # core.peer_link.crossbar_publish follows for a send with no words).
+    assert 'priority' not in body, body
+
+
+def test_a_reply_with_no_words_that_is_not_kept_is_still_a_failed_turn(hie, monkeypatch):
+    """ANTI-VACUITY: only the kept mark makes an empty reply a success."""
+    from core.phone_chat import TURN_FAILED_TEXT
+    chat, _ = _recording_chat(({'text': '', 'response': ''}, 200))
+    resp = _post(hie, monkeypatch, '/chat/custom_gpt', ANDROID_TURN, chat=chat)
+    assert resp.status_code == 502
+    assert resp.get_json()['answerList'] == [TURN_FAILED_TEXT]
+
+
 def test_a_blank_turn_is_refused_without_running(hie, monkeypatch):
     chat, seen = _recording_chat()
     resp = _post(hie, monkeypatch, '/chat/custom_gpt',
