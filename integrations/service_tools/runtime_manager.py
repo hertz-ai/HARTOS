@@ -1223,6 +1223,9 @@ class RuntimeToolManager:
                 [python_exe, script],
                 **_popen_kwargs,
             )
+            # Die with this process (core.child_lifecycle).
+            from core.child_lifecycle import bind_to_parent
+            bind_to_parent(proc)
 
             # Read PORT=NNNNN from stdout.
             # 30 s was too short to be a startup timeout: `import torch`

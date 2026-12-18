@@ -71,6 +71,10 @@ class _Process:
     def is_alive(self):
         return self.alive
 
+    def is_starting(self):
+        # Its start is done at once: never a start left loading.
+        return False
+
     def stop(self, timeout=5.0):
         self.alive = False
 

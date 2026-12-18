@@ -21,7 +21,7 @@ ceiling, every CPU cap held to the CPU share from the spawn on, and the three
 shares handed to the child, all from core.resource_governor, the one place
 they live.
 
-Real: _Supervisor._build_env, JobHandle._set_limits, JobHandle.set_cpu_rate,
+Real: _Supervisor._build_env, _JobHandle._set_limits, _JobHandle.set_cpu_rate,
 _child_cpu_fraction, _hevolveai_share, _Supervisor._on_started.  Faked: kernel32
 (the calls are recorded, nothing reaches Windows) and the total-RAM reading.
 """
@@ -65,8 +65,8 @@ class _Kernel32:
         return True
 
 
-def _job(**kwargs):
-    job = hs.JobHandle(**kwargs)
+def _job():
+    job = hs._JobHandle()
     job.handle = 1
     job._kernel32 = _Kernel32()
     return job
@@ -247,21 +247,6 @@ def test_without_a_ram_reading_the_job_still_kills_on_close():
     assert flags & hs._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     assert not flags & hs._JOB_OBJECT_LIMIT_JOB_MEMORY
     assert info.JobMemoryLimit == 0
-
-
-def test_a_job_without_the_ceiling_only_kills_on_close():
-    """Another child tied to its parent's life (the kokoro worker's audio.cpp
-    server, kokoro_tool) takes the job with no memory ceiling: hevolveai's
-    RAM share is not its own."""
-    job = _job(memory_ceiling=False)
-    with patch.object(rg.ResourceEnforcer, '_get_total_ram_gb',
-                      staticmethod(lambda: 40.0)):
-        assert job._set_limits() is True
-    (_, info), = job._kernel32.calls
-    flags = info.BasicLimitInformation.LimitFlags
-    assert flags & hs._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    assert not flags & hs._JOB_OBJECT_LIMIT_JOB_MEMORY
-    assert info.JobMemoryLimit == 0 and job.memory_limit_bytes == 0
 
 
 # ---- a child that runs out of its share (review hartos-91) -------------------

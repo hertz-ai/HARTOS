@@ -64,6 +64,10 @@ class _Process:
     def is_alive(self):
         return self.alive
 
+    def is_starting(self):
+        # Its start is done at once: never a start left loading.
+        return False
+
     def stop(self, timeout=5.0):
         with self._lock:
             time.sleep(self.STOP_S)
@@ -236,6 +240,11 @@ def test_a_worker_with_no_env_does_not_move(whisper):
 
         def is_alive(self):
             return True
+
+        def is_starting(self):
+            # Put straight into the slot, already running: never a start left
+            # loading.
+            return False
 
         def stop(self, timeout=5.0):
             self.stops += 1
