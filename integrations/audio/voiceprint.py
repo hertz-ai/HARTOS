@@ -264,8 +264,10 @@ def _load(person, agent) -> None:
     as it is: it is the newer.  A failed read is logged and tried again at
     the next hear."""
     try:
-        from core.flow_progress import agent_personas, voices
-        kept = voices(person, agent, [p['name'] for p in agent_personas(agent)])
+        from core.flow_progress import sight_personas, voices
+        # A profile kept under an agent's only persona is not read
+        # (sight_personas): it stays on the device as it is and names nothing.
+        kept = voices(person, agent, [p['name'] for p in sight_personas(agent)])
     except Exception:
         logger.warning('voiceprint: the kept voice profiles could not be read', exc_info=True)
         return
@@ -289,8 +291,8 @@ def _keep(person, agent, persona) -> None:
     if kept is None:
         return
     try:
-        from core.flow_progress import agent_personas, set_voice
-        set_voice(person, agent, persona, kept, [p['name'] for p in agent_personas(agent)])
+        from core.flow_progress import set_voice, sight_personas
+        set_voice(person, agent, persona, kept, [p['name'] for p in sight_personas(agent)])
     except Exception:
         logger.warning('voiceprint: the voice profile of %s was not kept', persona, exc_info=True)
 
