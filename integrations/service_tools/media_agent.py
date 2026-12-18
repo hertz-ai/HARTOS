@@ -111,6 +111,11 @@ def _degraded_reason(model_type: str, what: str) -> str:
 #: the next sung part sings.  Sized to a REFUSAL (not enough memory, nothing downloaded), which
 #: answers at once; a real start always takes far longer, so a bigger budget would only hold the
 #: reply (review ad12b914).
+#: The submit of a sung part waits the same budget (_generate_audio_music): /release_task only
+#: enqueues, so a singer that is ready answers at once, and one whose process is up but is still
+#: importing or loading its models answers nothing.  Live 2026-12-18: the runtime said "running"
+#: 2 min 20 s before the sidecar served, the start budget was passed over, and the submit's 120 s
+#: read held the one speech worker 120.07 s and 219 s; the next replies started 90-164 s late.
 SING_START_WAIT_S = 1.0
 
 
@@ -811,7 +816,10 @@ def _generate_audio_music(context: str, input_text: str,
             # answer we never read is lost, so the composition can never be
             # polled or claimed -- it runs to completion for nobody.  Matches
             # the video submit beside it, which learned this already.
-            timeout=120,
+            # A sung part has no poller to keep that task for: it is spoken on
+            # the speech worker, so it waits the sung part's budget and its
+            # words are spoken now (SING_START_WAIT_S).
+            timeout=SING_START_WAIT_S if lyrics else 120,
         )
         if resp.status_code == 200:
             data = _unwrap_envelope(resp.json())
@@ -840,6 +848,9 @@ def _generate_audio_music(context: str, input_text: str,
         # tells the person their composer refused when it is in fact getting
         # ready -- and the game is left silent with nothing pending.
         if _reads_as_still_waking(e):
+            if lyrics:
+                logger.info(f"AceStep did not answer a sung part within "
+                            f"{SING_START_WAIT_S:g} s; its words are spoken now")
             return {
                 'status': 'warming_up',
                 'output_modality': 'audio_music',

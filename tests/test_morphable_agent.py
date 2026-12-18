@@ -327,6 +327,15 @@ class TestDispatchLiveReply:
         reply, _ = morphable_agent.dispatch_morphable_turn('u-blank', "hello")
         assert 'chat_instructor' in reply
 
+    def test_a_message_kept_for_the_running_turn_gets_no_second_answer(self, chat):
+        """Owner 2026-12-15, review rv_kept F2: /chat kept the message for the
+        turn it is still answering (no words, `kept` true).  Its answer comes
+        with that turn, so the heuristic must not answer it a second time."""
+        chat['answer'] = (200, {'text': '', 'response': '', 'kept': True})
+        reply, meta = morphable_agent.dispatch_morphable_turn('u-kept', "and one more")
+        assert reply == ''
+        assert meta.get('kept') is True
+
 
 # ── Conversation handle matching ─────────────────────────────────────────
 
