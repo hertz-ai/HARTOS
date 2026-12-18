@@ -206,3 +206,44 @@ def test_a_timeout_racing_a_grant_does_not_leak_the_slot(monkeypatch):
     s.release(tok)
     assert s.stats()['in_flight'] == 0, s.inflight()
     assert s.acquire('next', 'daemon', timeout=1.0) is not None
+
+
+# ── a move of the server holds the queue (#322) ─────────────────────────────────────────────────
+# Live 19 Dec 02:04:54 IST: the chat model's step down looked at the gap (nothing in flight), its
+# restart began, and the turn's next call was admitted 67 ms later; the stop cut it.
+
+def test_a_busy_queue_is_not_closed():
+    s = LlamaScheduler(n_slots=2)
+    tok = s.acquire('turn', 'user')
+    assert s.close_if_idle() is False, 'a move closed the queue over a call in flight'
+    s.release(tok)
+    assert s.close_if_idle() is True
+    assert s.close_if_idle() is False, 'a second move closed a closed queue'
+    s.reopen()
+
+
+def test_a_closed_queue_admits_nothing_and_preempts_nothing():
+    s = LlamaScheduler(n_slots=1)
+    assert s.close_if_idle() is True
+    assert s.acquire('daemon-goal', 'daemon', timeout=0.1) is None
+    assert s.acquire('the-turns-next-call', 'user', timeout=0.1) is None
+    assert s.stats()['in_flight'] == 0, s.inflight()
+    s.reopen()
+    tok = s.acquire('after', 'user', timeout=0.1)
+    assert tok is not None
+    s.release(tok)
+
+
+def test_a_call_that_waited_through_the_move_goes_first_when_it_opens():
+    s = LlamaScheduler(n_slots=1)
+    assert s.close_if_idle() is True
+    got = []
+    waiter = threading.Thread(target=lambda: got.append(s.acquire('waited', 'user', timeout=5)))
+    waiter.start()
+    time.sleep(0.25)
+    assert got == [], 'a call went through a closed queue'
+    s.reopen()
+    waiter.join(5)
+    assert got and got[0] is not None, 'the waiting call never got its slot'
+    assert [rid for rid, _ in s.inflight()] == ['waited']
+    s.release(got[0])

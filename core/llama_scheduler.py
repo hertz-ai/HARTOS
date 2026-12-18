@@ -27,6 +27,11 @@ THE CONTRACT this enforces, for EVERY llama call regardless of transport:
     request overrides it" → the earlier user already holds it).
   * FAIL-OPEN — any internal error degrades to "granted immediately"; a bug
     here can never deadlock the chat hot path.
+  * A MOVE OF THE SERVER HOLDS THE QUEUE (#322) — the chat model's restart into
+    another mode stops the server, so ``close_if_idle`` closes the queue in the
+    same lock as its look at the gap, and ``reopen`` opens it once the new
+    server serves; a call arriving meanwhile waits for its slot as on a full
+    server (its own timeout and cancel unchanged).
 
 Scope: this owns SLOT admission + preemption only.  Re-dispatching a PREEMPTED
 daemon GOAL (retry it later, no backoff) is the daemon loop's job
@@ -139,6 +144,7 @@ class LlamaScheduler:
         self._wait: list = []         # heap of (pri, seq, _Req)
         self._seq = itertools.count(1)
         self._cancel_events: dict = {}  # rid -> threading.Event (bind_cancel)
+        self._closed = False          # a move of the server holds new calls (#322)
 
     # ── introspection / visibility ──────────────────────────────────────────
     @property
@@ -198,6 +204,27 @@ class LlamaScheduler:
                                   if not r.canceled],
             }
 
+    # ── a move of the server (#322) ─────────────────────────────────────────
+    # Live 19 Dec 02:04:54 IST: the chat model's step down for the face read
+    # stats() (nothing in flight) and began its restart; 67 ms later the turn's
+    # next call was admitted, and the stop cut it (ReadError 10054): the person
+    # got "I hit an internal snag finishing that." after the real reply.  A look
+    # is not a hold: the look and the closing are one step, under the lock.
+    def close_if_idle(self) -> bool:
+        """Close the queue when nothing is in flight and nothing waits; True
+        when this call closed it.  Until ``reopen``, no call is admitted."""
+        with self._lock:
+            if self._closed or self._inflight or self._wait:
+                return False
+            self._closed = True
+            return True
+
+    def reopen(self) -> None:
+        """Open the queue a move closed; the calls that waited go first."""
+        with self._lock:
+            self._closed = False
+            self._promote_locked()
+
     # ── core admission ──────────────────────────────────────────────────────
     def acquire(self, rid, kind='daemon', cancel_fn=None, timeout=None):
         """Block until a slot is granted.  Returns an opaque token (pass to
@@ -211,7 +238,9 @@ class LlamaScheduler:
         victim = None
         try:
             with self._lock:
-                if len(self._inflight) < self._n:
+                if self._closed:
+                    pass        # a move holds new calls: wait below (#322)
+                elif len(self._inflight) < self._n:
                     self._admit_locked(req)
                 elif req.kind == 'user':
                     victim = self._pick_daemon_locked()
@@ -315,7 +344,7 @@ class LlamaScheduler:
         return best
 
     def _promote_locked(self):
-        while len(self._inflight) < self._n and self._wait:
+        while not self._closed and len(self._inflight) < self._n and self._wait:
             _, _, req = heapq.heappop(self._wait)
             if req.canceled or req.admitted:
                 continue
