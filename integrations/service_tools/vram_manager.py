@@ -659,12 +659,6 @@ class VRAMManager:
         import threading as _threading  # noqa: E402  (runtime deferred)
         self._alloc_lock = _threading.RLock()
 
-        # Where the chat model is going, said by whoever decides it (see
-        # llm_start_began).  Nothing said: no reserve.
-        self._llm_placement: str = LLM_PLACEMENT_UNKNOWN
-        # Where the last start of the chat model that worked left it
-        # (llm_start_began / llm_start_ended).
-        self._llm_start_outcome: Optional[str] = None
         # The starts under way, by ledger key: one entry per start, the
         # MODE_LADDER mode it said (None: it said none).  The one record of "a
         # start of this row is under way" for the chat model (llm_start_began ..
@@ -672,9 +666,9 @@ class VRAMManager:
         # (start_began .. start_ended, #305): each other row holds its whole
         # booking in llm_reserve_gb until its last start has ended (#324).
         self._starts_under_way: Dict[str, List[Optional[str]]] = {}
-        # The MODE_LADDER['llm_main'] mode the starts under way said they land in, and the mode
-        # the chat model's server last started in (llm_mode).  None: no start said one.
-        self._llm_start_mode: Optional[str] = None
+        # The MODE_LADDER['llm_main'] mode of the last start of the chat model that served
+        # (llm_mode); where it goes follows from it and the starts under way (llm_placement).
+        # None: no start in this process has served.
         self._llm_mode: Optional[str] = None
         # The free VRAM the chat model's server was spawned onto (its own fresh read) and the
         # other ledger rows then (llm_spawn_began).  None: no spawn said, the whole room is held.
@@ -1498,11 +1492,12 @@ class VRAMManager:
 
     # ── The chat model's room ───────────────────────────────────
 
-    def llm_start_began(self, on_gpu: bool, mode: Optional[str] = None) -> None:
-        """Say a start of the chat model is under way, and whether it lands
-        on the GPU.  ``mode``: the MODE_LADDER['llm_main'] mode it starts in, when
-        the start says one; llm_reserve_gb then holds that mode's need, and
-        llm_mode answers it once the start has served (projector_offload.md B2:
+    def llm_start_began(self, mode: str) -> None:
+        """Say a start of the chat model is under way, in ``mode``: the
+        MODE_LADDER['llm_main'] mode it starts in.  A mode on the GPU (every
+        mode but 'cpu_only', HARTOS's word for off the GPU) holds that mode's
+        need in llm_reserve_gb while the start is under way, and llm_mode
+        answers the mode once the start has served (projector_offload.md B2:
         a restart into 'cpu_projector' holds 'cpu_projector''s room, not the
         whole 4B's).  Called at the decision, before anything else is started
         beside it, so a voice or a face that asks first is told the room is
@@ -1511,45 +1506,37 @@ class VRAMManager:
         llama-servers started at :31 on top of it, and the card ran at 7.7
         of 8 GB with audio stuttering.
 
-        Every began has one llm_start_ended.  Starts may overlap (boot says
-        it once, then each start says it): room is held from the first GPU
-        one until the last has ended."""
+        Every began has one llm_start_ended, which says the same mode.
+        Starts may overlap (boot says one, then each start says one; Nunba
+        says it before its start lock): each keeps its own mode, and room is
+        held while any GPU one is under way, as much as the largest need
+        among them (#324: a 'gpu' spawn still filling the card is not let go
+        by a later 'cpu_only' start)."""
         with self._alloc_lock:
-            starts = self._starts_under_way.setdefault(LLM_LEDGER_KEY, [])
-            if not starts:
-                self._llm_start_outcome = None
-                self._llm_start_mode = None
-            starts.append(mode)
-            if mode is not None:
-                self._llm_start_mode = mode
-            if on_gpu:
-                self._llm_placement = LLM_PLACEMENT_PENDING_GPU
-            elif self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
-                self._llm_placement = LLM_PLACEMENT_NOT_ON_GPU
+            self._starts_under_way.setdefault(LLM_LEDGER_KEY, []).append(mode)
 
-    def llm_start_ended(self, started: bool, on_gpu: bool = False) -> None:
-        """Close one llm_start_began.  ``started``: a server is serving.
+    def llm_start_ended(self, started: bool, mode: Optional[str] = None) -> None:
+        """Close one llm_start_began: the start that said ``mode``.
+        ``started``: a server is serving, in that mode; llm_mode answers it
+        from here.  An end that says no mode, or one no start under way
+        said (a last-resort close that cannot know it), ends the start
+        lowest on the ladder, so a GPU start's hold is never ended early.
         When the last start under way has ended the hold ends with it,
-        whatever the ledger row says: on the GPU where one of them left a
-        server there, off it where one left it on the CPU, unknown where
-        none worked.  A hold never outlives the starts that asked for it
-        (review of 0157e7492: a model switch books the row as 0.0, and a
-        hold read off the row alone stayed on all session)."""
+        whatever the ledger row says (review of 0157e7492: a model switch
+        books the row as 0.0, and a hold read off the row alone stayed on
+        all session)."""
         with self._alloc_lock:
-            if started:
-                self._llm_start_outcome = (LLM_PLACEMENT_ON_GPU if on_gpu
-                                           else LLM_PLACEMENT_NOT_ON_GPU)
-                if self._llm_start_mode is not None:
-                    self._llm_mode = self._llm_start_mode
             starts = self._starts_under_way.get(LLM_LEDGER_KEY)
             if starts:
-                starts.pop()
+                ladder = MODE_LADDER.get(LLM_BUDGET_KEY, ())
+                ended = mode if mode in starts else max(
+                    starts, key=lambda m: ladder.index(m) if m in ladder else len(ladder))
+                starts.remove(ended)
+                mode = mode or ended
+            if started and mode is not None:
+                self._llm_mode = mode
             if not starts:
                 self._starts_under_way.pop(LLM_LEDGER_KEY, None)
-                self._llm_placement = (self._llm_start_outcome
-                                       or LLM_PLACEMENT_UNKNOWN)
-                self._llm_start_outcome = None
-                self._llm_start_mode = None
                 self._llm_spawn_free = None
                 self._llm_spawn_rows = {}
 
@@ -1611,13 +1598,30 @@ class VRAMManager:
         return {k for k, starts in list(self._starts_under_way.items())
                 if starts and k != LLM_LEDGER_KEY}
 
+    def _llm_gpu_starts(self) -> List[str]:
+        """The modes on the GPU said by the chat model's starts under way
+        (every mode but 'cpu_only'), read from a copy without _alloc_lock."""
+        return [m for m in list(self._starts_under_way.get(LLM_LEDGER_KEY) or ())
+                if m != 'cpu_only']
+
     def llm_placement(self) -> str:
-        return self._llm_placement
+        """Where the chat model goes, read from the one record: on its way to
+        the GPU while a start under way said a mode on it; off it while every
+        start under way said 'cpu_only'; else where the last start that
+        served left it (llm_mode), unknown when none has."""
+        if self._llm_gpu_starts():
+            return LLM_PLACEMENT_PENDING_GPU
+        if self._starts_under_way.get(LLM_LEDGER_KEY):     # every start under way: 'cpu_only'
+            return LLM_PLACEMENT_NOT_ON_GPU
+        if self._llm_mode is None:
+            return LLM_PLACEMENT_UNKNOWN
+        return LLM_PLACEMENT_NOT_ON_GPU if self._llm_mode == 'cpu_only' else LLM_PLACEMENT_ON_GPU
 
     def llm_mode(self) -> Optional[str]:
-        """The MODE_LADDER['llm_main'] mode the chat model's server last started
-        in, as that start said (llm_start_began); None when no start in this
-        process said one (a server started elsewhere and adopted)."""
+        """The MODE_LADDER['llm_main'] mode of the last start of the chat
+        model that served, as its end said (llm_start_ended); kept across a
+        start that failed; None when no start in this process has served (a
+        server started elsewhere and adopted)."""
         return self._llm_mode
 
     def llm_spawn_began(self, free_before_gb: float) -> None:
@@ -1635,22 +1639,24 @@ class VRAMManager:
 
     def llm_whole_room_gb(self) -> float:
         """The whole room of a chat model that is on its way to the GPU: the
-        need of the mode its start said (mode_need_gb), else the llm_main
-        budget's min_vram, as before modes; zero when llm_reserve_gb's two
-        rules say nothing is held.  For a reader that asks what the card can
-        ever give beside it (Nunba's voice gate, _a_swap_could_make_room),
-        not what measured free does not show yet (llm_reserve_gb)."""
-        if self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
+        largest need among the modes its starts under way said on the GPU
+        (mode_need_gb; the llm_main budget's min_vram where a mode has none,
+        as before modes); zero when llm_reserve_gb's two rules say nothing
+        is held.  For a reader that asks what the card can ever give beside
+        it (Nunba's voice gate, _a_swap_could_make_room), not what measured
+        free does not show yet (llm_reserve_gb)."""
+        modes = self._llm_gpu_starts()
+        if not modes:
             return 0.0
         if (self._allocations.get(LLM_LEDGER_KEY) or 0.0) > 0:
             return 0.0
-        mode = self._llm_start_mode
-        if mode is not None and mode in MODE_LADDER.get(LLM_BUDGET_KEY, ()):
-            need = self.mode_need_gb(LLM_BUDGET_KEY, mode)
-            if need is not None:
-                return float(need)
+        ladder = MODE_LADDER.get(LLM_BUDGET_KEY, ())
+        needs = [self.mode_need_gb(LLM_BUDGET_KEY, m) if m in ladder else None for m in set(modes)]
+        if all(n is not None for n in needs):
+            return float(max(needs))
         effective = self.get_effective_budget(LLM_BUDGET_KEY)
-        return float(effective[0]) if effective else 0.0
+        floor = float(effective[0]) if effective else 0.0
+        return max([floor] + [float(n) for n in needs if n is not None])
 
     def llm_reserve_gb(self) -> float:
         """GB held back for models on their way to the GPU: what measured free

@@ -48,21 +48,21 @@ def _manager(free_gb):
 def test_the_chat_model_starting_is_a_start_under_way():
     vm = _manager(6.0)
     assert not vm.start_under_way('llm_main')
-    vm.llm_start_began(on_gpu=True, mode='gpu')
+    vm.llm_start_began('gpu')
     assert vm.start_under_way('llm_main')
     assert vm.start_under_way('llm')
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_ended(True, 'gpu')
     assert not vm.start_under_way('llm_main')
 
 
 def test_overlapping_chat_model_starts_are_one_count():
     vm = _manager(6.0)
-    vm.llm_start_began(on_gpu=True, mode='gpu')     # boot
-    vm.llm_start_began(on_gpu=True, mode='gpu')     # the start
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_began('gpu')     # boot
+    vm.llm_start_began('gpu')     # the start
+    vm.llm_start_ended(True, 'gpu')
     assert vm.start_under_way('llm_main')
     assert vm.llm_whole_room_gb() > 0.0             # the hold is still on
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_ended(True, 'gpu')
     assert not vm.start_under_way('llm_main')
     assert vm.llm_whole_room_gb() == 0.0
 
@@ -96,7 +96,7 @@ def test_the_chat_model_row_is_not_held_again_as_a_row_starting():
     """Its server has booked its row mid-start: measured free VRAM already
     shows it, so nothing is held for it (one count, not two)."""
     vm = _manager(3.0)
-    vm.llm_start_began(on_gpu=True, mode='gpu')
+    vm.llm_start_began('gpu')
     vm._allocations['llm'] = 2.84
     assert vm.llm_reserve_gb() == 0.0
     assert vm.free_vram_for(KOKORO) == 3.0
@@ -104,11 +104,11 @@ def test_the_chat_model_row_is_not_held_again_as_a_row_starting():
 
 def test_a_release_of_the_chat_model_row_does_not_end_its_start():
     vm = _manager(6.0)
-    vm.llm_start_began(on_gpu=True, mode='gpu')
+    vm.llm_start_began('gpu')
     vm.release('llm')
     assert vm.start_under_way('llm_main')
     assert vm.llm_whole_room_gb() > 0.0
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_ended(True, 'gpu')
     assert vm.llm_whole_room_gb() == 0.0
 
 

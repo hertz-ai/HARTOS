@@ -2218,7 +2218,7 @@ class ModelLifecycleManager:
                 ok = config.start_server()
             finally:
                 if said:
-                    config._chat_model_start_ended(ok)
+                    config._chat_model_start_ended(ok, said)
             if ok:
                 logger.info(
                     f"[LLM-WATCHDOG] Nunba LLM restart SUCCEEDED on port "

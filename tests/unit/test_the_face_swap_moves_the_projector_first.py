@@ -136,11 +136,11 @@ def world(tmp_path, monkeypatch):
             self.config['use_gpu'] = mode != 'cpu_only'
 
         def say_where_the_chat_model_goes(self):
-            vm.llm_start_began(True, mode=self.config.get('run_mode'))
-            return True
+            vm.llm_start_began(self.config.get('run_mode'))
+            return self.config.get('run_mode')
 
-        def _chat_model_start_ended(self, started):
-            vm.llm_start_ended(bool(started), on_gpu=bool(started))
+        def _chat_model_start_ended(self, started, mode=None):
+            vm.llm_start_ended(bool(started), mode=mode)
 
         def stop_server(self):
             if not w.stop_acts:          # the port's server could not be stopped
