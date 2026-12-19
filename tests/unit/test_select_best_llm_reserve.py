@@ -192,7 +192,7 @@ def test_an_end_with_no_start_is_harmless():
     vm = _manager()
     vm.llm_start_ended(False)
     vm.llm_start_ended(True, on_gpu=True)
-    assert vm._llm_starts == 0
+    assert not vm.start_under_way('llm_main')
     assert vm.llm_reserve_gb() == 0.0
 
 

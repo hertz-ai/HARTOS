@@ -662,13 +662,16 @@ class VRAMManager:
         # Where the chat model is going, said by whoever decides it (see
         # llm_start_began).  Nothing said: no reserve.
         self._llm_placement: str = LLM_PLACEMENT_UNKNOWN
-        # Starts of the chat model under way, and where the last one that
-        # worked left it (llm_start_began / llm_start_ended).
-        self._llm_starts: int = 0
+        # Where the last start of the chat model that worked left it
+        # (llm_start_began / llm_start_ended).
         self._llm_start_outcome: Optional[str] = None
-        # Ledger rows whose model is starting (start_began / start_ended): each
-        # holds its whole booking in llm_reserve_gb until its start ends (#305).
-        self._starts_under_way: set = set()
+        # The starts under way, by ledger key: one entry per start, the
+        # MODE_LADDER mode it said (None: it said none).  The one record of "a
+        # start of this row is under way" for the chat model (llm_start_began ..
+        # llm_start_ended, its key LLM_LEDGER_KEY) and every other row
+        # (start_began .. start_ended, #305): each other row holds its whole
+        # booking in llm_reserve_gb until its last start has ended (#324).
+        self._starts_under_way: Dict[str, List[Optional[str]]] = {}
         # The MODE_LADDER['llm_main'] mode the starts under way said they land in, and the mode
         # the chat model's server last started in (llm_mode).  None: no start said one.
         self._llm_start_mode: Optional[str] = None
@@ -1512,10 +1515,11 @@ class VRAMManager:
         it once, then each start says it): room is held from the first GPU
         one until the last has ended."""
         with self._alloc_lock:
-            if self._llm_starts == 0:
+            starts = self._starts_under_way.setdefault(LLM_LEDGER_KEY, [])
+            if not starts:
                 self._llm_start_outcome = None
                 self._llm_start_mode = None
-            self._llm_starts += 1
+            starts.append(mode)
             if mode is not None:
                 self._llm_start_mode = mode
             if on_gpu:
@@ -1537,8 +1541,11 @@ class VRAMManager:
                                            else LLM_PLACEMENT_NOT_ON_GPU)
                 if self._llm_start_mode is not None:
                     self._llm_mode = self._llm_start_mode
-            self._llm_starts = max(0, self._llm_starts - 1)
-            if self._llm_starts == 0:
+            starts = self._starts_under_way.get(LLM_LEDGER_KEY)
+            if starts:
+                starts.pop()
+            if not starts:
+                self._starts_under_way.pop(LLM_LEDGER_KEY, None)
                 self._llm_placement = (self._llm_start_outcome
                                        or LLM_PLACEMENT_UNKNOWN)
                 self._llm_start_outcome = None
@@ -1553,9 +1560,10 @@ class VRAMManager:
         subtract, so a placement asked meanwhile does not take the room the
         model is about to fill (#305, installed #52 15 Dec: a face booked
         1.0 GB at 11:49:05 and was loading; Kokoro's next line read 2.25 GB
-        free, started on the GPU and grew to 1439 MB beside it).  The same
-        shape as llm_start_began / llm_start_ended, one key at a time: the
-        chat model keeps its own pair, so its keys answer False here.
+        free, started on the GPU and grew to 1439 MB beside it).  Starts of
+        one row may overlap: it is held until the last has ended.  The chat
+        model's starts are said by llm_start_began / llm_start_ended, in the
+        same record, so its keys answer False here.
         Returns True when the start was marked, for the caller's
         ``finally: if said: start_ended(...)``.  Call it right before the
         start, after any gate that may return early."""
@@ -1563,7 +1571,7 @@ class VRAMManager:
         if key == LLM_LEDGER_KEY:
             return False
         with self._alloc_lock:
-            self._starts_under_way.add(key)
+            self._starts_under_way.setdefault(key, []).append(None)
         return True
 
     def start_ended(self, tool_name: str) -> None:
@@ -1572,12 +1580,18 @@ class VRAMManager:
         rule for a model landing on the card, so the next reading is a fresh
         probe that shows it, never the one taken while it loaded (rv_305h F1:
         that reading told Kokoro "gpu" with 1.25 GB really free against its
-        1.74 GB need).  Safe to call more than once: ending no mark moves
-        nothing."""
+        1.74 GB need).  Safe to call more than once: an end with no start
+        under way moves nothing (the face's start is ended from up to five
+        places).  The chat model's starts are ended by llm_start_ended."""
         with self._alloc_lock:
             key = _ledger_key(tool_name)
-            if key in self._starts_under_way:
-                self._starts_under_way.discard(key)
+            if key == LLM_LEDGER_KEY:
+                return
+            starts = self._starts_under_way.get(key)
+            if starts:
+                starts.pop()
+                if not starts:
+                    del self._starts_under_way[key]
                 self._allocations.changed_seq += 1
 
     def start_under_way(self, tool_name: str) -> bool:
@@ -1586,13 +1600,16 @@ class VRAMManager:
         starting" (the face's setup gate, rv_jvface F1), never a second one.
         Read without _alloc_lock, as get_allocations reads its dict: one
         C-level read under the GIL, never behind a slow allocate()
-        (rv_305h m1)."""
-        return _ledger_key(tool_name) in self._starts_under_way
+        (rv_305h m1).  The chat model's keys answer its llm_start_began."""
+        return bool(self._starts_under_way.get(_ledger_key(tool_name)))
 
     def _starting_rows(self) -> set:
-        """The ledger keys whose start is under way, read as a copy (one
-        C-level copy, without _alloc_lock, as start_under_way)."""
-        return set(self._starts_under_way)
+        """The ledger keys other than the chat model's whose start is under
+        way, read from a copy (one C-level copy, without _alloc_lock, as
+        start_under_way).  The chat model's room is held by
+        llm_whole_room_gb and its spawn baseline, never again as a row."""
+        return {k for k, starts in list(self._starts_under_way.items())
+                if starts and k != LLM_LEDGER_KEY}
 
     def llm_placement(self) -> str:
         return self._llm_placement
@@ -1755,7 +1772,9 @@ class VRAMManager:
         """Release VRAM reservation for a tool."""
         with self._alloc_lock:
             freed = self._allocations.pop(tool_name, 0.0)
-            self._starts_under_way.discard(_ledger_key(tool_name))
+            key = _ledger_key(tool_name)
+            if key != LLM_LEDGER_KEY:      # llm_start_ended ends the chat model's starts
+                self._starts_under_way.pop(key, None)
             if freed:
                 logger.info(f"Released {freed} GB VRAM from {tool_name}")
 
