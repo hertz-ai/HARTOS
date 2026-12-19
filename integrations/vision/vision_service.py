@@ -1058,13 +1058,11 @@ class VisionService:
                                 f"{len(desc or '')} chars in {_elapsed_ms} ms"
                             )
                             if desc:
-                                self.store.put_description(user_id, desc)
-                                self._post_description_to_db(
-                                    user_id, desc,
-                                    source=self._caption_source('camera', cam_sender))
+                                # Kept the one way a turn's caption is kept;
+                                # the world model and the triggers stay here,
+                                # for a changed scene only.
+                                self.record_camera_caption(user_id, desc, sender=cam_sender)
                                 self._record_to_world_model(user_id, desc, 'camera', frame_bytes)
-                                self._save_to_memory_graph(user_id, desc, 'camera')
-                                self._emit_perception_event(user_id, desc, 'camera')
                                 self._evaluate_visual_triggers(
                                     user_id, desc, 'camera'
                                 )
@@ -1238,20 +1236,64 @@ class VisionService:
                                  "Recording the caption with the world model failed",
                                  "neither the caption nor its frame reaches the world model")
 
-    def _flush_executor_submit(self, fn, *args):
+    # What a failed hand-off says, by caller: (failure key, what failed, what
+    # is lost).  The frame forward is the default; record_camera_caption
+    # passes its own.
+    _FRAME_FORWARD_FAILURE = (('frame_forward',),
+                              "Handing the frame to the world model failed",
+                              "the frame is not sent")
+    _CAMERA_CAPTION_FAILURE = (('camera_caption_keep',),
+                               "Handing the camera caption to the background thread failed",
+                               "its row, memory entry and perception event are not written")
+
+    def _flush_executor_submit(self, fn, *args, failure=_FRAME_FORWARD_FAILURE):
         """Submit work to a background thread (reuse VisionService's thread pool).
-        Its one caller hands the world model a frame (_record_to_world_model)."""
+        Two callers: _record_to_world_model hands the world model a frame, and
+        record_camera_caption writes a caption's row, memory entry and event.
+        ``failure`` is what a failed hand-off logs (see the two constants)."""
+        key, what, lost = failure
         try:
             import concurrent.futures
             if not hasattr(self, '_frame_forward_executor'):
                 self._frame_forward_executor = concurrent.futures.ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix='frame_fwd')
             self._frame_forward_executor.submit(fn, *args)
-            failure_cleared(('frame_forward',))
+            failure_cleared(key)
         except Exception as e:
-            log_repeated_failure(logger, ('frame_forward',), e,
-                                 "Handing the frame to the world model failed",
-                                 "the frame is not sent")
+            log_repeated_failure(logger, key, e, what, lost)
+
+    def record_camera_caption(self, user_id: str, text: str, *,
+                              sender: Optional[str] = None) -> None:
+        """The one place a camera caption is kept, whoever made it: the
+        description loop, or a camera-live turn that captioned its own frame.
+
+        The caller pays one dict write: the caption is in the store
+        (FrameStore.put_description) when this returns.  Its row, memory
+        entry and perception event are written on the background thread, so
+        a turn never waits on a database or the memory graph.  The world
+        model and the visual triggers are not run here: the loop runs them
+        for a changed scene only, and a turn captions on every camera-live
+        turn, changed or not.  ``sender`` is who sent the frame
+        (_caption_source); none says so on the row."""
+        self.store.put_description(user_id, text)
+        self._flush_executor_submit(
+            self._keep_camera_caption, user_id, text,
+            self._caption_source('camera', sender),
+            failure=self._CAMERA_CAPTION_FAILURE)
+
+    def _keep_camera_caption(self, user_id: str, text: str, source: str) -> None:
+        """record_camera_caption's background half.  On the executor a raised
+        error would sit unread in its Future, so it is logged here: the row
+        writer catches only request errors."""
+        try:
+            self._post_description_to_db(user_id, text, source=source)
+            self._save_to_memory_graph(user_id, text, 'camera')
+            self._emit_perception_event(user_id, text, 'camera')
+            failure_cleared(('camera_caption_written',))
+        except Exception as e:
+            log_repeated_failure(logger, ('camera_caption_written',), e,
+                                 "Writing the camera caption's row, memory entry and event failed",
+                                 "what was not yet written for this caption is lost")
 
     # ─── Temporal Perception ───
 
