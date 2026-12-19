@@ -145,6 +145,7 @@ class LlamaScheduler:
         self._seq = itertools.count(1)
         self._cancel_events: dict = {}  # rid -> threading.Event (bind_cancel)
         self._closed = False          # a move of the server holds new calls (#322)
+        self._closed_by = None        # the thread of the move that closed it (rv_806b F1)
 
     # ── introspection / visibility ──────────────────────────────────────────
     @property
@@ -210,19 +211,28 @@ class LlamaScheduler:
     # next call was admitted, and the stop cut it (ReadError 10054): the person
     # got "I hit an internal snag finishing that." after the real reply.  A look
     # is not a hold: the look and the closing are one step, under the lock.
+    # The hold is the move's, as an RLock is its owner's (vram_manager's
+    # _alloc_lock): the start of the moved server calls it on the move's own
+    # thread (Nunba's "Quick benchmark", through the outbound hook's slot), and
+    # held with the rest it waited 120 s in the queue its own move had closed
+    # (review rv_806b F1).  Keyed on the thread, never the request id: the step
+    # down runs on the person's turn, and that turn's calls are the ones held.
     def close_if_idle(self) -> bool:
         """Close the queue when nothing is in flight and nothing waits; True
-        when this call closed it.  Until ``reopen``, no call is admitted."""
+        when this call closed it.  Until ``reopen``, no call is admitted but
+        the closing thread's own."""
         with self._lock:
             if self._closed or self._inflight or self._wait:
                 return False
             self._closed = True
+            self._closed_by = threading.get_ident()
             return True
 
     def reopen(self) -> None:
         """Open the queue a move closed; the calls that waited go first."""
         with self._lock:
             self._closed = False
+            self._closed_by = None
             self._promote_locked()
 
     # ── core admission ──────────────────────────────────────────────────────
@@ -238,7 +248,7 @@ class LlamaScheduler:
         victim = None
         try:
             with self._lock:
-                if self._closed:
+                if self._closed and threading.get_ident() != self._closed_by:
                     pass        # a move holds new calls: wait below (#322)
                 elif len(self._inflight) < self._n:
                     self._admit_locked(req)

@@ -222,16 +222,43 @@ def test_a_busy_queue_is_not_closed():
     s.reopen()
 
 
+def _on_another_thread(fn):
+    """``fn()`` on a thread of its own, as a turn's or a goal's call comes (never the move's)."""
+    got = []
+    t = threading.Thread(target=lambda: got.append(fn()))
+    t.start()
+    t.join(5)
+    return got[0] if got else 'still waiting'
+
+
 def test_a_closed_queue_admits_nothing_and_preempts_nothing():
     s = LlamaScheduler(n_slots=1)
     assert s.close_if_idle() is True
-    assert s.acquire('daemon-goal', 'daemon', timeout=0.1) is None
-    assert s.acquire('the-turns-next-call', 'user', timeout=0.1) is None
+    assert _on_another_thread(lambda: s.acquire('daemon-goal', 'daemon', timeout=0.1)) is None
+    assert _on_another_thread(
+        lambda: s.acquire('the-turns-next-call', 'user', timeout=0.1)) is None
     assert s.stats()['in_flight'] == 0, s.inflight()
     s.reopen()
     tok = s.acquire('after', 'user', timeout=0.1)
     assert tok is not None
     s.release(tok)
+
+
+def test_the_move_s_own_call_goes_through_the_hold_it_made():
+    """rv_806b F1: the start of the moved server calls it on the move's own thread (Nunba's
+    "Quick benchmark", through the outbound hook's slot).  That call is the move's, so the hold the
+    move made does not hold it, as an RLock does not hold its owner; anyone else's call waits."""
+    s = LlamaScheduler(n_slots=1)
+    assert s.close_if_idle() is True
+    t0 = time.monotonic()
+    own = s.acquire('the-start-s-benchmark', 'user', timeout=2.0)
+    assert own is not None and time.monotonic() - t0 < 1.0, (
+        'the move\'s own call waited in the queue its own move closed')
+    s.release(own)
+    assert _on_another_thread(lambda: s.acquire('a-person', 'user', timeout=0.1)) is None, (
+        'another thread\'s call went through the move\'s hold')
+    s.reopen()
+    assert _on_another_thread(lambda: s.acquire('after', 'user', timeout=0.1)) is not None
 
 
 def test_a_call_that_waited_through_the_move_goes_first_when_it_opens():
