@@ -7358,6 +7358,19 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                 if _sent:
                     _question = _reuse_send_reply_text(user_prompt, _msgs, _sent)
                     _words = _question != _sent
+                if not _words:
+                    # The reply is the send again: a voiced send was heard
+                    # when it went out, so the turn's speech does not say
+                    # it twice (#403, live 19 Dec 2026 12:30 IST).  A piece
+                    # send's whole message was never heard and is said.
+                    try:
+                        from core.peer_link.crossbar_publish import (
+                            note_reply_is_a_send)
+                        note_reply_is_a_send(_this_turn, _question)
+                    except Exception as _note_err:
+                        logger.warning(
+                            "held-step reply of action %s not noted as its "
+                            "send: %s", _held, _note_err)
             elif _ask.get('via') == 'reply':
                 # The same cut for a written answer returned as the reply
                 # (#436): the person gets the whole line the record begins.
