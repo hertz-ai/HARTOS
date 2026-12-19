@@ -530,6 +530,32 @@ def test_a_user_id_that_holds_an_underscore_is_read_whole(camera_door):
             f'{sorted(on)}')
 
 
+def test_a_paused_page_on_the_vision_socket_keeps_the_camera_offered(
+        camera_door):
+    """#402 (rv_f1 F1).  A desktop page on the vision socket that no agent
+    needs is told to pause, and its frames never reach the store; the store
+    notes the paused page instead (FrameStore.note_paused_page).  The camera
+    tool is the designed way to wake that page, so a step that names its
+    tools keeps it while the note is fresh, with no frame stored."""
+    store = camera_door.held['store']
+    user = UP.rsplit('_', 1)[0]
+    store.note_paused_page(user)
+    assert store.get_frame(user) is None, 'the premise: no frame stored'
+    for name, on in camera_door.door(_PERSON_RID).items():
+        assert _CAMERA in on, (
+            f'the {name} cannot wake the paused page: {sorted(on)}')
+
+
+def test_a_paused_page_that_went_quiet_is_not_offered(camera_door):
+    """The page closed: its last note ages out like a stopped phone."""
+    store = camera_door.held['store']
+    user = UP.rsplit('_', 1)[0]
+    store.note_paused_page(user)
+    store._feed_seen_at[(user, 'paused')] -= store.CAMERA_FEED_WINDOW_S + 1
+    for name, on in camera_door.door(_PERSON_RID).items():
+        assert _CAMERA not in on, (name, sorted(on))
+
+
 def test_the_camera_tool_is_registered_under_the_name_the_door_keeps(
         monkeypatch):
     """One name.  The door keeps CAMERA_TOOL on a named step, so the tool

@@ -12467,13 +12467,17 @@ def _attach_named_tools_for_action(user_prompt):
         # names the camera: it was on the schema in 28 of 806 tool-carrying
         # requests and called 0 times in 1,325 (avatar-lowvram's RCA of 18
         # Dec, finding 1), so an agent whose person was on camera could never
-        # look.  Live is a frame the store still holds for this person
-        # (FrameStore.get_frame: none when the sense is cut or the frame is
-        # past its age limit).  That covers a phone or tablet over the device
-        # link, the macOS page, and a desktop page while an agent holds the
-        # camera.  It does not yet cover a Windows desktop page whose frames
-        # the vision service's socket drops while no agent wants the camera:
-        # none of those reach the store.  Only the person's own turn may look
+        # look.  Live is FrameStore.camera_feed_live: a frame the store still
+        # holds for this person (a phone or tablet over the device link, the
+        # macOS page, a desktop page while an agent holds the camera), or a
+        # desktop page the vision socket paused because no agent wanted the
+        # camera, seen within the store's window and with the sense open.
+        # The paused page's frames never reach the store, so before #402 a
+        # step's door read it as no camera, and the camera tool, the one way
+        # an agent wakes that page, was never offered.  The readers that ask
+        # whether a phone feeds the store (parse_visual_context in
+        # hart_intelligence_entry, Nunba's chatbot_routes #251) still read
+        # phone_camera_live, unchanged.  Only the person's own turn may look
         # (turn_may_see_the_camera, the rule every camera reader keeps).  It
         # joins what the step names; it is not demanded of the step.  Inline
         # imports: the test seats patch the frame store's door per test.
@@ -12486,8 +12490,8 @@ def _attach_named_tools_for_action(user_prompt):
                     and turn_may_see_the_camera()):
                 _get_store = safe_hartos_attr('get_frame_store')
                 _store = _get_store() if _get_store is not None else None
-                if (_store is not None and _store.get_frame(
-                        str(user_prompt).rsplit('_', 1)[0]) is not None):
+                if (_store is not None and _store.camera_feed_live(
+                        str(user_prompt).rsplit('_', 1)[0])):
                     _camera_tool = CAMERA_TOOL
         except Exception as _cerr:
             _ctx_safe_log('warning', (

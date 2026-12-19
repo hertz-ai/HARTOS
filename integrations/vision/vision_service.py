@@ -895,6 +895,10 @@ class VisionService:
         It is decided at the session start (the user id), before the first
         frame, and again on frames.  A paused client sends "video_paused"
         every few seconds and is told "video_resume" once neither holds.
+        While paused it is noted in the store (FrameStore.note_paused_page)
+        at the pause, on each dropped frame and on each "video_paused": with
+        no frames stored, that note is how a step's camera tool still finds
+        the person's camera (FrameStore.camera_feed_live, #402).
         """
         import cv2
 
@@ -939,6 +943,10 @@ class VisionService:
                 if isinstance(message, bytes):
                     if user_id and channel == 'camera':
                         if camera_not_used():
+                            # Its frames stop here, so the store is told the
+                            # page is there: the camera tool is how an agent
+                            # wakes it (FrameStore.camera_feed_live).
+                            self.store.note_paused_page(user_id)
                             if not paused:
                                 paused = True
                                 logger.info(
@@ -981,6 +989,7 @@ class VisionService:
                         # is freed as the page opens it, not a frame later.
                         if camera_not_used():
                             paused = True
+                            self.store.note_paused_page(user_id)
                             logger.info(
                                 f"Camera of user {user_id} not used (phone or "
                                 f"no agent): this client frees it")
@@ -995,6 +1004,8 @@ class VisionService:
                     elif message == 'video_start':
                         channel = 'camera'
                     elif message == 'video_paused':
+                        if user_id:
+                            self.store.note_paused_page(user_id)
                         if user_id and not camera_not_used():
                             paused = False
                             logger.info(
