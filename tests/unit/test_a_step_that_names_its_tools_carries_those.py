@@ -406,3 +406,150 @@ def test_the_room_still_bounds_what_a_named_step_keeps(monkeypatch):
     assert not (kept & set(_OTHERS))
     assert wire._schema_tokens({'tools': seat.llm_config['tools']}) \
         <= wire.schema_token_room()
+
+
+# ── The camera, while the person's camera is live (vision F1) ─────────
+
+#: The camera tool (core.agent_tools: "Look through the user's live camera").
+_CAMERA = 'get_user_camera_inp'
+_PERSON_RID = 'rq-camera-live-person-1'   # a person's turn (no daemon_ prefix)
+_GOAL_RID = 'daemon_goal-camera-f1'       # a goal's background turn
+
+
+@pytest.fixture
+def camera_door(seats, monkeypatch):
+    """The real REUSE seats of UP and the real per-action door, on action 1
+    (its saved step names google_search, so the door narrows the seats).
+    The app's frame store (hart_intelligence_entry.get_frame_store, read
+    through safe_hartos_attr) is a real FrameStore, and the turn is bound as
+    chat_agent binds it (with_llm_context sets request_id_context)."""
+    from types import SimpleNamespace
+    import core.safe_hartos_attr as safe_attr
+    from integrations.vision.frame_store import FrameStore
+    monkeypatch.setattr(wire, 'schema_token_room', lambda: 6000)
+    built = seats('reuse')
+    rr = built.module
+    rr.user_agents[UP] = built.built
+    both = (built.helper, built.assistant)
+    held = {'store': FrameStore()}
+    monkeypatch.setattr(
+        safe_attr, 'safe_hartos_attr',
+        lambda name: (lambda: held['store']) if name == 'get_frame_store' else None)
+    assert _CAMERA in (getattr(built.assistant, '_function_map', None) or {}), (
+        'the premise: the main leg runs the camera tool')
+
+    def door(request_id, session=UP):
+        with wire.request_id_context(request_id), \
+                seats.env.app.app_context():
+            rr._attach_named_tools_for_action(session)
+        return {seat.name: schema(seat) for seat in both}
+
+    def camera_live(user=UP.rsplit('_', 1)[0]):
+        held['store'].put_frame(user, b'\xff\xd8frame', source='page:camera')
+
+    def session_of(user):
+        """The same seats, task and recipe under the session key
+        '<user>_<prompt id>' (the door reads all three by that key)."""
+        key = f"{user}_{UP.rsplit('_', 1)[1]}"
+        for name in ('user_agents', 'user_tasks', 'recipes'):
+            cache = getattr(rr, name)
+            if cache.get(UP) is not None:
+                cache[key] = cache.get(UP)
+        return key
+
+    return SimpleNamespace(door=door, camera_live=camera_live, held=held,
+                           session_of=session_of)
+
+
+def test_a_named_step_offers_the_camera_while_the_persons_camera_is_live(
+        camera_door):
+    """THE CASE (avatar-lowvram's RCA of 18 Dec, finding 1).  Since 17 Dec a
+    step that names its tools drops the leg's own set, the camera tool with
+    it: it was on the schema in 28 of 806 tool-carrying requests, and the
+    model called it 0 times in 1,325.  So a main agent on a live video call
+    could never look and ask the frame what its goal needed.  While this
+    person's camera is live, on their own turn, both seats keep it; only
+    the camera joins what the step names."""
+    camera_door.camera_live()
+    for name, on in camera_door.door(_PERSON_RID).items():
+        assert _CAMERA in on, (
+            f'the {name} cannot look through the live camera: {sorted(on)}')
+        assert 'google_search' in on, (name, sorted(on))
+        assert 'get_saved_metadata' not in on, (
+            f'the {name} got the leg\'s whole set back, not the camera alone',
+            sorted(on))
+
+
+def test_the_camera_comes_back_when_it_goes_live_after_a_step_dropped_it(
+        camera_door):
+    """The seats are cached across turns and the fit only removes: a step
+    walked before the camera went live has already dropped the tool, so
+    keeping it is not enough; it has to be put back on."""
+    for name, on in camera_door.door(_PERSON_RID).items():
+        assert _CAMERA not in on, (
+            'the premise: with no live camera the named step drops it',
+            name, sorted(on))
+    camera_door.camera_live()
+    for name, on in camera_door.door(_PERSON_RID).items():
+        assert _CAMERA in on, (
+            f'the {name} still lacks the camera once it is live: {sorted(on)}')
+
+
+def test_a_goal_turn_is_not_given_the_persons_live_camera(camera_door):
+    """Only the person's own turn may look (core.agent_tools
+    .turn_may_see_the_camera, the rule every camera reader keeps): a goal's
+    background turn running while the person is on camera gets nothing."""
+    camera_door.camera_live()
+    for name, on in camera_door.door(_GOAL_RID).items():
+        assert _CAMERA not in on, (name, sorted(on))
+
+
+def test_a_camera_that_stopped_is_not_offered(camera_door):
+    """Live means a frame within the store's frame age limit
+    (FrameStore.latest); the last frame of a camera that stopped is not."""
+    import time
+    from integrations.vision.frame_store import FrameStore
+    camera_door.held['store'] = FrameStore(frame_ttl=0.05)
+    camera_door.camera_live()
+    time.sleep(0.15)
+    for name, on in camera_door.door(_PERSON_RID).items():
+        assert _CAMERA not in on, (name, sorted(on))
+
+
+def test_a_user_id_that_holds_an_underscore_is_read_whole(camera_door):
+    """The session key is '<user id>_<prompt id>', and a user id may hold
+    '_' itself.  Every writer stores the frame under the whole user id, so
+    the door must cut only the prompt id off the end: cut at the first '_'
+    it would look for 'person' and never see this person's camera."""
+    user = 'person_with_underscores'
+    session = camera_door.session_of(user)
+    camera_door.camera_live(user)
+    for name, on in camera_door.door(_PERSON_RID, session).items():
+        assert _CAMERA in on, (
+            f'the {name} lost the camera of a user id holding "_": '
+            f'{sorted(on)}')
+
+
+def test_the_camera_tool_is_registered_under_the_name_the_door_keeps(
+        monkeypatch):
+    """One name.  The door keeps CAMERA_TOOL on a named step, so the tool
+    must be registered under that same constant: renamed at its
+    registration alone, the door would keep a name no seat holds and the
+    camera would leave every named step again."""
+    from types import SimpleNamespace
+    import core.agent_tool_menu as menu
+    from core.agent_tools import build_core_tool_closures
+    monkeypatch.setattr(menu, 'CAMERA_TOOL', 'camera_tool_renamed_probe')
+    ctx = {
+        'user_id': 'person-1', 'prompt_id': 424201, 'agent_data': {},
+        'helper_fun': SimpleNamespace(), 'user_prompt': 'person-1_424201',
+        'request_id_list': {}, 'recent_file_id': None, 'scheduler': None,
+        'send_message_to_user1': lambda *a, **k: None,
+        'retrieve_json': lambda s: s, 'strip_json_values': lambda d: d,
+        'save_conversation_db': lambda *a, **k: None,
+    }
+    names = [name for name, _desc, _fn in build_core_tool_closures(ctx)]
+    assert 'camera_tool_renamed_probe' in names, (
+        'the camera tool is registered under its own literal, not the '
+        'name the door keeps')
+    assert 'get_user_camera_inp' not in names
