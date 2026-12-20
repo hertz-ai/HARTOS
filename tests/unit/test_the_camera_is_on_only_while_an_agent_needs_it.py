@@ -354,6 +354,86 @@ class TestThePageIsTold:
         assert per_call_ms < 5
 
 
+# ── A paused page is still the person's camera (#402) ───────────────────
+
+def _the_note_goes_quiet(svc, user=USER):
+    """Age the paused page's note past the store's window, as time would."""
+    store = svc.store
+    store._feed_seen_at[(user, 'paused')] -= store.CAMERA_FEED_WINDOW_S + 1
+
+
+class TestAPausedPageIsStillThePersonsCamera:
+    """#402 (rv_f1 F1 on 6c65895f9).  No agent needs the camera, so the page
+    on this socket is told to pause and its frames are dropped before the
+    store.  The store held nothing of it, so the door of a step that names
+    its tools read "no camera" and never offered the camera tool, which is
+    the designed way to wake a paused page.  The paused page is now noted in
+    the store as the person's camera (no bytes kept), the way a phone that
+    streams here is."""
+
+    def test_a_page_paused_at_its_start_is_the_persons_camera(self, svc):
+        page = _Page([USER, 'video_start'])
+        _run(svc, page)
+        assert _told(page) == ['video_pause']
+        assert svc.store.get_frame(USER) is None, 'the premise: no frame kept'
+        assert svc.store.camera_feed_live(USER) is True
+
+    def test_a_page_that_keeps_sending_while_paused_is_the_persons_camera(self, svc):
+        """The Windows and Linux page ignores video_pause and keeps sending."""
+        page = _Page([USER, 'video_start', _jpeg(), _jpeg()],
+                     between={2: lambda: _the_note_goes_quiet(svc)})
+        _run(svc, page)
+        assert svc.store._frames.get(USER) is None, 'the premise: dropped'
+        assert svc.store.camera_feed_live(USER) is True
+
+    def test_a_paused_pages_heartbeat_keeps_it_the_persons_camera(self, svc):
+        """A page that frees its camera says so every few seconds."""
+        page = _Page([USER, 'video_start', 'video_paused'],
+                     between={2: lambda: _the_note_goes_quiet(svc)})
+        _run(svc, page)
+        assert _told(page) == ['video_pause']
+        assert svc.store.camera_feed_live(USER) is True
+
+    def test_a_note_that_went_quiet_is_not_the_persons_camera(self, svc):
+        page = _Page([USER, 'video_start'])
+        _run(svc, page)
+        _the_note_goes_quiet(svc)
+        assert svc.store.camera_feed_live(USER) is False
+
+    def test_a_paused_page_is_never_read_as_the_persons_phone(self, svc):
+        """The page is freed while the person's phone streams; a paused page
+        read as a phone would keep itself paused for good."""
+        page = _Page([USER, 'video_start', _jpeg(), 'video_paused'])
+        _run(svc, page)
+        assert svc.store.phone_camera_live(USER) is False
+
+    def test_a_screen_stream_is_not_the_persons_camera(self, svc):
+        page = _Page([USER, 'screen_start', _jpeg(), _jpeg()],
+                     between={2: lambda: _the_note_goes_quiet(svc)})
+        _run(svc, page)
+        assert svc.store.camera_feed_live(USER) is False
+
+    def test_another_persons_paused_page_is_not_this_persons_camera(self, svc):
+        page = _Page([OTHER, 'video_start'])
+        _run(svc, page)
+        assert svc.store.camera_feed_live(USER) is False
+
+    def test_while_the_camera_may_not_be_sensed_it_is_not_live(self, svc, monkeypatch):
+        """The eye button's cut or the owner's No: the same gate a stored
+        frame is read through."""
+        page = _Page([USER, 'video_start'])
+        _run(svc, page)
+        import core.ai_sensing as sensing
+        monkeypatch.setattr(sensing, 'allowed', lambda sensor: sensor != 'camera')
+        assert svc.store.camera_feed_live(USER) is False
+
+    def test_a_frame_kept_in_the_store_is_live(self, svc, reuse):
+        reuse._visual_turn_running[(USER, AGENT)] = time.monotonic()
+        page = _Page([USER, 'video_start', _jpeg()])
+        _run(svc, page)
+        assert svc.store.camera_feed_live(USER) is True
+
+
 # ── The camera tool: its call is the need, and it reads only a new frame ─
 
 class _Clock:

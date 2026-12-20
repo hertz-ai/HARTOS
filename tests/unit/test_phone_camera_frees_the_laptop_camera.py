@@ -96,7 +96,7 @@ def test_once_the_phone_stops_a_paused_page_takes_its_camera_back(svc, monkeypat
     svc.store.put_frame(USER, _jpeg(), source=PHONE)
 
     def phone_stops():
-        svc.store._phone_frame_at[USER] -= svc.store.PHONE_CAMERA_WINDOW_S + 1
+        svc.store._feed_seen_at[(USER, 'phone')] -= svc.store.CAMERA_FEED_WINDOW_S + 1
 
     page = _Page([USER, 'video_start', _jpeg(), 'video_paused', 'video_paused'],
                  between={4: phone_stops})

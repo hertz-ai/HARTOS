@@ -180,7 +180,7 @@ class TestALoadOrUnloadInvalidatesTheMemo(_Manager):
         """The start marks (start_began / start_ended) this bare manager lacks."""
         import threading
         self.mgr._alloc_lock = threading.RLock()
-        self.mgr._starts_under_way = set()
+        self.mgr._starts_under_way = {}
 
     def test_a_start_ending_invalidates_too(self):
         """#305 (rv_305h F1): a start that ends has put its model on the card,
