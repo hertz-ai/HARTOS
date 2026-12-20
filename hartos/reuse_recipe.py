@@ -7358,6 +7358,19 @@ def _reuse_synthesis_turn(user_prompt, group_chat, manager, chat_instructor):
                 if _sent:
                     _question = _reuse_send_reply_text(user_prompt, _msgs, _sent)
                     _words = _question != _sent
+                if not _words:
+                    # The reply is the send again: a voiced send was heard
+                    # when it went out, so the turn's speech does not say
+                    # it twice (#403, live 19 Dec 2026 12:30 IST).  A piece
+                    # send's whole message was never heard and is said.
+                    try:
+                        from core.peer_link.crossbar_publish import (
+                            note_reply_is_a_send)
+                        note_reply_is_a_send(_this_turn, _question)
+                    except Exception as _note_err:
+                        logger.warning(
+                            "held-step reply of action %s not noted as its "
+                            "send: %s", _held, _note_err)
             elif _ask.get('via') == 'reply':
                 # The same cut for a written answer returned as the reply
                 # (#436): the person gets the whole line the record begins.
@@ -12461,6 +12474,44 @@ def _attach_named_tools_for_action(user_prompt):
                 f"name ({_perr}); only its banked steps and title are read "
                 f"for session: {user_prompt}"))
 
+        # The camera, while this person's camera frames reach the store, on
+        # their own turn.  Since 17 Dec 2026 a step that names its tools
+        # drops the leg's own set, the camera with it, and no saved step
+        # names the camera: it was on the schema in 28 of 806 tool-carrying
+        # requests and called 0 times in 1,325 (avatar-lowvram's RCA of 18
+        # Dec, finding 1), so an agent whose person was on camera could never
+        # look.  Live is FrameStore.camera_feed_live: a frame the store still
+        # holds for this person (a phone or tablet over the device link, the
+        # macOS page, a desktop page while an agent holds the camera), or a
+        # desktop page the vision socket paused because no agent wanted the
+        # camera, seen within the store's window and with the sense open.
+        # The paused page's frames never reach the store, so before #402 a
+        # step's door read it as no camera, and the camera tool, the one way
+        # an agent wakes that page, was never offered.  The readers that ask
+        # whether a phone feeds the store (parse_visual_context in
+        # hart_intelligence_entry, Nunba's chatbot_routes #251) still read
+        # phone_camera_live, unchanged.  Only the person's own turn may look
+        # (turn_may_see_the_camera, the rule every camera reader keeps).  It
+        # joins what the step names; it is not demanded of the step.  Inline
+        # imports: the test seats patch the frame store's door per test.
+        _camera_tool = None
+        try:
+            from core.agent_tool_menu import CAMERA_TOOL
+            from core.agent_tools import turn_may_see_the_camera
+            from core.safe_hartos_attr import safe_hartos_attr
+            if (CAMERA_TOOL in (getattr(assistant, '_function_map', None) or {})
+                    and turn_may_see_the_camera()):
+                _get_store = safe_hartos_attr('get_frame_store')
+                _store = _get_store() if _get_store is not None else None
+                if (_store is not None and _store.camera_feed_live(
+                        str(user_prompt).rsplit('_', 1)[0])):
+                    _camera_tool = CAMERA_TOOL
+        except Exception as _cerr:
+            _ctx_safe_log('warning', (
+                f"named attach: could not read whether the person's camera is "
+                f"live ({_cerr}); the camera is not kept on this step "
+                f"for session: {user_prompt}"))
+
         def _fit(named=()):
             # The live-n_ctx reconciliation, run WHETHER OR NOT the named
             # attach below ran.  It used to sit at the tail, behind the two
@@ -12543,6 +12594,9 @@ def _attach_named_tools_for_action(user_prompt):
             if (_turn_facts.get_open_mic() and _silent_tool in (
                     getattr(assistant, '_function_map', None) or {})):
                 _protect.add(_silent_tool)
+            # The camera while the person's camera is live (read above).
+            if _camera_tool:
+                _protect.add(_camera_tool)
             # A step whose recipe names its tools carries those and what is
             # protected above; the rest, the leg's own set with it, is
             # deferred whatever the room (fit_schema_to_ctx: the News
@@ -12571,6 +12625,16 @@ def _attach_named_tools_for_action(user_prompt):
         if _attached is None:
             _fit()
             return False
+        # Put the camera back on both seats: they are cached across turns and
+        # the fit only removes, so a step walked before the camera went live
+        # has already dropped it, and protecting it would keep nothing.
+        if _camera_tool:
+            from core.agent_tools import attach_for_names
+            from integrations.service_tools import service_tool_registry
+            attach_for_names([_camera_tool], helper, assistant,
+                             service_tool_registry, _attached,
+                             core_tools=getattr(
+                                 assistant, '_hart_core_tools', None))
         _aid = user_tasks[user_prompt].current_action
         if not _aid:
             _fit()

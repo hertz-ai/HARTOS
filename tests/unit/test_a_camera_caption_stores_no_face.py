@@ -137,6 +137,12 @@ def tick(monkeypatch, tmp_path):
             patch.object(svc, '_evaluate_visual_triggers'), \
             patch.object(vs.time, 'sleep', side_effect=_stop_after_the_pass):
         svc._description_loop()
+        # The caption's row, memory entry and event are written on the
+        # service's one background thread; wait for them while the stand-ins
+        # are still in place.
+        executor = getattr(svc, '_frame_forward_executor', None)
+        if executor is not None:
+            executor.submit(lambda: None).result(timeout=10)
 
     # Base64 of the frame's first 36 bytes: any base64 of a frame head starts
     # with it (36 is a whole number of 3-byte groups).

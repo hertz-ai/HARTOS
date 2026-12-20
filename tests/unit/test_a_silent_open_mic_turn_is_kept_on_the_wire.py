@@ -275,7 +275,7 @@ def _kept(words, request_id, open_mic=None):
 def _replay(hie, kept, answer=(200, {'response': 'Great, ball!'})):
     replayed, published = [], []
     with patch.object(hie, '_replay_chat',
-                      side_effect=lambda body, *_a: replayed.append(body) or answer), \
+                      side_effect=lambda body, *_a, **_k: replayed.append(body) or answer), \
             patch('core.peer_link.crossbar_publish.publish_agent_message',
                   side_effect=lambda **k: published.append(k) or True):
         hie._read_kept_messages('u1', 'p1', kept)
