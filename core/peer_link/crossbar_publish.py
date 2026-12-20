@@ -283,6 +283,16 @@ def send_request_id(session_turn) -> str:
 # device until the turn ended.
 _turn_spoken: 'dict[str, list]' = {}
 
+# The WSGI environ key of a /chat request that replays a person's kept
+# messages (hart_intelligence_entry._replay_chat).  Its value is a record the
+# replay's _chat_reply fills: 'voiced' when it spoke the reply voiced under
+# its request id, or the reply was already heard as the turn's last send.
+# _read_kept_messages then publishes the reply marked 'voiced', so the page
+# waits for that voice instead of saying the reply itself (live 18 Dec 2026
+# 19:48:44 IST: pushed unmarked, the page said the reply and then its clip
+# played).
+KEPT_REPLAY_ENVIRON = 'hartos.kept_replay'
+
 
 def turn_voice(body, request_id):
     """How the turn ``request_id`` whose /chat body is ``body`` is spoken:
@@ -433,6 +443,33 @@ def turn_spoken(request_id) -> list:
         return _turn_spoken.pop(str(request_id or ''), [])
 
 
+# A turn whose reply IS one of its sends again, by the turn's request id:
+# the code that made the reply out of a message it already delivered says
+# so (note_reply_is_a_send), and the turn's speech takes it with the turn's
+# other records (turn_speech_text).  The rules below cannot tell this reply
+# from a cue the model wrote by its text alone (rv_voice F2: "Say ba." again
+# after other speech is said); the code that took the send can.  Live 19 Dec
+# 2026 12:30 IST on the Note10+ (owner): a held step sent its question, then
+# a second message; the turn replied with the question, and the phone heard
+# it twice (#403).  Kept like the sends, for a bounded number of turns.
+_turn_reply_sends: 'dict[str, str]' = {}
+
+
+def note_reply_is_a_send(request_id, text) -> None:
+    """Note that the reply of the turn ``request_id`` is ``text``, a message
+    already delivered to the person during that turn, taken again as the
+    reply (a held step's question, reuse_recipe).  turn_speech_text leaves
+    such a reply out when a send spoken during the turn already said its
+    words.  A turn or text that is empty is not noted."""
+    turn = str(request_id or '')
+    if not turn or not str(text or '').strip():
+        return
+    with _turn_sends_lock:
+        _turn_reply_sends[turn] = str(text)
+        while len(_turn_reply_sends) > _TURN_SENDS_KEPT:
+            _turn_reply_sends.pop(next(iter(_turn_reply_sends)))
+
+
 def turn_speech_text(request_id, reply) -> str:
     """What is spoken for the turn ``request_id`` whose reply is ``reply``:
     every message the person was sent during it, in the order they were
@@ -465,9 +502,16 @@ def turn_speech_text(request_id, reply) -> str:
     reply equal to an OLDER spoken send is said: "Say 'ba'!", "Good try!",
     then the reply "Say ba." is the cue again, after other speech (rv_voice
     F2).  A reply that only holds a spoken send's words with more is said
-    ("Ba!" after "Say 'ba'.", hartos-17 build note 2)."""
+    ("Ba!" after "Say 'ba'.", hartos-17 build note 2).
+
+    A reply the code took from a send of the turn (note_reply_is_a_send) is
+    not said when a send spoken during the turn holds its words, newest or
+    not: it is that send again, not a cue (#403, live 19 Dec 2026: a held
+    question, then another message, then the question as the reply)."""
     sent = turn_sends(request_id)
     spoken = turn_spoken(request_id)
+    with _turn_sends_lock:
+        repeats = _turn_reply_sends.pop(str(request_id or ''), None)
     if not (sent or spoken) or not reply:
         return reply
     reply = reply if isinstance(reply, str) else str(reply)
@@ -496,6 +540,10 @@ def turn_speech_text(request_id, reply) -> str:
     if (newest_spoken is not None and _words(reply)
             and _words(newest_spoken) == _words(reply)):
         reply = ''          # already heard, word for word, when it was sent
+    elif (repeats is not None and _words(reply)
+            and _words(reply) == _words(repeats)
+            and any(_words(reply) in _words(text) for text in spoken)):
+        reply = ''          # a send again, already heard when it was sent
     if not reply:
         sent = [text for text in sent if _words(text)]
         if not sent:
@@ -518,6 +566,7 @@ def publish_agent_message(
     inp: Any = '',
     media: Any = None,
     skip_crossbar: bool = False,
+    voiced: bool = False,
 ) -> bool:
     """Deliver an agent's message to the user on the local chat topic.
 
@@ -561,6 +610,10 @@ def publish_agent_message(
     person hears it once, in the turn's voice, however long it is (#386).
     What of it is not said is told to that client in the clip's place
     ({'voice_failed': True}, _speak_send), so the client waits on no clock.
+    A mid-turn send earns it here (_send_voice).  ``voiced`` True is the
+    caller saying the same of a message it speaks itself, voiced: a kept
+    turn's reply, spoken by the replay's _chat_reply under this request_id
+    (hart_intelligence_entry._read_kept_messages).
 
     Returns True only when the publisher was resolved and returned without
     raising; False for empty text or user, an unresolvable publisher, or a
@@ -601,8 +654,9 @@ def publish_agent_message(
     persona = persona_of(user_id, prompt_id)
     if persona:
         payload['persona'] = persona
-    voice = _send_voice(request_id, text_str)
-    if voice:
+    # A caller that speaks the message itself (voiced) is not spoken here too.
+    voice = None if voiced else _send_voice(request_id, text_str)
+    if voiced or voice:
         payload['voiced'] = True
     items = [dict(m) for m in media if isinstance(m, Mapping)] \
         if isinstance(media, (list, tuple)) else []

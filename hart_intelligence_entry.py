@@ -1,15 +1,9 @@
 # Fix Windows encoding for non-ASCII characters (Telugu, emojis, etc.)
 import sys
-# Windows: use the SelectorEventLoop policy process-wide.  autobahn's asyncio
-# WAMP transport breaks on the default Windows ProactorEventLoop — the
-# EventBus WAMP bridge (core/platform/events.py connect_wamp) opens the TCP
-# socket to the relay but the session never joins (on_join never fires), so
-# the internet relay stays dark on Windows while a macOS/Linux peer connects
-# fine.  autobahn resolves its loop through the global policy, so this must be
-# set before any loop is created; hypercorn serves cleanly on a selector loop.
-if sys.platform == 'win32':
-    import asyncio as _asyncio_boot
-    _asyncio_boot.set_event_loop_policy(_asyncio_boot.WindowsSelectorEventLoopPolicy())
+# Every loop in this process is a selector loop on Windows; it must be chosen
+# before any loop exists (the reason is in the function's docstring).
+from core.event_loop import use_selector_loop_policy
+use_selector_loop_policy()
 from core.subprocess_safe import run_bounded
 from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
@@ -10118,21 +10112,30 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
         # the avatar the reply is spoken as (core/teacher_avatar.py: its
         # voice belongs to the avatar id, never to the agent).
         _body = {}
+        _environ = {}
         try:
             # Local import: _chat_reply's source is exec'd in an isolated
             # namespace by test_consent_fanout_p2, where module globals
             # (including the flask request proxy) do not exist.
             from flask import request as _req
             _body = _req.get_json(silent=True) or {}
+            _environ = _req.environ
         except RuntimeError as no_request:
             # Outside a request: keep speaking, as before.
             app.logger.debug(f"_chat_reply: outside a request, no voice fields read: {no_request}")
         _voice = {}
+        # A kept turn's replay (_replay_chat) carries a record this fills:
+        # 'voiced' when the reply's voice follows under its request id here,
+        # so _read_kept_messages publishes the reply marked 'voiced' and the
+        # page waits for that voice instead of saying the reply itself.
+        _kept = None
         try:
-            from core.peer_link.crossbar_publish import turn_voice
+            from core.peer_link.crossbar_publish import KEPT_REPLAY_ENVIRON, turn_voice
             _voice = turn_voice(_body, request_id)
+            _kept = _environ.get(KEPT_REPLAY_ENVIRON)
         except Exception as _tv_err:
             app.logger.debug(f"_chat_reply: voicing decision unread: {_tv_err}")
+        _voiced = isinstance(_kept, dict)
         _tts_wanted = _voice is not None
         if not _tts_wanted:
             app.logger.info(
@@ -10157,11 +10160,20 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                 _lang = get_preferred_lang() or 'en'
             except Exception:
                 _lang = 'en'
-        if _tts_wanted:
+        if _tts_wanted and _voiced and not str(_spoken_text or '').strip():
+            # A kept reply with nothing left to say: it was the turn's last
+            # send, heard when it was sent.  Not spoken again, and not told
+            # unsaid either, which would make the page say it a second time.
+            _kept['voiced'] = True
+        elif _tts_wanted:
             try:
+                # A kept reply is spoken voiced: what of it is not said is
+                # told to the page in the clip's place (_not_said).
                 _tts_synthesize_and_publish(_spoken_text, user_id, request_id,
                                             language=_lang, avatar_id=_avatar_id,
-                                            media_mode=_mm)
+                                            media_mode=_mm, voiced=_voiced)
+                if _voiced:
+                    _kept['voiced'] = True
             except Exception as e:
                 # Never let a TTS failure block delivery of the text reply.
                 app.logger.debug(f"_chat_reply: TTS dispatch skipped: {e}")
@@ -10582,7 +10594,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
     still running on the one local model; the rule-based normalisation
     still runs.
     ``voiced``: the text went out marked 'voiced' (crossbar_publish
-    .publish_agent_message, an agent's mid-turn send), so the page that shows
+    .publish_agent_message, an agent's mid-turn send or a kept turn's reply
+    from _chat_reply under _replay_chat), so the page that shows
     it waits for its clips and does not say it itself.  Each part of it then
     has one outcome: its clip, or the page is told that part is not said
     (_not_said): a sentence whose synthesis raised or gave no audio, in that
@@ -11423,7 +11436,7 @@ def _kept_reply(request_id, reason):
                     'reason': reason, 'request_id': request_id}), 200
 
 
-def _replay_chat(body, headers, remote_addr=None):
+def _replay_chat(body, headers, remote_addr=None, heard=None):
     """/chat once more in this process for kept words, as (status, json):
     through the same gate, view, door and teardown, with the first kept
     request's headers and its own address (``remote_addr``; a bare request
@@ -11434,9 +11447,14 @@ def _replay_chat(body, headers, remote_addr=None):
     inside the view ends as the server ends it, a logged 500, not an
     exception out of the waiting turn.  No teardown on ``app`` reads the
     exception (the two below chat() ignore it), so the handled one is not
-    passed on."""
+    passed on.  ``heard`` is the record the replay's _chat_reply fills
+    (crossbar_publish.KEPT_REPLAY_ENVIRON): 'voiced' when the reply's voice
+    follows under its request id."""
+    from core.peer_link.crossbar_publish import KEPT_REPLAY_ENVIRON
     with app.test_request_context('/chat', method='POST', json=body, headers=headers,
-                                  environ_base={'REMOTE_ADDR': remote_addr or ''}):
+                                  environ_base={'REMOTE_ADDR': remote_addr or '',
+                                                KEPT_REPLAY_ENVIRON: {} if heard is None
+                                                else heard}):
         try:
             answer = app.make_response(app.full_dispatch_request())
         except Exception as e:
@@ -11590,7 +11608,8 @@ def _read_kept_messages(user_id, prompt_id, kept):
         body['open_mic'] = True
     headers = {k: (newest['request_id'] if k.lower() == 'x-hartos-request-id' else v)
                for k, v in first['headers'].items()}
-    status, reply = _replay_chat(body, headers, first.get('peer'))
+    heard = {}
+    status, reply = _replay_chat(body, headers, first.get('peer'), heard=heard)
     from core.agent_tools import kept_messages_not_read_reply
     not_read = kept_messages_not_read_reply(status, reply.get('message'))
     if not_read is not None:
@@ -11621,8 +11640,13 @@ def _read_kept_messages(user_id, prompt_id, kept):
         logger.warning(f'kept messages of {user_id}_{prompt_id}: their turn '
                        f'answered nothing to send (status {status})')
         return
+    # Marked 'voiced' when the replay's _chat_reply voiced it under this id
+    # or it was already heard as the turn's last send: the page then waits
+    # for that voice and does not say the reply itself a second time (live
+    # 18 Dec 2026 19:48:44 IST: page voice, then the reply's own clip).
     if not publish_agent_message(text=text, user_id=str(user_id),
-                                 request_id=newest['request_id'], prompt_id=prompt_id):
+                                 request_id=newest['request_id'], prompt_id=prompt_id,
+                                 voiced=bool(heard.get('voiced'))):
         logger.warning(f'kept messages of {user_id}_{prompt_id}: their answer '
                        f'could not be published')
 

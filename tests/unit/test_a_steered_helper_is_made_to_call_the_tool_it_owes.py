@@ -981,3 +981,88 @@ def test_t11_an_answered_ask_step_is_not_forced(h):
     assert r.error is None, repr(r.error)
     assert steer_texts(r.messages) == [], 'an answered ask step was re-steered'
     assert all('tool_choice' not in b.body for b in r.sent), 'a call was forced with nothing owed'
+
+
+# --- T12/T13: the forced call offers the server only the tool it names (#444b) -------------
+
+def _offered(body):
+    """The tool names a request body offers, in order."""
+    return [((t or {}).get('function') or {}).get('name') for t in body.get('tools') or []]
+
+
+def _like_llama_server(body, n):
+    """The Helper's answers as our llama-server (build 12858) gives them,
+    measured 19 Dec 2026 on :8081 (D:/HART/lanes/reviews/hartos-c9/forced444/
+    probe_8081.json): a named tool_choice makes the model call A tool, not
+    the named one.  Offered beside another tool it called the other (3/3);
+    offered alone it called it (3/3).  Unforced, the Helper writes its
+    verdict (the live D-a shape)."""
+    name = forced(body)
+    if name is None:
+        return {'content': HELPER_VERDICT}
+    others = [o for o in _offered(body) if o and o != name]
+    if others:
+        return {'content': None, 'calls': [(others[0], {})]}
+    return {'content': None, 'calls': [_send_call()]}
+
+
+def test_t12_the_forced_helper_body_offers_only_the_owed_send(h):
+    """T12 (#444b).  The steered Helper call reaches the server offering the
+    send alone, with the same tool_choice.  The narrowing is the request's,
+    not the Helper's: afterwards the Helper still holds more than the send,
+    and its next call offers what it holds.
+
+    What it holds then is the step's own set, not the dispatch-time list:
+    the re-steer goes through _advance_or_steer, whose attach
+    (reuse_recipe._attach_named_tools_for_action) has since 17 Dec 2026
+    left a step that names its tools only those plus the send, the ask, the
+    read-back and request_tools, which the deferral never drops
+    (core/agent_tool_menu.py); since 6c65895f9 also the camera while the
+    person's frames reach the store, and this harness stores none.
+
+    RED on the parent: the forced body offers every Helper tool (autogen
+    0.2.37 merges llm_config['tools'] over a per-call tools=, so the reply
+    function cannot narrow it)."""
+    s = h.build()
+    h.dispatch(s)
+    first = _offered(h.wire.of('Helper')[0].body)
+    assert SEND in first and len(first) > 1, f'precondition: the Helper offers {first!r}'
+    r = h.steer(s)
+    assert r.error is None, repr(r.error)
+    steered = h.wire.of('Helper', r.sent)
+    assert steered and steered[0].body.get('tool_choice') == FORCED_SEND, (
+        'precondition: the steered Helper call is forced')
+    assert _offered(steered[0].body) == [SEND], (
+        f'the forced Helper call offers {len(_offered(steered[0].body))} tools, '
+        'not the send alone')
+    held = _offered(s.helper.llm_config)
+    assert SEND in held and len(held) > 1, (
+        f'the forced call narrowed the Helper itself: it now holds {held!r}')
+    later = h.wire.of('Helper', h.ask_helper(s))
+    assert later, 'the round after the re-steer never reached the Helper'
+    assert set(_offered(later[0].body)) == set(held), (
+        'the Helper call after the forced one does not offer the tools the Helper '
+        f'holds: offered {sorted(_offered(later[0].body))}, holds {sorted(held)}')
+
+
+def test_t13_a_server_that_calls_any_offered_tool_still_sends_once(h):
+    """T13 (#444b).  The model server calls another offered tool when the
+    named one is not alone, as ours does.  The forced call offers the send
+    alone, so the send runs once, the step advances on the next verdict,
+    and one message reaches the person.
+
+    RED on the parent: the forced call offers every tool, the server calls
+    another, [FORCED-TOOL] drops that call, and the send never runs."""
+    h.wire.answers['Helper'] = _like_llama_server
+    s = h.build()
+    h.dispatch(s)
+    assert h.fabricated(s) == [SEND], 'precondition: the gate owes the send'
+    r = h.steer(s)
+    assert r.error is None, repr(r.error)
+    ran = results_of([r.messages], SEND)
+    assert len(ran) == 1, f'the send ran {len(ran)} time(s) in the steered round, not once'
+    r2 = h.steer(s)
+    assert r2.error is None, repr(r2.error)
+    assert h.rr.user_tasks[s.up].current_action == 2, 'step 1 did not advance'
+    assert [p.get('message') for p in h.person] == [SEND_TEXT], (
+        f'{len(h.person)} message(s) reached the person, not the one summary')

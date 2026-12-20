@@ -438,7 +438,7 @@ def test_the_kept_turns_answer_is_published_not_returned(hie):
              'request_id': 'msg_2', 'words': 'mom and dad too',
              'headers': {'Authorization': 'Bearer t2'}, 'peer': '192.168.0.41'}]
     with patch.object(hie, '_replay_chat',
-                      side_effect=lambda b, h, a=None: sent.append((b, h, a)) or (
+                      side_effect=lambda b, h, a=None, heard=None: sent.append((b, h, a)) or (
                           200, {'response': 'I see the five photos you sent.'})), \
             patch('core.peer_link.crossbar_publish.publish_agent_message',
                   side_effect=lambda **k: published.append(k) or True):
@@ -450,8 +450,11 @@ def test_the_kept_turns_answer_is_published_not_returned(hie):
     assert body['media_mode'] == 'audio'
     assert headers == {'Authorization': 'Bearer t1'}, 'the credential was not carried'
     assert remote_addr == '192.168.0.40', 'the replay did not come from where the request did'
+    # This replay's stand-in spoke nothing, so nothing marks the answer as
+    # voiced (test_a_kept_turns_reply_is_heard_once runs the real _chat_reply).
     assert published == [{'text': 'I see the five photos you sent.', 'user_id': '10202',
-                          'request_id': 'msg_2', 'prompt_id': '95568353503'}]
+                          'request_id': 'msg_2', 'prompt_id': '95568353503',
+                          'voiced': False}]
 
 
 # -- review rv_303's MUSTs -------------------------------------------------------
@@ -482,7 +485,8 @@ def test_the_replay_meets_the_gate_as_the_request_did(hie, seam):
             hie._replay_chat(body, {}, '192.168.0.40')
     assert seen[0] == ('127.0.0.1', 'localhost:5000', 'Bearer t1'), seen
     assert status == 500
-    assert environs == [{'REMOTE_ADDR': '192.168.0.40'}], environs
+    from core.peer_link.crossbar_publish import KEPT_REPLAY_ENVIRON
+    assert environs == [{'REMOTE_ADDR': '192.168.0.40', KEPT_REPLAY_ENVIRON: {}}], environs
     with hie.app.test_request_context('/chat', method='POST', json={},
                                       headers={'Host': 'hartos.sock'},
                                       environ_base={'REMOTE_ADDR': '192.168.0.40'}):
@@ -883,7 +887,7 @@ def test_a_kept_final_under_an_open_question_is_read_with_the_typed_ones(hie):
     with patch('core.llm_json.ask_model_json',
                side_effect=AssertionError('a model judged the final')), \
             patch.object(hie, '_replay_chat',
-                         side_effect=lambda body, *_a: replayed.append(body)
+                         side_effect=lambda body, *_a, **_k: replayed.append(body)
                          or (200, {'response': 'Great, ball!'})), \
             patch('core.peer_link.crossbar_publish.publish_agent_message', return_value=True):
         hie._read_kept_messages('u1', 'p1', kept)
