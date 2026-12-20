@@ -391,7 +391,6 @@ def _agent_asks(monkeypatch, req):
     """An agent's Request_Resource, the node's own model saying yes."""
     from hartos import ai_key_vault
     monkeypatch.setattr(ai_key_vault, '_ask_verdict', lambda r: 'yes')
-    monkeypatch.setattr(ai_key_vault, '_ask_doubted', lambda r: False)
     return ai_key_vault.request_credential_for_agent(json.dumps(req))
 
 
