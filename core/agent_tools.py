@@ -2381,9 +2381,12 @@ def build_core_tool_closures(ctx):
     # google_search that takes any question -- and goals whose own tool was
     # missing asked it about gradient sync and build status: 732 calls
     # 2026-09-22..29 on the MSI desktop, none with a frame (helper.py
-    # get_user_camera_inp now raises for that).
+    # get_user_camera_inp now raises for that).  Registered under the one
+    # name the per-step attach keeps (agent_tool_menu.CAMERA_TOOL), read
+    # here so the two can never spell it differently.
+    from core.agent_tool_menu import CAMERA_TOOL
     tools.append((
-        "get_user_camera_inp",
+        CAMERA_TOOL,
         "Look through the user's live camera and answer a question about what "
         "it shows right now. Only for what is in front of the camera: it cannot "
         "answer anything else, and it fails when the user is not sharing a "
