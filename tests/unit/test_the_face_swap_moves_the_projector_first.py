@@ -76,13 +76,24 @@ class _Card:
 
 
 class _Scheduler:
-    """The 4B's request scheduler (core.llama_scheduler): what is in flight to it now."""
+    """The 4B's request scheduler (core.llama_scheduler): what is in flight to it now, and the
+    move's hold of it (#322: close_if_idle, reopen)."""
 
     def __init__(self):
         self.in_flight = 0
+        self.closed = False
 
     def stats(self):
         return {'n_slots': 1, 'in_flight': self.in_flight, 'waiting': 0}
+
+    def close_if_idle(self):
+        if self.in_flight or self.closed:
+            return False
+        self.closed = True
+        return True
+
+    def reopen(self):
+        self.closed = False
 
 
 @pytest.fixture
@@ -111,7 +122,8 @@ def world(tmp_path, monkeypatch):
     # what the mode keeps on the GPU and books 'llm' once it serves.
     w = types.SimpleNamespace(card=card, vm=vm, starts=[], configs=[], notices=[],
                               during_start=lambda: None, started=threading.Event(),
-                              stop_acts=True, serving=True, free_ram_gb=FREE_RAM_GB)
+                              stop_acts=True, serving=True, free_ram_gb=FREE_RAM_GB,
+                              own_calls=[], own_call_timeout=2.0)
     # The system RAM free, through the manager's one reader of it (_free_ram_gb).
     monkeypatch.setattr(vmod, '_free_ram_gb', lambda: w.free_ram_gb)
 
@@ -125,11 +137,11 @@ def world(tmp_path, monkeypatch):
             self.config['use_gpu'] = mode != 'cpu_only'
 
         def say_where_the_chat_model_goes(self):
-            vm.llm_start_began(True, mode=self.config.get('run_mode'))
-            return True
+            vm.llm_start_began(self.config.get('run_mode'))
+            return self.config.get('run_mode')
 
-        def _chat_model_start_ended(self, started):
-            vm.llm_start_ended(bool(started), on_gpu=bool(started))
+        def _chat_model_start_ended(self, started, mode=None):
+            vm.llm_start_ended(bool(started), mode=mode)
 
         def stop_server(self):
             if not w.stop_acts:          # the port's server could not be stopped
@@ -159,6 +171,16 @@ def world(tmp_path, monkeypatch):
                 vm._allocations['llm'] = _gb(held)
             w.starts.append(mode)
             w.started.set()
+            # The start's own call to the server it started: Nunba's "Quick benchmark" POST
+            # (llama_config.start_server), which in the desktop process goes through the outbound
+            # hook's slot (core.llm_outbound_logger, timeout 120 s) on the move's own thread.
+            # Only the real queue has slots; the stand-in above has none (rv_806b F1).
+            sched = importlib.import_module('core.llama_scheduler').get_scheduler()
+            if hasattr(sched, 'slot'):
+                t0 = time.monotonic()
+                with sched.slot('the-start-s-benchmark', 'user',
+                                timeout=w.own_call_timeout) as tok:
+                    w.own_calls.append((tok is not None, round(time.monotonic() - t0, 2)))
             return True
 
     llama_pkg = types.ModuleType('llama')
@@ -249,6 +271,104 @@ def test_the_step_down_waits_for_the_4b_s_gap_between_requests(world):
     world.sched.in_flight = 0
     t.join(timeout=10)
     assert result.get('swapped') is True and world.starts == ['cpu_projector']
+
+
+def _the_real_queue(world, monkeypatch):
+    """The 4B's one admission queue itself (core.llama_scheduler.LlamaScheduler), one slot."""
+    ls = importlib.import_module('core.llama_scheduler')
+    sched = ls.LlamaScheduler(n_slots=1)
+    monkeypatch.setattr(ls, 'get_scheduler', lambda: sched)
+    world.sched = sched
+    return sched
+
+
+def test_no_call_reaches_the_4b_while_it_moves(world, monkeypatch):
+    """#322, live 19 Dec 02:04 IST (tablet, Syllable Coach, request e2f9075b): the step down looked
+    at the 4B's gap, the restart began at 02:04:54.449, and the turn's next call (its status check)
+    was admitted at .516; the stop at .788 cut it (ReadError 10054), and the person got a second
+    bubble after the real reply, "I hit an internal snag finishing that."  The look was not a hold.
+    Now the move holds the queue from its look until the new server serves: a call that arrives
+    meanwhile waits for its slot as on a full server, then goes to the moved server."""
+    sched = _the_real_queue(world, monkeypatch)
+    seen = {}
+
+    def the_turns_next_call():
+        token = sched.acquire('e2f9075b', 'user', timeout=10)
+        seen.update(token=token, serving=world.serving, starts=list(world.starts))
+        sched.release(token)
+
+    callers = []
+
+    def a_call_arrives_while_the_server_is_down():
+        caller = threading.Thread(target=the_turns_next_call)
+        caller.start()
+        callers.append(caller)
+        threading.Event().wait(0.3)          # the start takes its time (22 s live)
+        seen['admitted_during_the_move'] = 'token' in seen
+
+    world.during_start = a_call_arrives_while_the_server_is_down
+    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is True
+    callers[0].join(timeout=10)
+    assert seen['admitted_during_the_move'] is False, 'a call reached the 4B while it moved'
+    assert seen['token'] is not None, 'the waiting call never got its slot after the move'
+    assert seen['serving'] is True and seen['starts'] == ['cpu_projector'], (
+        f'the waiting call went before the moved server served: {seen}')
+
+
+def test_a_move_that_does_not_happen_opens_the_queue_again(world, monkeypatch):
+    """The stop could not act, so the restart is refused: the queue the move held opens again."""
+    sched = _the_real_queue(world, monkeypatch)
+    world.stop_acts = False
+    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is False
+    token = sched.acquire('after', 'user', timeout=0.2)
+    assert token is not None, 'the queue stayed closed after a move that did not happen'
+    sched.release(token)
+
+
+def test_the_move_up_holds_the_queue_too(world, monkeypatch):
+    """The give-back (_restore_chat_model) is the same restart: it holds the queue the same way."""
+    _step_down(world)
+    _face_loads(world)
+    _face_unloads(world)
+    sched = _the_real_queue(world, monkeypatch)
+    seen = {}
+
+    def a_call_arrives_while_the_server_is_down():
+        # A person's call comes on its own thread, never the move's (the move's thread is in the
+        # restart): only the move's own calls go through its hold (rv_806b F1).
+        caller = threading.Thread(target=lambda: seen.__setitem__(
+            'token', sched.acquire('later-turn', 'user', timeout=0.2)))
+        caller.start()
+        caller.join(5)
+
+    world.during_start = a_call_arrives_while_the_server_is_down
+    world.mlm._process_swap_queue()
+    assert world.starts == ['cpu_projector', 'gpu']
+    assert seen['token'] is None, 'a call reached the 4B while it moved back up'
+    token = sched.acquire('after', 'user', timeout=0.2)
+    assert token is not None, 'the queue stayed closed after the move up'
+    sched.release(token)
+
+
+def test_the_start_s_own_call_goes_through_the_hold_of_its_own_move(world, monkeypatch):
+    """rv_806b F1 (HARTOS 806bbf374 REJECTED): the move closes the queue, then the start of the
+    moved server makes its own call to it (Nunba's "Quick benchmark", on the move's own thread,
+    through the outbound hook's slot).  It waited in the queue its own move had closed, 120 s, then
+    went unscheduled: every move took 120 s, and a person's call made meanwhile waited as long.
+    The start's own call goes through at once, on the step down and on the give-back; a person's
+    call still waits for the moved server (test_no_call_reaches_the_4b_while_it_moves)."""
+    sched = _the_real_queue(world, monkeypatch)
+    assert world.orch._attempt_swap(world.face, world.orch._get_compute_state()) is True
+    _face_loads(world)
+    _face_unloads(world)
+    world.mlm._process_swap_queue()
+    assert world.starts == ['cpu_projector', 'gpu']
+    assert [granted for granted, _ in world.own_calls] == [True, True], (
+        f"the start's own call waited in the queue its own move closed: {world.own_calls}")
+    assert all(took < 1.0 for _, took in world.own_calls), world.own_calls
+    token = sched.acquire('after', 'user', timeout=0.2)
+    assert token is not None, 'the queue stayed closed after the moves'
+    sched.release(token)
 
 
 def test_a_stop_that_could_not_act_is_no_move_and_is_not_announced(world):
