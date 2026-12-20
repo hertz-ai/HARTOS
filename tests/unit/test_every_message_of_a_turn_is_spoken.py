@@ -729,6 +729,112 @@ class TheReviewOfThePerSendVoice(_VoicedTurn):
         self.assertIsNone(self.tld.get_turn_voice())
 
 
+class AHeldQuestionIsHeardOnce(_VoicedTurn):
+    """Live 2026-12-19 12:30 IST on the Note10+ (speech agent 361, local 4B,
+    the child's device): the held step's question went out by send and was
+    spoken, a second send was spoken after it, and the turn's reply, that
+    question again (a held step answers with its own question,
+    reuse_recipe._reuse_synthesis_turn), was synthesized a second time into
+    the same two clips, which the phone played.  turn_speech_text left out
+    only a reply equal to the NEWEST spoken send; a reply equal to an older
+    one is said, because a reply the agent writes that way is a cue again
+    (F2 above).  The writer that makes a turn's reply one of its sends again
+    says so (note_reply_is_a_send), and that reply is not said when a send
+    spoken in the turn already said its words."""
+
+    QUESTION = 'Who is this, Amma or Appa?'
+    LATER = 'Take your time!'
+
+    def setUp(self):
+        super().setUp()
+        self._noted = patch.dict(getattr(cp, '_turn_reply_sends', {}), {},
+                                 clear=True)
+        self._noted.start()
+
+    def tearDown(self):
+        self._noted.stop()
+        super().tearDown()
+
+    def note(self, text, turn=TURN):
+        """What a held step's reply writer tells the turn's speech; nothing
+        where the publisher keeps no such record."""
+        getattr(cp, 'note_reply_is_a_send', lambda request_id, text: None)(
+            turn, text)
+
+    def said(self, reply, turn=TURN):
+        return [t for t in self.spoken(reply, turn=turn) if t.strip()]
+
+    def test_the_question_sent_before_a_later_send_is_not_said_again(self):
+        """THE DEFECT, the live turn's shape."""
+        self.chat()
+        self.send(self.QUESTION, n=1)
+        self.send(self.LATER, n=2)
+        self.assertEqual([c[0] for c in self.clips],
+                         [self.QUESTION, self.LATER])
+        self.note(self.QUESTION)
+        self.assertEqual(self.said(self.QUESTION), [], (
+            'the question was heard when it was sent, and the turn said it '
+            'again at its end'))
+
+    def test_a_noted_reply_a_spoken_send_holds_is_not_said_again(self):
+        """#242 item 1 / #306(a): the reply is the question, the send said
+        more around it; the person heard every word of it."""
+        self.chat()
+        self.send('Look at this picture. ' + self.QUESTION, n=1)
+        self.note(self.QUESTION)
+        self.assertEqual(self.said(self.QUESTION), [])
+
+    def test_a_noted_question_that_was_not_spoken_is_said(self):
+        """Sent from a thread with no voice: shown, never heard, so the
+        turn's end says it."""
+        self.chat()
+        import threading
+        t = threading.Thread(target=self.send, args=(self.QUESTION,),
+                             kwargs={'n': 1})
+        t.start()
+        t.join()
+        self.send(self.LATER, n=2)
+        self.assertEqual([c[0] for c in self.clips], [self.LATER])
+        self.note(self.QUESTION)
+        self.assertEqual(self.said(self.QUESTION), [self.QUESTION])
+
+    def test_a_cue_the_agent_wrote_is_said_whatever_was_noted(self):
+        """F2 holds: the note is for that reply's words only."""
+        self.chat()
+        self.send("Say 'ba'!", n=1)
+        self.send('Good try!', n=2)
+        self.note(self.QUESTION)
+        self.assertEqual(self.said('Say ba.'), ['Say ba.'])
+
+    def test_a_note_goes_with_its_turn(self):
+        """Read once with the turn's sends, even by a turn that sent
+        nothing, so a later turn under the same id is heard as before: the
+        agent's own reply equal to an older spoken send is said (F2)."""
+        self.note(self.QUESTION)
+        self.assertEqual(self.said(self.QUESTION), [self.QUESTION])
+        self.chat()
+        self.send(self.QUESTION, n=1)
+        self.send(self.LATER, n=2)
+        self.assertEqual(self.said(self.QUESTION), [self.QUESTION])
+
+    def test_another_turns_note_is_not_read_here(self):
+        self.note(self.QUESTION, turn='another-turn')
+        self.chat()
+        self.send(self.QUESTION, n=1)
+        self.send(self.LATER, n=2)
+        self.assertEqual(self.said(self.QUESTION), [self.QUESTION])
+
+    def test_only_so_many_notes_are_kept(self):
+        """A turn whose reply is never spoken never reads its note."""
+        kept = getattr(cp, '_turn_reply_sends', None)
+        self.assertIsNotNone(kept, 'no record of replies that are sends')
+        for i in range(cp._TURN_SENDS_KEPT + 5):
+            self.note('one', turn=f'turn-{i}')
+        self.assertEqual(len(kept), cp._TURN_SENDS_KEPT)
+        self.assertNotIn('turn-0', kept)
+        self.assertIn(f'turn-{cp._TURN_SENDS_KEPT + 4}', kept)
+
+
 class TheTurnsVoiceIsOneDecision(unittest.TestCase):
     """crossbar_publish.turn_voice: the rules _chat_reply applied inline,
     now the one decision for the reply and the sends."""
