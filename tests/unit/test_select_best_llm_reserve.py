@@ -77,9 +77,9 @@ def _run(model_type, allocations, placement='pending'):
     orch, catalog = _orch()
     vm = _manager()
     if placement == 'pending':
-        vm.llm_start_began(on_gpu=True)
+        vm.llm_start_began(mode='gpu')
     elif placement == 'cpu':
-        vm.llm_start_began(on_gpu=False)
+        vm.llm_start_began(mode='cpu_only')
     for key, gb in allocations.items():
         vm._allocations[key] = gb
     with patch('integrations.service_tools.vram_manager.vram_manager', vm):
@@ -128,7 +128,7 @@ def test_no_reserve_for_a_chat_model_on_the_cpu():
 
 def test_a_start_that_was_given_up_stops_holding_room():
     vm = _manager()
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     assert vm.llm_reserve_gb() == RESERVE[0]
     vm.llm_start_ended(False)
     assert vm.llm_reserve_gb() == 0.0
@@ -145,8 +145,8 @@ def test_a_start_that_worked_ends_the_hold_whatever_the_row_says():
     notify_loaded -> allocate('llm'), which has no budget row).  4.3 GB was
     then held all session with the model running."""
     vm = _manager()
-    vm.llm_start_began(on_gpu=True)
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_began(mode='gpu')
+    vm.llm_start_ended(True, mode='gpu')
     assert vm.llm_placement() == _vm().LLM_PLACEMENT_ON_GPU
     for row in ({}, {'llm': 0.0}, {'llm': None}, {'llm': 2.84}):
         vm._allocations.clear()
@@ -157,9 +157,9 @@ def test_a_start_that_worked_ends_the_hold_whatever_the_row_says():
 def test_the_row_dropped_and_rebooked_as_nothing_holds_no_room():
     """The switch itself, on a running node."""
     vm = _manager()
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     vm._allocations['llm'] = 2.84
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_ended(True, mode='gpu')
     vm.release('llm')
     assert vm.allocate('llm') is True          # books 0.0: no budget row
     assert vm.get_allocations()['llm'] == 0.0
@@ -170,20 +170,20 @@ def test_overlapping_starts_hold_room_until_the_last_has_ended():
     """Boot says it once before any thread exists, then the start says it
     again.  Room is held from the first to the last."""
     vm = _manager()
-    vm.llm_start_began(on_gpu=True)            # boot
-    vm.llm_start_began(on_gpu=True)            # the start
-    vm.llm_start_ended(True, on_gpu=True)      # the start ends
+    vm.llm_start_began(mode='gpu')            # boot
+    vm.llm_start_began(mode='gpu')            # the start
+    vm.llm_start_ended(True, mode='gpu')      # the start ends
     assert vm.llm_reserve_gb() == RESERVE[0]   # boot has not closed yet
-    vm.llm_start_ended(True, on_gpu=True)      # boot closes
+    vm.llm_start_ended(True, mode='gpu')      # boot closes
     assert vm.llm_reserve_gb() == 0.0
     assert vm.llm_placement() == _vm().LLM_PLACEMENT_ON_GPU
 
 
 def test_one_start_working_is_kept_when_another_beside_it_fails():
     vm = _manager()
-    vm.llm_start_began(on_gpu=True)
-    vm.llm_start_began(on_gpu=True)
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_began(mode='gpu')
+    vm.llm_start_began(mode='gpu')
+    vm.llm_start_ended(True, mode='gpu')
     vm.llm_start_ended(False)
     assert vm.llm_placement() == _vm().LLM_PLACEMENT_ON_GPU
 
@@ -191,8 +191,8 @@ def test_one_start_working_is_kept_when_another_beside_it_fails():
 def test_an_end_with_no_start_is_harmless():
     vm = _manager()
     vm.llm_start_ended(False)
-    vm.llm_start_ended(True, on_gpu=True)
-    assert vm._llm_starts == 0
+    vm.llm_start_ended(True, mode='gpu')
+    assert not vm.start_under_way('llm_main')
     assert vm.llm_reserve_gb() == 0.0
 
 
@@ -200,11 +200,11 @@ def test_a_new_start_after_a_running_model_holds_room_again():
     """The model died and is being started again: its room is spoken for
     again until that start ends."""
     vm = _manager()
-    vm.llm_start_began(on_gpu=True)
-    vm.llm_start_ended(True, on_gpu=True)
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
+    vm.llm_start_ended(True, mode='gpu')
+    vm.llm_start_began(mode='gpu')
     assert vm.llm_reserve_gb() == RESERVE[0]
-    vm.llm_start_ended(True, on_gpu=True)
+    vm.llm_start_ended(True, mode='gpu')
     assert vm.llm_reserve_gb() == 0.0
 
 
@@ -216,7 +216,7 @@ def test_the_offload_suggestion_reads_the_same_free_figure_as_can_fit():
     vm = _manager(free_gb=7.83)
     with patch.dict(vmod.VRAM_BUDGETS, {'a_voice': (3.8, 3.8)}):
         assert vm.suggest_offload_mode('a_voice') == 'gpu'
-        vm.llm_start_began(on_gpu=True)
+        vm.llm_start_began(mode='gpu')
         assert vm.can_fit('a_voice') is False
         assert vm.suggest_offload_mode('a_voice') != 'gpu'
         assert vm.free_vram_for('a_voice') == 7.83 - RESERVE[0]
@@ -226,7 +226,7 @@ def test_the_offload_suggestion_reads_the_same_free_figure_as_can_fit():
 def test_a_refusal_names_the_held_room(caplog):
     vmod = _vm()
     vm = _manager(free_gb=7.83)
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     with patch.dict(vmod.VRAM_BUDGETS, {'a_voice': (3.8, 3.8)}), \
             caplog.at_level('WARNING', logger=vmod.logger.name):
         assert vm.allocate('a_voice') is False
@@ -255,7 +255,7 @@ def test_a_voice_asking_first_is_told_the_room_is_spoken_for():
     vm = _manager(free_gb=7.83)
     with patch.dict(vmod.VRAM_BUDGETS, {'a_voice': (3.8, 3.8)}):
         assert vm.can_fit('a_voice') is True          # nobody said anything
-        vm.llm_start_began(on_gpu=True)
+        vm.llm_start_began(mode='gpu')
         assert vm.can_fit('a_voice') is False
         assert vm.allocate('a_voice') is False
         vm._allocations['llm'] = 2.84                 # server up, row booked
@@ -265,14 +265,14 @@ def test_a_voice_asking_first_is_told_the_room_is_spoken_for():
 def test_a_small_voice_still_fits_beside_the_held_room():
     vmod = importlib.import_module(_VM)
     vm = _manager(free_gb=7.83)
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     with patch.dict(vmod.VRAM_BUDGETS, {'a_voice': (2.0, 1.5)}):
         assert vm.can_fit('a_voice') is True
 
 
 def test_the_chat_models_own_keys_see_no_reserve_in_can_fit():
     vm = _manager(free_gb=4.5)
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     assert vm.can_fit('llm_main') is True
     assert vm.can_fit('llm') is True
 
@@ -281,6 +281,6 @@ def test_a_tool_already_booked_is_not_asked_again():
     vmod = importlib.import_module(_VM)
     vm = _manager(free_gb=1.0)
     vm._allocations['a_voice'] = 3.8
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     with patch.dict(vmod.VRAM_BUDGETS, {'a_voice': (3.8, 3.8)}):
         assert vm.can_fit('a_voice') is True
