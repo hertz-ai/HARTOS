@@ -27,6 +27,14 @@ ASK_PERSON_TOOL = 'ask_person'
 #: attach, so none of them can name a tool that is not there.
 STAY_SILENT_TOOL = 'stay_silent'
 
+#: The name of the tool that looks through the person's live camera
+#: (core.agent_tools.build_core_tool_closures).  Read by the leg's own set
+#: below and by the per-action door, which puts it back on a step that names
+#: its tools while that person's camera is live
+#: (reuse_recipe._attach_named_tools_for_action), so neither can name a tool
+#: that is not there.
+CAMERA_TOOL = 'get_user_camera_inp'
+
 #: The name of the tool that reads back what is saved at a key
 #: (core.agent_tools.build_core_tool_closures).  It is also how a model reads
 #: the text the wire cut out of its request: the wire's note names it
@@ -103,7 +111,7 @@ def register_dual(helper, executor, func, name: str, description: str):
 MAIN_LEG_CORE_TOOLS = frozenset({
     'txt2img', 'img2txt', 'save_data_in_memory', 'get_saved_metadata',
     GET_DATA_BY_KEY_TOOL, 'get_user_id', 'get_prompt_id', 'Generate_video',
-    'get_user_uploaded_file', 'get_user_camera_inp', 'get_chat_history',
+    'get_user_uploaded_file', CAMERA_TOOL, 'get_chat_history',
     'search_visual_history', 'search_long_term_memory',
     'save_to_long_term_memory',
     'send_message_to_user', 'send_presynthesized_video_to_user',

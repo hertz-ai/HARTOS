@@ -117,7 +117,7 @@ def test_a_row_starting_beside_a_chat_model_start_is_held_once():
     """rv_d305d G7: a row booked after the 4B's spawn baseline is counted in
     'added' and would be held a second time by its own start."""
     vm = _manager(4.0)
-    vm.llm_start_began(on_gpu=True)
+    vm.llm_start_began(mode='gpu')
     vm.llm_spawn_began(4.0)             # the 4B spawns at 4.0 GB free
     vm._allocations[FACE] = 1.0         # the face books after the baseline
     vm.start_began(FACE)

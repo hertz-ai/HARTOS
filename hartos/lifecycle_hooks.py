@@ -943,7 +943,9 @@ def record_user_answer(user_prompt: str, action_id: int, answer: str,
     refused (no record) leaves it open for the next one.  Once it is
     recorded, the question cards the session asked in that ask's turn close
     on every surface as answered in the chat (person_ask.close_asked_in;
-    design_1125 A)."""
+    design_1125 A), and for the person's own words in the chat, typed or
+    spoken, the session's cards from other turns that nothing waits on end as
+    expired (owner 2026-12-18)."""
     ledger = _ledger_registry.get(user_prompt)
     task_id = f"action_{action_id}"
     task = ledger.tasks.get(task_id) if ledger else None
@@ -992,8 +994,21 @@ def record_user_answer(user_prompt: str, action_id: int, answer: str,
         # as answered in the chat (design_1125 A, v4 N2).  Not an
         # escalation's (B2b): answered on its card, and all of a goal's turns
         # share daemon_<goal id>, which would close its other cards.
+        # The person's own words, typed or spoken, also end the session's
+        # stale cards from other turns (close_asked_in), so it is told the
+        # turns they came in: the request and the one a kept answer came in
+        # (CREATE's gate), else the running turn (REUSE's verifier hook and
+        # turn exit).  A card's answer (record_card_answers, CARD_ANSWER_KEY)
+        # is not the person's words in the chat.
         from integrations.agent_engine.person_ask import close_asked_in
-        close_asked_in(user_prompt, closed.get('request_id'), answer)
+        turns = ()
+        if not str(request_id or '').startswith(CARD_ANSWER_KEY):
+            if request_id:
+                turns = (request_id, sent_in)
+            else:
+                from core.llm_outbound_logger import turn_request_id
+                turns = (turn_request_id(),)
+        close_asked_in(user_prompt, closed.get('request_id'), answer, answered_in=turns)
     return True
 
 
