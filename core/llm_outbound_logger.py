@@ -2263,8 +2263,9 @@ class ContextFit:
 
     It holds the wire trim (trim_to_budget: the drop, the cuts, the
     system-prompt last resort, the pointer note, the schema compaction, the
-    max_tokens pin, the user seed), the per-message cut rules the seats'
-    token limiter shares with it (must_keep_head, keep_head_cut,
+    max_tokens pin, the user seed, the named-tool narrowing), the
+    per-message cut rules the seats' token limiter shares with it
+    (must_keep_head, keep_head_cut,
     middle_cut, truncate_msg_content), and the per-message cap the
     transformer gives a tool result or a verdict (cap_texts).  autogen's
     TransformMessages cannot hold these: it is handed the conversation
@@ -2451,6 +2452,63 @@ class ContextFit:
         new_body = dict(body)
         new_body['tools'] = new_block
         return new_body, saved
+
+    @staticmethod
+    def narrow_to_named_tool(body: dict) -> tuple:
+        """Offer the server only the tool a named ``tool_choice`` names.
+
+        Returns ``(new_body, name)`` when ``tool_choice`` is
+        ``{'type': 'function', 'function': {'name': N}}``, ``tools`` holds
+        more than one entry and one of them is named N: the new body's
+        ``tools`` is that entry alone (the first, if several share the name)
+        and its ``tool_choice`` is unchanged.  Every other body comes back as
+        ``(body, None)``, the same object: no tool_choice, 'auto', 'none',
+        'required', a name no entry has, one tool already, any other shape.
+
+        The one wire step that changes WHICH tools are sent (compaction
+        changes only how they are spelled).
+
+        WHY.  Our llama-server (build 12858, Qwen 'peg-native') does not
+        filter the tools by a named choice: it binds the model to call A
+        tool, any offered one.  Measured 19 Dec 2026 on :8081 at temperature
+        0: [get_weather, send] with send named called get_weather; [send]
+        alone called send.  Live the same day, 1 of 6 forced calls called
+        another tool (llm_outbound.jsonl 11:38:48 IST: send named, 4 tools
+        offered, get_data_by_key called twice).  Narrowed, the model can
+        call no other tool; a call is still not certain (a named choice can
+        run to max_tokens with no call, as before this step).
+
+        Its one sender is the REUSE Helper's forced call
+        (hartos/reuse_recipe.py _reuse_forced_tool_reply, #444).  It cannot
+        narrow there: autogen 0.2.37's OpenAIWrapper.create merges every
+        config-list entry over the call's own arguments (oai/client.py
+        ``full_config = {**config, **self._config_list[i]}``), and
+        llm_config['tools'] sits in every entry, so a per-call ``tools=``
+        never reaches the body.  The wire is also the module that adapts
+        bodies to this server (ensure_user_turn, compact_tool_schema, the
+        max_tokens pin), and only the node's own llama-server reaches it;
+        hosted providers honour a named choice themselves.
+
+        COST.  Qwen's template puts the tools first, so a narrowed body
+        shares no cached prefix: one fresh prefill per forced call.  Once
+        llama-server filters a named choice itself, this step buys nothing
+        and costs that prefill: delete it with that llama.cpp upgrade.
+        """
+        choice = body.get('tool_choice')
+        block = body.get('tools')
+        if not (isinstance(choice, dict) and isinstance(block, list) and len(block) > 1):
+            return body, None
+        fn = choice.get('function')
+        name = fn.get('name') if isinstance(fn, dict) else None
+        if not name:
+            return body, None
+        for entry in block:
+            entry_fn = entry.get('function') if isinstance(entry, dict) else None
+            if isinstance(entry_fn, dict) and entry_fn.get('name') == name:
+                new_body = dict(body)
+                new_body['tools'] = [entry]
+                return new_body, name
+        return body, None
 
     @staticmethod
     def truncate_msg_content(msg: dict, target_chars: int, marker: str,
@@ -3352,6 +3410,17 @@ class ContextFit:
             logger.info(
                 "wire-trim: seeded one user turn (body had no role='user' — would "
                 "trip llama-server's Qwen3 'No user query found in messages' 500).")
+        # A named tool_choice reaches the server with that tool alone
+        # (ContextFit.narrow_to_named_tool, #444b).  Before _entry_body, so the
+        # re-run with a reserve, the measured-margin ask, the compaction and
+        # the schema charge below all see the list that is sent, and it is
+        # narrowed and logged once.
+        _offered = body.get('tools')
+        body, _named = ContextFit.narrow_to_named_tool(body)
+        if _named:
+            logger.info(
+                "wire-trim: tool_choice names %s; tools narrowed %d -> 1 "
+                "(llama-server does not filter a named choice)", _named, len(_offered))
         # For the one re-run with a reserve (see the end): its own copy of the
         # list, which the drop and the cut below change in place.
         _entry_body = dict(body, messages=list(messages))

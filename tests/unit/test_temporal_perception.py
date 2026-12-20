@@ -448,13 +448,19 @@ class TestDescriptionLoopWiring:
         assert '_emit_perception_event' in src
 
     def test_description_loop_calls_both_channels(self):
-        """Both camera and screen channels should save and emit."""
+        """Both camera and screen channels should save and emit.  The screen
+        does so in the loop; the camera through record_camera_caption, the
+        one place a camera caption is kept (Vision F5), whose background half
+        does both."""
         import inspect
         from integrations.vision.vision_service import VisionService
         src = inspect.getsource(VisionService._description_loop)
-        # Count occurrences — should be 2 each (camera + screen)
-        assert src.count('_save_to_memory_graph') == 2
-        assert src.count('_emit_perception_event') == 2
+        assert src.count('_save_to_memory_graph') == 1
+        assert src.count('_emit_perception_event') == 1
+        assert 'self.record_camera_caption(' in src
+        keep = inspect.getsource(VisionService._keep_camera_caption)
+        assert '_save_to_memory_graph' in keep
+        assert '_emit_perception_event' in keep
 
 
 # ══════════════════════════════════════════════════════════════════

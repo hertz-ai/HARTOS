@@ -179,10 +179,13 @@ class FrameStore:
         self._screen_desc_history: Dict[str, deque] = {}
         self._max_desc_history = 20  # Keep last 20 descriptions per channel
 
-        # user_id -> monotonic time of that person's last phone camera frame
-        # (a 'device:' source: a phone the owner allowed), see
-        # phone_camera_live.
-        self._phone_frame_at: Dict[str, float] = {}
+        # (user_id, sign) -> monotonic time of the last sign of that person's
+        # camera feed (_feed_seen): 'phone', a camera frame from a phone the
+        # owner allowed (a 'device:' source, phone_camera_live); 'paused',
+        # their page on the vision socket seen with its camera paused (no
+        # agent needed it, so its frames are dropped before this store,
+        # note_paused_page).
+        self._feed_seen_at: Dict[Tuple[str, str], float] = {}
 
         self._max_frames = max_frames
         # A camera frame older than this is not "the latest frame": nothing
@@ -229,7 +232,7 @@ class FrameStore:
                 # Stamped before the gate: a phone streaming here is the
                 # person's camera even while its frames are refused, so the
                 # person's turn can ask the owner (#251, #153).
-                self._phone_frame_at[str(user_id)] = now
+                self._feed_seen_at[(str(user_id), 'phone')] = now
             if not self._open('camera', self._frames):
                 return
             if user_id not in self._frames:
@@ -247,11 +250,20 @@ class FrameStore:
     #: The source of a frame whose producer did not say who it is.
     UNSTATED = 'unstated'
 
-    #: How long after a phone's last camera frame that phone is still the
-    #: person's camera.  The phone sends the desktop one frame in ~2 s
-    #: (Android DesktopCameraFrames.EVERY_MS), so a few missed frames do not
-    #: hand the camera back.
-    PHONE_CAMERA_WINDOW_S = 10.0
+    #: How long after a camera feed's last sign it is still the person's
+    #: camera.  A phone sends the desktop one frame in ~2 s (Android
+    #: DesktopCameraFrames.EVERY_MS) and a paused page says "video_paused"
+    #: every 5 s (Nunba useCameraFrameStream PAUSED_HEARTBEAT_MS), so a few
+    #: missed signs do not end the feed.
+    CAMERA_FEED_WINDOW_S = 10.0
+
+    def _feed_seen(self, user_id, sign: str) -> bool:
+        """True when ``user_id``'s camera feed gave ``sign`` ('phone' or
+        'paused', see _feed_seen_at) within CAMERA_FEED_WINDOW_S.  Caller
+        holds self._lock."""
+        seen = self._feed_seen_at.get((str(user_id), sign))
+        return (seen is not None
+                and time.monotonic() - seen <= self.CAMERA_FEED_WINDOW_S)
 
     def phone_camera_live(self, user_id) -> bool:
         """True while ``user_id``'s phone streams its camera here: one camera
@@ -259,9 +271,33 @@ class FrameStore:
         other apps (a Zoom call) and its frames do not take turns with the
         phone's in that person's captions (owner 2026-11-13)."""
         with self._lock:
-            seen = self._phone_frame_at.get(str(user_id))
-            return (seen is not None
-                    and time.monotonic() - seen <= self.PHONE_CAMERA_WINDOW_S)
+            return self._feed_seen(user_id, 'phone')
+
+    def note_paused_page(self, user_id) -> None:
+        """Note that ``user_id``'s page on the vision socket is open with its
+        camera paused.  No agent needs the camera, so VisionService._ws_handler
+        tells the page to free it and drops its frames before this store; this
+        note is the only sign left that the camera is there (camera_feed_live).
+        Written when the page is paused, on each frame it still sends while
+        paused, and on each of its "video_paused" heartbeats."""
+        with self._lock:
+            self._feed_seen_at[(str(user_id), 'paused')] = time.monotonic()
+
+    def camera_feed_live(self, user_id) -> bool:
+        """True while ``user_id``'s camera can be looked through: a fresh camera
+        frame is held (latest), or their page on the vision socket was seen
+        paused within CAMERA_FEED_WINDOW_S (note_paused_page) while the camera
+        may be sensed.  A step that names its tools keeps the camera tool by
+        this (reuse_recipe._attach_named_tools_for_action), and that tool's
+        call is what wakes a paused page.  Read off stored frames alone, a page
+        no agent needed never got the tool that would wake it (#402, rv_f1
+        F1)."""
+        uid = str(user_id)
+        if self.latest(uid, 'camera') is not None:
+            return True
+        with self._lock:
+            return (self._feed_seen(uid, 'paused')
+                    and self._open('camera', self._frames))
 
     def latest(self, user_id: str, channel: str = 'camera') -> Optional[Tuple[bytes, str]]:
         """``user_id``'s latest frame on ``channel`` ('camera' or 'screen') and
