@@ -41,6 +41,7 @@ test_credential_ask.
 import json
 import logging
 import os
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -252,6 +253,19 @@ def test_an_ask_code_files_itself_says_where_to_get_it_too(world, monkeypatch):
         f"{said} It is kept encrypted on this computer; the agent never sees it.")
     (pending,) = get_ai_key_vault().get_pending_requests()
     assert pending['description'].endswith(said)
+
+
+def test_each_sentence_on_the_cashfree_card_starts_as_one(world, monkeypatch):
+    """ap2 wrote the Cashfree ask's description as the rest of the label's
+    sentence ("so payers can pay ..."), but the card ends that sentence
+    first, so the owner read "...agents send. so payers can pay through a
+    Cashfree payment link." (the card text in the rv_f6457 M2 red run)."""
+    from integrations.ap2 import ap2_protocol
+    monkeypatch.delenv(ap2_protocol.CASHFREE_SECRET_KEY, raising=False)
+    ap2_protocol._ask_owner_for_cashfree([ap2_protocol.CASHFREE_SECRET_KEY])
+    (card,) = _cards(world)
+    starts = [s[0] for s in re.split(r'(?<=[.!?])\s+', card['reason'])]
+    assert all(c.isupper() for c in starts), card['reason']
 
 
 def test_an_ask_a_person_can_act_on_reaches_them_with_where_to_get_it(world, model):
