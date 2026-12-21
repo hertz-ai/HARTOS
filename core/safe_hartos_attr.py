@@ -52,6 +52,7 @@ canonical loader (which carries ``# noqa: TID251`` with a comment).
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from typing import Any
@@ -60,6 +61,10 @@ logger = logging.getLogger('core.safe_hartos_attr')
 
 _FACADE = 'hart_intelligence'
 _ENTRY = 'hart_intelligence_entry'
+#: The entry module's file: a server started as ``python hart_intelligence_entry.py``
+#: (the cloud container, Dockerfile CMD) runs it as ``__main__``, under neither
+#: name above.
+_ENTRY_FILE = _ENTRY + '.py'
 
 # Tracks (symbol_name, was_loaded_at_check_time) tuples we've already
 # logged at INFO.  Subsequent identical misses fall to DEBUG so a worker
@@ -115,6 +120,24 @@ def _log_outcome(name: str, outcome: str, *, mod_name: str | None = None) -> Non
         )
 
 
+def _entry_run_as_script():
+    """The entry module when the server was started as a script.
+
+    The cloud container starts HARTOS with ``python hart_intelligence_entry.py``
+    (Dockerfile CMD), so the module is ``sys.modules['__main__']`` and is under
+    neither name above.  Every lookup missed there: on 2026-12-21 the cloud
+    answered a phone's kept message and dropped it ("publish_agent_message:
+    HARTOS publish_async unresolvable; ... not delivered").  Only that script
+    counts, by its file name; any other ``__main__`` (a test runner, Nunba's
+    own main.py) is not HARTOS and is not read.  Never imports anything.
+    """
+    main = sys.modules.get('__main__')
+    path = getattr(main, '__file__', None) or ''
+    if os.path.basename(path) == _ENTRY_FILE:
+        return main
+    return None
+
+
 def safe_hartos_attr(name: str, default: Any = None) -> Any:
     """Read a symbol from the loaded hart_intelligence singleton.
 
@@ -147,7 +170,7 @@ def safe_hartos_attr(name: str, default: Any = None) -> Any:
         The attribute value, or ``default``.
     """
     facade = sys.modules.get(_FACADE)
-    entry = sys.modules.get(_ENTRY)
+    entry = sys.modules.get(_ENTRY) or _entry_run_as_script()
     mod = facade or entry
     if mod is None:
         _log_outcome(name, 'MISS')
