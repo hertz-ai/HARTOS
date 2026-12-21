@@ -235,6 +235,25 @@ def test_a_description_without_a_stop_does_not_run_into_the_last_sentence(
         "It is kept encrypted on this computer; the agent never sees it.")
 
 
+def test_an_ask_code_files_itself_says_where_to_get_it_too(world, monkeypatch):
+    """Code that asks for its own credential may name the service and where
+    the person gets it: ap2 does, for the Cashfree keys a payment link needs.
+    Only the agents' road (request_credential_for_agent) put those on the
+    card, so the owner's Cashfree card and the pending list never said where
+    the keys are (review rv_f6457 M2)."""
+    from integrations.ap2 import ap2_protocol
+    from hartos.ai_key_vault import get_ai_key_vault
+    monkeypatch.delenv(ap2_protocol.CASHFREE_APP_ID, raising=False)
+    ap2_protocol._ask_owner_for_cashfree([ap2_protocol.CASHFREE_APP_ID])
+    said = ("Service: Cashfree Payments (merchant.cashfree.com). Where to get "
+            "it: Cashfree Merchant Dashboard, Payment Gateway, Developers, API Keys.")
+    (card,) = _cards(world)
+    assert card['reason'].endswith(
+        f"{said} It is kept encrypted on this computer; the agent never sees it.")
+    (pending,) = get_ai_key_vault().get_pending_requests()
+    assert pending['description'].endswith(said)
+
+
 def test_an_ask_a_person_can_act_on_reaches_them_with_where_to_get_it(world, model):
     model.reply = YES
     out = _request_resource()(WEATHER)
@@ -244,6 +263,12 @@ def test_an_ask_a_person_can_act_on_reaches_them_with_where_to_get_it(world, mod
     assert 'Sign in at openweathermap.org, then open My API keys' in cards[0]['reason'], (
         'the card does not say where to get the value')
     assert '{{secret:OPENWEATHER_API_KEY}}' in out
+    # The pending list says it too, as it did before the lines moved into
+    # request_credential (review rv_f6457 M2).
+    from hartos.ai_key_vault import get_ai_key_vault
+    (pending,) = get_ai_key_vault().get_pending_requests()
+    assert pending['description'].endswith(
+        'Where to get it: Sign in at openweathermap.org, then open My API keys.')
 
 
 def test_a_credential_the_code_reads_is_asked_without_the_model(world, model):

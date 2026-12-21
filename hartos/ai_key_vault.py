@@ -940,7 +940,8 @@ def get_ai_key_vault() -> AIKeyVault:
 
 def _parse_resource_request(text) -> dict:
     """The tool's input: JSON {key_name, label, used_by, description,
-    channel_type}, or plain text describing what is needed."""
+    service, where_to_get, channel_type}, or plain text describing what is
+    needed."""
     import json
     try:
         req = json.loads(text)
@@ -1058,7 +1059,11 @@ def _sentence(text) -> str:
     """``text`` stripped and ended as a sentence, for a card that joins parts
     the agent wrote: a full stop is added when it does not already end with
     . ! or ?, so the next sentence does not run into it, and a part the agent
-    ended is not ended twice (review rv_3916 F3).  '' stays ''."""
+    ended is not ended twice (review rv_3916 F3).  '' stays ''.
+
+    Not core.tool_refusal._clause: that ends a refusal's clauses and raises on
+    an empty one (a refusal must say what), and it does not look past a
+    closing quote or bracket; a card part may be empty (review rv_f6457 M1)."""
     text = str(text or '').strip()
     if text and not _SENTENCE_END_RE.search(text):
         text += '.'
@@ -1088,6 +1093,17 @@ def request_credential(resource_description, agent_id=None, *,
     req = _parse_resource_request(resource_description)
     label = str(req.get('label') or req.get('key_name') or 'a credential')[:100]
     used_by = str(req.get('used_by') or 'a tool')
+    # What the ask is for, then the service and where the person gets the
+    # value when the ask names them, on the card and on the pending list.
+    # Here, so every caller's card carries them: only
+    # request_credential_for_agent added them, and the Cashfree keys ap2 asks
+    # for itself reached the owner without them (review rv_f6457 M2).
+    extra = [f"{title}: {_sentence(req[key])}"
+             for key, title in (('service', 'Service'),
+                                ('where_to_get', 'Where to get it'))
+             if str(req.get(key) or '').strip()]
+    description = (' '.join(filter(None, [_sentence(req.get('description'))] + extra))
+                   if extra else str(req.get('description') or ''))
     vault = get_ai_key_vault()
     name = vault.credential_name(req.get('key_name') or label,
                                  req.get('channel_type') or '')
@@ -1124,8 +1140,7 @@ def request_credential(resource_description, agent_id=None, *,
             return
         vault.add_pending_request(
             key_name=name, resource_type=req.get('resource_type') or 'api_key',
-            label=label, description=str(req.get('description') or ''),
-            used_by=used_by)
+            label=label, description=description, used_by=used_by)
 
     # Whose vault the value goes into: this computer's owner, as for every
     # other ask of this machine (vlm.safety, capability_setup).
@@ -1158,7 +1173,7 @@ def request_credential(resource_description, agent_id=None, *,
     reason = ' '.join(filter(None, [
         (f"{label} was rejected when {used_by} tried it; enter it again."
          if rejected else f"{label} is needed for {used_by}."),
-        _sentence(req.get('description')),
+        _sentence(description),
         (f"It is kept encrypted on this computer; the agent only sees {alias}."
          if tell_alias else
          "It is kept encrypted on this computer; the agent never sees it."),
@@ -1311,7 +1326,7 @@ _ASK_CHECK_SCHEMA = {
                    'answer': {'type': 'string', 'enum': ['YES', 'NO']}},
     'required': ['issued_by', 'answer'], 'additionalProperties': False}
 _ASK_FIELDS = ('label', 'key_name', 'service', 'used_by', 'description',
-                'where_to_get')
+               'where_to_get')
 
 
 def _ask_model(req, prompt, schema, name) -> Optional[dict]:
@@ -1396,15 +1411,8 @@ def request_credential_for_agent(resource_description, agent_id=None) -> str:
         if verdict is None:
             logger.warning("credential %s could not be checked (the model gave no "
                            "answer): asked as before", name)
-    # The card shows what the person needs to act on it (request_credential
-    # puts the description in the card's reason).
-    extra = [f"Service: {_sentence(req['service'])}"
-             if str(req.get('service') or '').strip() else '',
-             f"Where to get it: {_sentence(req['where_to_get'])}"
-             if str(req.get('where_to_get') or '').strip() else '']
-    if any(extra):
-        req = dict(req, description=' '.join(filter(None, [
-            _sentence(req.get('description'))] + extra)))
+    # request_credential puts the description, the service and where to get
+    # it on the card.
     return request_credential(json.dumps(req), agent_id=agent_id)
 
 
