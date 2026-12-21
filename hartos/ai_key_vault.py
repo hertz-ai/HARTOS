@@ -1050,6 +1050,21 @@ def take_owner_reply(name: str) -> str:
     return words
 
 
+#: A sentence already ended: . ! or ?, before any closing quote or bracket.
+_SENTENCE_END_RE = re.compile(r'[.!?]["\'\u201d\u2019)\]]*$')
+
+
+def _sentence(text) -> str:
+    """``text`` stripped and ended as a sentence, for a card that joins parts
+    the agent wrote: a full stop is added when it does not already end with
+    . ! or ?, so the next sentence does not run into it, and a part the agent
+    ended is not ended twice (review rv_3916 F3).  '' stays ''."""
+    text = str(text or '').strip()
+    if text and not _SENTENCE_END_RE.search(text):
+        text += '.'
+    return text
+
+
 def request_credential(resource_description, agent_id=None, *,
                        tell_alias=True) -> str:
     """Get the agent a credential without the agent ever seeing it.  The
@@ -1143,7 +1158,7 @@ def request_credential(resource_description, agent_id=None, *,
     reason = ' '.join(filter(None, [
         (f"{label} was rejected when {used_by} tried it; enter it again."
          if rejected else f"{label} is needed for {used_by}."),
-        str(req.get('description') or '').strip(),
+        _sentence(req.get('description')),
         (f"It is kept encrypted on this computer; the agent only sees {alias}."
          if tell_alias else
          "It is kept encrypted on this computer; the agent never sees it."),
@@ -1295,8 +1310,8 @@ _ASK_CHECK_SCHEMA = {
     'properties': {'issued_by': {'type': 'string', 'maxLength': 80},
                    'answer': {'type': 'string', 'enum': ['YES', 'NO']}},
     'required': ['issued_by', 'answer'], 'additionalProperties': False}
-_ASK_FIELDS =('label', 'key_name', 'service', 'used_by', 'description',
-               'where_to_get')
+_ASK_FIELDS = ('label', 'key_name', 'service', 'used_by', 'description',
+                'where_to_get')
 
 
 def _ask_model(req, prompt, schema, name) -> Optional[dict]:
@@ -1383,13 +1398,13 @@ def request_credential_for_agent(resource_description, agent_id=None) -> str:
                            "answer): asked as before", name)
     # The card shows what the person needs to act on it (request_credential
     # puts the description in the card's reason).
-    extra = [f"Service: {req['service']}." if str(req.get('service') or '').strip()
-             else '',
-             f"Where to get it: {req['where_to_get']}."
+    extra = [f"Service: {_sentence(req['service'])}"
+             if str(req.get('service') or '').strip() else '',
+             f"Where to get it: {_sentence(req['where_to_get'])}"
              if str(req.get('where_to_get') or '').strip() else '']
     if any(extra):
         req = dict(req, description=' '.join(filter(None, [
-            str(req.get('description') or '').strip()] + extra)))
+            _sentence(req.get('description'))] + extra)))
     return request_credential(json.dumps(req), agent_id=agent_id)
 
 

@@ -168,18 +168,25 @@ def test_the_model_is_held_to_two_words(world, model):
     assert set(schema['required']) == {'issued_by', 'answer'}
 
 
-@pytest.mark.parametrize('ask, issuer', [
-    (OPENWEATHERMAP_1215, 'OpenWeatherMap'),   # warned on, wrongly
-    (PAGERDUTY, 'PagerDuty'),                  # warned on, wrongly
-    (HIVENET, 'Hivenet'),                      # the 17:53 card: warned 0 of 11 runs
+@pytest.mark.parametrize('ask, issuer, said', [
+    # warned on, wrongly
+    (OPENWEATHERMAP_1215, 'OpenWeatherMap', json.loads(OPENWEATHERMAP_1215)['description']),
+    # warned on, wrongly
+    (PAGERDUTY, 'PagerDuty', json.loads(PAGERDUTY)['description']),
+    # the 17:53 card: warned 0 of 11 runs.  Its description has no full stop,
+    # and the card ran it into the next sentence ("...POST
+    # /api/models/onboard Service: Hivenet", review rv_3916 F3).
+    (HIVENET, 'Hivenet', 'Hivenet API key needed to monitor idle nodes and '
+                         'onboard models via POST /api/models/onboard.'),
 ])
 def test_an_ask_the_model_lets_through_is_asked_once_in_the_agents_own_words(
-        world, model, ask, issuer):
+        world, model, ask, issuer, said):
     """One model call, and the card says what the agent wrote and nothing
-    else: the key, what it is for, the service and where to get it.  The
-    person decides from that.  The second question's warning went on real
-    asks (the 15 Dec card, PagerDuty) and never on the ask it was written
-    for (HIVENET), so it is gone, not reworded."""
+    else: the key, what it is for, the service and where to get it, each
+    ending as a sentence.  The person decides from that.  The second
+    question's warning went on real asks (the 15 Dec card, PagerDuty) and
+    never on the ask it was written for (HIVENET), so it is gone, not
+    reworded."""
     model.reply = json.dumps({'issued_by': issuer, 'answer': 'YES'})
     out = _request_resource()(ask)
     assert len(model.bodies) == 1, 'the ask was put a second question'
@@ -187,10 +194,45 @@ def test_an_ask_the_model_lets_through_is_asked_once_in_the_agents_own_words(
     a = json.loads(ask)
     alias = '{{secret:' + a['key_name'] + '}}'
     assert card['reason'] == (
-        f"{a['label']} is needed for {a['used_by']}. {a['description']} "
+        f"{a['label']} is needed for {a['used_by']}. {said} "
         f"Service: {a['service']}. Where to get it: {a['where_to_get']}. "
         f"It is kept encrypted on this computer; the agent only sees {alias}.")
     assert alias in out
+
+
+def test_each_sentence_on_the_card_ends_once(world, model):
+    """The card joins what the agent wrote: a part it did not end ran into
+    the next one, and a part it did end got a second full stop from the join
+    ("Service: Acme Inc..", review rv_3916 F3, probes H and I)."""
+    model.reply = json.dumps({'issued_by': 'Acme', 'answer': 'YES'})
+    _request_resource()(json.dumps({
+        'resource_type': 'api_key', 'key_name': 'ACME_API_KEY',
+        'label': 'Acme API key', 'service': 'Acme Inc.',
+        'used_by': 'the order sync', 'description': 'To read your orders',
+        'where_to_get': 'Acme dashboard, API keys.'}))
+    (card,) = _cards(world)
+    assert card['reason'] == (
+        "Acme API key is needed for the order sync. To read your orders. "
+        "Service: Acme Inc. Where to get it: Acme dashboard, API keys. "
+        "It is kept encrypted on this computer; the agent only sees "
+        "{{secret:ACME_API_KEY}}.")
+
+
+def test_a_description_without_a_stop_does_not_run_into_the_last_sentence(
+        world, monkeypatch):
+    """Code that asks for its own credential calls request_credential with a
+    description of its own.  The gated-weights ask ends with the repo's page
+    and no stop, so its card read "...accept its terms at
+    https://huggingface.co/<repo> It is kept encrypted..." (review rv_3916
+    F3, probe L).  The card draws its text as plain text, so the stop after
+    the address breaks no link."""
+    monkeypatch.delenv('HEVOLVE_HF_TOKEN', raising=False)
+    from hartos.ai_key_vault import gated_weights_answer
+    gated_weights_answer('org/gated-voice', voice='chatterbox')
+    (card,) = _cards(world)
+    assert card['reason'].endswith(
+        "accept its terms at https://huggingface.co/org/gated-voice. "
+        "It is kept encrypted on this computer; the agent never sees it.")
 
 
 def test_an_ask_a_person_can_act_on_reaches_them_with_where_to_get_it(world, model):
