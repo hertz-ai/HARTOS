@@ -2112,11 +2112,12 @@ class HiveBenchmarkProver:
 
         return results
 
-    def _execute_shard_locally(self, shard: dict) -> dict:
+    def _execute_shard_locally(self, shard: dict) -> Optional[dict]:
         """Fallback: execute a shard on the local node.
 
         Uses the local benchmark registry adapter if available,
-        otherwise returns a synthetic score based on problem count.
+        otherwise asks the local model.  None means no model was reached:
+        the caller files the shard as failed.
         """
         problems = shard.get('problems', [])
         benchmark_name = shard.get('shared_context', {}).get(
@@ -2159,7 +2160,7 @@ class HiveBenchmarkProver:
         return self._solve_with_local_llm(problems, benchmark_name)
 
     def _solve_with_local_llm(self, problems: List[dict],
-                               benchmark_name: str) -> dict:
+                               benchmark_name: str) -> Optional[dict]:
         """Send benchmark problems to the local LLM and score answers.
 
         Uses model_bus_service.infer() which routes to llama.cpp
@@ -2172,19 +2173,25 @@ class HiveBenchmarkProver:
 
         Returns:
             Dict with problems_solved, problems_total, score, answers,
-            model_name (for ensemble fusion).
+            model_name (for ensemble fusion); None when no model was
+            reached for any question (a failed shard, not a 0% score).
         """
         try:
             from integrations.agent_engine.model_bus_service import (
-                get_model_bus, ModelType,
+                get_model_bus_service, ModelType,
             )
-            bus = get_model_bus()
-        except ImportError:
-            logger.debug("model_bus_service not available for benchmark")
-            return {
-                'problems_solved': 0, 'problems_total': len(problems),
-                'score': 0.0, 'note': 'model_bus_unavailable',
-            }
+            bus = get_model_bus_service()
+        except ImportError as exc:
+            logger.debug("model_bus_service not available for benchmark: %s",
+                         exc)
+            bus = None
+        if bus is None:
+            # No result, not a 0.0 score: _collect_results files a None
+            # shard as failed, so a run with no model is never a measurement
+            # (a 0.0 here made such runs valid, and they were published).
+            logger.warning("Benchmark [%s]: no model bus, so the shard is "
+                           "not run", benchmark_name)
+            return None
 
         correct = 0
         total = len(problems)
@@ -2203,6 +2210,8 @@ class HiveBenchmarkProver:
         # Gemini scores. A benchmark with no answer key is not a benchmark
         # that the hive failed; it is not a benchmark.
         gradable = 0
+        unreached = 0  # questions no model answered: not graded
+        last_error = ''
 
         for prob in problems:
             prob_type = prob.get('type', 'mcq')
@@ -2222,8 +2231,12 @@ class HiveBenchmarkProver:
                                  or prob.get('expected_output'))
             else:
                 has_truth = bool(str(correct_answer).strip())
-            if has_truth:
-                gradable += 1
+            # Nothing can grade a stub's answer, so it is never sent to the
+            # model: on the desktop 14 of the 15 rotation benchmarks are
+            # stubs, and each one asked would hold the local model for
+            # nothing (#474 G2 #6).
+            if not has_truth:
+                continue
 
             # Build prompt based on problem type
             if prob_type == 'mcq':
@@ -2251,14 +2264,25 @@ class HiveBenchmarkProver:
             else:
                 prompt = question
 
-            # Call local LLM via model_bus_service
+            # Call local LLM via model_bus_service.  A question no model
+            # answered is not graded: counting it wrong scored "model down"
+            # as wrong answers.
             try:
                 result = bus.infer(
                     model_type=ModelType.LLM,
                     prompt=prompt,
                     options={'max_tokens': 256, 'timeout': 30},
                 )
-                response = result.get('response', '')
+            except Exception as exc:  # bus boundary: no model answered
+                result = {'error': f'{type(exc).__name__}: {exc}'}
+            if 'error' in result:  # infer's own success rule
+                unreached += 1
+                last_error = result['error']
+                continue
+            gradable += 1
+
+            try:
+                response = result.get('response') or ''
                 model_name = result.get('model', 'local')
                 confidence = 0.7  # Default confidence
 
@@ -2320,7 +2344,7 @@ class HiveBenchmarkProver:
                 })
 
             except Exception as exc:
-                logger.debug("LLM inference failed for problem %s: %s",
+                logger.debug("Scoring the answer to problem %s failed: %s",
                              question_id, exc)
                 answers.append({
                     'question_id': question_id,
@@ -2330,6 +2354,14 @@ class HiveBenchmarkProver:
                     'correct': False,
                     'error': str(exc),
                 })
+
+        if unreached:
+            logger.warning(
+                "Benchmark [%s]: the model bus reached no model for %d of "
+                "its questions (%s); they are not graded",
+                benchmark_name, unreached, last_error)
+            if gradable == 0:
+                return None
 
         # No answer key anywhere in this shard → there is no score to report.
         # Returning 0.0 here is what produced 416 published "0.0% proofs":
@@ -2486,7 +2518,8 @@ class HiveBenchmarkProver:
             per_node.append({
                 'node_id': sr.get('node_id', 'unknown'),
                 'shard_index': sr.get('shard_index', -1),
-                'score': round(score, 4),
+                # An ungraded shard carries no score (None), never a 0.
+                'score': round(score, 4) if score is not None else None,
                 'problems_solved': solved,
                 'problems_total': total,
                 'time_seconds': sr.get('time_seconds', 0),

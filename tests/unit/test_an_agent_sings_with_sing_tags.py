@@ -148,7 +148,7 @@ def test_the_clean_up_keeps_one_bus(monkeypatch):
         def __init__(self):
             built.append(self)
 
-    monkeypatch.setattr(norm, '_BUS', None)
+    monkeypatch.setattr(mbs, '_BUS', None, raising=False)
     monkeypatch.setattr(mbs, 'ModelBusService', FakeBus)
     first = norm._get_model_bus()
     assert norm._get_model_bus() is first and len(built) == 1

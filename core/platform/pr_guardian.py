@@ -360,7 +360,7 @@ class PRGuardian:
                         f"Summarize these code review violations in 2-3 "
                         f"sentences for a developer:\n"
                         f"{violations[:10]}")
-                    result = bus.infer(prompt)
+                    result = bus.infer(prompt=prompt)
                     if result and 'response' in result:
                         ai_summary = result['response']
             except Exception:
