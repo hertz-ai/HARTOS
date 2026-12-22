@@ -2265,7 +2265,7 @@ class ContextFit:
     system-prompt last resort, the pointer note, the schema compaction, the
     max_tokens pin, the user seed, the named-tool narrowing), the
     per-message cut rules the seats' token limiter shares with it
-    (must_keep_head, keep_head_cut,
+    (must_keep_head, must_keep_tail, keep_head_cut,
     middle_cut, truncate_msg_content), and the per-message cap the
     transformer gives a tool result or a verdict (cap_texts).  autogen's
     TransformMessages cannot hold these: it is handed the conversation
@@ -2526,7 +2526,11 @@ class ContextFit:
         larger half -- and never less than :func:`ContextFit.must_keep_head`: a REUSE
         dispatch turn keeps its marker and the user's words whole, and only the
         steps after ``ACTION_STEPS_SEPARATOR`` are elided (review of 111c458b0,
-        probed: a fixed half/half split cut the words to 250 chars).
+        probed: a fixed half/half split cut the words to 250 chars).  A turn the
+        open microphone heard also keeps its app line (ContextFit.must_keep_tail).
+        When the words and the line alone are over ``target_chars`` the result is
+        longer than asked, by up to the line's length (about 110 tokens), and
+        trim_to_budget takes that from the other messages or the system prompt.
 
         Returns ``(new_msg, n_cut_chars)`` — ``(msg, 0)`` when it already fits.
         Multimodal-aware: the text parts are replaced by ONE part holding the cut
@@ -2711,21 +2715,29 @@ class ContextFit:
 
     @staticmethod
     def must_keep_tail(text: str, role='user') -> int:
-        """How many trailing characters of ``text`` no cut may take: the app's
-        open-mic line (``OPEN_MIC_LINE_LEAD``) when it is the last paragraph of
-        a dispatch turn.  0 for any other message.
+        """How many trailing characters of ``text`` no cut may take: a dispatch
+        turn's open-mic line (``OPEN_MIC_LINE_LEAD``) to the end of the turn.
+        0 for any other message.
 
         must_keep_head's other end.  The line says when stay_silent fits, and a
         seat offered the tool without it answers room sound: 19-21 Dec 2026
         (build #60) 1,084 requests offered the tool, 107 held the line, one
         called it.  A turn whose kept head filled its room had a tail of one
         character (#407b).  The words still come first: the head is kept whole
-        whatever this returns."""
-        if not ContextFit.must_keep_head(text, role):
+        whatever this returns.
+
+        The ROLE-ORDER-GUARD can join more room sound after the line; it is
+        kept with the line.  Text after it longer than the line itself, such as
+        a newer order, is not: 0, and the turn is cut as if it had no line."""
+        keep = ContextFit.must_keep_head(text, role)
+        if not keep:
             return 0
         from core.constants import OPEN_MIC_LINE_LEAD
-        at = text.rfind('\n\n') + 2
-        return len(text) - at if text.startswith(OPEN_MIC_LINE_LEAD, at) else 0
+        at = text.rfind(OPEN_MIC_LINE_LEAD, keep)
+        if at < 0:
+            return 0
+        line, _, after = text[at:].partition('\n\n')
+        return len(text) - at if len(after) <= len(line) else 0
 
     @staticmethod
     def newest_order_head(text: str):
@@ -3091,8 +3103,8 @@ class ContextFit:
         """The fewest tokens the wire's cut can leave of ``m``: its kept head
         (must_keep_head, from report_lead) and open-mic line (must_keep_tail),
         the cut's 64-token floor, its pointer and the marker -- or ``m`` whole
-        (``whole``, else its own count) when that is less.  What trim_to_budget's report-turn rule
-        sizes a turn by."""
+        (``whole``, else its own count) when that is less.  What
+        trim_to_budget's report-turn rule sizes a turn by."""
         from core.constants import WIRE_TRIM_MARKER
         from core.token_utils import (
             count_tokens_for_messages, count_tokens_for_text, _content_to_text)
@@ -3392,9 +3404,11 @@ class ContextFit:
              when nothing protects it, then the protected ones, largest first.
              Each is cut only as far as the others at their current size
              require, never below 64 tokens nor below a dispatch turn's marker
-             and words (:func:`ContextFit.must_keep_head`), with ``WIRE_TRIM_MARKER`` where
+             and words (:func:`ContextFit.must_keep_head`) and its open-mic line
+             (:func:`ContextFit.must_keep_tail`), with ``WIRE_TRIM_MARKER`` where
              its middle was so the LLM sees the truncation.
           5. If STILL over, cut the middle of the system message the same way.
+             What step 4 keeps whole (words, open-mic line) is paid for here.
           A cut keeps each message's head and tail (ContextFit.truncate_msg_content).
           A body that is still over after step 5 is sent as is and logged as
           an error.

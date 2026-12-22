@@ -14,19 +14,20 @@ Pinned here, in the one cut the wire trim and the seats' limiter share
   1. the line is whole after every branch of the cut: the plain one, a newer
      order merged in, a report ahead of the order, the seats' limiter
   2. the person's words stay whole beside it, whatever the room
-  3. a turn without the line at its end is cut byte for byte as before
+  3. room sound joined after the line (the ROLE-ORDER-GUARD's join) is kept
+     with it: 119 cut requests of build #60 carried that shape
+  4. any other turn is cut byte for byte as before: no line, a newer order
+     after the line (28 requests), or more text after it than the line is long
 
     python -m pytest tests/unit/test_a_cut_keeps_the_open_mic_line.py -q
 """
-import ast
-import os
-
 import pytest
 
 pytest.importorskip('autogen', reason='autogen not installed')
 
 import core.llm_outbound_logger as lol  # noqa: E402
 from core.constants import ACTION_STEPS_SEPARATOR, WIRE_TRIM_MARKER  # noqa: E402
+from tests.unit.source_constants import module_constant  # noqa: E402
 from tests.unit.test_context_limiters_keep_the_task_turn import (  # noqa: E402
     _TOKENS, token_limiter)
 from tests.unit.test_wire_trim_keeps_the_newest_order import (  # noqa: E402,F401
@@ -36,17 +37,7 @@ from tests.unit.test_wire_trim_keeps_the_newest_order import (  # noqa: E402,F40
 Fit = lol.ContextFit
 
 
-def _reuse_literal(name):
-    """A constant of hartos/reuse_recipe.py, read from its source."""
-    path = os.path.join(os.path.dirname(__file__), '..', '..', 'hartos', 'reuse_recipe.py')
-    with open(path, encoding='utf-8') as f:
-        for node in ast.parse(f.read()).body:
-            if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == name:
-                return ast.literal_eval(node.value)
-    raise AssertionError(name + ' is not in reuse_recipe.py')
-
-
-LINE = _reuse_literal('_REUSE_OPEN_MIC_LINE')
+LINE = module_constant('_REUSE_OPEN_MIC_LINE', 'hartos/reuse_recipe.py')
 
 
 def _heard(turn):
@@ -133,13 +124,36 @@ def test_a_cut_that_has_room_for_both_stays_inside_its_room():
     assert len(kept) <= target + len(WIRE_TRIM_MARKER)
 
 
-# ── 3. any other turn is cut as before ──────────────────────────────────
+# ── 3. room sound joined after the line ─────────────────────────────────
+
+@pytest.mark.parametrize('heard', ['You', '(audience laughing) (chanting)'])
+def test_room_sound_joined_after_the_line_leaves_both_whole(heard):
+    turn = _heard(A1) + '\n\n' + heard
+    for target in (len(A1_HEAD) + 10, 900, 1500):
+        kept = _cut(turn, target)
+        assert kept.startswith(A1_HEAD), (target, kept[:200])
+        assert kept.endswith(LINE + '\n\n' + heard), (target, kept[-200:])
+
+
+def test_a_second_cut_keeps_the_line():
+    """The seats' limiter cuts first and the wire trim cuts what is left: the
+    line then follows a marker, not a blank line."""
+    head, turn = _order(1, 'Ask the learner.', 'spoken words ' * 60)
+    once = _cut(_heard(turn), len(head) + len(LINE) + 40)
+    twice = _cut(once, len(head) + len(LINE))
+    assert once.endswith(LINE) and twice.endswith(LINE), twice[-200:]
+
+
+# ── 4. any other turn is cut as before ──────────────────────────────────
 
 def test_a_turn_without_the_line_has_no_kept_tail():
-    for text in (A1, _merged(A1, _verdict(1), A3), LINE, _heard(A1) + '\n\nLAST'):
+    for text in (A1, _merged(A1, _verdict(1), A3), LINE,
+                 _merged(_heard(A1), _verdict(1), A3),
+                 _heard(A1) + '\n\n' + 'x' * (len(LINE) + 1)):
         assert Fit.must_keep_tail(text, 'user') == 0, text[-80:]
     assert Fit.must_keep_tail(_heard(A1), 'system') == 0
     assert Fit.must_keep_tail(_heard(A1), 'user') == len(LINE)
+    assert Fit.must_keep_tail(_heard(A1) + '\n\nYou', 'user') == len(LINE) + 5
 
 
 def test_a_typed_turn_is_cut_byte_for_byte_as_before():
