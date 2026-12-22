@@ -2529,7 +2529,8 @@ class ContextFit:
         probed: a fixed half/half split cut the words to 250 chars).  A turn the
         open microphone heard also keeps its app line (ContextFit.must_keep_tail).
         When the words and the line alone are over ``target_chars`` the result is
-        longer than asked, by up to the line's length (about 110 tokens), and
+        longer than asked, by the line and any room sound kept after it (about
+        110 tokens for what was seen live, twice the line or 215 at most), and
         trim_to_budget takes that from the other messages or the system prompt.
 
         Returns ``(new_msg, n_cut_chars)`` — ``(msg, 0)`` when it already fits.
@@ -2727,8 +2728,10 @@ class ContextFit:
         whatever this returns.
 
         The ROLE-ORDER-GUARD can join more room sound after the line; it is
-        kept with the line.  Text after it longer than the line itself, such as
-        a newer order, is not: 0, and the turn is cut as if it had no line."""
+        kept with the line.  Text after it longer than the line itself is not:
+        0, and the turn is cut as if it had no line.  Every newer order seen
+        live is longer; a shorter one would be kept too, and keep_head_cut
+        still keeps that order's marker whole."""
         keep = ContextFit.must_keep_head(text, role)
         if not keep:
             return 0
