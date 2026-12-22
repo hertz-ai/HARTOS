@@ -3420,7 +3420,8 @@ class ContextFit:
              (:func:`ContextFit.must_keep_tail`), with ``WIRE_TRIM_MARKER`` where
              its middle was so the LLM sees the truncation.
           5. If STILL over, cut the middle of the system message the same way.
-             What step 4 keeps whole (words, open-mic line) is paid for here.
+             What step 4 keeps whole (words, open-mic line) is paid for here,
+             and so is a tool result whose cut saved no more than its note costs.
           6. If step 4 cut the newest tool result (its report, when one is in
              view) and the caller named no max_tokens, the reply's reserve
              gives up what the cut took,
@@ -3952,6 +3953,23 @@ class ContextFit:
         # when the alternative is a guaranteed reject.
         if (total > budget
                 and has_system and len(messages) >= 1):
+            # The system message is cut anyway, so it also pays for each tool
+            # result whose cut saved no more than the note about it costs: that
+            # result goes back whole while the system message, down to its
+            # 64-token floor, can give the difference.  Live 2026-12-21 to 23
+            # (#319): 94 of 132 answers people gave to ask_person were cut, the
+            # median one of 90 tokens for a saving of 3, beside a note of 93.
+            note_tokens = count_tokens_for_messages(
+                [ContextFit._pointer_note([])], model)
+            for entry in list(cut_log):
+                p_idx, original, n_cut = entry
+                saved = cost_of[id(original)] - costs[p_idx]
+                if (original.get('role') == 'tool' and saved <= note_tokens
+                        and total - budget + saved <= (
+                            costs[0] - 64 - _TOKENS_PER_MSG - marker_tokens)):
+                    _put(p_idx, original, cost_of[id(original)])
+                    n_truncated_chars -= n_cut
+                    cut_log.remove(entry)
             overhead_tokens = (total - costs[0]
                                + _TOKENS_PER_MSG + marker_tokens)
             room_for_system = max(64, budget - overhead_tokens)

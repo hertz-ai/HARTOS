@@ -6,6 +6,10 @@ tool answered with 397 characters and the request that wrote the reply held
 window was 8,192 tokens and the agent's own instructions 3,772 of them.
 Replayed with the live budget, the short form of the cultural block alone
 brings the whole result back (248 -> 397 and 331 -> 984 characters).
+Since then a cut that saves less than its own note costs is not made
+(test_a_short_tool_result_is_not_cut_for_nothing.py), so beside the full
+block the result is whole too and the instructions are cut instead.  With the
+short form neither is.
 
 These build REUSE's real agents, take the Assistant's real system prompt and
 run the wire's real trim over a request of the live shape.
@@ -76,20 +80,16 @@ def _as_sent(system, monkeypatch):
     return wire.ContextFit.trim_to_budget(body)[0]['messages']
 
 
-def _result(system, monkeypatch):
-    """The tool result the model is sent beside ``system``."""
-    return next(m['content'] for m in _as_sent(system, monkeypatch)
-                if m['role'] == 'tool')
-
-
 def test_the_weather_the_tool_returned_reaches_the_model_whole(
         reuse_built, monkeypatch):
     system = _prompt(reuse_built, monkeypatch, 8192)
     whole = system.replace(get_cultural_prompt_compact(), get_cultural_prompt())
-    # The live case: this size of prompt, and beside it the result is cut.
+    # The live case: this size of prompt, and beside the result it is cut.
     assert abs(count_tokens_for_text(whole) - LIVE_PROMPT_TOKENS) < 40
-    assert _result(whole, monkeypatch) != WEATHER
-    assert _result(system, monkeypatch) == WEATHER
+    assert _as_sent(whole, monkeypatch)[0]['content'] != whole
+    sent = _as_sent(system, monkeypatch)
+    assert sent[0]['content'] == system
+    assert next(m['content'] for m in sent if m['role'] == 'tool') == WEATHER
 
 
 def test_only_the_cultural_block_changes_form(reuse_built, monkeypatch):
