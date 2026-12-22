@@ -78,6 +78,43 @@ def _history():
     return [dict(DISPATCH), dict(SEND_CALL), dict(RECEIPT), dict(VERDICT)]
 
 
+def _asked_then_sent(rr, monkeypatch, later):
+    """This turn's window: the send that asked, then a later send ``later``
+    that asks nothing, then the verdict."""
+    import json
+    seed = 'seed of ' + THIS_TURN
+    later_call = dict(SEND_CALL, tool_calls=[{
+        'id': 'call_2', 'type': 'function', 'function': {
+            'name': 'send_message_to_user',
+            'arguments': json.dumps({'text': later, 'expects_reply': False})}}])
+    monkeypatch.setattr(rr, '_reuse_turn_start',
+                        {SESSION: {'seed_text': seed}}, raising=True)
+    return [{'role': 'user', 'name': 'ChatInstructor', 'content': seed},
+            dict(DISPATCH), dict(SEND_CALL), dict(RECEIPT),
+            later_call, dict(RECEIPT, tool_call_id='call_2'), dict(VERDICT)]
+
+
+PIECE = 'Did you like the story about the brave little turtle?'
+STORY = ('Here is your bedtime story. Little Turtle lived at the bottom of a '
+         'quiet pond. One sunny morning he pushed his flippers and swam all '
+         'the way to the lily pads.\n\n' + PIECE)
+
+
+def _story_sent_as_its_last_line(rr, monkeypatch):
+    """This turn's window: the Assistant's message wrote STORY and its send
+    carried only PIECE, the story's last line and the ask."""
+    import json
+    seed = 'seed of ' + THIS_TURN
+    send = dict(SEND_CALL, content=STORY, tool_calls=[{
+        'id': 'call_1', 'type': 'function', 'function': {
+            'name': 'send_message_to_user',
+            'arguments': json.dumps({'text': PIECE, 'expects_reply': True})}}])
+    monkeypatch.setattr(rr, '_reuse_turn_start',
+                        {SESSION: {'seed_text': seed}}, raising=True)
+    return [{'role': 'user', 'name': 'ChatInstructor', 'content': seed},
+            dict(DISPATCH), send, dict(RECEIPT), dict(VERDICT)]
+
+
 class _Task:
     def __init__(self):
         self.current_action = 1
@@ -240,30 +277,16 @@ class TestAHeldStepRepliesWithItsQuestion:
         line alone: on a fresh ledger since 18582f23e, and on a stale copy
         since cf388bff1, where the gate had given the words before it.
         RED on cf388bff1."""
-        import json
-        piece = 'Did you like the story about the brave little turtle?'
-        story = ('Here is your bedtime story. Little Turtle lived at the '
-                 'bottom of a quiet pond. One sunny morning he pushed his '
-                 'flippers and swam all the way to the lily pads.\n\n' + piece)
-        seed = 'seed of ' + THIS_TURN
-        send = dict(SEND_CALL, content=story, tool_calls=[{
-            'id': 'call_1', 'type': 'function', 'function': {
-                'name': 'send_message_to_user',
-                'arguments': json.dumps({'text': piece,
-                                         'expects_reply': True})}}])
-        history = [{'role': 'user', 'name': 'ChatInstructor', 'content': seed},
-                   dict(DISPATCH), send, dict(RECEIPT), dict(VERDICT)]
-        monkeypatch.setattr(rr, '_reuse_turn_start',
-                            {SESSION: {'seed_text': seed}}, raising=True)
+        history = _story_sent_as_its_last_line(rr, monkeypatch)
         if stale:
             monkeypatch.setattr(rr, 'person_waits_on_ask_from',
                                 lambda user_prompt, rid: rid == THIS_TURN,
                                 raising=True)
         posted, chat, rec = _run(rr, monkeypatch, held=None if stale else 1,
-                                 ask=_ask(question=piece), history=history)
+                                 ask=_ask(question=PIECE), history=history)
         assert rec.messages == []
         assert posted is False
-        assert chat.messages[-1]['content'] == story, (
+        assert chat.messages[-1]['content'] == STORY, (
             'the send carried only the last line of the story its message '
             'wrote, and the reply was that line: the person never gets the '
             'story')
@@ -274,18 +297,7 @@ class TestAHeldStepRepliesWithItsQuestion:
         replied with that line and the question was lost from the reply.
         Only the send that asked (its text begins with the recorded question)
         is the reply.  RED on 6e1c93995 (reviewer's probe_two_sends)."""
-        import json
-        later = 'Take your time, Arjun!'
-        seed = 'seed of ' + THIS_TURN
-        later_call = dict(SEND_CALL, tool_calls=[{
-            'id': 'call_2', 'type': 'function', 'function': {
-                'name': 'send_message_to_user',
-                'arguments': json.dumps({'text': later, 'expects_reply': False})}}])
-        history = [{'role': 'user', 'name': 'ChatInstructor', 'content': seed},
-                   dict(DISPATCH), dict(SEND_CALL), dict(RECEIPT),
-                   later_call, dict(RECEIPT, tool_call_id='call_2'), dict(VERDICT)]
-        monkeypatch.setattr(rr, '_reuse_turn_start',
-                            {SESSION: {'seed_text': seed}}, raising=True)
+        history = _asked_then_sent(rr, monkeypatch, 'Take your time, Arjun!')
         _posted, chat, rec = _run(rr, monkeypatch, ask=_ask(), history=history)
         assert rec.messages == []
         assert chat.messages[-1]['content'] == QUESTION, (
@@ -326,6 +338,66 @@ class TestAHeldStepRepliesWithItsQuestion:
         assert rec.messages == []
         assert len(chat.messages) == len(history)
         assert chat.messages[-1]['content'] == QUESTION
+
+
+class TestTheHeldQuestionIsHeardOnce:
+    """Live 2026-12-19 12:30 IST on the Note10+ (speech agent 361, local 4B,
+    the child's device): the held step's question went out by send and was
+    spoken, a second send was spoken after it, and this branch's reply, the
+    question again, was spoken a second time at the turn's end.  The turn's
+    speech (crossbar_publish.turn_speech_text) says a reply equal to an
+    OLDER spoken send, since the agent repeating a cue is a cue.  The branch
+    now tells the turn's speech that its reply is the send again
+    (note_reply_is_a_send), and the speech leaves it out.  The speech
+    records are the real ones, emptied for each test."""
+
+    LATER = 'Take your time, Arjun!'
+
+    @pytest.fixture
+    def cp(self, monkeypatch):
+        from core.peer_link import crossbar_publish as cp
+        monkeypatch.setattr(cp, '_turn_sends', {}, raising=True)
+        monkeypatch.setattr(cp, '_turn_spoken', {}, raising=True)
+        monkeypatch.setattr(cp, '_turn_reply_sends', {}, raising=False)
+        return cp
+
+    @staticmethod
+    def _heard(cp, *texts):
+        """This turn's sends, each spoken as it was sent."""
+        cp._turn_sends[THIS_TURN] = list(texts)
+        cp._turn_spoken[THIS_TURN] = list(texts)
+
+    def test_the_question_before_a_later_send_is_not_said_again(
+            self, rr, cp, monkeypatch):
+        """THE DEFECT.  RED before the fix: the turn said the question again."""
+        history = _asked_then_sent(rr, monkeypatch, self.LATER)
+        self._heard(cp, QUESTION, self.LATER)
+        _posted, chat, rec = _run(rr, monkeypatch, ask=_ask(), history=history)
+        assert rec.messages == []
+        assert chat.messages[-1]['content'] == QUESTION
+        assert cp.turn_speech_text(THIS_TURN, QUESTION).strip() == '', (
+            'the held question was heard when it was sent, and the turn said '
+            'it again at its end')
+
+    def test_the_records_question_sent_this_turn_is_not_said_again(
+            self, rr, cp, monkeypatch):
+        """No seed in the window, so the record's question is the reply; the
+        record says it went out by send in this turn, and it was heard."""
+        monkeypatch.setattr(rr, '_reuse_turn_start', {}, raising=True)
+        self._heard(cp, QUESTION, self.LATER)
+        _posted, chat, _rec = _run(rr, monkeypatch, ask=_ask())
+        assert chat.messages[-1]['content'] == QUESTION
+        assert cp.turn_speech_text(THIS_TURN, QUESTION).strip() == ''
+
+    def test_the_story_a_piece_send_left_out_is_said(self, rr, cp, monkeypatch):
+        """The send carried only the story's last line: the reply is the whole
+        story, which the person never heard, so it is said."""
+        history = _story_sent_as_its_last_line(rr, monkeypatch)
+        self._heard(cp, PIECE)
+        _posted, chat, _rec = _run(rr, monkeypatch, ask=_ask(question=PIECE),
+                                   history=history)
+        assert chat.messages[-1]['content'] == STORY
+        assert cp.turn_speech_text(THIS_TURN, STORY) == STORY
 
 
 class TestEverythingElseSteersAsBefore:

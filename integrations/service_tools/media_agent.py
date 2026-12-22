@@ -111,6 +111,11 @@ def _degraded_reason(model_type: str, what: str) -> str:
 #: the next sung part sings.  Sized to a REFUSAL (not enough memory, nothing downloaded), which
 #: answers at once; a real start always takes far longer, so a bigger budget would only hold the
 #: reply (review ad12b914).
+#: The submit of a sung part waits the same budget (_generate_audio_music): /release_task only
+#: enqueues, so a singer that is ready answers at once, and one whose process is up but is still
+#: importing or loading its models answers nothing.  Live 2026-12-18: the runtime said "running"
+#: 2 min 20 s before the sidecar served, the start budget was passed over, and the submit's 120 s
+#: read held the one speech worker 120.07 s and 219 s; the next replies started 90-164 s late.
 SING_START_WAIT_S = 1.0
 
 
@@ -811,7 +816,10 @@ def _generate_audio_music(context: str, input_text: str,
             # answer we never read is lost, so the composition can never be
             # polled or claimed -- it runs to completion for nobody.  Matches
             # the video submit beside it, which learned this already.
-            timeout=120,
+            # A sung part has no poller to keep that task for: it is spoken on
+            # the speech worker, so it waits the sung part's budget and its
+            # words are spoken now (SING_START_WAIT_S).
+            timeout=SING_START_WAIT_S if lyrics else 120,
         )
         if resp.status_code == 200:
             data = _unwrap_envelope(resp.json())
@@ -840,6 +848,9 @@ def _generate_audio_music(context: str, input_text: str,
         # tells the person their composer refused when it is in fact getting
         # ready -- and the game is left silent with nothing pending.
         if _reads_as_still_waking(e):
+            if lyrics:
+                logger.info(f"AceStep did not answer a sung part within "
+                            f"{SING_START_WAIT_S:g} s; its words are spoken now")
             return {
                 'status': 'warming_up',
                 'output_modality': 'audio_music',
@@ -1188,6 +1199,32 @@ def check_media_status(
 
     Parses the tool prefix from task_id and queries the correct backend.
     Returns JSON with status, progress percentage, and URL when done.
+
+    The agent's tool (register_media_tools): its signature is the schema the
+    model sees, so it takes only the task id.  Code that has a deadline of
+    its own calls read_media_status.
+    """
+    return read_media_status(task_id)
+
+
+#: The longest a status read waits.  A caller's own deadline can only make
+#: it shorter (rv_sing2 R1: replacing it with the caller's time left let a
+#: 120 s part's first read on a loading singer wait 120 s instead of 30 s).
+STATUS_READ_TIMEOUT_S = 30
+
+
+def read_media_status(task_id: str, timeout: float = STATUS_READ_TIMEOUT_S) -> str:
+    """check_media_status's answer, read within the caller's ``timeout``.
+
+    A caller with a deadline passes the time it has left; the read still
+    never waits longer than STATUS_READ_TIMEOUT_S.  The first job
+    after a singer start is answered only once AceStep has loaded its models
+    on its own event loop, so its status read answers nothing for minutes,
+    and the fixed 30 s read ran past the caller's deadline (rv_sing F1: a
+    15 s sung part held Nunba's one speech worker 32 s; live on build #56 a
+    job accepted at 08:40:01.675 had its words spoken at 08:40:38.243).  A
+    read that times out answers as it always did: status 'error' with
+    'unreachable' (the except branch below).
     """
     if '_' not in task_id:
         return json.dumps({'status': 'error',
@@ -1230,7 +1267,7 @@ def check_media_status(
             f"{base_url}{check_path}",
             json=body,
             headers={'Content-Type': 'application/json'},
-            timeout=30,
+            timeout=min(timeout, STATUS_READ_TIMEOUT_S),
         )
         if resp.status_code == 200:
             data = _unwrap_envelope(resp.json(), task_id=raw_id)

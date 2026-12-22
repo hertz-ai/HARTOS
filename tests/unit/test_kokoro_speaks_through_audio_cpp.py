@@ -127,11 +127,29 @@ def test_the_worker_loads_the_server_on_the_cpu_and_no_python_pipeline(server, m
     assert server.started[0].args[3:] == [
         '--host', '127.0.0.1', '--port', port, '--backend', 'cpu', '--no-ui',
         '--task', 'tts', '--family', 'kokoro_tts', '--mode', 'offline',
-        '--model', str(server.gguf), '--model-id', 'kokoro', '--threads', threads]
+        '--model', str(server.gguf), '--model-id', 'kokoro', '--threads', threads,
+        # The predictor arenas sized for the CPU build (#305, rv_jvtts F9).
+        '--session-option', 'kokoro_tts.predictor_duration_graph_arena_mb=96',
+        '--session-option', 'kokoro_tts.predictor_text_graph_arena_mb=64',
+        '--session-option', 'kokoro_tts.predictor_tail_graph_arena_mb=160']
     # Started and kept by core.process_supervisor's ProcessSupervisor (#110).
     from core.process_supervisor import ProcessSupervisor
     assert isinstance(model['supervisor'], ProcessSupervisor)
     assert model['supervisor'].proc is server.started[0]
+
+
+@pytest.mark.parametrize('backend, device', [('cpu', None), ('cuda', None)])
+def test_a_long_line_has_room_on_every_backend(backend, device):
+    """The three predictor arenas go to every start, the GPU's and the CPU
+    retry's alike: one size measured on both builds (rv_jvtts F8).  The
+    weights arena is never set: audio.cpp takes it only when the GGUF's
+    contract lists it, and a refused option would leave the worker on the
+    Python pipeline for its whole life (rv_jvtts F7)."""
+    cmd, _ = kokoro_tool._AudioCppServer('srv.exe', 'kokoro.gguf', 1, backend, device)._build_popen()
+    options = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--session-option']
+    assert options == ['kokoro_tts.predictor_duration_graph_arena_mb=96',
+                       'kokoro_tts.predictor_text_graph_arena_mb=64',
+                       'kokoro_tts.predictor_tail_graph_arena_mb=160']
 
 
 @pytest.mark.parametrize('req, voice', [
@@ -420,11 +438,12 @@ def placing(monkeypatch):
 
 
 @pytest.mark.parametrize('free_gb, place', [(0.3, 'cpu'), (0.76, 'cpu'), (0.99, 'cpu'),
-                                            (1.2, 'gpu')])
+                                            (1.2, 'cpu'), (2.0, 'gpu')])
 def test_a_gpu_build_starts_on_the_gpu_only_when_the_card_has_its_room(placing, free_gb, place):
     """rv_67f6 F1: the ladder read this row's 0.2 GB model_size, so 0.3-0.99 GB
     free placed it on the GPU while its 1.0 GB booking was refused and the CUDA
-    server started anyway.  0.76 GB is what the owner's desktop read on 14 Dec."""
+    server started anyway.  0.76 GB is what the owner's desktop read on 14 Dec.
+    1.2 GB held the 941 MB of 14 Dec but not the 1439 MB peak of 15 Dec (#305)."""
     placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
     placing.card(free_gb)
     kokoro_tool.kokoro_synthesize('Hello.')
@@ -460,6 +479,48 @@ def test_the_python_pipeline_is_placed_as_before(placing):
     assert placing.seen == [None] and placing.asked == []
 
 
+# ── One answer to "where does the worker run", Nunba's voice order asks it too ──
+
+@pytest.mark.parametrize('free_gb, place', [(0.76, 'cpu'), (1.2, 'cpu'), (2.0, 'gpu')])
+def test_a_worker_not_running_is_placed_by_the_room_now(placing, free_gb, place):
+    """conf_1215 F-PLACE: Nunba's English order re-derived this rule (can_fit,
+    then the live worker's run_mode) and the copy drifted twice in one night
+    (rv_471c A, rv_bea1 A2).  The rule is public, the one both sides ask."""
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
+    placing.card(free_gb)
+    assert kokoro_tool.kokoro_placement() == place
+    assert placing.asked == ['tts_kokoro']
+
+
+@pytest.mark.parametrize('free_gb', [0.3, 4.0], ids=['full-card', 'room-now'])
+@pytest.mark.parametrize('run_mode', ['cpu', 'gpu'])
+def test_a_running_worker_is_where_it_was_placed_whatever_the_room_now(
+        placing, monkeypatch, run_mode, free_gb):
+    """A worker is placed at its start and keeps that place for its life
+    (kokoro_synthesize places only a worker that is not running): one on the
+    CPU stays behind playback when the card frees up (rv_bea1 A2), and one on
+    the GPU holds its own booking whatever the card reads now."""
+    placing.env(AUDIOCPP_SERVER='server.exe', AUDIOCPP_BACKEND='cuda')
+    placing.card(free_gb)
+    monkeypatch.setattr(kokoro_tool._tool, 'is_alive', lambda: True)
+    monkeypatch.setattr(kokoro_tool._tool, 'run_mode', run_mode)
+    assert kokoro_tool.kokoro_placement() == run_mode
+    assert placing.asked == []
+
+
+def test_the_voice_registry_names_kokoros_placement_and_no_other():
+    """conf_1215 F-PLACE: Nunba's voice order finds where a voice's worker
+    runs through the voice's registry spec (tool_placement, a function on its
+    tool_module), as it finds the worker itself (tool_worker_attr), so the
+    order names no engine.  Only Kokoro has a placement today."""
+    import importlib
+    from integrations.channels.media.tts_router import ENGINE_REGISTRY
+    spec = ENGINE_REGISTRY['kokoro']
+    assert getattr(importlib.import_module(spec.tool_module),
+                   spec.tool_placement) is kokoro_tool.kokoro_placement
+    assert [e for e, s in ENGINE_REGISTRY.items() if e != 'kokoro' and s.tool_placement] == []
+
+
 @pytest.mark.parametrize('said, mode, given_back', [('cpu', 'cpu', 1), ('cuda', 'gpu', 0)])
 def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkeypatch,
                                                                   said, mode, given_back):
@@ -471,15 +532,19 @@ def test_a_gpu_worker_speaking_on_the_cpu_gives_its_booking_back(placing, monkey
     gave = []
     monkeypatch.setattr(kokoro_tool._tool, 'synthesize',
                         lambda **kw: json.dumps({'device': said, 'path': 'x.wav'}))
-    monkeypatch.setattr(kokoro_tool._tool, '_release_vram', lambda: gave.append(1))
+    # Through the VRAM book's public release, as phonetic_tool's load gives
+    # its booking back (conf_1215 N5: not ToolWorker's private _release_vram).
+    monkeypatch.setattr(placing.vm.vram_manager, 'release', lambda key: gave.append(key))
     out = json.loads(kokoro_tool.kokoro_synthesize('Hello.'))
     assert out['device'] == said
     assert kokoro_tool._tool.run_mode == mode
-    assert len(gave) == given_back
+    assert gave == ['tts_kokoro'] * given_back
 
 
 def test_kokoros_gpu_budget_is_what_its_gpu_server_measured():
-    """941 MB whole-process while speaking (audio.cpp CUDA 12.4, RTX 3070
-    Laptop, 14 Dec), under the owner's 1 GB per voice."""
+    """Whole-process peak 1439 MB, held 8-79 s after READY while it spoke
+    (audio.cpp CUDA 12.4, RTX 3070 Laptop, PDH sampler 15 Dec 11:50:19-11:51:30;
+    #305).  The 941 MB of 14 Dec was one sample while speaking.  Over the
+    owner's 1 GB per voice goal (#226), which the booking must not hide."""
     from integrations.service_tools.vram_manager import VRAM_BUDGETS
-    assert VRAM_BUDGETS['tts_kokoro'][0] == 1.0
+    assert VRAM_BUDGETS['tts_kokoro'] == (1.74, 1.44)

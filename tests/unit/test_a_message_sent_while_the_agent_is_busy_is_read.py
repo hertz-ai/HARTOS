@@ -15,7 +15,8 @@ writer's interview and REUSE held the same way.
 Now /chat admits one turn at a time per agent conversation, its person first
 (hart_intelligence_entry._admit_chat_turn, hartos.helper.admit_turn;
 turn_exclusive v2, reviewed by hartos-17).  A person's message that finds the
-conversation busy is answered at once with what happens to it, its files are
+conversation busy is kept and answered at once with nothing said (owner
+2026-12-15: no canned line; the reply is empty and marked `kept`), its files are
 the agent's at once, and every message kept meanwhile is read in ONE turn
 once the conversation is free: the running turn, as it leaves, starts that
 turn (no thread waits meanwhile, D4; owner 2026-12-01: no separate keep on
@@ -155,28 +156,46 @@ def _a_persons_turn_is_running(hie, seam, user='u-busy', agent='p-busy'):
 
 # -- a person's messages to a busy conversation ---------------------------------
 
-def test_a_message_to_a_busy_conversation_is_kept_not_sent_back(hie, seam):
-    """THE REGRESSION (10:52:26): the message is answered at once with what
-    happens to it, and it is not run beside the running turn."""
+def test_a_message_to_a_busy_conversation_is_kept_with_nothing_said(hie, seam):
+    """THE REGRESSION (10:52:26): the message is not run beside the running
+    turn and not sent back.  Owner 2026-12-15: it is kept and read with the
+    running turn, and the app says no sentence of its own about that ("This
+    conversation is still answering an earlier message. I have this message
+    too ..." is gone).  So it is answered at once exactly as a kept open-mic
+    final is: no words, `kept` true, and not marked held."""
     first = _a_persons_turn_is_running(hie, seam)
 
     status, reply = _ask(hie, _body('I already uploaded all photos',
                                     'msg_1795670546333_m4evcj'))
 
-    assert len(seam.turns) == 1, 'the message ran beside the running turn'
-    assert status == 200, reply
-    text = reply.get('response') or reply.get('text') or ''
-    assert SEND_AGAIN not in text, text
-    assert text.startswith('This conversation is still answering an earlier message'), text
-    assert 'I have this message too' in text
-    # rv_4c0b F3: the words may join the running turn (hartos.helper
-    # .joins_kept_words) and be answered in its reply, so the line promises
-    # no separate message.
-    assert 'as a new message' not in text, text
-    assert 'along with that one, or right after it' in text, text
-    assert reply.get('held') is True, reply
+    # Looked at while the first turn still runs, judged once the kept message
+    # was read: a failure here never leaves a kept turn to start after the
+    # seam is gone.
+    ran_beside = len(seam.turns)
+    voiced = hie._tts_synthesize_and_publish.called
     seam.release.set()
     first.join(WAIT)
+    assert seam.wait_for(2), 'the kept message was never read'
+    _settle(hie)
+    assert seam.turns[1]['prompt'] == 'I already uploaded all photos'
+    assert ran_beside == 1, 'the message ran beside the running turn'
+    assert status == 200, reply
+    assert not (reply.get('response') or reply.get('text')), \
+        'the app said a sentence of its own for a kept message'
+    assert reply.get('kept') is True, reply
+    assert reply.get('request_id') == 'msg_1795670546333_m4evcj', reply
+    # The kept ack is not a held reply: the two marks stay apart.
+    assert 'held' not in reply, reply
+    assert not voiced, 'a voice was made for a kept message'
+
+
+def test_no_sentence_is_left_for_a_kept_message():
+    """Owner 2026-12-15: the app never speaks a canned sentence for a message
+    it kept.  The hold's one sentence left is the one a turn that did NOT
+    read its message answers (background work, the inner hold), which asks
+    for the message again."""
+    from core import agent_tools
+    assert SEND_AGAIN in agent_tools.held_for_another_turn_reply()
 
 
 def test_three_messages_while_busy_are_read_as_one_turn_in_order(hie, seam):
@@ -419,7 +438,7 @@ def test_the_kept_turns_answer_is_published_not_returned(hie):
              'request_id': 'msg_2', 'words': 'mom and dad too',
              'headers': {'Authorization': 'Bearer t2'}, 'peer': '192.168.0.41'}]
     with patch.object(hie, '_replay_chat',
-                      side_effect=lambda b, h, a=None: sent.append((b, h, a)) or (
+                      side_effect=lambda b, h, a=None, heard=None: sent.append((b, h, a)) or (
                           200, {'response': 'I see the five photos you sent.'})), \
             patch('core.peer_link.crossbar_publish.publish_agent_message',
                   side_effect=lambda **k: published.append(k) or True):
@@ -431,8 +450,11 @@ def test_the_kept_turns_answer_is_published_not_returned(hie):
     assert body['media_mode'] == 'audio'
     assert headers == {'Authorization': 'Bearer t1'}, 'the credential was not carried'
     assert remote_addr == '192.168.0.40', 'the replay did not come from where the request did'
+    # This replay's stand-in spoke nothing, so nothing marks the answer as
+    # voiced (test_a_kept_turns_reply_is_heard_once runs the real _chat_reply).
     assert published == [{'text': 'I see the five photos you sent.', 'user_id': '10202',
-                          'request_id': 'msg_2', 'prompt_id': '95568353503'}]
+                          'request_id': 'msg_2', 'prompt_id': '95568353503',
+                          'voiced': False}]
 
 
 # -- review rv_303's MUSTs -------------------------------------------------------
@@ -463,7 +485,8 @@ def test_the_replay_meets_the_gate_as_the_request_did(hie, seam):
             hie._replay_chat(body, {}, '192.168.0.40')
     assert seen[0] == ('127.0.0.1', 'localhost:5000', 'Bearer t1'), seen
     assert status == 500
-    assert environs == [{'REMOTE_ADDR': '192.168.0.40'}], environs
+    from core.peer_link.crossbar_publish import KEPT_REPLAY_ENVIRON
+    assert environs == [{'REMOTE_ADDR': '192.168.0.40', KEPT_REPLAY_ENVIRON: {}}], environs
     with hie.app.test_request_context('/chat', method='POST', json={},
                                       headers={'Host': 'hartos.sock'},
                                       environ_base={'REMOTE_ADDR': '192.168.0.40'}):
@@ -631,12 +654,13 @@ def test_a_message_whose_reading_turn_cannot_start_is_still_read(hie, seam):
     with _no_waiting_thread_can_start():
         status, reply = _ask(hie, _body('are you there', 'msg_1795671200002_pppppp'))
         text = reply.get('response') or reply.get('text') or ''
-        assert status == 200 and 'I have this message too' in text, reply
-        assert SEND_AGAIN not in text and 'say it again' not in text.lower(), reply
-        assert len(seam.turns) == 1, 'the kept message ran beside the running turn'
+        ran_beside = len(seam.turns)
         seam.release.set()
         first.join(WAIT)
     assert seam.wait_for(2), 'the kept message was never read'
+    assert ran_beside == 1, 'the kept message ran beside the running turn'
+    # Kept with nothing said (owner 2026-12-15: no canned line).
+    assert status == 200 and reply.get('kept') is True and not text, reply
     assert seam.turns[1]['prompt'] == 'are you there'
     assert seam.turns[1]['request_id'] == 'msg_1795671200002_pppppp'
     assert ('u-busy_p-busy', hie._CHAT_TURN_GROUP) not in helper.TURN_WAITERS
@@ -863,7 +887,7 @@ def test_a_kept_final_under_an_open_question_is_read_with_the_typed_ones(hie):
     with patch('core.llm_json.ask_model_json',
                side_effect=AssertionError('a model judged the final')), \
             patch.object(hie, '_replay_chat',
-                         side_effect=lambda body, *_a: replayed.append(body)
+                         side_effect=lambda body, *_a, **_k: replayed.append(body)
                          or (200, {'response': 'Great, ball!'})), \
             patch('core.peer_link.crossbar_publish.publish_agent_message', return_value=True):
         hie._read_kept_messages('u1', 'p1', kept)

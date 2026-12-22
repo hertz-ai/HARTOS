@@ -61,19 +61,19 @@ MODE_LADDER: Dict[str, Tuple[str, ...]] = {
     'whisper_large': ('gpu', 'cpu'),
 }
 #: A live session (a person watching) needs this real-time factor or better: frames made per
-#: frame shown.  Below it the face lags its voice, which is worse than the voice alone.
+#: frame shown.  A mode that cannot reach it here is not started for a live turn (_live_enough).
 LIVE_RTF = 1.0
-#: The 'gpu' mode's speed gates a live face only once this many runs are kept (typical_rtf: their
-#: median); fewer, and the mode is judged by its fit alone, as an unmeasured 'gpu' always was.
+#: A live mode's speed gates it only once this many runs are kept (_live_enough); fewer, and the
+#: mode is judged by its fit alone, as an unmeasured 'gpu' always was.
 MIN_RUNS_FOR_SPEED = 3
 #: A 'gpu' mode refused only for its typical speed is tried again this often, for this long
 #: (_speed_probe_open): new runs can then replace old slow readings.
 SPEED_PROBE_EVERY_S = 3600.0
 SPEED_PROBE_WINDOW_S = 600.0
 #: The speed kept per (model, mode) is the MINIMUM of the last RTF_SAMPLES runs on this machine:
-#: one slow run (a busy CPU) is enough to keep a live face off an OFFLOAD mode.  The 'gpu' mode is
-#: gated by typical_rtf instead (the median, after MIN_RUNS_FOR_SPEED runs): the minimum let one
-#: slow run turn the live face off for good, since no later run could replace it.
+#: one slow run (a busy CPU) is enough to keep a live face off an OFFLOAD mode.  The 'gpu' and
+#: 'igpu' modes are gated by the second-best kept run instead (_live_enough, after
+#: MIN_RUNS_FOR_SPEED runs): the minimum let one slow run turn the live face off for good.
 RTF_SAMPLES = 5
 #: Over a mode's measured CUDA peak (torch's allocated peak): activations beyond the steady peak --
 #: the same 0.3 GB get_effective_budget allows over a measured model size.  It does NOT cover the
@@ -158,9 +158,13 @@ VRAM_BUDGETS: Dict[str, Tuple[float, float]] = {
     "tts_indic_parler":     (2.0,  1.8),    # 21 Indic languages + English
     "tts_cosyvoice3":       (4.0,  3.5),    # zh/ja/ko/de/es/fr/it/ru, zero-shot
     "tts_chatterbox_ml":    (14.0, 12.0),   # 23 languages, needs 16GB+
-    "tts_kokoro":           (1.0,  0.2),    # 82M neural English, CPU or GPU; audio.cpp
-                                             # CUDA 12.4 measured 941 MB whole-process
-                                             # while speaking (RTX 3070 Laptop, 14 Dec)
+    "tts_kokoro":           (1.74, 1.44),   # 82M neural English, CPU or GPU; audio.cpp
+                                             # CUDA 12.4 whole-process peak 1439 MB, held
+                                             # 8-79 s after READY while it spoke (PDH,
+                                             # RTX 3070 Laptop, 15 Dec 11:50:19-11:51:30);
+                                             # 941 MB speaking on 14 Dec.  Booked at 0.2
+                                             # it restarted on the GPU into a loading
+                                             # face's room (#305).
     "tts_neutts":           (0.7,  0.4),    # NeuTTS Air 748M, Q4 GGUF ~600MB
                                              # — CPU-friendly (RTF<0.5 on i5),
                                              # GPU optional.  Budget covers
@@ -655,16 +659,16 @@ class VRAMManager:
         import threading as _threading  # noqa: E402  (runtime deferred)
         self._alloc_lock = _threading.RLock()
 
-        # Where the chat model is going, said by whoever decides it (see
-        # llm_start_began).  Nothing said: no reserve.
-        self._llm_placement: str = LLM_PLACEMENT_UNKNOWN
-        # Starts of the chat model under way, and where the last one that
-        # worked left it (llm_start_began / llm_start_ended).
-        self._llm_starts: int = 0
-        self._llm_start_outcome: Optional[str] = None
-        # The MODE_LADDER['llm_main'] mode the starts under way said they land in, and the mode
-        # the chat model's server last started in (llm_mode).  None: no start said one.
-        self._llm_start_mode: Optional[str] = None
+        # The starts under way, by ledger key: one entry per start, the
+        # MODE_LADDER mode it said (None: it said none).  The one record of "a
+        # start of this row is under way" for the chat model (llm_start_began ..
+        # llm_start_ended, its key LLM_LEDGER_KEY) and every other row
+        # (start_began .. start_ended, #305): each other row holds its whole
+        # booking in llm_reserve_gb until its last start has ended (#324).
+        self._starts_under_way: Dict[str, List[Optional[str]]] = {}
+        # The MODE_LADDER['llm_main'] mode of the last start of the chat model that served
+        # (llm_mode); where it goes follows from it and the starts under way (llm_placement).
+        # None: no start in this process has served.
         self._llm_mode: Optional[str] = None
         # The free VRAM the chat model's server was spawned onto (its own fresh read) and the
         # other ledger rows then (llm_spawn_began).  None: no spawn said, the whole room is held.
@@ -864,7 +868,7 @@ class VRAMManager:
         """A run of ``tool_name`` in ``mode`` on this machine: its peak (the MAX seen is kept; CUDA
         memory for a CUDA mode, system RAM for 'igpu' and 'cpu': mode_footprint_gb) and its
         real-time factor (the last RTF_SAMPLES are kept; for a live face the minimum decides an
-        offload mode, the median (typical_rtf) the 'gpu' mode).
+        offload mode, the second-best run (_live_enough) the 'gpu' and 'igpu' modes).
         Out-of-range values are ignored, as record_actual_usage ignores them.
 
         ``absent``: a start in ``mode`` found no device of its kind here (an 'igpu' start whose
@@ -960,7 +964,7 @@ class VRAMManager:
             return True
         return self._speed_probe_open(tool_name, 'cpu')
 
-    def _speed_probe_open(self, tool_name: str, mode: str = 'gpu') -> bool:
+    def _speed_probe_open(self, tool_name: str, mode: str = 'gpu', stamp: bool = True) -> bool:
         """The 'gpu' mode fits but its typical speed is under real time: try it once per
         SPEED_PROBE_EVERY_S anyway, for SPEED_PROBE_WINDOW_S (long enough for the setup's own
         second look), so new runs can replace old readings.  Without a way back, a machine whose
@@ -981,6 +985,8 @@ class VRAMManager:
         if opened is not None and now - opened < SPEED_PROBE_WINDOW_S:
             return True
         if opened is None or now - opened >= SPEED_PROBE_EVERY_S:
+            if not stamp:
+                return True
             probe[key] = now
             logger.info(f"{tool_name}: its {mode} mode measured under real time here; trying it "
                         f"once more to measure it again")
@@ -991,7 +997,8 @@ class VRAMManager:
         """The speed ``tool_name`` usually runs at in ``mode`` here: the median of the kept runs,
         once at least MIN_RUNS_FOR_SPEED are kept; None before that (unmeasured).
 
-        For the live 'gpu' gate (_suggest_measured_mode).  The minimum let one slow run decide:
+        For the CPU rule (cpu_keeps_up); the live 'gpu' gate asks _live_enough.  The minimum let
+        one slow run decide:
         a face made while the chat model wrote the next message, or the first run of a cold model
         (the warm session after setup), measured under real time, the gpu mode was then skipped,
         nothing else qualified, the face was never set up again, and no new run could replace the
@@ -1003,15 +1010,49 @@ class VRAMManager:
         mid = len(runs) // 2
         return runs[mid] if len(runs) % 2 else (runs[mid - 1] + runs[mid]) / 2
 
-    def _live_enough(self, tool_name: str, mode: str) -> bool:
-        """``mode`` may take a live turn: its typical speed is real time or better (typical_rtf);
-        or it is not measured enough yet, so its first runs measure it; or its hourly retry is open
-        (_speed_probe_open).  The 'gpu' mode's rule, for any mode that is judged the same way (the
-        integrated GPU), so the rule is not copied."""
-        rtf = self.typical_rtf(tool_name, mode)
-        if rtf is None or rtf >= LIVE_RTF:
+    def _live_enough(self, tool_name: str, mode: str, stamp: bool = True) -> bool:
+        """``mode`` may take a live turn: two of its kept runs reached real time (the second-best
+        run); or it is not measured enough yet (MIN_RUNS_FOR_SPEED), so its first runs measure it;
+        or its hourly retry is open (_speed_probe_open).  The 'gpu' mode's rule, for any mode that
+        is judged the same way (the integrated GPU), so the rule is not copied.
+
+        Not the median (typical_rtf): a run shares the card with whatever else runs then, and
+        sharing only ever makes it slower, so the fast runs are what the card can do.  On the
+        desktop, 17 Dec 2026, the face made 37.4 fps while the chat model was quiet and 17.1 fps
+        while it wrote (it needs 25); three slow runs of five refused it with memory free (#316).
+        Two runs, not one: one reading covers a few seconds of one reply.  A reply made while the
+        card is shared can still lag its voice; that is the cost.  The CPU rule (cpu_keeps_up,
+        owner 30 Nov) still reads the typical run."""
+        runs = sorted((self._mode_row(tool_name, mode) or {}).get('rtf') or [])
+        if len(runs) < MIN_RUNS_FOR_SPEED or runs[-2] >= LIVE_RTF:
             return True
-        return self._speed_probe_open(tool_name, mode)
+        return self._speed_probe_open(tool_name, mode, stamp=stamp)
+
+    def _mode_keeps_live(self, tool_name: str, mode: str, stamp: bool = True) -> bool:
+        """The speed half of a live ask of ``mode``: 'gpu' and 'igpu' by _live_enough, 'cpu' by
+        the CPU rule (cpu_keeps_up), any other mode (a CUDA offload) by the minimum of its kept
+        runs at real time or better, never guessed.  ``stamp`` False ('gpu' and 'igpu' only; the
+        CPU rule always stamps): an hourly retry that is due answers True without being opened,
+        for a caller that only asks (live_turn_can_use_gpu_room, which never asks 'cpu')."""
+        if mode in ('gpu', 'igpu'):
+            return self._live_enough(tool_name, mode, stamp=stamp)
+        if mode == 'cpu':
+            return self.cpu_keeps_up(tool_name)
+        _peak, rtf = self.mode_measurement(tool_name, mode)
+        return rtf is not None and rtf >= LIVE_RTF
+
+    def live_turn_can_use_gpu_room(self, tool_name: str) -> bool:
+        """True when a live turn of ``tool_name`` could run in GPU room made for it: one of its
+        CUDA modes (MODE_LADDER, not 'igpu' or 'cpu') keeps real time by the speed half the start
+        asks (_mode_keeps_live).  A tool with no ladder is not judged here (True).  Asked before
+        room is made, so a start the speed rule will refuse moves no other model (#319: 17 Dec
+        the chat model was restarted twice, 36 s and 27 s, for a face refused at its start).
+        Opens no hourly retry: the start does, within its window."""
+        modes = MODE_LADDER.get(tool_name)
+        if not modes:
+            return True
+        return any(self._mode_keeps_live(tool_name, m, stamp=False)
+                   for m in modes if m not in ('igpu', 'cpu'))
 
     def vulkan_present(self) -> Optional[Tuple[int, int]]:
         """The Vulkan loader's (size, mtime_ns) when a GPU driver installed one here, else None.
@@ -1465,11 +1506,12 @@ class VRAMManager:
 
     # ── The chat model's room ───────────────────────────────────
 
-    def llm_start_began(self, on_gpu: bool, mode: Optional[str] = None) -> None:
-        """Say a start of the chat model is under way, and whether it lands
-        on the GPU.  ``mode``: the MODE_LADDER['llm_main'] mode it starts in, when
-        the start says one; llm_reserve_gb then holds that mode's need, and
-        llm_mode answers it once the start has served (projector_offload.md B2:
+    def llm_start_began(self, mode: str) -> None:
+        """Say a start of the chat model is under way, in ``mode``: the
+        MODE_LADDER['llm_main'] mode it starts in.  A mode on the GPU (every
+        mode but 'cpu_only', HARTOS's word for off the GPU) holds that mode's
+        need in llm_reserve_gb while the start is under way, and llm_mode
+        answers the mode once the start has served (projector_offload.md B2:
         a restart into 'cpu_projector' holds 'cpu_projector''s room, not the
         whole 4B's).  Called at the decision, before anything else is started
         beside it, so a voice or a face that asks first is told the room is
@@ -1478,51 +1520,122 @@ class VRAMManager:
         llama-servers started at :31 on top of it, and the card ran at 7.7
         of 8 GB with audio stuttering.
 
-        Every began has one llm_start_ended.  Starts may overlap (boot says
-        it once, then each start says it): room is held from the first GPU
-        one until the last has ended."""
+        Every began has one llm_start_ended, which says the same mode.
+        Starts may overlap (boot says one, then each start says one; Nunba
+        says it before its start lock): each keeps its own mode, and room is
+        held while any GPU one is under way, as much as the largest need
+        among them (#324: a 'gpu' spawn still filling the card is not let go
+        by a later 'cpu_only' start)."""
         with self._alloc_lock:
-            if self._llm_starts == 0:
-                self._llm_start_outcome = None
-                self._llm_start_mode = None
-            self._llm_starts += 1
-            if mode is not None:
-                self._llm_start_mode = mode
-            if on_gpu:
-                self._llm_placement = LLM_PLACEMENT_PENDING_GPU
-            elif self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
-                self._llm_placement = LLM_PLACEMENT_NOT_ON_GPU
+            self._starts_under_way.setdefault(LLM_LEDGER_KEY, []).append(mode)
 
-    def llm_start_ended(self, started: bool, on_gpu: bool = False) -> None:
-        """Close one llm_start_began.  ``started``: a server is serving.
+    def llm_start_ended(self, started: bool, mode: Optional[str] = None) -> None:
+        """Close one llm_start_began: the start that said ``mode``.
+        ``started``: a server is serving, in that mode; llm_mode answers it
+        from here.  An end that says no mode, or one no start under way
+        said (a last-resort close that cannot know it), ends the start
+        lowest on the ladder, so a GPU start's hold is never ended early.
         When the last start under way has ended the hold ends with it,
-        whatever the ledger row says: on the GPU where one of them left a
-        server there, off it where one left it on the CPU, unknown where
-        none worked.  A hold never outlives the starts that asked for it
-        (review of 0157e7492: a model switch books the row as 0.0, and a
-        hold read off the row alone stayed on all session)."""
+        whatever the ledger row says (review of 0157e7492: a model switch
+        books the row as 0.0, and a hold read off the row alone stayed on
+        all session)."""
         with self._alloc_lock:
-            if started:
-                self._llm_start_outcome = (LLM_PLACEMENT_ON_GPU if on_gpu
-                                           else LLM_PLACEMENT_NOT_ON_GPU)
-                if self._llm_start_mode is not None:
-                    self._llm_mode = self._llm_start_mode
-            self._llm_starts = max(0, self._llm_starts - 1)
-            if self._llm_starts == 0:
-                self._llm_placement = (self._llm_start_outcome
-                                       or LLM_PLACEMENT_UNKNOWN)
-                self._llm_start_outcome = None
-                self._llm_start_mode = None
+            starts = self._starts_under_way.get(LLM_LEDGER_KEY)
+            if starts:
+                ladder = MODE_LADDER.get(LLM_BUDGET_KEY, ())
+                ended = mode if mode in starts else max(
+                    starts, key=lambda m: ladder.index(m) if m in ladder else len(ladder))
+                starts.remove(ended)
+                mode = mode or ended
+            if started and mode is not None:
+                self._llm_mode = mode
+            if not starts:
+                self._starts_under_way.pop(LLM_LEDGER_KEY, None)
                 self._llm_spawn_free = None
                 self._llm_spawn_rows = {}
 
+    def start_began(self, tool_name: str) -> bool:
+        """Say a start of ``tool_name``'s model is under way: from here until
+        start_ended (or release) its whole booking is held in llm_reserve_gb,
+        the one figure free_vram_for and ModelOrchestrator.select_best
+        subtract, so a placement asked meanwhile does not take the room the
+        model is about to fill (#305, installed #52 15 Dec: a face booked
+        1.0 GB at 11:49:05 and was loading; Kokoro's next line read 2.25 GB
+        free, started on the GPU and grew to 1439 MB beside it).  Starts of
+        one row may overlap: it is held until the last has ended.  The chat
+        model's starts are said by llm_start_began / llm_start_ended, in the
+        same record, so its keys answer False here.
+        Returns True when the start was marked, for the caller's
+        ``finally: if said: start_ended(...)``.  Call it right before the
+        start, after any gate that may return early."""
+        key = _ledger_key(tool_name)
+        if key == LLM_LEDGER_KEY:
+            return False
+        with self._alloc_lock:
+            self._starts_under_way.setdefault(key, []).append(None)
+        return True
+
+    def start_ended(self, tool_name: str) -> None:
+        """Close start_began for ``tool_name``: its model is up, or the start
+        failed.  Ending a mark moves the ledger revision, the ledger's own
+        rule for a model landing on the card, so the next reading is a fresh
+        probe that shows it, never the one taken while it loaded (rv_305h F1:
+        that reading told Kokoro "gpu" with 1.25 GB really free against its
+        1.74 GB need).  Safe to call more than once: an end with no start
+        under way moves nothing (the face's start is ended from up to five
+        places).  The chat model's starts are ended by llm_start_ended."""
+        with self._alloc_lock:
+            key = _ledger_key(tool_name)
+            if key == LLM_LEDGER_KEY:
+                return
+            starts = self._starts_under_way.get(key)
+            if starts:
+                starts.pop()
+                if not starts:
+                    del self._starts_under_way[key]
+                self._allocations.changed_seq += 1
+
+    def start_under_way(self, tool_name: str) -> bool:
+        """start_began has marked ``tool_name`` and nothing has ended it: its
+        start is on its way.  The one record a caller asks "is it still
+        starting" (the face's setup gate, rv_jvface F1), never a second one.
+        Read without _alloc_lock, as get_allocations reads its dict: one
+        C-level read under the GIL, never behind a slow allocate()
+        (rv_305h m1).  The chat model's keys answer its llm_start_began."""
+        return bool(self._starts_under_way.get(_ledger_key(tool_name)))
+
+    def _starting_rows(self) -> set:
+        """The ledger keys other than the chat model's whose start is under
+        way, read from a copy (one C-level copy, without _alloc_lock, as
+        start_under_way).  The chat model's room is held by
+        llm_whole_room_gb and its spawn baseline, never again as a row."""
+        return {k for k, starts in list(self._starts_under_way.items())
+                if starts and k != LLM_LEDGER_KEY}
+
+    def _llm_gpu_starts(self) -> List[str]:
+        """The modes on the GPU said by the chat model's starts under way
+        (every mode but 'cpu_only'), read from a copy without _alloc_lock."""
+        return [m for m in list(self._starts_under_way.get(LLM_LEDGER_KEY) or ())
+                if m != 'cpu_only']
+
     def llm_placement(self) -> str:
-        return self._llm_placement
+        """Where the chat model goes, read from the one record: on its way to
+        the GPU while a start under way said a mode on it; off it while every
+        start under way said 'cpu_only'; else where the last start that
+        served left it (llm_mode), unknown when none has."""
+        if self._llm_gpu_starts():
+            return LLM_PLACEMENT_PENDING_GPU
+        if self._starts_under_way.get(LLM_LEDGER_KEY):     # every start under way: 'cpu_only'
+            return LLM_PLACEMENT_NOT_ON_GPU
+        if self._llm_mode is None:
+            return LLM_PLACEMENT_UNKNOWN
+        return LLM_PLACEMENT_NOT_ON_GPU if self._llm_mode == 'cpu_only' else LLM_PLACEMENT_ON_GPU
 
     def llm_mode(self) -> Optional[str]:
-        """The MODE_LADDER['llm_main'] mode the chat model's server last started
-        in, as that start said (llm_start_began); None when no start in this
-        process said one (a server started elsewhere and adopted)."""
+        """The MODE_LADDER['llm_main'] mode of the last start of the chat
+        model that served, as its end said (llm_start_ended); kept across a
+        start that failed; None when no start in this process has served (a
+        server started elsewhere and adopted)."""
         return self._llm_mode
 
     def llm_spawn_began(self, free_before_gb: float) -> None:
@@ -1540,26 +1653,32 @@ class VRAMManager:
 
     def llm_whole_room_gb(self) -> float:
         """The whole room of a chat model that is on its way to the GPU: the
-        need of the mode its start said (mode_need_gb), else the llm_main
-        budget's min_vram, as before modes; zero when llm_reserve_gb's two
-        rules say nothing is held.  For a reader that asks what the card can
-        ever give beside it (Nunba's voice gate, _a_swap_could_make_room),
-        not what measured free does not show yet (llm_reserve_gb)."""
-        if self._llm_placement != LLM_PLACEMENT_PENDING_GPU:
+        largest need among the modes its starts under way said on the GPU
+        (mode_need_gb; the llm_main budget's min_vram where a mode has none,
+        as before modes); zero when llm_reserve_gb's two rules say nothing
+        is held.  For a reader that asks what the card can ever give beside
+        it (Nunba's voice gate, _a_swap_could_make_room), not what measured
+        free does not show yet (llm_reserve_gb)."""
+        modes = self._llm_gpu_starts()
+        if not modes:
             return 0.0
         if (self._allocations.get(LLM_LEDGER_KEY) or 0.0) > 0:
             return 0.0
-        mode = self._llm_start_mode
-        if mode is not None and mode in MODE_LADDER.get(LLM_BUDGET_KEY, ()):
-            need = self.mode_need_gb(LLM_BUDGET_KEY, mode)
-            if need is not None:
-                return float(need)
+        ladder = MODE_LADDER.get(LLM_BUDGET_KEY, ())
+        needs = [self.mode_need_gb(LLM_BUDGET_KEY, m) if m in ladder else None for m in set(modes)]
+        if all(n is not None for n in needs):
+            return float(max(needs))
         effective = self.get_effective_budget(LLM_BUDGET_KEY)
-        return float(effective[0]) if effective else 0.0
+        floor = float(effective[0]) if effective else 0.0
+        return max([floor] + [float(n) for n in needs if n is not None])
 
     def llm_reserve_gb(self) -> float:
-        """GB held back for a chat model that is on its way to the GPU: what
-        measured free VRAM does not show of it yet.  Its whole room
+        """GB held back for models on their way to the GPU: what measured free
+        VRAM does not show of them yet.  Two parts.  Every ledger row whose
+        start is under way (start_began .. start_ended / release) holds its
+        whole booking (#305), never counted twice beside the chat model's
+        spawn; free_vram_for takes the asker's own row back out.  The chat
+        model on its way holds what follows.  Its whole room
         (llm_whole_room_gb) until its spawn has said its baseline
         (llm_spawn_began); from then, less what the spawn has put on the card
         since: the spawn's free, less free now, less what other rows booked
@@ -1577,24 +1696,39 @@ class VRAMManager:
         its row: once it has, measured free VRAM already excludes it and
         subtracting again is a double count (measured 2026-09-16: free 3.11
         GB with the server holding 4.83 GB gave every selection 0.00)."""
+        allocations = self.get_allocations()
+        starting = self._starting_rows()
+        # Every other row still starting holds its whole booking (#305), once:
+        # it is left out of 'added' below, so a row booked after the chat
+        # model's spawn baseline is not held twice (rv_d305d G7).
+        rows_held = sum(allocations.get(k, 0.0) for k in starting)
         whole = self.llm_whole_room_gb()
         spawn_free, spawn_rows = self._llm_spawn_free, self._llm_spawn_rows
         if not whole or spawn_free is None:
-            return whole
+            return whole + rows_held
         added = sum(max(0.0, gb - spawn_rows.get(k, 0.0))
-                    for k, gb in self.get_allocations().items()
-                    if k not in (LLM_LEDGER_KEY, LLM_BUDGET_KEY))
+                    for k, gb in allocations.items()
+                    if k not in (LLM_LEDGER_KEY, LLM_BUDGET_KEY) and k not in starting)
         loaded = max(0.0, spawn_free - self.get_free_vram() - added)
-        return max(0.0, whole - loaded)
+        return max(0.0, whole - loaded) + rows_held
 
     def free_vram_for(self, tool_name: str) -> float:
         """Free VRAM ``tool_name`` may count on: what is measured free, less
-        the room held for a chat model on its way (never held against the
-        chat model's own keys).  The one figure for can_fit and the offload
+        the room held for models on their way (llm_reserve_gb: the chat model,
+        never held against its own keys; every row still starting, never
+        held against itself).  The one figure for can_fit and the offload
         suggestions, so a tool is not told "gpu" by one and refused by the
         other."""
-        held = (0.0 if tool_name in (LLM_LEDGER_KEY, LLM_BUDGET_KEY)
-                else self.llm_reserve_gb())
+        if tool_name in (LLM_LEDGER_KEY, LLM_BUDGET_KEY):
+            held = 0.0
+        else:
+            held = self.llm_reserve_gb()
+            # Never the asker's own room: a starting row asking for itself
+            # (the face's own mode pick during its own start) is not told its
+            # booking is taken (rv_d305d G1).
+            key = _ledger_key(tool_name)
+            if key in self._starting_rows():
+                held = max(0.0, held - self.get_allocations().get(key, 0.0))
         return self.get_free_vram() - held
 
     # ── Allocation ───────────────────────────────────────────────
@@ -1627,19 +1761,26 @@ class VRAMManager:
         Lock-serialized: check-then-mutate must be atomic so two
         parallel allocations can't both win can_fit().  can_fit reads
         measured free VRAM, which does not count a row booked for a model
-        that has not loaded yet; the one model known ahead of its load,
-        the chat model, is held back by llm_reserve_gb.
+        that has not loaded yet; the models known ahead of their load (the
+        chat model, and every row whose start_began is open) are held back
+        by llm_reserve_gb.
         """
         with self._alloc_lock:
             if tool_name in self._allocations:
                 return True
             if not self.can_fit(tool_name):
                 held = self.get_free_vram() - self.free_vram_for(tool_name)
+                # Name who holds it (llm_reserve_gb's two parts), never the asker.
+                holders = [k for k in self._starting_rows()
+                           if k != _ledger_key(tool_name)
+                           and self._allocations.get(k)]  # a 0 GB start holds nothing (rv_305h m2)
+                if self.llm_whole_room_gb():
+                    holders.insert(0, 'the chat model')
                 logger.warning(
                     f"VRAM rejected: {tool_name} won't fit "
                     f"(free={self.get_free_vram():.1f}GB"
-                    + (f", {held:.1f}GB of it held for the chat model that "
-                       f"is starting" if held else "") + ")")
+                    + (f", {held:.1f}GB of it held for {', '.join(holders)} "
+                       f"still starting" if held else "") + ")")
                 return False
             effective = self.get_effective_budget(tool_name)
             model_gb = effective[1] if effective else 0.0
@@ -1651,6 +1792,9 @@ class VRAMManager:
         """Release VRAM reservation for a tool."""
         with self._alloc_lock:
             freed = self._allocations.pop(tool_name, 0.0)
+            key = _ledger_key(tool_name)
+            if key != LLM_LEDGER_KEY:      # llm_start_ended ends the chat model's starts
+                self._starts_under_way.pop(key, None)
             if freed:
                 logger.info(f"Released {freed} GB VRAM from {tool_name}")
 
@@ -1826,13 +1970,13 @@ class VRAMManager:
                     continue
                 if not self._ram_covers(tool_name, mode, _ram()):
                     continue
-                if need == 'live' and not self._live_enough(tool_name, mode):
+                if need == 'live' and not self._mode_keeps_live(tool_name, mode):
                     continue
                 return mode
             if mode == 'cpu':
                 if not self._ram_covers(tool_name, mode, _ram()):
                     continue
-                if need == 'live' and not self.cpu_keeps_up(tool_name):
+                if need == 'live' and not self._mode_keeps_live(tool_name, mode):
                     continue
                 return mode
             if not cuda:
@@ -1850,14 +1994,8 @@ class VRAMManager:
             if ((self._mode_row(tool_name, mode) or {}).get('share_gb')
                     and not self._ram_covers(tool_name, mode, _ram())):
                 continue
-            if need == 'live':
-                if mode == 'gpu':
-                    if not self._live_enough(tool_name, mode):
-                        continue
-                else:
-                    _peak, rtf = self.mode_measurement(tool_name, mode)
-                    if rtf is None or rtf < LIVE_RTF:
-                        continue
+            if need == 'live' and not self._mode_keeps_live(tool_name, mode):
+                continue
             return mode
         return "cpu_only"
 

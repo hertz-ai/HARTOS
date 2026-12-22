@@ -1105,6 +1105,12 @@ def _one_tick(svc, describe):
             patch.object(svc, '_evaluate_visual_triggers'), \
             patch.object(vs.time, 'sleep', side_effect=_stop_after_the_pass):
         svc._description_loop()
+        # A camera caption's row is written on the service's one background
+        # thread (record_camera_caption); wait for it while the stand-ins
+        # are still in place.
+        executor = getattr(svc, '_frame_forward_executor', None)
+        if executor is not None:
+            executor.submit(lambda: None).result(timeout=10)
     return posted
 
 
@@ -1135,7 +1141,9 @@ class TestTheDescriptionLoopTick:
         svc.store.put_frame('u1', _jpeg_of(36, 48, 200), source='http:phone')
         svc.store.put_screen_frame('u1', _jpeg_of(8, 8, 90), source='desktop-capture')
         posted = _one_tick(svc, lambda user_id, frame_bytes, prompt=None: 'seen')
-        assert [p[2] for p in posted] == ['camera|http:phone', 'screen|desktop-capture']
+        # The camera row is written off the loop's thread, so the two rows
+        # may land in either order.
+        assert sorted(p[2] for p in posted) == ['camera|http:phone', 'screen|desktop-capture']
 
     def test_a_describe_that_captioned_nothing_does_not_set_the_interval(self):
         """Review of a7d79664d: five 15 s timeouts settled the interval at

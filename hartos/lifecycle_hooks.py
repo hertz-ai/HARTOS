@@ -634,7 +634,15 @@ def _record_the_persons_ask(user_prompt: str, action_id: int, flow, asked_in,
     flows, so in a later flow that value is stale, the ask is filed under the
     earlier flow, and person_waits_on in the later flow does not find it.
     That mismatch only ever re-asks the person; it never takes a wrong
-    answer."""
+    answer.
+
+    The record also keeps the id of the card the step holds open now
+    (step_open_card, read off the step's own window), when it has one:
+    person_waits_on ends the wait once that card is closed.  A step with no
+    open card keeps none and waits as before; a card that cannot be read is
+    kept as none, so the hold is never lost for it.  Nor does an ask
+    recorded before the hold: REUSE's is (_reuse_record_ask_in_window), so
+    this write is a no-op there and no REUSE ask names a card."""
     if asked_in is None:
         try:
             from hartos.threadlocal import thread_local_data
@@ -651,8 +659,15 @@ def _record_the_persons_ask(user_prompt: str, action_id: int, flow, asked_in,
         ledger = _ledger_registry.get(user_prompt)
         task = ledger.tasks.get(f"action_{action_id}") if ledger else None
         flow = getattr(task, 'recipe_flow_id', None) or 0
+    try:
+        card = (step_open_card(user_prompt, action_id) or (None, None))[1]
+    except Exception:
+        logger.warning("The open card of action %s in %s could not be read "
+                       "for its ask record; the record names none", action_id,
+                       user_prompt, exc_info=True)
+        card = None
     if not record_ask_delivered(user_prompt, action_id, asked_in, None, flow,
-                                question=question):
+                                question=question, card=card):
         logger.error(
             "Could not record that the person was asked for action %s in %s: "
             "the block holds, but after a restart their reply is not "
@@ -928,7 +943,9 @@ def record_user_answer(user_prompt: str, action_id: int, answer: str,
     refused (no record) leaves it open for the next one.  Once it is
     recorded, the question cards the session asked in that ask's turn close
     on every surface as answered in the chat (person_ask.close_asked_in;
-    design_1125 A)."""
+    design_1125 A), and for the person's own words in the chat, typed or
+    spoken, the session's cards from other turns that nothing waits on end as
+    expired (owner 2026-12-18)."""
     ledger = _ledger_registry.get(user_prompt)
     task_id = f"action_{action_id}"
     task = ledger.tasks.get(task_id) if ledger else None
@@ -977,8 +994,21 @@ def record_user_answer(user_prompt: str, action_id: int, answer: str,
         # as answered in the chat (design_1125 A, v4 N2).  Not an
         # escalation's (B2b): answered on its card, and all of a goal's turns
         # share daemon_<goal id>, which would close its other cards.
+        # The person's own words, typed or spoken, also end the session's
+        # stale cards from other turns (close_asked_in), so it is told the
+        # turns they came in: the request and the one a kept answer came in
+        # (CREATE's gate), else the running turn (REUSE's verifier hook and
+        # turn exit).  A card's answer (record_card_answers, CARD_ANSWER_KEY)
+        # is not the person's words in the chat.
         from integrations.agent_engine.person_ask import close_asked_in
-        close_asked_in(user_prompt, closed.get('request_id'), answer)
+        turns = ()
+        if not str(request_id or '').startswith(CARD_ANSWER_KEY):
+            if request_id:
+                turns = (request_id, sent_in)
+            else:
+                from core.llm_outbound_logger import turn_request_id
+                turns = (turn_request_id(),)
+        close_asked_in(user_prompt, closed.get('request_id'), answer, answered_in=turns)
     return True
 
 
@@ -1649,7 +1679,39 @@ def person_waits_on(user_prompt: str, action_id: int, flow) -> bool:
     and mark_action_waiting_for_user all write it, and only the last records
     an ask, and only when a person was asked.  Asked of one action, never a
     scan: the lowest blocked task answered action 2 with a reply meant for 3
-    (hartos-00's review of cb13208d2, item 5)."""
+    (hartos-00's review of cb13208d2, item 5).
+
+    An ask held on a card (its record names the card, _record_the_persons_ask)
+    waits only while that card can still be answered, by step_open_card's
+    rule read from the one ask store (person_ask.ask_state): 'open' waits,
+    and so does 'answered' (record_card_answers records it as the step's);
+    dismissed, expired or not found ends the wait.  The ask is then marked
+    abandoned (_abandon_open_asks), so every reader of the open ask agrees
+    and the step's next question opens a new ask.  Live 16 Dec 2026 00:33
+    IST, Reel Studio: a file card from 10 Dec that restarts had closed on
+    the tablet still held step 1, and a new request was recorded as its
+    answer.  A record that names no card (a question asked in the chat, any
+    record older than this) is read as before and still waits across a
+    restart (G5).  A card state that cannot be read keeps the wait.
+
+    CREATE only.  No REUSE ask names a card: REUSE records its ask first
+    (reuse_recipe._reuse_record_ask_in_window, with no card), so the hold's
+    own record finds one open and writes nothing.  A REUSE step whose card
+    closed still waits and takes the next reply, as before (pinned in
+    tests/unit/test_a_closed_card_stops_taking_replies.py; whether REUSE
+    keeps the card is the owner's call).
+
+    Open with the owner (review of 662a9df10, M2): the record names the
+    step's newest open card even when the step sent a chat question after
+    it, so once that card closes the chat question's wait ends too and its
+    answer after a restart is not taken.  Before 662a9df10 it was taken.
+
+    Known limit: the ask store is one process's memory, so this holds where
+    one process serves a node's asks (every launcher that runs main()).  A
+    second worker process would read another worker's open card as gone:
+    deploy/cloud/Dockerfile.prod starts 4 workers, and two compose files
+    build it (deploy/cloud/docker-compose.yml and
+    deploy/distributed/docker-compose.distributed.yml)."""
     ledger = _ledger_registry.get(user_prompt)
     task = ledger.tasks.get(f"action_{action_id}") if ledger else None
     if task is None:
@@ -1657,7 +1719,27 @@ def person_waits_on(user_prompt: str, action_id: int, flow) -> bool:
     if (getattr(task, 'status', None) != _get_ledger_task_status().BLOCKED
             or getattr(task, 'blocked_reason', None) != 'input_required'):
         return False
-    return ledger_open_ask(user_prompt, action_id, flow) is not None
+    ask = ledger_open_ask(user_prompt, action_id, flow)
+    if ask is None:
+        return False
+    card = ask.get('card')
+    if not card:
+        return True
+    try:
+        from integrations.agent_engine.person_ask import ask_state
+        status = str((ask_state(card, str(user_prompt).rsplit('_', 1)[0])
+                      or {}).get('status') or '').strip().lower()
+    except Exception:
+        logger.warning("The card %s of action %s in %s could not be read; "
+                       "the step keeps waiting", card, action_id, user_prompt,
+                       exc_info=True)
+        return True
+    if status in ('open', 'answered'):
+        return True
+    _abandon_open_asks(
+        user_prompt, action_id, flow,
+        why=f"its card {card} can no longer be answered ({status})")
+    return False
 
 
 #: The key under which a delivered question is recorded on the action's
@@ -1738,11 +1820,14 @@ def person_waits_on_ask_from(user_prompt: str, request_id) -> bool:
     return False
 
 
-def _abandon_open_asks(user_prompt: str, action_id: int) -> bool:
+def _abandon_open_asks(user_prompt: str, action_id: int, flow=None,
+                       why: str = 'the step gave up') -> bool:
     """Mark every open ask of this action abandoned, in any flow (_is_open_ask
     with no flow: a give-up ends the step's question whatever flow raised
     it), through the ledger's own context setter (the seal holds), when the
-    step gives up.  Best effort: a failed save is reverted and logged, never
+    step gives up.  With ``flow``, only that flow's open ask, and ``why``
+    says in the log what ended it (person_waits_on: the card it was held on
+    closed).  Best effort: a failed save is reverted and logged, never
     raised into the state write that called it.  The ask then stays open
     (review of 077e779b7, item 8): after a re-open it is the step's open ask
     again, record_ask_delivered opens no second one beside it, and the
@@ -1760,7 +1845,7 @@ def _abandon_open_asks(user_prompt: str, action_id: int) -> bool:
                 for e in (before.get(ASK_DELIVERED_KEY) or [])]
         changed = False
         for entry in asks:
-            if _is_open_ask(entry):
+            if _is_open_ask(entry, flow):
                 entry['abandoned'] = True
                 changed = True
         if not changed:
@@ -1771,10 +1856,10 @@ def _abandon_open_asks(user_prompt: str, action_id: int) -> bool:
             return False
         if ledger.save() is False:
             ledger.update_task_context(task_id, before, defer_save=True)
-            logger.error("Could not abandon the open ask of %s after it gave "
-                         "up: ledger persistence failed", task_id)
+            logger.error("Could not abandon the open ask of %s (%s): ledger "
+                         "persistence failed", task_id, why)
             return False
-        logger.info(f"Abandoned the open ask of {task_id}: the step gave up")
+        logger.info(f"Abandoned the open ask of {task_id}: {why}")
         return True
     except Exception as exc:
         logger.error("Abandoning the open ask of action %s in %s failed: %s",
@@ -1807,7 +1892,7 @@ def asked_part(text, limit: int = 300) -> str:
 
 def record_ask_delivered(user_prompt: str, action_id: int, request_id,
                          message_index, flow, via=None, question=None,
-                         calls_before_ask=None) -> bool:
+                         calls_before_ask=None, card=None) -> bool:
     """Record that this ask step's question reached the person in the turn
     `request_id`, pointing at the send receipt or written question at
     `message_index`.  One open ask per step and flow: while one is open this
@@ -1829,7 +1914,10 @@ def record_ask_delivered(user_prompt: str, action_id: int, request_id,
     the reply (tools_owed_after_reply): the read that found nothing is why
     the step asked, and owing it again would read nothing again and ask
     again (hartos-17's review, 2026-11-24).  None: not kept, and every tool
-    the step names is owed after the reply, as before."""
+    the step names is owed after the reply, as before.
+    ``card``: the id of the consent card the step is held on, when it is
+    held on one (_record_the_persons_ask); person_waits_on reads the wait
+    against it.  None: not kept, and the ask waits whatever any card does."""
     ledger = _ledger_registry.get(user_prompt)
     task_id = f"action_{action_id}"
     task = ledger.tasks.get(task_id) if ledger else None
@@ -1853,6 +1941,8 @@ def record_ask_delivered(user_prompt: str, action_id: int, request_id,
     }
     if calls_before_ask is not None:
         item['calls_before_ask'] = sorted(str(c) for c in calls_before_ask)
+    if card:
+        item['card'] = str(card)
     items.append(item)
     context[ASK_DELIVERED_KEY] = items
     if not ledger.update_task_context(task_id, context, defer_save=True):
