@@ -4511,16 +4511,6 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
     dated = (_parse_recall_date(start_date)[0] is not None
              or _parse_recall_date(end_date)[0] is not None)
     day_read_empty = False
-    # A date that WAS sent but cannot be read ("14 days ago") is answered
-    # with the last day too, and the answer says so: that default is for a
-    # date not sent (rv_342c N1).
-    unread = [] if dated else [
-        str(d) for d in (start_date, end_date)
-        if str(d or '').strip().lower() not in ('', 'none', 'null')]
-    note = {'note': (f"The date sent ({', '.join(unread)[:80]}) could not be "
-                     f"read, so it was not used. Without a readable date the last "
-                     f"{RECALL_DEFAULT_HOURS} hours are read first. For another "
-                     f"day, send a date like 2026-12-21.")} if unread else {}
 
     if window is not None:
         win_lo, win_hi = window
@@ -4581,7 +4571,7 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
             except Exception:
                 pass
             if results or dated or not (prompt or '').strip():
-                return _json.dumps({'res_in_filter': results, **note})
+                return _json.dumps({'res_in_filter': results})
             # The day WAS read: whatever the semantic search does, the answer
             # is never "not read" (strict) for it.
             day_read_empty = True
@@ -4628,7 +4618,7 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
             )
         except Exception:
             pass
-        return _json.dumps({**final_res, **note})
+        return _json.dumps(final_res)
     except Exception as e:
         try:
             current_app.logger.warning(
@@ -4638,7 +4628,7 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
         except Exception:
             pass
         if day_read_empty:
-            return _json.dumps({'res_in_filter': [], **note})
+            return _json.dumps({'res_in_filter': []})
         if strict:
             if window_error is not None and e is not window_error:
                 # The dated query failed first; SimpleMem's absence or
