@@ -194,6 +194,28 @@ def test_a_second_code_replaces_the_first(client, router):
     assert _verify(_claiming(Phone(user_id=ACCOUNT), code='WXYZ6789'))['status'] == 'ok'
 
 
+def test_a_phone_already_allowed_answers_a_new_code_too(client, router, monkeypatch):
+    """Back from another desktop: the box that took the code waits for
+    consent.granted, and said no phone answered while the phone was in."""
+    from integrations.social import consent_service
+    phone = Phone(user_id=ACCOUNT)
+    _type(client)
+    assert _verify(_claiming(phone))['status'] == 'ok'
+    said = []
+    monkeypatch.setattr(consent_service, '_emit', lambda topic, data, **kw: said.append((topic, data)))
+    assert _verify(_claiming(phone))['status'] == 'ok'
+    assert said == [], 'no code is open: a plain re-dial tells nobody'
+    _type(client)
+    assert _verify(_claiming(phone))['status'] == 'ok'
+    assert [(t, d['scope']) for t, d in said] == [
+        ('consent.granted', device_scope(phone.public_hex))]
+    assert _verify(_claiming(Phone(user_id=ACCOUNT)))['status'] == 'pending', 'the code is used up'
+    with db_session(commit=True) as db:
+        ConsentService.revoke_consent(db, ACCOUNT, 'device_access',
+                                      scope=device_scope(phone.public_hex))
+    assert _verify(_claiming(phone))['status'] == 'denied', 'one Block still ends it'
+
+
 def test_a_code_admits_one_phone_once(client, router):
     first, second = Phone(user_id=ACCOUNT), Phone(user_id=ACCOUNT)
     _type(client)

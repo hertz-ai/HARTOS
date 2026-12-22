@@ -548,7 +548,7 @@ def get_pairing_manager() -> PairingManager:
 # The phone makes the code, so it is never in PairingManager's file and
 # never sent: both ends turn it and the account into the relay inbox they
 # meet at and the key of the proofs they exchange there.  The phone's
-# Kotlin (PeerLinkCrypto) derives the same values; one vector pins both.
+# Kotlin (PhonePairing) derives the same values; one vector pins both.
 
 PHONE_CODE_LENGTH = 8
 _PHONE_CODE_SALT = 'hevolve-phone-pair-v1|'
