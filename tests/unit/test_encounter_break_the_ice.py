@@ -334,10 +334,10 @@ def test_a_failing_sent_check_sends_nothing(env, monkeypatch):
 
 
 def test_two_quick_taps_send_one_opener(env, monkeypatch):
-    # The second tap arrives while the first is still sending: it waits
-    # for the first to finish, then finds the opener and gets 409.
+    # The second tap arrives while the first is still sending.  Nothing in
+    # the process is shared between the two (as between two of central's
+    # workers): the first's claim on the match row refuses the second.
     import threading
-    import time as _time
     from integrations.social import encounter_api
     mid = _gps_match(env)
     real_send = encounter_api._send_icebreaker_as_dm
@@ -352,19 +352,121 @@ def test_two_quick_taps_send_one_opener(env, monkeypatch):
         if 'thread' not in second:
             second['thread'] = threading.Thread(target=tap_again)
             second['thread'].start()
-            _time.sleep(0.3)
-            second['waiting'] = second['thread'].is_alive()
+            second['thread'].join(10)
         return real_send(*a, **k)
     monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', slow_send)
 
     first = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
                                    'text': 'Hi (tap 1)'})
-    second['thread'].join(10)
     assert first.status_code == 200, first.get_json()
-    assert second['waiting'], 'the second tap did not wait for the first'
-    assert second['r'].status_code == 409
+    assert second['r'].status_code == 409, second['r'].get_json()
+    assert second['r'].get_json()['error'] == 'icebreaker already being sent'
     _, msgs = _dm_messages(env)
     assert msgs == [(A, 'Hi (tap 1)')]
+    assert _gps_encounter_payload(env, mid)['icebreaker_a']['status'] == 'sent'
+
+
+def test_a_send_that_read_the_match_before_another_workers_claim_posts_nothing(
+        env, monkeypatch):
+    # Worker 2 reads the match row (not sent), then worker 1 claims and
+    # sends the whole opener before worker 2 claims.  Worker 2's claim is
+    # conditional on the row it read, so it matches no row: no 2nd opener.
+    import threading
+    from integrations.social import encounter_api
+    mid = _gps_match(env)
+    real_claim = encounter_api._claim_icebreaker_send
+    first = {}
+
+    def other_worker_first(match, side):
+        if 'r' not in first:
+            t = threading.Thread(target=lambda: first.update(r=_post(
+                env, 'approve', {'match_id': mid, 'kind': 'proximity',
+                                 'text': 'Hi (worker 1)'})))
+            first['r'] = None
+            # Worker 2 has read the row; it reads it again inside the
+            # claim, so hold that read to before worker 1's claim.
+            from sqlalchemy import String, cast
+            from integrations.social.models import Encounter
+            seen = g_db().query(Encounter.payload, cast(
+                Encounter.latest_at, String)).filter(
+                Encounter.id == match.id).one()
+            t.start()
+            t.join(10)
+            monkeypatch.setattr(encounter_api, '_claim_read', seen,
+                                raising=False)
+        return real_claim(match, side)
+
+    def g_db():
+        from flask import g
+        return g.db
+    monkeypatch.setattr(encounter_api, '_claim_icebreaker_send',
+                        other_worker_first)
+    # The fresh read inside the claim answers what worker 2 read before.
+    from sqlalchemy.orm import Query
+    real_one = Query.one
+
+    def stale_one(self):
+        held = getattr(encounter_api, '_claim_read', None)
+        if held is not None:
+            monkeypatch.setattr(encounter_api, '_claim_read', None)
+            return held
+        return real_one(self)
+    monkeypatch.setattr(Query, 'one', stale_one)
+
+    second = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
+                                    'text': 'Hi (worker 2)'})
+    assert first['r'].status_code == 200, first['r'].get_json()
+    assert second.status_code == 409, second.get_json()
+    assert second.get_json()['error'] == 'icebreaker already being sent'
+    _, msgs = _dm_messages(env)
+    assert msgs == [(A, 'Hi (worker 1)')]
+
+
+def test_a_send_that_fails_frees_its_claim(env, monkeypatch):
+    from integrations.social import encounter_api
+    from integrations.social.conversation_service import ConversationError
+    mid = _gps_match(env)
+    real_send = encounter_api._send_icebreaker_as_dm
+
+    def blocked(*a, **k):
+        raise ConversationError('cannot start DM with blocked user')
+    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', blocked)
+    r = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
+                               'text': 'Hi'})
+    assert r.status_code == 400
+    assert _gps_encounter_payload(env, mid)['icebreaker_a']['status'] == 'pending'
+    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', real_send)
+    r = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
+                               'text': 'Hi again'})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_a_claim_whose_sender_died_is_taken_over(env, monkeypatch):
+    # A worker that claimed the send and died leaves 'sending'; after
+    # ICEBREAKER_SENDING_FOR the next Send takes it over.
+    from integrations.social import encounter_api
+    from integrations.social.models import Encounter
+    from sqlalchemy.orm.attributes import flag_modified
+    mid = _gps_match(env)
+    db = env.db()
+    row = db.query(Encounter).filter_by(context_type='proximity',
+                                        context_id=mid).one()
+    payload = dict(row.payload or encounter_api._icebreaker_payload_init())
+    since = datetime.utcnow().timestamp()
+    payload['icebreaker_a'] = {'status': 'sending', 'sending_since': since}
+    row.payload = payload
+    flag_modified(row, 'payload')
+    db.commit()
+    db.close()
+    body = {'match_id': mid, 'kind': 'proximity', 'text': 'Hi'}
+    assert _post(env, 'approve', body).status_code == 409
+    later = datetime.utcnow() + encounter_api.ICEBREAKER_SENDING_FOR \
+        + timedelta(seconds=5)
+    monkeypatch.setattr(encounter_api, '_now_dt', lambda: later)
+    r = _post(env, 'approve', body)
+    assert r.status_code == 200, r.get_json()
+    _, msgs = _dm_messages(env)
+    assert msgs == [(A, 'Hi')]
 
 
 def test_ble_opener_already_in_the_dm_is_recorded_not_resent(env):

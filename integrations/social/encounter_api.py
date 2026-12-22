@@ -64,8 +64,6 @@ import hashlib
 import logging
 import math
 import secrets
-import threading
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -831,26 +829,73 @@ def _icebreaker_kind(body: dict) -> Optional[str]:
 
 ICEBREAKER_SOURCE = 'encounter_icebreaker'
 
-# One send per match at a time, within ONE process: these striped locks
-# serialise a desktop's request threads (SQLite ignores FOR UPDATE).
-# Across processes they do nothing, and the FOR UPDATE on the match row
-# does not cover a new DM either: ConversationService.create commits
-# before send_message posts the opener, and on a server database (MySQL
-# or PostgreSQL, where with_for_update() locks) that commit releases the
-# row lock.  Two of central's workers can therefore both pass the
-# sent-check for a match whose DM does not exist yet and post two openers.
-# STILL OPEN, not fixed here: found by reading (review of #147), not run
-# on a server database; it needs a cross-process guard (a unique row per
-# match's opener, or holding the lock across the DM create).
-_SEND_LOCKS = tuple(threading.Lock() for _ in range(64))
+# One send per side of a match, across every worker and process: the
+# sender first claims the send on the match row itself with one
+# conditional UPDATE (_claim_icebreaker_send: status 'sending', only while
+# the row is still as it read it), committed before the DM is touched.
+# A second Send that read the row before the claim matches no row and is
+# refused; one that reads it after finds 'sending' and is refused.  The
+# DM cannot share a transaction with the match (ConversationService.create
+# and send_message commit on their own), so a row lock alone was released
+# before the opener was posted (review of #147); the claim is committed
+# state, so it holds on SQLite, MySQL and PostgreSQL alike.  A claim whose
+# sender died is taken over after ICEBREAKER_SENDING_FOR; the DM check
+# (_icebreaker_dm) then finds an opener it already posted.
+ICEBREAKER_SENDING_FOR = timedelta(minutes=2)
 
 
-@contextmanager
-def _one_send_per_match(match_id: str):
-    lock = _SEND_LOCKS[int(hashlib.sha256(match_id.encode()).hexdigest(), 16)
-                       % len(_SEND_LOCKS)]
-    with lock:
-        yield
+def _claim_icebreaker_send(match, side: str):
+    """Mark this side's opener 'sending' on the match row, read fresh, with
+    one conditional UPDATE that matches only while the row is still as read
+    (its latest_at, which every write to the row moves, compared as the
+    database's own text of it so no driver's datetime rounding can make it
+    differ).  ``(None, side_state)`` when this request won the send
+    (committed; side_state is this side's state before the claim), else
+    ``(why not, None)``: the 409 the caller gives."""
+    from sqlalchemy import String, cast
+    stamp_of = cast(Encounter.latest_at, String)
+    payload, stamp = g.db.query(Encounter.payload, stamp_of).filter(
+        Encounter.id == match.id).one()
+    payload = dict(payload or _icebreaker_payload_init())
+    side_state = dict(payload.get(f'icebreaker_{side}') or {})
+    if side_state.get('status') in {'sent', 'declined'}:
+        return f"icebreaker already {side_state.get('status')}", None
+    if _sending_now(side_state):
+        return 'icebreaker already being sent', None
+    now = _now_dt()
+    payload[f'icebreaker_{side}'] = dict(
+        side_state, status='sending', sending_since=now.timestamp())
+    unchanged = (Encounter.latest_at.is_(None) if stamp is None
+                 else stamp_of == stamp)
+    won = g.db.query(Encounter).filter(
+        Encounter.id == match.id, unchanged,
+    ).update({Encounter.payload: payload, Encounter.latest_at: now},
+             synchronize_session=False) == 1
+    g.db.commit()
+    if not won:
+        return 'icebreaker already being sent', None
+    match.payload, match.latest_at = payload, now
+    return None, side_state
+
+
+def _release_icebreaker_claim(match, side: str, side_state: dict) -> None:
+    """Undo _claim_icebreaker_send when no opener went out, so the person
+    can send again without waiting ICEBREAKER_SENDING_FOR."""
+    payload = dict(match.payload or _icebreaker_payload_init())
+    payload[f'icebreaker_{side}'] = side_state
+    match.payload = payload
+    match.latest_at = _now_dt()
+    flag_modified(match, 'payload')
+    g.db.commit()
+
+
+def _sending_now(side_state: dict) -> bool:
+    """True while another request's claim on this side's send is live."""
+    if side_state.get('status') != 'sending':
+        return False
+    since = side_state.get('sending_since') or 0
+    return (_now_dt().timestamp() - since
+            < ICEBREAKER_SENDING_FOR.total_seconds())
 
 
 def _icebreaker_dm(viewer_uid: str, peer_uid: str) -> Optional[str]:
@@ -972,16 +1017,12 @@ def icebreaker_approve():
     if kind is None:
         return _err("kind must be 'ble' or 'proximity'")
 
-    # Check and send under one lock, so two quick taps on Send cannot
-    # both find "not sent yet" and both post the opener.
-    with _one_send_per_match(match_id):
-        return _approve_icebreaker(uid, match_id, kind, text_val)
+    return _approve_icebreaker(uid, match_id, kind, text_val)
 
 
 def _approve_icebreaker(uid: str, match_id: str, kind: str, text_val: str):
     from .api_conversations import conversations_on
     from .icebreaker_service import find_icebreaker_match
-    from .conversation_service import ConversationError
     match = find_icebreaker_match(g.db, match_id, kind, for_update=True)
     side = _icebreaker_side_for(match, uid) if match else None
     if match is None or side is None:
@@ -993,12 +1034,30 @@ def _approve_icebreaker(uid: str, match_id: str, kind: str, text_val: str):
     if kind == 'proximity' and not conversations_on():
         return _err('conversations feature flag is off', 503)
 
+    # Two quick taps, or two of central's workers: one wins the claim;
+    # a side already sent or declined is refused there too.
+    refused, before = _claim_icebreaker_send(match, side)
+    if refused is not None:
+        return _err(refused, 409)
+    try:
+        return _send_claimed_icebreaker(match, side, before, uid, peer_uid,
+                                        match_id, kind, text_val)
+    except Exception:
+        g.db.rollback()
+        state = (match.payload or {}).get(f'icebreaker_{side}') or {}
+        if state.get('status') == 'sending':
+            # Not recorded as sent: free the claim.  An opener already
+            # posted is found in the DM by the next Send (_icebreaker_dm).
+            _release_icebreaker_claim(match, side, before)
+        raise
+
+
+def _send_claimed_icebreaker(match, side, side_state, uid, peer_uid,
+                             match_id, kind, text_val):
+    from .api_conversations import conversations_on
+    from .conversation_service import ConversationError
     payload = dict(match.payload or _icebreaker_payload_init())
-    side_state = dict(payload.get(f'icebreaker_{side}') or {})
-    if side_state.get('status') in {'sent', 'declined'}:
-        return _err(
-            f"icebreaker already {side_state.get('status')}", 409,
-        )
+    side_state = dict(side_state)
     # send_message commits the DM on its own, so the DM and the 'sent'
     # state cannot share a transaction.  The DM goes first (a 'sent'
     # with no DM would leave nothing to retry), and an opener already in
@@ -1013,8 +1072,11 @@ def _approve_icebreaker(uid: str, match_id: str, kind: str, text_val: str):
             try:
                 conv_id = _send_icebreaker_as_dm(uid, peer_uid, text_val)
             except ConversationError as ce:
+                g.db.rollback()
+                _release_icebreaker_claim(match, side, side_state)
                 return _err(str(ce), 400)
     side_state['status'] = 'sent'
+    side_state.pop('sending_since', None)
     if not sent_before:
         # The opener in the DM is the earlier one; keep this text out.
         side_state['text'] = text_val
