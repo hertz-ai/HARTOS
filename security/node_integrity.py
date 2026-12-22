@@ -22,10 +22,85 @@ _PRIVATE_KEY_FILE = 'node_private_key.pem'
 _PUBLIC_KEY_FILE = 'node_public_key.pem'
 
 
+#: Where switch_key_dir records the key dir a seed proved this node's id
+#: under, in the identity data root, so the next boot starts on it.
+_KEY_DIR_CHOICE_FILE = 'node_key_dir'
+
+
+def _key_dir_candidates():
+    """Every place this machine has kept node keys (see local_key_dir_holding)."""
+    candidates = []
+    db_path = os.environ.get('HEVOLVE_DB_PATH', '')
+    if db_path and db_path != ':memory:' and os.path.isabs(db_path):
+        candidates.append(os.path.dirname(db_path))
+    try:
+        from core.platform_paths import get_identity_data_dir
+        root = get_identity_data_dir()
+        candidates += [os.path.join(root, 'data'), os.path.join(root, 'agent_data')]
+    except Exception:
+        logger.warning('local_key_dir_holding: identity data dir unavailable; '
+                       'the data/ and agent_data/ key dirs are not searched',
+                       exc_info=True)
+    candidates.append(os.path.abspath('agent_data'))
+    return candidates
+
+
+def _choice_path():
+    try:
+        from core.platform_paths import get_identity_data_dir
+        return os.path.join(get_identity_data_dir(), _KEY_DIR_CHOICE_FILE)
+    except Exception:
+        return None
+
+
+def _recorded_key_dir():
+    """The key dir switch_key_dir recorded, or None: only one of this
+    machine's own key dirs that still holds a keypair is taken."""
+    path = _choice_path()
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            recorded = os.path.abspath(f.read().strip())
+    except OSError:
+        return None
+    if recorded not in {os.path.abspath(d) for d in _key_dir_candidates()}:
+        return None
+    if not (os.path.isfile(os.path.join(recorded, _PRIVATE_KEY_FILE)) and
+            os.path.isfile(os.path.join(recorded, _PUBLIC_KEY_FILE))):
+        return None
+    return recorded
+
+
+def _record_key_dir(key_dir):
+    path = _choice_path()
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(os.path.abspath(key_dir))
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning('The switched key dir was not recorded (%s); the next '
+                       'boot starts on %s again', e, _resolve_key_dir())
+
+
 def _resolve_key_dir():
     explicit = os.environ.get('HEVOLVE_KEY_DIR')
     if explicit:
         return explicit
+    # A seed proved this node's id under the keys in another of this
+    # machine's dirs (switch_key_dir): every boot starts there, not on the
+    # DB_PATH / data/ keys and a switch minutes later.  Measured 2026-12-22:
+    # the desktop booted on data/ (3b7d21a0), switched to agent_data/ 3 min
+    # in, and the phone that had met it under the agent_data/ key took it
+    # for a stranger in between (refusal "not the remembered desktop", its
+    # sealed token not opening).
+    recorded = _recorded_key_dir()
+    if recorded:
+        return recorded
     db_path = os.environ.get('HEVOLVE_DB_PATH', '')
     if db_path and db_path != ':memory:' and os.path.isabs(db_path):
         return os.path.dirname(db_path)
@@ -356,21 +431,8 @@ def local_key_dir_holding(fingerprint: str):
     fp = (fingerprint or '').strip().lower()
     if len(fp) < 16 or os.environ.get('HEVOLVE_KEY_DIR'):
         return None
-    candidates = []
-    db_path = os.environ.get('HEVOLVE_DB_PATH', '')
-    if db_path and db_path != ':memory:' and os.path.isabs(db_path):
-        candidates.append(os.path.dirname(db_path))
-    try:
-        from core.platform_paths import get_identity_data_dir
-        root = get_identity_data_dir()
-        candidates += [os.path.join(root, 'data'), os.path.join(root, 'agent_data')]
-    except Exception:
-        logger.warning('local_key_dir_holding: identity data dir unavailable; '
-                       'the data/ and agent_data/ key dirs are not searched',
-                       exc_info=True)
-    candidates.append(os.path.abspath('agent_data'))
     seen = set()
-    for d in candidates:
+    for d in _key_dir_candidates():
         d = os.path.abspath(d)
         if d in seen:
             continue
@@ -386,13 +448,15 @@ def switch_key_dir(key_dir: str) -> None:
     The ONE owner of the in-process switch (#140 B3 A1): signing
     (get_or_create_keypair), X25519 (channel_encryption, which resolves through
     resolve_key_dir) and the node certificate path (key_delegation) all follow,
-    so a node never signs with one key while encrypting with another.  Not
-    persisted: the resolver's data/-first order already picks the right dir at
-    boot, and this only covers a node that booted on the wrong one.
+    so a node never signs with one key while encrypting with another.
+    Recorded (_record_key_dir), so the next boot resolves the same dir: the
+    data/-first order alone booted a node whose seed holds its agent_data/
+    key on data/ every time, and it changed keys minutes into each run.
     """
     import sys as _sys
     global _KEY_DIR, _key_dir_override, _private_key, _public_key, identity_state
     _KEY_DIR = _key_dir_override = str(key_dir)
+    _record_key_dir(key_dir)
     _private_key = _public_key = None
     identity_state = None
     ce = _sys.modules.get('security.channel_encryption')
