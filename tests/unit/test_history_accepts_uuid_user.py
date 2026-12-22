@@ -83,6 +83,10 @@ def _call_with(session_id):
         'time': __import__('time'),
         'current_app': None,          # every logger call here is try/except'd
         'resolve_recall_window': _Recorder(),
+        # #342: the body also asks whether any date was given.
+        '_parse_recall_date': lambda s: (None, False),
+        # #342 step 3: the agent keyword's "every agent" default.
+        'EVERY_AGENT': object(),
     }
     mod = ast.Module(body=[_fn_node('get_time_based_history')], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), MODULE, 'exec'), ns)

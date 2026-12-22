@@ -4345,6 +4345,15 @@ def _no_camera_frame_reason(inp, user_id, tool=None) -> ToolRefused:
 # a day or two off the target is still caught — deterministically, with no model
 # involvement (the model just supplies its best-guess date).
 RECALL_WINDOW_PAD_DAYS = 2  # ± padding (days) applied to a single-date recall
+# A recall that names no date reads the last day (owner, 21 Dec 2026: "IF NOT
+# SENT DEFAULT IS LAST 24 HOURS").  Before, it skipped the dated read and only
+# searched SimpleMem, which the app does not ship: 174 of 176 such calls on
+# installed #60 came back empty and the agent re-read up to 8 times a turn
+# (#342).  UTC, the clock ConversationEntry.created_at is written in.
+RECALL_DEFAULT_HOURS = 24
+# get_time_based_history(agent=...) left out: every agent's rows, as before
+# (hart_intelligence_entry's same-named wrapper keeps its signature).
+EVERY_AGENT = object()
 
 
 def _parse_recall_date(s):
@@ -4369,12 +4378,15 @@ def _parse_recall_date(s):
     return None, False
 
 
-def resolve_recall_window(start_date, end_date, pad_days=RECALL_WINDOW_PAD_DAYS):
+def resolve_recall_window(start_date, end_date, pad_days=RECALL_WINDOW_PAD_DAYS,
+                          now=None):
     """Deterministically resolve (start_date, end_date) into a [lo, hi] datetime
-    window for ConversationEntry filtering, or None when neither parses (caller
-    falls back to semantic search). Rules — no model involvement:
+    window for ConversationEntry filtering. Rules — no model involvement:
 
-      * neither parses              -> None (semantic fallback)
+      * neither parses (absent,
+        empty or unreadable)        -> the last RECALL_DEFAULT_HOURS up to
+                                       ``now`` (default: UTC now, the clock
+                                       created_at is written in)
       * a single point (one side
         given, or both equal)       -> that calendar day, padded by ±pad_days,
                                        so an approximate "N days back" still
@@ -4383,11 +4395,12 @@ def resolve_recall_window(start_date, end_date, pad_days=RECALL_WINDOW_PAD_DAYS)
                                        full-day bounds so a 1-day range covers the
                                        whole day, not a single instant (midnight)
     """
-    from datetime import timedelta
+    from datetime import datetime as _dt, timedelta, timezone
     s, s_bare = _parse_recall_date(start_date)
     e, e_bare = _parse_recall_date(end_date)
     if s is None and e is None:
-        return None
+        hi = now if now is not None else _dt.now(timezone.utc).replace(tzinfo=None)
+        return hi - timedelta(hours=RECALL_DEFAULT_HOURS), hi
     pad = timedelta(days=max(0, int(pad_days)))
     if s is None or e is None or s == e:            # single point -> padded window
         anchor = s if s is not None else e
@@ -4403,7 +4416,7 @@ def resolve_recall_window(start_date, end_date, pad_days=RECALL_WINDOW_PAD_DAYS)
 
 def searched_recall_window(start_date, end_date):
     """(window, open_side): the window resolve_recall_window reads for these
-    dates (None: no date parsed, the semantic search ran), and the side the
+    dates (no date parsed: the last RECALL_DEFAULT_HOURS), and the side the
     ask left open when only one date parsed -- 'end' for a start alone,
     'start' for an end alone -- else None.  Such an ask is read as that one
     day +-RECALL_WINDOW_PAD_DAYS, so a reply must name that window, never
@@ -4419,13 +4432,16 @@ def searched_recall_window(start_date, end_date):
 
 
 def get_time_based_history(prompt: str, session_id: str, start_date: str,
-                           end_date: str, *, strict: bool = False):
+                           end_date: str, *, strict: bool = False,
+                           agent=EVERY_AGENT):
     '''
     Time-filtered + semantic conversation history retrieval (CANONICAL impl).
 
-    Replaces the removed Zep backend (#121). If start_date/end_date parse as
-    ISO-8601, queries ConversationEntry with a created_at BETWEEN range;
-    otherwise falls back to SimpleMem semantic search. The autogen
+    Replaces the removed Zep backend (#121). Queries ConversationEntry with a
+    created_at BETWEEN range: the dates given, or the last
+    RECALL_DEFAULT_HOURS when none parses (#342).  SimpleMem's semantic search
+    runs when the dated query failed, or when no date was given, that day held
+    nothing and there is text to search. The autogen
     get_chat_history tool (core/agent_tools.py) + reuse_recipe call this;
     hart_intelligence_entry's same-named wrapper delegates here. Ported verbatim
     from the working hart_intelligence_entry implementation so there is ONE
@@ -4444,6 +4460,13 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
             strictly on a goal turn to tell "not read" (recall_failed) from
             "read, nothing matched" (nothing_recalled); reviews of 59ae091a
             and 04ad8cbc measured a store outage answered as "none found".
+        agent: the turn's own agent (its prompt_id); the dated read then
+            holds only that agent's conversation.  A falsy agent (None, 0,
+            '') means the default assistant: prompt_id IS NULL, how its
+            turns are saved.  Left out: every agent, as before.  #342 step 3,
+            owner 21 Dec 2026: the vision service's captions are its own
+            history, and a turn reads its own agent's (#336: "each agent
+            conversation shd go to the respective agents").
     '''
     import json as _json
     start_time = time.time()
@@ -4482,6 +4505,12 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
 
     window = resolve_recall_window(start_date, end_date)
     window_error = None
+    # No date given: the window is the last day (resolve_recall_window).  If
+    # that day held nothing and there is text, the semantic search below still
+    # gets its turn, so an install that has SimpleMem keeps it (#342).
+    dated = (_parse_recall_date(start_date)[0] is not None
+             or _parse_recall_date(end_date)[0] is not None)
+    day_read_empty = False
 
     if window is not None:
         win_lo, win_hi = window
@@ -4507,6 +4536,15 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
                     # back from this tool as role 'user').
                     not_heard(ConversationEntry),
                 )
+                if agent is not EVERY_AGENT:
+                    # Only this turn's agent.  Measured 21 Dec 2026 on the
+                    # desktop, last 24 h: 1,349 rows, of which 460 were the
+                    # vision service's screen captions and 292 the bridge's
+                    # prompt_id 'None' copies of the default assistant's
+                    # turns; 361's own were 281 (#342).
+                    q = q.filter(
+                        (ConversationEntry.prompt_id == str(agent)) if agent
+                        else ConversationEntry.prompt_id.is_(None))
                 rows = q.order_by(
                     ConversationEntry.created_at.desc()
                 ).limit(50).all()
@@ -4532,7 +4570,11 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
                 )
             except Exception:
                 pass
-            return _json.dumps({'res_in_filter': results})
+            if results or dated or not (prompt or '').strip():
+                return _json.dumps({'res_in_filter': results})
+            # The day WAS read: whatever the semantic search does, the answer
+            # is never "not read" (strict) for it.
+            day_read_empty = True
         except Exception as e:
             window_error = e
             try:
@@ -4546,7 +4588,7 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
     try:
         from integrations.channels.memory.simplemem_langchain import SimpleMemChatMemory
         memory = SimpleMemChatMemory.load_or_create(user_id)
-        if strict:
+        if strict and not day_read_empty:
             results = memory.semantic_search_or_raise(prompt)
             if not results and window_error is not None:
                 # The dated store failed and the fallback found nothing:
@@ -4585,6 +4627,8 @@ def get_time_based_history(prompt: str, session_id: str, start_date: str,
                 f"nothing: {e}")
         except Exception:
             pass
+        if day_read_empty:
+            return _json.dumps({'res_in_filter': []})
         if strict:
             if window_error is not None and e is not window_error:
                 # The dated query failed first; SimpleMem's absence or
