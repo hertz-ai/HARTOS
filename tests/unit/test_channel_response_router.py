@@ -17,6 +17,20 @@ class TestChannelResponseRouter:
         mock_db.commit.assert_called_once()
         mock_db.close.assert_called_once()
 
+    @pytest.mark.parametrize('given,saved', [
+        ('361', '361'), (361, '361'), (None, None), (0, None), ('', None)])
+    @patch('integrations.channels.response.router.ChannelResponseRouter._get_db')
+    def test_a_persons_message_is_saved_under_the_agent_it_was_for(
+            self, mock_get_db, given, saved):
+        """#342 (rv_342c F3): an agent reads its own conversation only, so
+        the person's words carry its prompt_id; none = the default assistant,
+        read as prompt_id IS NULL."""
+        mock_db = MagicMock()
+        mock_get_db.return_value = mock_db
+        self.router.log_user_message('user1', 'telegram', 'hello', prompt_id=given)
+        entry = mock_db.add.call_args.args[0]
+        assert (entry.role, entry.content, entry.prompt_id) == ('user', 'hello', saved)
+
     @patch('integrations.channels.response.router.ChannelResponseRouter._get_db')
     def test_upsert_binding_creates_new(self, mock_get_db):
         """Test that upsert_binding creates a new binding when none exists."""

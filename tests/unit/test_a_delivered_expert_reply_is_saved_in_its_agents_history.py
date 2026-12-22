@@ -18,8 +18,11 @@ WHAT IS WRONG (read 21 Dec 2026; D1 measured with hartos-d8)
     canonical turn, including drafts never shown (95 over 7 days).
 
 THE FIX (agreed with hartos-d8 as the step-2 prerequisite)
-  1. _deliver_expert_response saves the delivered reply through the one
-     canonical writer, under the turn's own agent and request id.
+  1. A delivered HIVE expert reply is saved through the one canonical
+     writer, under the turn's own agent and request id, as words (no media
+     tags).  A LOCAL expert ran through the full inner /chat, whose
+     _chat_reply already saved it: saving it again made two rows and two
+     chat.new events (review rv_342c F1, F2).
   2. The dispatcher's learning feed (_record_interaction_safely, used only by
      the draft :905 and the expert :2016) keeps feeding WorldModelBridge but
      passes persist_conversation=False, the flag four other callers already
@@ -34,20 +37,25 @@ from unittest.mock import patch
 import pytest
 
 
-@pytest.fixture
-def dispatcher():
-    from integrations.agent_engine.model_registry import (
-        ModelBackend, ModelRegistry, ModelTier)
-    from integrations.agent_engine.speculative_dispatcher import (
-        SpeculativeDispatcher)
-    reg = ModelRegistry()
-    reg.register(ModelBackend(
-        model_id='draft', display_name='Draft', tier=ModelTier.DRAFT,
-        config_list_entry={'model': 'd', 'api_key': 'x',
+def _backend(model_id, is_local):
+    from integrations.agent_engine.model_registry import ModelBackend, ModelTier
+    return ModelBackend(
+        model_id=model_id, display_name=model_id, tier=ModelTier.EXPERT,
+        config_list_entry={'model': model_id, 'api_key': 'x',
                            'base_url': 'http://localhost:1/v1',
                            'price': [0, 0]},
-        avg_latency_ms=300.0, accuracy_score=0.45, is_local=True))
-    d = SpeculativeDispatcher(model_registry=reg)
+        avg_latency_ms=300.0, accuracy_score=0.9, is_local=is_local)
+
+
+@pytest.fixture
+def dispatcher(monkeypatch):
+    from integrations.agent_engine.model_registry import ModelRegistry
+    from integrations.agent_engine.speculative_dispatcher import (
+        SpeculativeDispatcher)
+    import security.hive_guardrails as hg
+    monkeypatch.setattr(hg.ConstitutionalFilter, 'check_prompt',
+                        staticmethod(lambda p: (True, '')))
+    d = SpeculativeDispatcher(model_registry=ModelRegistry())
     d._health_probe_enabled = False
     return d
 
@@ -61,52 +69,75 @@ def turn_rid():
     thread_local_data.set_request_id(request_id=before)
 
 
-class _Saves:
-    def __init__(self):
-        self.calls = []
+def _expert_turn(dispatcher, prompt_id, is_local=False,
+                 text='The expert answer.', fail_save=False):
+    """One collapsed expert turn: the real path from the expert's reply to
+    its delivery, every outbound leg recorded, never sent.  A local expert's
+    inner /chat saves its own reply (_chat_reply), so the stand-in does."""
+    published, saves = [], []
 
-    def __call__(self, user_id, role, content, **kw):
-        self.calls.append((user_id, role, content, kw))
-
-
-def _deliver(dispatcher, prompt_id, text='The expert answer.', fail_save=False):
-    """Run the delivery with every outbound leg recorded, never sent."""
-    published = []
-    saves = _Saves()
-    if fail_save:
-        def saves_fn(*a, **k):
+    def save(user_id, role, content, **kw):
+        if fail_save:
             raise RuntimeError('database locked')
-    else:
-        saves_fn = saves
+        saves.append((user_id, role, content, kw))
+
+    def expert(*_a, **_k):
+        if is_local:
+            save('u342', 'assistant', text, prompt_id=prompt_id or None,
+                 request_id='rid-342')
+        return text
+
     attr = (lambda name: (lambda topic, payload, **f: published.append(payload))
             if name == 'publish_async' else None)
+    model = _backend('local-4b' if is_local else 'hive-27b', is_local)
+    dispatcher._registry.register(model)
     with patch('core.safe_hartos_attr.safe_hartos_attr', attr), \
-         patch('integrations.social.chat_messages.persist_and_publish_async', saves_fn):
-        dispatcher._deliver_expert_response('u342', prompt_id, 'spec-342', text)
-    return saves.calls, published
+         patch('integrations.social.chat_messages.persist_and_publish_async', save), \
+         patch.object(dispatcher, '_dispatch_expert_langchain', expert), \
+         patch.object(dispatcher, '_record_interaction_safely'):
+        dispatcher._run_collapsed_expert_path(
+            'spec-342', 'a question', 'One moment...', model,
+            user_id='u342', prompt_id=prompt_id, goal_id=None, goal_type=None)
+    return saves, published
 
 
-def test_the_expert_reply_is_saved_under_its_agent_and_request(dispatcher, turn_rid):
-    saves, published = _deliver(dispatcher, '361')
+def test_a_hive_experts_reply_is_saved_under_its_agent_and_request(dispatcher, turn_rid):
+    saves, published = _expert_turn(dispatcher, '361')
     assert published, 'the person still gets the reply'
-    assert len(saves) == 1, 'a delivered expert reply has no saved copy of its own'
+    assert len(saves) == 1, 'a delivered hive reply has no saved copy of its own'
     user_id, role, content, kw = saves[0]
     assert (user_id, role, content) == ('u342', 'assistant', 'The expert answer.')
     assert kw.get('prompt_id') == '361'
     assert kw.get('request_id') == turn_rid
 
 
+def test_a_local_experts_reply_is_saved_once_by_its_own_chat_turn(dispatcher, turn_rid):
+    """rv_342c F1: the inner /chat saved it; a second save showed it twice."""
+    saves, published = _expert_turn(dispatcher, '361', is_local=True)
+    assert published, 'the person still gets the reply'
+    assert len(saves) == 1, f'saved {len(saves)} times'
+
+
+def test_the_saved_reply_is_words_without_media_tags(dispatcher, turn_rid):
+    """rv_342c F2: a remembered tag comes back in a later prompt."""
+    saves, published = _expert_turn(
+        dispatcher, '361', text='Here it is. <sing>la la la</sing>')
+    assert len(saves) == 1
+    assert '<sing>' not in saves[0][2], saves[0][2]
+    assert saves[0][2] == published[0], 'the history holds what the person was shown'
+
+
 @pytest.mark.parametrize('no_agent', [None, '', 'None'])
-def test_the_default_assistants_expert_reply_is_saved_with_no_prompt_id(
+def test_the_default_assistants_hive_reply_is_saved_with_no_prompt_id(
         dispatcher, turn_rid, no_agent):
-    saves, _ = _deliver(dispatcher, no_agent)
+    saves, _ = _expert_turn(dispatcher, no_agent)
     assert len(saves) == 1
     assert saves[0][3].get('prompt_id') is None, (
         "the default assistant reads rows with no prompt_id; 'None' hides the reply")
 
 
 def test_a_failed_save_never_stops_the_reply_reaching_the_person(dispatcher, turn_rid):
-    _, published = _deliver(dispatcher, '361', fail_save=True)
+    _, published = _expert_turn(dispatcher, '361', fail_save=True)
     assert published, 'a database error must not cost the person the reply'
 
 
@@ -141,5 +172,5 @@ def test_a_local_only_person_feeds_no_learning_and_still_keeps_the_reply(dispatc
             user_pref='local_only', user_id='u342', prompt_id='361',
             prompt='hi', response='hello', model_id='draft')
     assert fed == []
-    saves, _ = _deliver(dispatcher, '361')
+    saves, _ = _expert_turn(dispatcher, '361')
     assert len(saves) == 1, 'the saved reply is not part of the learning feed'

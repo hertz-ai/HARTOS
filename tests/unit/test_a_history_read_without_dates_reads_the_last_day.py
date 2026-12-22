@@ -212,3 +212,30 @@ def test_the_window_is_named_for_a_reply_that_found_nothing():
     window, open_side = helper.searched_recall_window(None, None)
     assert window is not None and window[1] - window[0] == DAY
     assert open_side is None
+
+
+# ── a date that was sent but cannot be read (rv_342c N1) ────────────────────
+
+@pytest.mark.parametrize('rows', [1, 0])
+def test_a_date_that_cannot_be_read_is_said(boundaries, rows):
+    """The last 24 hours is the default for a date NOT sent.  '14 days ago'
+    was sent: the answer still holds the last day, and says so."""
+    boundaries(rows=[_Row('hello', _utc_now())] * rows, has_store=False)
+    out = json.loads(helper.get_time_based_history('', 'user_5', '14 days ago', None))
+    assert len(out['res_in_filter']) == rows
+    assert '14 days ago' in out['note'] and '24 hours' in out['note'], out
+
+
+@pytest.mark.parametrize('start,end', [
+    (None, None), ('', ''), ('none', 'null'), ('2026-12-20', None)])
+def test_no_date_or_a_readable_one_needs_no_note(boundaries, start, end):
+    boundaries(rows=[_Row('hello', _utc_now())], has_store=False)
+    out = json.loads(helper.get_time_based_history('', 'user_5', start, end))
+    assert 'note' not in out, out
+
+
+def test_an_older_memory_found_for_an_unreadable_date_says_so_too(boundaries):
+    boundaries(rows=[], found=[{'content': 'older note'}])
+    out = json.loads(helper.get_time_based_history('note', 'user_5', '14 days ago', None))
+    assert out['res_in_filter'][0]['message']['content'] == 'older note'
+    assert '14 days ago' in out['note'], out
