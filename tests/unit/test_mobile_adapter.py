@@ -366,7 +366,7 @@ def test_a_phones_teach_and_custom_bot_turns_run_the_desktops_own_routes(monkeyp
     with swap_modules(secrets):
         assert adapter.install(app)
         assert PeerLink._get_local_capabilities()['mobile_paths'] == [
-            f'POST {CLOUD} /chat/teachme2 150', f'POST {CLOUD} /chat/custom_gpt 150']
+            f'POST {CLOUD} /chat/teachme2 1200', f'POST {CLOUD} /chat/custom_gpt 1200']
         link = _device_link(phone)
         teach = {'text': ['teach me fractions'], 'user_id': int(PHONE_USER), 'teacher_avatar_id': 7}
         reply = _ask(link, _api(phone, f'https://{CLOUD}/chat/teachme2', body=teach))[0]
