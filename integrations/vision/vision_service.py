@@ -855,7 +855,17 @@ class VisionService:
         # Loopback on a desktop, whose SPA is the only frame source; see
         # core.port_registry.bind_host for the rule and its overrides.
         from core.port_registry import bind_host
-        server = await websockets.serve(self._ws_handler, bind_host(), self._ws_port)
+        try:
+            server = await websockets.serve(self._ws_handler, bind_host(), self._ws_port)
+        except OSError as e:
+            if not self._ws_port:
+                raise
+            # A taken port is not the end of the camera (owner 2026-12-23:
+            # "the main way shd ideally not fail ever"): any free port
+            # serves the page, which dials the one bound_ws_port() names.
+            logger.warning(f"Frame socket port {self._ws_port} would not bind "
+                           f"({e}); taking a free one")
+            server = await websockets.serve(self._ws_handler, bind_host(), 0)
         # Read actual bound port (important when ws_port=0 for dynamic allocation)
         if server.sockets:
             actual_port = server.sockets[0].getsockname()[1]

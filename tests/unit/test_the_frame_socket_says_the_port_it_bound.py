@@ -68,16 +68,43 @@ async def test_the_bound_port_is_the_real_port_while_it_listens_and_none_around_
 
 
 @pytest.mark.asyncio
-async def test_a_bind_that_fails_leaves_no_port():
+async def test_a_taken_port_is_left_and_a_free_one_is_bound():
+    """Owner 2026-12-23: "the main way shd ideally not fail ever".  A taken
+    port ended the socket until the service was started again; the page dials
+    the port bound_ws_port() names, so any free one serves it."""
+    import websockets
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     holder.bind(('127.0.0.1', 0))
     holder.listen(1)
+    taken = holder.getsockname()[1]
+    svc = _frame_socket_only(taken)
     try:
-        taken = holder.getsockname()[1]
-        svc = _frame_socket_only(taken)
         with _loopback_bind():
-            with pytest.raises(OSError):
-                await svc._ws_serve()
-        assert svc.bound_ws_port() is None, 'a port for a socket that never bound'
+            task = asyncio.create_task(svc._ws_serve())
+            try:
+                for _ in range(300):
+                    if svc.bound_ws_port() or task.done():
+                        break
+                    await asyncio.sleep(0.01)
+                port = svc.bound_ws_port()
+                assert port and port != taken, 'no socket beside the taken port'
+                async with websockets.connect(f'ws://127.0.0.1:{port}',
+                                              open_timeout=5):
+                    pass
+            finally:
+                svc._running = False
+                await asyncio.wait_for(
+                    asyncio.gather(task, return_exceptions=True), 5)
     finally:
         holder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_bind_that_fails_everywhere_leaves_no_port():
+    async def refuse(*_a, **_k):
+        raise OSError('no socket')
+    svc = _frame_socket_only(0)
+    with _loopback_bind(), patch('websockets.serve', refuse):
+        with pytest.raises(OSError):
+            await svc._ws_serve()
+    assert svc.bound_ws_port() is None, 'a port for a socket that never bound'
