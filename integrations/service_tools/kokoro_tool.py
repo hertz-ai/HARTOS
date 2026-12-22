@@ -27,7 +27,6 @@ Public API (parent side):
 import json
 import logging
 import os
-import sys
 from typing import Optional
 
 from core.process_supervisor import ProcessSupervisor
@@ -168,7 +167,8 @@ def _synthesize(model, req: dict) -> dict:
 # for English (its src/models/kokoro_tts/g2p_multilingual.cpp).  The server is
 # a child of this worker, started and stopped by core.process_supervisor's
 # ProcessSupervisor (#110) and bound to the worker's life by
-# hevolveai_supervisor.JobHandle: the worker's start, idle stop and shutdown
+# hevolveai_supervisor.bind_to_parent_life (a request timeout kills the
+# worker, and no atexit runs then): the worker's start, idle stop and shutdown
 # are its own.
 #
 # It runs on the build Nunba installed (AUDIOCPP_BACKEND: cpu, cuda, vulkan or
@@ -214,21 +214,6 @@ _AUDIO_CPP_PREDICTOR_ARENAS_MB = (
 )
 # A GPU start that failed sends this worker's later starts to the CPU at once.
 _GPU_START_FAILED = False
-# One job for every server this worker starts: the server ends when this
-# worker ends, however it ends (a request timeout kills the worker, and no
-# atexit runs then).  Made at the first start; None off Windows or when it
-# cannot be made (the atexit stop is left).
-_AUDIO_CPP_JOB = None
-
-
-def _audio_cpp_job():
-    global _AUDIO_CPP_JOB
-    if _AUDIO_CPP_JOB is None and sys.platform == 'win32':
-        from integrations.agent_engine.hevolveai_supervisor import JobHandle
-        job = JobHandle(memory_ceiling=False)
-        if job.create() is not None:
-            _AUDIO_CPP_JOB = job
-    return _AUDIO_CPP_JOB
 
 
 class _AudioCppServer(ProcessSupervisor):
@@ -271,9 +256,8 @@ class _AudioCppServer(ProcessSupervisor):
                          **no_window_kwargs())
 
     def _on_started(self, proc) -> None:
-        job = _audio_cpp_job()
-        if job is not None:
-            job.assign(getattr(proc, '_handle', 0))
+        from integrations.agent_engine.hevolveai_supervisor import bind_to_parent_life
+        bind_to_parent_life(proc)
 
     def _on_child_exit(self, rc, uptime) -> bool:
         return True
