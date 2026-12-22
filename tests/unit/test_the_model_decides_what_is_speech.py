@@ -31,9 +31,11 @@ is retired: a segment with text is kept whatever its two scores, for a final
 and a caption alike, and reports its language; only a segment that looped
 (Whisper's repetition line) is dropped and logged.  Retired with it, by
 name: "room sound scored no speech is dropped" (12-04) and "language unknown"
-for such text.  The scores decide nothing now: the one more decode in the
-person's next language that they fed was retired on 2026-12-21 (one shot
-for the language and the words, AFinalIsDecodedOnce below).  More cases:
+for such text.  The scores decide nothing in the decode: the one more decode
+in the person's next language that they fed was retired on 2026-12-21 (one
+shot for the language and the words, AFinalIsDecodedOnce below).  They
+travel with each kept word (KEPT_WORDS) to speech_confidence, which judges
+the words the speech labels leave undecided (_speech_or_not).  More cases:
 test_whisper_keeps_every_word_it_decodes.py.
 """
 import json
@@ -702,8 +704,8 @@ class AFinalIsDecodedOnce(unittest.TestCase):
         self.assertNotIn(wt.KEPT_WORDS, out)
 
     def test_every_window_of_the_one_decode_is_sent(self):
-        # A long final: one window Whisper's checks pass and one they fail.
-        # Both are sent (owner 2026-12-17), from the one decode.
+        # A long final: one window Whisper scored well and one it scored
+        # badly.  Both are sent (owner 2026-12-17), from the one decode.
         model = self._model(en=[_worded(' I want the red ball', 0.1, -0.45, ratio=1.0),
                                 _worded(' garbled', 0.4, -1.2, ratio=0.6)],
                             ta=[_worded(' ஐ வான்ட்', 0.3, -0.2, ratio=1.2)])

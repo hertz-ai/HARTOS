@@ -47,9 +47,11 @@ the owner ruled that every decoded word is transcribed ("the cuyrrent whisper
 is discarding lots of real speech words decoded").  A segment with text is
 kept whatever its no_speech_prob and avg_logprob, on both engines, and its
 language is reported; only a segment that looped (Whisper's own repetition
-line) is dropped.  The two scores decide nothing and travel with each kept
-word; the one more decode in the person's next language that they fed was
-retired on 2026-12-21 (one shot).  Deliberately retired with gate 1:
+line) is dropped.  The two scores decide nothing in the decode: the one more
+decode in the person's next language that they fed was retired on 2026-12-21
+(one shot).  They travel with each kept word (KEPT_WORDS) to
+speech_confidence, which judges the words the speech labels leave undecided
+(_speech_or_not).  Deliberately retired with gate 1:
 "room sound scored no speech is dropped" and "language unknown" for it.
 Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
 ~22:35 IST, after a bench of the real decode where the detector lost 14 of 48

@@ -6,9 +6,11 @@ any one says"; "ypur rules are only ever hrting").
 Live on #53: 61 finals in 16 minutes, 53 with no words kept.  The cases
 below carry the scores of segments that build dropped (the log's "STT
 segment dropped" lines; scores only, never words).  A segment that looped is
-still dropped.  The two scores decide nothing: the one more decode in the
-person's next language that they fed was retired on 2026-12-21 (owner: one
-shot for the language and the words), and they travel with each kept word.
+still dropped.  The two scores decide nothing in the decode: the one more
+decode in the person's next language that they fed was retired on 2026-12-21
+(owner: one shot for the language and the words).  They travel with each
+kept word (KEPT_WORDS) to speech_confidence, which judges the words the
+speech labels leave undecided (_speech_or_not).
 """
 import json
 import types
@@ -105,7 +107,7 @@ def test_a_final_whisper_scored_badly_is_decoded_once():
     assert out['text'] == 'first decode'
 
 
-def test_a_final_with_a_segment_that_passed_is_never_decoded_twice():
+def test_a_final_with_a_well_and_a_badly_scored_segment_is_decoded_once():
     out, calls = _decode({'en': [_segment(' hello', 0.1, -0.3, 1.0),
                                  _segment(' mumble', 0.4, -1.3, 1.0, 2.0, 3.0)],
                           'ta': [_segment(' other', 0.1, -0.2, 1.0)]},

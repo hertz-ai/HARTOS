@@ -956,8 +956,10 @@ def _faster_whisper_transcribe(audio_path: str, language: str = None,
 
     def _decode(model):
         # One decode per window, in the one language chosen for it (owner
-        # 2026-12-21: "1 shot the language and the transcription, no
-        # retries").  A final that only looped goes out empty.
+        # 2026-12-21: one shot for the language and the words, no retries
+        # and no loops; the owner's words as typed are in
+        # test_the_model_decides_what_is_speech.py).  A final that only
+        # looped goes out empty.
         audio, options = source, kwargs
         if narrow:
             audio, code = _narrowed_language(model, source, narrow)
