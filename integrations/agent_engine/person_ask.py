@@ -54,11 +54,12 @@ credential is asked by ai_key_vault.request_credential and lands in the vault,
 never in a tool result, a log or the ledger (H-0986).
 
 The asks live in this process.  An ask this process no longer holds (a
-restart, ANSWERED_KEEP_S after its answer, OPEN_KEEP_S unanswered, or the
-CREATE run that asked it finished) reads ``expired`` to the person and to the
-agent, never ``waiting``.  One that closes unanswered (its CREATE run
-finished, or OPEN_KEEP_S passed) leaves every surface as an answered one does
-(_end_unanswered).
+restart, ANSWERED_KEEP_S after its answer, OPEN_KEEP_S unanswered, the
+CREATE run that asked it finished, or nothing waited on it when its person
+answered in the chat in a later turn, close_asked_in) reads ``expired`` to
+the person and to the agent, never ``waiting``.  One that closes unanswered
+(its CREATE run finished, OPEN_KEEP_S passed, or that later answer) leaves
+every surface as an answered one does (_end_unanswered).
 """
 import contextvars
 import functools
@@ -102,10 +103,11 @@ OPEN_KEEP_S = 24 * 3600
 MAX_ANSWER_BYTES = 16 * 1024
 MAX_ANSWER_DEPTH = 4
 #: Open asks something waits on (is_held) one person may have at once OF
-#: EACH KIND, her own turns' and background work's (a daemon goal's turn),
-#: so at most twice this many in all (a runaway agent cannot ring her phone
-#: without end).  An open ask nothing waits on any more stays open for her
-#: answer and no longer counts: live 2026-11-25 19:16:46 IST, "3 own asks
+#: EACH KIND, the person's own turns' and background work's (a daemon goal's
+#: turn), so at most twice this many in all (a runaway agent cannot ring the
+#: person's phone without end).  An open ask nothing waits on any more stays
+#: open for the person's answer, until they answer in the chat in a later
+#: turn (close_asked_in), and no longer counts: live 2026-11-25 19:16:46 IST, "3 own asks
 #: already open" refused the speech build's next question while nothing
 #: waited on the three (design_1125 A, v4 M1).  The same question asked
 #: again is the same ask, whatever its kind.  Background asks never take
@@ -140,7 +142,8 @@ class _Ask:
         # The session that asked: its person (asked_for, the ask_person
         # tool's user) and the turn it asked in (asked_in, the turn's request
         # id).  A step of that session waiting on its question holds the ask
-        # (is_held), and the person's reply that step takes closes it
+        # (is_held), and the person's reply that step takes closes it, or,
+        # from another turn with nothing waiting on it, ends it as expired
         # (close_asked_in).  None for an ask the framework or a person makes.
         self.asked_for = None if asked_for is None else str(asked_for)
         self.asked_in = str(asked_in) if asked_in else None
@@ -1355,7 +1358,7 @@ def is_held(ask_id) -> bool:
     return goal_waits_on_card(a.ask_id)
 
 
-def close_asked_in(user_prompt, request_id, reply) -> int:
+def close_asked_in(user_prompt, request_id, reply, answered_in=()) -> int:
     """Close, as answered in the chat, every open ask the session
     ``user_prompt`` ('<person>_<prompt id>', the asking session) made in turn
     ``request_id``: the person typed the answer in the chat and the step
@@ -1366,17 +1369,36 @@ def close_asked_in(user_prompt, request_id, reply) -> int:
     one drop path with outcome 'answered_in_chat': every surface drops its
     card, the bell row is marked read, its saved chat message says so, a
     tool call waiting on it wakes to the typed words, and a later press is
-    told 409 'already_answered'.  Returns how many.  Never raises: the
-    answer is recorded either way."""
+    told 409 'already_answered'.
+
+    ``answered_in`` are the turns whose words in the chat, typed or spoken,
+    are that answer (the writer passes them only for those words, never for
+    a card's answer).  Given them, the session's other open asks from any
+    other turn that nothing waits on (is_held) end too, as expired: the
+    person moved on in the chat, so a card left up from an earlier turn is
+    stale, one put off with Later included (owner
+    2026-12-18, the speech agent's 'choose file' cards left in the desktop
+    floating window for hours; until then such a card stayed open, v4 N2
+    and M1).  The agent reads 'expired', ask again if still needed, and a
+    late press is told 410.  Untouched: a background turn's asks (a goal's
+    turns share one id), a build's (close_create_run_asks owns those),
+    another agent's or person's, and an ask asked in an answering turn.
+    Returns how many closed.  Never raises: the answer is recorded either
+    way."""
     session, rid = str(user_prompt or ''), str(request_id or '')
     if not session or not rid:
         return 0
+    answering = {str(t) for t in answered_in or () if t}
     try:
         now = time.time()
         with _lock:
-            ended = [a for a in _asks.values()
-                     if a.answered_at is None and a.asked_in == rid and a.asked_for
-                     and f'{a.asked_for}_{a.prompt_id}' == session]
+            mine = [a for a in _asks.values()
+                    if a.answered_at is None and a.asked_for
+                    and f'{a.asked_for}_{a.prompt_id}' == session]
+            ended = [a for a in mine if a.asked_in == rid]
+            stale = [a for a in mine if answering and a.asked_in
+                     and a.asked_in != rid and a.asked_in not in answering
+                     and not a.background and a.create_run is None]
             for a in ended:
                 a.answer = {'typed_in_chat': str(reply)}
                 a.answered_at = now
@@ -1386,21 +1408,31 @@ def close_asked_in(user_prompt, request_id, reply) -> int:
             _hand_back_held_work(a)
             logger.info("person ask %s (%s) answered in the chat by user %s",
                         a.ask_id, a.ctype, a.user_id)
-        return len(ended)
+        # is_held takes _lock and reads the ledger, so it is read outside it,
+        # and an ask answered meanwhile is left as it is.
+        stale = [a for a in stale if not is_held(a.ask_id)]
+        with _lock:
+            stale = [a for a in stale if a.answered_at is None]
+            for a in stale:
+                _let_go(a, now)
+        _end_unanswered(stale, 'its person answered in the chat in a later turn')
+        return len(ended) + len(stale)
     except Exception:
-        logger.warning("person ask: the asks of session %s from turn %s were not closed "
-                       "after the person answered in the chat", session, rid,
-                       exc_info=True)
+        logger.warning("person ask: closing the asks of session %s after the person "
+                       "answered in the chat (turn %s) stopped partway; any not "
+                       "closed stay open", session, rid, exc_info=True)
         return 0
 
 
 def ask_state(ask_id, user_id) -> dict:
     """``{'status', 'answer'}`` of an ask, as ``user_id``'s agent may read it.
 
-    'open', 'answered' (with the answer), 'dismissed' (she closed it without
-    an answer), 'expired' (her ask, no longer held here: a restart, kept past
-    ANSWERED_KEEP_S or OPEN_KEEP_S, or closed when the CREATE run that asked
-    it finished; ask again) or 'not_found' (no such ask of hers)."""
+    'open', 'answered' (with the answer), 'dismissed' (the person closed it
+    without an answer), 'expired' (the person's ask, no longer held here: a
+    restart, kept past ANSWERED_KEEP_S or OPEN_KEEP_S, closed when the CREATE
+    run that asked it finished, or ended when the person answered in the
+    chat in a later turn while nothing waited on it; ask again) or
+    'not_found' (no such ask of the person's)."""
     ask_id, user_id = str(ask_id or ''), str(user_id or '')
     with _lock:
         a = _asks.get(ask_id)

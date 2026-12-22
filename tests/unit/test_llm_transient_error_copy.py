@@ -73,12 +73,14 @@ def test_copy_is_not_empty_and_states_an_outcome():
 
 
 def test_no_failure_sentence_asks_the_person_to_send_or_try_again():
-    """Neither the loading sentence nor the internal-snag sentence asks the
-    person to send, repeat or try again (owner 12-02: the server replays the
-    words itself), and neither repeats the engine's own loading words."""
+    """No failure sentence the person reads (the loading sentence, the
+    generic error sentence, the internal-snag sentence) asks them to send,
+    repeat or try again (owner 12-02: the server replays the words itself),
+    and none repeats the engine's own loading words (#453: the generic one
+    said "Please try again.")."""
     from core.agent_tools import _SNAG_REPLY
     asking = re.compile(r'\b(send|resend|again|repeat|retry)\b|try again')
-    for s in (C.LLM_LOADING_REPLY, _SNAG_REPLY):
+    for s in (C.LLM_LOADING_REPLY, C.LLM_GENERIC_ERROR_REPLY, _SNAG_REPLY):
         low = s.lower()
         assert not asking.search(low), f'asks the person to act again: {s!r}'
         for m in C.LLM_TRANSIENT_LOADING_MARKERS:

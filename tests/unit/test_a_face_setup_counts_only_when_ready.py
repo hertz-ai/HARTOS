@@ -11,6 +11,19 @@ import importlib
 import pytest
 
 af = importlib.import_module('integrations.service_tools.avatarforcing_tool')
+rm = importlib.import_module('integrations.service_tools.runtime_manager')
+vmod = importlib.import_module('integrations.service_tools.vram_manager')
+
+
+def _vram():
+    """A real VRAMManager, where the setup's start mark lives (#305, rv_jvface F1); only the GPU
+    probe is a stand-in, as tests/unit/test_a_booked_model_on_its_way_holds_its_room.py builds it."""
+    vm = vmod.VRAMManager()
+    vm._measured = {}
+    vm._measured_declared = {}
+    vm.get_free_vram = lambda: 8.0
+    vm.detect_gpu = lambda: {'cuda_available': True, 'metal_available': False}
+    return vm
 
 
 class _Health:
@@ -22,8 +35,16 @@ class _Health:
 
 
 class _Rtm:
+    """The runtime manager as the face sees it: no port answered, its process alive."""
+
+    def __init__(self):
+        self.vram = _vram()
+
     def get_tool_port(self, tool):
         return None
+
+    def has_live_process(self, tool):
+        return True
 
 
 @pytest.fixture
@@ -78,7 +99,7 @@ def test_a_restart_on_a_new_port_that_comes_up_clears_the_failure(setup_state, m
     state, warmed = setup_state
     ports = iter([None] * 7 + [6000] * 50)
 
-    class _R:
+    class _R(_Rtm):
         def get_tool_port(self, tool):
             return next(ports)
     seen = []
@@ -143,7 +164,7 @@ def test_every_setup_is_confirmed_even_without_an_avatar(monkeypatch):
     fut = concurrent.futures.Future()
     monkeypatch.setattr(af, '_begin_load', lambda: fut)  # the orchestrator's load (F-D3-1)
 
-    class _R:
+    class _R(_Rtm):
         def get_tool_port(self, tool):  # where the loaded row's server listens
             return 5123
     af._start_setup(_R(), 'req1')  # no avatar
@@ -151,3 +172,122 @@ def test_every_setup_is_confirmed_even_without_an_avatar(monkeypatch):
     for t in started:
         t.join(timeout=5)
     assert ran == [(5123, None)]
+
+
+# ── One record of "the setup is still on its way" (rv_jvface F1, #305's start mark) ──
+
+def _setup_rig(monkeypatch):
+    """_start_setup with the orchestrator's load and the warm thread as stand-ins: each load is a
+    Future the test finishes; the warm is still running (it never ends the mark)."""
+    import concurrent.futures
+    import types
+    monkeypatch.setattr(af, '_setup', {'future': None, 'started_at': 0.0, 'failed': False})
+    monkeypatch.setattr(af, '_keep_face', lambda *a, **k: None)
+    monkeypatch.setattr(af, 'threading', types.SimpleNamespace(
+        Thread=lambda *a, **k: types.SimpleNamespace(start=lambda: None)))
+    loads, said, now = [], [], [1000.0]
+
+    def begin():
+        loads.append(concurrent.futures.Future())
+        return loads[-1]
+    monkeypatch.setattr(af, '_begin_load', begin)
+    monkeypatch.setattr(af, '_say', lambda rid, why: said.append((rid, why)))
+    monkeypatch.setattr(af.time, 'time', lambda: now[0])
+    return loads, said, now
+
+
+def test_a_turn_while_the_model_still_loads_starts_no_second_setup(monkeypatch):
+    """15 Dec 11:49:05 a setup began; its load's Future ended when the server came up (11:49:41)
+    while the model still loaded, and a video turn 156 s after the start began a SECOND setup at
+    11:51:41, whose "started on port None" failed the setup and shut the face out for 10 min."""
+    loads, said, now = _setup_rig(monkeypatch)
+    rtm = _Rtm()
+    af._start_setup(rtm, 'r1', 7)
+    loads[0].set_result(object())  # the server is up; its model loads on
+    now[0] += 156.5
+    af._start_setup(rtm, 'r2', 7)
+    assert len(loads) == 1
+    assert said[-1] == ('r2', 'not running; its setup is still running')
+
+
+@pytest.mark.parametrize('outcome', ['no-warm-thread', 'load-failed'])
+def test_a_setup_that_ends_without_a_warm_shuts_no_later_setup(monkeypatch, outcome):
+    """A done-callback cannot raise to anyone: a warm thread that could not start (no thread can
+    be made, the memory pressure of 15 Dec) or a failed load must still end the mark, or every
+    later setup would answer "still running" until the app restarts (rv_jvface F2)."""
+    import types
+    loads, said, now = _setup_rig(monkeypatch)
+
+    class _NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(af, 'threading', types.SimpleNamespace(Thread=_NoThread))
+    rtm = _Rtm()
+    af._start_setup(rtm, 'r1', 7)
+    assert rtm.vram.start_under_way(af.TOOL)
+    loads[0].set_result(object() if outcome == 'no-warm-thread' else None)
+    assert not rtm.vram.start_under_way(af.TOOL)
+
+
+# ── A face whose process is gone is dead at once, on the runtime manager's own answer ──
+
+class _Exited:
+    """The face's launcher after its model process crashed (15 Dec 11:51: 0xC0000005)."""
+    pid = 24784
+
+    def poll(self):
+        return 3221225477
+
+
+@pytest.mark.parametrize('gone', ['exited', 'popped'])
+def test_a_face_gone_while_loading_is_a_failed_setup_within_a_few_looks(setup_state, monkeypatch,
+                                                                        gone):
+    """15 Dec the warm polled the dead face's port from about 11:51:47 to 11:54:42: its looks
+    timed out instead of being refused, and a timeout is not death.  No live process (it
+    exited, or the lifecycle already popped it, model_lifecycle phase 10) is death (rv_jvface
+    T2/T2b, F3).  Real RuntimeToolManager: its own exit rule answers."""
+    import requests
+    state, warmed = setup_state
+    clock = iter(range(0, 100_000))  # a second per look
+    monkeypatch.setattr(af.time, 'monotonic', lambda: next(clock))
+    rtm = rm.RuntimeToolManager(storage=object(), vram=_vram())
+    rtm._ports[af.TOOL] = 60117
+    if gone == 'exited':
+        rtm._processes[af.TOOL] = _Exited()
+    failed_at = []
+    real = af._setup_did_not_finish
+    monkeypatch.setattr(af, '_setup_did_not_finish',
+                        lambda why: failed_at.append(len(calls)) or real(why))
+    calls = _health(monkeypatch, [requests.exceptions.ReadTimeout('no answer')])
+    af._warm_when_ready(rtm, 60117, 7)
+    assert state['failed'] is True and warmed == []
+    assert failed_at == [af.DEAD_AFTER_REFUSALS]  # said once, after five looks, not at 300 s
+
+
+class _Alive:
+    pid = 24784
+
+    def poll(self):
+        return None
+
+
+def test_a_live_face_that_accepts_nothing_yet_is_still_loading(setup_state, monkeypatch):
+    """14 Dec 20:41:50 and 20:42:28 the runtime manager said "NOTHING accepts" on a face that was
+    loading and became ready on the same port at 20:42:41: its accept answer is not death, and
+    timeouts while its process lives are a load holding the GIL (rv_jvface T3)."""
+    import requests
+    import socket
+    state, warmed = setup_state
+    with socket.socket() as s:  # a port nothing listens on
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    rtm = rm.RuntimeToolManager(storage=object(), vram=_vram())
+    rtm._processes[af.TOOL] = _Alive()
+    rtm._ports[af.TOOL] = port
+    assert rtm.get_tool_port(af.TOOL) is None  # "NOTHING accepts", as on 14 Dec
+    _health(monkeypatch, [requests.exceptions.ReadTimeout('busy')] * 8 + [True])
+    af._warm_when_ready(rtm, port, 7)
+    assert state['failed'] is False and warmed == [(7, port)]

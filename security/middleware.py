@@ -9,6 +9,7 @@ import logging
 import socket
 from functools import wraps
 from flask import Flask, request, jsonify, g
+from werkzeug.exceptions import RequestEntityTooLarge
 
 logger = logging.getLogger('hevolve_security')
 
@@ -330,7 +331,10 @@ def _apply_api_auth(app: Flask, register: bool = True):
                                         only if KONG is bypassed
       - Bundled desktop (NUNBA_BUNDLED): its own machine trusted; another
                                         machine reaches the exempt paths,
-                                        and the rest with a credential
+                                        and the rest with a credential: the
+                                        API key, a phone the owner allowed,
+                                        or a sign-in (on a flat node, of the
+                                        owner or an account they allowed)
       - Regional LAN:                   /chat open, /api/admin gated
       - Central cloud:                  everything gated
     """
@@ -395,6 +399,145 @@ def _apply_api_auth(app: Flask, register: bool = True):
         from integrations.social.auth import log_refused_credential
         log_refused_credential(reason='jwt_invalid')
 
+    def _refuse_another_user(token_user, who, logged_as):
+        """None when the request names no user but ``token_user``, the one
+        its token proves; else the refusal.  The one check for a person's
+        call from another machine: a phone the owner allowed
+        (_admit_owner_allowed_device) and, on a personal desktop, a sign-in
+        (_hold_sign_in_to_its_account).  ``who`` names the caller in the
+        answer, ``logged_as`` in the log.
+
+        A JSON body must carry that ``user_id`` and no other (#51), so no
+        route's default user can stand in for it.  A body that parses as a
+        JSON object is held the same way whatever Content-Type it is sent
+        under: many routes read JSON so (``get_json(force=True)``).
+        A user named beside the body, in the query's ``user_id`` or the
+        ``X-User-Id`` header, is held to the token too: a body that is not
+        JSON (a camera frame is a JPEG) names its user there, and each route
+        used to hold it by itself or not at all.  So is a form's ``user_id``
+        field, multipart or urlencoded: an upload names its user there
+        (Nunba /upload/file, /upload/image, /upload/audio,
+        /voice/transcribe, /voice/diarize).  Every value is held, not the
+        first: a name sent twice is two names.  Naming no user there is
+        fine: a phone's route acts as the token's.
+        """
+        # The body is kept as read: reading JSON or a form uses it up,
+        # and a route that reads it again, or passes it on as sent
+        # (Nunba's /api/social proxy), must still find it there.
+        raw = request.get_data(cache=True)
+        # A body is JSON to a route that reads it whatever its
+        # Content-Type says (request.get_json(force=True), in some 170
+        # routes), so it is read here the same way.  A body that says it
+        # is JSON is parsed once: the parse is kept for the route
+        # (cache), which reads the same answer from it.  One that does
+        # not say so is not kept: get_json answers from a kept parse
+        # before it looks at the Content-Type, and what a route's own
+        # get_json answers for this Content-Type stays its own.  A body
+        # not declared JSON is parsed up to the body cap a remote caller
+        # has (MAX_PAYLOAD_BYTES); a larger one that opens like a JSON
+        # object is refused, not parsed and not let by.
+        from core.constants import MAX_PAYLOAD_BYTES
+        body = None
+        if request.is_json or len(raw) <= MAX_PAYLOAD_BYTES:
+            try:
+                body = request.get_json(force=True, silent=True,
+                                        cache=request.is_json)
+            except RecursionError:
+                # Nested too deep to parse (100,000 '['): silent covers
+                # a ValueError only, and this was a 500 from the gate.
+                # It is a body that is no JSON object, like any other
+                # that does not parse; a route that parses it meets the
+                # same error from deeper in the stack.
+                body = None
+        elif raw.lstrip(b' \t\r\n\x00\xef\xbb\xbf\xff\xfe')[:1] == b'{':
+            logger.warning("%s sent %d bytes that open like JSON under "
+                           "Content-Type %r; refused", logged_as, len(raw),
+                           request.content_type)
+            return jsonify({'error': (
+                "This body opens like JSON and is too large to check for "
+                "a user_id unless it says so: send it with Content-Type "
+                "application/json.")}), 413
+        if isinstance(body, dict):
+            asked_as = body.get('user_id')
+            if asked_as is None or str(asked_as) != token_user:
+                logger.warning("%s acting as user %s, token says %s; "
+                               "refused", logged_as, asked_as, token_user)
+                return jsonify({'error': 'user_id must be the token\'s user'}), 403
+        # Reading the form applies the form limits here, to every such
+        # call, where a route that never reads the form was not held to
+        # them: a form whose text fields pass max_form_memory_size, or
+        # with more parts than max_form_parts, is a 413.  It says what
+        # was too large and what to do; the limits' own answer is a page
+        # of HTML that says neither (review rv1b04).  The limits are the
+        # request's own: Werkzeug 3.1, which Nunba ships, holds text
+        # fields to 500,000 bytes and a form to 1,000 parts; 2.3, which
+        # HARTOS pins, has no limit on text fields.
+        try:
+            in_form = request.form.getlist('user_id')
+        except RequestEntityTooLarge:
+            logger.warning("%s sent a form past the form limits (%d bytes, "
+                           "Content-Type %r); refused", logged_as, len(raw),
+                           request.content_type)
+            limits = [words % limit for words, limit in (
+                ("its text fields hold more than %d bytes",
+                 request.max_form_memory_size),
+                ("it has more than %d parts", request.max_form_parts))
+                if limit is not None]
+            return jsonify({'error': (
+                "This form is too large to check for a user_id: "
+                f"{', or '.join(limits)}. Send large content as a file "
+                "part (a part with a filename), and keep the form under "
+                "that.")}), 413
+        for where, named in (
+                ('query', request.args.getlist('user_id')),
+                ('X-User-Id', [request.headers.get('X-User-Id')]),
+                ('form', in_form)):
+            for asked_as in named:
+                if asked_as and str(asked_as) != token_user:
+                    logger.warning("%s acting as user %s (%s), token says "
+                                   "%s; refused", logged_as, asked_as,
+                                   where, token_user)
+                    return jsonify({'error': (
+                        f"This {who} acts as its own user only: drop "
+                        "user_id, or send the user its token names.")}), 403
+        return None
+
+    def _hold_sign_in_to_its_account():
+        """A personal desktop's answer to a valid sign-in from another
+        machine (#52): let in only for an account its owner knows
+        (integrations.social.auth.account_allowed_on_this_desktop), and only
+        as that account, as a phone is (_refuse_another_user).  None when the
+        call may go on, else the refusal.
+
+        A sign-in proves which account calls, not that the owner let it in:
+        the sign-up door (/api/social/auth/guest-register) is an exempt path,
+        so any device on the network can make one.  Measured 16 Dec 2026 on
+        build #52: with nothing but such an account /prompts answered 200
+        and /chat took a turn sent under someone else's id.
+        """
+        try:
+            from integrations.social.auth import (
+                account_allowed_on_this_desktop, device_token_user)
+            account = device_token_user(g.jwt_payload)
+            allowed = account_allowed_on_this_desktop(account)
+        except Exception:
+            # Refused, as the gate's other credential checks refuse what they
+            # cannot check, and said: a 403, never a 500.
+            logger.warning("sign-in from another machine refused on %s: "
+                           "whether its account may use this desktop could "
+                           "not be checked", request.path, exc_info=True)
+            allowed = None
+        if allowed:
+            return _refuse_another_user(account, 'sign-in', f'account {account}')
+        if allowed is not None:
+            logger.warning("sign-in as account %s from another machine refused "
+                           "on %s: not this desktop's owner, nor an account "
+                           "they allowed a phone as", account, request.path)
+        return jsonify({'error': 'account_not_allowed', 'message': (
+            "This desktop lets in its owner, and the accounts its owner "
+            "allowed on a phone. To use it as this account, sign in as it on "
+            "a phone and ask this desktop's owner to allow that phone.")}), 403
+
     def _admit_owner_allowed_device(refused):
         """A desktop's second network credential: a token the phone signed
         with its own PeerLink key, admitted when the owner has allowed that
@@ -407,20 +550,8 @@ def _apply_api_auth(app: Flask, register: bool = True):
         request_consent, delivered like every consent ask, one card per
         pending row) and a 403 ``consent_pending`` it can retry on; a device
         the owner said no to gets 403 ``consent_denied`` and no new ask.  An
-        admitted device acts only as the token's user: a JSON body must
-        carry that ``user_id`` and no other (#51), so no route's default
-        user can stand in for it.  A body that parses as a JSON object is
-        held the same way whatever Content-Type it is sent under: many
-        routes read JSON so (``get_json(force=True)``).
-        A user named beside the body, in the
-        query's ``user_id`` or the ``X-User-Id`` header, is held to the
-        token too: a body that is not JSON (a camera frame is a JPEG) names
-        its user there, and each route used to hold it by itself or not at
-        all.  So is a form's ``user_id`` field, multipart or urlencoded: an
-        upload names its user there (Nunba /upload/file, /upload/image,
-        /upload/audio, /voice/transcribe, /voice/diarize).  Every value is
-        held, not the first: a name sent twice is two names.  Naming no
-        user there is fine: the route acts as the token's.  The token's
+        admitted device acts only as the token's user
+        (_refuse_another_user).  The token's
         user is the account the owner allowed the phone as (#306): a token
         naming another files the switch ask and answers ``consent_pending``
         with reason ``switch`` (``consent_denied``, ``switch_denied``, once
@@ -446,8 +577,7 @@ def _apply_api_auth(app: Flask, register: bool = True):
         # _owner_from_device): the verify + ask, the refusals and the
         # user-naming checks live in integrations.social.auth.
         from integrations.social.auth import (
-            check_device_token, device_token_user, device_user_naming_refusal,
-            device_verdict_refusal)
+            check_device_token, device_token_user, device_verdict_refusal)
         try:
             from integrations.social.models import db_session
             with db_session(commit=True) as db:
@@ -458,14 +588,11 @@ def _apply_api_auth(app: Flask, register: bool = True):
             return refused
         if verdict['status'] == 'ok':
             payload = verdict['payload']
-            # The user the token names, as text, or None when it names none:
-            # str(None) reads "None", a name any caller can send, so a token
-            # with no user is held as no user and matches no name at all.
-            refusal = device_user_naming_refusal(
-                verdict, device_token_user(payload))
-            if refusal is not None:
-                body, status = refusal
-                return jsonify(body), status
+            another = _refuse_another_user(
+                device_token_user(payload), 'phone',
+                f"device {verdict['public_key'][:16]}...")
+            if another is not None:
+                return another
             g.auth_source = 'device'
             g.jwt_payload = payload
             g.device_public_key = verdict['public_key']
@@ -564,6 +691,11 @@ def _apply_api_auth(app: Flask, register: bool = True):
                 return
             refused = _require_api_key_or_bearer(_expected_api_key())
             if refused is None:
+                # A multi-user server takes any of its accounts; a personal
+                # desktop only those its owner knows (#52).
+                from integrations.social.node_topology import is_flat_node
+                if g.auth_source == 'jwt' and is_flat_node():
+                    return _hold_sign_in_to_its_account()
                 return
             # A person's phone, signed with the key the owner allowed (#111):
             # only after the key and the local JWT have not admitted it, so
@@ -663,8 +795,8 @@ def install_api_gate(app: Flask) -> bool:
         app.before_request(hook)
     except Exception as e:
         # The hook reads the headers and the remote address, and for a
-        # phone's token the body too (its JSON and its form, to hold the
-        # user_id they name); the body is kept as read for the route.
+        # phone's token or a sign-in the body too (its JSON and its form, to
+        # hold the user_id they name); the body is kept as read for the route.
         logger.critical(f"Flask refused the API gate ({e}); adding it to "
                         f"before_request_funcs directly")
         app.before_request_funcs.setdefault(None, []).append(hook)

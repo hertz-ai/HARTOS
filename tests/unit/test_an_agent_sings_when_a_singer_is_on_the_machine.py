@@ -277,6 +277,106 @@ class TestASungPartDoesNotWaitForAColdStart:
                    for r in caplog.records), [r.getMessage() for r in caplog.records]
 
 
+class _Composer:
+    """AceStep at the HTTP edge (core.http_pool.pooled_post): every submit's url and read timeout
+    are kept, and it answers as the real one does.  'silent': the connection is accepted and no
+    answer comes inside the read timeout (requests' own error and wording).  'answers': the 200
+    envelope /release_task sends for a job it queued."""
+
+    def __init__(self, monkeypatch, does):
+        self.does, self.submits = does, []
+        import core.http_pool as pool
+        monkeypatch.setattr(pool, 'pooled_post', self._post)
+        monkeypatch.setattr(ma, '_node_has_any', lambda *a, **k: True)
+        # Live 2026-12-18 12:42:09: the sidecar's process exists, so the runtime says running,
+        # 2 min 20 s before it serves and 5 min before its models are loaded.
+        monkeypatch.setattr(ma, '_start_tool', lambda tool, wait_s=None: {'running': True})
+        monkeypatch.setattr(ma, '_get_tool_base_url', lambda tool: 'http://127.0.0.1:1')
+
+    def _post(self, url, timeout=None, **kwargs):
+        self.submits.append((url, timeout))
+        if self.does == 'silent':
+            import requests
+            raise requests.exceptions.ReadTimeout(
+                "HTTPConnectionPool(host='127.0.0.1', port=1): Read timed out. "
+                f"(read timeout={timeout})")
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {'data': {'task_id': 't1', 'status': 'queued'}, 'code': 200})
+
+
+class TestASungPartDoesNotWaitForASingerThatDoesNotAnswer:
+    """Live 2026-12-18, installed build, user 10202 agent 361: the singer's process was up and its
+    models were loading on the CPU.  The start budget was passed over (the runtime said running)
+    and the submit waited its 120 s read timeout on the one speech worker: 120.07 s on one sung
+    sentence, 219 s on another, and the next replies started 90, 160, 164 and 44 s late."""
+
+    def test_the_submit_of_a_sung_part_waits_only_the_sung_parts_budget(self, monkeypatch, caplog):
+        composer = _Composer(monkeypatch, 'silent')
+        with caplog.at_level(logging.INFO, logger=ma.logger.name):
+            got = ma._generate_audio_music('', 'Singing: la la la', 20, '')
+        assert composer.submits == [('http://127.0.0.1:1/release_task', ma.SING_START_WAIT_S)], (
+            'a sung part is spoken on the speech worker: its submit waits the sung part\'s '
+            f'budget, not the music callers\' read timeout; sent {composer.submits}')
+        # What Nunba reads (_synth_media_segment): no task to poll, so the words are spoken now.
+        assert got['status'] == 'warming_up' and not got.get('task_id')
+        assert any('sung part' in r.getMessage() and 'did not answer' in r.getMessage()
+                   for r in caplog.records if r.name == ma.logger.name), (
+            'the log says the sung part stopped waiting', [r.getMessage() for r in caplog.records])
+
+    def test_a_music_request_without_words_keeps_its_long_submit(self, monkeypatch):
+        """Game sounds, kids background music, the agent's music tool: their callers poll, and a
+        cold first request needs the long read so its task id is not lost."""
+        composer = _Composer(monkeypatch, 'silent')
+        got = ma._generate_audio_music('', 'a calm piano tune', 20, '')
+        assert composer.submits == [('http://127.0.0.1:1/release_task', 120)]
+        assert got['status'] == 'warming_up'
+
+    def test_a_singer_that_answers_in_time_is_still_given_the_part(self, monkeypatch):
+        composer = _Composer(monkeypatch, 'answers')
+        got = ma._generate_audio_music('', 'Singing: la la la', 20, '')
+        assert len(composer.submits) == 1
+        assert got['status'] == 'pending' and got['task_id'] == 'acestep_t1'
+
+
+class TestAStatusReadWaitsNoLongerThanItsCaller:
+    """rv_sing F1: the first job after a singer starts is answered only once AceStep has loaded its
+    models on its own event loop, so the status read waited its full 30 s past a sung part's
+    deadline.  A 15 s part held the speech worker 32 s (probe); live on build #56 a job accepted
+    at 08:40:01.675 had its words spoken at 08:40:38.243.  The caller's own time bounds the read."""
+
+    def test_a_status_read_waits_no_longer_than_the_caller_gives_it(self, monkeypatch):
+        composer = _Composer(monkeypatch, 'silent')
+        got = json.loads(ma.read_media_status('acestep_t1', timeout=13.0))
+        assert composer.submits == [('http://127.0.0.1:1/query_result', 13.0)], (
+            f'the read must end when the caller stops waiting; sent {composer.submits}')
+        # The answer every reader already takes for "never reached the composer".
+        assert got['status'] in ma.MEDIA_FAILED_STATUSES and got['unreachable'] is True
+        assert ma._reads_as_still_waking(got['error'])
+
+    def test_a_caller_with_more_time_than_a_read_still_waits_no_longer_than_a_read(self, monkeypatch):
+        """rv_sing2 R1: a 120 s part's first read on a loading singer was handed all 120 s and
+        held the speech worker 122.4 s; before F1 that read gave up at 30 s.  The caller's time
+        can only shorten a read, never lengthen it."""
+        composer = _Composer(monkeypatch, 'silent')
+        ma.read_media_status('acestep_t1', timeout=120.0)
+        assert composer.submits == [('http://127.0.0.1:1/query_result', ma.STATUS_READ_TIMEOUT_S)], (
+            f'a read waits no longer than its own limit; sent {composer.submits}')
+
+    def test_a_caller_that_names_no_time_still_waits_30_s(self, monkeypatch):
+        """Game sounds, kids music and the agent's own poll are unchanged."""
+        composer = _Composer(monkeypatch, 'silent')
+        ma.check_media_status('acestep_t1')
+        ma.read_media_status('acestep_t1')
+        assert composer.submits == [('http://127.0.0.1:1/query_result', 30)] * 2
+
+    def test_the_agents_tool_still_takes_only_the_task_id(self):
+        """check_media_status is an LLM tool (register_media_tools): its signature is the schema
+        the model sees, so the read's time is not offered to the model."""
+        import inspect
+        assert list(inspect.signature(ma.check_media_status).parameters) == ['task_id']
+
+
 class TestTheRefusalIsLogged:
     def test_why_a_music_request_was_not_made_is_in_the_log(self, monkeypatch, caplog):
         monkeypatch.setattr(ma, '_node_has_any', lambda *a, **k: False)

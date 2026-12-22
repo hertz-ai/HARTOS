@@ -485,12 +485,15 @@ class ZaloAdapter(ChannelAdapter):
 
             # Handle media
             if media and len(media) > 0:
+                # Zalo fetches a picture or a document by its web address; a
+                # file on this machine has none, and a video has no message.
+                sent = SendResult(success=False, error="No file Zalo can fetch")
                 for m in media:
-                    if m.type == MessageType.IMAGE:
-                        await self._send_image(chat_id, m.url, text)
-                    elif m.type == MessageType.DOCUMENT:
-                        await self._send_file(chat_id, m.url, m.file_name)
-                return SendResult(success=True)
+                    if m.type == MessageType.IMAGE and m.url:
+                        sent = await self._send_image(chat_id, m.url, text)
+                    elif m.type == MessageType.DOCUMENT and m.url:
+                        sent = await self._send_file(chat_id, m.url, m.file_name)
+                return sent
 
             # Send text message
             return await self._send_text(chat_id, text)

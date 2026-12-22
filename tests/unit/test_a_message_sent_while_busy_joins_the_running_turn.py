@@ -122,7 +122,7 @@ class _Read:
         self.recorder = _Recorder(then=lambda requests: hie._read_kept_messages(
             self.user_id, self.prompt_id, requests))
 
-    def _replay(self, body, headers, remote_addr=None):
+    def _replay(self, body, headers, remote_addr=None, heard=None):
         self.replays.append(dict(body))
         return 200, {'response': 'answered'}
 

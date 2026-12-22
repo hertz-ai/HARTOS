@@ -170,6 +170,21 @@ def agent_personas(prompt_id) -> list:
             if isinstance(p, dict) and isinstance(p.get('name'), str) and p['name'].strip()]
 
 
+def sight_personas(prompt_id) -> list:
+    """The personas the camera may name a voice by: the agent's personas
+    when it lists more than one, else [].  With one listed persona
+    place_persona already decides whose place a run uses, so the camera is
+    not choosing: its "who is talking" question has one possible answer, and
+    binding a voice on it is the signed-in-voice rule the owner excluded on
+    30 Nov 2026.  Live 18 Dec 2026: the owner's own voice was kept and named
+    under his agent's only persona, 'Speech Companion' (n=51).  Read by the
+    voice identity code alone (core.resonance_identifier.bind_by_sight,
+    integrations.audio.voiceprint._load and _keep); the persona question a
+    person is asked is not decided here."""
+    personas = agent_personas(prompt_id)
+    return personas if len(personas) > 1 else []
+
+
 def place_persona(role, personas) -> Optional[str]:
     """The persona whose place a run uses: the person's role when it is one
     of the agent's ``personas``, else the agent's only persona when it has

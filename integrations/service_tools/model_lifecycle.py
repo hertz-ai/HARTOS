@@ -2218,7 +2218,7 @@ class ModelLifecycleManager:
                 ok = config.start_server()
             finally:
                 if said:
-                    config._chat_model_start_ended(ok)
+                    config._chat_model_start_ended(ok, said)
             if ok:
                 logger.info(
                     f"[LLM-WATCHDOG] Nunba LLM restart SUCCEEDED on port "
@@ -2636,10 +2636,14 @@ class ModelLifecycleManager:
 
     def _chat_model_gap(self, wait: bool = True) -> bool:
         """Wait for the chat model's own gap between requests: nothing in flight to it and nothing
-        waiting for its slot, read from core.llama_scheduler, the one admission queue every call to
-        the main llama-server goes through.  Waits at most as long as a call waits for its slot
+        waiting for its slot, in core.llama_scheduler, the one admission queue every call to the
+        main llama-server goes through.  Waits at most as long as a call waits for its slot
         (core.http_pool._SCHED_ACQUIRE_TIMEOUT_S); ``wait`` False looks once (the tick).  False
-        when no gap came: nothing moves."""
+        when no gap came: nothing moves.  True with the queue CLOSED (close_if_idle): the look and
+        the hold are one step, so no call reaches the server the move stops; the caller opens it
+        again (_chat_model_queue_opens) once the move is over, made or not (#322: live 19 Dec
+        02:04:54 a look that was no hold let the turn's next call in 67 ms after the restart
+        began, the stop cut it, and the person got "I hit an internal snag finishing that.")."""
         try:
             from core.http_pool import _SCHED_ACQUIRE_TIMEOUT_S
             from core.llama_scheduler import get_scheduler
@@ -2649,15 +2653,24 @@ class ModelLifecycleManager:
         end = time.monotonic() + _SCHED_ACQUIRE_TIMEOUT_S
         while True:
             try:
-                stats = get_scheduler().stats()
+                if get_scheduler().close_if_idle():
+                    return True
             except Exception:
                 logger.exception("_chat_model_gap: the scheduler could not be read; no move")
                 return False
-            if not stats.get('in_flight') and not stats.get('waiting'):
-                return True
             if not wait or time.monotonic() >= end:
                 return False
             time.sleep(CHAT_MODEL_GAP_POLL_S)
+
+    @staticmethod
+    def _chat_model_queue_opens() -> None:
+        """Open the chat model's queue a move closed (_chat_model_gap): the calls that waited
+        through the restart go to the server that serves now."""
+        try:
+            from core.llama_scheduler import get_scheduler
+            get_scheduler().reopen()
+        except Exception:
+            logger.exception("_chat_model_queue_opens: the chat model's queue was not opened")
 
     def _chat_model_next_mode(self, current: str, leave_gb: float,
                               below: Optional[str]) -> Optional[str]:
@@ -2740,14 +2753,17 @@ class ModelLifecycleManager:
                 logger.info(f"Chat model not stepped down for {for_id}: no gap between its "
                             f"requests came")
                 return False
-            mode = self._chat_model_next_mode(current, need_gb, below=current)  # after the wait
-            if mode is None:
-                return False
-            words = (f"I'm moving my image reading to the CPU for now so {for_label} can use the "
-                     f"GPU. Questions about pictures will be slower until it moves back, which it "
-                     f"does as soon as there is room.")
-            if not self._move_chat_model(mode, words):
-                return False
+            try:            # the queue is closed from the gap until the move is over (#322)
+                mode = self._chat_model_next_mode(current, need_gb, below=current)  # after the wait
+                if mode is None:
+                    return False
+                words = (f"I'm moving my image reading to the CPU for now so {for_label} can use "
+                         f"the GPU. Questions about pictures will be slower until it moves back, "
+                         f"which it does as soon as there is room.")
+                if not self._move_chat_model(mode, words):
+                    return False
+            finally:
+                self._chat_model_queue_opens()
             logger.info(f"Chat model stepped down {current} -> {mode} for {for_id} "
                         f"({need_gb:.2f} GB left free for it)")
             entry = {'name': 'llm', 'device': current, 'evicted_for': for_id,
@@ -2786,14 +2802,17 @@ class ModelLifecycleManager:
             if not self._chat_model_gap(wait=wait):
                 logger.info("Chat model not moved up yet: a request to it is under way")
                 return False
-            mode = self._chat_model_next_mode(current, 0.0, below=None)   # after the gap
-            if mode is None:
-                return False
-            words = ("There is room on the GPU again, so my image reading is back on it." if mode
-                     == ladder[0] else "There is more room on the GPU now, so more of me runs "
-                     "on it again.")
-            if not self._move_chat_model(mode, words):
-                return False
+            try:            # the queue is closed from the gap until the move is over (#322)
+                mode = self._chat_model_next_mode(current, 0.0, below=None)   # after the gap
+                if mode is None:
+                    return False
+                words = ("There is room on the GPU again, so my image reading is back on it." if
+                         mode == ladder[0] else "There is more room on the GPU now, so more of "
+                         "me runs on it again.")
+                if not self._move_chat_model(mode, words):
+                    return False
+            finally:
+                self._chat_model_queue_opens()
             logger.info(f"Chat model moved up {current} -> {mode}: room returned")
             return mode == ladder[0]
         except Exception:
