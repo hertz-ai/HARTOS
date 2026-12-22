@@ -10153,7 +10153,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                 # told to the page in the clip's place (_not_said).
                 _tts_synthesize_and_publish(_spoken_text, user_id, request_id,
                                             language=_lang, avatar_id=_avatar_id,
-                                            media_mode=_mm, voiced=_voiced)
+                                            media_mode=_mm, voiced=_voiced,
+                                            prompt_id=_voice.get('prompt_id'))
                 if _voiced:
                     _kept['voiced'] = True
             except Exception as e:
@@ -10547,7 +10548,7 @@ def _speak_by_sentence(clean, language, synthesize_text, publish, failed=None):
 
 def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                                 avatar_id=None, media_mode=None, realtime=True,
-                                llm_rewrite=True, voiced=False):
+                                llm_rewrite=True, voiced=False, prompt_id=None):
     """Fire-and-forget: synthesize TTS, push audio via WAMP.
 
     Same pattern as chatbot_pipeline/chatbot.py:
@@ -10595,6 +10596,10 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
     waited 5 s and said the send itself, so sentences that took 5.5 s and
     12.4 s on a loaded CPU had their faces dropped.  Speech not announced
     voiced (the turn's reply) tells nothing, as before.
+    ``prompt_id``: the chat the turn was sent in (crossbar_publish.turn_voice),
+    named on the bundle as the turn's text push names it, so the page plays it
+    only with that chat open (#336).  None (a caller that knows no chat): the
+    bundle names none and plays as before.
     """
     # Every clip or tell that went out for this utterance (_publish, _not_said).
     out = []
@@ -10844,6 +10849,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                         'priority': 0,
                     },
                 }
+                if prompt_id is not None:
+                    _tts_payload['prompt_id'] = prompt_id
                 if part is not None:
                     # One sentence of the reply: the turn's id as before, which
                     # sentence this is and whether it is the last.  Its own
