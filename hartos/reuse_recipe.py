@@ -71,7 +71,9 @@ from PIL import Image
 
 from flask import current_app
 from hartos.helper import ToolMessageHandler, strip_json_values, get_time_based_history, retrieve_json, load_vlm_agent_files, _is_terminate_msg, answered_call_ids, give_judge_view, MEDIA_REPLY_KEY
-from core.llm_outbound_logger import ContextFit, wire_fits
+from core.llm_outbound_logger import (
+    ContextFit, OUTPUT_TOKEN_FLOOR, request_message_room, turn_message_room, wire_fits)
+from core.token_utils import with_short_forms
 
 
 def _normalize_flow_recipe(config):
@@ -417,7 +419,7 @@ from hartos.lifecycle_hooks import (
     held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
     ready_tool_jobs,
 )
-from hartos.cultural_wisdom import get_cultural_prompt
+from hartos.cultural_wisdom import get_cultural_prompt, get_cultural_prompt_compact
 
 
 class ActionExecutionStatus(Enum):
@@ -2263,6 +2265,16 @@ def create_agents_for_role(user_id: str, prompt_id):
 # Guarded by tests/unit/test_vlm_response_is_read_as_produced.py.
 
 
+def _leaves_messages_their_room(system_prompt: str, config_list) -> bool:
+    """True when a request that carries ``system_prompt`` on ``config_list``'s
+    model still leaves its messages the floor the wire promises them
+    (turn_message_room), so a tool result is not cut to make room for the
+    instructions.  Always True for a hosted model, which is never trimmed."""
+    floor = turn_message_room(config_list)
+    return floor is None or request_message_room(
+        config_list, system_prompt, max_tokens=OUTPUT_TOKEN_FLOOR) >= floor
+
+
 def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantAgent, autogen.UserProxyAgent]":
     """Create new assistant & user proxy agents for a user with basic configuration."""
     user_prompt = f'{user_id}_{prompt_id}'
@@ -2701,6 +2713,16 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         When writing code, always print the final response just before returning it.
         Note: Other agents do not have access to these actions or recipe information. Ensure you provide them with the necessary context and related information to perform the required actions.
     '''
+    # On a small window the instructions took the room of the tool result the
+    # reply is written from.  Live 2026-12-22 (Weather Buddy, 8,192 tokens):
+    # 248 of 397 characters reached the model and it made up a temperature.
+    # The cultural block goes to its short form when the prompt would leave
+    # the messages less than their floor, as a goal prompt's blocks do
+    # (goal_manager._fit_to_served_window).  A hosted-only turn keeps the
+    # full text; one that can fall back to the local model fits that one.
+    agent_prompt = with_short_forms(
+        agent_prompt, ((get_cultural_prompt(), get_cultural_prompt_compact()),),
+        lambda p: _leaves_messages_their_room(p, llm_config['config_list']))
     if role == '':
         role = 'Assistant'
     else:
