@@ -1813,6 +1813,12 @@ class SpeculativeDispatcher:
         try:
             from integrations.agent_engine.world_model_bridge import get_world_model_bridge
             bridge = get_world_model_bridge()
+            # The dispatcher's two callers (the draft at :905, the expert at
+            # :2016) are chat turns the canonical writer already saves
+            # (_chat_reply; _deliver_expert_response leg 1b): the bridge
+            # learns from them but writes no chat row of its own, or every
+            # turn is stored twice as prompt_id 'None' (#342).
+            kwargs['persist_conversation'] = False
             bridge.record_interaction(**kwargs)
         except Exception as e:
             logger.debug(f"record_interaction skipped: {e}")
@@ -2507,6 +2513,25 @@ class SpeculativeDispatcher:
                 "Expert chat publish failed: spec=%s user=%s err=%s",
                 speculation_id, user_id, e,
             )
+
+        # 1b. Saved like every other reply, through the canonical writer
+        #     (chat_messages; hart_intelligence_entry._chat_reply saves the
+        #     same way), under the turn's own agent and request id, so the
+        #     agent's history holds what the person was shown (#342 step 2).
+        #     Its only copy used to be the learning feed's 'None' row, which
+        #     a scoped read skips and a local_only person never got.
+        try:
+            from integrations.social import chat_messages as _cm
+            from hartos.threadlocal import thread_local_data as _tl_saved
+            _agent = (None if prompt_id in (None, '', 'None')
+                      else str(prompt_id))
+            _cm.persist_and_publish_async(
+                str(user_id), 'assistant', response,
+                prompt_id=_agent,
+                request_id=_tl_saved.get_request_id() or None)
+        except Exception as e:
+            logger.warning("Expert reply not saved: spec=%s user=%s err=%s",
+                           speculation_id, user_id, e)
 
         # 2. Synthesize TTS and publish to pupit audio topic — ensures speculative
         #    expert improvements get the SAME audio treatment as regular replies
