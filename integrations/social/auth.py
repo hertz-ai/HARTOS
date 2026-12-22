@@ -14,6 +14,7 @@ import time
 from functools import wraps
 
 from flask import request, g, jsonify, has_app_context, has_request_context
+from werkzeug.exceptions import RequestEntityTooLarge
 
 try:
     import jwt as pyjwt
@@ -538,12 +539,39 @@ def allowed_device_owner(token: str):
     verdict = _allowed_device_verdict(token, owner)
     if verdict is None:
         return None
-    signed_as = str((verdict.get('payload') or {}).get('user_id') or '')
-    if signed_as != owner:
+    return _owner_the_phone_signed_as(verdict, owner)
+
+
+def _owner_the_phone_signed_as(verdict, owner):
+    """``owner`` when an admitted phone's ``verdict`` (verify_device_jwt
+    'ok') is signed as this desktop's owner, else None.  The one rule for a
+    phone speaking for the owner (#306: a phone is held to the account it
+    was allowed as), read by allowed_device_owner (the person-ask door, an
+    ask's answer) and _owner_from_device (the Social routes)."""
+    signed_as = device_token_user(verdict.get('payload'))
+    if not owner or signed_as != str(owner):
         logger.warning("device %s... signed as user %r, not this desktop's owner; "
                        "it names nobody", verdict['public_key'][:16], signed_as)
         return None
     return owner
+
+
+def _owner_row_for_phone(db, owner, node_id=''):
+    """The owner's users row for a request the owner's allowed phone makes
+    as the owner, with g marked a phone's request (token_scope 'device', so
+    _phone_refusal / holds_admin keep the owner's platform powers at the
+    desktop); None when the owner may not act here (user_refusal).  Shared
+    by _owner_from_device and _owners_phone_on_its_ask."""
+    from .models import User
+    row = db.query(User).filter(User.id == owner).first()
+    if user_refusal(row) is not None:
+        logger.warning("the owner's phone called, but owner %r may not act "
+                       "here (%s)", owner, user_refusal(row))
+        return None
+    g.token_scope = 'device'
+    g.token_node_id = node_id or ''
+    g.token_tenant_id = None
+    return row
 
 # Where an owner-approved phone counts as the owner on a desktop: the Social
 # API the phone apps use, never the consent answers (a phone must not allow
@@ -626,61 +654,68 @@ def device_verdict_refusal(verdict):
     return None
 
 
-def device_user_naming_refusal(verdict, token_user, body_must_name_user=True):
-    """``(body, status)`` when an admitted phone names a user other than
-    its token's, or None.  An admitted device acts only as the token's
-    user: a JSON body must carry that ``user_id`` and no other (#51), so no
-    route's default user can stand in for it.  A body that parses as a JSON
-    object is held the same way whatever Content-Type it is sent under: many
-    routes read JSON so (``get_json(force=True)``).  A user named beside the
-    body, in the query's ``user_id`` or the ``X-User-Id`` header, is held to
-    the token too: a body that is not JSON (a camera frame is a JPEG) names
-    its user there.  So is a form's ``user_id`` field, multipart or
-    urlencoded: an upload names its user there.  Every value is held, not
-    the first: a name sent twice is two names.  Naming no user there is
-    fine: the route acts as the token's.  ``token_user`` is
-    device_token_user(payload): None for a token that names no user, which
-    matches no name at all.
+def refuse_another_user(token_user, who, logged_as, body_must_name_user=True):
+    """None when the request names no user but ``token_user``, the one its
+    token proves; else the refusal, ``(body, status)``.  The one check for a
+    person's call from another machine: a phone the owner allowed (the API
+    gate's _admit_owner_allowed_device and the Social routes'
+    _owner_from_device) and, on a personal desktop, a sign-in (the gate's
+    _hold_sign_in_to_its_account).  ``who`` names the caller in the answer,
+    ``logged_as`` in the log.  ``token_user`` is device_token_user(...):
+    None for a token that names no user, which matches no name at all.
+
+    A JSON body must carry that ``user_id`` and no other (#51), so no
+    route's default user can stand in for it.  A body that parses as a
+    JSON object is held the same way whatever Content-Type it is sent
+    under: many routes read JSON so (``get_json(force=True)``).
+    A user named beside the body, in the query's ``user_id`` or the
+    ``X-User-Id`` header, is held to the token too: a body that is not
+    JSON (a camera frame is a JPEG) names its user there, and each route
+    used to hold it by itself or not at all.  So is a form's ``user_id``
+    field, multipart or urlencoded: an upload names its user there
+    (Nunba /upload/file, /upload/image, /upload/audio,
+    /voice/transcribe, /voice/diarize).  Every value is held, not the
+    first: a name sent twice is two names.  Naming no user there is
+    fine: a phone's route acts as the token's.
 
     ``body_must_name_user``: the API gate (True) also refuses a JSON object
     that names no user, so no route's default user can stand in for the
     token's.  The Social routes (False) act as the request's signed-in user
     (g.user) and never read a default one, and the phone apps' Social bodies
     (a location ping, a post) name none; there a body naming ANOTHER user is
-    still refused."""
-    from werkzeug.exceptions import RequestEntityTooLarge
+    still refused.
+    """
     from core.constants import MAX_PAYLOAD_BYTES
-    payload = verdict.get('payload') or {}
-    # The body is kept as read: reading JSON or a form uses it up, and a
-    # route that reads it again, or passes it on as sent (Nunba's
-    # /api/social proxy), must still find it there.
+    # The body is kept as read: reading JSON or a form uses it up,
+    # and a route that reads it again, or passes it on as sent
+    # (Nunba's /api/social proxy), must still find it there.
     raw = request.get_data(cache=True)
-    # A body is JSON to a route that reads it whatever its Content-Type says
-    # (request.get_json(force=True), in some 170 routes), so it is read here
-    # the same way.  A body that says it is JSON is parsed once: the parse
-    # is kept for the route (cache), which reads the same answer from it.
-    # One that does not say so is not kept: get_json answers from a kept
-    # parse before it looks at the Content-Type, and what a route's own
-    # get_json answers for this Content-Type stays its own.  A body not
-    # declared JSON is parsed up to the body cap a remote caller has
-    # (MAX_PAYLOAD_BYTES); a larger one that opens like a JSON object is
-    # refused, not parsed and not let by.
+    # A body is JSON to a route that reads it whatever its
+    # Content-Type says (request.get_json(force=True), in some 170
+    # routes), so it is read here the same way.  A body that says it
+    # is JSON is parsed once: the parse is kept for the route
+    # (cache), which reads the same answer from it.  One that does
+    # not say so is not kept: get_json answers from a kept parse
+    # before it looks at the Content-Type, and what a route's own
+    # get_json answers for this Content-Type stays its own.  A body
+    # not declared JSON is parsed up to the body cap a remote caller
+    # has (MAX_PAYLOAD_BYTES); a larger one that opens like a JSON
+    # object is refused, not parsed and not let by.
     body = None
     if request.is_json or len(raw) <= MAX_PAYLOAD_BYTES:
         try:
             body = request.get_json(force=True, silent=True,
                                     cache=request.is_json)
         except RecursionError:
-            # Nested too deep to parse (100,000 '['): silent covers a
-            # ValueError only, and this was a 500 from the gate.  It is a
-            # body that is no JSON object, like any other that does not
-            # parse; a route that parses it meets the same error from
-            # deeper in the stack.
+            # Nested too deep to parse (100,000 '['): silent covers
+            # a ValueError only, and this was a 500 from the gate.
+            # It is a body that is no JSON object, like any other
+            # that does not parse; a route that parses it meets the
+            # same error from deeper in the stack.
             body = None
     elif raw.lstrip(b' \t\r\n\x00\xef\xbb\xbf\xff\xfe')[:1] == b'{':
-        logger.warning("device %s... sent %d bytes that open like JSON "
-                       "under Content-Type %r; refused",
-                       verdict['public_key'][:16], len(raw),
+        logger.warning("%s sent %d bytes that open like JSON under "
+                       "Content-Type %r; refused", logged_as, len(raw),
                        request.content_type)
         return {'error': (
             "This body opens like JSON and is too large to check for "
@@ -690,24 +725,23 @@ def device_user_naming_refusal(verdict, token_user, body_must_name_user=True):
         asked_as = body.get('user_id')
         if ((asked_as is None and body_must_name_user)
                 or (asked_as is not None and str(asked_as) != token_user)):
-            logger.warning("device %s... acting as user %s, token says "
-                           "%s; refused", verdict['public_key'][:16],
-                           asked_as, payload.get('user_id'))
+            logger.warning("%s acting as user %s, token says %s; "
+                           "refused", logged_as, asked_as, token_user)
             return {'error': 'user_id must be the token\'s user'}, 403
-    # Reading the form applies the form limits here, to every phone call,
-    # where a route that never reads the form was not held to them: a form
-    # whose text fields pass max_form_memory_size, or with more parts than
-    # max_form_parts, is a 413.  It says what was too large and what to do;
-    # the limits' own answer is a page of HTML that says neither (review
-    # rv1b04).  The limits are the request's own: Werkzeug 3.1, which Nunba
-    # ships, holds text fields to 500,000 bytes and a form to 1,000 parts;
-    # 2.3, which HARTOS pins, has no limit on text fields.
+    # Reading the form applies the form limits here, to every such
+    # call, where a route that never reads the form was not held to
+    # them: a form whose text fields pass max_form_memory_size, or
+    # with more parts than max_form_parts, is a 413.  It says what
+    # was too large and what to do; the limits' own answer is a page
+    # of HTML that says neither (review rv1b04).  The limits are the
+    # request's own: Werkzeug 3.1, which Nunba ships, holds text
+    # fields to 500,000 bytes and a form to 1,000 parts; 2.3, which
+    # HARTOS pins, has no limit on text fields.
     try:
         in_form = request.form.getlist('user_id')
     except RequestEntityTooLarge:
-        logger.warning("device %s... sent a form past the form "
-                       "limits (%d bytes, Content-Type %r); refused",
-                       verdict['public_key'][:16], len(raw),
+        logger.warning("%s sent a form past the form limits (%d bytes, "
+                       "Content-Type %r); refused", logged_as, len(raw),
                        request.content_type)
         limits = [words % limit for words, limit in (
             ("its text fields hold more than %d bytes",
@@ -725,12 +759,11 @@ def device_user_naming_refusal(verdict, token_user, body_must_name_user=True):
             ('form', in_form)):
         for asked_as in named:
             if asked_as and str(asked_as) != token_user:
-                logger.warning("device %s... acting as user %s (%s), "
-                               "token says %s; refused",
-                               verdict['public_key'][:16], asked_as,
-                               where, payload.get('user_id'))
+                logger.warning("%s acting as user %s (%s), token says "
+                               "%s; refused", logged_as, asked_as,
+                               where, token_user)
                 return {'error': (
-                    "This phone acts as its own user only: drop "
+                    f"This {who} acts as its own user only: drop "
                     "user_id, or send the user its token names.")}, 403
     return None
 
@@ -751,7 +784,7 @@ def _owner_from_device(db, token: str):
     applies the same rule); ``(None, response)`` for a phone that is pending,
     denied, told to update, or names another user (body, query, X-User-Id or
     form); ``(None, None)`` otherwise.  The checks are the API gate's own
-    (check_device_token, device_verdict_refusal, device_user_naming_refusal).
+    (check_device_token, device_verdict_refusal, refuse_another_user).
     """
     from integrations.agent_engine.capability_setup import setup_owner
     owner = setup_owner()
@@ -770,25 +803,19 @@ def _owner_from_device(db, token: str):
         return None, _social_refusal(refusal)
     if verdict['status'] != 'ok':
         return None, None
-    payload = verdict.get('payload') or {}
-    token_user = device_token_user(payload)
-    if token_user != owner:
-        logger.warning("device %s... signed as user %r, not this desktop's "
-                       "owner; not the owner on Social",
-                       verdict['public_key'][:16], payload.get('user_id'))
+    if _owner_the_phone_signed_as(verdict, owner) is None:
         return None, None
-    refusal = device_user_naming_refusal(verdict, token_user,
-                                         body_must_name_user=False)
+    payload = verdict.get('payload') or {}
+    refusal = refuse_another_user(
+        device_token_user(payload), 'phone',
+        f"device {verdict['public_key'][:16]}...",
+        body_must_name_user=False)
     if refusal is not None:
         return None, _social_refusal(refusal)
-    from .models import User
-    user = db.query(User).filter(User.id == owner).first()
-    if user_refusal(user) is not None:
+    user = _owner_row_for_phone(db, owner, payload.get('node_id', ''))
+    if user is None:
         return None, None
-    g.token_scope = 'device'
     g.auth_source = 'device'
-    g.token_node_id = payload.get('node_id', '')
-    g.token_tenant_id = None
     return user, None
 
 
@@ -860,17 +887,9 @@ def _owners_phone_on_its_ask(view, token, db):
     owner = allowed_device_owner(token)
     if owner is None:
         return None, db
-    from .models import get_db, User
+    from .models import get_db
     db = db or get_db()
-    row = db.query(User).filter(User.id == owner).first()
-    if user_refusal(row) is not None:
-        logger.warning("the owner's phone answered an ask, but owner %r may not act "
-                       "here (%s)", owner, user_refusal(row))
-        return None, db
-    g.token_scope = 'device'
-    g.token_node_id = ''
-    g.token_tenant_id = None
-    return row, db
+    return _owner_row_for_phone(db, owner), db
 
 def generate_token_pair(user_id: str, username: str, role: str = 'flat') -> dict:
     """Generate access + refresh token pair."""

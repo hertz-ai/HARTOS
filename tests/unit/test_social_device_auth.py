@@ -259,7 +259,7 @@ def test_the_desktop_still_runs_agent_sync():
 
 # ── one rule with the API gate (review of #147, 29 Nov) ───────────────────
 # The Social routes hold a phone with the gate's own checks
-# (auth.device_user_naming_refusal / device_verdict_refusal), not a copy.
+# (auth.refuse_another_user / device_verdict_refusal), not a copy.
 
 def test_phone_cannot_name_another_user_in_the_query_of_a_real_social_route():
     phone = admin_owner_phone()
@@ -381,3 +381,25 @@ def test_the_helpers_answer_no_from_a_phone_only():
         assert platform_role(boss) == 'flat'
     # Outside a request (a service called from a job): the user's own powers.
     assert holds_admin(boss) and platform_role(boss) == 'central'
+
+
+def test_the_social_routes_hold_a_phone_with_the_gates_own_check():
+    """review of #147, 17 Dec "New 1": one user-naming check, in auth.py,
+    for the gate's phone, its sign-in and the Social routes' phone; on
+    Social a body need not name a user (body_must_name_user=False)."""
+    from integrations.social import auth
+    phone = admin_owner_phone()
+    real, seen = auth.refuse_another_user, []
+
+    def spy(token_user, who, logged_as, body_must_name_user=True):
+        seen.append((who, token_user, body_must_name_user))
+        return real(token_user, who, logged_as, body_must_name_user)
+    with patch.object(auth, 'refuse_another_user', spy), \
+            patch('integrations.social.feature_flags.get_flags_for_tenant',
+                  return_value={}):
+        response = social_client().get('/api/social/auth/me?user_id=u-2',
+                                       headers=_bearer(phone.token()),
+                                       environ_base=LAN)
+    assert response.status_code == 403
+    assert response.json['success'] is False
+    assert seen == [('phone', OWNER, False)]
