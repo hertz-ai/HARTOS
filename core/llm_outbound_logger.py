@@ -2573,6 +2573,12 @@ class ContextFit:
             # turn this way (hartos.helper _truncate_tokens).
             tail_chars += head_chars - keep
             head_chars = keep
+        line = ContextFit.must_keep_tail(text, msg.get('role'))
+        if line > tail_chars:
+            # The open-mic line comes out of the head's spare share first; the
+            # order and the words (keep) are never what pays for it.
+            tail_chars = line
+            head_chars = max(keep, target_chars - line)
         if head_chars + tail_chars >= len(text):
             return msg, 0  # nothing left to elide without cutting the head
         if callable(marker):
@@ -2704,6 +2710,24 @@ class ContextFit:
         return at + len(ACTION_STEPS_SEPARATOR) if at >= 0 else 0
 
     @staticmethod
+    def must_keep_tail(text: str, role='user') -> int:
+        """How many trailing characters of ``text`` no cut may take: the app's
+        open-mic line (``OPEN_MIC_LINE_LEAD``) when it is the last paragraph of
+        a dispatch turn.  0 for any other message.
+
+        must_keep_head's other end.  The line says when stay_silent fits, and a
+        seat offered the tool without it answers room sound: 19-21 Dec 2026
+        (build #60) 1,084 requests offered the tool, 107 held the line, one
+        called it.  A turn whose kept head filled its room had a tail of one
+        character (#407b).  The words still come first: the head is kept whole
+        whatever this returns."""
+        if not ContextFit.must_keep_head(text, role):
+            return 0
+        from core.constants import OPEN_MIC_LINE_LEAD
+        at = text.rfind('\n\n') + 2
+        return len(text) - at if text.startswith(OPEN_MIC_LINE_LEAD, at) else 0
+
+    @staticmethod
     def newest_order_head(text: str):
         """``(start, end)`` of the NEWEST order a dispatch turn carries -- its
         ``ACTION_DISPATCH_PREFIX`` marker through its ``ACTION_STEPS_SEPARATOR``
@@ -2786,7 +2810,8 @@ class ContextFit:
         body_keep = keep - lead
         room = max(0, target_chars - body_keep)
         tail_want = len(body) - body_keep
-        report_room = min(len(report), max(room // 2, room - tail_want))
+        report_room = min(len(report), max(room // 2, room - tail_want),
+                          max(0, room - ContextFit.must_keep_tail(body)))
         tail_room = min(tail_want, room - report_room)
         new_report = (report if report_room >= len(report)
                       else ContextFit.middle_cut(report, report_room, 0, marker))
@@ -2829,9 +2854,13 @@ class ContextFit:
         seven of the nine requests the tool seats made during action 3 carried
         its order only in a turn merged after action 1's; the cut kept action
         1's head and elided action 3's, and the model repeated action 1's calls
-        until the fabrication gate gave the action up."""
+        until the fabrication gate gave the action up.
+
+        The open-mic line a turn ends with is kept whole too
+        (ContextFit.must_keep_tail), past ``tail_chars`` when that is less."""
         from core.constants import WIRE_TRIM_MARKER
-        tail_chars = max(0, tail_chars)
+        line = ContextFit.must_keep_tail(text)
+        tail_chars = max(line, tail_chars)
         span = ContextFit.newest_order_head(text)
         if span is None or span[1] <= keep or span[0] >= len(text) - tail_chars:
             # The newest order is the one the head keeps, or the tail holds it.
@@ -2839,14 +2868,14 @@ class ContextFit:
         start, end = span
         if start <= keep:
             # It runs on from the head: one cut, after it.
-            return ContextFit.middle_cut(text, end, max(0, tail_chars - (end - keep)), marker)
+            return ContextFit.middle_cut(text, end, max(line, tail_chars - (end - keep)), marker)
         room = tail_chars - (end - start)
         if room >= len(text) - end:
             # Everything after it fits: one cut, before it.
             return ContextFit.middle_cut(text, keep, len(text) - start, marker)
         room -= len(WIRE_TRIM_MARKER)
         return (ContextFit.middle_cut(text[:end], keep, end - start, marker)
-                + ContextFit.middle_cut(text[end:], 0, max(0, room), WIRE_TRIM_MARKER))
+                + ContextFit.middle_cut(text[end:], 0, max(line, room), WIRE_TRIM_MARKER))
 
     @staticmethod
     def ensure_user_turn(messages: list) -> bool:
@@ -3060,9 +3089,9 @@ class ContextFit:
     @staticmethod
     def _smallest_tokens(m, model, pointer_tokens, whole=None) -> int:
         """The fewest tokens the wire's cut can leave of ``m``: its kept head
-        (must_keep_head, from report_lead), the cut's 64-token floor, its
-        pointer and the marker -- or ``m`` whole (``whole``, else its own
-        count) when that is less.  What trim_to_budget's report-turn rule
+        (must_keep_head, from report_lead) and open-mic line (must_keep_tail),
+        the cut's 64-token floor, its pointer and the marker -- or ``m`` whole
+        (``whole``, else its own count) when that is less.  What trim_to_budget's report-turn rule
         sizes a turn by."""
         from core.constants import WIRE_TRIM_MARKER
         from core.token_utils import (
@@ -3070,6 +3099,8 @@ class ContextFit:
         text = _content_to_text(m.get('content'))
         keep = ContextFit.must_keep_head(text, m.get('role'))
         head = text[ContextFit.report_lead(text, m.get('role')):keep] if keep else ''
+        line = ContextFit.must_keep_tail(text, m.get('role'))
+        head += text[-line:] if line else ''
         # The cut leaves the head, its 64-token floor and its own mark.
         return min(count_tokens_for_messages([m], model) if whole is None else whole,
                    count_tokens_for_messages(
