@@ -282,3 +282,95 @@ def test_the_video_cpu_voice_fallback_reaches_the_bus(fake_bus_class):
     call = fake_bus_class.built[0].calls[0]
     assert call['model_type'] == 'tts' and call['prompt'] == 'Hello there'
     assert result.success is True
+
+
+# ── challenge() on a run that measured nothing (rv_68c3 F1) ─────────────
+# Since a stub shard comes back ungraded and an unreached shard fails, a run
+# can be invalid with score None. challenge() must say "not measured" and
+# publish nothing, never raise on the None or name the hive the winner.
+
+_UNGRADED_ROW = {'shard_index': 0, 'node_id': 'local', 'status': 'ungraded',
+                 'problems_solved': 0, 'problems_total': 5, 'score': None,
+                 'ungraded': True, 'time_seconds': 0.1, 'result': {}}
+
+
+@pytest.fixture
+def challenger(monkeypatch):
+    """A prover whose run is the real _aggregate_results over the given
+    shard rows, with the event sender recorded instead of sent."""
+    from core.platform import events
+    from integrations.agent_engine.hive_benchmark_prover import (
+        HiveBenchmarkProver)
+    sent = []
+    monkeypatch.setattr(events, 'emit_event',
+                        lambda topic, data=None, async_=True:
+                        sent.append((topic, data)))
+    prover = object.__new__(HiveBenchmarkProver)
+
+    def with_rows(rows):
+        prover.run_distributed_benchmark = (
+            lambda benchmark: prover._aggregate_results(rows))
+        return prover
+    return SimpleNamespace(prover=prover, with_rows=with_rows, sent=sent)
+
+
+@pytest.mark.parametrize('opponent', ['gpt-5.4', 'no-such-model'])
+def test_a_challenge_on_a_run_that_measured_nothing_names_no_winner(
+        challenger, opponent):
+    prover = challenger.with_rows([_UNGRADED_ROW])
+
+    result = prover.challenge(opponent, 'mmlu_mini')
+
+    assert result['hive_score'] is None
+    assert result['winner'] is None and result['margin'] is None
+    assert 'UNGRADED' in result['failure_reason']
+    assert challenger.sent == []
+
+
+def test_a_challenge_on_a_benchmark_with_no_questions_names_no_winner(
+        challenger):
+    """The run's no-problems answer carried a made-up 0.0, so the opponent
+    was named the winner and the result was published."""
+    prover = challenger.prover
+    prover._fetch_problems = lambda name, config: []
+
+    result = prover.challenge('gpt-5.4', 'mmlu_mini')
+
+    assert result['hive_score'] is None
+    assert result['winner'] is None and result['margin'] is None
+    assert 'no problems' in result['failure_reason']
+    assert challenger.sent == []
+
+
+def test_a_challenge_on_a_measured_run_still_names_the_winner(challenger):
+    graded = dict(_UNGRADED_ROW, status='completed', ungraded=False,
+                  problems_solved=5, score=0.95)
+    prover = challenger.with_rows([graded])
+
+    result = prover.challenge('gpt-5.4', 'mmlu_mini')
+
+    assert result['hive_score'] == 0.95
+    assert result['winner'] == 'hive' and result['margin'] == 0.05
+    assert [topic for topic, _ in challenger.sent] == [
+        'hive.benchmark.challenge']
+
+
+def test_a_keyed_question_the_scorer_cannot_grade_is_not_sent(fake_bus_class):
+    """rv_68c3 F2: only mcq and math answers are compared with the key.
+    Code was scored by function shape and every other type by length, so a
+    keyed GAIA set (type 'agent') would score almost 100% and be posted."""
+    from integrations.agent_engine.hive_benchmark_prover import (
+        HiveBenchmarkProver)
+    prover = object.__new__(HiveBenchmarkProver)
+    keyed_but_ungradable = [
+        {'id': 'a1', 'type': 'agent', 'question': 'Which river is longest?',
+         'answer': 'Nile'},
+        {'id': 'r1', 'type': 'reasoning', 'question': 'Why is ice light?',
+         'correct_answer': 'It is less dense than water'},
+        {'id': 'c1', 'type': 'code', 'question': 'Write add(a, b).',
+         'tests': ['assert add(1, 2) == 3']},
+    ]
+    result = prover._solve_with_local_llm(keyed_but_ungradable, 'gaia_mini')
+
+    assert fake_bus_class.built[0].calls == []
+    assert result['ungraded'] is True and result['score'] is None

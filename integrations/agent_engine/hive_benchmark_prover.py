@@ -307,6 +307,11 @@ _YIELD_RECHECK_SECONDS = int(os.environ.get('HEVOLVE_BENCH_YIELD_RECHECK_S', '12
 # Default timeout per shard (seconds)
 _SHARD_TIMEOUT_SECONDS = 300
 
+# The question types _solve_with_local_llm grades against an answer key.
+# Any other type (code, agent, reasoning, conversation) has no key-based
+# scorer there, so it is not sent to a model and its shard is ungraded.
+_KEY_GRADED_TYPES = frozenset({'mcq', 'math'})
+
 # Benchmark rotation order for the continuous loop
 _BENCHMARK_ROTATION = [
     # Ensemble first — these PROVE sum > single
@@ -1112,7 +1117,9 @@ class HiveBenchmarkProver:
                            benchmark_name)
             return {
                 'run_id': run_id, 'benchmark': benchmark_name,
-                'score': 0.0, 'num_nodes': 0, 'time_seconds': 0,
+                'score': None, 'valid': False,
+                'failure_reason': 'the benchmark has no problems',
+                'num_nodes': 0, 'time_seconds': 0,
                 'speedup': 0.0, 'per_node': [], 'problems_total': 0,
                 'error': 'no_problems', 'published': False,
             }
@@ -1480,6 +1487,22 @@ class HiveBenchmarkProver:
 
         # Run the hive side
         hive_result = self.run_distributed_benchmark(benchmark)
+        # A run that measured nothing has no score to compare, so it names
+        # no winner and nothing is published (the run's own validity rule,
+        # as _continuous_loop reads it).
+        if not hive_result.get('valid', True):
+            logger.info("Challenge [%s vs %s]: not measured (%s)",
+                        benchmark, model_name,
+                        hive_result.get('failure_reason'))
+            return {
+                'benchmark': benchmark,
+                'hive_score': None,
+                'opponent': model_name,
+                'winner': None,
+                'margin': None,
+                'failure_reason': hive_result.get('failure_reason'),
+                'run_id': hive_result.get('run_id'),
+            }
         hive_score = hive_result.get('score', 0)
 
         # Look up opponent baseline
@@ -2167,9 +2190,9 @@ class HiveBenchmarkProver:
         via the OpenAI-compatible /v1/chat/completions endpoint.
 
         For MCQ (MMLU, ARC): formats as multiple-choice, extracts letter.
-        For code (HumanEval): generates code, checks against test cases.
         For math (GSM8K): extracts final numeric answer.
-        For conversation (MT-Bench): scores coherence heuristically.
+        Only those two types are compared with an answer key
+        (_KEY_GRADED_TYPES); a question of any other type is not sent.
 
         Returns:
             Dict with problems_solved, problems_total, score, answers,
@@ -2222,23 +2245,17 @@ class HiveBenchmarkProver:
             if not question:
                 continue
 
-            # Ground truth present? For mcq/math the answer key IS the
-            # `correct_answer` field. For code, a real pass/fail needs test
-            # cases — `has_def and has_return` only asks whether the model
-            # emitted something function-shaped, which is not correctness.
-            if prob_type == 'code':
-                has_truth = bool(prob.get('tests') or prob.get('test_cases')
-                                 or prob.get('expected_output'))
-            else:
-                has_truth = bool(str(correct_answer).strip())
-            # Nothing can grade a stub's answer, so it is never sent to the
-            # model: on the desktop 14 of the 15 rotation benchmarks are
-            # stubs, and each one asked would hold the local model for
-            # nothing (#474 G2 #6).
+            # Gradable only where the scorer below compares the answer with
+            # its key: mcq and math. No other type has a scorer here.
+            has_truth = (prob_type in _KEY_GRADED_TYPES
+                         and bool(str(correct_answer).strip()))
+            # Nothing can grade such an answer, so it is never sent to the
+            # model: each question asked would hold the local model for
+            # nothing (#474 G2 #6). Built-in stub question sets carry no key.
             if not has_truth:
                 continue
 
-            # Build prompt based on problem type
+            # Build prompt based on problem type (mcq or math)
             if prob_type == 'mcq':
                 choices = prob.get('choices', [])
                 if choices:
@@ -2250,19 +2267,11 @@ class HiveBenchmarkProver:
                     )
                 else:
                     prompt = f"{question}\nAnswer concisely."
-            elif prob_type == 'code':
-                prompt = (
-                    f"{question}\n\n"
-                    "Write the function in Python. Return ONLY the code, "
-                    "no explanation."
-                )
-            elif prob_type == 'math':
+            else:
                 prompt = (
                     f"{question}\n\n"
                     "Solve step by step. End with: The answer is [NUMBER]."
                 )
-            else:
-                prompt = question
 
             # Call local LLM via model_bus_service.  A question no model
             # answered is not graded: counting it wrong scored "model down"
@@ -2302,16 +2311,7 @@ class HiveBenchmarkProver:
                     if len(response.strip()) <= 3:
                         confidence = 0.9
 
-                elif prob_type == 'code':
-                    # Check if function signature present
-                    extracted_answer = response.strip()
-                    # Basic check: does it contain 'def ' and 'return'
-                    has_def = 'def ' in extracted_answer
-                    has_return = 'return' in extracted_answer
-                    is_correct = has_def and has_return
-                    confidence = 0.6 if is_correct else 0.3
-
-                elif prob_type == 'math':
+                else:  # math
                     # Extract last number from response
                     import re
                     numbers = re.findall(r'[-+]?\d*\.?\d+', response)
@@ -2325,11 +2325,6 @@ class HiveBenchmarkProver:
                         is_correct = (extracted_answer.strip() ==
                                       str(correct_answer).strip())
                     confidence = 0.8 if is_correct else 0.4
-
-                else:
-                    extracted_answer = response[:200]
-                    is_correct = len(response.strip()) > 10
-                    confidence = 0.5
 
                 if is_correct:
                     correct += 1
