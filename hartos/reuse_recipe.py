@@ -7837,7 +7837,8 @@ def _reuse_complete_pending_subtask(user_prompt, action_id, ledgers=None):
     Hop 4 of the flow core/constants.py:1124-1128 writes down --
     add_subtasks() -> get_pending_subtasks() -> execute each ->
     check_and_unblock_parent() -> parent completes -- and the only hop never
-    wired.  check_and_unblock_parent has zero call sites in hartos/ or core/.
+    wired.  This function never calls check_and_unblock_parent; only
+    _reuse_skip_substeps does, for sub-steps it ends without running them.
 
     It could not have worked as written, either.  MEASURED 2026-09-10 against
     the real SmartLedger:
@@ -8139,9 +8140,14 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
         # sub-steps that are left: steering them drew it at least 4 times in
         # one turn (live 22 Dec 2026, agent 361, 17 model calls, ~107 s).
         # They end here and the step goes to the gate below, which returns
-        # the written answer, has an owed tool run, or advances.
+        # the written answer, has an owed tool run, or advances.  Not when a
+        # part that is left names a tool besides the send: the gate reads only
+        # the step's words, so that tool would never be asked for (rv_79b0 M1).
         if not (_closed_subtask
                 and _reuse_substep_reply_repeats(user_prompt, action_id, _group_chat)
+                and _reuse_names_only_the_ask_tool(_reuse_registered_and_referenced_tools(
+                    list(getattr(_group_chat, 'agents', None) or []),
+                    ' '.join(str(t.description) for t in _outstanding).lower())[1])
                 and _reuse_skip_substeps(user_prompt, _outstanding)):
             _next_sub = _outstanding[0]
             if advanced_latch is not None:

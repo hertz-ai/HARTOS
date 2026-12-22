@@ -11,7 +11,8 @@ NOW: when the reply a verdict judged is exactly the reply that closed the
 sub-step before it, and no tool call was added between the two, the rest are
 SKIPPED in the ledger and the step goes to the one completion gate
 (_advance_reuse_action), which returns the written answer, makes the model
-run a tool the step still owes, or advances.
+run a tool the step still owes, or advances.  A part left that names
+a tool of its own is steered: the gate reads only the step's words.
 
 Real group, real selector, real SmartLedger, real gate, through
 rr.chat_agent; the model server is a fake HTTP transport.
@@ -56,7 +57,7 @@ def split(real):
     and says 'completed' on every later one."""
     h_, rr = real.h, real.rr
 
-    def build(step):
+    def build(step, parts=SUBS):
         real.build(step)                       # the per-session stores of a turn
         s = h_.build(step_text=step, next_step=None)
         completed = h_.verdict()
@@ -69,7 +70,7 @@ def split(real):
                     'status': 'requires_breakdown', 'action_id': 1,
                     'message': 'too much for one go',
                     'subtasks': [{'subtask_id': f'1.{i}', 'description': d}
-                                 for i, d in enumerate(SUBS, 1)]})}
+                                 for i, d in enumerate(parts, 1)]})}
             return completed(body)
         h_.wire.answers['StatusVerifier'] = verifier
         return s
@@ -150,6 +151,17 @@ def test_a_tool_the_step_still_owes_is_asked_for_not_passed_over(split):
     steers = steer_texts(r.messages)
     assert steers and SAVE in steers[0], steers[:1]
     assert TaskStatus.PENDING not in split.statuses(s)
+
+
+def test_a_part_that_names_a_tool_is_steered_not_skipped(split):
+    """The gate reads the step's words, never a part's: skipping this part
+    finished the step with its save never asked for (rv_79b0 M1)."""
+    parts = SUBS[:2] + [f'save the summary with {SAVE}', SUBS[3]]
+    s = split.build_split(STEP_PROSE, parts)
+    split.h.wire.answers['Assistant'] = lambda body, n: {'content': REPLY}
+    r = split.ask(s)
+    assert split.steered(r) == parts[:3], split.steered(r)
+    assert split.statuses(s) == [TaskStatus.COMPLETED] * 3 + [TaskStatus.SKIPPED]
 
 
 def test_the_first_reply_of_another_turn_is_not_a_repeat(split):
