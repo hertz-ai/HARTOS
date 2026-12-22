@@ -189,6 +189,7 @@ def test_the_count_is_the_length_of_the_servers_token_list(monkeypatch):
     monkeypatch.setattr(pool, 'get_http_session', lambda: _Session())
     monkeypatch.setattr(ports, 'get_local_llm_url',
                         lambda: 'http://127.0.0.1:8082/v1')
+    monkeypatch.setattr(lol, '_server_count_quiet_until', 0.0)
     body = {'messages': [{'role': 'user', 'content': 'hi'}],
             'tools': [{'type': 'function', 'function': {'name': 't'}}]}
     assert lol._server_prompt_tokens(body) == 37
