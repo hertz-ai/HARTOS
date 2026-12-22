@@ -119,6 +119,26 @@ def _reask_due(public_key: str) -> bool:
         return True
 
 
+def _admit_by_phone_code(db, owner: str, verdict: dict) -> bool:
+    """Grant the phone that showed the code its owner typed here, when the
+    token just verified proves it did: typing the code was their yes, newer
+    than a Block.  False leaves the verdict as it is."""
+    from integrations.channels.security import phone_code
+    from integrations.social.auth import device_token_name, device_token_user
+    from integrations.social.consent_service import ConsentService, device_scope
+    from security.node_integrity import get_public_key_hex
+    claims = verdict.get('claims') or {}
+    account = device_token_user(claims)
+    if not claims.get('pair') or account != str(owner):
+        return False
+    key = verdict['public_key']
+    return phone_code.admit(
+        claims['pair'], key, account, get_public_key_hex(),
+        lambda: ConsentService.grant_consent(
+            db, owner, 'device_access', scope=device_scope(key),
+            paired_user_id=account, label=device_token_name(claims)))
+
+
 def _install_device_verifier() -> None:
     """Step 1c: the verifier a phone's PeerLink HELLO is checked with (HARTOS
     #111): the same verify_device_jwt the API gate uses, against the same
@@ -140,6 +160,9 @@ def _install_device_verifier() -> None:
                 return {'status': 'invalid'}
             with db_session(commit=True) as db:
                 verdict = verify_device_jwt(db, token, owner)
+                if (verdict.get('status') in ('pending', 'denied')
+                        and _admit_by_phone_code(db, owner, verdict)):
+                    verdict = verify_device_jwt(db, token, owner)
                 if verdict.get('status') == 'pending':
                     from integrations.social.discovery import _check_announce_rate
                     peer_host = peer_address.rsplit(':', 1)[0]

@@ -18,12 +18,15 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import json
+import threading
+import time
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Dict, Tuple, List, Any, Union
+from typing import Callable, Optional, Dict, Tuple, List, Any, Union
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -536,6 +539,98 @@ def get_pairing_manager() -> PairingManager:
     if _pairing_manager is None:
         _pairing_manager = PairingManager()
     return _pairing_manager
+
+
+# ────────────────────────────────────────────────────────────────────
+# Phone code: the code a phone shows and its owner types on the desktop
+# ────────────────────────────────────────────────────────────────────
+#
+# The phone makes the code, so it is never in PairingManager's file and
+# never sent: both ends turn it and the account into the relay inbox they
+# meet at and the key of the proofs they exchange there.  The phone's
+# Kotlin (PeerLinkCrypto) derives the same values; one vector pins both.
+
+PHONE_CODE_LENGTH = 8
+_PHONE_CODE_SALT = 'hevolve-phone-pair-v1|'
+
+
+def phone_code_keys(code: str, account: str) -> Tuple[str, bytes]:
+    """(relay inbox id, proof key) of a phone's code for ``account``.
+    ValueError when it is not a phone code (spaces, hyphens and case do not
+    count).  scrypt, so a router that sees the inbox cannot try every code
+    while one is open."""
+    text = re.sub(r'[\s-]', '', str(code)).upper()
+    if len(text) != PHONE_CODE_LENGTH or not (text.isascii() and text.isalnum()):
+        raise ValueError(f'a phone code has {PHONE_CODE_LENGTH} letters and digits')
+    raw = hashlib.scrypt(text.encode(), salt=(_PHONE_CODE_SALT + str(account)).encode(),
+                         n=2 ** 14, r=8, p=1, dklen=48)
+    return raw[:16].hex(), raw[16:]
+
+
+def phone_code_proof(key: bytes, side: str, *parts: str) -> str:
+    """What ``side`` ('desktop' or 'phone') sends to prove it has the code.
+    The side is in it, so a proof sent back to its sender proves nothing."""
+    return hmac.new(key, '|'.join((side, *parts)).encode(), hashlib.sha256).hexdigest()
+
+
+@dataclass
+class _TypedCode:
+    key: bytes
+    account: str
+    expires: float   # time.monotonic()
+    closed: threading.Event = field(default_factory=threading.Event)
+
+
+class PhoneCode:
+    """The one phone code the owner has typed here: held in memory for 15
+    minutes, for one phone, once."""
+
+    TTL_SECONDS = 15 * 60
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._typed: Optional[_TypedCode] = None
+
+    def take(self, key: bytes, account: str) -> threading.Event:
+        """Hold a code just typed, in place of any before it.  The event is
+        set once the code is used up or replaced."""
+        typed = _TypedCode(key, str(account), time.monotonic() + self.TTL_SECONDS)
+        with self._lock:
+            self._drop()
+            self._typed = typed
+        return typed.closed
+
+    def admit(self, proof, phone_key: str, account: str, desktop_key: str,
+              grant: Callable[[], Any]) -> bool:
+        """Run ``grant`` for the phone whose ``proof`` was made with the held
+        code, and use the code up.  False, and nothing run, for any other.
+        Under the lock, so two phones with one code cannot both get in; a
+        grant that raises leaves the code for the phone's next try."""
+        with self._lock:
+            typed = self._typed
+            if typed is None or typed.account != account:
+                return False
+            if time.monotonic() > typed.expires:
+                self._drop()
+                return False
+            expected = phone_code_proof(typed.key, 'phone', phone_key, account, desktop_key)
+            if not hmac.compare_digest(str(proof).encode('utf-8', 'replace'), expected.encode()):
+                return False
+            grant()
+            self._drop()
+            return True
+
+    def forget(self) -> None:
+        with self._lock:
+            self._drop()
+
+    def _drop(self) -> None:
+        if self._typed is not None:
+            self._typed.closed.set()
+            self._typed = None
+
+
+phone_code = PhoneCode()
 
 
 # ────────────────────────────────────────────────────────────────────
