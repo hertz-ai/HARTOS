@@ -29,12 +29,15 @@ WorldModelBridge, as in test_a_camera_caption_stores_no_face.py.
 
     python -m pytest tests/unit/test_a_saved_agents_turn_keeps_the_persons_words.py -q
 """
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from integrations.social.chat_messages import persist_and_publish_async as real_writer
 from tests.unit.test_a_camera_caption_stores_no_face import _Session, _bridge
+from tests.unit.test_a_half_built_agent_survives_a_restart import table  # noqa: F401
 from tests.unit.test_a_silent_open_mic_turn_is_kept_on_the_wire import (  # noqa: F401
     ANSWER, HEARD, PERSON, chat, hie)
 
@@ -94,6 +97,54 @@ def test_open_mic_words_that_were_answered_are_saved(chat):  # noqa: F811
 def test_a_turn_the_agent_stayed_silent_on_saves_nothing(chat):  # noqa: F811
     """Speech the agent judged not for it is not filed as a message to it."""
     chat.state.turn = chat.agent_tools.stay_silent
+    assert chat.post(HEARD, open_mic=True).body.get('kept') is True
+    assert _saved() == []
+
+
+def _joins(chat, then):  # noqa: F811
+    """An agent's turn that a message joined while it ran, ended by ``then``."""
+    from flask import request
+    from integrations.social.chat_messages import keep_joined_words
+
+    def turn(*args, **kwargs):
+        keep_joined_words(request.environ, {
+            'request_id': 'msg_joined', 'body': {
+                'user_id': PERSON, 'prompt_id': chat.pid, 'device_id': 'phone-1'}},
+            'and tomorrow?')
+        return then(*args, **kwargs)
+    return turn
+
+
+def test_words_that_joined_the_turn_follow_its_own_words(
+        chat, table, monkeypatch):  # noqa: F811
+    """In the order said, each under its own request, on the real writer and
+    table: its pool has two workers, so three jobs were stored out of order in
+    95 of 200 turns (rv_join round 2).  The turn's own words are slow to save
+    here, so another worker would pass them every time."""
+    persist, done = table.persist, []
+
+    def slow_first(user_id, role, content, **kwargs):
+        if content == ASKED:
+            time.sleep(0.3)
+        done.append(persist(user_id, role, content, **kwargs))
+        return done[-1]
+    monkeypatch.setattr(table, 'persist', slow_first)
+    monkeypatch.setattr(table, 'publish_new', lambda row: None)
+    monkeypatch.setattr(table, 'persist_and_publish_async', real_writer)
+    chat.state.turn = _joins(chat, lambda *a, **k: ANSWER)
+    r = chat.post(ASKED)
+    until = time.monotonic() + 10
+    while len(done) < 3 and time.monotonic() < until:
+        time.sleep(0.02)
+    assert [(row['role'], row['content'], row['request_id'])
+            for row in table.pull_conversation(PERSON, chat.pid)] == [
+        ('user', ASKED, r.request_id), ('user', 'and tomorrow?', 'msg_joined'),
+        ('assistant', ANSWER, r.request_id)]
+
+
+def test_a_silent_turn_saves_no_words_that_joined_it(chat):  # noqa: F811
+    """Speech judged not for the agent stays out of its chat (finding 1)."""
+    chat.state.turn = _joins(chat, chat.agent_tools.stay_silent)
     assert chat.post(HEARD, open_mic=True).body.get('kept') is True
     assert _saved() == []
 

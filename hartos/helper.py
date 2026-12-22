@@ -38,7 +38,7 @@ transform_messages = lazy_module(
     "autogen.agentchat.contrib.capabilities.transform_messages")
 import json
 import math
-from flask import current_app
+from flask import current_app, has_request_context, request
 from typing import List, Dict, Tuple, Annotated, Set, FrozenSet, Any
 import pickle
 from PIL import Image
@@ -5170,7 +5170,11 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
     the person's in the history and both route it to the Assistant).  When
     that selection ends the chat (None) or raises, nobody in this turn
     answers them, so they go back to the waiting turn (give_back_kept_words),
-    which reads them as before: nothing a person sent is lost.  A group with
+    which reads them as before: nothing a person sent is lost.  Words that
+    stay are kept on the running request, whose reply exit saves them as the
+    person's (chat_messages.keep_joined_words); those given back are saved by
+    the turn that reads them.  The door keeps a message before /chat's secret redactor
+    reads it, so it is redacted here.  A group with
     no person seat takes nothing.  ``manager_of()`` returns the group's
     manager, which is built after the group.
 
@@ -5191,15 +5195,17 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
         if not taken:
             return select(last_speaker, groupchat)
         from hartos.create_recipe import _same_message
-        words, sent, typed = [], 0, False
+        from security.secret_redactor import redact_secrets
+        words, joined, sent, typed = [], [], 0, False
         for _key, one in taken:
-            said = str((one or {}).get('words') or '')
+            said, _ = redact_secrets(str((one or {}).get('words') or ''))
             if not said.strip():
                 continue
             sent += 1
             typed = typed or not (one or {}).get('open_mic')
             if not any(_same_message(said, w) for w in words):
                 words.append(said)
+                joined.append((one, said))
         if not words:
             give_back_kept_words(taken)
             return select(last_speaker, groupchat)
@@ -5230,6 +5236,15 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
             _safe_log('info', f'[TURN] {user_prompt}: the round ended on the '
                               f'{sent} message(s) sent while busy; they go back to '
                               f'the waiting turn')
+            return chosen
+        if has_request_context():
+            from integrations.social.chat_messages import keep_joined_words
+            for one, said in joined:
+                keep_joined_words(request.environ, one, said)
+        else:
+            _safe_log('warning', f'[TURN] {user_prompt}: {len(joined)} joined message(s) '
+                                 f'will not be in the chat history: this turn has no '
+                                 f'request to save them with')
         return chosen
     return selection
 

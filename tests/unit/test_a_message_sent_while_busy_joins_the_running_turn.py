@@ -529,6 +529,82 @@ def test_when_the_round_ends_after_the_join_the_words_go_back_in_order(hie):
     assert [r['prompt'] for r in read.replays] == ['and a cat\nand a bird\nand a fish']
 
 
+# -- (h2) what joined is saved in the chat history ---------------------------
+
+def _run_with(ids, sent, says=('A dog, sitting.', 'A dog and a cat.'), ends=False):
+    """One running turn during whose first model call ``sent`` (kept-request
+    changes, one per message) arrives; the rows its reply exit takes, and the
+    group.  The join itself saves none."""
+    from flask import Flask, request
+    from hartos import helper
+    from integrations.social.chat_messages import take_joined_words
+    recorder = _Recorder()
+    person = _Person(*ids, run_kept=recorder)
+    up = person.user_prompt
+
+    def arrive():
+        for n, change in enumerate(sent, 1):
+            kept = _kept(change['words'], f'req-{n}', *ids)
+            kept['body'].update(change.get('body') or {})
+            kept['request_id'] = change.get('request_id', kept['request_id'])
+            t = threading.Thread(target=lambda k=kept: helper.admit_turn(
+                up, CHAT, person=True, kept=k, run_kept=recorder))
+            t.start()
+            t.join(WAIT)
+
+    def route(last):
+        if last == 'User' and not (ends and len(group.asked) > 1):
+            return 'Assistant'
+        return None
+    group = _Group(up, picks=route, says={'Assistant': list(says)},
+                   during={('Assistant', 1): arrive})
+    with patch('integrations.social.chat_messages.persist_and_publish_async') as writer, \
+            Flask('turn').test_request_context('/chat', method='POST'):
+        assert helper.admit_turn(up, CHAT, person=True) == 'run'
+        try:
+            group.run('draw a dog')
+        finally:
+            helper.leave_admitted_turn(up, CHAT)
+        assert recorder.done.wait(WAIT), 'the waiting turn never ran'
+        assert _settled(helper, up)
+        assert not writer.called, 'saved before the words the turn began with'
+        rows = take_joined_words(request.environ)
+        assert take_joined_words(request.environ) == [], 'saved twice'
+    return rows, group
+
+
+def test_words_that_joined_are_saved_as_the_persons_row():
+    """Live 22 Dec 2026, installed #60: 6 of 17 spoken messages joined a
+    running turn and none is in the saved chat: only /chat's reply exit saves
+    the person's words, and a message that joined has no reply of its own."""
+    rows, _ = _run_with(('u-join-s', 'p-join-s'), [
+        {'words': 'and a cat', 'body': {'device_id': 'phone-1'}}])
+    assert [(r['user_id'], r['role'], r['content'], str(r['prompt_id']),
+             r['request_id'], r['device_id']) for r in rows] == [
+        ('u-join-s', 'user', 'and a cat', 'p-join-s', 'req-1', 'phone-1')]
+
+
+def test_a_secret_in_words_that_join_reaches_neither_the_model_nor_the_history():
+    """The door keeps a message before /chat's secret redactor has read it."""
+    key = 'sk-' + 'a1B2' * 12
+    rows, group = _run_with(('u-join-k', 'p-join-k'), [{'words': f'my key is {key}'}])
+    assert len(rows) == 1 and key not in rows[0]['content']
+    assert key not in str(group.seen_by('Assistant', 2))
+
+
+def test_words_given_back_are_not_saved_by_the_join():
+    """The waiting turn's /chat replay saves them, so they are saved once."""
+    rows, _ = _run_with(('u-join-b', 'p-join-b'), [{'words': 'and a cat'}], ends=True)
+    assert rows == []
+
+
+def test_words_their_own_door_saved_are_not_saved_again():
+    """A channel's message: chat_messages.is_persons_own_message's rule."""
+    rows, _ = _run_with(('u-join-c', 'p-join-c'), [
+        {'words': 'and a cat', 'body': {'channel_context': {'channel': 'telegram'}}}])
+    assert rows == []
+
+
 # -- (i) CREATE records the joined words as the person's --------------------------
 
 def test_create_records_the_joined_words_as_the_persons_words(create_env, monkeypatch):

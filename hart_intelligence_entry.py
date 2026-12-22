@@ -4,7 +4,7 @@ import sys
 # before any loop exists (the reason is in the function's docstring).
 from core.event_loop import use_selector_loop_policy
 use_selector_loop_policy()
-from core.subprocess_safe import run_bounded
+from core.subprocess_safe import call_bounded, run_bounded
 from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
 import io
@@ -10252,6 +10252,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # The person's side: the caller's words, else those /chat kept on
             # the request (chat_messages.take_persons_words, taken once).
             _said = _prompt
+            # What the person added while this turn ran.
+            _joined = []
             try:
                 from flask import has_request_context
                 from flask import request as _flask_req
@@ -10259,6 +10261,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                     _req_body = _flask_req.get_json(silent=True) or {}
                     _kept_words = _cm.take_persons_words(_flask_req.environ)
                     _said = _said or _kept_words
+                    _joined = _cm.take_joined_words(_flask_req.environ)
             except Exception:
                 _req_body = {}
             _dev = payload.get('device_id') or _req_body.get('device_id')
@@ -10275,14 +10278,18 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # preserves existing behaviour for every other caller.
             _chan_type = (payload.get('channel_type')
                           or _req_body.get('channel_type') or 'chat')
-            if _said:
+            _own = dict(agent_id=_agent, prompt_id=_prompt_id,
+                        request_id=_rid, device_id=_dev,
+                        lang=_lang_hint, attachments=_atts,
+                        channel_type=_chan_type)
+            if _said and _joined:
+                # One job saves the turn (``before`` below): these words,
+                # what joined them, the reply.
+                _joined.insert(0, dict(_own, user_id=str(user_id),
+                                       role='user', content=_said))
+            elif _said:
                 _cm.persist_and_publish_async(
-                    str(user_id), 'user', _said,
-                    agent_id=_agent, prompt_id=_prompt_id,
-                    request_id=_rid, device_id=_dev,
-                    lang=_lang_hint, attachments=_atts,
-                    channel_type=_chan_type,
-                )
+                    str(user_id), 'user', _said, **_own)
             # The reply's media (a reel) in the mirror's documented
             # attachments shape; none for any other reply, as before.
             _reply_atts = None
@@ -10294,7 +10301,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                 agent_id=_agent, prompt_id=_prompt_id,
                 request_id=_rid, device_id=_dev,
                 lang=_lang_hint, attachments=_reply_atts,
-                channel_type=_chan_type,
+                channel_type=_chan_type, before=_joined,
             )
         except Exception as _chat_sync_err:
             app.logger.debug(
@@ -14655,6 +14662,31 @@ def _create_social_agent_from_prompt(user_id, prompt_id):
 _CLOUD_MEDIA_FIELDS = ('fillers', 'image_url', 'teacher_image_url',
                        'video_text')
 
+# Central's agent list for a listing (#343 item 4, owner 21 Dec "but local list": the node's
+# agents waited on central's list on every read, up to ~16 s on a hung central with pooled_get's
+# two retries).  A read waits for it at most the listing budget (call_bounded, the one bounded
+# wait: its daemon worker never holds exit); a later answer is kept by the reader's memory for
+# the next read (reviews rv_i4d F1/F2, rv_i4c A).
+from core.teacher_avatar import LISTING_BUDGET_S  # noqa: E402
+from core.ttl_cache import ttl_cached  # noqa: E402
+
+_CENTRAL_LIST_TTL_S = 60.0
+
+
+@ttl_cached(_CENTRAL_LIST_TTL_S)
+def _central_prompt_list(cloud_url: str) -> list:
+    """Central's agent rows at ``cloud_url``, kept for _CENTRAL_LIST_TTL_S by
+    URL (the URL carries the user id, so an account's rows are its own).
+    Raises unless central answers 200 with a list, so a refusal or a broken
+    answer is never kept and the next read asks again."""
+    res = pooled_get(cloud_url, timeout=5)
+    if res.status_code != 200:
+        raise RuntimeError(f'central answered {res.status_code}: {cloud_url}')
+    rows = res.json()
+    if not isinstance(rows, list):
+        raise ValueError(f'central answered no list: {cloud_url}')
+    return rows
+
 
 def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     """Append cloud prompts to ``local_prompts``, dedup by prompt_id.
@@ -14675,9 +14707,17 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     """
     by_id = {str(p.get('prompt_id', '')): p for p in local_prompts}
     try:
-        res = pooled_get(cloud_url, timeout=5)
-        if res.status_code == 200:
-            for item in (res.json() or []):
+        # Central's list within the listing budget, else the node's agents alone now
+        # and central's on a later read (#343 item 4).  A refusal raises here and is
+        # logged below.
+        finished, rows, error = call_bounded(
+            lambda: _central_prompt_list(cloud_url), LISTING_BUDGET_S,
+            name='hart-central-prompts')
+        if error is not None:
+            raise error
+        if finished:
+            for item in rows:
+                item = dict(item)  # the kept answer is never stamped (rv_i4d F2)
                 _pid = str(item.get('prompt_id', ''))
                 local_twin = by_id.get(_pid)
                 if local_twin is not None:
@@ -14703,6 +14743,10 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
                 item['source'] = 'cloud'
                 item.setdefault('has_recipe', False)
                 local_prompts.append(item)
+        else:
+            logging.getLogger(__name__).info(
+                "_merge_prompts_with_cloud: central's list not in within %.1f s; "
+                "it is listed by a later read", LISTING_BUDGET_S)
     except Exception:
         logging.getLogger(__name__).exception("_merge_prompts_with_cloud: swallowed Exception")
     return local_prompts
