@@ -578,6 +578,9 @@ class Action:
         # Empty for a new session's action 1; a later run's action 1 gets
         # its own window at the run boundary (_reuse_start_run).
         self.evidence_seen_call_ids = set()
+        # What the reply that closed the current action's last sub-step was
+        # (_reuse_substep_reply_repeats); None once the action moves.
+        self.substep_reply = None
         # Action id whose named tools ALL returned empty, stamped as that
         # action finishes; None when the last one got data (or ran no tool).
         self.evidence_vacuous_action = None
@@ -7889,6 +7892,41 @@ def _reuse_complete_pending_subtask(user_prompt, action_id, ledgers=None):
     return done
 
 
+def _reuse_substep_reply_repeats(user_prompt, action_id, group_chat):
+    """True when the reply that closed this sub-step is word for word the one
+    that closed the sub-step before it, in the same turn, with no tool call
+    added between the two (#415).  Remembers this reply for the next verdict.
+
+    Exact text only.  Tool calls are compared by id over the lists the
+    completion gate reads.  A verdict with no written reply behind it never
+    repeats, and the first one of a turn never does: a first reply can be a
+    working note for the sub-steps that follow it."""
+    reply = _reuse_written_answer(group_chat)
+    text = reply.get('content') if isinstance(reply, dict) else None
+    now = None
+    if text:
+        now = (action_id, _reuse_turn_request_id(user_prompt), text,
+               _reuse_present_call_ids(_reuse_evidence_msg_lists(
+                   group_chat, getattr(group_chat, 'agents', None) or [])))
+    task = user_tasks[user_prompt]
+    repeats = now is not None and now == task.substep_reply
+    task.substep_reply = now
+    return repeats
+
+
+def _reuse_skip_substeps(user_prompt, substeps):
+    """End ``substeps`` as SKIPPED ("not needed anymore"), never as done, and
+    free the parent they block, so it can advance or take the person's wait.
+    False when the ledger refused one: the caller then steers as before."""
+    ledger = user_ledgers[user_prompt]
+    if not all([ledger.skip_task(t.task_id, 'the same reply came back for it')
+                for t in substeps]):
+        return False
+    if check_and_unblock_parent(user_prompt, substeps[-1].task_id, user_ledgers):
+        ledger.save()
+    return True
+
+
 def _reuse_tool_to_force(user_prompt, action_id):
     """``(helper, tool)`` when the re-steer about to be posted owes ONE tool
     that the session's Helper must call on its next model call (#444), else
@@ -8076,9 +8114,6 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
     _outstanding = get_pending_subtasks(user_prompt, int(action_id), user_ledgers) \
         if LedgerTaskStatus is not None else []
     if _outstanding:
-        _next_sub = _outstanding[0]
-        if advanced_latch is not None:
-            advanced_latch.discard(action_id)
         # A step whose question to the person is out waits for the answer
         # before its own sub-steps run: they are the model's split of this
         # step and some need the reply ("Once the child's name is received,
@@ -8091,24 +8126,41 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
         # The turn that brings the person's reply to that question works
         # the sub-steps the reply was waited for, unless one of them asks
         # again (_reuse_hold_substeps_for_the_reply, the rule BREAKDOWN uses).
-        if _reuse_hold_substeps_for_the_reply(
-                user_prompt, action_id, getattr(manager, 'groupchat', None)):
+        _group_chat = getattr(manager, 'groupchat', None)
+        if _reuse_hold_substeps_for_the_reply(user_prompt, action_id, _group_chat):
+            if advanced_latch is not None:
+                advanced_latch.discard(action_id)
             current_app.logger.info(
                 f"[SUBTASK-HOLD] action {action_id} keeps {len(_outstanding)} unrun "
                 f"subtask(s) for the person's reply; ending the turn for "
                 f"session: {user_prompt}")
             return False
+        # The same reply again, with no tool run between, does no work for the
+        # sub-steps that are left: steering them drew it at least 4 times in
+        # one turn (live 22 Dec 2026, agent 361, 17 model calls, ~107 s).
+        # They end here and the step goes to the gate below, which returns
+        # the written answer, has an owed tool run, or advances.
+        if not (_closed_subtask
+                and _reuse_substep_reply_repeats(user_prompt, action_id, _group_chat)
+                and _reuse_skip_substeps(user_prompt, _outstanding)):
+            _next_sub = _outstanding[0]
+            if advanced_latch is not None:
+                advanced_latch.discard(action_id)
+            current_app.logger.info(
+                f"[SUBTASK-HOLD] action {action_id} keeps {len(_outstanding)} unrun "
+                f"subtask(s) (closed={_closed_subtask}); steering "
+                f"'{str(_next_sub.description)[:60]}' instead of advancing "
+                f"for session: {user_prompt}")
+            _narrow_assistant_to_current_action(user_prompt)
+            chat_instructor.initiate_chat(
+                recipient=manager,
+                message=(_REUSE_SUBTASK_STEER_PREFIX + str(_next_sub.description)),
+                clear_history=False, silent=False)
+            return True
         current_app.logger.info(
-            f"[SUBTASK-HOLD] action {action_id} keeps {len(_outstanding)} unrun "
-            f"subtask(s) (closed={_closed_subtask}); steering "
-            f"'{str(_next_sub.description)[:60]}' instead of advancing "
-            f"for session: {user_prompt}")
-        _narrow_assistant_to_current_action(user_prompt)
-        chat_instructor.initiate_chat(
-            recipient=manager,
-            message=(_REUSE_SUBTASK_STEER_PREFIX + str(_next_sub.description)),
-            clear_history=False, silent=False)
-        return True
+            f"[SUBTASK] action {action_id}: the reply that closed the last "
+            f"sub-step came back unchanged; {len(_outstanding)} skipped, the "
+            f"gate decides for session: {user_prompt}")
 
     next_action_id, advanced = _advance_reuse_action(
         user_prompt, action_id, reason, prompt_id,
@@ -8212,6 +8264,7 @@ def _stamp_action_evidence_watermark(user_prompt):
         seen = _reuse_present_call_ids(
             _reuse_evidence_msg_lists(gc, getattr(gc, 'agents', None) or []))
         user_tasks[user_prompt].evidence_seen_call_ids = seen
+        user_tasks[user_prompt].substep_reply = None
         _ctx_safe_log('info',
                       f"[FAB-GUARD] watermark for action "
                       f"{user_tasks[user_prompt].current_action}: "
