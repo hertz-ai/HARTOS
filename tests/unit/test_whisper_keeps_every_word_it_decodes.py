@@ -6,8 +6,9 @@ any one says"; "ypur rules are only ever hrting").
 Live on #53: 61 finals in 16 minutes, 53 with no words kept.  The cases
 below carry the scores of segments that build dropped (the log's "STT
 segment dropped" lines; scores only, never words).  A segment that looped is
-still dropped, and the scores still decide the one more decode in the
-person's next language.
+still dropped.  The two scores decide nothing: the one more decode in the
+person's next language that they fed was retired on 2026-12-21 (owner: one
+shot for the language and the words), and they travel with each kept word.
 """
 import json
 import types

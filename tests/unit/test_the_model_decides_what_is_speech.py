@@ -31,8 +31,9 @@ is retired: a segment with text is kept whatever its two scores, for a final
 and a caption alike, and reports its language; only a segment that looped
 (Whisper's repetition line) is dropped and logged.  Retired with it, by
 name: "room sound scored no speech is dropped" (12-04) and "language unknown"
-for such text.  The scores still say whether a decode got the words, which
-decides the one more decode in the person's next language.  More cases:
+for such text.  The scores decide nothing now: the one more decode in the
+person's next language that they fed was retired on 2026-12-21 (one shot
+for the language and the words, AFinalIsDecodedOnce below).  More cases:
 test_whisper_keeps_every_word_it_decodes.py.
 """
 import json

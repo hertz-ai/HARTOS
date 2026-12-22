@@ -47,9 +47,9 @@ the owner ruled that every decoded word is transcribed ("the cuyrrent whisper
 is discarding lots of real speech words decoded").  A segment with text is
 kept whatever its no_speech_prob and avg_logprob, on both engines, and its
 language is reported; only a segment that looped (Whisper's own repetition
-line) is dropped.  The two scores still exist at Whisper's defaults: they say
-whether a decode got the words (the one more decode in the person's next
-language) and travel with each kept word.  Deliberately retired with gate 1:
+line) is dropped.  The two scores decide nothing and travel with each kept
+word; the one more decode in the person's next language that they fed was
+retired on 2026-12-21 (one shot).  Deliberately retired with gate 1:
 "room sound scored no speech is dropped" and "language unknown" for it.
 Whisper's built-in speech detector (vad_filter) stays OFF: owner 2026-12-04
 ~22:35 IST, after a bench of the real decode where the detector lost 14 of 48
@@ -97,8 +97,8 @@ def test_empty_segments_add_nothing():
     assert wt._segments_text([]) == ""
 
 
-# ── Whisper's two scores, at its own defaults, no longer drop text ─────────
-def test_whispers_scores_keep_their_defaults_and_drop_no_text():
+# ── Whisper's two scores no longer drop text ───────────────────────────────
+def test_whispers_two_scores_drop_no_text():
     # Owner 2026-12-17: the line that dropped a segment over either score is
     # retired.  RED before that day on the three segments over a line.  The
     # two thresholds then judged a decode for the one more decode in the
