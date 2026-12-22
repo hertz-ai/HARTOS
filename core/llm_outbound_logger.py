@@ -1531,13 +1531,20 @@ OUTPUT_TOKEN_FLOOR = 2048
 #: steps, about 2,300 tokens) fits with room, and a reply that never stops
 #: is still bounded (#734).
 OUTPUT_TOKEN_CEILING = 4096
+#: The least such a request keeps for its reply when its newest tool result
+#: would otherwise be cut (ContextFit.trim_to_budget).  Of 318 such calls in
+#: about 25 hours on the desktop, the longest reply was 570 tokens
+#: (2026-12-22, #319).
+OUTPUT_TOKEN_FLOOR_BESIDE_RESULT = OUTPUT_TOKEN_FLOOR // 2
 
 
-def output_token_budget(per_slot: int, prompt_tokens: int) -> int:
+def output_token_budget(per_slot: int, prompt_tokens: int,
+                        floor: int = OUTPUT_TOKEN_FLOOR) -> int:
     """The max_tokens of a request that names none: what its prompt (the
     messages and the tool schema) leaves of a slot of ``per_slot`` tokens
-    beside ``WIRE_TRIM_SAFETY_MARGIN_TOKENS``, never below
-    OUTPUT_TOKEN_FLOOR nor above OUTPUT_TOKEN_CEILING.
+    beside ``WIRE_TRIM_SAFETY_MARGIN_TOKENS``, never below ``floor``
+    (OUTPUT_TOKEN_FLOOR, or less when the reply gave room to a tool result)
+    nor above OUTPUT_TOKEN_CEILING.
 
     The output half of the split :func:`_message_budget` sizes the trim by,
     so the two never disagree: when the prompt leaves at least the floor,
@@ -1557,7 +1564,7 @@ def output_token_budget(per_slot: int, prompt_tokens: int) -> int:
     provider table is read in core (review of 72b5db708)."""
     from core.constants import WIRE_TRIM_SAFETY_MARGIN_TOKENS
     left = int(per_slot) - int(prompt_tokens) - WIRE_TRIM_SAFETY_MARGIN_TOKENS
-    return min(max(left, OUTPUT_TOKEN_FLOOR), OUTPUT_TOKEN_CEILING)
+    return min(max(left, floor), OUTPUT_TOKEN_CEILING)
 
 
 def prompt_token_room(max_tokens: int) -> int:
@@ -3386,7 +3393,8 @@ class ContextFit:
     @_counting_once
     def trim_to_budget(body: dict, _reserve: int = 0,
                         _margin: int | None = None, _asked: bool = False,
-                        _costs: list | None = None) -> tuple:
+                        _costs: list | None = None,
+                        _reply: int | None = None) -> tuple:
         """Return ``(trimmed_body, n_dropped, n_truncated_chars, est_before,
         est_after, budget)``.
 
@@ -3413,6 +3421,11 @@ class ContextFit:
              its middle was so the LLM sees the truncation.
           5. If STILL over, cut the middle of the system message the same way.
              What step 4 keeps whole (words, open-mic line) is paid for here.
+          6. If step 4 cut the newest tool result (its report, when one is in
+             view) and the caller named no max_tokens, the reply's reserve
+             gives up what the cut took,
+             never below OUTPUT_TOKEN_FLOOR_BESIDE_RESULT, and the trim runs
+             again from the whole body (``_reply``).
           A cut keeps each message's head and tail (ContextFit.truncate_msg_content).
           A body that is still over after step 5 is sent as is and logged as
           an error.
@@ -3470,7 +3483,7 @@ class ContextFit:
             logger.info(
                 "wire-trim: tool_choice names %s; tools narrowed %d -> 1 "
                 "(llama-server does not filter a named choice)", _named, len(_offered))
-        # For the one re-run with a reserve (see the end): its own copy of the
+        # For the re-runs (see the end; at most three): its own copy of the
         # list, which the drop and the cut below change in place.
         _entry_body = dict(body, messages=list(messages))
 
@@ -3526,14 +3539,14 @@ class ContextFit:
         # change.  They recounted the whole body for every candidate and
         # every room given back: rv_d6b2's p3_cost, 1,786 ms per call on what
         # the seats hand on of a 526-message session, 2,358 ms of a 900.  The
-        # one re-run with a reserve (see the end) starts from the same
-        # messages (_entry_body) and is handed these counts (``_costs``).
+        # re-runs (the reply's room, a reserve; see the end) start from the same
+        # messages (_entry_body) and are handed these counts (``_costs``).
         costs = (list(_costs) if _costs is not None
                  else [count_tokens_for_messages([m], model) for m in messages])
         _entry_costs = list(costs)
         est_before = sum(costs)
         max_tokens = (int(_named_max) if _named_max else
-                      output_token_budget(per_slot, est_before + tools_tokens))
+                      _reply or output_token_budget(per_slot, est_before + tools_tokens))
         if _pin_max:
             body = dict(body)
             body['max_tokens'] = max_tokens
@@ -3559,8 +3572,8 @@ class ContextFit:
         # About to cut.  The budget above holds back a flat guess of what the
         # server bills beyond the wire's count; ask the server about THIS body
         # and hold back what it says instead (_measured_margin).  Only here, so
-        # a body that fits pays nothing and behaves exactly as before.  The one
-        # re-run below is handed the answer and does not ask again.
+        # a body that fits pays nothing and behaves exactly as before.  The
+        # re-runs below are handed the answer and do not ask again.
         if not _asked:
             _asked = True
             _margin = _measured_margin(body, est_before + tools_tokens)
@@ -3751,7 +3764,8 @@ class ContextFit:
                 candidates.append(m)
 
         def _reported(m):
-            """A tool result that a report in view covers (ContextFit.reports_in): the
+            """The message whose report covers this tool result, or None
+            (ContextFit.reports_in): the
             next order was sent after a verdict whose message carries more text
             than the 64-token floor would leave of this result
             (ContextFit.report_message_chars: the message alone, not the verdict's title;
@@ -3760,18 +3774,18 @@ class ContextFit:
             covers nothing.  Looked for up to the next call: a report after
             that belongs to a later result."""
             if (m.get('role') or '') != 'tool':
-                return False
+                return None
             text = _content_to_text(m.get('content'))
             floor_chars = ContextFit.chars_for_tokens(text, 64, model)
             at = next(i for i, x in enumerate(messages) if x is m)
             for later in messages[at + 1:]:
                 if later.get('tool_calls'):
-                    return False
+                    return None
                 later_text = _content_to_text(later.get('content'))
                 if any(ContextFit.report_message_chars(later_text[s:e]) > floor_chars
                        for s, e in ContextFit.reports_in(later_text)):
-                    return True
-            return False
+                    return later
+            return None
 
         # REPORTED RAW RESULTS BEFORE THE REST.  Among the protected, a tool
         # result whose action has since reported (_reported) is cut before the
@@ -3795,6 +3809,13 @@ class ContextFit:
             # turns give way first (the candidates stand oldest first).
             return (held, held and not _reported(m), m is messages[-1],
                     -cost_of[id(m)])
+
+        # The newest tool result, and the report that carries it on when there
+        # is one: what the reply may give room to (below).  Read before the
+        # cuts, which put new messages in the list.
+        newest_result = next((m for m in reversed(messages)
+                              if m.get('role') == 'tool'), None)
+        its_report = _reported(newest_result) if newest_result else None
 
         cut_log = []  # (index, the message before its cut, characters cut)
         for p in sorted(candidates, key=_cut_order):
@@ -3890,6 +3911,36 @@ class ContextFit:
             _put(p_idx, again, again_cost)
             n_truncated_chars += new_cut - old_cut
 
+        # THE REPLY GIVES ROOM WHEN THE NEWEST TOOL RESULT WAS CUT, or the report
+        # of it when there is one.  Live 2026-12-22 (#319): a news agent's report
+        # of its feed was sent as 304 of 1,067 tokens beside 2,048 held for the
+        # reply.  What the cut took is given, since every message it reached
+        # shares the room, less a raw result its report covers; the note's
+        # cost too when something stays elided.  Only a reserve the wire
+        # itself chose gives.
+        lost = 0
+        if (_pin_max and _reply is None and newest_result is not None
+                and any(m is (its_report or newest_result) for _i, m, _cut in cut_log)):
+            lost = sum(cost_of[id(m)] - costs[i] for i, m, _cut in cut_log
+                       if not (its_report and m is newest_result))
+        if lost > 0:
+            if dropped_pointers or its_report:
+                lost += count_tokens_for_messages([ContextFit._pointer_note(
+                    dropped_pointers[-_ELIDED_LISTED_DROPS:])], model)
+            reply = max(OUTPUT_TOKEN_FLOOR_BESIDE_RESULT, max_tokens - lost)
+            # A shorter reply is not always more room: a budget at its floor
+            # stays there, or falls to the little the reserves leave
+            # (_message_budget; a 4,096 window the server gave no count for).
+            if (reply < max_tokens
+                    and _message_budget(per_slot, reply, tools_tokens,
+                                        margin=_margin) > full_budget):
+                logger.info(
+                    "wire-trim: reply reserve %d -> %d tok, for what the cut "
+                    "took", max_tokens, reply)
+                return ContextFit.trim_to_budget(
+                    _entry_body, _margin=_margin, _asked=True,
+                    _costs=_entry_costs, _reply=reply)
+
         # LAST resort: the SYSTEM message itself.  autogen.reuse builds its
         # system prompt as persona boilerplate + the whole serialized recipe —
         # measured 2026-08-30 20:06-20:20 on the installed build: 86 of 100
@@ -3930,7 +3981,7 @@ class ContextFit:
         # it then drops one more tool result, its own note would name one more
         # pointer and cost more than that (live 2026-12-10 13:13:57 IST: 174
         # reserved, the note cost 191, the body went out one token over).
-        # There is no run after the re-run to pay for the difference: such a
+        # No second reserve is taken to pay for the difference: such a
         # run, with nothing old left to drop, cut the person's own turn (review
         # rv_five F1, probed: 911 tokens sent as 810 to pay for 19 of a
         # pointer).  So the oldest pointers leave the note until it costs no
@@ -3954,7 +4005,7 @@ class ContextFit:
             if total + _added > full_budget:
                 return ContextFit.trim_to_budget(_entry_body, _reserve=_added,
                                                  _margin=_margin, _asked=True,
-                                                 _costs=_entry_costs)
+                                                 _costs=_entry_costs, _reply=_reply)
         if not live and elided:
             messages[:] = [ContextFit.strip_pointers(m) for m in messages]
             total = count_tokens_for_messages(messages, model)
@@ -4020,7 +4071,9 @@ class ContextFit:
             # reply, and the reply is given it: the plan writer's request, its
             # middle turns dropped, writes its plan in what they left.
             new_body['max_tokens'] = max(
-                max_tokens, output_token_budget(per_slot, _est_after + tools_tokens))
+                max_tokens, output_token_budget(
+                    per_slot, _est_after + tools_tokens,
+                    floor=min(max_tokens, OUTPUT_TOKEN_FLOOR)))
         return (new_body, n_dropped, n_truncated_chars,
                 est_before, _est_after, budget)
 
