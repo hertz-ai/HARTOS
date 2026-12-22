@@ -2190,8 +2190,8 @@ def _init_vision_service():
         return
 
     try:
-        from integrations.vision import VisionService
-        _vision_service = VisionService()
+        from integrations.vision import get_vision_service as shared_service
+        _vision_service = shared_service()
         _vision_service.start()
         logging.getLogger(__name__).info(
             "[Vision] VisionService started (standalone mode)")

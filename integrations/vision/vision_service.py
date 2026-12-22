@@ -159,6 +159,10 @@ class VisionService:
     # read this one through bound_ws_port().
     _bound_ws_port: Optional[int] = None
 
+    # Counts the starts.  A loop belongs to one start and ends when a newer
+    # one exists: _running alone reads True again after a quick off and on.
+    _start_no = 0
+
     def __init__(
         self,
         minicpm_port: int = None,
@@ -228,11 +232,13 @@ class VisionService:
             mode: 'full' (MiniCPM+WS+desc), 'lite' (lightweight backend+WS+desc),
                   'headless' (FrameStore only), 'auto' (detect from hardware tier).
         """
-        if self._running:
-            logger.warning("VisionService already running")
-            return
-
-        self._running = True
+        with _LIVE_LOCK:
+            if self._running:
+                logger.warning("VisionService already running")
+                return
+            self._running = True
+            self._start_no += 1
+            start_no = self._start_no
 
         # Auto-detect mode from hardware tier
         if mode == 'auto':
@@ -291,12 +297,14 @@ class VisionService:
                 return
 
         self._ws_thread = threading.Thread(
-            target=self._run_ws_server, daemon=True, name='vision-ws',
+            target=self._run_ws_server, args=(start_no, self._ws_thread),
+            daemon=True, name='vision-ws',
         )
         self._ws_thread.start()
 
         self._desc_thread = threading.Thread(
-            target=self._description_loop, daemon=True, name='vision-desc',
+            target=self._description_loop, args=(start_no,),
+            daemon=True, name='vision-desc',
         )
         self._desc_thread.start()
 
@@ -609,6 +617,10 @@ class VisionService:
         """
         return bool(self._running)
 
+    def _serves(self, start_no: int) -> bool:
+        """True while the start this loop belongs to is the one running."""
+        return self._running and start_no == self._start_no
+
     def bound_ws_port(self) -> Optional[int]:
         """The port the frame socket listens on now, or None while it does
         not listen (before the bind, after close, a failed bind, a start
@@ -812,18 +824,24 @@ class VisionService:
 
     # ─── WebSocket Frame Receiver ───
 
-    def _run_ws_server(self):
-        """Run async WebSocket server in a new event loop."""
+    def _run_ws_server(self, start_no: Optional[int] = None,
+                       before: Optional[threading.Thread] = None):
+        """Run async WebSocket server in a new event loop.  ``before`` is the
+        socket thread of the start before this one: it lets go of the port
+        first, or this socket would move to another port for no reason.  One
+        that does not end in time is left, and a free port is taken."""
+        if before is not None:
+            before.join(10)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(self._ws_serve())
+            loop.run_until_complete(self._ws_serve(start_no))
         except Exception as e:
             logger.error(f"WebSocket server error: {e}")
         finally:
             loop.close()
 
-    async def _ws_serve(self):
+    async def _ws_serve(self, start_no: Optional[int] = None):
         """Start WebSocket server and handle connections.
 
         Stage-C (Symptom #6, 2026-04-16) note on the WAMP rule:
@@ -852,6 +870,10 @@ class VisionService:
             logger.error("websockets not installed — frame receiver disabled")
             return
 
+        if start_no is None:
+            start_no = self._start_no
+        if not self._serves(start_no):
+            return
         # Loopback on a desktop, whose SPA is the only frame source; see
         # core.port_registry.bind_host for the rule and its overrides.
         from core.port_registry import bind_host
@@ -867,6 +889,7 @@ class VisionService:
                            f"({e}); taking a free one")
             server = await websockets.serve(self._ws_handler, bind_host(), 0)
         # Read actual bound port (important when ws_port=0 for dynamic allocation)
+        actual_port = None
         if server.sockets:
             actual_port = server.sockets[0].getsockname()[1]
             # A configured port stays: the next start asks for it again.
@@ -876,10 +899,11 @@ class VisionService:
         logger.info("WebSocket frame receiver on port "
                     f"{self._bound_ws_port or self._ws_port}")
         try:
-            while self._running:
+            while self._serves(start_no):
                 await asyncio.sleep(1)
         finally:
-            self._bound_ws_port = None
+            if self._bound_ws_port == actual_port:  # not a newer socket's
+                self._bound_ws_port = None
             server.close()
             await server.wait_closed()
 
@@ -1050,7 +1074,7 @@ class VisionService:
 
     # ─── Description Loop ───
 
-    def _description_loop(self):
+    def _description_loop(self, start_no: Optional[int] = None):
         """Periodically describe frames via MiniCPM with intelligent sampling.
 
         Only calls MiniCPM when frame difference exceeds threshold.
@@ -1058,7 +1082,9 @@ class VisionService:
         Evaluates visual triggers after each new description.
         Processes both camera and screen channels.
         """
-        while self._running:
+        if start_no is None:
+            start_no = self._start_no
+        while self._serves(start_no):
             if self._circuit_open:
                 time.sleep(self._description_interval * 2)
                 self._check_minicpm_health()
@@ -1069,7 +1095,7 @@ class VisionService:
                 if not users:
                     logger.debug("Description loop: no active users")
                 for user_id in users:
-                    if not self._running:
+                    if not self._serves(start_no):
                         return
 
                     # Camera channel.  The frame and who sent it are read
