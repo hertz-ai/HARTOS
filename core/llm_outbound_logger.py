@@ -2529,9 +2529,10 @@ class ContextFit:
         probed: a fixed half/half split cut the words to 250 chars).  A turn the
         open microphone heard also keeps its app line (ContextFit.must_keep_tail).
         When the words and the line alone are over ``target_chars`` the result is
-        longer than asked, by the line and any room sound kept after it (about
-        110 tokens for what was seen live, twice the line or 215 at most), and
-        trim_to_budget takes that from the other messages or the system prompt.
+        longer than asked, by up to the line and any room sound kept after it
+        (about 110 tokens for what was seen live; at most twice the line's
+        characters, more tokens in other scripts), and trim_to_budget takes
+        that from the other messages or the system prompt.
 
         Returns ``(new_msg, n_cut_chars)`` — ``(msg, 0)`` when it already fits.
         Multimodal-aware: the text parts are replaced by ONE part holding the cut

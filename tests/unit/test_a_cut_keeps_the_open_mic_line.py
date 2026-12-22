@@ -16,8 +16,8 @@ Pinned here, in the one cut the wire trim and the seats' limiter share
   2. the person's words stay whole beside it, whatever the room
   3. room sound joined after the line (the ROLE-ORDER-GUARD's join) is kept
      with it
-  4. any other turn is cut byte for byte as before: no line, a newer order
-     after the line, or more text after it than the line is long
+  4. any other turn is cut byte for byte as before: no line, or more text
+     after it than the line is long, as every newer order seen live is
 
     python -m pytest tests/unit/test_a_cut_keeps_the_open_mic_line.py -q
 """
@@ -141,7 +141,7 @@ def test_a_second_cut_keeps_the_line():
     head, turn = _order(1, 'Ask the learner.', 'spoken words ' * 60)
     once = _cut(_heard(turn), len(head) + len(LINE))
     assert once.endswith(WIRE_TRIM_MARKER + LINE), once[-300:]
-    twice = _cut(once, len(head) + len(LINE))
+    twice = _cut(once, len(head) + 1)
     assert twice.endswith(LINE), twice[-200:]
 
 
