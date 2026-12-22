@@ -879,35 +879,42 @@ class VisionService:
             2. Client sends "video_start" (camera, default) or "screen_start"
             3. Client sends binary JPEG frames
             4. Client sends "video_stop" to end
+            A page whose camera the person holds open (Video Mode) sends
+            "video_hold", before its user_id so it is never paused first.
 
         The camera is used only while it is needed.  The client is told
-        "video_pause" once, its camera frames are dropped, and the page frees
-        this desktop's camera for other apps (a Zoom call), while:
+        "video_pause" once and the page frees this desktop's camera for
+        other apps (a Zoom call), while:
           - the person's phone streams its camera here
             (FrameStore.phone_camera_live): one camera per person, so the
             frames do not take turns in the captions (owner 2026-11-13);
-          - no agent needs the person's camera (core.agent_tools
+          - the person does not hold it open and no agent needs it
+            (core.agent_tools
             .camera_wanted: a visual task due or running, a visual turn or a
             camera-tool call, a live visual watcher).  Owner 2026-11-21: "if
             none of the agents background or foreground agent needs it then
             it can be stopped and started by the agent which needs captions
             or vision or always on".
         It is decided at the session start (the user id), before the first
-        frame, and again on frames.  A paused client sends "video_paused"
+        frame, and again on frames.  A frame that arrives means the camera is
+        on, so it is kept for the captions (owner 2026-12-22: "as long as the
+        light blinks it shd caption"); only the phone's own frames displace
+        it.  A paused client sends "video_paused"
         every few seconds and is told "video_resume" once neither holds.
         While paused it is noted in the store (FrameStore.note_paused_page)
-        at the pause, on each dropped frame and on each "video_paused": with
-        no frames stored, that note is how a step's camera tool still finds
+        at the pause, on each frame sent while paused and on each
+        "video_paused": with no frames stored, that note is how a step's camera tool still finds
         the person's camera (FrameStore.camera_feed_live, #402).
         """
         import cv2
 
         _CONTROL_MESSAGES = {'screen_start', 'video_start', 'video_stop',
-                             'video_paused'}
+                             'video_paused', 'video_hold'}
 
         user_id = None
         channel = 'camera'  # default channel
         paused = False      # this client was told to free its camera
+        held = False        # the person holds this camera open (Video Mode)
         wanted = False      # camera_wanted's last answer for user_id
         asked_at = None     # monotonic time it was asked
 
@@ -915,6 +922,8 @@ class VisionService:
             nonlocal wanted, asked_at
             if self.store.phone_camera_live(user_id):
                 return True
+            if held:
+                return False
             now = time.monotonic()
             if asked_at is None or now - asked_at >= CAMERA_WANTED_RECHECK_S:
                 from core.agent_tools import camera_wanted
@@ -943,9 +952,9 @@ class VisionService:
                 if isinstance(message, bytes):
                     if user_id and channel == 'camera':
                         if camera_not_used():
-                            # Its frames stop here, so the store is told the
-                            # page is there: the camera tool is how an agent
-                            # wakes it (FrameStore.camera_feed_live).
+                            # The page is about to send no more, so the store
+                            # is told it is there: the camera tool is how an
+                            # agent wakes it (FrameStore.camera_feed_live).
                             self.store.note_paused_page(user_id)
                             if not paused:
                                 paused = True
@@ -953,19 +962,20 @@ class VisionService:
                                     f"Camera of user {user_id} not used (phone "
                                     f"or no agent): this client frees it")
                                 await websocket.send('video_pause')
-                            continue
-                        if paused:
+                            if self.store.phone_camera_live(user_id):
+                                continue
+                        elif paused:
                             paused = False
                             await websocket.send('video_resume')
                     frame = cv2.imdecode(
                         np.frombuffer(message, np.uint8), cv2.IMREAD_COLOR,
                     )
                     if frame is not None and user_id:
-                        frame = cv2.fastNlMeansDenoisingColored(
-                            frame, None, 10, 10, 7, 21
-                        )
-                        _, encoded = cv2.imencode('.jpg', frame)
-                        jpeg_bytes = encoded.tobytes()
+                        # Kept as sent, as POST /api/vision/frame keeps it.
+                        # Denoising here took about a second a frame on the
+                        # socket's event loop, so frames queued up and the
+                        # captions fell behind the camera.
+                        jpeg_bytes = bytes(message)
                         # Who sent it: this socket, by the peer's address.
                         sender = 'ws:%s' % (
                             ':'.join(str(p) for p in (
@@ -1003,6 +1013,11 @@ class VisionService:
                             await websocket.send('video_resume')
                     elif message == 'video_start':
                         channel = 'camera'
+                    elif message == 'video_hold':
+                        held = True
+                        if paused and not camera_not_used():
+                            paused = False
+                            await websocket.send('video_resume')
                     elif message == 'video_paused':
                         if user_id:
                             self.store.note_paused_page(user_id)
