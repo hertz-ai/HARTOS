@@ -101,18 +101,15 @@ def test_empty_segments_add_nothing():
 def test_whispers_scores_keep_their_defaults_and_drop_no_text():
     # Owner 2026-12-17: the line that dropped a segment over either score is
     # retired.  RED before that day on the three segments over a line.  The
-    # thresholds stay Whisper's own: they are the verdict on a decode.
-    assert wt.NO_SPEECH_PROB_MAX == 0.6
-    assert wt.AVG_LOGPROB_MIN == -1.0
+    # two thresholds then judged a decode for the one more decode in the
+    # next language; that retry went on 2026-12-21 (one shot), and they with
+    # it.
     assert wt._segment_is_speech(0.6, -1.0)
     assert wt._segment_is_speech(0.05, -0.4)
     assert wt._segment_is_speech(0.61, -0.3)
     assert wt._segment_is_speech(0.85, -0.15)
     assert wt._segment_is_speech(0.2, -1.01)
     assert wt._segment_is_speech(None, None)
-    assert not wt._segment_passed_whispers_checks(0.61, -0.3)
-    assert not wt._segment_passed_whispers_checks(0.85, -0.15)
-    assert not wt._segment_passed_whispers_checks(0.2, -1.01)
 
 
 # ── faster-whisper path: every segment with text is kept ───────────────────

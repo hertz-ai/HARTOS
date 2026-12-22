@@ -97,9 +97,9 @@ class AWordWhisperKeepsIsSent(unittest.TestCase):
 
     def test_whispers_own_scores_and_the_one_keep_are_there(self):
         # RED before 2026-12-04: the names were gone.  Since 2026-12-17 the
-        # two thresholds drop no text; they judge a decode.
-        for name in ('_segment_is_speech', 'NO_SPEECH_PROB_MAX', 'AVG_LOGPROB_MIN',
-                     '_segment_passed_whispers_checks'):
+        # two thresholds drop no text, and since 2026-12-21 (one shot, no
+        # second decode to judge) they are gone; the one keep remains.
+        for name in ('_segment_is_speech', 'COMPRESSION_RATIO_MAX'):
             self.assertTrue(hasattr(wt, name), name)
 
 
