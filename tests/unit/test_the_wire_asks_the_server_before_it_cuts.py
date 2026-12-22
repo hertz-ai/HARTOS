@@ -142,6 +142,8 @@ def test_the_server_is_asked_once_for_one_request(monkeypatch):
 ])
 def test_a_server_that_does_not_answer_properly_counts_as_not_asked(
         monkeypatch, answer):
+    asked = []
+
     class _Resp:
         def __init__(self, status, payload):
             self.status_code, self._payload = status, payload
@@ -151,6 +153,7 @@ def test_a_server_that_does_not_answer_properly_counts_as_not_asked(
 
     class _Session:
         def post(self, url, json=None, timeout=None):
+            asked.append(url)
             if answer.get('raises'):
                 raise ConnectionError('refused')
             if url.endswith('/apply-template'):
@@ -162,8 +165,10 @@ def test_a_server_that_does_not_answer_properly_counts_as_not_asked(
     monkeypatch.setattr(pool, 'get_http_session', lambda: _Session())
     monkeypatch.setattr(ports, 'get_local_llm_url',
                         lambda: 'http://127.0.0.1:1/v1')
+    monkeypatch.setattr(lol, '_server_count_quiet_until', 0.0)
     assert lol._server_prompt_tokens(
         {'messages': [{'role': 'user', 'content': 'hi'}]}) is None
+    assert asked, 'the server was never asked'
 
 
 def test_the_count_is_the_length_of_the_servers_token_list(monkeypatch):
