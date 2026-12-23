@@ -16,10 +16,12 @@ from urllib.parse import unquote, urlsplit
 #: How long a phone waits for this desktop's answer to a call before it sends
 #: the call to the cloud.  A short call is answered in well under this; a chat
 #: turn runs an agent on the desktop's model (a local 4B's first teaching turn
-#: measured ~45 s, a multi-step turn longer), and the phone's chat screens
-#: already waited 150 s for one.
+#: measured ~45 s; a multi-step agent turn on the Mac desktop measured 7 min
+#: on 2026-12-09), so 150 s sent most real turns to the cloud a second time.
+#: A phone caps this with its own limit (Android main: 5 min on the device
+#: link; the LAN client in Hevolve_React_Native #191: 30 min).
 SHORT_WAIT_S = 15
-CHAT_WAIT_S = 150
+CHAT_WAIT_S = 1200
 
 #: The cloud host the phone's own calls go to (Android BuildConfig base_url /
 #: chatbot_url, PeerLinkDiscovery.CLOUD_BACKEND_URL).
