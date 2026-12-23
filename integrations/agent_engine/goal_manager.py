@@ -1314,19 +1314,16 @@ def _fit_to_served_window(prompt, goal_id=''):
         return prompt
     if room is None:
         return prompt
-    from core.token_utils import count_tokens_for_text
+    from core.token_utils import count_tokens_for_text, with_short_forms
     before = count_tokens_for_text(prompt)
     if before <= room:
         return prompt
     from .hive_sdk_spec import get_hive_embedding_instructions
-    for full, short in ((get_hive_embedding_instructions(),
-                         get_hive_embedding_instructions(compact=True)),
-                        (_get_platform_identity(),
-                         _get_platform_identity(compact=True))):
-        if full in prompt:
-            prompt = prompt.replace(full, short)
-            if count_tokens_for_text(prompt) <= room:
-                break
+    prompt = with_short_forms(prompt, (
+        (get_hive_embedding_instructions(),
+         get_hive_embedding_instructions(compact=True)),
+        (_get_platform_identity(), _get_platform_identity(compact=True)),
+    ), lambda p: count_tokens_for_text(p) <= room)
     after = count_tokens_for_text(prompt)
     if after <= room:
         logger.debug("goal %s: prompt fitted to the serving model's message "

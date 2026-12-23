@@ -307,6 +307,11 @@ _YIELD_RECHECK_SECONDS = int(os.environ.get('HEVOLVE_BENCH_YIELD_RECHECK_S', '12
 # Default timeout per shard (seconds)
 _SHARD_TIMEOUT_SECONDS = 300
 
+# The question types _solve_with_local_llm grades against an answer key.
+# Any other type (code, agent, reasoning, conversation) has no key-based
+# scorer there, so it is not sent to a model and its shard is ungraded.
+_KEY_GRADED_TYPES = frozenset({'mcq', 'math'})
+
 # Benchmark rotation order for the continuous loop
 _BENCHMARK_ROTATION = [
     # Ensemble first — these PROVE sum > single
@@ -1112,7 +1117,9 @@ class HiveBenchmarkProver:
                            benchmark_name)
             return {
                 'run_id': run_id, 'benchmark': benchmark_name,
-                'score': 0.0, 'num_nodes': 0, 'time_seconds': 0,
+                'score': None, 'valid': False,
+                'failure_reason': 'the benchmark has no problems',
+                'num_nodes': 0, 'time_seconds': 0,
                 'speedup': 0.0, 'per_node': [], 'problems_total': 0,
                 'error': 'no_problems', 'published': False,
             }
@@ -1480,6 +1487,22 @@ class HiveBenchmarkProver:
 
         # Run the hive side
         hive_result = self.run_distributed_benchmark(benchmark)
+        # A run that measured nothing has no score to compare, so it names
+        # no winner and nothing is published (the run's own validity rule,
+        # as _continuous_loop reads it).
+        if not hive_result.get('valid', True):
+            logger.info("Challenge [%s vs %s]: not measured (%s)",
+                        benchmark, model_name,
+                        hive_result.get('failure_reason'))
+            return {
+                'benchmark': benchmark,
+                'hive_score': None,
+                'opponent': model_name,
+                'winner': None,
+                'margin': None,
+                'failure_reason': hive_result.get('failure_reason'),
+                'run_id': hive_result.get('run_id'),
+            }
         hive_score = hive_result.get('score', 0)
 
         # Look up opponent baseline
@@ -2112,11 +2135,12 @@ class HiveBenchmarkProver:
 
         return results
 
-    def _execute_shard_locally(self, shard: dict) -> dict:
+    def _execute_shard_locally(self, shard: dict) -> Optional[dict]:
         """Fallback: execute a shard on the local node.
 
         Uses the local benchmark registry adapter if available,
-        otherwise returns a synthetic score based on problem count.
+        otherwise asks the local model.  None means no model was reached:
+        the caller files the shard as failed.
         """
         problems = shard.get('problems', [])
         benchmark_name = shard.get('shared_context', {}).get(
@@ -2159,32 +2183,38 @@ class HiveBenchmarkProver:
         return self._solve_with_local_llm(problems, benchmark_name)
 
     def _solve_with_local_llm(self, problems: List[dict],
-                               benchmark_name: str) -> dict:
+                               benchmark_name: str) -> Optional[dict]:
         """Send benchmark problems to the local LLM and score answers.
 
         Uses model_bus_service.infer() which routes to llama.cpp
         via the OpenAI-compatible /v1/chat/completions endpoint.
 
         For MCQ (MMLU, ARC): formats as multiple-choice, extracts letter.
-        For code (HumanEval): generates code, checks against test cases.
         For math (GSM8K): extracts final numeric answer.
-        For conversation (MT-Bench): scores coherence heuristically.
+        Only those two types are compared with an answer key
+        (_KEY_GRADED_TYPES); a question of any other type is not sent.
 
         Returns:
             Dict with problems_solved, problems_total, score, answers,
-            model_name (for ensemble fusion).
+            model_name (for ensemble fusion); None when no model was
+            reached for any question (a failed shard, not a 0% score).
         """
         try:
             from integrations.agent_engine.model_bus_service import (
-                get_model_bus, ModelType,
+                get_model_bus_service, ModelType,
             )
-            bus = get_model_bus()
-        except ImportError:
-            logger.debug("model_bus_service not available for benchmark")
-            return {
-                'problems_solved': 0, 'problems_total': len(problems),
-                'score': 0.0, 'note': 'model_bus_unavailable',
-            }
+            bus = get_model_bus_service()
+        except ImportError as exc:
+            logger.debug("model_bus_service not available for benchmark: %s",
+                         exc)
+            bus = None
+        if bus is None:
+            # No result, not a 0.0 score: _collect_results files a None
+            # shard as failed, so a run with no model is never a measurement
+            # (a 0.0 here made such runs valid, and they were published).
+            logger.warning("Benchmark [%s]: no model bus, so the shard is "
+                           "not run", benchmark_name)
+            return None
 
         correct = 0
         total = len(problems)
@@ -2203,6 +2233,8 @@ class HiveBenchmarkProver:
         # Gemini scores. A benchmark with no answer key is not a benchmark
         # that the hive failed; it is not a benchmark.
         gradable = 0
+        unreached = 0  # questions no model answered: not graded
+        last_error = ''
 
         for prob in problems:
             prob_type = prob.get('type', 'mcq')
@@ -2213,19 +2245,17 @@ class HiveBenchmarkProver:
             if not question:
                 continue
 
-            # Ground truth present? For mcq/math the answer key IS the
-            # `correct_answer` field. For code, a real pass/fail needs test
-            # cases — `has_def and has_return` only asks whether the model
-            # emitted something function-shaped, which is not correctness.
-            if prob_type == 'code':
-                has_truth = bool(prob.get('tests') or prob.get('test_cases')
-                                 or prob.get('expected_output'))
-            else:
-                has_truth = bool(str(correct_answer).strip())
-            if has_truth:
-                gradable += 1
+            # Gradable only where the scorer below compares the answer with
+            # its key: mcq and math. No other type has a scorer here.
+            has_truth = (prob_type in _KEY_GRADED_TYPES
+                         and bool(str(correct_answer).strip()))
+            # Nothing can grade such an answer, so it is never sent to the
+            # model: each question asked would hold the local model for
+            # nothing (#474 G2 #6). Built-in stub question sets carry no key.
+            if not has_truth:
+                continue
 
-            # Build prompt based on problem type
+            # Build prompt based on problem type (mcq or math)
             if prob_type == 'mcq':
                 choices = prob.get('choices', [])
                 if choices:
@@ -2237,28 +2267,31 @@ class HiveBenchmarkProver:
                     )
                 else:
                     prompt = f"{question}\nAnswer concisely."
-            elif prob_type == 'code':
-                prompt = (
-                    f"{question}\n\n"
-                    "Write the function in Python. Return ONLY the code, "
-                    "no explanation."
-                )
-            elif prob_type == 'math':
+            else:
                 prompt = (
                     f"{question}\n\n"
                     "Solve step by step. End with: The answer is [NUMBER]."
                 )
-            else:
-                prompt = question
 
-            # Call local LLM via model_bus_service
+            # Call local LLM via model_bus_service.  A question no model
+            # answered is not graded: counting it wrong scored "model down"
+            # as wrong answers.
             try:
                 result = bus.infer(
                     model_type=ModelType.LLM,
                     prompt=prompt,
                     options={'max_tokens': 256, 'timeout': 30},
                 )
-                response = result.get('response', '')
+            except Exception as exc:  # bus boundary: no model answered
+                result = {'error': f'{type(exc).__name__}: {exc}'}
+            if 'error' in result:  # infer's own success rule
+                unreached += 1
+                last_error = result['error']
+                continue
+            gradable += 1
+
+            try:
+                response = result.get('response') or ''
                 model_name = result.get('model', 'local')
                 confidence = 0.7  # Default confidence
 
@@ -2278,16 +2311,7 @@ class HiveBenchmarkProver:
                     if len(response.strip()) <= 3:
                         confidence = 0.9
 
-                elif prob_type == 'code':
-                    # Check if function signature present
-                    extracted_answer = response.strip()
-                    # Basic check: does it contain 'def ' and 'return'
-                    has_def = 'def ' in extracted_answer
-                    has_return = 'return' in extracted_answer
-                    is_correct = has_def and has_return
-                    confidence = 0.6 if is_correct else 0.3
-
-                elif prob_type == 'math':
+                else:  # math
                     # Extract last number from response
                     import re
                     numbers = re.findall(r'[-+]?\d*\.?\d+', response)
@@ -2302,11 +2326,6 @@ class HiveBenchmarkProver:
                                       str(correct_answer).strip())
                     confidence = 0.8 if is_correct else 0.4
 
-                else:
-                    extracted_answer = response[:200]
-                    is_correct = len(response.strip()) > 10
-                    confidence = 0.5
-
                 if is_correct:
                     correct += 1
 
@@ -2320,7 +2339,7 @@ class HiveBenchmarkProver:
                 })
 
             except Exception as exc:
-                logger.debug("LLM inference failed for problem %s: %s",
+                logger.debug("Scoring the answer to problem %s failed: %s",
                              question_id, exc)
                 answers.append({
                     'question_id': question_id,
@@ -2330,6 +2349,14 @@ class HiveBenchmarkProver:
                     'correct': False,
                     'error': str(exc),
                 })
+
+        if unreached:
+            logger.warning(
+                "Benchmark [%s]: the model bus reached no model for %d of "
+                "its questions (%s); they are not graded",
+                benchmark_name, unreached, last_error)
+            if gradable == 0:
+                return None
 
         # No answer key anywhere in this shard → there is no score to report.
         # Returning 0.0 here is what produced 416 published "0.0% proofs":
@@ -2486,7 +2513,8 @@ class HiveBenchmarkProver:
             per_node.append({
                 'node_id': sr.get('node_id', 'unknown'),
                 'shard_index': sr.get('shard_index', -1),
-                'score': round(score, 4),
+                # An ungraded shard carries no score (None), never a 0.
+                'score': round(score, 4) if score is not None else None,
                 'problems_solved': solved,
                 'problems_total': total,
                 'time_seconds': sr.get('time_seconds', 0),

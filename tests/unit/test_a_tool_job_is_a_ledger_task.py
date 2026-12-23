@@ -239,6 +239,43 @@ def test_a_finished_job_completes_through_the_ledger_and_the_person_is_told(
     assert len(pushes) == 1
 
 
+def test_the_person_is_told_once_with_the_installed_apps_notification_class(
+        session, executor, pushes, monkeypatch, caplog):
+    """The app's Notification is hevolve-database's sql.models one, which has
+    no TITLES (only _models_local's has): the title was read off it, so the
+    job completed and nobody was told (seen 22 Dec, rv336's reader run)."""
+    import integrations.social.models as models
+    # Before the swap: it binds Notification when it is first imported.
+    import integrations.social.services  # noqa: F401
+    monkeypatch.setattr(models, 'Notification', type('Notification', (), {}))
+    _person(USER_ID)
+    _executed(executor, 'generate_media', SONG_CALL)
+    _ANSWERS[:] = [{'status': 'completed', 'progress': 100, 'results': [SONG]}]
+    with caplog.at_level('WARNING'):
+        assert session.L.settle_tool_jobs() == 1
+        assert session.L.settle_tool_jobs() == 0
+    _settle()
+    assert [(p[0], p[1]) for p in pushes] == [(USER_ID, 'Ready for you')], pushes
+    assert '[TOOL-JOB]' not in caplog.text
+
+
+def test_a_job_whose_person_cannot_be_told_is_logged_as_done(
+        session, executor, pushes, monkeypatch, caplog):
+    """The job did settle: the log must not say it could not be."""
+    from agent_ledger.core import TaskStatus
+
+    def fails(*_a, **_k):
+        raise RuntimeError('no database')
+    monkeypatch.setattr(session.L, '_tell_the_person_a_tool_job_is_ready', fails)
+    _executed(executor, 'generate_media', SONG_CALL)
+    _ANSWERS[:] = [{'status': 'completed', 'progress': 100, 'results': [SONG]}]
+    with caplog.at_level('WARNING'):
+        assert session.L.settle_tool_jobs() == 1
+    assert _jobs(session.ledger)[0].status == TaskStatus.COMPLETED
+    assert 'is done, but its person was not told' in caplog.text
+    assert 'could not be settled' not in caplog.text
+
+
 def test_a_failed_job_fails_its_task_and_nobody_is_told(session, executor, pushes):
     from agent_ledger.core import TaskStatus
     _person(USER_ID)

@@ -6,8 +6,11 @@ any one says"; "ypur rules are only ever hrting").
 Live on #53: 61 finals in 16 minutes, 53 with no words kept.  The cases
 below carry the scores of segments that build dropped (the log's "STT
 segment dropped" lines; scores only, never words).  A segment that looped is
-still dropped, and the scores still decide the one more decode in the
-person's next language.
+still dropped.  The two scores decide nothing in the decode: the one more
+decode in the person's next language that they fed was retired on 2026-12-21
+(owner: one shot for the language and the words).  They travel with each
+kept word (KEPT_WORDS) to speech_confidence, which judges the words the
+speech labels leave undecided (_speech_or_not).
 """
 import json
 import types
@@ -43,8 +46,7 @@ def _decode(decodes, closed='pause', languages=None, scores=None):
         ranked = sorted(languages, key=lambda c: (scores or {}).get(c, 0.0), reverse=True)
         patches.append(mock.patch.object(
             wt, '_narrowed_language',
-            lambda m, source, narrow: (source, ranked[0],
-                                       ranked[1] if len(ranked) > 1 else None)))
+            lambda m, source, narrow: (source, ranked[0])))
     for p in patches:
         p.start()
     try:
@@ -94,37 +96,18 @@ def test_the_kept_words_still_carry_whispers_scores():
     assert out[wt.KEPT_WORDS] == [[0.0, 1.5, ' hello', 0.5, 0.72, -0.73]]
 
 
-def test_whispers_checks_still_say_whether_a_decode_got_the_words():
-    assert wt._segment_passed_whispers_checks(0.6, -1.0, 2.4)
-    assert not wt._segment_passed_whispers_checks(0.61, -0.3)
-    assert not wt._segment_passed_whispers_checks(0.2, -1.01)
-    assert not wt._segment_passed_whispers_checks(0.2, -0.3, 2.41)
-    assert wt._segment_passed_whispers_checks(None, None)
-    assert wt._speech_decoded_badly(0.45, -1.06, 1.0)       # speech, low confidence
-    assert wt._speech_decoded_badly(0.46, -0.11, 10.63)     # speech, looped
-    assert not wt._speech_decoded_badly(0.72, -1.2, 1.0)    # scored no speech
-    assert not wt._speech_decoded_badly(0.2, -0.4, 1.0)     # passed
-
-
-def test_a_final_that_failed_whispers_checks_is_tried_in_the_next_language():
-    # Build #49's case: Tamil decoded in English at -1.06; in Tamil it passes.
-    out, calls = _decode({'en': [_segment(' not the words', 0.45, -1.06, 1.0)],
+def test_a_final_whisper_scored_badly_is_decoded_once():
+    # Owner 2026-12-21: one shot, no retries.  Build #49's case (Tamil
+    # decoded in English at -1.06) is no longer decoded again in Tamil.
+    # RED on 80bbed28e: calls == ['en', 'ta'].
+    out, calls = _decode({'en': [_segment(' first decode', 0.45, -1.06, 1.0)],
                           'ta': [_segment(' the words', 0.3, -0.61, 1.2)]},
                          languages=['ta', 'en'], scores={'en': 0.2, 'ta': 0.1})
-    assert calls == ['en', 'ta']
-    assert out['text'] == 'the words'
-
-
-def test_the_first_decode_stays_when_the_next_language_does_no_better():
-    # 2026-12-17: the Tamil decode of such a final looped; the English words stay.
-    out, calls = _decode({'en': [_segment(' first decode', 0.45, -1.06, 1.0)],
-                          'ta': [_segment(' la la la la', 0.46, -0.11, 10.63)]},
-                         languages=['ta', 'en'], scores={'en': 0.2, 'ta': 0.1})
-    assert calls == ['en', 'ta']
+    assert calls == ['en']
     assert out['text'] == 'first decode'
 
 
-def test_a_final_with_a_segment_that_passed_is_never_decoded_twice():
+def test_a_final_with_a_well_and_a_badly_scored_segment_is_decoded_once():
     out, calls = _decode({'en': [_segment(' hello', 0.1, -0.3, 1.0),
                                  _segment(' mumble', 0.4, -1.3, 1.0, 2.0, 3.0)],
                           'ta': [_segment(' other', 0.1, -0.2, 1.0)]},
@@ -148,22 +131,13 @@ def test_a_caption_is_never_decoded_twice():
     assert calls == ['en']
 
 
-def test_a_final_whose_first_decode_only_looped_takes_the_next_languages_words():
-    # rv_87c6 F1.  Replay of 2026-12-17: the Tamil decode looped (nothing
-    # kept) and the English one wrote unlooped text Whisper's checks did not
-    # pass (no_speech 0.44, logprob -1.42, ratio 1.25).  The final went out
-    # empty; the words the next language decoded are the final.
+def test_a_final_whose_decode_only_looped_is_empty_and_not_decoded_again():
+    # Until 2026-12-21 (rv_87c6 F1) such a final was decoded again in the
+    # next language and took its words.  One shot: the loop is dropped and
+    # the final is empty.  RED on 80bbed28e: calls == ['ta', 'en'].
     out, calls = _decode({'ta': [_segment(' la la la la', 0.46, -0.11, 10.63)],
                           'en': [_segment(' words said', 0.44, -1.42, 1.25)]},
                          languages=['ta', 'en'], scores={'ta': 0.3, 'en': 0.2})
-    assert calls == ['ta', 'en']
-    assert out['text'] == 'words said'
-    assert out['language'] == 'en'
-
-
-def test_a_final_whose_both_decodes_looped_is_empty():
-    out, calls = _decode({'ta': [_segment(' la la la la', 0.46, -0.11, 10.63)],
-                          'en': [_segment(' na na na na', 0.3, -0.2, 6.0)]},
-                         languages=['ta', 'en'], scores={'ta': 0.3, 'en': 0.2})
-    assert calls == ['ta', 'en']
+    assert calls == ['ta']
     assert out['text'] == ''
+    assert out['language'] == 'unknown'

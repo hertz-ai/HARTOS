@@ -4,6 +4,8 @@ import sys
 import os
 import unittest
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 from core.platform.pr_guardian import (
@@ -15,6 +17,16 @@ from core.platform.pr_guardian import (
     MAX_FILE_LENGTH,
     BLOCKED_IMPORTS,
 )
+from tests.conftest import refuse_all_network  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_live_model(monkeypatch):
+    """The model bus is reachable from this module since #474 G2 #6: keep
+    each test's bus off this machine's real ports, and drop it afterwards."""
+    refuse_all_network(monkeypatch)
+    monkeypatch.setattr(
+        'integrations.agent_engine.model_bus_service._BUS', None)
 
 
 # ─── CodeMetrics: Cyclomatic Complexity ──────────────────────────

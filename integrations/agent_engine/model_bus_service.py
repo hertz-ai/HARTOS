@@ -1175,6 +1175,38 @@ class ModelBusService:
             app.run(host='0.0.0.0', port=self.http_port, threaded=True)
 
 
+# The process's one bus.  A new bus knows no backends, so a bus built per
+# call ran discovery (its health probes, in a row) before the model was
+# asked.  A kept bus keeps the backends it found; but while it knows none
+# alive, _route_llm runs discovery again on every LLM call, so keeping one
+# bus does not remove that wait when no backend answers (16.3 s per call on
+# a desktop where none of the bus's ports listen: rv_g26b probes A, B, 21 Dec
+# 2026).  hevolve-66e6's log audit (K8, D2, 28 Nov 2026) recorded a TTS
+# clean-up holding a voice reply 16.6 s; whether that was this discovery:
+# not checked.  Scalability: one object per process, built once under a
+# lock; later calls read it without locking.
+_BUS: Optional[ModelBusService] = None
+_BUS_LOCK = threading.Lock()
+
+
+def get_model_bus_service() -> Optional[ModelBusService]:
+    """Return the process's one ModelBusService, building it on first use.
+
+    Returns None when it cannot be built (the reason is logged); the next
+    call tries again.  Callers treat the bus as optional.
+    """
+    global _BUS
+    if _BUS is not None:
+        return _BUS
+    with _BUS_LOCK:
+        if _BUS is None:
+            try:
+                _BUS = ModelBusService()
+            except Exception as exc:  # boundary: callers treat the bus as optional
+                logger.warning("Model bus could not be built: %s", exc)
+        return _BUS
+
+
 def start_dbus_bridge():
     """Start D-Bus bridge for com.hart.ModelBus (called via D-Bus activation)."""
     logger.info("D-Bus bridge for com.hart.ModelBus — delegating to HTTP API")

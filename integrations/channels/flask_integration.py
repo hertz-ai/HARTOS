@@ -271,7 +271,7 @@ class FlaskChannelIntegration:
                 # Their message is on their record all the same: logged, and
                 # the binding kept, as for a message that got a reply
                 # (review rv_e55a N2).
-                self._record_the_persons_message(user_id, message)
+                self._record_the_persons_message(user_id, message, prompt_id)
                 logger.info("message from %s:%s kept for the agent's running "
                             "turn; nothing sent", message.channel, message.sender_id)
                 return None
@@ -294,7 +294,7 @@ class FlaskChannelIntegration:
                 if session:
                     session.add_message('assistant', agent_reply)
 
-                self._record_the_persons_message(user_id, message)
+                self._record_the_persons_message(user_id, message, prompt_id)
 
                 # Route response: WAMP desktop + fan-out to bound channels + log.
                 # NOT the originating chat: returning agent_reply below hands it
@@ -321,15 +321,17 @@ class FlaskChannelIntegration:
             logger.error(f"Error handling message: {e}")
             return "Sorry, an unexpected error occurred."
 
-    def _record_the_persons_message(self, user_id, message: Message) -> None:
+    def _record_the_persons_message(self, user_id, message: Message,
+                                    prompt_id) -> None:
         """A channel message the agent took, on the person's record: their
-        channel binding upserted and the message logged.  For a message that
+        channel binding upserted and the message logged under the agent it
+        was for (``prompt_id``).  For a message that
         got a reply and for one kept for the agent's running turn alike
         (_handle_message); a turn that failed records neither, as before."""
         self._response_router.upsert_binding(
             user_id, message.channel, message.sender_id, message.chat_id)
         self._response_router.log_user_message(
-            user_id, message.channel, message.content)
+            user_id, message.channel, message.content, prompt_id=prompt_id)
 
     def run_turn(self, user_id, prompt_id, content: str, **fields) -> tuple:
         """Run one agent turn through the local /chat and return

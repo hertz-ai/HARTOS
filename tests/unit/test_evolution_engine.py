@@ -15,12 +15,24 @@ import os
 import unittest
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 from core.platform.evolution_engine import (
     EvolutionEngine, GOOD_PATTERNS, ANTI_PATTERNS,
     SELF_AWARENESS_THRESHOLDS, CORE_SUBSYSTEMS,
 )
+from tests.conftest import refuse_all_network  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_live_model(monkeypatch):
+    """The model bus is reachable from this module since #474 G2 #6: keep
+    each test's bus off this machine's real ports, and drop it afterwards."""
+    refuse_all_network(monkeypatch)
+    monkeypatch.setattr(
+        'integrations.agent_engine.model_bus_service._BUS', None)
 
 
 # ═══════════════════════════════════════════════════════════════

@@ -95,13 +95,6 @@ class AWordWhisperKeepsIsSent(unittest.TestCase):
         self.assertEqual(out['language'], 'en')
         self.assertEqual([w[2] for w in out[wt.KEPT_WORDS]], [' hello', ' Mama', ' there'])
 
-    def test_whispers_own_scores_and_the_one_keep_are_there(self):
-        # RED before 2026-12-04: the names were gone.  Since 2026-12-17 the
-        # two thresholds drop no text; they judge a decode.
-        for name in ('_segment_is_speech', 'NO_SPEECH_PROB_MAX', 'AVG_LOGPROB_MIN',
-                     '_segment_passed_whispers_checks'):
-            self.assertTrue(hasattr(wt, name), name)
-
 
 # ── 2. Word times for every stream final ─────────────────────────────────────
 
