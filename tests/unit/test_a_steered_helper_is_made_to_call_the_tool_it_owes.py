@@ -114,11 +114,11 @@ def seat_of(body):
     own opening words in create_agents_for_user)."""
     sys_text = next((str(m.get('content') or '') for m in body.get('messages') or []
                      if isinstance(m, dict) and m.get('role') == 'system'), '')
-    if sys_text.lstrip().startswith('You are Helper Agent'):
+    if 'You are Helper Agent' in sys_text:
         return 'Helper'
     if 'You are an Status verification agent' in sys_text:
         return 'StatusVerifier'
-    if sys_text.lstrip().startswith('You are a executor agent'):
+    if 'You are a executor agent' in sys_text:
         return 'Executor'
     return 'Assistant'
 

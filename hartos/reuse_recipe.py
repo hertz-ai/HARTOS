@@ -2626,11 +2626,8 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
     # its own search queries (measured live 2026-09-05, agent 18088688973).
     # State today's date as ground truth so current/future-year work is treated
     # as real and searchable.  Reused for the StatusVerifier below (one source).
-    _date_ctx = (
-        f"CURRENT DATE: today is {datetime.now().strftime('%A, %B %d, %Y')}. "
-        f"Treat this as the present; do NOT assume an earlier year or refuse a "
-        f"task as 'in the future'. Current-year information is real and searchable."
-    )
+    # group_turn gives every seat the line again on the day of each turn.
+    _date_ctx = helper_fun.current_date_line()
     # Singing (owner 28 Nov 2026): every agent is told how to sing, whatever
     # it was made for.  Always, not per turn: this prompt is built once and
     # kept for the agent's later turns.  The tags never reach a reader

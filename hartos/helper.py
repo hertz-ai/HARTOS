@@ -5403,17 +5403,50 @@ def bind_agents_to_turn_model(agents, fallback_config_list, user_prompt, group):
     return True
 
 
+_DATE_LINE_START = 'CURRENT DATE: today is '
+
+
+def current_date_line():
+    """Today's date as an agent is told it, the one wording.  A local model
+    takes the year of its training as the present: it refused 2026 work as
+    "the future" (5 Sep 2026)."""
+    return (f"{_DATE_LINE_START}{datetime.now().strftime('%A, %B %d, %Y')}. "
+            f"Treat this as the present; do NOT assume an earlier year or refuse a "
+            f"task as 'in the future'. Current-year information is real and searchable.")
+
+
+def tell_agents_todays_date(agents):
+    """Put today's date line first in the system message of every agent of a
+    group that calls a model, in place of an earlier day's.
+
+    Per turn, not per build: a session's agents are kept between turns, so a
+    line written once named the day they were built.  A prompt that already
+    has today's is left as it is: the model server reuses the start of a
+    prompt it has read."""
+    line = current_date_line()
+    for agent in _session_llm_agents(agents):
+        said = agent.system_message
+        if said.startswith(line):
+            continue
+        if said.startswith(_DATE_LINE_START):
+            said = said.partition('\n')[2].lstrip('\n')
+        agent.update_system_message(f'{line}\n\n{said}')
+
+
 @contextlib.contextmanager
 def group_turn(agents, fallback_config_list, user_prompt, group):
     """A turn of one group chat, for the block: this thread is marked as
     driving it (turn_in_flight) and its agents run on the turn's model
-    (bind_agents_to_turn_model).  Yields whether the turn may run; on False
-    the caller does not drive the group and answers
+    (bind_agents_to_turn_model), told today's date.  Yields whether the turn
+    may run; on False the caller does not drive the group and answers
     core.agent_tools.held_for_another_turn_reply().  The one way a turn picks
     up a cached group, so none binds without being seen by the next turn
     (review of 75dc20add, P1)."""
     with turn_in_flight(user_prompt, group):
-        yield bind_agents_to_turn_model(agents, fallback_config_list, user_prompt, group)
+        runs = bind_agents_to_turn_model(agents, fallback_config_list, user_prompt, group)
+        if runs:
+            tell_agents_todays_date(agents)
+        yield runs
 
 
 def format_action_text(text):
