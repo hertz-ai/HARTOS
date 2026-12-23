@@ -109,11 +109,11 @@ def test_a_child_bound_before_the_governor_starts_is_still_killed_and_no_second_
     pid1, pid2, same_job, bound2 = _run(f"""
         child1 = {_CHILD}
         assert bind_to_parent(child1)
-        job_before = enforcer._job_handle
+        job_before = enforcer._job.handle
         enforcer._ensure_job_windows()              # what enforce() does
         enforcer._enforce_ram_windows(4 << 30)      # and update_caps()
         child2 = {_CHILD}
-        print(child1.pid, child2.pid, job_before == enforcer._job_handle,
+        print(child1.pid, child2.pid, job_before == enforcer._job.handle,
               bind_to_parent(child2), flush=True)
     """)
     assert same_job == 'True', 'the governor made a second job'
@@ -154,7 +154,7 @@ def test_the_governors_memory_step_keeps_kill_on_close_and_caps_nothing():
             ctypes.c_void_p]
         info = _Ext()
         assert k.QueryInformationJobObject(
-            enforcer._job_handle, 9, ctypes.byref(info), ctypes.sizeof(info), None)
+            enforcer._job.handle, 9, ctypes.byref(info), ctypes.sizeof(info), None)
         print(info.Basic.LimitFlags, info.JobMemoryLimit, flush=True)
     """)
     limit_flags, job_memory = int(flags[0]), int(flags[1])
@@ -282,6 +282,87 @@ def test_source_guard_bind_to_parent_makes_no_job_of_its_own():
     assert '_LIFECYCLE_JOB' not in src
 
 
+# ---- the governor's job is a JobHandle (review of #141, 23 Dec) -------------
+# The Windows job code was written twice: JobHandle and the governor's own
+# create / set-flags / assign.  The governor now holds one JobHandle that asks
+# for silent breakaway; it keeps only its lock and its self-join.
+
+class _FakeKernel32:
+    """kernel32 as the job code calls it: records what was asked."""
+
+    def __init__(self, assign_ok=True):
+        self.flags = []
+        self.memory = []
+        self.assigned = []
+        self.assign_ok = assign_ok
+
+    def CreateJobObjectW(self, attrs, name):
+        return 5
+
+    def SetInformationJobObject(self, handle, info_class, ref, size):
+        info = ref._obj
+        self.flags.append(info.BasicLimitInformation.LimitFlags)
+        self.memory.append(info.JobMemoryLimit)
+        return True
+
+    def GetCurrentProcess(self):
+        return -1
+
+    def AssignProcessToJobObject(self, job, process):
+        self.assigned.append((job, process))
+        return self.assign_ok
+
+
+def _fake_kernel32(monkeypatch, **kw):
+    from core import resource_governor as rg
+    k = _FakeKernel32(**kw)
+    monkeypatch.setattr(child_lifecycle, 'job_kernel32', lambda: k)
+    monkeypatch.setattr(rg, 'job_kernel32', lambda: k, raising=False)
+    monkeypatch.setattr(child_lifecycle.sys, 'platform', 'win32')
+    monkeypatch.setattr(rg.sys, 'platform', 'win32')
+    # ctypes has get_last_error only on Windows; the failure logs read it.
+    monkeypatch.setattr(child_lifecycle.ctypes, 'get_last_error', lambda: 0,
+                        raising=False)
+    return rg, k
+
+
+def test_a_job_handle_asks_for_silent_breakaway_only_when_told(monkeypatch):
+    _rg, k = _fake_kernel32(monkeypatch)
+    assert child_lifecycle.JobHandle(silent_breakaway=True).create() == 5
+    assert child_lifecycle.JobHandle().create() == 5
+    silent, plain = k.flags
+    assert silent & 0x1000 and silent & 0x0800 and silent & 0x2000
+    assert not plain & 0x1000 and plain & 0x0800 and plain & 0x2000
+
+
+def test_the_governors_job_kills_on_close_breaks_away_silently_and_caps_nothing(monkeypatch):
+    rg, k = _fake_kernel32(monkeypatch)
+    enforcer = rg.ResourceEnforcer()
+    enforcer._ensure_job_windows()
+    enforcer._ensure_job_windows()                 # made once, reused
+    (flags,) = k.flags
+    assert flags & 0x2000 and flags & 0x1000 and flags & 0x0800
+    assert not flags & 0x0200 and k.memory == [0]
+    assert k.assigned == [(5, -1)], 'this process did not join its job'
+
+
+def test_bind_child_assigns_the_child_to_the_governors_job(monkeypatch):
+    import types
+    rg, k = _fake_kernel32(monkeypatch)
+    enforcer = rg.ResourceEnforcer()
+    assert enforcer.bind_child(types.SimpleNamespace(_handle=9)) is True
+    assert k.assigned == [(5, -1), (5, 9)]
+
+
+def test_a_failed_bind_says_the_child_will_outlive_this_process(monkeypatch, caplog):
+    import types
+    rg, k = _fake_kernel32(monkeypatch, assign_ok=False)
+    enforcer = rg.ResourceEnforcer()
+    with caplog.at_level('WARNING'):
+        assert enforcer.bind_child(types.SimpleNamespace(_handle=9)) is False
+    assert 'child WILL outlive parent' in caplog.text
+
+
 @pytest.mark.parametrize('capped', [True, False])
 def test_apply_memory_limit_says_whether_a_cap_was_set(monkeypatch, capped):
     """Review of cb9fa868: _enforce_ram returned whether it set a cap, but
@@ -303,11 +384,10 @@ def test_on_windows_the_deferred_memory_step_sets_no_cap(monkeypatch):
 
 
 def test_source_guard_one_job_struct_and_one_kernel32():
-    """The governor's job and JobHandle share child_lifecycle's
-    EXTENDED_LIMIT_INFORMATION and prototyped kernel32: a second copy of
-    either drifted from the first once already (review of #141, 8 Dec)."""
+    """The governor's job is a JobHandle and shares child_lifecycle's
+    prototyped kernel32; EXTENDED_LIMIT_INFORMATION has one copy: a second
+    copy of either drifted from the first once already (review of #141, 8 Dec)."""
     from core import resource_governor as rg
-    assert rg.JobExtendedLimitInformation is child_lifecycle.JobExtendedLimitInformation
     assert rg.job_kernel32 is child_lifecycle.job_kernel32
     for mod in (rg, child_lifecycle):
         src = Path(mod.__file__).read_text(encoding='utf-8')

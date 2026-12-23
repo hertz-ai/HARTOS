@@ -24,12 +24,17 @@ beside it (a second job made the outcome depend on that start order, review
 of HARTOS #141).  The job has no memory limit: one would count this process
 and every bound child together (review of #141, 20 Nov).
 
+``JobHandle`` is the one Job Object code: the governor's job is a
+``JobHandle(silent_breakaway=True)``, and the governor keeps only its lock and
+this process joining the job (review of #141, 23 Dec: the governor had its
+own copy of create / set the flags / assign).
+
 ``bind_to_parent`` does NOT ask for ``CREATE_BREAKAWAY_FROM_JOB``.  A process
 that needs a job of its own (hevolveai_supervisor: it also caps the child's
 CPU rate job-wide, and its memory at the child's RAM share) creates its own
-``JobHandle`` and spawns with ``CREATE_BREAKAWAY_FROM_JOB``; ``JobHandle``
-stays here for that one use.  A ``memory_limit`` on that job holds only the
-child spawned into it, never this process.
+``JobHandle`` and spawns with ``CREATE_BREAKAWAY_FROM_JOB``.  A
+``memory_limit`` on that job holds only the child spawned into it, never this
+process.
 
 Windows only.  Elsewhere ``bind_to_parent`` returns False and does nothing.
 """
@@ -44,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
+JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
 JOBOBJECT_EXTENDED_LIMIT_INFO_CLS = 9    # JobObjectExtendedLimitInformation
 JOBOBJECT_CPU_RATE_CONTROL_INFO_CLS = 15  # JobObjectCpuRateControlInformation
@@ -53,8 +59,8 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION and the kernel32 prototypes: the one
-# copy, used by JobHandle here and by the governor's job
-# (core.resource_governor), so the two never disagree on the layout.
+# copy, used by JobHandle (the governor's job is one too) and by the
+# governor's self-join (core.resource_governor), so they never disagree.
 class IoCounters(ctypes.Structure):
     _fields_ = [('_' + str(i), ctypes.c_ulonglong) for i in range(6)]
 
@@ -122,14 +128,21 @@ class JobHandle:
     read when the limits are set (0, or an error, sets none).  Past it the
     assigned children's own allocations fail instead of the machine's commit
     running out.  ``memory_limit_bytes`` is what was set (0: none).
+
+    ``silent_breakaway``: also set SILENT_BREAKAWAY_OK, so a child this
+    process starts is outside the job unless it is assigned.  The governor's
+    job asks for it: this process joins that job, and without it every child
+    it starts would die with it (core.resource_governor says more).
     """
 
     def __init__(self, owner: str = 'child_lifecycle',
-                 memory_limit: Optional[Callable[[], int]] = None) -> None:
+                 memory_limit: Optional[Callable[[], int]] = None,
+                 silent_breakaway: bool = False) -> None:
         self.owner = owner
         self.handle: Optional[int] = None
         self._kernel32 = None
         self._memory_limit = memory_limit
+        self._silent_breakaway = silent_breakaway
         # The memory ceiling as set on the job (0: none set).
         self.memory_limit_bytes = 0
 
@@ -146,8 +159,9 @@ class JobHandle:
             self.handle = self._kernel32.CreateJobObjectW(None, None)
             if not self.handle:
                 logger.warning(
-                    "%s: CreateJobObjectW failed; children will NOT be "
-                    "killed on parent exit", self.owner)
+                    "%s: CreateJobObjectW failed (err=%d); children will NOT "
+                    "be killed on parent exit", self.owner,
+                    ctypes.get_last_error())
                 self.handle = None
                 return None
             if not self._set_limits():
@@ -163,13 +177,18 @@ class JobHandle:
             return None
 
     def _set_limits(self) -> bool:
-        """Apply KILL_ON_JOB_CLOSE + BREAKAWAY_OK to the job, and the
-        ``memory_limit`` ceiling (JOB_MEMORY) when one is given."""
+        """Apply KILL_ON_JOB_CLOSE + BREAKAWAY_OK to the job, SILENT_BREAKAWAY_OK
+        when asked, and the ``memory_limit`` ceiling (JOB_MEMORY) when one is
+        given.  SetInformationJobObject replaces the flags rather than merging
+        them, so this is the one place a job's flags are written."""
         info = JobExtendedLimitInformation()
         info.BasicLimitInformation.LimitFlags = (
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_BREAKAWAY_OK
         )
+        if self._silent_breakaway:
+            info.BasicLimitInformation.LimitFlags |= (
+                JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
         limit = 0
         if self._memory_limit is not None:
             try:

@@ -213,41 +213,12 @@ def _find_llm_pids() -> set:
 # with nothing telling the person why: on a 12 GB laptop the SLEEP cap is
 # 1.0 GB, below Nunba alone.  Review of HARTOS #141, 20 Nov, measured.
 
-# The Job Object constants, the EXTENDED_LIMIT_INFORMATION struct and the
-# prototyped kernel32 JobHandle also uses live in core.child_lifecycle (one
-# home; child_lifecycle imports this module only inside a function, so there
-# is no import cycle).  Only the governor's own flag is defined here.
-from core.child_lifecycle import (
-    JOB_OBJECT_LIMIT_BREAKAWAY_OK as _JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-)
-from core.child_lifecycle import (
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-)
-from core.child_lifecycle import (
-    JOBOBJECT_EXTENDED_LIMIT_INFO_CLS as _JOB_EXTENDED_LIMIT_INFO_CLASS,
-)
-from core.child_lifecycle import JobExtendedLimitInformation, job_kernel32
-
-_JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
-
-
-def _set_job_limits(job) -> bool:
-    """Set the job's limit flags: kill-on-close and breakaway, nothing else.
-
-    SetInformationJobObject replaces the flags rather than merging them, so
-    this is the ONE place they are written.  Breakaway (see the note above)
-    keeps only explicitly bound children in the job; there is deliberately no
-    memory limit (see the note above).
-    """
-    info = JobExtendedLimitInformation()
-    info.BasicLimitInformation.LimitFlags = (
-        _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        | _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
-    return bool(job_kernel32().SetInformationJobObject(
-        job, _JOB_EXTENDED_LIMIT_INFO_CLASS, ctypes.byref(info),
-        ctypes.sizeof(info)))
-
+# The job itself is a core.child_lifecycle.JobHandle (the one Job Object
+# code: create, set the flags, assign), asked for silent breakaway and given
+# no memory limit.  The governor keeps only its lock and this process joining
+# the job (review of #141, 23 Dec).  child_lifecycle imports this module only
+# inside a function, so there is no import cycle.
+from core.child_lifecycle import JobHandle, job_kernel32
 
 # ═══════════════════════════════════════════════════════════════════════
 # ResourceEnforcer — hard OS-level process caps
@@ -258,7 +229,7 @@ class ResourceEnforcer:
 
     The governor ADVISES. The enforcer CONSTRAINS, where the platform gives
     it a lever: on Windows that is CPU affinity and priority only, with no
-    memory cap (see the note above ``_set_job_limits``).
+    memory cap (see the Job Object note above).
 
     Platform-specific mechanisms:
       Windows: CPU affinity + priority; the one Job Object is for kill-on-close
@@ -272,7 +243,8 @@ class ResourceEnforcer:
 
     def __init__(self):
         self._enforced = False
-        self._job_handle = None   # Windows Job Object handle
+        # The process's one Windows Job Object (made on first need).
+        self._job = JobHandle(owner='ResourceEnforcer', silent_breakaway=True)
         self._job_lock = threading.Lock()   # one creator, whichever thread is first
         self._cgroup_path = None  # Linux cgroup path
         self._original_nice = None
@@ -397,8 +369,8 @@ class ResourceEnforcer:
         """Create the process Job Object ONCE (idempotent) and assign this
         process to it.  It carries kill-on-close and breakaway only: no
         CPU-rate control and no memory limit, because both are job-wide and
-        llama-server is bound into this job (see _enforce_cpu and the note
-        above ``_set_job_limits``).  Reused across mode changes.  Creating a
+        llama-server is bound into this job (see _enforce_cpu and the Job
+        Object note above).  Reused across mode changes.  Creating a
         fresh Job Object per mode flip (an old behaviour) accumulated nested
         jobs on Windows.
 
@@ -409,33 +381,26 @@ class ResourceEnforcer:
         kill-on-close from the moment it exists.
         """
         with self._job_lock:
-            if self._job_handle:
+            if self._job.handle:
+                return
+            # JobHandle.create logs its own failures (the job stays unmade and
+            # the next caller tries again).
+            if not self._job.create():
                 return
             try:
                 kernel32 = job_kernel32()
-                job = kernel32.CreateJobObjectW(None, None)
-                if not job:
-                    logger.warning(
-                        "ResourceEnforcer: CreateJobObject failed (err=%d); "
-                        "children will NOT be killed on parent exit",
-                        ctypes.get_last_error())
-                    return
-                if not _set_job_limits(job):
-                    logger.warning(
-                        "ResourceEnforcer: SetInformationJobObject failed; "
-                        "Job Object created without KILL_ON_JOB_CLOSE")
                 if not kernel32.AssignProcessToJobObject(
-                        job, kernel32.GetCurrentProcess()):
+                        self._job.handle, kernel32.GetCurrentProcess()):
                     # The job still works for children assigned one by one.
                     logger.warning(
                         "ResourceEnforcer: this process could not join its "
                         "Job Object (err=%d)", ctypes.get_last_error())
-                self._job_handle = job
                 logger.info("ResourceEnforcer: Job Object ready "
                             "(kill-on-close for bound children; no memory or "
                             "CPU-rate limit)")
             except Exception as e:
-                logger.warning("ResourceEnforcer: Job Object create failed: %s", e)
+                logger.warning("ResourceEnforcer: this process could not join "
+                               "its Job Object: %s", e)
 
     def bind_child(self, proc) -> bool:
         """Make ``proc`` (a subprocess.Popen) die when this process exits, by
@@ -454,22 +419,9 @@ class ResourceEnforcer:
         handle = getattr(proc, '_handle', None)
         if not handle:
             return False
-        try:
-            self._ensure_job_windows()
-            if not self._job_handle:
-                return False
-            ok = job_kernel32().AssignProcessToJobObject(
-                self._job_handle, int(handle))
-            if not ok:
-                logger.warning(
-                    "ResourceEnforcer: AssignProcessToJobObject failed "
-                    "(err=%d); child WILL outlive parent",
-                    ctypes.get_last_error())
-            return bool(ok)
-        except Exception as e:
-            logger.warning(
-                "ResourceEnforcer: AssignProcessToJobObject exception: %s", e)
-            return False
+        self._ensure_job_windows()
+        # False when the job could not be made; failures logged by JobHandle.
+        return self._job.assign(handle)
 
     def _unrestrict_llm_affinity(self, total_cores: int):
         """Pin llama-server to EVERY core.  The model is a child of this process
@@ -527,8 +479,8 @@ class ResourceEnforcer:
 
         The only place one could go is the one Job Object, and a limit there
         is job-wide: it would count this process and every bound child
-        together (see the note above ``_set_job_limits``).  The job's flags
-        are left as ``_ensure_job_windows`` set them."""
+        together (see the Job Object note above).  The job's flags are left
+        as ``_ensure_job_windows`` set them."""
         logger.debug("ResourceEnforcer: no Windows memory cap (%.1f GB asked); "
                      "the job holds this process and its bound children",
                      max_bytes / (1024**3))
