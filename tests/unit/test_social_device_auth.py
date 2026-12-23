@@ -455,6 +455,42 @@ def test_an_admin_owners_phone_has_no_say_in_someone_elses_pledge():
     assert _ask(app_client, 'post', path, _desktop_admin(), {}).status_code == 400
 
 
+def test_an_admin_owners_phone_cannot_steer_someone_elses_agent():
+    # Review of #188: may_steer refused it, and no test here held that.
+    from integrations.social.api_dashboard import dashboard_bp
+    from integrations.social.models import AgentGoal
+    phone = admin_owner_phone()
+    with db_session() as db:
+        goal = AgentGoal(goal_type='marketing', title='theirs', status='active',
+                         owner_id='u-2', created_by='u-2')
+        db.add(goal)
+        db.flush()
+        goal_id = str(goal.id)
+    app_client = _blueprint_client(dashboard_bp)
+    path = f'/api/social/dashboard/agents/{goal_id}/'
+    for verb in ('pause', 'resume', 'cancel', 'inject'):
+        response = _ask(app_client, 'post', path + verb, _bearer(phone.token()),
+                        {'instruction': 'stop'})
+        assert response.status_code == 403, verb
+        assert response.json['data']['forbidden'] is True, verb
+    with db_session() as db:
+        assert db.query(AgentGoal).filter_by(id=goal_id).one().status == 'active'
+    # At the desktop the admin still can.
+    assert _ask(app_client, 'post', path + 'pause', _desktop_admin(), {}).status_code == 200
+
+
+def test_a_central_role_without_the_flag_is_an_admin_except_from_a_phone():
+    from types import SimpleNamespace
+    from integrations.social.auth import holds_admin, holds_central_role
+    central = SimpleNamespace(is_admin=False, role='central')
+    with Flask(__name__).test_request_context('/api/social/x'):
+        assert holds_admin(central)
+        g.token_scope = 'device'
+        assert not holds_admin(central)
+        # Read over other people's rows (voting_rules.is_steward): no phone exception.
+        assert holds_central_role(central)
+
+
 def test_a_central_owners_phone_sees_only_its_own_compute_nodes():
     from integrations.social.api_audit import audit_bp
     phone = admin_owner_phone()

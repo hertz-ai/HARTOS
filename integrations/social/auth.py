@@ -847,10 +847,10 @@ def _from_a_phone() -> bool:
 
 
 def holds_admin(user) -> bool:
-    """``user.is_admin``, except from a phone: an owner's admin powers stay
+    """holds_central_role, except from a phone: an owner's admin powers stay
     at the desktop itself (the owner's call on the review of #147, the
     same rule as require_admin's _phone_refusal)."""
-    return bool(getattr(user, 'is_admin', False)) and not _from_a_phone()
+    return holds_central_role(user) and not _from_a_phone()
 
 
 def holds_moderator(user) -> bool:
@@ -872,7 +872,7 @@ def _phone_refusal(what: str):
     (_owner_from_device), never with the owner's admin, moderator, central
     or regional powers: those stay at the desktop itself (review of #147).
     The 403 for a request admitted that way; None for any other caller."""
-    if getattr(g, 'token_scope', None) == 'device':
+    if _from_a_phone():
         return jsonify({'success': False,
                         'error': f'{what} access is not available from a phone; '
                                  'use this computer'}), 403

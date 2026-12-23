@@ -375,7 +375,7 @@ def _is_contributor(db, user_id, post_id):
 
 def _is_central(user):
     """Check if user has central (admin) role; never from a phone."""
-    return platform_role(user) == 'central' or holds_admin(user)
+    return holds_admin(user)
 
 
 @tracker_bp.route('/experiments/<post_id>/pledges', methods=['GET'])
