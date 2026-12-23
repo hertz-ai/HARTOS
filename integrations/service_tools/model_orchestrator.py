@@ -160,6 +160,10 @@ class ModelOrchestrator:
             'vram_total_gb': 0.0,
             'vram_free_gb': 0.0,
             'ram_free_gb': 4.0,
+            # A Mac's Metal reading: the GPU's free memory IS free system
+            # RAM (vram_manager._metal_reading), one pool that the fit
+            # check counts once (model_catalog.gguf_fits_gpu).
+            'unified_memory': False,
             'allocations': {},
         }
         try:
@@ -168,6 +172,7 @@ class ModelOrchestrator:
             state['gpu_available'] = gpu.get('cuda_available', False) or gpu.get('metal_available', False)
             state['gpu_type'] = 'cuda' if gpu.get('cuda_available') else (
                 'metal' if gpu.get('metal_available') else 'none')
+            state['unified_memory'] = state['gpu_type'] == 'metal'
             state['vram_total_gb'] = gpu.get('total_gb', 0.0)
             state['vram_free_gb'] = vram_manager.get_free_vram()
             state['allocations'] = vram_manager.get_allocations_display()
@@ -214,6 +219,7 @@ class ModelOrchestrator:
             budget_vram_gb=budget_vram_gb,
             budget_ram_gb=cs['ram_free_gb'],
             gpu_available=cs['gpu_available'],
+            unified_memory=cs.get('unified_memory', False),
             language=language,
             require_capability=require_capability,
             exclude=exclude,
@@ -350,7 +356,8 @@ class ModelOrchestrator:
                 logger.exception("load: swallowed Exception")
         cs = self._get_compute_state()
         fit = entry.matches_compute(
-            cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+            cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'],
+            cs.get('unified_memory', False))
         # A row that cannot use the GPU runs on the CPU here, as the "runs on the CPU here" turn
         # below records it (#102 B1).  Only the load is corrected: matches_compute's answer still
         # ranks the rows in select_best (review rv_102b1 F1).  12 Dec 2026 the CPU-only speaker
@@ -405,7 +412,8 @@ class ModelOrchestrator:
             yielders = self.rows_yielding_to(entry)
             freed = sum(o.vram_gb or 0.0 for o in yielders)
             if yielders and entry.matches_compute(
-                    cs['vram_free_gb'] + freed, cs['ram_free_gb'], True) == 'gpu':
+                    cs['vram_free_gb'] + freed, cs['ram_free_gb'], True,
+                    cs.get('unified_memory', False)) == 'gpu':
                 moved = [o for o in yielders if self._attempt_swap(entry, cs, evict_target=o)]
                 if len(moved) < len(yielders):
                     logger.info(f"The GPU was not taken from "
@@ -415,7 +423,8 @@ class ModelOrchestrator:
                     undo_owed = True
                     cs = self._get_compute_state()
                     fit = entry.matches_compute(
-                        cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+                        cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'],
+                        cs.get('unified_memory', False))
                     if fit != 'gpu':
                         self._undo_swap(entry, f'the GPU still does not fit it ({fit})')
                         undo_owed, moved = False, []
@@ -436,7 +445,8 @@ class ModelOrchestrator:
                 # 14 Dec 08:47: 0.76 -> 1.69 GB free, the face refused on the 0.76 reading).
                 cs = self._get_compute_state()
                 fit = entry.matches_compute(
-                    cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'])
+                    cs['vram_free_gb'], cs['ram_free_gb'], cs['gpu_available'],
+                    cs.get('unified_memory', False))
 
             if fit == 'impossible':
                 why = ('Insufficient compute' if room_helps else
@@ -659,14 +669,14 @@ class ModelOrchestrator:
                 if not e.loaded and e.enabled
                 and e.matches_compute(
                     cs['vram_free_gb'], cs['ram_free_gb'],
-                    cs['gpu_available']) != 'impossible'
+                    cs['gpu_available'], cs.get('unified_memory', False)) != 'impossible'
             ]
             # Merge capabilities from all available models
             merged_caps = {}
             for e in entries:
                 if e.loaded or (e.enabled and e.matches_compute(
                         cs['vram_free_gb'], cs['ram_free_gb'],
-                        cs['gpu_available']) != 'impossible'):
+                        cs['gpu_available'], cs.get('unified_memory', False)) != 'impossible'):
                     for k, v in e.capabilities.items():
                         if v:
                             merged_caps[k] = True

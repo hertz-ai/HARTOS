@@ -521,7 +521,8 @@ def gguf_fits_gpu(free_vram_gb: float, free_ram_gb: float, *,
                   gpu_available: bool, moe: bool = False,
                   vram_need_gb: Optional[float] = None,
                   ram_need_gb: Optional[float] = None,
-                  whole_need_gb: Optional[float] = None) -> bool:
+                  whole_need_gb: Optional[float] = None,
+                  unified_memory: bool = False) -> bool:
     """Can this machine run this GGUF with attention resident on the GPU?
 
     ONE rule, asked at TWO knowledge levels. It used to be two hand-written
@@ -545,12 +546,24 @@ def gguf_fits_gpu(free_vram_gb: float, free_ram_gb: float, *,
     cannot know the split before you have the file, and over-demanding
     picks a smaller quant rather than a model that will not run.
 
+    UNIFIED MEMORY (``unified_memory``, a Mac's Metal reading). VRAM and
+    RAM are one pool there: vram_manager reports psutil's available RAM as
+    the GPU's free memory, and the caller's free RAM is the same figure.
+    The pool is counted once: a MoE's attention and its experts both come
+    out of ``free_vram_gb``, and ``free_ram_gb`` adds nothing (review of
+    #178: a Mac with 9 GB available was told a 4 GB + 8 GB MoE fits).
+
     Returns only whether the GPU arm holds. Callers own their own
     fallbacks -- matches_compute continues down its mode ladder, the
     installer falls back to its RAM-only arm.
     """
     if not gpu_available:
         return False
+    if unified_memory:
+        if vram_need_gb is not None:
+            experts = (ram_need_gb or 0.0) if moe else 0.0
+            return free_vram_gb >= vram_need_gb + experts
+        return whole_need_gb is not None and free_vram_gb >= whole_need_gb
     if vram_need_gb is not None:
         if free_vram_gb < vram_need_gb:
             return False
@@ -1144,8 +1157,12 @@ class ModelEntry:
         return problems
 
     def matches_compute(self, budget_vram_gb: float, budget_ram_gb: float,
-                        gpu_available: bool) -> str:
+                        gpu_available: bool, unified_memory: bool = False) -> str:
         """Check if this model can run given current compute.
+
+        ``unified_memory``: the GPU and system RAM are one pool (a Mac's
+        Metal reading, model_orchestrator._get_compute_state), so the GPU
+        arm counts it once (gguf_fits_gpu).
 
         Returns: 'gpu', 'cpu', 'cpu_offload', or 'impossible'
         """
@@ -1173,7 +1190,8 @@ class ModelEntry:
                          gpu_available=gpu_available,
                          moe=bool((self.capabilities or {}).get('moe')),
                          vram_need_gb=self.vram_gb,
-                         ram_need_gb=self.ram_gb):
+                         ram_need_gb=self.ram_gb,
+                         unified_memory=unified_memory):
             return 'gpu'
         # THE offload rule (vram_manager.offload_fits), the same one suggest_offload_mode asks:
         # this was a second 0.5 written out here (review: fold the two into one).
@@ -1377,6 +1395,7 @@ class ModelCatalog:
                     language: Optional[str] = None,
                     require_capability: Optional[Dict[str, Any]] = None,
                     exclude: Optional[List[str]] = None,
+                    unified_memory: bool = False,
                     ) -> Optional[ModelEntry]:
         """Select the best model of a given type for current compute.
 
@@ -1419,7 +1438,8 @@ class ModelCatalog:
             if entry.loaded:
                 fit = entry.device or 'cpu'
             else:
-                fit = entry.matches_compute(budget_vram_gb, budget_ram_gb, gpu_available)
+                fit = entry.matches_compute(budget_vram_gb, budget_ram_gb,
+                                            gpu_available, unified_memory)
                 if fit == 'impossible':
                     continue
 
@@ -1470,12 +1490,14 @@ class ModelCatalog:
 
     def select_all_fitting(self, model_type: str, budget_vram_gb: float = 0,
                            budget_ram_gb: float = 4, gpu_available: bool = False,
+                           unified_memory: bool = False,
                            ) -> List[tuple]:
         """Return all fitting models with their run modes, sorted by score."""
         candidates = self.list_by_type(model_type)
         result = []
         for entry in candidates:
-            fit = entry.matches_compute(budget_vram_gb, budget_ram_gb, gpu_available)
+            fit = entry.matches_compute(budget_vram_gb, budget_ram_gb,
+                                        gpu_available, unified_memory)
             if fit != 'impossible':
                 result.append((entry, fit))
         result.sort(key=lambda x: x[0].quality_score * 100 + x[0].priority, reverse=True)
