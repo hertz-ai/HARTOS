@@ -57,15 +57,49 @@ def _load_guard(monkeypatch, name='hartos_lazy_guard_under_test'):
     return mod
 
 
-def test_no_transformers_is_not_a_fault(monkeypatch, caplog):
-    """Nothing to bind is not "skipped, symbol moved": HARTOS imports on
-    hosts without transformers, so it must not warn."""
+def test_no_transformers_is_said_once_per_guard(monkeypatch, caplog):
+    """HARTOS imports on hosts without transformers: never raised, and never
+    silent either (owner, 2026-12-23: "nothing shd be quiet").  One plain line
+    each, not "symbol moved" and not a traceback."""
     monkeypatch.setitem(sys.modules, 'transformers', None)
     with caplog.at_level(logging.WARNING):
         guard = _load_guard(monkeypatch)
         guard.bind_gpt2_tokenizer_fast()
         guard.install_lazy_module_reentry_guard()
-    assert 'defang skipped' not in caplog.text
+    said = [r for r in caplog.records if 'transformers is not installed' in r.getMessage()]
+    assert len(said) == 2, caplog.text
+    assert all(r.levelno == logging.WARNING and not r.exc_info for r in said)
+    assert 'symbol absent/moved' not in caplog.text
+
+
+def _only_finder(monkeypatch, finder):
+    guard = _load_guard(monkeypatch)
+    sys.meta_path[:] = [guard._waiting, finder]
+    guard._waiting.done = False
+    return guard
+
+
+def test_a_finder_that_fails_while_we_look_for_transformers_is_named(monkeypatch, caplog):
+    class _Broken:   # a class on sys.meta_path, as PathFinder is
+        @classmethod
+        def find_spec(cls, name, path=None, target=None):
+            raise RuntimeError('finder blew up')
+
+    guard = _only_finder(monkeypatch, _Broken)
+    with caplog.at_level(logging.WARNING):
+        assert guard._waiting.find_spec('transformers') is None
+    assert '_Broken' in caplog.text and 'finder blew up' in caplog.text
+
+
+def test_a_transformers_the_guards_cannot_wrap_is_said(monkeypatch, caplog):
+    class _NamespaceOnly:
+        def find_spec(self, name, path=None, target=None):
+            return importlib.util.spec_from_loader(name, None)
+
+    guard = _only_finder(monkeypatch, _NamespaceOnly())
+    with caplog.at_level(logging.WARNING):
+        assert guard._waiting.find_spec('transformers').loader is None
+    assert 'the re-entry guards cannot wrap' in caplog.text
 
 
 @pytest.mark.parametrize('error', [

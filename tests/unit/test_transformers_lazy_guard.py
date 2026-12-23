@@ -145,7 +145,7 @@ class TestReentryGuard:
         assert inst.alpha[1] == "alpha"
         assert inst.beta[1] == "beta"
 
-    def test_missing_lazymodule_symbol_is_a_noop(self, monkeypatch):
+    def test_missing_lazymodule_symbol_is_logged_never_raised(self, monkeypatch, caplog):
         # transformers present but the version moved/removed _LazyModule.
         iu = types.ModuleType("transformers.utils.import_utils")
         utils = types.ModuleType("transformers.utils")
@@ -155,7 +155,9 @@ class TestReentryGuard:
         monkeypatch.setitem(sys.modules, "transformers", tf)
         monkeypatch.setitem(sys.modules, "transformers.utils", utils)
         monkeypatch.setitem(sys.modules, "transformers.utils.import_utils", iu)
-        guard._install_lazy_module_reentry_guard()  # must not raise
+        with caplog.at_level(logging.WARNING):
+            guard._install_lazy_module_reentry_guard()  # must not raise
+        assert "has no _LazyModule" in caplog.text
 
     def test_transformers_absent_is_a_noop(self, monkeypatch):
         monkeypatch.setitem(sys.modules, "transformers", None)
