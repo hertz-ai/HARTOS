@@ -541,16 +541,18 @@ def test_the_room_is_held_under_the_name_whisper_s_record_has(real):
     (it waits for the chat model's gap and restart), so nothing uses Whisper
     after the step, and the room still goes back when it stops (rv_181c F1)."""
     moved = real.lifecycle.on_move
+    replied = threading.Event()
 
     def _the_move_ends_after_the_reply():
-        end = time.monotonic() + 10
-        while _record(real.mgr) is None and time.monotonic() < end:
-            time.sleep(0.01)                # the only reply tells the lifecycle first
-        time.sleep(0.05)                    # and the step is stamped later than it
+        # The call returns only once its reply has told the lifecycle, so the
+        # step is stamped after the reply's own mark.  The record alone is too
+        # early to go by: it is there from the registration, before that mark.
+        assert replied.wait(timeout=10), "Whisper's only reply never came"
         moved()
 
     real.lifecycle.on_move = _the_move_ends_after_the_reply
     wt._stt_call(dict(REQUEST))
+    replied.set()
     _settle()
 
     step = _step(real.mgr)
