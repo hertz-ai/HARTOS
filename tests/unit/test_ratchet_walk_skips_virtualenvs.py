@@ -9,6 +9,8 @@ clean export of the same commit it took 26 to 62 s.  Its counts also took in
 the virtualenv's swallows and duplicate names, so a local run measured a
 different tree from CI's.
 """
+import os
+
 from tests.unit.test_source_guard_repo_health_ratchet import _walk
 
 
@@ -47,4 +49,15 @@ def test_the_named_skips_still_apply(tmp_path):
     _write(tmp_path / 'core' / 'real.py')
     _write(tmp_path / 'node_modules' / 'x.py')
     _write(tmp_path / 'build' / 'y.py')
+    assert _walked(tmp_path) == ['core/real.py']
+
+
+def test_the_walk_skips_what_core_venv_paths_calls_a_virtualenv(tmp_path, monkeypatch):
+    # core.venv_paths.is_virtualenv_dir is the one "is this a virtualenv" rule
+    # (#142): the walk skips whatever it says is one, even with no pyvenv.cfg.
+    from tests.unit import test_source_guard_repo_health_ratchet as ratchet
+    _write(tmp_path / 'core' / 'real.py')
+    _write(tmp_path / 'env_by_rule' / 'mod.py')
+    monkeypatch.setattr(ratchet, 'is_virtualenv_dir',
+                        lambda path: os.path.basename(path) == 'env_by_rule')
     assert _walked(tmp_path) == ['core/real.py']

@@ -25,6 +25,11 @@ import pytest
 
 from core import media_bin
 
+# Before any pick below: importing render declares its TEXT_FILTER to media_bin
+# (prefer_ffmpeg), so the locator passes over an ffmpeg that cannot draw text
+# (Linux imageio-ffmpeg 7.0.2) for one that can, as it does in production.
+from integrations.reel_studio.media import render
+
 #: One fixture command may take this long.  Every clip here is tiny; the
 #: bound exists so a wedged encoder fails the test instead of hanging it.
 FIXTURE_TIMEOUT_S = 120.0
@@ -42,7 +47,8 @@ requires_ffmpeg = pytest.mark.skipif(
 
 
 def drawtext_available() -> bool:
-    """True when the located ffmpeg has the drawtext filter.
+    """True when the located ffmpeg has the filter render draws text with
+    (render.TEXT_FILTER, drawtext).
 
     drawtext needs libfreetype, which not every build has: a runner's
     distro ffmpeg answers "Filter not found".  core.media_bin.ffmpeg_filters is
@@ -50,7 +56,7 @@ def drawtext_available() -> bool:
     if not ffmpeg_available():
         return False
     try:
-        return 'drawtext' in media_bin.ffmpeg_filters()
+        return render.TEXT_FILTER in media_bin.ffmpeg_filters()
     except media_bin.FFmpegFailed:
         return False
 

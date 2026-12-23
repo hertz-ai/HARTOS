@@ -24,7 +24,7 @@ import collections
 import os
 import unittest
 
-from core.venv_paths import _is_distribution_dir
+from core.venv_paths import _is_distribution_dir, is_virtualenv_dir
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SKIP = {'.git', '__pycache__', 'venv', '.venv', 'node_modules', 'claw_native',
@@ -133,21 +133,17 @@ PIPELINE_DUP_BUDGET = {
 
 
 def _is_foreign_tree(path):
-    """A virtualenv under any name (it carries pyvenv.cfg) or an installed-package
-    tree (site-packages / dist-packages, core.venv_paths' one rule for those):
-    not this repo's source, whatever it is called.  An untracked venv-hart/ in a
-    dev checkout (24,166 .py files) made this walk run past 15 minutes and count
-    that tree's swallows (measured 2026-11-20).
+    """A virtualenv under any name or an installed-package tree (site-packages /
+    dist-packages): not this repo's source, whatever it is called.
+    core.venv_paths answers both.  An untracked venv-hart/ in a dev checkout
+    (24,166 .py files) made this walk run past 15 minutes and count that tree's
+    swallows (measured 2026-11-20).
 
-    TODO(when HARTOS #142 merges): replace the pyvenv.cfg line below with
-    core.venv_paths.is_virtualenv_dir, the public predicate #142 adds beside
-    _is_distribution_dir.  Do NOT import security.node_integrity._is_foreign_tree
-    instead: it also skips named dirs (tests/, lib/, python-embed/, ...), and
-    tests/ alone holds ~260 of the swallows this ratchet counts.
+    Not security.node_integrity._is_foreign_tree: it also skips named dirs
+    (tests/, lib/, python-embed/, ...), and tests/ alone holds ~260 of the
+    swallows this ratchet counts.
     """
-    if _is_distribution_dir(path):
-        return True
-    return os.path.isfile(os.path.join(path, 'pyvenv.cfg'))
+    return _is_distribution_dir(path) or is_virtualenv_dir(path)
 
 
 def _walk(repo=REPO):
