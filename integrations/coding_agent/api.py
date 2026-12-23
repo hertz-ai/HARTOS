@@ -20,7 +20,7 @@ from functools import wraps
 from typing import Optional
 from flask import Blueprint, request, jsonify, g
 
-from integrations.social.auth import require_auth, require_admin
+from integrations.social.auth import require_auth, require_admin, holds_admin
 
 logger = logging.getLogger('hevolve_social')
 
@@ -141,7 +141,7 @@ def opt_in():
     if not user_id:
         return jsonify({'success': False, 'error': 'user_id required'}), 400
 
-    if not g.user.is_admin and str(g.user.id) != str(user_id):
+    if not holds_admin(g.user) and str(g.user.id) != str(user_id):
         return jsonify({'success': False, 'error': 'Can only opt in yourself'}), 403
 
     result = IdleDetectionService.opt_in(g.db, user_id)
@@ -158,7 +158,7 @@ def opt_out():
     if not user_id:
         return jsonify({'success': False, 'error': 'user_id required'}), 400
 
-    if not g.user.is_admin and str(g.user.id) != str(user_id):
+    if not holds_admin(g.user) and str(g.user.id) != str(user_id):
         return jsonify({'success': False, 'error': 'Can only opt out yourself'}), 403
 
     result = IdleDetectionService.opt_out(g.db, user_id)

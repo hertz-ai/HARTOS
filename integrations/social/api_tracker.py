@@ -15,7 +15,7 @@ from datetime import datetime
 from flask import Blueprint, request, jsonify, g
 from sqlalchemy import func as sa_func
 
-from .auth import require_auth, require_central
+from .auth import require_auth, require_central, holds_admin, platform_role
 from .models import get_db, Post, User, ComputeEscrow, MeteredAPIUsage, NodeComputeConfig
 from .services import NotificationService, PostService
 
@@ -374,9 +374,8 @@ def _is_contributor(db, user_id, post_id):
 
 
 def _is_central(user):
-    """Check if user has central (admin) role."""
-    role = getattr(user, 'role', None) or 'flat'
-    return role == 'central' or getattr(user, 'is_admin', False)
+    """Check if user has central (admin) role; never from a phone."""
+    return holds_admin(user)
 
 
 @tracker_bp.route('/experiments/<post_id>/pledges', methods=['GET'])
@@ -819,8 +818,7 @@ def verify_pledge(escrow_id):
         return _err('Pledge not found', 404)
 
     user_id = str(g.user.id)
-    user_role = getattr(g.user, 'role', None) or 'flat'
-    is_admin = user_role in ('central', 'regional') or getattr(g.user, 'is_admin', False)
+    is_admin = platform_role(g.user) in ('central', 'regional') or holds_admin(g.user)
     if escrow.creditor_node_id != user_id and not is_admin:
         return _err('Access denied', 403)
 
