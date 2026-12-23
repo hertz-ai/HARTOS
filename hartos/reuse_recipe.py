@@ -9230,7 +9230,7 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                     _reuse_advanced_actions.add(_reuse_current_action)
                     current_app.logger.warning(
                         f"[UNDER-REPORTED] action {_reuse_current_action} still reports "
-                        f"{_pend_st!r} after {_REUSE_PENDING_STEER_MAX} steers while its tools "
+                        f"{_pend_st!r} after {_pn} steers while its tools "
                         f"are evidenced as executed — advancing on the tool evidence")
                     if not _advance_or_steer(
                             user_prompt, _reuse_current_action,

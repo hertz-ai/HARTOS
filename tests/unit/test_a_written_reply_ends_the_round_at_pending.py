@@ -70,6 +70,13 @@ def _step_calls(r):
                        for m in x.body.get('messages') or [])]
 
 
+@pytest.fixture(autouse=True)
+def _no_steers_spent(chat):
+    """The steer count is the process's own, by session and step, and every
+    test here is the same session: spent steers would hide a missing check."""
+    chat.rr._reuse_pending_counts.clear()
+
+
 def test_a_written_question_is_two_calls_and_the_step_waits(chat):
     s = chat.build(TALK_STEP)
     _writes(chat, QUESTION)
@@ -140,3 +147,24 @@ def test_the_step_waits_on_its_question_and_moves_on_the_answer(chat):
     assert not person_waits_on(s.up, 1, chat.flow(s))
     assert any(ANSWER in str(m.get('content') or '') for m in r.messages
                if isinstance(m, dict))
+
+
+def test_a_progress_line_ends_the_turn_when_no_tool_is_named(chat):
+    """Accepted in review: a step that names no tool, in its words or its
+    saved calls, has nothing for the Helper to run, so whatever the Assistant
+    wrote is the reply, a line that promises a lookup included."""
+    s = chat.build(TALK_STEP)
+    _writes(chat, PROGRESS)
+    r = chat.say(s, 'amma')
+    assert _step_calls(r) == ['Assistant', VERIFIER], r.seats
+    assert PROGRESS in str(r.reply), repr(r.reply)
+
+
+def test_the_warning_counts_the_steers_that_were_sent(chat, caplog):
+    import logging
+    s = chat.build(TALK_STEP)
+    _writes(chat, ANSWER)
+    with caplog.at_level(logging.WARNING):
+        chat.say(s, 'amma')
+    said = [m.getMessage() for m in caplog.records if '[UNDER-REPORTED]' in m.getMessage()]
+    assert said and all('after 0 steers' in x for x in said), said
