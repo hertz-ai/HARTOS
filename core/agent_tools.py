@@ -4168,14 +4168,20 @@ def build_core_tool_closures(ctx):
     @log_tool_execution
     def get_chat_history(
         text: Annotated[str, "Text related to which you want history"],
-        start: Annotated[Optional[str], "start date in format %Y-%m-%dT%H:%M:%S.%fZ"] = None,
-        end: Annotated[Optional[str], "end date in format %Y-%m-%dT%H:%M:%S.%fZ"] = None,
+        start: Annotated[Optional[str], "start date in format %Y-%m-%dT%H:%M:%S.%fZ; "
+                                        "leave out both dates for the last 24 hours"] = None,
+        end: Annotated[Optional[str], "end date in format %Y-%m-%dT%H:%M:%S.%fZ; "
+                                      "leave out both dates for the last 24 hours"] = None,
     ) -> str:
         tool_logger.info('INSIDE get_chat_history')
         if not recall_runs_on_a_background_turn():
-            # A person's turn, and a run with no id: the answer as before.
+            # A person's turn, and a run with no id: this agent's own
+            # conversation only, never the vision service's captions or
+            # another agent's turns (#342 step 3).  A goal or peer turn
+            # below still reads every agent: its steps look for replies that
+            # came in on any of the person's channels.
             return helper_fun.get_time_based_history(
-                text, f'user_{user_id}', start, end)
+                text, f'user_{user_id}', start, end, agent=prompt_id)
         # On a goal or peer turn "read, nothing matched" is the step's
         # finding, and "not read" is said as that, as search_long_term_memory
         # says them (nothing_recalled / recall_failed).  Live on central

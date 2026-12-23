@@ -13,6 +13,7 @@ import base64
 import io
 import logging
 import re
+import threading
 from datetime import datetime
 
 from flask import Blueprint, request, jsonify, g
@@ -413,6 +414,8 @@ def verify_pair_code():
 
     if not code:
         return jsonify({'success': False, 'error': 'code is required'}), 400
+    if data.get('device') is True:
+        return _pair_phone(code)
 
     try:
         from integrations.channels.security import PairingManager
@@ -452,6 +455,79 @@ def verify_pair_code():
     except Exception as e:
         logger.error("Pairing verification failed: %s", e)
         return jsonify({'success': False, 'error': 'Verification failed'}), 500
+
+
+# How long, and how often, this desktop offers itself to the phone whose
+# code was typed: the relay keeps no message for a phone not listening yet.
+_OFFER_EVERY_SECONDS = 3
+_OFFER_TIMES = 20
+
+
+def _pair_phone(code):
+    """The code a phone shows, typed on this desktop by its owner: their yes
+    to that phone (docs/features/device-pairing.md).  Only at this computer
+    and only its owner, so no phone and no other machine admits a phone."""
+    from core.auth_local import _is_local_request
+    from core.peer_link.relay import get_relay_hub
+    from integrations.agent_engine.capability_setup import setup_owner
+    from integrations.channels.security import phone_code, phone_code_keys
+
+    owner = setup_owner()
+    if (not owner or str(g.user_id) != owner or not _is_local_request()
+            or getattr(g, 'token_scope', None) == 'device'):
+        return jsonify({'success': False, 'error':
+                        "Only this computer's owner can add a phone, at this computer."}), 403
+    # A phone is signed in to an account central numbers (central_login_for's
+    # rule); a guest's id is this computer's own, so no phone can match it.
+    if not (owner.isascii() and owner.isdigit()):
+        return jsonify({'success': False, 'error':
+                        'Sign in on this computer with the same account as your phone.'}), 409
+    try:
+        inbox, key = phone_code_keys(code, owner)
+    except ValueError:
+        return jsonify({'success': False, 'error':
+                        'Type the 8 letters and digits your phone shows.'}), 400
+    try:
+        hub = get_relay_hub()
+        if hub is None or not hub.joined:
+            raise ConnectionError('this desktop is not on the relay')
+        _offer_this_desktop(hub, inbox, key, phone_code.take(key, owner))
+    except ConnectionError as e:
+        phone_code.forget()
+        logger.warning("phone pairing: %s", e)
+        return jsonify({'success': False, 'error':
+                        'This computer is not connected to the internet, '
+                        'so it cannot reach your phone.'}), 503
+    return jsonify({'success': True, 'data': {
+        'expires_in': phone_code.TTL_SECONDS}})
+
+
+def _offer_this_desktop(hub, inbox: str, key: bytes, closed: threading.Event) -> None:
+    """Send this desktop's relay inbox and keys to the phone reading
+    ``inbox``, proven with the code, until the code is used up or the phone
+    has had a minute to answer.  ConnectionError when the first cannot go."""
+    from core.peer_link.relay import relay_topic
+    from integrations.channels.security import phone_code_proof
+    from security.channel_encryption import get_x25519_public_hex
+    from security.node_integrity import get_public_key_hex
+
+    this = (hub.endpoint_id, get_public_key_hex(), get_x25519_public_hex())
+    offer = {'pair': {'inbox': this[0], 'ed25519': this[1], 'x25519': this[2],
+                      'mac': phone_code_proof(key, 'desktop', *this)}}
+
+    topic = relay_topic(inbox)
+    hub.publish(topic, offer)
+
+    def repeat():
+        for _ in range(_OFFER_TIMES - 1):
+            if closed.wait(_OFFER_EVERY_SECONDS):
+                return
+            try:
+                hub.publish(topic, offer)
+            except ConnectionError as e:   # off the relay for a moment
+                logger.warning("phone pairing offer not sent: %s", e)
+
+    threading.Thread(target=repeat, name='phone-pair-offer', daemon=True).start()
 
 
 # ── Gateway-backed channel pairing (Baileys-style) ─────────────

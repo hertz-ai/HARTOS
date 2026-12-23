@@ -822,7 +822,14 @@ def settle_tool_jobs() -> int:
                     if ledger.complete_delegation(
                             task.task_id, answer, reason='its tool finished it'):
                         settled += 1
-                        _tell_the_person_a_tool_job_is_ready(task.task_id, job)
+                        try:
+                            _tell_the_person_a_tool_job_is_ready(task.task_id, job)
+                        except Exception:
+                            # The job is done and is not asked again; their next
+                            # turn still carries it (ready_tool_jobs).
+                            logger.warning(
+                                f"[TOOL-JOB] {user_prompt}: {task.task_id} is done, "
+                                f"but its person was not told", exc_info=True)
                 elif (answer.get('status') in MEDIA_FAILED_STATUSES
                       and not answer.get('unreachable')):
                     if ledger.fail_task(task.task_id,
@@ -842,10 +849,12 @@ def _tell_the_person_a_tool_job_is_ready(task_id: str, job: dict) -> None:
     contract) and its Firebase push with the phone contract's prompt_id and
     node keys (as person_ask.ask_push)."""
     from integrations.social.fleet_command import self_node_keys
-    from integrations.social.models import Notification, db_session
+    from integrations.social.models import db_session
     from integrations.social.services import NotificationService, UserService
     prompt_id = job['prompt_id']
-    title = Notification.TITLES['agent_task_ready']
+    # Its own words, as every push gives them (person_ask.ask_push, consent_service):
+    # the installed Notification (hevolve-database sql.models) holds no titles.
+    title = 'Ready for you'
     body = 'I have this ready for you.'
     with db_session() as db:
         # A goal or daemon turn runs as an agent account: tell the person

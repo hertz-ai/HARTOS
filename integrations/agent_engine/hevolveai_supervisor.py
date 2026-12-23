@@ -591,8 +591,8 @@ class JobHandle:
     binding; do NOT call ``.close()`` from supervisor restart code.
 
     ``memory_ceiling`` (on for hevolveai) also holds the child to
-    hevolveai's RAM share; another child tied to its parent's life (the
-    kokoro worker's audio.cpp server, kokoro_tool) takes the job without it.
+    hevolveai's RAM share; every other child tied to its parent's life
+    takes the job without it, through bind_to_parent_life.
     """
 
     def __init__(self, memory_ceiling: bool = True) -> None:
@@ -764,6 +764,28 @@ class JobHandle:
 
 
 _JOB = JobHandle()
+
+# One job for every other child this process starts (livekit, the WhatsApp
+# gateway, the kokoro worker's audio.cpp server), made at the first of them.
+_PARENT_LIFE_JOB: Optional[JobHandle] = None
+_PARENT_LIFE_JOB_LOCK = threading.Lock()
+
+
+def bind_to_parent_life(proc) -> bool:
+    """End ``proc`` (a Popen) when this process ends, however it ends: on
+    Windows it joins one kill-on-close job, without hevolveai's memory
+    ceiling.  False off Windows, or when the job could not be made or joined
+    (JobHandle has logged why); the child then runs unbound."""
+    global _PARENT_LIFE_JOB
+    if sys.platform != 'win32':
+        return False
+    with _PARENT_LIFE_JOB_LOCK:
+        if _PARENT_LIFE_JOB is None:
+            job = JobHandle(memory_ceiling=False)
+            if job.create() is None:
+                return False
+            _PARENT_LIFE_JOB = job
+    return _PARENT_LIFE_JOB.assign(getattr(proc, '_handle', 0))
 
 
 # -- Supervisor lifecycle ---------------------------------------------

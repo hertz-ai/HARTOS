@@ -115,11 +115,13 @@ def verify_llm(
     - reason (str): human-readable failure class
     - http_status (int | None): HTTP status code if reachable
     - content_snippet (str): first 64 chars of the reply (on ok=True)
-    - elapsed_ms (int): end-to-end time
+    - elapsed_ms (float): end-to-end time, from time.perf_counter, to the
+      microsecond.  Windows' time.monotonic ticks every 15.6 ms and an int
+      dropped anything under 1 ms, so a fast local round trip read 0.
     """
     endpoint = url.rstrip("/") + "/v1/chat/completions"
     payload = _probe_payload(prompt, max_tokens)
-    started = time.monotonic()
+    started = time.perf_counter()
 
     result: Dict[str, Any] = {
         "ok": False,
@@ -153,7 +155,7 @@ def verify_llm(
         result["reason"] = f"exception:{type(e).__name__}"
         return result
     finally:
-        result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
 
     # Parse body
     try:

@@ -1356,6 +1356,14 @@ def run_worker(
             except (TypeError, ValueError) as e:
                 _emit({'error': f'response serialization failed: {e}'})
 
+            # The answer is out: hand torch's spare blocks back to the card,
+            # where the other models look for room.  Torch keeps them for
+            # good otherwise (#414, measured 2026-12-22: the Tamil voice held
+            # 1,442 MB for a 147 MB model after one long line; 0 to 10 ms).
+            # Does nothing where this worker's model loaded no torch.
+            from integrations.service_tools.vram_manager import clear_cuda_cache
+            clear_cuda_cache()
+
     except KeyboardInterrupt:
         logger.warning("run_worker: swallowed KeyboardInterrupt", exc_info=True)
     except Exception as e:

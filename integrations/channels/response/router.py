@@ -175,9 +175,13 @@ class ChannelResponseRouter:
         channel_type: str,
         content: str,
         agent_id: Optional[str] = None,
+        prompt_id=None,
     ):
-        """Log an incoming user message to ConversationEntry."""
-        self._log_conversation(user_id, channel_type, 'user', content, agent_id)
+        """Log an incoming user message to ConversationEntry.  ``prompt_id``:
+        the agent it was for, whose history read holds only its own
+        conversation (#342); none is the default assistant."""
+        self._log_conversation(user_id, channel_type, 'user', content, agent_id,
+                               prompt_id=prompt_id)
 
     def upsert_binding(
         self,
@@ -219,7 +223,8 @@ class ChannelResponseRouter:
         except Exception as e:
             logger.warning("Failed to upsert channel binding: %s", e)
 
-    def _log_conversation(self, user_id, channel_type, role, content, agent_id=None):
+    def _log_conversation(self, user_id, channel_type, role, content, agent_id=None,
+                          prompt_id=None):
         """Write a ConversationEntry row."""
         try:
             db = self._get_db()
@@ -231,6 +236,7 @@ class ChannelResponseRouter:
                     role=role,
                     content=content[:10000],  # cap at 10k chars
                     agent_id=agent_id,
+                    prompt_id=str(prompt_id) if prompt_id else None,
                 )
                 db.add(entry)
                 db.commit()

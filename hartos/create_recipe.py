@@ -5711,6 +5711,7 @@ def get_response_group(user_id,text,prompt_id,Failure=False,error=None,autonomou
                 user_agents[user_prompt], config_list, user_prompt, _CREATE_GROUP):
             from core.agent_tools import held_for_another_turn_reply
             return held_for_another_turn_reply()
+    helper_fun.tell_agents_todays_date(user_agents[user_prompt])
     clear_history = False
 
     # TOOL CALL AND RESPONSE CHECK.  A turn that ends while a tool call is the

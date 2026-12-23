@@ -2069,7 +2069,7 @@ def _ask_owner_for_cashfree(missing: List[str]) -> None:
                 'label': labels.get(name, name),
                 'service': 'Cashfree Payments (merchant.cashfree.com)',
                 'used_by': 'payment links that sales and customer-care agents send',
-                'description': 'so payers can pay through a Cashfree payment link',
+                'description': 'With it, payers can pay through a Cashfree payment link',
                 'where_to_get': 'Cashfree Merchant Dashboard, Payment Gateway, '
                                 'Developers, API Keys'}), tell_alias=False)
         except Exception:

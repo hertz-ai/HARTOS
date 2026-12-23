@@ -155,9 +155,13 @@ class VisionService:
 
     # The port the frame socket listens on now; None before the bind, after
     # it closes, after a failed bind, and for a start that binds no socket.
-    # _ws_port keeps the configured (then last bound) port; read this one
-    # through bound_ws_port().
+    # _ws_port is the port each start asks for, not always the one it got;
+    # read this one through bound_ws_port().
     _bound_ws_port: Optional[int] = None
+
+    # Counts the starts.  A loop belongs to one start and ends when a newer
+    # one exists: _running alone reads True again after a quick off and on.
+    _start_no = 0
 
     def __init__(
         self,
@@ -228,11 +232,13 @@ class VisionService:
             mode: 'full' (MiniCPM+WS+desc), 'lite' (lightweight backend+WS+desc),
                   'headless' (FrameStore only), 'auto' (detect from hardware tier).
         """
-        if self._running:
-            logger.warning("VisionService already running")
-            return
-
-        self._running = True
+        with _LIVE_LOCK:
+            if self._running:
+                logger.warning("VisionService already running")
+                return
+            self._running = True
+            self._start_no += 1
+            start_no = self._start_no
 
         # Auto-detect mode from hardware tier
         if mode == 'auto':
@@ -291,12 +297,14 @@ class VisionService:
                 return
 
         self._ws_thread = threading.Thread(
-            target=self._run_ws_server, daemon=True, name='vision-ws',
+            target=self._run_ws_server, args=(start_no, self._ws_thread),
+            daemon=True, name='vision-ws',
         )
         self._ws_thread.start()
 
         self._desc_thread = threading.Thread(
-            target=self._description_loop, daemon=True, name='vision-desc',
+            target=self._description_loop, args=(start_no,),
+            daemon=True, name='vision-desc',
         )
         self._desc_thread.start()
 
@@ -609,12 +617,16 @@ class VisionService:
         """
         return bool(self._running)
 
+    def _serves(self, start_no: int) -> bool:
+        """True while the start this loop belongs to is the one running."""
+        return self._running and start_no == self._start_no
+
     def bound_ws_port(self) -> Optional[int]:
         """The port the frame socket listens on now, or None while it does
         not listen (before the bind, after close, a failed bind, a start
-        that binds no socket).  get_status()['ws_port'] is _ws_port, which
-        is never None (the configured port before the bind, the last bound
-        port after close), and get_status() also probes the MiniCPM sidecar
+        that binds no socket).  get_status()['ws_port'] is never None (the
+        port the next start asks for while no socket listens), and
+        get_status() also probes the MiniCPM sidecar
         when no vision backend is set.  This reads a field and asks nothing.
         For a page that must dial the socket this service actually opened
         (F-D6-8), the shape of whisper_tool's get_stt_stream_port."""
@@ -630,7 +642,7 @@ class VisionService:
             'backend': backend_name,
             'minicpm_alive': minicpm_alive,
             'minicpm_port': self._minicpm_port,
-            'ws_port': self._ws_port,
+            'ws_port': self._bound_ws_port or self._ws_port,
             'circuit_open': self._circuit_open,
             'consecutive_failures': self._consecutive_failures,
             'frames_described': self._frames_described,
@@ -812,18 +824,24 @@ class VisionService:
 
     # ─── WebSocket Frame Receiver ───
 
-    def _run_ws_server(self):
-        """Run async WebSocket server in a new event loop."""
+    def _run_ws_server(self, start_no: Optional[int] = None,
+                       before: Optional[threading.Thread] = None):
+        """Run async WebSocket server in a new event loop.  ``before`` is the
+        socket thread of the start before this one: it lets go of the port
+        first, or this socket would move to another port for no reason.  One
+        that does not end in time is left, and a free port is taken."""
+        if before is not None:
+            before.join(10)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(self._ws_serve())
+            loop.run_until_complete(self._ws_serve(start_no))
         except Exception as e:
             logger.error(f"WebSocket server error: {e}")
         finally:
             loop.close()
 
-    async def _ws_serve(self):
+    async def _ws_serve(self, start_no: Optional[int] = None):
         """Start WebSocket server and handle connections.
 
         Stage-C (Symptom #6, 2026-04-16) note on the WAMP rule:
@@ -852,21 +870,40 @@ class VisionService:
             logger.error("websockets not installed — frame receiver disabled")
             return
 
+        if start_no is None:
+            start_no = self._start_no
+        if not self._serves(start_no):
+            return
         # Loopback on a desktop, whose SPA is the only frame source; see
         # core.port_registry.bind_host for the rule and its overrides.
         from core.port_registry import bind_host
-        server = await websockets.serve(self._ws_handler, bind_host(), self._ws_port)
+        try:
+            server = await websockets.serve(self._ws_handler, bind_host(), self._ws_port)
+        except OSError as e:
+            if not self._ws_port:
+                raise
+            # A taken port is not the end of the camera (owner 2026-12-23:
+            # "the main way shd ideally not fail ever"): any free port
+            # serves the page, which dials the one bound_ws_port() names.
+            logger.warning(f"Frame socket port {self._ws_port} would not bind "
+                           f"({e}); taking a free one")
+            server = await websockets.serve(self._ws_handler, bind_host(), 0)
         # Read actual bound port (important when ws_port=0 for dynamic allocation)
+        actual_port = None
         if server.sockets:
             actual_port = server.sockets[0].getsockname()[1]
-            self._ws_port = actual_port
+            # A configured port stays: the next start asks for it again.
+            if not self._ws_port:
+                self._ws_port = actual_port
             self._bound_ws_port = actual_port
-        logger.info(f"WebSocket frame receiver on port {self._ws_port}")
+        logger.info("WebSocket frame receiver on port "
+                    f"{self._bound_ws_port or self._ws_port}")
         try:
-            while self._running:
+            while self._serves(start_no):
                 await asyncio.sleep(1)
         finally:
-            self._bound_ws_port = None
+            if self._bound_ws_port == actual_port:  # not a newer socket's
+                self._bound_ws_port = None
             server.close()
             await server.wait_closed()
 
@@ -879,35 +916,42 @@ class VisionService:
             2. Client sends "video_start" (camera, default) or "screen_start"
             3. Client sends binary JPEG frames
             4. Client sends "video_stop" to end
+            A page whose camera the person holds open (Video Mode) sends
+            "video_hold", before its user_id so it is never paused first.
 
         The camera is used only while it is needed.  The client is told
-        "video_pause" once, its camera frames are dropped, and the page frees
-        this desktop's camera for other apps (a Zoom call), while:
+        "video_pause" once and the page frees this desktop's camera for
+        other apps (a Zoom call), while:
           - the person's phone streams its camera here
             (FrameStore.phone_camera_live): one camera per person, so the
             frames do not take turns in the captions (owner 2026-11-13);
-          - no agent needs the person's camera (core.agent_tools
+          - the person does not hold it open and no agent needs it
+            (core.agent_tools
             .camera_wanted: a visual task due or running, a visual turn or a
             camera-tool call, a live visual watcher).  Owner 2026-11-21: "if
             none of the agents background or foreground agent needs it then
             it can be stopped and started by the agent which needs captions
             or vision or always on".
         It is decided at the session start (the user id), before the first
-        frame, and again on frames.  A paused client sends "video_paused"
+        frame, and again on frames.  A frame that arrives means the camera is
+        on, so it is kept for the captions (owner 2026-12-22: "as long as the
+        light blinks it shd caption"); only the phone's own frames displace
+        it.  A paused client sends "video_paused"
         every few seconds and is told "video_resume" once neither holds.
         While paused it is noted in the store (FrameStore.note_paused_page)
-        at the pause, on each dropped frame and on each "video_paused": with
-        no frames stored, that note is how a step's camera tool still finds
+        at the pause, on each frame sent while paused and on each
+        "video_paused": with no frames stored, that note is how a step's camera tool still finds
         the person's camera (FrameStore.camera_feed_live, #402).
         """
         import cv2
 
         _CONTROL_MESSAGES = {'screen_start', 'video_start', 'video_stop',
-                             'video_paused'}
+                             'video_paused', 'video_hold'}
 
         user_id = None
         channel = 'camera'  # default channel
         paused = False      # this client was told to free its camera
+        held = False        # the person holds this camera open (Video Mode)
         wanted = False      # camera_wanted's last answer for user_id
         asked_at = None     # monotonic time it was asked
 
@@ -915,6 +959,8 @@ class VisionService:
             nonlocal wanted, asked_at
             if self.store.phone_camera_live(user_id):
                 return True
+            if held:
+                return False
             now = time.monotonic()
             if asked_at is None or now - asked_at >= CAMERA_WANTED_RECHECK_S:
                 from core.agent_tools import camera_wanted
@@ -943,9 +989,9 @@ class VisionService:
                 if isinstance(message, bytes):
                     if user_id and channel == 'camera':
                         if camera_not_used():
-                            # Its frames stop here, so the store is told the
-                            # page is there: the camera tool is how an agent
-                            # wakes it (FrameStore.camera_feed_live).
+                            # The page is about to send no more, so the store
+                            # is told it is there: the camera tool is how an
+                            # agent wakes it (FrameStore.camera_feed_live).
                             self.store.note_paused_page(user_id)
                             if not paused:
                                 paused = True
@@ -953,19 +999,20 @@ class VisionService:
                                     f"Camera of user {user_id} not used (phone "
                                     f"or no agent): this client frees it")
                                 await websocket.send('video_pause')
-                            continue
-                        if paused:
+                            if self.store.phone_camera_live(user_id):
+                                continue
+                        elif paused:
                             paused = False
                             await websocket.send('video_resume')
                     frame = cv2.imdecode(
                         np.frombuffer(message, np.uint8), cv2.IMREAD_COLOR,
                     )
                     if frame is not None and user_id:
-                        frame = cv2.fastNlMeansDenoisingColored(
-                            frame, None, 10, 10, 7, 21
-                        )
-                        _, encoded = cv2.imencode('.jpg', frame)
-                        jpeg_bytes = encoded.tobytes()
+                        # Kept as sent, as POST /api/vision/frame keeps it.
+                        # Denoising here took about a second a frame on the
+                        # socket's event loop, so frames queued up and the
+                        # captions fell behind the camera.
+                        jpeg_bytes = bytes(message)
                         # Who sent it: this socket, by the peer's address.
                         sender = 'ws:%s' % (
                             ':'.join(str(p) for p in (
@@ -1003,6 +1050,11 @@ class VisionService:
                             await websocket.send('video_resume')
                     elif message == 'video_start':
                         channel = 'camera'
+                    elif message == 'video_hold':
+                        held = True
+                        if paused and not camera_not_used():
+                            paused = False
+                            await websocket.send('video_resume')
                     elif message == 'video_paused':
                         if user_id:
                             self.store.note_paused_page(user_id)
@@ -1022,7 +1074,7 @@ class VisionService:
 
     # ─── Description Loop ───
 
-    def _description_loop(self):
+    def _description_loop(self, start_no: Optional[int] = None):
         """Periodically describe frames via MiniCPM with intelligent sampling.
 
         Only calls MiniCPM when frame difference exceeds threshold.
@@ -1030,7 +1082,9 @@ class VisionService:
         Evaluates visual triggers after each new description.
         Processes both camera and screen channels.
         """
-        while self._running:
+        if start_no is None:
+            start_no = self._start_no
+        while self._serves(start_no):
             if self._circuit_open:
                 time.sleep(self._description_interval * 2)
                 self._check_minicpm_health()
@@ -1041,7 +1095,7 @@ class VisionService:
                 if not users:
                     logger.debug("Description loop: no active users")
                 for user_id in users:
-                    if not self._running:
+                    if not self._serves(start_no):
                         return
 
                     # Camera channel.  The frame and who sent it are read
