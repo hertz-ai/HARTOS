@@ -4436,6 +4436,15 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
                             f'-> routing to helper (subtasks persisted by the '
                             f'breakdown executor) for session: {user_prompt}')
                         return helper
+                    # The person's reply is already written and the step has
+                    # no tool to run: the round ends, and the loop decides
+                    # hold or finish (_reuse_written_reply_stands).
+                    if _reuse_written_reply_stands(
+                            user_prompt, _known_aid, groupchat, last_json):
+                        current_app.logger.info(
+                            f'reuse: {_st!r} verdict for action {_known_aid} with its '
+                            f'reply written -> ending the round')
+                        return None
                     if _cp_yes and _st in ('error', 'pending'):
                         current_app.logger.info(
                             f'reuse: non-terminal status {_st!r} for action {_known_aid} '
@@ -9202,7 +9211,12 @@ def get_agent_response(assistant: "autogen.AssistantAgent", chat_instructor: "au
                                                            group_chat)):
                     _pk = (user_prompt, _reuse_current_action)
                     _pn = _reuse_pending_counts.get(_pk, 0)
-                    if _pn < _REUSE_PENDING_STEER_MAX:
+                    # A written reply is the step's evidence already, so no
+                    # steer asks for it again; the door below holds or
+                    # finishes the step.
+                    if (_pn < _REUSE_PENDING_STEER_MAX
+                            and not _reuse_written_reply_stands(
+                                user_prompt, _reuse_current_action, group_chat, _pend_vj)):
                         _reuse_pending_counts[_pk] = _pn + 1
                         current_app.logger.info(
                             f"[UNDER-REPORTED] action {_reuse_current_action} says "
@@ -10139,6 +10153,37 @@ def _reuse_written_answer_stands(user_prompt, action_id, group_chat, owed,
     if isinstance(_written, dict) and is_written_answer(_written):
         return _written
     return None
+
+
+def _reuse_written_reply_stands(user_prompt, action_id, group_chat, verdict):
+    """Whether the Assistant's written reply ends this person's turn on the
+    verifier's 'pending' ``verdict``.  All of: a person's own turn, by the
+    turn's own id; the step runs with no question sent this run; its words
+    name no tool but the send (_reuse_ask_only_step) and its saved calls hold
+    none but the send and the question card; no named tool is unrun and no
+    sub-step is left; and the reply is the Assistant's own line written since
+    this step's dispatch.
+
+    One rule for the two places that drove the model again for a reply it
+    had already written: the speaker selection, which gave 'pending' to the
+    Helper, and the [UNDER-REPORTED] steers.  Live 23 Dec 2026: 9 calls for a
+    plain reply that was there after 2.  Not the send-step rule
+    (_reuse_written_answer_stands): that one needs a send owed and the last
+    step of the flow."""
+    from core.agent_tool_menu import ASK_PERSON_TOOL
+    if not (isinstance(verdict, dict)
+            and str(verdict.get('status', '')).lower() == 'pending'
+            and _reuse_request_is_a_person(_reuse_turn_request_id(user_prompt))
+            and _reuse_runs_alone(user_prompt, action_id, group_chat)):
+        return False
+    saved = set(_reuse_action_tool_names(user_prompt, action_id)) - {ASK_PERSON_TOOL}
+    if not (_reuse_names_only_the_ask_tool(saved)
+            and _reuse_ask_only_step(user_prompt, action_id, group_chat)
+            and not _reuse_outstanding_tools(user_prompt, action_id, group_chat)
+            and not _reuse_has_substeps_to_run(user_prompt, action_id)):
+        return False
+    written = _reuse_written_answer(group_chat)
+    return isinstance(written, dict) and is_written_answer(written)
 
 
 def _advance_reuse_action(user_prompt, current_action_id, reason="reuse", prompt_id=None,
