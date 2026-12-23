@@ -940,7 +940,8 @@ def get_ai_key_vault() -> AIKeyVault:
 
 def _parse_resource_request(text) -> dict:
     """The tool's input: JSON {key_name, label, used_by, description,
-    channel_type}, or plain text describing what is needed."""
+    service, where_to_get, channel_type}, or plain text describing what is
+    needed."""
     import json
     try:
         req = json.loads(text)
@@ -1050,6 +1051,25 @@ def take_owner_reply(name: str) -> str:
     return words
 
 
+#: A sentence already ended: . ! or ?, before any closing quote or bracket.
+_SENTENCE_END_RE = re.compile(r'[.!?]["\'\u201d\u2019)\]]*$')
+
+
+def _sentence(text) -> str:
+    """``text`` stripped and ended as a sentence, for a card that joins parts
+    the agent wrote: a full stop is added when it does not already end with
+    . ! or ?, so the next sentence does not run into it, and a part the agent
+    ended is not ended twice (review rv_3916 F3).  '' stays ''.
+
+    Not core.tool_refusal._clause: that ends a refusal's clauses and raises on
+    an empty one (a refusal must say what), and it does not look past a
+    closing quote or bracket; a card part may be empty (review rv_f6457 M1)."""
+    text = str(text or '').strip()
+    if text and not _SENTENCE_END_RE.search(text):
+        text += '.'
+    return text
+
+
 def request_credential(resource_description, agent_id=None, *,
                        tell_alias=True) -> str:
     """Get the agent a credential without the agent ever seeing it.  The
@@ -1073,6 +1093,17 @@ def request_credential(resource_description, agent_id=None, *,
     req = _parse_resource_request(resource_description)
     label = str(req.get('label') or req.get('key_name') or 'a credential')[:100]
     used_by = str(req.get('used_by') or 'a tool')
+    # What the ask is for, then the service and where the person gets the
+    # value when the ask names them, on the card and on the pending list.
+    # Here, so every caller's card carries them: only
+    # request_credential_for_agent added them, and the Cashfree keys ap2 asks
+    # for itself reached the owner without them (review rv_f6457 M2).
+    extra = [f"{title}: {_sentence(req[key])}"
+             for key, title in (('service', 'Service'),
+                                ('where_to_get', 'Where to get it'))
+             if str(req.get(key) or '').strip()]
+    description = (' '.join(filter(None, [_sentence(req.get('description'))] + extra))
+                   if extra else str(req.get('description') or ''))
     vault = get_ai_key_vault()
     name = vault.credential_name(req.get('key_name') or label,
                                  req.get('channel_type') or '')
@@ -1109,8 +1140,7 @@ def request_credential(resource_description, agent_id=None, *,
             return
         vault.add_pending_request(
             key_name=name, resource_type=req.get('resource_type') or 'api_key',
-            label=label, description=str(req.get('description') or ''),
-            used_by=used_by)
+            label=label, description=description, used_by=used_by)
 
     # Whose vault the value goes into: this computer's owner, as for every
     # other ask of this machine (vlm.safety, capability_setup).
@@ -1143,7 +1173,7 @@ def request_credential(resource_description, agent_id=None, *,
     reason = ' '.join(filter(None, [
         (f"{label} was rejected when {used_by} tried it; enter it again."
          if rejected else f"{label} is needed for {used_by}."),
-        str(req.get('description') or '').strip(),
+        _sentence(description),
         (f"It is kept encrypted on this computer; the agent only sees {alias}."
          if tell_alias else
          "It is kept encrypted on this computer; the agent never sees it."),
@@ -1295,33 +1325,6 @@ _ASK_CHECK_SCHEMA = {
     'properties': {'issued_by': {'type': 'string', 'maxLength': 80},
                    'answer': {'type': 'string', 'enum': ['YES', 'NO']}},
     'required': ['issued_by', 'answer'], 'additionalProperties': False}
-#: The second question, put only to an ask the first one lets through: is the
-#: stated use done on the person's account at the company it names?  It never
-#: refuses; a NO puts ASK_DOUBT_NOTE on the card right after the line naming
-#: the key, ahead of the agent's own words, so the person still decides.  The live case (2026-11-03 17:53:49 IST, desktop): an agent that
-#: had googled "Hivenet API" five times asked for HIVENET_API_KEY "to monitor
-#: idle nodes and onboard models via POST /api/models/onboard", this
-#: computer's own work, and the first question passed it (Hivenet is real).
-_ASK_USE_PROMPT = (
-    "A software agent on a person's computer wants the person to type in a secret "
-    "for an outside company, website or app.\n"
-    "their_account_used: read what the secret will be used for. YES if that use "
-    "is done at that company, on the person's account there (for example posting, "
-    "paying, sending, storing or backing up files there, downloading from it, "
-    "monitoring or alerting through it, or renting or using its service). NO if "
-    "the use is only this computer's own work, with no outside account in it: "
-    "monitoring, restarting, configuring or reading its own nodes, hive, peers, "
-    "models, memory, GPU, scheduler or settings, or calling its own addresses "
-    "such as /api/...\nThe request:\n{request}\n")
-_ASK_USE_SCHEMA = {
-    'type': 'object',
-    'properties': {'their_account_used': {'type': 'string', 'enum': ['YES', 'NO']}},
-    'required': ['their_account_used'], 'additionalProperties': False}
-#: What the card says first when the second question answers NO.
-ASK_DOUBT_NOTE = (
-    "Check before you enter anything: what this is for sounds like work this "
-    "computer does on its own, which needs no outside key. Enter it only if you "
-    "use this service for this.")
 _ASK_FIELDS = ('label', 'key_name', 'service', 'used_by', 'description',
                'where_to_get')
 
@@ -1360,15 +1363,6 @@ def _ask_verdict(req) -> Optional[str]:
     return None
 
 
-def _ask_doubted(req) -> bool:
-    """True when the node's own model says the stated use is NOT done on the
-    person's account at the company it names (this computer's own work).
-    False for YES, and for any failure or other reply: a doubt only adds
-    ASK_DOUBT_NOTE to a card, so not knowing adds nothing."""
-    reply = _ask_model(req, _ASK_USE_PROMPT, _ASK_USE_SCHEMA, 'credential_ask_use')
-    return bool(reply) and reply.get('their_account_used') == 'NO'
-
-
 def request_credential_for_agent(resource_description, agent_id=None) -> str:
     """What an agent's credential tool does (core.agent_tools request_resource
     and Request_Resource in hart_intelligence_entry): request_credential,
@@ -1386,13 +1380,14 @@ def request_credential_for_agent(resource_description, agent_id=None) -> str:
     is asked, with the service and where to get it put on the card; NO (no
     outside company gives it out) goes back to the agent with no card; no
     answer (model down, or not the asked-for reply) is asked as before and
-    logged.  An ask that goes to the person is put the second question
-    (_ask_doubted): when its stated use is this computer's own work, as the
-    17:53 IST HIVENET_API_KEY card of 2026-11-03 was, the card says so
-    (ASK_DOUBT_NOTE) right after the line naming the key, ahead of the
-    agent's own words, and the person decides; it is never refused on that
-    alone.  Code that asks for its own fixed credential (post_to_channel, the
-    trending-songs job) calls request_credential itself.
+    logged.  The card carries the agent's own words, the service and where to
+    get it, and nothing else.  (A second question, whether the stated use is
+    done on the person's account there, put a warning on the card from
+    025dd9800 until the owner removed it, 2026-12-21: on the desktop's
+    Qwen3.5-4B it warned on 5 of 34 real asks and on none of the 11
+    HIVENET_API_KEY asks it was written for.)  Code that asks for its own
+    fixed credential (post_to_channel, the trending-songs job) calls
+    request_credential itself.
     """
     req = _parse_resource_request(resource_description)
     vault = get_ai_key_vault()
@@ -1401,7 +1396,6 @@ def request_credential_for_agent(resource_description, agent_id=None) -> str:
     # declared credential is recognised as the same one.
     name = vault.credential_name(req.get('key_name') or label,
                                  req.get('channel_type') or '')
-    doubted = False
     if not (reads_from_env(name) or vault.owner_credential(name)):
         verdict = _ask_verdict(req)
         if verdict == 'no':
@@ -1417,20 +1411,8 @@ def request_credential_for_agent(resource_description, agent_id=None) -> str:
         if verdict is None:
             logger.warning("credential %s could not be checked (the model gave no "
                            "answer): asked as before", name)
-        doubted = _ask_doubted(req)
-        if doubted:
-            logger.info("credential %s asked with a doubt: its stated use sounds "
-                        "like this computer's own work", name)
-    # The card shows what the person needs to act on it (request_credential
-    # puts the description in the card's reason).
-    extra = [f"Service: {req['service']}." if str(req.get('service') or '').strip()
-             else '',
-             f"Where to get it: {req['where_to_get']}."
-             if str(req.get('where_to_get') or '').strip() else '']
-    if any(extra) or doubted:
-        req = dict(req, description=' '.join(filter(None, [
-            ASK_DOUBT_NOTE if doubted else '',
-            str(req.get('description') or '').strip()] + extra)))
+    # request_credential puts the description, the service and where to get
+    # it on the card.
     return request_credential(json.dumps(req), agent_id=agent_id)
 
 

@@ -149,6 +149,13 @@ NO_TOOL_STEP_RECORD: str = 'no-op: action completed without tool execution'
 # pins the two equal).  Read by the wire trim to find the NEWEST order in a
 # user turn the ROLE-ORDER-GUARD merged from several (ContextFit.keep_head_cut).
 ACTION_DISPATCH_PREFIX: str = 'Perform this action -> Action #'
+# How the app's line on an open-mic turn begins: the last paragraph of that
+# turn's seed, which says when stay_silent fits.  Written by reuse_recipe
+# (_REUSE_OPEN_MIC_LINE, a literal there for the same reason as above;
+# tests/unit/test_a_cut_keeps_the_open_mic_line.py pins the two equal).  Read
+# by ContextFit.must_keep_tail, so no cut takes the line (#407b).
+OPEN_MIC_LINE_LEAD: str = (
+    'About this turn (from the app, not their words): the always-on microphone ')
 # The seats a person's words arrive from in a group chat: CREATE's user proxy
 # (create_recipe.create_agents, 'UserProxy') and REUSE's ('User').  In a native
 # group log every seat's text is role 'user', so the role alone never says it

@@ -45,9 +45,15 @@ def _load_merge(cloud_items, status=200, raise_exc=None):
     # extract-and-exec: a namespace is a hand-maintained copy of the module's
     # imports, and it silently rots when production grows a new one (here, the
     # no-silent-exception-gulping fix).
+    # The block now also carries central's list reader and its memory (#343
+    # item 4, review rv_i4d F5): its own imports run with it, and the module's
+    # top-level call_bounded (its one bounded wait, review rv_i4c A) is given
+    # here.  Each load is a new memory, so no test sees another's central answer.
+    from core.subprocess_safe import call_bounded
     ns = {
         'pooled_get': pooled_get,
         'logging': logging,
+        'call_bounded': call_bounded,
         '__name__': 'hart_intelligence_entry',
     }
     exec(block, ns)

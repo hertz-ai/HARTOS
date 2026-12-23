@@ -546,7 +546,9 @@ class WindowsInstaller:
         python_cmd = 'py -3.10' if checks.get('py310') else 'python'
         venv_cmds = [
             f'{python_cmd} -m venv C:\\hart\\venv',
-            'C:\\hart\\venv\\Scripts\\pip install --upgrade pip -q',
+            # python -m pip: on Windows pip.exe refuses to replace itself
+            # ("To modify pip, please run ... python.exe -m pip ...").
+            'C:\\hart\\venv\\Scripts\\python -m pip install --upgrade pip -q',
             'C:\\hart\\venv\\Scripts\\pip install -r C:\\hart\\app\\requirements.txt -q',
         ]
         for cmd in venv_cmds:

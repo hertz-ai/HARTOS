@@ -85,6 +85,41 @@ def test_a_model_that_loaded_torch_still_reports_its_memory(tmp_path):
     assert vram == 2.0
 
 
+def test_a_worker_gives_back_torchs_spare_memory_after_each_answer(tmp_path):
+    """#414: the Tamil voice held 1,442 MB for its 147 MB model after one long
+    line, so Whisper and the face found no room.  Given back once per request,
+    after the answer, and after a request that failed too."""
+    fake = _fake_torch(tmp_path, """
+        class cuda:
+            given_back = 0
+
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def memory_allocated(device):
+                return 0
+
+            @classmethod
+            def empty_cache(cls):
+                cls.given_back += 1
+    """)
+    script = _WORKER.format(repo=_REPO, fake=fake, model_uses_torch=True).replace(
+        "    return {'before': _before",
+        "    if request.get('fail'):\n        raise RuntimeError('no')\n"
+        "    return {'given_back': sys.modules['torch'].cuda.given_back, 'before': _before")
+    done = subprocess.run(
+        [sys.executable, '-c', script],
+        input='{"op": "ask"}\n{"op": "ask", "fail": 1}\n{"op": "ask"}\n{"op": "shutdown"}\n',
+        capture_output=True, text=True, timeout=300, cwd=str(tmp_path))
+    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()][2:]
+    assert len(lines) == 3, (done.returncode, lines, done.stderr[-2000:])
+    first, failed, last = map(json.loads, lines)
+    assert 'error' in failed
+    assert (first['given_back'], last['given_back']) == (0, 2)
+
+
 def test_torch_without_a_gpu_reports_nothing(tmp_path):
     vram, _ = _run(tmp_path, """
         class cuda:

@@ -31,8 +31,11 @@ is retired: a segment with text is kept whatever its two scores, for a final
 and a caption alike, and reports its language; only a segment that looped
 (Whisper's repetition line) is dropped and logged.  Retired with it, by
 name: "room sound scored no speech is dropped" (12-04) and "language unknown"
-for such text.  The scores still say whether a decode got the words, which
-decides the one more decode in the person's next language.  More cases:
+for such text.  The scores decide nothing in the decode: the one more decode
+in the person's next language that they fed was retired on 2026-12-21 (one
+shot for the language and the words, AFinalIsDecodedOnce below).  They
+travel with each kept word (KEPT_WORDS) to speech_confidence, which judges
+the words the speech labels leave undecided (_speech_or_not).  More cases:
 test_whisper_keeps_every_word_it_decodes.py.
 """
 import json
@@ -650,21 +653,18 @@ class _GuessingPerLanguage(_Guessing):
                 types.SimpleNamespace(language=code, language_probability=1.0))
 
 
-class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
-    # Owner 2026-12-14, installed build #49, 08:14 IST ("before initial hello,
-    # I spoke in tamil"): two finals of his Tamil were guessed tl 0.53 and
-    # en 0.20, decoded in English by a hair, scored as speech (no-speech 0.49
-    # and 0.52) with a log probability of -1.00 to -1.06, and dropped; and a
-    # Tamil-English turn was guessed en 0.51 (ta 0.04) and decoded as an
-    # English loop.  Replayed, the same clips decoded in Tamil kept clean
-    # words at -0.61.  So a final Whisper was unsure of, whose decode failed
-    # Whisper's own checks on a segment it scored as speech, is decoded once
-    # more in the person's next language.  RED on edb3032d4: one decode, the
-    # failed one.
-    # Since 2026-12-17 (owner: every decoded word is kept) the checks drop no
-    # text, they only judge the decode: the second decode runs when nothing
-    # in the first passed the checks, and it replaces the first only when
-    # something in it passed; otherwise the first decode's words are sent.
+class AFinalIsDecodedOnce(unittest.TestCase):
+    # Owner 2026-12-21: "it shd 1 shot the language and the transcriotiuon no
+    # frigging retries and no friggin loops".  Until then (95e7ec73d,
+    # 96c2ade2b) a final Whisper was unsure of, whose decode failed Whisper's
+    # own checks on a segment it scored as speech, was decoded once more in
+    # the person's next language.  Every window is now decoded once, in the
+    # language _narrowed_language chose; which language that is stays the
+    # one decision (rv_413d: the retry goes whether or not a new pick ships).
+    # RED on 80bbed28e: the unsure final below is decoded twice.
+    # The cost, named: build #49's Tamil, guessed tl 0.53 and decoded in
+    # English by a hair, now goes out as that English decode; the pick that
+    # chooses better is #413's next step and must pass its bench first.
 
     SCORES = {'tl': 0.53, 'en': 0.10, 'ta': 0.08}
 
@@ -680,37 +680,32 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         return _GuessingPerLanguage(top, sure, scores or self.SCORES,
                                     dict({'en': en, 'ta': ta}, **by_language))
 
-    def test_speech_decoded_badly_in_english_is_heard_in_tamil(self):
+    def test_an_unsure_final_whisper_scored_badly_is_decoded_once(self):
+        # Build #49's case: scored as speech, log probability -1.06.
         model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06, ratio=0.8)],
                             ta=[_worded(' வணக்கம் நண்பா', 0.2, -0.61, ratio=1.3)])
         out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual(out['text'], 'வணக்கம் நண்பா')
-        self.assertEqual(out['language'], 'ta')
-        self.assertEqual([kw['language'] for _, kw in model.calls], ['en', 'ta'])
+        self.assertEqual([kw['language'] for _, kw in model.calls], ['en'])
         self.assertEqual(model.guessed, 1, 'the language is guessed once')
-        self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]], [' வணக்கம்', ' நண்பா'])
+        self.assertEqual((out['text'], out['language']), ('tamil up a summer', 'en'))
+        self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
+                         [' tamil', ' up', ' a', ' summer'])
 
-    def test_a_loop_in_english_is_heard_in_tamil(self):
+    def test_a_loop_is_dropped_and_not_decoded_again(self):
+        # Until 2026-12-21 a looped English decode was decoded again in
+        # Tamil.  Now the loop is dropped by Whisper's own repetition line
+        # (_segment_is_speech) and nothing is decoded a second time.
         model = self._model(en=[_worded(' ball please please please', 0.1, -0.81, ratio=2.93)],
                             ta=[_worded(' பந்து வேணும் please', 0.1, -0.61, ratio=1.23)],
                             top='en', sure=0.51, scores={'en': 0.51, 'ta': 0.04})
         out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual(out['text'], 'பந்து வேணும் please')
-
-    def test_a_loop_in_both_languages_sends_nothing(self):
-        model = self._model(en=[_worded(' please please please please', 0.1, -0.81, ratio=2.93)],
-                            ta=[_worded(' பந்து பந்து பந்து பந்து', 0.1, -0.15, ratio=18.9)])
-        out = self._decode(model, languages=['ta', 'en'])
+        self.assertEqual([kw['language'] for _, kw in model.calls], ['en'])
         self.assertEqual((out['text'], out['language']), ('', 'unknown'))
         self.assertNotIn(wt.KEPT_WORDS, out)
 
-    def test_a_final_with_a_window_that_passed_is_never_replaced(self):
-        # rv_95e7 F1: a long final whose first decode passed Whisper's checks
-        # on 5 words in one window and failed another is not decoded again,
-        # however well the next language would score on what little it kept:
-        # the words of the first decode are the person's and are sent.
-        # Owner 2026-12-17: the window that failed is sent with them (it was
-        # dropped until then).
+    def test_every_window_of_the_one_decode_is_sent(self):
+        # A long final: one window Whisper scored well and one it scored
+        # badly.  Both are sent (owner 2026-12-17), from the one decode.
         model = self._model(en=[_worded(' I want the red ball', 0.1, -0.45, ratio=1.0),
                                 _worded(' garbled', 0.4, -1.2, ratio=0.6)],
                             ta=[_worded(' ஐ வான்ட்', 0.3, -0.2, ratio=1.2)])
@@ -720,17 +715,6 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         self.assertEqual(len(model.calls), 1)
         self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
                          [' I', ' want', ' the', ' red', ' ball', ' garbled'])
-
-    def test_a_second_decode_that_passed_nothing_leaves_the_first_decodes_words(self):
-        # Owner 2026-12-17: neither decode passed Whisper's checks, so the
-        # first one's words are sent (until then: '' and 'unknown').
-        model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
-                            ta=[_worded(' garbled', 0.4, -1.3)])
-        out = self._decode(model, languages=['ta', 'en'])
-        self.assertEqual((out['text'], out['language'], len(model.calls)),
-                         ('tamil up a summer', 'en', 2))
-        self.assertEqual([row[2] for row in out[wt.KEPT_WORDS]],
-                         [' tamil', ' up', ' a', ' summer'])
 
     def test_a_caption_is_decoded_once(self):
         model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
@@ -763,29 +747,25 @@ class AnUnsureFinalThatFailedIsTriedInThePersonsNextLanguage(unittest.TestCase):
         self.assertEqual((out['text'], out['language'], len(model.calls)),
                          ('bonjour', 'fr', 1))
 
-    def test_one_more_decode_at_most_whatever_the_set(self):
+    def test_one_decode_whatever_the_set(self):
         bad = [_worded(' garbled', 0.4, -1.2)]
         model = self._model(en=bad, ta=bad, fr=bad, hi=bad,
                             scores={'tl': 0.53, 'en': 0.10, 'ta': 0.08, 'fr': 0.05, 'hi': 0.02})
         self._decode(model, languages=['ta', 'fr', 'hi', 'en'])
-        self.assertEqual([kw['language'] for _, kw in model.calls], ['en', 'ta'])
+        self.assertEqual([kw['language'] for _, kw in model.calls], ['en'])
 
-    def test_one_language_has_no_next(self):
+    def test_one_language_decodes_once(self):
         model = self._model(en=[_worded(' garbled', 0.4, -1.2)], ta=[])
         self._decode(model, languages=['en'])
         self.assertEqual(len(model.calls), 1)
 
-    def test_the_second_decode_says_so_on_its_own_line(self):
+    def test_the_choice_is_logged_once_and_nothing_says_decoded_again(self):
         model = self._model(en=[_worded(' tamil up a summer', 0.5, -1.06)],
                             ta=[_worded(' வணக்கம் நண்பா', 0.2, -0.61)])
         with self.assertLogs(wt.logger, 'INFO') as logs:
             self._decode(model, languages=['ta', 'en'])
         self.assertEqual(len([m for m in logs.output if 'Detected language' in m]), 1)
-        line = next(m for m in logs.output if 'Decoded again' in m)
-        self.assertIn("in 'ta'", line)
-        self.assertIn("kept 'ta'", line)
-        self.assertNotIn('வணக்கம்', line)
-        self.assertNotIn('summer', line)
+        self.assertEqual([m for m in logs.output if 'Decoded again' in m], [])
 
 
 if __name__ == '__main__':
