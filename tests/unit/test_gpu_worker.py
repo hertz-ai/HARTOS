@@ -906,6 +906,10 @@ def test_ft22_toolworker_python_exe_forwarded_to_gpu_worker():
         def is_alive(self):
             return True
 
+        def is_starting(self):
+            # Its start is done at once: never a start left loading.
+            return False
+
         def stop(self, timeout=None):
             pass
 
@@ -1265,6 +1269,137 @@ def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
 
 
 # ═══════════════════════════════════════════════════════════════════
+# The start's VRAM hold lasts as long as the start (review of #141, 22 Dec)
+# ═══════════════════════════════════════════════════════════════════
+# vram_manager.start_began holds a starting model's room so a placement
+# asked meanwhile does not take it (#305).  It was ended in a `finally` round
+# the start, so a cold start that timed out while still loading -- kept
+# loading for the next call since #141 -- gave its room back while it was
+# still filling it, and another model could take it.  The hold now ends
+# when that start ends: READY, failed, given up, or stopped.
+
+class _StartMarks:
+    """vram_manager's start_began / start_ended for one ToolWorker: the
+    starts still under way, as vram_manager counts them per key."""
+
+    def __init__(self):
+        self.began = 0
+        self.ended = 0
+
+    @property
+    def under_way(self):
+        return self.began - self.ended
+
+    def start_began(self, key):
+        self.began += 1
+        return True
+
+    def start_ended(self, key):
+        self.ended += 1
+
+
+@pytest.fixture
+def start_marks(monkeypatch):
+    # The module: the package's own `vram_manager` name is the singleton.
+    import integrations.service_tools.vram_manager  # noqa: F401
+    vm = sys.modules['integrations.service_tools.vram_manager']
+    marks = _StartMarks()
+    monkeypatch.setattr(vm, 'get_vram_manager', lambda: marks)
+    return marks
+
+
+def _loading_tool(name, monkeypatch, startup_timeout):
+    t = ToolWorker(
+        tool_name=name,
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir=name,
+        engine='test',
+        startup_timeout=startup_timeout,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    monkeypatch.setattr(t, '_allocate_vram', lambda: True)
+    monkeypatch.setattr(t, '_ensure_vram_headroom', lambda: None)
+    monkeypatch.setattr(t, '_release_vram', lambda: None)
+    return t
+
+
+def test_a_start_still_loading_keeps_its_room_held(monkeypatch, start_marks):
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = _loading_tool('held_tool', monkeypatch, startup_timeout=0.5)
+    try:
+        r = t.call({'op': 'echo', 'n': 1})
+        assert 'still starting' in r.get('error', '')
+        assert t._worker.is_starting()
+        assert start_marks.under_way == 1, 'the room was given back while the model loads'
+    finally:
+        t.stop()
+    assert start_marks.under_way == 0, 'stopping the loading worker kept its room held'
+
+
+def test_the_hold_ends_once_the_slow_start_is_ready(monkeypatch, start_marks):
+    # 6 s against a 4 s startup_timeout, as the slow cold start test above.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '6')
+    t = _loading_tool('slow_hold_tool', monkeypatch, startup_timeout=4.0)
+    try:
+        assert 'still starting' in t.call({'op': 'echo', 'n': 1}).get('error', '')
+        assert start_marks.under_way == 1
+        deadline = time.monotonic() + 30
+        while 'error' in t.call({'op': 'echo', 'n': 2}):
+            assert time.monotonic() < deadline, 'never became ready'
+        assert start_marks.under_way == 0
+        assert start_marks.began == 1, 'waiting on the loading worker began a second hold'
+    finally:
+        t.stop()
+
+
+def test_the_give_up_ends_the_hold(monkeypatch, start_marks):
+    # 0.5 s x STARTUP_GIVE_UP_FACTOR: stopped at 2.5 s with no call since.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = _loading_tool('given_up_tool', monkeypatch, startup_timeout=0.5)
+    try:
+        t.call({'op': 'echo', 'n': 1})
+        assert start_marks.under_way == 1
+        deadline = time.monotonic() + 20
+        while t._worker is not None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert t._worker is None, 'the loading worker was never stopped'
+        assert start_marks.under_way == 0
+    finally:
+        t.stop()
+
+
+def test_a_start_ready_by_the_give_up_time_ends_the_hold(monkeypatch, start_marks):
+    # As test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '3')
+    t = _loading_tool('late_ready_hold_tool', monkeypatch, startup_timeout=2.0)
+    try:
+        t.call({'op': 'echo', 'n': 1})
+        worker = t._worker
+        assert start_marks.under_way == 1
+        give_up = worker.startup_timeout * worker.STARTUP_GIVE_UP_FACTOR
+        deadline = time.monotonic() + give_up + 10
+        while start_marks.under_way and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert worker._ready and t._worker is worker
+        assert start_marks.under_way == 0
+    finally:
+        t.stop()
+
+
+def test_a_start_that_fails_ends_the_hold(monkeypatch, start_marks):
+    t = _loading_tool('failing_hold_tool', monkeypatch, startup_timeout=10.0)
+    t.tool_module = 'integrations.service_tools._no_such_module_for_this_test'
+    try:
+        r = t.call({'op': 'echo', 'n': 1})
+        assert 'error' in r and 'still starting' not in r['error']
+        assert start_marks.began == 1 and start_marks.under_way == 0
+    finally:
+        t.stop()
+
+
+# ═══════════════════════════════════════════════════════════════════
 # FT 24: a worker the orchestrator put off the GPU books no VRAM
 # ═══════════════════════════════════════════════════════════════════
 #
@@ -1288,6 +1423,10 @@ def test_ft24_a_worker_off_the_gpu_books_no_vram_and_evicts_nobody():
 
         def is_alive(self):
             return True
+
+        def is_starting(self):
+            # Its start is done at once: never a start left loading.
+            return False
 
         def stop(self, timeout=None):
             pass

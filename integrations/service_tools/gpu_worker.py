@@ -1642,6 +1642,11 @@ class ToolWorker:
         # (_start_worker): stops that worker at its give-up time if no later
         # call has waited on it by then.
         self._give_up_timer: Optional[threading.Timer] = None
+        # The start whose room vram_manager holds (start_began, #305), until
+        # that start ends: READY, failed, given up or stopped.  A cold start
+        # that timed out while still loading keeps it, so no other model takes
+        # the room it is about to fill (review of #141, 22 Dec).  None: none.
+        self._start_hold: Optional[GPUWorker] = None
         # State change observers. Listeners receive (tool_name, event)
         # where event is 'spawned' | 'stopped' | 'crashed'. Fired AFTER
         # the state transition is complete so observers can probe
@@ -1934,6 +1939,7 @@ class ToolWorker:
                 except Exception:
                     logger.exception("stop: swallowed Exception")
                 self._worker = None
+            self._end_start_hold()
         self._release_vram()
         logger.info(f"{self.tool_name}: worker stopped")
         if was_running:
@@ -2113,12 +2119,18 @@ class ToolWorker:
         moving = False
         move_key = f'{self.tool_name}:move'
         with self._lock:
+            # A start that died while loading, with no call waiting on it,
+            # ends its hold here, before anything is started in its place.
+            self._end_start_hold_unless_loading()
             live = self._worker
             if live is not None and live.is_starting():
                 # The last call timed out on a cold start that is still
                 # loading.  Wait on it -- a second GPUWorker would orphan
                 # this process and start a new import from zero.
-                self._start_worker(live)
+                try:
+                    self._start_worker(live)
+                finally:
+                    self._end_start_hold_unless_loading()
                 # It is READY now (a start still loading raises): a new
                 # process, as far as observers are concerned -- the call that
                 # spawned it timed out and told them nothing.
@@ -2204,10 +2216,13 @@ class ToolWorker:
                 if not moving:
                     self._worker = started
                 # Its booking is held while it starts, so a placement asked
-                # meanwhile does not take the room it is about to fill (#305);
-                # the finally below ends the hold however the start ends.
+                # meanwhile does not take the room it is about to fill (#305).
+                # The hold ends with the start (_end_start_hold_unless_loading):
+                # in the finally below when it is READY or failed, and later
+                # for a cold start that timed out still loading.
                 from integrations.service_tools.vram_manager import get_vram_manager
-                said = get_vram_manager().start_began(self.vram_budget)
+                if get_vram_manager().start_began(self.vram_budget):
+                    self._start_hold = started
                 try:
                     if moving:
                         started.start()
@@ -2265,14 +2280,28 @@ class ToolWorker:
                         self._start_backoff.record_success(move_key)
                     spawned = True
                 finally:
-                    if said:
-                        get_vram_manager().start_ended(self.vram_budget)
+                    self._end_start_hold_unless_loading()
             worker = self._worker
         if spawned:
             # Fire observer event OUTSIDE the lock so callbacks can
             # safely call back into this ToolWorker without deadlocking.
             self._notify('spawned')
         return worker
+
+    def _end_start_hold(self) -> None:
+        """End the room vram_manager holds for this tool's start
+        (start_ended), once."""
+        if self._start_hold is None:
+            return
+        self._start_hold = None
+        from integrations.service_tools.vram_manager import get_vram_manager
+        get_vram_manager().start_ended(self.vram_budget)
+
+    def _end_start_hold_unless_loading(self) -> None:
+        """End the hold unless its start is still loading: it is READY, it
+        failed, or its process died since."""
+        if self._start_hold is not None and not self._start_hold.is_starting():
+            self._end_start_hold()
 
     def _start_worker(self, worker: GPUWorker) -> None:
         """``worker.start()``, under our lock.  A start that timed out on a
@@ -2315,8 +2344,10 @@ class ToolWorker:
             if self._give_up_timer is threading.current_thread():
                 self._give_up_timer = None
             if self._worker is not worker or not worker.is_starting():
+                self._end_start_hold_unless_loading()
                 return
             became_ready = worker.poll_ready()
+            self._end_start_hold_unless_loading()
         if became_ready:
             # It finished loading with no call since: it is now an idle
             # worker like any other, under the idle timer, and a new process
@@ -2326,6 +2357,7 @@ class ToolWorker:
             return
         with self._lock:
             if self._worker is not worker or not worker.is_starting():
+                self._end_start_hold_unless_loading()
                 return
             logger.warning(
                 f"{self.tool_name}: still loading at its give-up time "
@@ -2336,6 +2368,7 @@ class ToolWorker:
             except Exception:
                 logger.exception("_give_up_start: swallowed Exception")
             self._worker = None
+            self._end_start_hold()
             self._release_vram()
 
     def _ensure_vram_headroom(self) -> None:

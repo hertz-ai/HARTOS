@@ -260,6 +260,10 @@ class _Spawned:
     def is_alive(self):
         return True
 
+    def is_starting(self):
+        # Its start is done at once: never a start left loading.
+        return False
+
     def stop(self, timeout=None):
         pass
 
