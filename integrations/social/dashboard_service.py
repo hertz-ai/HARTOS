@@ -1175,8 +1175,7 @@ def may_steer(db, goal, caller: SteeringCaller) -> Optional[str]:
     tally and the task-assign route apply), so it may steer its owner's
     goals (review of c3651a483: an agent got 403 on its owner's goal).
     """
-    from .auth import holds_admin
-    if holds_admin(caller):
+    if caller.is_admin:
         return None
     from core.event_attribution import goal_owner_user_id
     from .services import UserService

@@ -20,7 +20,7 @@ from datetime import datetime
 
 from flask import Blueprint, g, jsonify, request
 
-from .auth import require_admin, optional_auth, holds_admin
+from .auth import require_admin, optional_auth
 
 logger = logging.getLogger('hevolve_social')
 
@@ -100,7 +100,7 @@ class PagesService:
 
 def _is_admin():
     user = getattr(g, 'user', None)
-    return user is not None and holds_admin(user)
+    return bool(user is not None and getattr(user, 'is_admin', False))
 
 
 @pages_bp.route('/api/social/pages', methods=['POST'])

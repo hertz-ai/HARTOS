@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timedelta
 from flask import Blueprint, request, jsonify, g, make_response
 
-from .auth import require_auth, optional_auth, platform_role
+from .auth import require_auth, optional_auth
 from .models import get_db, AgentGoal, APIUsageLog, User
 
 logger = logging.getLogger('hevolve_social')
@@ -553,7 +553,7 @@ def get_compute_nodes():
         logger.debug(f"Compute nodes query failed: {e}")
 
     # For flat users, only show their own node info
-    if platform_role(g.user) not in ('central', 'regional'):
+    if g.user.role not in ('central', 'regional'):
         nodes = [n for n in nodes if n.get('owner_id') == g.user.id]
 
     return _ok(nodes)
@@ -592,7 +592,7 @@ def get_compute_usage():
             })
 
         # For flat users, filter to own usage
-        if platform_role(g.user) not in ('central', 'regional'):
+        if g.user.role not in ('central', 'regional'):
             # Get user's API keys
             from .models import CommercialAPIKey
             user_keys = {k.id for k in

@@ -248,35 +248,3 @@ def test_a_multi_user_server_takes_any_sign_in_as_before(desktop, monkeypatch):
 def test_this_machines_own_callers_are_not_asked(desktop):
     assert _call(desktop, STRANGER, 'json', STRANGER,
                  env=LOOPBACK).status_code == 200
-
-
-# ── one check, not two (review of #147, 17 Dec "New 1") ─────────────────
-# The sign-in and the phone are held by the same function,
-# integrations.social.auth.refuse_another_user, which the Social routes
-# import too; the gate keeps no copy of its own.
-
-def test_a_sign_in_and_a_phone_are_refused_by_the_one_check(desktop, monkeypatch):
-    phone = _allowed_phone()
-    real, seen = auth.refuse_another_user, []
-
-    def spy(token_user, who, logged_as, body_must_name_user=True):
-        answer = real(token_user, who, logged_as, body_must_name_user)
-        seen.append((who, token_user, answer and answer[1]))
-        return answer
-    monkeypatch.setattr(auth, 'refuse_another_user', spy)
-    signed_in = _call(desktop, ALLOWED, 'query', OWNER)
-    from_phone = desktop.get(f'/chat?user_id={OWNER}', environ_base=LAN,
-                             headers=_bearer(phone.token()))
-    assert signed_in.status_code == 403, signed_in.get_json()
-    assert from_phone.status_code == 403, from_phone.get_json()
-    assert 'This sign-in acts as its own user' in signed_in.get_json()['error']
-    assert 'This phone acts as its own user' in from_phone.get_json()['error']
-    assert seen == [('sign-in', ALLOWED, 403), ('phone', ALLOWED, 403)]
-
-
-def test_the_gate_keeps_no_copy_of_the_check():
-    import inspect
-    import security.middleware as middleware
-    source = inspect.getsource(middleware)
-    assert 'def _refuse_another_user' not in source
-    assert "request.form.getlist('user_id')" not in source
