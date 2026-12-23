@@ -20,20 +20,25 @@ from datetime import datetime
 import sys
 import os
 
-# Add parent directory to path for imports
+# Add parent directory to path for imports -- only when it is missing.
+# In an installed build this file lives in <site-packages>/integrations/
+# internal_comm/, so _ROOT *is* site-packages, which is already on sys.path.
+# Inserting it again at index 0 put it ahead of everything else: in the
+# frozen Nunba app (Python 3.11) that was python-embed's site-packages
+# (Python 3.12), so `import uuid_utils` bound the cp312 build, langchain_core
+# failed to import, and /chat died with "CustomGPT() takes no arguments".
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
-sys.path.insert(0, _ROOT)
-# `agent_ledger` does NOT live at the repo root — it lives in
-# agent-ledger-opensource/agent_ledger, surfaced as a top-level package by
-# setup.py's package_dir mapping in INSTALLED builds. On a bare source
-# checkout that mapping does not exist, so the root insert above was not
-# enough: `import create_recipe` (which imports this module at top level)
-# died with ModuleNotFoundError before the app could even load. Mirror the
-# mapping for source runs; on an installed build this path simply does not
-# exist and the entry is inert.
-_LEDGER_SRC = os.path.join(_ROOT, 'agent-ledger-opensource')
-if os.path.isdir(_LEDGER_SRC) and _LEDGER_SRC not in sys.path:
-    sys.path.insert(0, _LEDGER_SRC)
+if os.path.normcase(_ROOT) not in {os.path.normcase(os.path.abspath(p)) for p in sys.path if p}:
+    sys.path.insert(0, _ROOT)
+# `agent_ledger` does NOT live at the repo root -- on a bare source checkout
+# it is agent-ledger-opensource/agent_ledger.  core/__init__.py
+# (_ensure_vendored_agent_ledger) is the ONE writer of that path: it appends
+# it, and only when agent_ledger is not importable otherwise.  It has already
+# run here, because importing this module imports the `integrations` package,
+# whose __init__ imports core.  This module used to insert the same path at
+# index 0 as well, which hid HARTOS's own `tests/` package behind the
+# vendored checkout's (review of #142, measured with agent-ledger installed
+# editable, where core adds nothing and this insert ran).
 
 from agent_ledger import (
     SmartLedger, Task, TaskType, TaskStatus, ExecutionMode

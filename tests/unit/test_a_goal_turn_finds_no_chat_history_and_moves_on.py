@@ -22,7 +22,8 @@ the one rule free_text_recall reads too)
     search_long_term_memory's stores raise: the tool raises
     core.tool_refusal.recall_failed (design d2; read here as its text);
   - read and nothing matched: core.tool_refusal.nothing_recalled, the answer
-    the recall tools give, naming the dates only when dates were asked;
+    the recall tools give, naming the dates read: the ones asked, or the
+    last day when none was given (#342);
   - a person's turn and a run with no id keep their exact old strings;
   - a history that holds rows is answered as before.
 
@@ -35,9 +36,11 @@ real SimpleMem loader.
 import importlib
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 import types
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import pytest
@@ -251,9 +254,21 @@ def test_a_start_only_ask_names_the_window_searched_not_to_now(sml):
     assert 'ask again with an end date' in out, out
 
 
-def test_an_unparseable_date_names_no_dates(sml):
+def _names_the_last_day(out, query):
+    """The reply names the day the reader searched when no date was given
+    (#342): 24 hours, up to now, UTC like ConversationEntry.created_at."""
+    span = re.search(r'(\d{4}-\d\d-\d\d \d\d:\d\d)\.\.(\d{4}-\d\d-\d\d \d\d:\d\d)', out)
+    assert span, out
+    lo, hi = (datetime.strptime(x, '%Y-%m-%d %H:%M') for x in span.groups())
+    assert hi - lo == timedelta(hours=24), out
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert abs(now - hi) < timedelta(minutes=5), out
+    assert out == nothing_recalled(query, window=(lo, hi)), out
+
+
+def test_an_unparseable_date_names_the_last_day(sml):
     out = _goal_turn_reply(sml, 'importer replies', start='14 days ago')
-    assert out == nothing_recalled('importer replies'), out
+    _names_the_last_day(out, 'importer replies')
 
 
 def test_a_long_query_keeps_its_window(sml):
@@ -271,17 +286,18 @@ def test_a_langchain_goal_turn_is_a_goal_turn_too(sml):
     assert out.startswith('No relevant memories found'), out
 
 
-def test_no_dates_asked_names_no_dates(sml):
+def test_no_dates_asked_names_the_last_day(sml):
     class _EmptyStore:
         def __init__(self, *_a, **_k):
             pass
 
         async def search(self, *_a, **_k):
             return []
-    with mock.patch.object(sml, 'HAS_SIMPLEMEM', True), \
+    with mock.patch('integrations.social.models.get_db', lambda: _EmptyDB()), \
+            mock.patch.object(sml, 'HAS_SIMPLEMEM', True), \
             mock.patch.object(sml, 'SimpleMemStore', _EmptyStore, create=True), \
             mock.patch.object(sml, 'SimpleMemConfig', mock.Mock(), create=True):
-        assert _run(GOAL_TURN, dates=False) == nothing_recalled(Q)
+        _names_the_last_day(_run(GOAL_TURN, dates=False), Q)
 
 
 # ── a person's turn and a run with no id keep their exact old strings ─

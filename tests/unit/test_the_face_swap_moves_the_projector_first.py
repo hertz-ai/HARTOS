@@ -123,7 +123,7 @@ def world(tmp_path, monkeypatch):
     w = types.SimpleNamespace(card=card, vm=vm, starts=[], configs=[], notices=[],
                               during_start=lambda: None, started=threading.Event(),
                               stop_acts=True, serving=True, free_ram_gb=FREE_RAM_GB,
-                              own_calls=[], own_call_timeout=2.0)
+                              own_calls=[], own_call_timeout=2.0, served_by_another=False)
     # The system RAM free, through the manager's one reader of it (_free_ram_gb).
     monkeypatch.setattr(vmod, '_free_ram_gb', lambda: w.free_ram_gb)
 
@@ -158,8 +158,23 @@ def world(tmp_path, monkeypatch):
             pass
 
         def start_server(self, model_preset=None):
-            if w.serving:                # a server on the port is adopted, as Nunba does
+            # Nunba's start_server says its mode and closes what it said itself (479c110b), as
+            # served only when this start spawned the server (rv_324a M1).
+            said = self.say_where_the_chat_model_goes()
+            spawned = False
+            try:
+                spawned = self._spawn()
                 return True
+            finally:
+                if said:
+                    self._chat_model_start_ended(spawned, said)
+
+        def _spawn(self):
+            """True when this start spawned the server; False when it reused one on the port."""
+            if w.served_by_another:      # another start's server came up on the port meanwhile
+                w.serving = True
+            if w.serving:                # a server on the port is reused, as Nunba does
+                return False
             mode = self.config.get('run_mode') or ('gpu' if self.config.get('use_gpu')
                                                    else 'cpu_only')
             w.during_start()
@@ -558,6 +573,74 @@ def test_the_move_up_waits_for_the_4b_s_gap(world):
     world.sched.in_flight = 0
     world.mlm._process_swap_queue()               # the next tick, in its gap
     assert world.starts == ['cpu_projector', 'gpu']
+
+
+def test_a_4b_no_start_here_served_has_nothing_to_give_back(world):
+    """llm_mode() is None while no start of the 4B in this process has served: it was started
+    elsewhere and adopted, and Nunba's starts that reuse a server end as no start of their own
+    (rv_324a M1).  No step down was made from it, so the give-back has nothing to move: it answers
+    "already at its best" and starts nothing.  (A step down from it reads it as the ladder's top
+    mode: _step_down above.)"""
+    assert world.vm.llm_mode() is None
+    assert world.mlm._restore_chat_model(wait=False) is True
+    assert world.starts == []
+    assert world.notices == []
+
+
+def test_a_restart_whose_start_reused_a_server_moved_nothing(world):
+    """rv_324a M1 at the restart (hevolve-66e6, 20 Dec): the stop acted, but by the start another
+    start's server served on the port, so this start reused it and spawned nothing.  The restart's
+    own end said it served, so llm_mode answered the mode this restart asked for, the move read as
+    made, and the person was told of a move that never happened.  Only the start that spawned
+    says what serves; the restart's own say only held the room."""
+    world.served_by_another = True
+    assert world.mlm._move_chat_model('cpu_projector', 'moved to the CPU') is False
+    assert world.starts == []
+    assert world.vm.llm_mode() is None
+    assert world.notices == []
+    assert not world.vm.start_under_way('llm_main')
+
+
+def _a_restart_reuses_the_step_down_s_server(w):
+    """Installed #60, 20 Dec 15:24 IST: during the face's step down the watchdog queued a restart
+    ('unloaded', which Nunba reads as 'gpu'); its start found the step down's server serving and
+    reused it ("Server started by another process, reusing", 15:24:54).  That server keeps its
+    cpu_projector room."""
+    held = w.card.llm_mib
+    w.served_by_another = True
+    w.mlm._restart_llm('gpu')
+    w.served_by_another = False
+    w.card.free_mib -= held           # the server that serves is the step down's, in its room
+    w.card.llm_mib = held
+    w.vm._allocations['llm'] = _gb(held)
+
+
+def test_after_a_reused_restart_the_4b_still_moves_back_up_when_the_face_leaves(world):
+    """Installed #60, 20 Dec (rv_324a M1): the reused restart's end said 'gpu' served, so when the
+    face left (16:49:02) the give-back read "already at its best" and the 4B stayed on the CPU
+    projector with an 8K window for the rest of the session.  The mode a spawn gave stays the
+    chat model's mode until another spawn serves."""
+    _step_down(world)
+    _face_loads(world)
+    _a_restart_reuses_the_step_down_s_server(world)
+    assert world.vm.llm_mode() == 'cpu_projector'
+    _face_unloads(world)
+    world.mlm._process_swap_queue()
+    assert world.starts == ['cpu_projector', 'gpu']
+    assert world.vm.llm_mode() == 'gpu'
+
+
+def test_after_a_reused_restart_a_step_down_never_restarts_into_the_mode_it_has(world):
+    """Installed #60, 20 Dec 16:50:56 (hevolve-66e6): with llm_mode reading 'gpu' over a
+    cpu_projector server, the face's next step down restarted the 4B 'gpu -> cpu_projector': a
+    ~24 s gap with no chat model that freed nothing.  A step down reads the mode the server has,
+    so any restart it makes is a move to another mode."""
+    _step_down(world)
+    _face_loads(world)
+    _a_restart_reuses_the_step_down_s_server(world)
+    world.mlm.step_chat_model_down(FACE, ['avatarforcing'], 'the face', 0.5)
+    assert all(a != b for a, b in zip(world.starts, world.starts[1:])), world.starts
+    assert world.vm.llm_mode() == world.starts[-1]
 
 
 def test_the_4b_stays_down_while_the_face_holds_its_room_even_idle(world):

@@ -20,13 +20,18 @@ straight on; any other ask is judged by the node's own model, which must
 reply with the two-field object the request names (who issues the secret,
 then YES or NO).  YES is asked with the service and where to get it on the
 card; NO goes back to the agent with no card; anything else is asked as
-before and logged.  An ask that goes to the person is put a second question
-(is its stated use done on the person's account at that company?).  A NO
-there never refuses: the card says first that it sounds like this
-computer's own work (ai_key_vault.ASK_DOUBT_NOTE), and the person decides.
-The 17:53 card of 2026-11-03 (HIVENET below) is why the second question
-exists.  Folding it into the first (6a1f2e46d) was REJECTED on review: the
-desktop's 4B then refused 10 of 41 real asks a reviewer wrote, with no card.
+before and logged.  That is the only question, and the card carries only
+what the agent wrote.
+
+A second question (025dd9800: is the stated use done on the person's account
+at that company?) put a warning on the card when it said NO.  Owner,
+2026-12-21: remove it.  On the desktop's Qwen3.5-4B, 2026-12-20, 54 asks: it
+warned on 5 of 34 real asks (the 15 Dec OpenWeatherMap card below among
+them) and missed 13 of the 20 it was for, every HIVENET_API_KEY ask (4 of 4;
+5 of 5 on 2026-11-06), the card it was written for.  Two rewordings cut the
+false warnings to 2 and 1 and missed 18 of the 20.  Folding it into the first
+question (6a1f2e46d) was REJECTED on review: the desktop's 4B then refused
+10 of 41 real asks a reviewer wrote, with no card.
 The model is the boundary mocked here (core.http_pool.pooled_post); the
 consent service, the database and the vault are real, as in
 test_credential_ask.
@@ -36,6 +41,7 @@ test_credential_ask.
 import json
 import logging
 import os
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -84,23 +90,29 @@ PAGERDUTY = json.dumps({
     'description': "To page you through PagerDuty when this computer's node "
                    "goes offline or a model crashes.",
     'where_to_get': 'PagerDuty, Services, Integrations, Events API v2'})
-# The reply shapes the requests demand (_ASK_CHECK_SCHEMA, _ASK_USE_SCHEMA).
+# The 15 Dec card on the owner's desktop, as it showed it
+# (clip_cred_desktop_60s.png): the second question said NO for it, so it
+# carried the warning; the same ask measured NO again on 2026-12-18 and -20.
+OPENWEATHERMAP_1215 = json.dumps({
+    'resource_type': 'api_key', 'key_name': 'OPENWEATHER_API_KEY',
+    'label': 'OpenWeatherMap API Key', 'service': 'OpenWeatherMap',
+    'used_by': 'Fetching weather in Chennai',
+    'description': "This key allows Hevolve to fetch today's weather for "
+                   "Chennai. You can get it from your OpenWeatherMap dashboard "
+                   "at openweathermap.org after signing up for a free account.",
+    'where_to_get': 'OpenWeatherMap Dashboard'})
+# The reply shape the request demands (_ASK_CHECK_SCHEMA).
 YES = json.dumps({'issued_by': 'OpenWeather', 'answer': 'YES'})
 NO = json.dumps({'issued_by': 'NONE', 'answer': 'NO'})
-USED = json.dumps({'their_account_used': 'YES'})
-NOT_USED = json.dumps({'their_account_used': 'NO'})
 TOLD = 'no outside company, website or app gives it out'
 
 
 @pytest.fixture
 def model(monkeypatch):
-    """The node's own model.  The first question (credential_ask_check) gets
-    ``state.reply``; the second (credential_ask_use) gets ``state.use_reply``.
-    None: the model is down for that question.  A callable is handed the
-    schema the request holds the model to and returns the reply, for a model
-    that answers whatever fields it is asked."""
+    """The node's own model: every request gets ``state.reply``.  None: the
+    model is down."""
     from core import autogen_config, http_pool
-    state = SimpleNamespace(reply=YES, use_reply=USED, prompts=[], bodies=[])
+    state = SimpleNamespace(reply=YES, prompts=[], bodies=[])
     monkeypatch.setattr(autogen_config, 'llm_http_target',
                         lambda draft=False: ('http://model.invalid/v1/chat/completions',
                                              {}, 'test-model'))
@@ -108,10 +120,7 @@ def model(monkeypatch):
     def post(url, headers=None, json=None, timeout=None, **_):
         state.prompts.append(json['messages'][-1]['content'])
         state.bodies.append(json)
-        name = json['response_format']['json_schema']['name']
-        reply = state.use_reply if name == 'credential_ask_use' else state.reply
-        if callable(reply):
-            reply = reply(json['response_format']['json_schema']['schema'])
+        reply = state.reply
         if reply is None:
             raise ConnectionError('model down')
         return SimpleNamespace(status_code=200, json=lambda: {
@@ -150,119 +159,113 @@ def test_a_made_up_credential_never_reaches_the_owner(world, model):
 
 def test_the_model_is_held_to_two_words(world, model):
     """The request names the reply's shape, so the server holds the model to
-    it: each answer is YES or NO, never free text to read a word out of."""
+    it: the answer is YES or NO, never free text to read a word out of."""
     _request_resource()(WEATHER)
-    check, use = (b['response_format'] for b in model.bodies)
-    assert check['type'] == use['type'] == 'json_schema'
+    (body,) = model.bodies
+    check = body['response_format']
+    assert check['type'] == 'json_schema'
     schema = check['json_schema']['schema']
     assert schema['properties']['answer']['enum'] == ['YES', 'NO']
     assert set(schema['required']) == {'issued_by', 'answer'}
-    use_schema = use['json_schema']['schema']
-    assert use_schema['properties']['their_account_used']['enum'] == ['YES', 'NO']
-    assert use_schema['required'] == ['their_account_used']
 
 
-def test_a_real_company_named_for_this_computers_own_work_is_asked_with_a_doubt(world, model):
-    """The 17:53 card: Hivenet is a real company, so the first question lets it
-    through; the second says monitoring idle nodes and onboarding models
-    through this node's own /api/models/onboard is not done on the person's
-    account there.  The card goes out with the doubt right after the line
-    that names the key, ahead of the agent's own words, so the person reads
-    it before deciding; it is never refused on that alone (review of
-    6a1f2e46d: the 4B says NO there for real asks too, e.g. metrics sent to
-    the person's Datadog)."""
-    from hartos.ai_key_vault import ASK_DOUBT_NOTE
-    model.reply = json.dumps({'issued_by': 'Hivenet', 'answer': 'YES'})
-    model.use_reply = NOT_USED
-    out = _request_resource()(HIVENET)
-    cards = _cards(world)
-    assert len(cards) == 1, 'the ask was refused on the doubt alone'
-    ask = json.loads(HIVENET)
-    assert cards[0]['reason'].startswith(
-        f"{ask['label']} is needed for {ask['used_by']}. {ASK_DOUBT_NOTE}"), (
-        'the card does not say, right after naming the key, that this sounds '
-        'like the computer\'s own work')
-    assert 'monitor idle nodes' in cards[0]['reason']
-    assert '{{secret:HIVENET_API_KEY}}' in out
-    assert '/api/models/onboard' in model.prompts[1], (
-        'the second question was not shown what the secret is for')
-
-
-def test_a_real_ask_the_model_doubts_still_reaches_the_person(world, model):
-    """The regression that REJECTED 6a1f2e46d.  Asked in one question whether
-    a company issues the key AND the use is done on the person's account
-    there, the desktop's Qwen3.5-4B answered this ask with issued_by
-    PagerDuty, their_account_used NO, answer NO (reviewer's runs, 2026-11-03,
-    twice), and it was refused with no card.  This model answers every
-    question the way it answered that one: PagerDuty issues it, and NO, the
-    use is not on the person's account.  Only "nobody issues it" refuses; a
-    doubt about the use goes on the card and the person decides."""
-    def desktop_4b(schema):
-        asked = set(schema['properties'])
-        reply = {'issued_by': 'PagerDuty', 'their_account_used': 'NO'}
-        if 'answer' in asked:
-            # Folded into one question the use decides the answer (measured);
-            # the issuer question's answer is YES for a named company.
-            reply['answer'] = 'NO' if 'their_account_used' in asked else 'YES'
-        return json.dumps({k: v for k, v in reply.items() if k in asked})
-    model.reply = model.use_reply = desktop_4b
-    _request_resource()(PAGERDUTY)
-    cards = _cards(world)
-    assert len(cards) == 1, 'a real ask was refused with no card'
-    from hartos.ai_key_vault import ASK_DOUBT_NOTE
-    assert ASK_DOUBT_NOTE in cards[0]['reason']
-    assert 'Events API v2' in cards[0]['reason']
-
-
-def test_a_doubt_reaches_the_card_when_the_agent_names_no_service(world, model):
-    """Nothing tells the agent it must give service or where_to_get, and the
-    17:53 kind of ask is the one most likely to leave them out: the doubt
-    still goes on the card."""
-    from hartos.ai_key_vault import ASK_DOUBT_NOTE
-    bare = {k: v for k, v in json.loads(HIVENET).items()
-            if k not in ('service', 'where_to_get')}
-    model.reply = json.dumps({'issued_by': 'Hivenet', 'answer': 'YES'})
-    model.use_reply = NOT_USED
-    _request_resource()(json.dumps(bare))
-    cards = _cards(world)
-    assert len(cards) == 1
-    assert ASK_DOUBT_NOTE in cards[0]['reason']
-
-
-def test_a_real_company_used_on_the_persons_account_is_asked_plainly(world, model):
-    """The same company, for a step done on the person's account there: a
-    plain card, no doubt on it."""
-    from hartos.ai_key_vault import ASK_DOUBT_NOTE
-    model.reply = json.dumps({'issued_by': 'Hivenet', 'answer': 'YES'})
-    model.use_reply = USED
-    _request_resource()(json.dumps(dict(
-        json.loads(HIVENET), used_by='rent_compute',
-        description='To rent extra compute on your Hivenet account for the '
-                    'overnight batch.')))
-    cards = _cards(world)
-    assert len(cards) == 1
-    assert ASK_DOUBT_NOTE not in cards[0]['reason']
-
-
-@pytest.mark.parametrize('use_reply', [
-    None,                                           # the model is down
-    'NO, this is the computer\'s own work',         # not the asked-for object
-    json.dumps({'their_account_used': 'MAYBE'}),
+@pytest.mark.parametrize('ask, issuer, said', [
+    # warned on, wrongly
+    (OPENWEATHERMAP_1215, 'OpenWeatherMap', json.loads(OPENWEATHERMAP_1215)['description']),
+    # warned on, wrongly
+    (PAGERDUTY, 'PagerDuty', json.loads(PAGERDUTY)['description']),
+    # the 17:53 card: warned 0 of 11 runs.  Its description has no full stop,
+    # and the card ran it into the next sentence ("...POST
+    # /api/models/onboard Service: Hivenet", review rv_3916 F3).
+    (HIVENET, 'Hivenet', 'Hivenet API key needed to monitor idle nodes and '
+                         'onboard models via POST /api/models/onboard.'),
 ])
-def test_a_second_answer_that_is_not_a_clear_no_adds_no_doubt(world, model, use_reply):
-    """Not knowing adds nothing: the card goes out as it would have."""
-    from hartos.ai_key_vault import ASK_DOUBT_NOTE
-    model.use_reply = use_reply
-    _request_resource()(WEATHER)
-    cards = _cards(world)
-    assert len(cards) == 1
-    assert ASK_DOUBT_NOTE not in cards[0]['reason']
+def test_an_ask_the_model_lets_through_is_asked_once_in_the_agents_own_words(
+        world, model, ask, issuer, said):
+    """One model call, and the card says what the agent wrote and nothing
+    else: the key, what it is for, the service and where to get it, each
+    ending as a sentence.  The person decides from that.  The second
+    question's warning went on real asks (the 15 Dec card, PagerDuty) and
+    never on the ask it was written for (HIVENET), so it is gone, not
+    reworded."""
+    model.reply = json.dumps({'issued_by': issuer, 'answer': 'YES'})
+    out = _request_resource()(ask)
+    assert len(model.bodies) == 1, 'the ask was put a second question'
+    (card,) = _cards(world)
+    a = json.loads(ask)
+    alias = '{{secret:' + a['key_name'] + '}}'
+    assert card['reason'] == (
+        f"{a['label']} is needed for {a['used_by']}. {said} "
+        f"Service: {a['service']}. Where to get it: {a['where_to_get']}. "
+        f"It is kept encrypted on this computer; the agent only sees {alias}.")
+    assert alias in out
 
 
-def test_a_refused_ask_is_not_put_the_second_question(world, model):
-    model.reply = NO
-    _request_resource()(INVENTED)
-    assert len(model.bodies) == 1
+def test_each_sentence_on_the_card_ends_once(world, model):
+    """The card joins what the agent wrote: a part it did not end ran into
+    the next one, and a part it did end got a second full stop from the join
+    ("Service: Acme Inc..", review rv_3916 F3, probes H and I)."""
+    model.reply = json.dumps({'issued_by': 'Acme', 'answer': 'YES'})
+    _request_resource()(json.dumps({
+        'resource_type': 'api_key', 'key_name': 'ACME_API_KEY',
+        'label': 'Acme API key', 'service': 'Acme Inc.',
+        'used_by': 'the order sync', 'description': 'To read your orders',
+        'where_to_get': 'Acme dashboard, API keys.'}))
+    (card,) = _cards(world)
+    assert card['reason'] == (
+        "Acme API key is needed for the order sync. To read your orders. "
+        "Service: Acme Inc. Where to get it: Acme dashboard, API keys. "
+        "It is kept encrypted on this computer; the agent only sees "
+        "{{secret:ACME_API_KEY}}.")
+
+
+def test_a_description_without_a_stop_does_not_run_into_the_last_sentence(
+        world, monkeypatch):
+    """Code that asks for its own credential calls request_credential with a
+    description of its own.  The gated-weights ask ends with the repo's page
+    and no stop, so its card read "...accept its terms at
+    https://huggingface.co/<repo> It is kept encrypted..." (review rv_3916
+    F3, probe L).  The card draws its text as plain text, so the stop after
+    the address breaks no link."""
+    monkeypatch.delenv('HEVOLVE_HF_TOKEN', raising=False)
+    from hartos.ai_key_vault import gated_weights_answer
+    gated_weights_answer('org/gated-voice', voice='chatterbox')
+    (card,) = _cards(world)
+    assert card['reason'].endswith(
+        "accept its terms at https://huggingface.co/org/gated-voice. "
+        "It is kept encrypted on this computer; the agent never sees it.")
+
+
+def test_an_ask_code_files_itself_says_where_to_get_it_too(world, monkeypatch):
+    """Code that asks for its own credential may name the service and where
+    the person gets it: ap2 does, for the Cashfree keys a payment link needs.
+    Only the agents' road (request_credential_for_agent) put those on the
+    card, so the owner's Cashfree card and the pending list never said where
+    the keys are (review rv_f6457 M2)."""
+    from integrations.ap2 import ap2_protocol
+    from hartos.ai_key_vault import get_ai_key_vault
+    monkeypatch.delenv(ap2_protocol.CASHFREE_APP_ID, raising=False)
+    ap2_protocol._ask_owner_for_cashfree([ap2_protocol.CASHFREE_APP_ID])
+    said = ("Service: Cashfree Payments (merchant.cashfree.com). Where to get "
+            "it: Cashfree Merchant Dashboard, Payment Gateway, Developers, API Keys.")
+    (card,) = _cards(world)
+    assert card['reason'].endswith(
+        f"{said} It is kept encrypted on this computer; the agent never sees it.")
+    (pending,) = get_ai_key_vault().get_pending_requests()
+    assert pending['description'].endswith(said)
+
+
+def test_each_sentence_on_the_cashfree_card_starts_as_one(world, monkeypatch):
+    """ap2 wrote the Cashfree ask's description as the rest of the label's
+    sentence ("so payers can pay ..."), but the card ends that sentence
+    first, so the owner read "...agents send. so payers can pay through a
+    Cashfree payment link." (the card text in the rv_f6457 M2 red run)."""
+    from integrations.ap2 import ap2_protocol
+    monkeypatch.delenv(ap2_protocol.CASHFREE_SECRET_KEY, raising=False)
+    ap2_protocol._ask_owner_for_cashfree([ap2_protocol.CASHFREE_SECRET_KEY])
+    (card,) = _cards(world)
+    starts = [s[0] for s in re.split(r'(?<=[.!?])\s+', card['reason'])]
+    assert all(c.isupper() for c in starts), card['reason']
 
 
 def test_an_ask_a_person_can_act_on_reaches_them_with_where_to_get_it(world, model):
@@ -274,6 +277,12 @@ def test_an_ask_a_person_can_act_on_reaches_them_with_where_to_get_it(world, mod
     assert 'Sign in at openweathermap.org, then open My API keys' in cards[0]['reason'], (
         'the card does not say where to get the value')
     assert '{{secret:OPENWEATHER_API_KEY}}' in out
+    # The pending list says it too, as it did before the lines moved into
+    # request_credential (review rv_f6457 M2).
+    from hartos.ai_key_vault import get_ai_key_vault
+    (pending,) = get_ai_key_vault().get_pending_requests()
+    assert pending['description'].endswith(
+        'Where to get it: Sign in at openweathermap.org, then open My API keys.')
 
 
 def test_a_credential_the_code_reads_is_asked_without_the_model(world, model):

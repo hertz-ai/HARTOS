@@ -118,7 +118,8 @@ def _drive(tmp_path, gather_reply, *, turn_before=0, first_turn_cloud=None,
     """
     app = flask.Flask('gather_mirror_test')
     persist = MagicMock()
-    chat_messages = MagicMock(persist_and_publish_async=persist)
+    chat_messages = MagicMock(
+        persist_and_publish_async=persist, take_joined_words=lambda environ: [])
     memory = MagicMock()
     graph = MagicMock()
     gather_calls = []

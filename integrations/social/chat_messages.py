@@ -57,6 +57,10 @@ Public API
         The person's side of a /chat turn: kept on the request when the
         message is the person's own, taken once by the reply exit that
         saves both rows.
+
+    keep_joined_words(environ, request, words) -> None
+    take_joined_words(environ) -> list[dict]
+        The same for messages that joined the turn while it ran.
 """
 
 from __future__ import annotations
@@ -483,9 +487,14 @@ def persist_and_publish_async(
     user_id: str,
     role: str,
     content: str,
+    *,
+    before: list[dict] | tuple = (),
     **kwargs: Any,
 ) -> None:
     """Fire-and-forget persist + publish.  Safe on the chat hot path.
+
+    ``before``: rows (persist's own arguments) saved ahead of this one by the
+    same job, so the store keeps their order; two jobs may finish in either.
 
     Submits to a bounded module executor; the caller returns immediately
     with no DB or WAMP latency.  On executor saturation the submit
@@ -495,9 +504,12 @@ def persist_and_publish_async(
     than queue unbounded.
     """
     def _run() -> None:
-        row = persist(user_id, role, content, **kwargs)
-        if row:
-            publish_new(row)
+        for one in (*before, dict(kwargs, user_id=user_id, role=role,
+                                  content=content)):
+            row = persist(one.pop('user_id'), one.pop('role'),
+                          one.pop('content'), **one)
+            if row:
+                publish_new(row)
 
     try:
         _EXECUTOR.submit(_run)
@@ -612,6 +624,8 @@ def persist_external_room_event(
 # request's WSGI environ, so they live and die with that one request; the
 # reply exit takes them once.
 PERSONS_WORDS = 'hartos.persons_words'
+#: The messages that joined the turn while it ran, saved after its own words.
+JOINED_WORDS = 'hartos.joined_words'
 
 
 def is_persons_own_message(request_id, *, channel_context=None, probe=False,
@@ -642,9 +656,37 @@ def keep_persons_words(environ, words, request_id, **kind) -> None:
         environ[PERSONS_WORDS] = words
 
 
+def keep_joined_words(environ, request: dict, words: str) -> None:
+    """Keep ``words`` of ``request``, a message kept while its conversation
+    was busy (hart_intelligence_entry._kept_request) that this running turn
+    then read (hartos.helper.joins_kept_words), on the running request
+    (``environ``): /chat answered it with no words, so it has no reply exit
+    of its own.  The same rule as keep_persons_words; its body names whose it
+    is (/chat put the verified user id there before keeping it), its agent
+    and its device."""
+    body = request['body']
+    if is_persons_own_message(
+            request['request_id'], channel_context=body.get('channel_context'),
+            probe=body.get('probe', False),
+            intermediate=body.get('intermediate', False),
+            channel_type=body.get('channel_type')):
+        environ.setdefault(JOINED_WORDS, []).append({
+            'user_id': str(body['user_id']), 'role': 'user', 'content': words,
+            'prompt_id': body.get('prompt_id'),
+            'request_id': str(request['request_id']),
+            'device_id': body.get('device_id'),
+            'lang': body.get('preferred_lang') or body.get('language')})
+
+
 def take_persons_words(environ) -> str:
     """The words keep_persons_words kept on this request, taken off it so
     one request saves them once; '' when none were kept."""
     if environ is None:
         return ''
     return environ.pop(PERSONS_WORDS, '') or ''
+
+
+def take_joined_words(environ) -> list[dict]:
+    """The rows keep_joined_words kept on this request, in the order sent,
+    taken off it so one request saves them once."""
+    return environ.pop(JOINED_WORDS, [])

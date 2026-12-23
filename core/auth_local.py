@@ -278,6 +278,16 @@ def _origin_host(origin_value: str) -> str:
         return ''
 
 
+def _claimed_origin() -> str:
+    """The page a browser says the request came from: the Origin header, or
+    the Referer when Origin is absent, or '' when there is neither (a
+    non-browser client).  The one reading of that rule for
+    is_safe_csrf_origin and is_this_servers_page, which differ only in which
+    origins they accept."""
+    return (request.headers.get('Origin', '').strip()
+            or request.headers.get('Referer', '').strip())
+
+
 def is_safe_csrf_origin() -> bool:
     """Return True iff the request's Origin/Referer header matches the
     set of trusted same-origin sources for state-changing destructive
@@ -298,9 +308,8 @@ def is_safe_csrf_origin() -> bool:
     ``@require_local_or_token_csrf_safe`` activates this gate; routes
     that keep the original ``@require_local_or_token`` are unchanged.
     """
-    origin_raw = request.headers.get('Origin', '').strip()
-    referer_raw = request.headers.get('Referer', '').strip()
-    if not origin_raw and not referer_raw:
+    claimed = _claimed_origin()
+    if not claimed:
         # Browsers always send at least Origin on cross-origin POST
         # (the spec requires it).  Absence means the request came from
         # a non-browser client — curl, native desktop, server-to-server.
@@ -330,13 +339,78 @@ def is_safe_csrf_origin() -> bool:
             return True
         return False
 
-    # Origin takes priority — when present, it's the authoritative
-    # signal (browsers send a literal "null" string for opaque origins
-    # like file://; that fails _host_allowed correctly).
-    if origin_raw:
-        return _host_allowed(_origin_host(origin_raw))
-    # Fall through: Referer-only path.
-    return _host_allowed(_origin_host(referer_raw))
+    # Origin takes priority (_claimed_origin) — when present, it's the
+    # authoritative signal (browsers send a literal "null" string for
+    # opaque origins like file://; that fails _host_allowed correctly).
+    # Only when it is absent does the Referer decide.
+    return _host_allowed(_origin_host(claimed))
+
+
+def _origin_of(url_value: str) -> str:
+    """An Origin/Referer URL as its origin, ``scheme://host[:port]``,
+    lowercased.  Returns '' on malformed input (and for the opaque origin
+    'null').  _origin_host's sibling for checks that need the port too."""
+    if not url_value:
+        return ''
+    try:
+        parsed = urlparse(url_value)
+    except ValueError:
+        return ''
+    if not parsed.scheme or not parsed.netloc:
+        return ''
+    return f'{parsed.scheme}://{parsed.netloc}'.lower()
+
+
+def is_this_servers_page() -> bool:
+    """True when the request came from the page this server served, or from
+    a non-browser client, and from nothing else.
+
+    Stricter than is_safe_csrf_origin on purpose, for routes that hand out a
+    secret rather than change state (Nunba's /clipboard/latest).
+    is_safe_csrf_origin accepts any loopback host on any port, so a page
+    another program serves on this machine (a dev server, Jupyter) passes
+    it.  Two checks:
+
+      * Host must be a name core.serve.local_server_names gives for this
+        port.  That is the DNS-rebinding barrier: a page on evil.example that
+        re-resolves to 127.0.0.1 still sends Host: evil.example, and a server
+        with no server_names list (Nunba's desktop Hypercorn) does not
+        refuse it first.
+      * Origin, else Referer, when present, must be this exact origin:
+        scheme, host and port.  A cross-origin fetch always sends Origin.
+        No Origin and no Referer is a non-browser client: curl, a scheduler,
+        Cypress's cy.request.
+
+    It says nothing about WHO the caller is: compose it with
+    require_local_or_token (Nunba's routes.auth.require_this_machines_page).
+
+    Pages behind the HART OS shell's proxy are refused, on purpose.  There
+    the browser loads Nunba's page from the Liquid UI shell
+    (integrations/agent_engine/liquid_ui_service.py, nunba_proxy), which
+    sends the request on over the unix socket with Host:
+    core.serve.UNIX_SOCKET_SERVER_NAME and the browser's Origin and Referer
+    unchanged: the shell's origin (http://localhost:6800 by default), never
+    http://nunba.  That the request came over the socket is knowable from
+    the request itself (no peer address and the socket's Host: _peer).
+    Which origin is the shell's is not: the shell's port is node
+    configuration (hart.liquidUI.port) that the Nunba daemon is not given,
+    and the proxy drops the browser's Host, so there is nothing to hold the
+    claimed origin against.  Accepting a loopback origin on any port instead
+    would let through the pages of other programs on this machine that this
+    check exists to refuse.  So inside the shell a route behind this check
+    answers no browser page; a non-browser caller on the socket (no Origin,
+    no Referer) still passes.  Accepting the shell's page needs the shell's
+    origin handed to the daemon first (review of HARTOS #179).
+    """
+    from core.serve import local_server_names
+    port = str(request.environ.get('SERVER_PORT') or '80')
+    host = request.host
+    if host not in local_server_names([f'0.0.0.0:{port}']):
+        return False
+    claimed = _claimed_origin()
+    if not claimed:
+        return True
+    return _origin_of(claimed) == f'{request.scheme}://{host}'.lower()
 
 
 def require_local_or_token(f):

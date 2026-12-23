@@ -148,7 +148,10 @@ def test_a_kept_message_is_still_on_the_persons_record():
         kept_calls = getattr(fi._response_router, call).call_args_list
         assert len(kept_calls) == 1, f'{call}: {len(kept_calls)} for a kept message'
         assert kept_calls == getattr(replied._response_router, call).call_args_list
-    fi._response_router.log_user_message.assert_called_once_with(1, 'discord', 'hello')
+    # Under the agent the message was for, so that agent's history holds the
+    # person's side too (#342, rv_342c F3).
+    fi._response_router.log_user_message.assert_called_once_with(
+        1, 'discord', 'hello', prompt_id=fi.default_prompt_id)
 
 
 def test_a_chat_answer_with_no_words_that_is_not_kept_still_gets_the_fallback():

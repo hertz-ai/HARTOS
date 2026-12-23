@@ -233,6 +233,11 @@ def device_token_user(claims):
     return None if user in (None, '') else str(user)
 
 
+def device_token_name(claims):
+    """The name a phone gives itself, as the owner is shown it; '' for none."""
+    return ' '.join(str((claims or {}).get('username') or '').split())[:100]
+
+
 def verify_device_jwt(db, token: str, owner_id: str) -> dict:
     """Verify a hive-shaped token from a person's phone against the key the
     desktop owner allowed for it (#111).
@@ -272,7 +277,7 @@ def verify_device_jwt(db, token: str, owner_id: str) -> dict:
     Returns ``{'status': 'ok', 'payload': ..., 'public_key': ...}``,
     ``{'status': 'pending', 'public_key': ..., 'claims': ...}`` (no grant
     yet, REALLOW or SWITCH: the caller files the ask), ``{'status':
-    'denied', 'public_key': ...}`` (the owner said no; to a switch:
+    'denied', 'public_key': ..., 'claims': ...}`` (the owner said no; to a switch:
     SWITCH_DENIED), ``{'status': UPDATE_APP, 'public_key': ...}``, or
     ``{'status': 'invalid'}`` (not a device token, or the signature does
     not verify).
@@ -325,7 +330,7 @@ def verify_device_jwt(db, token: str, owner_id: str) -> dict:
                         "as %s", granted_key[:16], bound or 'no account',
                         signed_as)
             return {'status': 'denied', 'reason': said_no,
-                    'public_key': granted_key}
+                    'public_key': granted_key, 'claims': payload}
         logger.warning("device %s... is allowed as %s and signed as %s; not "
                        "admitted, the owner is asked (%s)", granted_key[:16],
                        bound or 'no account', signed_as, asked)
@@ -370,7 +375,7 @@ def file_device_access_ask(db, owner_id: str, public_key: str, claims: dict) -> 
     switch_from = (bound.paired_user_id if bound is not None
                    and bound.paired_user_id not in (None, account) else None)
     reconfirm = bound is not None and bound.paired_user_id is None
-    name = ' '.join(str(claims.get('username') or '').split())[:100]
+    name = device_token_name(claims)
     ConsentService.request_consent(
         db, owner_id, 'device_access', scope=scope,
         reason=_device_ask_reason(db, owner_id, name, account,

@@ -43,6 +43,18 @@ OFFLINE_ROW = ("venv install failed: pip install 'huggingface_hub>=0.27.0,<0.29.
                "that satisfies the requirement huggingface_hub<0.29.0,>=0.27.0 (from "
                "versions: none)\\nERROR: No matching distribution found for "
                "huggingface_hub<0.29.0,>=0.27.0\\n'")
+# The neutts row on this machine (#412), verbatim from model_catalog.json
+# after the 21 Dec try: llama-cpp-python's sdist unpacks a file at a
+# 262-character path, and pip's tail ends in its hint that Windows Long
+# Path support is off.
+NEUTTS_LONG_PATH_ROW = ("venv install failed: pip install 'neutts[all]' failed after 3 "
+                        'attempts: rc=1 tail="a686498ba0b3500ae405be7a\\\\\\\\vendor\\\\\\\\llama.c'
+                        'pp\\\\\\\\ui\\\\\\\\apps\\\\\\\\chat\\\\\\\\src\\\\\\\\lib\\\\\\\\components\\\\\\\\app\\\\\\\\cha'
+                        't\\\\\\\\ChatAttachments\\\\\\\\ChatAttachmentsList\\\\\\\\ChatAttachmentsList'
+                        "Item\\\\\\\\ChatAttachmentsListItemMcpPrompt.svelte'\\nHINT: This "
+                        'error might have occurred since this system does not have Windows '
+                        'Long Path support enabled. You can find information on how to '
+                        'enable this at https://pip.pypa.io/warnings/enable-long-paths\\n\\n"')
 
 
 @pytest.fixture
@@ -137,6 +149,23 @@ def test_a_package_that_cannot_build_stays_skipped_for_the_build(tmp_path, build
     build still tries it once."""
     path = tmp_path / 'c.json'
     _catalog(path).mark_setup_failed('tts-better', MELOTTS_ROW)
+    cat = _catalog(path)
+    later = mc.time.time() + mc.SETUP_FAILURE_TTL_S + 1
+    monkeypatch.setattr(mc.time, 'time', lambda: later)
+    assert cat.get('tts-better').setup_failure_current() is True
+    assert _pick(cat) == 'tts-other'
+    monkeypatch.setattr(mc, '_BUILD', ['build-B'])
+    assert cat.get('tts-better').setup_failure_current() is False
+
+
+def test_a_path_too_long_for_windows_stays_skipped_for_the_build(tmp_path, build_a, no_vault_key, monkeypatch):
+    """#412: neutts[all] fails on this machine the same way on every try;
+    0 of 167 tries installed.  Its row lapsed after a day, so the same
+    build tried again: 2 of the 6 tries from 18 to 21 Dec followed only
+    that lapse.  pip's hint "Windows Long Path support" is kept for the
+    build like the melotts failure; a newer build still tries it once."""
+    path = tmp_path / 'c.json'
+    _catalog(path).mark_setup_failed('tts-better', NEUTTS_LONG_PATH_ROW)
     cat = _catalog(path)
     later = mc.time.time() + mc.SETUP_FAILURE_TTL_S + 1
     monkeypatch.setattr(mc.time, 'time', lambda: later)

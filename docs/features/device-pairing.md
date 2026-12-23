@@ -73,9 +73,21 @@ Environment variables for headless mode:
 | `HEVOLVE_FORCE_TIER` | auto-detected | Force capability tier (e.g. `embedded`) |
 | `HEVOLVE_GOSSIP_BANDWIDTH` | auto from tier | Override gossip bandwidth profile |
 
-## Pairing Code (When Auto-Discovery Fails)
+## Phone Code (a Phone and Its Owner's Desktop, Any Network)
 
-When devices cannot see each other on the LAN (different networks, firewalled, behind carrier NAT), users can pair manually using a short alphanumeric code.
+A phone signed in to the same account as the desktop is added by a code, on the same Wi-Fi or not. Nobody types an address.
+
+1. The phone makes an 8-character code, shows it, and listens on a relay inbox that only the code and the account lead to (`phone_code_keys`, scrypt).
+2. The owner types the code on the desktop: `POST /api/social/channels/pair/verify` with `device: true`. Only the owner may, only at that computer, and only when it is signed in to an account (a guest is asked to sign in).
+3. The desktop sends its own relay inbox and public keys to that inbox, with a proof made from the code, every 3 seconds for a minute.
+4. The phone checks the proof, keeps the desktop, and dials it over the relay as it always does. While its code is open its device token carries one more signed claim, `pair`, its own proof.
+5. The desktop's device verifier grants `device_access` to the phone that proves the code. No Allow card is shown: typing the code was the yes, and it also ends an earlier Block.
+
+A code lasts 15 minutes, admits one phone, and works once. It is held in memory, never sent, and never logged. Any other phone still gets the Allow card.
+
+## Pairing Code (a Chat Channel)
+
+This code links a chat channel (WhatsApp, Telegram, ...) to a user. It does not add a phone; see Phone Code above.
 
 ### How It Works
 

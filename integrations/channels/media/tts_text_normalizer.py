@@ -728,44 +728,18 @@ def _has_residual_tokens(text: str) -> bool:
     return bool(_RESIDUAL_PATTERN.search(text))
 
 
-_BUS = None  # the one bus the fallback below builds (see there)
-
-
 def _get_model_bus():
-    """Resolve the local ModelBus singleton.
-
-    Tries legacy module-level accessors first (used by several other
-    call sites), then falls back to constructing ModelBusService lazily.
-    Returns None if the model_bus module is absent or construction fails
-    — caller MUST handle None gracefully.
+    """The process's one local ModelBus (model_bus_service keeps it), or
+    None when the module is absent or the bus cannot be built; the caller
+    MUST handle None.
     """
     try:
-        from integrations.agent_engine import model_bus_service as _mbs
-    except ImportError:
+        from integrations.agent_engine.model_bus_service import (
+            get_model_bus_service)
+    except ImportError as e:
+        logger.debug(f'model bus module unavailable: {e}')
         return None
-    # Prefer whatever accessor the rest of the codebase agrees on
-    for attr in ('get_model_bus', 'get_model_bus_service'):
-        fn = getattr(_mbs, attr, None)
-        if callable(fn):
-            try:
-                return fn()
-            except Exception as e:
-                logger.debug(f'{attr}() failed: {e}')
-    # Fallback: construct directly, ONCE.  A new bus starts with no backends,
-    # so each call re-ran discovery (its health probes, in a row) before the
-    # model was even asked: the likely cause of a clean-up holding a voice
-    # reply for 16.6 s (hevolve-66e6's 24 h log audit K8 and review D2,
-    # 28 Nov 2026).  One kept bus discovers once, and again on its own when
-    # every backend it knows is dead (ModelBusService._route_llm).
-    global _BUS
-    if _BUS is not None:
-        return _BUS
-    try:
-        _BUS = _mbs.ModelBusService()
-        return _BUS
-    except Exception as e:
-        logger.debug(f'ModelBusService() failed: {e}')
-        return None
+    return get_model_bus_service()
 
 
 def _llm_normalize(text: str, lang: str,

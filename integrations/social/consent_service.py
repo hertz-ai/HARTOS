@@ -1566,7 +1566,8 @@ class ConsentService:
 
     @staticmethod
     def grant_consent(db, user_id: str, consent_type: str,
-                      scope: str = '*', agent_id=None, paired_user_id=None):
+                      scope: str = '*', agent_id=None, paired_user_id=None,
+                      label=None):
         """Grant consent — APPEND-ONLY.
 
         A phone's grant (device_access) admits it as one account: the one
@@ -1574,6 +1575,8 @@ class ConsentService:
         answer route passes from the ask its request_id names), else
         paired_on_file's.  A grant for another account than the phone's
         open link acts as closes that link after the commit (rv_2c18).
+        ``label`` names a phone granted with no ask on file to take the
+        name from (paired by its code).
 
         Always inserts a NEW ``UserConsent`` row.  The audit trail of
         WHEN a consent was granted is immutable history — never
@@ -1685,7 +1688,7 @@ class ConsentService:
             granted=True,
             granted_at=now,
             # a phone keeps the name its ask was filed under (#111)
-            label=(ConsentService._label_on_file(db, user_id, consent_type, scope)
+            label=(label or ConsentService._label_on_file(db, user_id, consent_type, scope)
                    if consent_type == 'device_access' else None),
             # ... and the account it asked as, the one it is admitted as (#306)
             paired_user_id=((str(paired_user_id) if paired_user_id is not None

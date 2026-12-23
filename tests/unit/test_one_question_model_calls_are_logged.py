@@ -5,7 +5,7 @@ outbound hook (core.llm_outbound_logger.install) patches httpx and urllib
 only, so these calls were on neither the outbound log nor the audit trail
 ('llm_call'): the flow-goal judge (core.flow_progress.settle:
 flow_goal_checkable, flow_goal_met, flow_weakest) and the credential-ask
-checks (hartos.ai_key_vault: credential_ask_check, credential_ask_use).
+check (hartos.ai_key_vault: credential_ask_check).
 ask_model_json now logs through the hook's own writer, log_outbound, and
 answers exactly as before.
 
@@ -75,7 +75,7 @@ def test_an_answered_call_is_logged_once_with_its_body_and_status(wire):
 
 
 @pytest.mark.parametrize('name', ['flow_goal_checkable', 'flow_goal_met', 'flow_weakest',
-                                  'credential_ask_check', 'credential_ask_use'])
+                                  'credential_ask_check'])
 def test_every_callers_question_is_logged_under_its_own_name(wire, name):
     _ask(name)
     assert [f['source'] for _b, f in wire.logged] == [f'llm_json.{name}']

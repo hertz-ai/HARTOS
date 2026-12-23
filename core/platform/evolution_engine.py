@@ -318,7 +318,9 @@ class EvolutionEngine:
                         f'Affected subsystems: {analysis.get("affected_subsystems", [])}. '
                         f'Anti-patterns found: {[ap.get("pattern") for ap in anti_patterns]}.')
                     result = bus.infer(prompt=prompt)
-                    if result and 'response' in result:
+                    # A bus that reached no model still answers with a
+                    # 'response' key (None, beside its 'error').
+                    if result and result.get('response'):
                         suggestions.append(result['response'])
             except Exception:
                 pass  # AI suggestions are best-effort
