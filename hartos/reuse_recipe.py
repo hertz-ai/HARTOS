@@ -71,7 +71,9 @@ from PIL import Image
 
 from flask import current_app
 from hartos.helper import ToolMessageHandler, strip_json_values, get_time_based_history, retrieve_json, load_vlm_agent_files, _is_terminate_msg, answered_call_ids, give_judge_view, MEDIA_REPLY_KEY
-from core.llm_outbound_logger import ContextFit, wire_fits
+from core.llm_outbound_logger import (
+    ContextFit, OUTPUT_TOKEN_FLOOR, request_message_room, turn_message_room, wire_fits)
+from core.token_utils import with_short_forms
 
 
 def _normalize_flow_recipe(config):
@@ -417,7 +419,7 @@ from hartos.lifecycle_hooks import (
     held_step_reply, escalation_answer_for, CARD_ANSWER_KEY,
     ready_tool_jobs,
 )
-from hartos.cultural_wisdom import get_cultural_prompt
+from hartos.cultural_wisdom import get_cultural_prompt, get_cultural_prompt_compact
 
 
 class ActionExecutionStatus(Enum):
@@ -576,6 +578,9 @@ class Action:
         # Empty for a new session's action 1; a later run's action 1 gets
         # its own window at the run boundary (_reuse_start_run).
         self.evidence_seen_call_ids = set()
+        # What the reply that closed the current action's last sub-step was
+        # (_reuse_substep_reply_repeats); None once the action moves.
+        self.substep_reply = None
         # Action id whose named tools ALL returned empty, stamped as that
         # action finishes; None when the last one got data (or ran no tool).
         self.evidence_vacuous_action = None
@@ -2263,6 +2268,16 @@ def create_agents_for_role(user_id: str, prompt_id):
 # Guarded by tests/unit/test_vlm_response_is_read_as_produced.py.
 
 
+def _leaves_messages_their_room(system_prompt: str, config_list) -> bool:
+    """True when a request that carries ``system_prompt`` on ``config_list``'s
+    model still leaves its messages the floor the wire promises them
+    (turn_message_room), so a tool result is not cut to make room for the
+    instructions.  Always True for a hosted model, which is never trimmed."""
+    floor = turn_message_room(config_list)
+    return floor is None or request_message_room(
+        config_list, system_prompt, max_tokens=OUTPUT_TOKEN_FLOOR) >= floor
+
+
 def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantAgent, autogen.UserProxyAgent]":
     """Create new assistant & user proxy agents for a user with basic configuration."""
     user_prompt = f'{user_id}_{prompt_id}'
@@ -2611,11 +2626,8 @@ def create_agents_for_user(user_id: str, prompt_id) -> "Tuple[autogen.AssistantA
     # its own search queries (measured live 2026-09-05, agent 18088688973).
     # State today's date as ground truth so current/future-year work is treated
     # as real and searchable.  Reused for the StatusVerifier below (one source).
-    _date_ctx = (
-        f"CURRENT DATE: today is {datetime.now().strftime('%A, %B %d, %Y')}. "
-        f"Treat this as the present; do NOT assume an earlier year or refuse a "
-        f"task as 'in the future'. Current-year information is real and searchable."
-    )
+    # group_turn gives every seat the line again on the day of each turn.
+    _date_ctx = helper_fun.current_date_line()
     # Singing (owner 28 Nov 2026): every agent is told how to sing, whatever
     # it was made for.  Always, not per turn: this prompt is built once and
     # kept for the agent's later turns.  The tags never reach a reader
@@ -2701,6 +2713,16 @@ You are a helpful {AGENT_ROLE}. Your primary role is to assist the user efficien
         When writing code, always print the final response just before returning it.
         Note: Other agents do not have access to these actions or recipe information. Ensure you provide them with the necessary context and related information to perform the required actions.
     '''
+    # On a small window the instructions took the room of the tool result the
+    # reply is written from.  Live 2026-12-22 (Weather Buddy, 8,192 tokens):
+    # 248 of 397 characters reached the model and it made up a temperature.
+    # The cultural block goes to its short form when the prompt would leave
+    # the messages less than their floor, as a goal prompt's blocks do
+    # (goal_manager._fit_to_served_window).  A hosted-only turn keeps the
+    # full text; one that can fall back to the local model fits that one.
+    agent_prompt = with_short_forms(
+        agent_prompt, ((get_cultural_prompt(), get_cultural_prompt_compact()),),
+        lambda p: _leaves_messages_their_room(p, llm_config['config_list']))
     if role == '':
         role = 'Assistant'
     else:
@@ -7812,7 +7834,8 @@ def _reuse_complete_pending_subtask(user_prompt, action_id, ledgers=None):
     Hop 4 of the flow core/constants.py:1124-1128 writes down --
     add_subtasks() -> get_pending_subtasks() -> execute each ->
     check_and_unblock_parent() -> parent completes -- and the only hop never
-    wired.  check_and_unblock_parent has zero call sites in hartos/ or core/.
+    wired.  This function never calls check_and_unblock_parent; only
+    _reuse_skip_substeps does, for sub-steps it ends without running them.
 
     It could not have worked as written, either.  MEASURED 2026-09-10 against
     the real SmartLedger:
@@ -7865,6 +7888,41 @@ def _reuse_complete_pending_subtask(user_prompt, action_id, ledgers=None):
                f"-> {ledger.tasks[child.task_id].status.value} "
                f"for session: {user_prompt}")
     return done
+
+
+def _reuse_substep_reply_repeats(user_prompt, action_id, group_chat):
+    """True when the reply that closed this sub-step is word for word the one
+    that closed the sub-step before it, in the same turn, with no tool call
+    added between the two (#415).  Remembers this reply for the next verdict.
+
+    Exact text only.  Tool calls are compared by id over the lists the
+    completion gate reads.  A verdict with no written reply behind it never
+    repeats, and the first one of a turn never does: a first reply can be a
+    working note for the sub-steps that follow it."""
+    reply = _reuse_written_answer(group_chat)
+    text = reply.get('content') if isinstance(reply, dict) else None
+    now = None
+    if text:
+        now = (action_id, _reuse_turn_request_id(user_prompt), text,
+               _reuse_present_call_ids(_reuse_evidence_msg_lists(
+                   group_chat, getattr(group_chat, 'agents', None) or [])))
+    task = user_tasks[user_prompt]
+    repeats = now is not None and now == task.substep_reply
+    task.substep_reply = now
+    return repeats
+
+
+def _reuse_skip_substeps(user_prompt, substeps):
+    """End ``substeps`` as SKIPPED ("not needed anymore"), never as done, and
+    free the parent they block, so it can advance or take the person's wait.
+    False when the ledger refused one: the caller then steers as before."""
+    ledger = user_ledgers[user_prompt]
+    if not all([ledger.skip_task(t.task_id, 'the same reply came back for it')
+                for t in substeps]):
+        return False
+    if check_and_unblock_parent(user_prompt, substeps[-1].task_id, user_ledgers):
+        ledger.save()
+    return True
 
 
 def _reuse_tool_to_force(user_prompt, action_id):
@@ -8054,9 +8112,6 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
     _outstanding = get_pending_subtasks(user_prompt, int(action_id), user_ledgers) \
         if LedgerTaskStatus is not None else []
     if _outstanding:
-        _next_sub = _outstanding[0]
-        if advanced_latch is not None:
-            advanced_latch.discard(action_id)
         # A step whose question to the person is out waits for the answer
         # before its own sub-steps run: they are the model's split of this
         # step and some need the reply ("Once the child's name is received,
@@ -8069,24 +8124,46 @@ def _advance_or_steer(user_prompt, action_id, reason, prompt_id,
         # The turn that brings the person's reply to that question works
         # the sub-steps the reply was waited for, unless one of them asks
         # again (_reuse_hold_substeps_for_the_reply, the rule BREAKDOWN uses).
-        if _reuse_hold_substeps_for_the_reply(
-                user_prompt, action_id, getattr(manager, 'groupchat', None)):
+        _group_chat = getattr(manager, 'groupchat', None)
+        if _reuse_hold_substeps_for_the_reply(user_prompt, action_id, _group_chat):
+            if advanced_latch is not None:
+                advanced_latch.discard(action_id)
             current_app.logger.info(
                 f"[SUBTASK-HOLD] action {action_id} keeps {len(_outstanding)} unrun "
                 f"subtask(s) for the person's reply; ending the turn for "
                 f"session: {user_prompt}")
             return False
+        # The same reply again, with no tool run between, does no work for the
+        # sub-steps that are left: steering them drew it at least 4 times in
+        # one turn (live 22 Dec 2026, agent 361, 17 model calls, ~107 s).
+        # They end here and the step goes to the gate below, which returns
+        # the written answer, has an owed tool run, or advances.  Not when a
+        # part that is left names a tool besides the send: the gate reads only
+        # the step's words, so that tool would never be asked for (rv_79b0 M1).
+        if not (_closed_subtask
+                and _reuse_substep_reply_repeats(user_prompt, action_id, _group_chat)
+                and _reuse_names_only_the_ask_tool(_reuse_registered_and_referenced_tools(
+                    list(getattr(_group_chat, 'agents', None) or []),
+                    ' '.join(str(t.description) for t in _outstanding).lower())[1])
+                and _reuse_skip_substeps(user_prompt, _outstanding)):
+            _next_sub = _outstanding[0]
+            if advanced_latch is not None:
+                advanced_latch.discard(action_id)
+            current_app.logger.info(
+                f"[SUBTASK-HOLD] action {action_id} keeps {len(_outstanding)} unrun "
+                f"subtask(s) (closed={_closed_subtask}); steering "
+                f"'{str(_next_sub.description)[:60]}' instead of advancing "
+                f"for session: {user_prompt}")
+            _narrow_assistant_to_current_action(user_prompt)
+            chat_instructor.initiate_chat(
+                recipient=manager,
+                message=(_REUSE_SUBTASK_STEER_PREFIX + str(_next_sub.description)),
+                clear_history=False, silent=False)
+            return True
         current_app.logger.info(
-            f"[SUBTASK-HOLD] action {action_id} keeps {len(_outstanding)} unrun "
-            f"subtask(s) (closed={_closed_subtask}); steering "
-            f"'{str(_next_sub.description)[:60]}' instead of advancing "
-            f"for session: {user_prompt}")
-        _narrow_assistant_to_current_action(user_prompt)
-        chat_instructor.initiate_chat(
-            recipient=manager,
-            message=(_REUSE_SUBTASK_STEER_PREFIX + str(_next_sub.description)),
-            clear_history=False, silent=False)
-        return True
+            f"[SUBTASK] action {action_id}: the reply that closed the last "
+            f"sub-step came back unchanged; {len(_outstanding)} skipped, the "
+            f"gate decides for session: {user_prompt}")
 
     next_action_id, advanced = _advance_reuse_action(
         user_prompt, action_id, reason, prompt_id,
@@ -8190,6 +8267,7 @@ def _stamp_action_evidence_watermark(user_prompt):
         seen = _reuse_present_call_ids(
             _reuse_evidence_msg_lists(gc, getattr(gc, 'agents', None) or []))
         user_tasks[user_prompt].evidence_seen_call_ids = seen
+        user_tasks[user_prompt].substep_reply = None
         _ctx_safe_log('info',
                       f"[FAB-GUARD] watermark for action "
                       f"{user_tasks[user_prompt].current_action}: "

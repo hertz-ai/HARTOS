@@ -273,11 +273,52 @@ class TestThePageIsTold:
         _run(svc, page)
         assert _told(page) == ['video_pause']
 
-    def test_nobody_needs_it_its_frames_are_dropped(self, svc):
+    def test_nobody_needs_it_a_frame_that_still_arrives_is_kept(self, svc):
+        """Owner 2026-12-22: "as long as the light blinks it shd caption".
+        A frame that arrives means the camera is on, so the caption loop
+        gets it; the page is still told, once, to free the camera."""
         page = _Page([USER, 'video_start', _jpeg(), _jpeg()])
         _run(svc, page)
         assert _told(page) == ['video_pause'], 'told once'
-        assert svc.store._frames.get(USER) is None
+        assert len(svc.store._frames[USER]) == 2
+
+    @pytest.mark.parametrize('opening', [
+        ['video_hold', USER, 'video_start'], [USER, 'video_hold', 'video_start']])
+    def test_a_camera_the_person_holds_open_is_never_paused(self, svc, opening):
+        """Video Mode: the person opened the camera to be seen, whatever
+        agent they talk to and whatever its plan says."""
+        page = _Page(opening + [_jpeg(), _jpeg()])
+        _run(svc, page)
+        assert list(svc.store._frames) == [USER], 'the word is never the user id'
+        assert len(svc.store._frames[USER]) == 2
+        assert _told(page)[-1:] in ([], ['video_resume'])
+
+    def test_held_before_the_user_id_the_page_is_told_nothing(self, svc):
+        """The page says it first, so the light does not go off and on."""
+        page = _Page(['video_hold', USER, 'video_start', _jpeg()])
+        _run(svc, page)
+        assert _told(page) == []
+
+    def test_a_held_camera_still_gives_way_to_the_persons_phone(self, svc):
+        svc.store.put_frame(USER, _jpeg(), source='device:3f9a 1c02 77de b4e1')
+        page = _Page(['video_hold', USER, 'video_start', _jpeg()])
+        _run(svc, page)
+        assert _told(page) == ['video_pause']
+        assert len(svc.store._frames[USER]) == 1, "only the phone's"
+
+    def test_a_frame_is_kept_as_it_was_sent(self, svc, reuse):
+        """As POST /api/vision/frame keeps it.  Each was denoised on the
+        socket's event loop, about a second a frame, so a page sending 5 a
+        second fell ever further behind what the camera showed."""
+        reuse._visual_turn_running[(USER, AGENT)] = time.monotonic()
+        sent = _jpeg()
+        _run(svc, _Page([USER, 'video_start', sent]))
+        assert svc.store.get_frame(USER) == sent
+
+    def test_bytes_that_are_no_picture_are_not_kept(self, svc, reuse):
+        reuse._visual_turn_running[(USER, AGENT)] = time.monotonic()
+        _run(svc, _Page([USER, 'video_start', b'not a jpeg']))
+        assert svc.store.get_frame(USER) is None
 
     def test_while_nobody_needs_it_the_heartbeat_gets_no_resume(self, svc, monkeypatch):
         import integrations.vision.vision_service as vsmod
@@ -316,7 +357,7 @@ class TestThePageIsTold:
                      between={4: the_turn_ends})
         _run(svc, page)
         assert _told(page) == ['video_pause']
-        assert len(svc.store._frames[USER]) == 2
+        assert len(svc.store._frames[USER]) == 3, 'the last one too: it arrived'
 
     def test_on_every_frame_the_need_is_asked_at_most_once_per_recheck(self, svc, reuse, monkeypatch):
         import core.agent_tools as tools
@@ -364,8 +405,7 @@ def _the_note_goes_quiet(svc, user=USER):
 
 class TestAPausedPageIsStillThePersonsCamera:
     """#402 (rv_f1 F1 on 6c65895f9).  No agent needs the camera, so the page
-    on this socket is told to pause and its frames are dropped before the
-    store.  The store held nothing of it, so the door of a step that names
+    on this socket is told to pause and frees its camera.  The store held nothing of it, so the door of a step that names
     its tools read "no camera" and never offered the camera tool, which is
     the designed way to wake a paused page.  The paused page is now noted in
     the store as the person's camera (no bytes kept), the way a phone that
@@ -379,11 +419,10 @@ class TestAPausedPageIsStillThePersonsCamera:
         assert svc.store.camera_feed_live(USER) is True
 
     def test_a_page_that_keeps_sending_while_paused_is_the_persons_camera(self, svc):
-        """The Windows and Linux page ignores video_pause and keeps sending."""
+        """A frame on its way when the page was told to pause."""
         page = _Page([USER, 'video_start', _jpeg(), _jpeg()],
                      between={2: lambda: _the_note_goes_quiet(svc)})
         _run(svc, page)
-        assert svc.store._frames.get(USER) is None, 'the premise: dropped'
         assert svc.store.camera_feed_live(USER) is True
 
     def test_a_paused_pages_heartbeat_keeps_it_the_persons_camera(self, svc):
@@ -696,7 +735,7 @@ class TestTheChatCameraTool:
         """The measured defect: the page is told to free its camera before its
         first frame, so the store holds nothing and the camera never
         "stopped"; get_frame then handed the camera question the desktop."""
-        page = _Page([USER, 'video_start', _jpeg(), _jpeg()])
+        page = _Page([USER, 'video_start'])
         _run(chat_tool.svc, page)
         assert _told(page) == ['video_pause'] and chat_tool.store.get_frame(USER) is None
         _owner_answers(monkeypatch, 'OWNER_ALLOWED')

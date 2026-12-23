@@ -2217,8 +2217,15 @@ class ModelLifecycleManager:
                 )
                 ok = config.start_server()
             finally:
+                # Closed as not served, whatever the start answered: this say only held the room
+                # through the stop.  start_server closes its own start, as served only when it
+                # spawned the server; a start that reused one (another start's, on the port) spawned
+                # nothing, and an ok from it here wrote this restart's mode over the mode that
+                # serves (rv_324a M1; installed #60, 20 Dec 15:24 IST: llm_mode 'gpu' over a
+                # cpu_projector server, so the give-back did nothing and the next step down
+                # restarted into the mode it had).
                 if said:
-                    config._chat_model_start_ended(ok, said)
+                    config._chat_model_start_ended(False, said)
             if ok:
                 logger.info(
                     f"[LLM-WATCHDOG] Nunba LLM restart SUCCEEDED on port "

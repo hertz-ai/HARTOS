@@ -606,7 +606,6 @@ class _JobHandle(JobHandle):
 
 _JOB = _JobHandle()
 
-
 # -- Supervisor lifecycle ---------------------------------------------
 from core.process_supervisor import ProcessSupervisor
 

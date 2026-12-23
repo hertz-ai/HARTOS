@@ -4,7 +4,7 @@ import sys
 # before any loop exists (the reason is in the function's docstring).
 from core.event_loop import use_selector_loop_policy
 use_selector_loop_policy()
-from core.subprocess_safe import run_bounded
+from core.subprocess_safe import call_bounded, run_bounded
 from core.tool_refusal import ToolRefused  # a tool's refusal (D2)
 from core.platform_paths import under_test as _under_test
 import io
@@ -98,8 +98,10 @@ del _md_safe
 # requests + peer_discovery + telemetry) for the rest of the process
 # lifetime.
 #
-# Fix: import `GPT2TokenizerFast` from its underlying submodule and
-# write it to ``transformers.__dict__`` BEFORE any lazy lookup fires.
+# Fix: import `GPT2TokenizerFast` from its underlying submodule (on
+# transformers 5, which has no *_fast modules, the GPT2Tokenizer that 5.x
+# itself answers with) and write it to ``transformers.__dict__`` BEFORE
+# any lazy lookup fires.
 # Once the attribute is bound, `hasattr()` short-circuits at the dict
 # and never calls `__getattr__`.  Every downstream caller gets the
 # bound class via plain dict lookup, no recursion.
@@ -111,22 +113,12 @@ del _md_safe
 # not Nunba: it must run before HARTOS's own
 # `from langchain_classic.llms import OpenAI` (next stmt below) AND
 # before any consumer's deferred bootstrap touches transformers.
-try:
-    import transformers as _tf_safe
-    from transformers.models.gpt2.tokenization_gpt2_fast import (
-        GPT2TokenizerFast as _GPT2TokenizerFast_direct,
-    )
-    if not hasattr(_tf_safe, '__dict__') or \
-            'GPT2TokenizerFast' not in _tf_safe.__dict__:
-        _tf_safe.__dict__['GPT2TokenizerFast'] = _GPT2TokenizerFast_direct
-    del _tf_safe, _GPT2TokenizerFast_direct
-except Exception:
-    # If transformers isn't installed or moved the symbol, fall through.
-    # Worker threads will hit the lazy path and pay the recursion once;
-    # bad but not fatal (and surfaced via the hartos_init_error.log).
-    import logging as _early_logging
-    _early_logging.getLogger(__name__).warning(
-        "transformers GPT2 tokenizer defang skipped (symbol absent/moved)", exc_info=True)
+#
+# The bind lives in ONE place, core/_transformers_lazy_guard.py, which also
+# runs it when transformers loads; this call is idempotent.  It used to be a
+# second inline copy here, with no transformers-5 branch (review of #142).
+from core._transformers_lazy_guard import bind_gpt2_tokenizer_fast
+bind_gpt2_tokenizer_fast()
 
 # ── Defang transformers `_LazyModule.__getattr__` re-entry recursion ──
 #
@@ -191,65 +183,14 @@ except Exception:
 # released transformers carries the upstream fix, this monkey-patch
 # becomes vestigial and can be removed.  Track via
 # ``memory/feedback_transformers_lazy_module_patch.md``.
-try:
-    import threading as _tf_threading
-    from transformers.utils import import_utils as _tf_import_utils
-
-    _tf_lazy_module_class = getattr(_tf_import_utils, '_LazyModule', None)
-    if _tf_lazy_module_class is not None and not getattr(
-            _tf_lazy_module_class, '_hartos_reentry_guarded', False):
-        _orig_getattr = _tf_lazy_module_class.__getattr__
-        _resolving = _tf_threading.local()
-
-        # Bind both the original method AND the threading.local() store
-        # via default arguments so the closure carries its own
-        # references.  Module-body cleanup (`del _orig_getattr` etc.)
-        # below is then safe — without this, Python's closure-by-name
-        # lookup would NameError when the lazy module later actually
-        # invokes __getattr__ at runtime (symptom:
-        # ``Tier-1 FAILED — name '_orig_getattr' is not defined``).
-        def _hartos_reentry_guarded_getattr(
-                self, name, _orig=_orig_getattr, _local=_resolving):
-            in_progress = getattr(_local, 'set', None)
-            if in_progress is None:
-                in_progress = set()
-                _local.set = in_progress
-            key = (id(self), name)
-            if key in in_progress:
-                # Same (module, name) re-entry on this thread —
-                # ``hasattr`` probe inside ``__getattr__``.  The
-                # caller is asking "is this already bound?"; we are
-                # mid-resolution so the answer is "not yet".  Raising
-                # AttributeError tells hasattr→False, which is the
-                # semantic the caller wanted.
-                raise AttributeError(
-                    f"module {self.__name__!r} has no attribute {name!r} "
-                    f"(HARTOS re-entry guard: same-name __getattr__ "
-                    f"recursion broken)"
-                )
-            in_progress.add(key)
-            try:
-                return _orig(self, name)
-            finally:
-                in_progress.discard(key)
-
-        _tf_lazy_module_class.__getattr__ = _hartos_reentry_guarded_getattr
-        _tf_lazy_module_class._hartos_reentry_guarded = True
-    # NOTE: not deleting _orig_getattr / _resolving — the patched
-    # method's default args already hold references; deleting the
-    # module-scope names would leave them dangling at module-body cleanup
-    # but otherwise harmless.  Leave them visible (underscore-prefixed,
-    # excluded from `from … import *` semantics) to keep the call site
-    # debuggable via dir().
-    del _tf_threading, _tf_import_utils, _tf_lazy_module_class
-except Exception:
-    # transformers not installed, version moved _LazyModule, or some
-    # other surprise — fall through.  We've still got the
-    # GPT2TokenizerFast direct-bind above; recursion may resurface
-    # but won't crash boot.
-    import logging as _early_logging
-    _early_logging.getLogger(__name__).warning(
-        "transformers _LazyModule re-entry defang skipped (not installed/moved)", exc_info=True)
+#
+# The guard lives in ONE place, core/_transformers_lazy_guard.py, which also
+# installs it when transformers loads (and wraps the load again after one a
+# corrupt dist-info stopped).  This call is idempotent; it only does
+# something when that load could not be wrapped (a namespace or legacy
+# loader).  It used to be a second inline copy here.
+from core._transformers_lazy_guard import install_lazy_module_reentry_guard
+install_lazy_module_reentry_guard()
 
 from bs4 import BeautifulSoup
 from enum import Enum
@@ -2190,8 +2131,8 @@ def _init_vision_service():
         return
 
     try:
-        from integrations.vision import VisionService
-        _vision_service = VisionService()
+        from integrations.vision import get_vision_service as shared_service
+        _vision_service = shared_service()
         _vision_service.start()
         logging.getLogger(__name__).info(
             "[Vision] VisionService started (standalone mode)")
@@ -6607,6 +6548,17 @@ def _pooled_post_with_refusal_check(api_url, json=None, app_logger=None, **kwarg
     # setdefault, so an explicit caller timeout still wins.  Applies to the
     # refusal-retry POST below too — both go through **kwargs.
     kwargs.setdefault('timeout', LLM_COMPLETION_TIMEOUT)
+    # A send whose READ timed out is not sent again here.  pooled_post's default
+    # re-sends a main-llama call once after any failure inside the scheduler
+    # slot, so a timeout was waited twice (about 240 s on the 120 s budget)
+    # before CustomGPT._call's own fallback re-post ran (with it, 4 POSTs and
+    # 4x the budget, measured: tests/unit/test_chat_completion_is_sent_once.py).
+    # Only the read-timeout re-send goes: a connection reset or a connect
+    # timeout is still sent again, and _call's fallback re-post stays,
+    # because it answered 3 of 12 timed-out turns in this desktop's
+    # 2026-11-12 server.log (review of d930e46f).
+    # setdefault, like the timeout: a caller can still ask for the re-send.
+    kwargs.setdefault('resend_after_timeout', False)
     # The configured backend's credential (core.autogen_config) rides on every
     # POST that targets it; an explicit caller header still wins.  A local
     # llama-server has LLM_AUTH_HEADERS == {} and gets nothing.
@@ -6927,6 +6879,13 @@ class CustomGPT(LLM):
                         # checker = 0
                     except Exception as e:
                         app.logger.info(f" the error is {e}")
+                        # On to the outer except and its fallback re-post,
+                        # like every other path here.  Swallowed, `checker`
+                        # stayed None, no result branch ran and _call
+                        # returned None: a ValidationError in langchain and a
+                        # 500 from /chat (found in the review of HARTOS #170;
+                        # tests/unit/test_a_first_call_that_fails_is_never_none.py).
+                        raise
             except Exception as e:
                 app.logger.info(f"In except the exception is {e}")
                 start = time.time()
@@ -10153,7 +10112,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                 # told to the page in the clip's place (_not_said).
                 _tts_synthesize_and_publish(_spoken_text, user_id, request_id,
                                             language=_lang, avatar_id=_avatar_id,
-                                            media_mode=_mm, voiced=_voiced)
+                                            media_mode=_mm, voiced=_voiced,
+                                            prompt_id=_voice.get('prompt_id'))
                 if _voiced:
                     _kept['voiced'] = True
             except Exception as e:
@@ -10252,6 +10212,8 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # The person's side: the caller's words, else those /chat kept on
             # the request (chat_messages.take_persons_words, taken once).
             _said = _prompt
+            # What the person added while this turn ran.
+            _joined = []
             try:
                 from flask import has_request_context
                 from flask import request as _flask_req
@@ -10259,6 +10221,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                     _req_body = _flask_req.get_json(silent=True) or {}
                     _kept_words = _cm.take_persons_words(_flask_req.environ)
                     _said = _said or _kept_words
+                    _joined = _cm.take_joined_words(_flask_req.environ)
             except Exception:
                 _req_body = {}
             _dev = payload.get('device_id') or _req_body.get('device_id')
@@ -10275,14 +10238,18 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
             # preserves existing behaviour for every other caller.
             _chan_type = (payload.get('channel_type')
                           or _req_body.get('channel_type') or 'chat')
-            if _said:
+            _own = dict(agent_id=_agent, prompt_id=_prompt_id,
+                        request_id=_rid, device_id=_dev,
+                        lang=_lang_hint, attachments=_atts,
+                        channel_type=_chan_type)
+            if _said and _joined:
+                # One job saves the turn (``before`` below): these words,
+                # what joined them, the reply.
+                _joined.insert(0, dict(_own, user_id=str(user_id),
+                                       role='user', content=_said))
+            elif _said:
                 _cm.persist_and_publish_async(
-                    str(user_id), 'user', _said,
-                    agent_id=_agent, prompt_id=_prompt_id,
-                    request_id=_rid, device_id=_dev,
-                    lang=_lang_hint, attachments=_atts,
-                    channel_type=_chan_type,
-                )
+                    str(user_id), 'user', _said, **_own)
             # The reply's media (a reel) in the mirror's documented
             # attachments shape; none for any other reply, as before.
             _reply_atts = None
@@ -10294,7 +10261,7 @@ def _chat_reply(user_id, request_id, response_text: str, **payload):
                 agent_id=_agent, prompt_id=_prompt_id,
                 request_id=_rid, device_id=_dev,
                 lang=_lang_hint, attachments=_reply_atts,
-                channel_type=_chan_type,
+                channel_type=_chan_type, before=_joined,
             )
         except Exception as _chat_sync_err:
             app.logger.debug(
@@ -10540,7 +10507,7 @@ def _speak_by_sentence(clean, language, synthesize_text, publish, failed=None):
 
 def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                                 avatar_id=None, media_mode=None, realtime=True,
-                                llm_rewrite=True, voiced=False):
+                                llm_rewrite=True, voiced=False, prompt_id=None):
     """Fire-and-forget: synthesize TTS, push audio via WAMP.
 
     Same pattern as chatbot_pipeline/chatbot.py:
@@ -10588,6 +10555,10 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
     waited 5 s and said the send itself, so sentences that took 5.5 s and
     12.4 s on a loaded CPU had their faces dropped.  Speech not announced
     voiced (the turn's reply) tells nothing, as before.
+    ``prompt_id``: the chat the turn was sent in (crossbar_publish.turn_voice),
+    named on the bundle as the turn's text push names it, so the page plays it
+    only with that chat open (#336).  None (a caller that knows no chat): the
+    bundle names none and plays as before.
     """
     # Every clip or tell that went out for this utterance (_publish, _not_said).
     out = []
@@ -10837,6 +10808,8 @@ def _tts_synthesize_and_publish(text, user_id, request_id, language=None,
                         'priority': 0,
                     },
                 }
+                if prompt_id is not None:
+                    _tts_payload['prompt_id'] = prompt_id
                 if part is not None:
                     # One sentence of the reply: the turn's id as before, which
                     # sentence this is and whether it is the last.  Its own
@@ -14655,6 +14628,31 @@ def _create_social_agent_from_prompt(user_id, prompt_id):
 _CLOUD_MEDIA_FIELDS = ('fillers', 'image_url', 'teacher_image_url',
                        'video_text')
 
+# Central's agent list for a listing (#343 item 4, owner 21 Dec "but local list": the node's
+# agents waited on central's list on every read, up to ~16 s on a hung central with pooled_get's
+# two retries).  A read waits for it at most the listing budget (call_bounded, the one bounded
+# wait: its daemon worker never holds exit); a later answer is kept by the reader's memory for
+# the next read (reviews rv_i4d F1/F2, rv_i4c A).
+from core.teacher_avatar import LISTING_BUDGET_S  # noqa: E402
+from core.ttl_cache import ttl_cached  # noqa: E402
+
+_CENTRAL_LIST_TTL_S = 60.0
+
+
+@ttl_cached(_CENTRAL_LIST_TTL_S)
+def _central_prompt_list(cloud_url: str) -> list:
+    """Central's agent rows at ``cloud_url``, kept for _CENTRAL_LIST_TTL_S by
+    URL (the URL carries the user id, so an account's rows are its own).
+    Raises unless central answers 200 with a list, so a refusal or a broken
+    answer is never kept and the next read asks again."""
+    res = pooled_get(cloud_url, timeout=5)
+    if res.status_code != 200:
+        raise RuntimeError(f'central answered {res.status_code}: {cloud_url}')
+    rows = res.json()
+    if not isinstance(rows, list):
+        raise ValueError(f'central answered no list: {cloud_url}')
+    return rows
+
 
 def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     """Append cloud prompts to ``local_prompts``, dedup by prompt_id.
@@ -14675,9 +14673,17 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
     """
     by_id = {str(p.get('prompt_id', '')): p for p in local_prompts}
     try:
-        res = pooled_get(cloud_url, timeout=5)
-        if res.status_code == 200:
-            for item in (res.json() or []):
+        # Central's list within the listing budget, else the node's agents alone now
+        # and central's on a later read (#343 item 4).  A refusal raises here and is
+        # logged below.
+        finished, rows, error = call_bounded(
+            lambda: _central_prompt_list(cloud_url), LISTING_BUDGET_S,
+            name='hart-central-prompts')
+        if error is not None:
+            raise error
+        if finished:
+            for item in rows:
+                item = dict(item)  # the kept answer is never stamped (rv_i4d F2)
                 _pid = str(item.get('prompt_id', ''))
                 local_twin = by_id.get(_pid)
                 if local_twin is not None:
@@ -14703,6 +14709,10 @@ def _merge_prompts_with_cloud(local_prompts: list, cloud_url: str) -> list:
                 item['source'] = 'cloud'
                 item.setdefault('has_recipe', False)
                 local_prompts.append(item)
+        else:
+            logging.getLogger(__name__).info(
+                "_merge_prompts_with_cloud: central's list not in within %.1f s; "
+                "it is listed by a later read", LISTING_BUDGET_S)
     except Exception:
         logging.getLogger(__name__).exception("_merge_prompts_with_cloud: swallowed Exception")
     return local_prompts

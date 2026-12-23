@@ -659,30 +659,130 @@ def test_a_linked_phone_keeps_centrals_list_with_the_desktops_agents(monkeypatch
     page_rows = {str(p['prompt_id']): p for p in page.get('/prompts?user_id=u1').get_json()}
     assert sorted(page_rows) == ['42', '50', '60']
     assert page_rows['42']['source'] == 'local' and page_rows['60']['source'] == 'cloud'
-    assert asked == ['https://central.test/getprompt_userid/?user_id=u1'] * 2
+    # Both reads list the union, from central's account list (a read inside the memory time asks
+    # central no more: #343 item 4, rv_i4d F5 pins the lists, not the count).
+    assert set(asked) == {'https://central.test/getprompt_userid/?user_id=u1'}
 
     def no_internet(url, timeout=None):
         raise ConnectionError('central unreachable')
-    ns['pooled_get'] = no_internet
-    offline = _prompts_client(merge, central='https://central.test')
+    # A process that has never had central's answer (its memory is its own): the node's agents only.
+    offline_merge = _shipping_merge(no_internet)['_merge_prompts_with_cloud']
+    offline = _prompts_client(offline_merge, central='https://central.test')
     assert [str(p['prompt_id']) for p in offline.get('/prompts?user_id=u1').get_json()] == ['42']
 
 
-def _shipping_merge(pooled_get):
-    """_merge_prompts_with_cloud and _CLOUD_MEDIA_FIELDS as they ship, lifted by AST (the entry
-    module cannot be imported here), with ``pooled_get`` standing in for the network."""
+_MERGE_DEFS = ('_merge_prompts_with_cloud', '_central_prompt_list')
+_MERGE_NAMES = ('_CLOUD_MEDIA_FIELDS', '_CENTRAL_LIST_TTL_S')
+
+
+def _shipping_merge(pooled_get, budget_s=None):
+    """_merge_prompts_with_cloud as it ships, with central's list reader and its memory
+    (#343 item 4), lifted by AST (the entry module cannot be imported here), with ``pooled_get``
+    standing in for the network.  Each lift is a new process's memory.  ``budget_s`` stands in for
+    the listing budget (core.teacher_avatar.LISTING_BUDGET_S)."""
     import ast
     import logging
+    from core.subprocess_safe import call_bounded
+    from core.teacher_avatar import LISTING_BUDGET_S
+    from core.ttl_cache import ttl_cached
     with open(_ENTRY, encoding='utf-8') as f:
         tree = ast.parse(f.read())
     body = [n for n in tree.body
-            if (isinstance(n, ast.FunctionDef) and n.name == '_merge_prompts_with_cloud')
+            if (isinstance(n, ast.FunctionDef) and n.name in _MERGE_DEFS)
             or (isinstance(n, ast.Assign)
-                and any(getattr(t, 'id', '') == '_CLOUD_MEDIA_FIELDS' for t in n.targets))]
-    assert len(body) == 2
-    ns = {'pooled_get': pooled_get, 'logging': logging}
+                and any(getattr(t, 'id', '') in _MERGE_NAMES for t in n.targets))]
+    assert any(isinstance(n, ast.FunctionDef) and n.name == '_merge_prompts_with_cloud' for n in body)
+    ns = {'pooled_get': pooled_get, 'logging': logging, 'call_bounded': call_bounded,
+          'ttl_cached': ttl_cached,
+          'LISTING_BUDGET_S': LISTING_BUDGET_S if budget_s is None else budget_s}
     exec(compile(ast.Module(body=body, type_ignores=[]), _ENTRY, 'exec'), ns)
     return ns
+
+
+def test_local_agents_never_wait_on_a_slow_central():
+    """Owner 21 Dec on #343: "but local list": every list read waited on central's list (no saved
+    copy; pooled_get's 5 s timeout and two retries, ~16 s on a hung central, review rv_i4d Q1), so
+    the node's own agents waited with it.  The read waits at most the listing budget
+    (core.subprocess_safe.call_bounded) and lists the node's agents; the late answer is kept, and
+    the next read lists the union without asking central again.  Central is held on an Event
+    (20 s, the read timeout's stand-in) and let go in a finally (review rv_i4c B)."""
+    import threading
+    import time
+    asked = []
+    release = threading.Event()
+
+    class _Reply:
+        status_code = 200
+
+        def json(self):
+            return [{'prompt_id': 60, 'name': 'Central only'}]
+
+    def slow_central(url, timeout=None):
+        asked.append(url)
+        release.wait(20)
+        return _Reply()
+
+    merge = _shipping_merge(slow_central, budget_s=0.2)['_merge_prompts_with_cloud']
+    try:
+        started = time.monotonic()
+        first = merge([{'prompt_id': '42', 'source': 'local'}],
+                      'https://central.test/getprompt_userid/?user_id=u1')
+        took = time.monotonic() - started
+    finally:
+        release.set()
+    # The budget plus a loaded box's slack (test_one_bounded_wait.SLACK_S), never the 20 s.
+    assert took < 5.0, f'the node\'s agents waited {took:.2f} s on central'
+    assert [str(p['prompt_id']) for p in first] == ['42']
+    # The reader's memory is written on the worker as the answer returns: wait for the worker.
+    for worker in [t for t in threading.enumerate() if t.name == 'hart-central-prompts']:
+        worker.join(5)
+        assert not worker.is_alive(), 'central answered behind the list'
+    second = merge([{'prompt_id': '42', 'source': 'local'}], 'https://central.test/getprompt_userid/?user_id=u1')
+    assert sorted(str(p['prompt_id']) for p in second) == ['42', '60']
+    assert [p['source'] for p in second if str(p['prompt_id']) == '60'] == ['cloud']
+    assert len(asked) == 1, 'the late answer is used, not asked for again'
+
+
+def test_a_refused_central_list_is_not_kept():
+    """A central that refuses (non-200) or answers with no list is not remembered: the next read
+    asks again and lists central's agents once central answers (rv_i4d F2, rv_i4c C)."""
+    replies = [(503, None), (200, {'error': 'x'}), (200, [{'prompt_id': 60}])]
+    asked = []
+
+    class _Reply:
+        def __init__(self, status, rows):
+            self.status_code, self._rows = status, rows
+
+        def json(self):
+            return self._rows
+
+    def central(url, timeout=None):
+        asked.append(url)
+        return _Reply(*replies[min(len(asked), len(replies)) - 1])
+
+    merge = _shipping_merge(central)['_merge_prompts_with_cloud']
+    url = 'https://central.test/getprompt_userid/?user_id=u1'
+    assert [str(p['prompt_id']) for p in merge([{'prompt_id': '42'}], url)] == ['42']
+    assert [str(p['prompt_id']) for p in merge([{'prompt_id': '42'}], url)] == ['42']
+    assert sorted(str(p['prompt_id']) for p in merge([{'prompt_id': '42'}], url)) == ['42', '60']
+    assert len(asked) == 3
+
+
+def test_a_read_never_writes_into_the_kept_central_list():
+    """Each central row is copied before it is stamped (rv_i4d F2; core.teacher_avatar hands out
+    dict(answer)): the kept list stays central's answer as it came."""
+    kept = [{'prompt_id': 60, 'name': 'Central only'}]
+
+    class _Reply:
+        status_code = 200
+
+        def json(self):
+            return kept
+
+    merge = _shipping_merge(lambda url, timeout=None: _Reply())['_merge_prompts_with_cloud']
+    rows = merge([], 'https://central.test/getprompt_userid/?user_id=u1')
+    assert rows[0]['source'] == 'cloud'
+    assert 'source' not in kept[0] and 'has_recipe' not in kept[0]
 
 
 def test_central_face_goes_only_onto_a_copy_showing_it():

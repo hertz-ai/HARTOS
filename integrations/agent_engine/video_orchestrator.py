@@ -335,8 +335,8 @@ def _dispatch_gpu_subtask(
     # 1. Try local GPU — health-cached
     if endpoint:
         try:
-            from integrations.agent_engine.model_bus_service import get_model_bus
-            bus = get_model_bus()
+            from integrations.agent_engine.model_bus_service import get_model_bus_service
+            bus = get_model_bus_service()
             local_url = endpoint['url']
             backend_name = f'video_{task_type}'
 
@@ -781,8 +781,8 @@ class VideoOrchestrator:
         Uses HARTOS's offline TTS (Pocket TTS / LuxTTS) instead of GPU neural TTS.
         """
         try:
-            from integrations.agent_engine.model_bus_service import get_model_bus
-            bus = get_model_bus()
+            from integrations.agent_engine.model_bus_service import get_model_bus_service
+            bus = get_model_bus_service()
             result = bus.infer(
                 prompt=text,
                 model_type='tts',
