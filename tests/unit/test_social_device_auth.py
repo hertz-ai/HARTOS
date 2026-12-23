@@ -403,3 +403,84 @@ def test_the_social_routes_hold_a_phone_with_the_gates_own_check():
     assert response.status_code == 403
     assert response.json['success'] is False
     assert seen == [('phone', OWNER, False)]
+
+
+# Review of #147, 22 Dec: these read the user row directly, so the phone of
+# an owner who is an admin still had the owner's admin powers there.
+
+def _ask(app_client, method, path, headers, body=None):
+    with patch('integrations.social.feature_flags.get_flags_for_tenant', return_value={}):
+        return getattr(app_client, method)(path, headers=headers, json=body, environ_base=LAN)
+
+
+def _desktop_admin():
+    from integrations.social.auth import generate_jwt
+    return _bearer(generate_jwt(OWNER, 'owner'))
+
+
+def test_an_admin_owners_phone_cannot_erase_or_export_someone_else():
+    phone = admin_owner_phone()
+    for method, path in (('delete', '/api/social/users/u-2/data'),
+                         ('get', '/api/social/users/u-2/data/export')):
+        response = _ask(social_client(), method, path, _bearer(phone.token()))
+        assert response.status_code == 403, path
+    with db_session() as db:
+        row = db.query(User).filter_by(id='u-2').one()
+        assert (row.username, row.email) == ('someone', 'u2@example.invalid')
+    # At the desktop the admin still can.
+    assert _ask(social_client(), 'get', '/api/social/users/u-2/data/export',
+                _desktop_admin()).status_code == 200
+
+
+def _blueprint_client(bp):
+    app = Flask(__name__)
+    app.testing = True
+    app.register_blueprint(bp)
+    return app.test_client()
+
+
+def test_an_admin_owners_phone_has_no_say_in_someone_elses_pledge():
+    from integrations.social.api_tracker import tracker_bp
+    from integrations.social.models import ComputeEscrow
+    phone = admin_owner_phone()
+    with db_session() as db:
+        pledge = ComputeEscrow(debtor_node_id='n', creditor_node_id='u-2', request_id='r-1',
+                               task_type='t', spark_amount=1, pledge_type='money', status='pending')
+        db.add(pledge)
+        db.flush()
+        path = f'/api/social/tracker/pledges/{pledge.id}/verify'
+    app_client = _blueprint_client(tracker_bp)
+    assert _ask(app_client, 'post', path, _bearer(phone.token()), {}).status_code == 403
+    # 400: past the access check, refused for the pledge's type.
+    assert _ask(app_client, 'post', path, _desktop_admin(), {}).status_code == 400
+
+
+def test_a_central_owners_phone_sees_only_its_own_compute_nodes():
+    from integrations.social.api_audit import audit_bp
+    phone = admin_owner_phone()
+    with db_session() as db:
+        db.query(User).filter_by(id=OWNER).one().role = 'central'
+    nodes = [{'owner_id': OWNER}, {'owner_id': 'u-2'}]
+    app_client = _blueprint_client(audit_bp)
+    path = next(str(r) for r in app_client.application.url_map.iter_rules()
+                if str(r).endswith('/compute/nodes'))
+    with patch('integrations.distributed_agent.host_registry.RegionalHostRegistry') as registry:
+        registry.return_value.get_all_hosts.return_value = nodes
+        from_phone = _ask(app_client, 'get', path, _bearer(phone.token()))
+        at_desktop = _ask(app_client, 'get', path, _desktop_admin())
+    assert from_phone.json['data'] == nodes[:1]
+    assert at_desktop.json['data'] == nodes
+
+
+def test_a_phone_with_a_fast_clock_is_told_so():
+    # Its 15-minute token is dated too far ahead: a bare 401 did not say why.
+    phone = owner_phone()
+    _allow(phone)
+    with patch('tests.unit.test_device_access_gate.time') as clock:
+        import time
+        clock.time.return_value = time.time() + 10 * 60
+        token = phone.token()
+    response = client().get('/api/social/test', headers=_bearer(token), environ_base=LAN)
+    assert response.status_code == 403
+    assert response.json['error'] == 'clock_ahead'
+    assert 'clock' in response.json['message']

@@ -42,13 +42,18 @@ SETUP_FAILURE_TTL_S = 24 * 3600
 #: requirements, or cannot build its metadata.  Only texts measured on a
 #: lasting failure: #273, melotts 0.1.1 through the venv installer ends
 #: "ERROR: Failed to build 'melotts' when getting requirements to build
-#: wheel" on all 63 tries in venv_melotts.log (rv_273).  pip's "No matching
-#: distribution found" / ResolutionImpossible are NOT here: they are also
-#: what pip prints when the index is unreachable.  Such a failure is kept
-#: for the build, not SETUP_FAILURE_TTL_S, and the installer does not retry
-#: it (Nunba tts/backend_venv.py).
+#: wheel" on all 63 tries in venv_melotts.log (rv_273).  pip's hint
+#: 'Windows Long Path support' (neutts[all] via llama-cpp-python's sdist,
+#: 165 runs at a 262-character path in venv_neutts_air.log, #412).  pip
+#: prints it only for a path over 260 characters; the same failure at 260
+#: printed no hint (315 runs, 27 Sep to 24 Nov) and keeps the 24 h TTL.
+#: pip's "No matching distribution found" / ResolutionImpossible are NOT
+#: here: they are also what pip prints when the index is unreachable.  Such
+#: a failure is kept for the build, not SETUP_FAILURE_TTL_S, and the
+#: installer does not retry it (Nunba tts/backend_venv.py).
 LASTING_INSTALL_ERRORS = ('when getting requirements to build wheel',
-                          'metadata-generation-failed')
+                          'metadata-generation-failed',
+                          'Windows Long Path support')
 
 
 def lasting_install_error(text) -> str:

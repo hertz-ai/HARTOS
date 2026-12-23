@@ -68,7 +68,6 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from flask import Blueprint, g, jsonify, request
-from sqlalchemy.orm.attributes import flag_modified
 
 from core.constants import (
     ENCOUNTER_DISCOVERABLE_MAX_TOGGLES_24H,
@@ -852,41 +851,62 @@ def _claim_icebreaker_send(match, side: str):
     differ).  ``(None, side_state)`` when this request won the send
     (committed; side_state is this side's state before the claim), else
     ``(why not, None)``: the 409 the caller gives."""
-    from sqlalchemy import String, cast
-    stamp_of = cast(Encounter.latest_at, String)
-    payload, stamp = g.db.query(Encounter.payload, stamp_of).filter(
-        Encounter.id == match.id).one()
-    payload = dict(payload or _icebreaker_payload_init())
+    payload, stamp = _read_icebreaker_payload(match)
     side_state = dict(payload.get(f'icebreaker_{side}') or {})
     if side_state.get('status') in {'sent', 'declined'}:
         return f"icebreaker already {side_state.get('status')}", None
     if _sending_now(side_state):
         return 'icebreaker already being sent', None
     now = _now_dt()
-    payload[f'icebreaker_{side}'] = dict(
-        side_state, status='sending', sending_since=now.timestamp())
+    sending = dict(side_state, status='sending', sending_since=now.timestamp())
+    if not _write_icebreaker_side(match, side, sending, payload, stamp, now):
+        return 'icebreaker already being sent', None
+    return None, side_state
+
+
+def _read_icebreaker_payload(match):
+    """``(payload, stamp)`` read fresh from the match row; stamp is its
+    latest_at as the database's own text."""
+    from sqlalchemy import String, cast
+    payload, stamp = g.db.query(
+        Encounter.payload, cast(Encounter.latest_at, String)).filter(
+        Encounter.id == match.id).one()
+    return dict(payload or _icebreaker_payload_init()), stamp
+
+
+def _write_icebreaker_side(match, side: str, side_state: dict,
+                           payload: dict, stamp, now) -> bool:
+    """One conditional UPDATE of this side's state, only while the row is
+    still as _read_icebreaker_payload read it.  False when it is not."""
+    from sqlalchemy import String, cast
     unchanged = (Encounter.latest_at.is_(None) if stamp is None
-                 else stamp_of == stamp)
+                 else cast(Encounter.latest_at, String) == stamp)
     won = g.db.query(Encounter).filter(
         Encounter.id == match.id, unchanged,
-    ).update({Encounter.payload: payload, Encounter.latest_at: now},
+    ).update({Encounter.payload: {**payload, f'icebreaker_{side}': side_state},
+              Encounter.latest_at: now},
              synchronize_session=False) == 1
     g.db.commit()
-    if not won:
-        return 'icebreaker already being sent', None
-    match.payload, match.latest_at = payload, now
-    return None, side_state
+    # Read again where it is next used, never written back whole.
+    g.db.expire(match)
+    return won
+
+
+def _record_icebreaker_side(match, side: str, side_state: dict) -> None:
+    """Write this side's state and keep the other side's as it is now: the
+    other person may have sent or declined while this one was sending."""
+    for _ in range(10):
+        payload, stamp = _read_icebreaker_payload(match)
+        if _write_icebreaker_side(match, side, side_state, payload, stamp,
+                                  _now_dt()):
+            return
+    raise RuntimeError('the match row kept changing')
 
 
 def _release_icebreaker_claim(match, side: str, side_state: dict) -> None:
     """Undo _claim_icebreaker_send when no opener went out, so the person
     can send again without waiting ICEBREAKER_SENDING_FOR."""
-    payload = dict(match.payload or _icebreaker_payload_init())
-    payload[f'icebreaker_{side}'] = side_state
-    match.payload = payload
-    match.latest_at = _now_dt()
-    flag_modified(match, 'payload')
-    g.db.commit()
+    _record_icebreaker_side(match, side, side_state)
 
 
 def _sending_now(side_state: dict) -> bool:
@@ -1023,7 +1043,7 @@ def icebreaker_approve():
 def _approve_icebreaker(uid: str, match_id: str, kind: str, text_val: str):
     from .api_conversations import conversations_on
     from .icebreaker_service import find_icebreaker_match
-    match = find_icebreaker_match(g.db, match_id, kind, for_update=True)
+    match = find_icebreaker_match(g.db, match_id, kind)
     side = _icebreaker_side_for(match, uid) if match else None
     if match is None or side is None:
         return _err('match not found', 404)
@@ -1056,7 +1076,6 @@ def _send_claimed_icebreaker(match, side, side_state, uid, peer_uid,
                              match_id, kind, text_val):
     from .api_conversations import conversations_on
     from .conversation_service import ConversationError
-    payload = dict(match.payload or _icebreaker_payload_init())
     side_state = dict(side_state)
     # send_message commits the DM on its own, so the DM and the 'sent'
     # state cannot share a transaction.  The DM goes first (a 'sent'
@@ -1081,13 +1100,7 @@ def _send_claimed_icebreaker(match, side, side_state, uid, peer_uid,
         # The opener in the DM is the earlier one; keep this text out.
         side_state['text'] = text_val
         side_state['sent_at'] = _now_dt().timestamp()
-    payload[f'icebreaker_{side}'] = side_state
-    match.payload = payload
-    match.latest_at = _now_dt()
-    # SQLAlchemy doesn't auto-detect mutation of mutable JSON dict
-    # values; flag the column dirty so the change persists.
-    flag_modified(match, 'payload')
-    g.db.commit()
+    _record_icebreaker_side(match, side, side_state)
     if sent_before:
         return _err('icebreaker already sent', 409)
     _publish_icebreaker(match, side, 'sent', match_id=match_id, kind=kind)
@@ -1121,15 +1134,15 @@ def icebreaker_decline():
     if match is None or side is None:
         return _err('match not found', 404)
 
-    payload = dict(match.payload or _icebreaker_payload_init())
+    payload, _ = _read_icebreaker_payload(match)
     side_state = dict(payload.get(f'icebreaker_{side}') or {})
+    if _sending_now(side_state):
+        # The opener is on its way: "declined" now would be written over by
+        # its "sent".
+        return _err('icebreaker already being sent', 409)
     side_state['status'] = 'declined'
     side_state['decline_reason'] = reason
-    payload[f'icebreaker_{side}'] = side_state
-    match.payload = payload
-    match.latest_at = _now_dt()
-    flag_modified(match, 'payload')
-    g.db.commit()
+    _record_icebreaker_side(match, side, side_state)
     _publish_icebreaker(match, side, 'declined', match_id=match_id, kind=kind)
 
     return _ok({'match_id': match_id, 'status': 'declined'})

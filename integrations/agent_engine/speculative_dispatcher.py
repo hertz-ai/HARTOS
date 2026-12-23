@@ -1813,6 +1813,12 @@ class SpeculativeDispatcher:
         try:
             from integrations.agent_engine.world_model_bridge import get_world_model_bridge
             bridge = get_world_model_bridge()
+            # The dispatcher's two callers (the draft at :905, the expert at
+            # :2016) are chat turns the canonical writer already saves
+            # (_chat_reply; a hive reply by _save_hive_reply): the bridge
+            # learns from them but writes no chat row of its own, or every
+            # turn is stored twice as prompt_id 'None' (#342).
+            kwargs['persist_conversation'] = False
             bridge.record_interaction(**kwargs)
         except Exception as e:
             logger.debug(f"record_interaction skipped: {e}")
@@ -2007,6 +2013,10 @@ class SpeculativeDispatcher:
         with thread_local_data.reply_from(served_by):
             self._deliver_expert_response(
                 user_id, prompt_id, speculation_id, expert_response)
+        if not expert_model.is_local:
+            # A local expert's inner /chat saved its reply (_chat_reply);
+            # a hive peer's completion has no other saved copy.
+            self._save_hive_reply(user_id, prompt_id, expert_response)
 
         # Feed continual learning.  Stamp escalation_reason from the
         # _active entry so distillation can weight refusal-overridden
@@ -2461,6 +2471,27 @@ class SpeculativeDispatcher:
         finally:
             _notify_watchdog_llm_end(marked)
         return ''
+
+    @staticmethod
+    def _save_hive_reply(user_id: str, prompt_id: str, response: str) -> None:
+        """Save a delivered hive reply through the canonical writer, under
+        the turn's own agent and request id, in the words the person was
+        shown, so that agent's history holds it (#342; rv_342c F1, F2).
+        Never raises: the reply has already reached the person."""
+        try:
+            from core.llm_outbound_logger import strip_elided_pointers
+            from hartos.threadlocal import thread_local_data
+            from integrations.channels.media.tts_text_normalizer import (
+                words_without_media_tags)
+            from integrations.social import chat_messages
+            chat_messages.persist_and_publish_async(
+                str(user_id), 'assistant',
+                words_without_media_tags(strip_elided_pointers(response)),
+                prompt_id=(None if prompt_id in (None, '', 'None')
+                           else str(prompt_id)),
+                request_id=thread_local_data.get_request_id() or None)
+        except Exception as e:
+            logger.warning("Hive reply not saved: user=%s err=%s", user_id, e)
 
     def _deliver_expert_response(self, user_id: str, prompt_id: str,
                                   speculation_id: str, response: str):

@@ -223,6 +223,21 @@ def count_tokens_for_messages(messages: List[dict],
 # storage caps on one constant that disagreed on whether a cut row says so.
 
 
+def with_short_forms(text: str, forms, fits: Callable[[str], bool]) -> str:
+    """``text`` with its long blocks swapped for their short forms, one by one
+    in the order given, until ``fits(text)``.
+
+    ``forms`` is (full, short) pairs.  Nothing else of the text changes, so
+    it may still not fit when every form is short: the caller decides what
+    that means.  Used by the goal prompts (goal_manager._fit_to_served_window)
+    and a saved agent's prompt (reuse_recipe.create_agents_for_user)."""
+    for full, short in forms:
+        if fits(text):
+            break
+        text = text.replace(full, short)
+    return text
+
+
 def bound_text(text: Any, max_chars: int, mark: str = ' ...[cut]') -> str:
     """``text`` cut to at most ``max_chars`` characters, keeping the head.
 

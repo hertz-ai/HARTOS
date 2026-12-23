@@ -3820,7 +3820,7 @@ def feed_subscribe():
 @require_auth
 def gdpr_export_user_data(user_id):
     """GDPR Article 20 — export all user data as JSON (data portability)."""
-    if g.user.id != user_id and not getattr(g.user, 'is_admin', False):
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Cannot export another user's data", 403)
 
     user = UserService.get_by_id(g.db, user_id)
@@ -3850,7 +3850,7 @@ def gdpr_export_user_data(user_id):
 @require_auth
 def gdpr_delete_user_data(user_id):
     """GDPR Article 17 — right to erasure. Anonymizes PII, preserves content integrity."""
-    if g.user.id != user_id and not getattr(g.user, 'is_admin', False):
+    if g.user.id != user_id and not holds_admin(g.user):
         return _err("Cannot delete another user's data", 403)
 
     user = UserService.get_by_id(g.db, user_id)

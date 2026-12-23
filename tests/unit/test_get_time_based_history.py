@@ -117,8 +117,17 @@ def test_bare_query_falls_back_to_simplemem():
 
     smc = types.ModuleType('integrations.channels.memory.simplemem_langchain')
     smc.SimpleMemChatMemory = _SMC
+    # #342: a dateless read reads the last day first; that day is empty here,
+    # so the semantic search still answers (never the real DB in a test).
+    from sqlalchemy import column
+    models = types.ModuleType('integrations.social.models')
+    models.get_db = lambda: _FakeDB([])
+    models.ConversationEntry = type('CE', (), {
+        'user_id': _Col(), 'created_at': _Col(),
+        'role': column('role'), 'channel_type': column('channel_type')})
     saved = _inject({
         'integrations.channels.memory.simplemem_langchain': smc,
+        'integrations.social.models': models,
         'langchain_classic.memory': _zep_landmine(),
     })
     try:
@@ -159,10 +168,13 @@ def test_window_bare_two_sided_range_covers_full_days():
     assert hi == datetime(2026, 5, 25, 23, 59, 59, 999999)      # bare end -> day end
 
 
-def test_window_none_for_dateless():
-    assert helper.resolve_recall_window('', '') is None
-    assert helper.resolve_recall_window(None, None) is None
-    assert helper.resolve_recall_window('garbage', 'nonsense') is None
+def test_window_is_the_last_day_for_dateless():
+    # #342 (owner 21 Dec 2026): no date = the last 24 hours, not "no window".
+    now = datetime(2026, 12, 21, 4, 30, 0)
+    day = (datetime(2026, 12, 20, 4, 30, 0), now)
+    assert helper.resolve_recall_window('', '', now=now) == day
+    assert helper.resolve_recall_window(None, None, now=now) == day
+    assert helper.resolve_recall_window('garbage', 'nonsense', now=now) == day
 
 
 def test_window_explicit_timestamps_not_padded():

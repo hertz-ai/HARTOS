@@ -103,8 +103,8 @@ def _start_without_threads(monkeypatch):
     threads replaced by no-ops."""
     monkeypatch.setattr(vsmod, 'get_vision_backend', lambda: _Backend())
     for name in ('_run_ws_server', '_description_loop', '_start_screen_capture'):
-        monkeypatch.setattr(VisionService, name, lambda self: None)
-    vs = _service(_describe_times=[], _description_interval=4.0,
+        monkeypatch.setattr(VisionService, name, lambda self, *_: None)
+    vs = _service(_ws_thread=None, _describe_times=[], _description_interval=4.0,
                   _configured_interval=4.0)
     vs.start(mode='lite')
     return vs

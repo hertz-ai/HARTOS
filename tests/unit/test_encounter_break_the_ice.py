@@ -533,3 +533,46 @@ def test_a_gps_match_without_its_encounter_row_is_not_found(env):
     for path, body in (('draft', {}), ('approve', {'text': 'hi'}), ('decline', {})):
         r = _post(env, path, dict(body, match_id=mid, kind='proximity'))
         assert r.status_code == 404, path
+
+
+def _while_sending(monkeypatch, action):
+    """Run ``action`` from another request while the first opener is being
+    posted (after its claim, before it is recorded as sent)."""
+    import threading
+    from integrations.social import encounter_api
+    real_send, out = encounter_api._send_icebreaker_as_dm, {}
+
+    def slow_send(*a, **k):
+        t = threading.Thread(target=lambda: out.update(r=action()))
+        t.start()
+        t.join(10)
+        return real_send(*a, **k)
+    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', slow_send)
+    return out
+
+
+def test_the_other_persons_decline_during_a_send_is_kept(env, monkeypatch):
+    # Review of #147, 22 Dec: the send wrote back the whole payload it had
+    # read before, so a decline made meanwhile was lost.
+    mid = _gps_match(env)
+    during = _while_sending(monkeypatch, lambda: _post(
+        env, 'decline', {'match_id': mid, 'kind': 'proximity',
+                         'reason': 'Not feeling it'}, uid=B))
+    r = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity', 'text': 'Hi Bob'})
+    assert during['r'].status_code == 200, during['r'].get_json()
+    assert r.status_code == 200, r.get_json()
+    payload = _gps_encounter_payload(env, mid)
+    assert payload['icebreaker_a']['status'] == 'sent'
+    assert payload['icebreaker_b']['status'] == 'declined'
+    assert payload['icebreaker_b']['decline_reason'] == 'Not feeling it'
+
+
+def test_a_decline_of_an_opener_on_its_way_is_refused(env, monkeypatch):
+    # It used to answer "declined" and then be written over by "sent".
+    mid = _gps_match(env)
+    during = _while_sending(monkeypatch, lambda: _post(
+        env, 'decline', {'match_id': mid, 'kind': 'proximity'}))
+    r = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity', 'text': 'Hi Bob'})
+    assert r.status_code == 200, r.get_json()
+    assert during['r'].status_code == 409, during['r'].get_json()
+    assert _gps_encounter_payload(env, mid)['icebreaker_a']['status'] == 'sent'

@@ -297,7 +297,7 @@ KEPT_REPLAY_ENVIRON = 'hartos.kept_replay'
 def turn_voice(body, request_id):
     """How the turn ``request_id`` whose /chat body is ``body`` is spoken:
     None when it is not spoken at all, else ``{'turn', 'avatar_id',
-    'media_mode', 'language'}``.
+    'media_mode', 'language', 'prompt_id'}``.
 
     The ONE voicing decision for a turn: _chat_reply speaks the reply by it,
     and the /chat handler keeps it on the thread (thread_local_data
@@ -312,7 +312,11 @@ def turn_voice(body, request_id):
     that predate request ids always did.  The avatar is the one the reply is
     spoken as (core.teacher_avatar.avatar_id_from); the language is the
     body's, else the person's persisted one, else English, the chat entry's
-    own order."""
+    own order.  prompt_id is the chat the turn was sent in (None when the
+    body names none, or 0, the default assistant's), not the agent that
+    speaks: a helper's answer is said under the turn and chat it was asked
+    in.  The page plays the voice only with that chat open (#336, Nunba
+    ttsGuards.turnChatInFront)."""
     body = body if isinstance(body, Mapping) else {}
     media_mode = body.get('media_mode')
     if media_mode == 'text':
@@ -339,8 +343,10 @@ def turn_voice(body, request_id):
             language = get_preferred_lang() or 'en'
         except Exception:
             language = 'en'
+    prompt_id = str(body.get('prompt_id') or '').strip()
     return {'turn': str(request_id or ''), 'avatar_id': avatar_id,
-            'media_mode': media_mode, 'language': language}
+            'media_mode': media_mode, 'language': language,
+            'prompt_id': None if prompt_id in ('', '0') else prompt_id}
 
 
 def _send_voice(request_id, text: str):
@@ -423,7 +429,7 @@ def _speak_send(request_id, text: str, user_id, voice=None) -> bool:
         speak(text, user_id, request_id, language=voice.get('language'),
               avatar_id=voice.get('avatar_id'),
               media_mode=voice.get('media_mode'), llm_rewrite=False,
-              voiced=True)
+              voiced=True, prompt_id=voice.get('prompt_id'))
     except Exception as e:
         logger.warning("_speak_send: the send of turn %s is not spoken: %s",
                        turn, e)

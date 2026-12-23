@@ -171,8 +171,7 @@ def _peer_id_for(match, viewer_uid: str) -> Optional[str]:
 ICEBREAKER_KINDS = ('ble', 'proximity')
 
 
-def find_icebreaker_match(db_session, match_id: str, kind: str = 'ble',
-                          for_update: bool = False):
+def find_icebreaker_match(db_session, match_id: str, kind: str = 'ble'):
     """The Encounter row an icebreaker is about, so BLE and GPS keep their
     icebreaker state in one place.  ``match_id`` is the Encounter id for a
     BLE match (context_type='ble'), or the ProximityMatch id for a GPS
@@ -181,9 +180,7 @@ def find_icebreaker_match(db_session, match_id: str, kind: str = 'ble',
     ProximityMatch id>).  A GPS match still pending names nobody, so it
     can't be broken into yet, and an expired one is gone (the same rule
     ProximityService.get_matches lists by).  Returns None when there is no
-    such row.  ``for_update`` locks the Encounter row FOR UPDATE on a
-    server database (MySQL or PostgreSQL; a no-op on SQLite) until the
-    session's next commit."""
+    such row."""
     if kind == 'proximity':
         from datetime import datetime
         live = db_session.query(ProximityMatch.id).filter(
@@ -200,7 +197,7 @@ def find_icebreaker_match(db_session, match_id: str, kind: str = 'ble',
         q = db_session.query(Encounter).filter_by(
             id=match_id, context_type='ble',
         )
-    return (q.with_for_update() if for_update else q).first()
+    return q.first()
 
 
 # ──────────────────────────────────────────────────────────────────────
