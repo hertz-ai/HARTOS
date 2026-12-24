@@ -3,14 +3,14 @@ name: Docker Build & Deploy — Cloud HARTOS
 # Triggers on push to develop, merge to main, or manual dispatch
 on:
   push:
-    branches: [develop, main]
+    branches: [develop, main, common-fixes-for-speech-therapy-agent]
     paths-ignore:
       - 'docs/**'
       - '*.md'
       - 'tests/**'
       - '.github/workflows/nix-*'
   pull_request:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     types: [closed]
   workflow_dispatch:
     inputs:

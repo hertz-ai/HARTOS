@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     paths:
       - 'nixos/**'
       # Rust-in-Nix crate sources: a compositor/ or claw_native/rust/ edit (not just
@@ -32,7 +32,7 @@ on:
       - 'compositor/**'
       - 'claw_native/rust/**'
   pull_request:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     paths:
       - 'nixos/**'
       - 'compositor/**'

@@ -2,9 +2,9 @@ name: Security Scan
 
 on:
   push:
-    branches: [main, gpt4.1]
+    branches: [main, gpt4.1, common-fixes-for-speech-therapy-agent]
   pull_request:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
   workflow_dispatch:
 
 permissions:

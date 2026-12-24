@@ -29,7 +29,7 @@ name: VLM Grounding Gate
 
 on:
   push:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     paths:
       - 'integrations/vlm/**'
       - 'integrations/remote_desktop/window_capture.py'
@@ -39,7 +39,7 @@ on:
       - 'tests/unit/test_vlm_gate.py'
       - '.github/workflows/vlm-gate.yml'
   pull_request:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     paths:
       - 'integrations/vlm/**'
       - 'integrations/remote_desktop/window_capture.py'

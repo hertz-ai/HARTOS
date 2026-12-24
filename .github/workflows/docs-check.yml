@@ -16,14 +16,14 @@ name: Docs Claims Check
 
 on:
   push:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     paths:
       - '**.md'
       - 'scripts/check_docs_claims.py'
       - 'integrations/agent_engine/human_voice.py'
       - '.github/workflows/docs-check.yml'
   pull_request:
-    branches: [main]
+    branches: [main, common-fixes-for-speech-therapy-agent]
     paths:
       - '**.md'
       - 'scripts/check_docs_claims.py'

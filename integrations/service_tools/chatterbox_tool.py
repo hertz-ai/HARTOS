@@ -24,7 +24,7 @@ from typing import Optional
 import os
 import sys
 
-from integrations.service_tools.gpu_worker import ToolWorker
+from integrations.service_tools.gpu_worker import ToolWorker, worker_torch_device
 
 # Default reference voice for Chatterbox voice cloning — same path Nunba
 # used historically so existing ref audio keeps working.
@@ -65,7 +65,8 @@ def _save_wav_with_padding(wav, sample_rate: int, output_path: str) -> float:
 # ── Chatterbox Turbo (English, 3.8GB VRAM) ──────────────────────
 
 def _load_turbo():
-    """Load Chatterbox Turbo (English, voice cloning) on CUDA.
+    """Load Chatterbox Turbo (English, voice cloning) on CUDA when the
+    worker's torch can use it, else CPU (worker_torch_device).
 
     Ported from Nunba's _LazyChatterboxTurbo:
       - Uses ChatterboxTurboTTS (not the base ChatterboxTTS)
@@ -74,6 +75,8 @@ def _load_turbo():
         on Windows).
     """
     from chatterbox.tts_turbo import ChatterboxTurboTTS
+
+    device = worker_torch_device()
 
     if sys.platform == 'win32':
         # safetensors segfaults on sequential CUDA loads on Windows.
@@ -87,11 +90,11 @@ def _load_turbo():
 
         _st.load_file = _cpu_first_load
         try:
-            return ChatterboxTurboTTS.from_pretrained(device='cuda')
+            return ChatterboxTurboTTS.from_pretrained(device=device)
         finally:
             _st.load_file = _orig_load
 
-    return ChatterboxTurboTTS.from_pretrained(device='cuda')
+    return ChatterboxTurboTTS.from_pretrained(device=device)
 
 
 def _synthesize_turbo(model, req: dict) -> dict:
@@ -111,7 +114,7 @@ def _synthesize_turbo(model, req: dict) -> dict:
         'duration': round(duration, 2),
         'sample_rate': model.sr,
         'engine': 'chatterbox-turbo',
-        'device': 'cuda',
+        'device': str(getattr(model, 'device', 'cuda')),
         'voice': ref or 'default',
     }
 
@@ -119,13 +122,14 @@ def _synthesize_turbo(model, req: dict) -> dict:
 # ── Chatterbox Multilingual (23 languages, 12GB VRAM) ───────────
 
 def _load_ml():
-    """Load Chatterbox Multilingual (23 languages, 12GB VRAM) on CUDA.
+    """Load Chatterbox Multilingual (23 languages, 12GB VRAM) on CUDA when
+    the worker's torch can use it, else CPU (worker_torch_device).
 
     Ported from Nunba's _LazyChatterboxMultilingual:
       - Uses ChatterboxMultilingualTTS (not base ChatterboxTTS)
     """
     from chatterbox.tts import ChatterboxMultilingualTTS
-    return ChatterboxMultilingualTTS.from_pretrained(device='cuda')
+    return ChatterboxMultilingualTTS.from_pretrained(device=worker_torch_device())
 
 
 def _synthesize_ml(model, req: dict) -> dict:
@@ -147,7 +151,7 @@ def _synthesize_ml(model, req: dict) -> dict:
         'duration': round(duration, 2),
         'sample_rate': model.sr,
         'engine': 'chatterbox-ml',
-        'device': 'cuda',
+        'device': str(getattr(model, 'device', 'cuda')),
         'language': language,
         'voice': ref or 'default',
     }
