@@ -273,7 +273,8 @@ def test_the_words_join_the_next_model_call_and_the_waiting_turn_reads_nothing(h
     # Taken once: nothing was left kept by the time the Assistant answered...
     assert kept_at_boundary == [[]]
     assert _joined_lines(logged.call_args_list) == [
-        f'[TURN] {up}: 1 message(s) sent while busy joined the running turn']
+        f'[TURN] {up}: 1 message(s) sent while busy joined the running turn '
+        f'(0 heard by the open mic; this turn had sent: no)']
     # ... and the waiting turn, once the running turn left, read no words:
     # _read_kept_messages ran no /chat replay and published nothing.
     assert read.recorder.got == [[]]
@@ -423,7 +424,8 @@ def test_the_same_words_sent_twice_join_once():
     assert persons == ['draw a dog', 'and a cat\nand a bird']
     assert group.seen_by('Assistant', 2)[-1]['content'] == 'and a cat\nand a bird'
     assert _joined_lines(logged.call_args_list) == [
-        f'[TURN] {up}: 3 message(s) sent while busy joined the running turn']
+        f'[TURN] {up}: 3 message(s) sent while busy joined the running turn '
+        f'(0 heard by the open mic; this turn had sent: no)']
     assert waiting.got == [[]]
 
 

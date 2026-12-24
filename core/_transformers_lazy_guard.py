@@ -59,8 +59,9 @@ _GPT2_FAST_MODULE = 'transformers.models.gpt2.tokenization_gpt2_fast'
 
 def _transformers_absent(exc: BaseException) -> bool:
     """True when ``exc`` says transformers itself is not installed: nothing
-    to bind or guard, so not a fault.  Anything else (a submodule a new
-    version moved, a broken dependency) is, and both guards log it."""
+    to bind or guard, said in one line.  Anything else (a submodule a new
+    version moved, a broken dependency) is a fault, logged with its
+    traceback."""
     return isinstance(exc, ImportError) and exc.name == 'transformers'
 
 
@@ -98,7 +99,7 @@ def _install_gpt2_direct_bind() -> None:
     Runs when transformers loads (_GuardAfterLoad), and when the entry module
     calls it by its public name ``bind_gpt2_tokenizer_fast``.
     Idempotent, and an existing binding is left alone.  transformers not being
-    installed is not a fault (nothing to bind); any other failure is logged
+    installed is one warning line (nothing to bind); any other failure is logged
     with its traceback and never raised: this runs inside the import of
     transformers, and a corrupt dist-info makes ``import transformers`` raise
     ``KeyError('Name')`` (observed 2026-04-26).
@@ -107,6 +108,8 @@ def _install_gpt2_direct_bind() -> None:
         import transformers as _tf
     except Exception as exc:
         if _transformers_absent(exc):
+            logging.getLogger(__name__).warning(
+                "GPT2 tokenizer not bound: transformers is not installed")
             return
         logging.getLogger(__name__).warning(
             "transformers GPT2 tokenizer defang skipped (transformers failed "
@@ -129,7 +132,8 @@ def _install_lazy_module_reentry_guard() -> None:
 
     Idempotent — the sentinel `_hartos_reentry_guarded` ensures repeated
     calls in the same interpreter are no-ops.  transformers not being
-    installed is not a fault; any other failure is logged and never raised.
+    installed is one warning line; any other failure is logged with its
+    traceback.  Neither is raised.
     """
     try:
         import threading
@@ -144,6 +148,9 @@ def _install_lazy_module_reentry_guard() -> None:
 
         _LazyModule = getattr(_tf_iu, '_LazyModule', None)
         if _LazyModule is None:
+            logging.getLogger(__name__).warning(
+                "transformers re-entry guard not installed: transformers %s "
+                "has no _LazyModule", getattr(transformers, '__version__', '?'))
             return
         if getattr(_LazyModule, '_hartos_reentry_guarded', False):
             return  # already wrapped — idempotent
@@ -180,7 +187,10 @@ def _install_lazy_module_reentry_guard() -> None:
         _LazyModule._hartos_reentry_guarded = True
     except Exception as exc:
         if _transformers_absent(exc):
-            return  # transformers not installed: nothing to guard
+            logging.getLogger(__name__).warning(
+                "transformers re-entry guard not installed: transformers is "
+                "not installed")
+            return
         # Worker threads will hit the lazy path and may pay the recursion
         # once, but the GPT2TokenizerFast direct-bind above still covers the
         # common entry symbol.  Say so, with the cause.
@@ -277,17 +287,25 @@ class _WhenTransformersLoads:
                 continue
             try:
                 spec = find(fullname, path, target)
-            except Exception:
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "%r failed while looking for transformers (%s: %s); "
+                    "asking the next finder", finder, type(exc).__name__, exc)
                 continue
             if spec is None:
                 continue
             real = spec.loader
             if real is not None and hasattr(real, 'exec_module'):
                 spec.loader = _GuardAfterLoad(real)
-            # else: a loader this wrapper cannot run through (a namespace
-            # package, or a legacy load_module-only loader).  The spec goes
-            # back untouched and that load is NOT guarded; the wait goes on,
-            # so a real transformers imported later still is.
+            else:
+                # A loader this wrapper cannot run through (a namespace
+                # package, or a legacy load_module-only loader).  The spec goes
+                # back untouched and that load is NOT guarded; the wait goes
+                # on, so a real transformers imported later still is.
+                logging.getLogger(__name__).warning(
+                    "transformers was found with loader %r, which the "
+                    "re-entry guards cannot wrap: a load through it is not "
+                    "guarded", real)
             return spec
         return None
 
