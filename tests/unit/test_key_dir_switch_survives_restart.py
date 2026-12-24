@@ -53,21 +53,73 @@ def test_the_switched_dir_is_where_the_next_boot_starts(machine):
     assert ni.resolve_key_dir() == os.path.abspath(agent)
 
 
-def test_a_recorded_dir_without_keys_is_not_taken(machine):
+def test_a_recorded_dir_without_keys_is_not_taken(machine, caplog):
     _, data, agent = machine
     ni.switch_key_dir(agent)
     ni._key_dir_override = None
     os.remove(os.path.join(agent, ni._PRIVATE_KEY_FILE))
     assert ni._resolve_key_dir() == data
+    assert 'holds no complete keypair' in caplog.text
 
 
-def test_a_recorded_dir_that_is_not_this_machines_is_not_taken(machine, tmp_path):
+def test_a_recorded_dir_that_is_not_this_machines_is_not_taken(machine, tmp_path, caplog):
     root, data, _ = machine
     elsewhere = str(tmp_path / 'elsewhere')
     _keys(elsewhere)
     with open(os.path.join(str(root), ni._KEY_DIR_CHOICE_FILE), 'w') as f:
         f.write(elsewhere)
     assert ni._resolve_key_dir() == data
+    assert "is not one of this machine's key dirs" in caplog.text
+
+
+def test_a_record_that_cannot_be_read_is_said(machine, monkeypatch, caplog):
+    _, data, agent = machine
+    ni.switch_key_dir(agent)
+    ni._key_dir_override = None
+
+    def _denied(*a, **k):
+        raise PermissionError('denied')
+    monkeypatch.setattr(ni, 'open', _denied, raising=False)
+    assert ni._resolve_key_dir() == data
+    assert 'could not be read' in caplog.text and 'denied' in caplog.text
+
+
+def test_no_identity_folder_is_said(machine, monkeypatch, caplog):
+    import core.platform_paths as pp
+    _, data, _ = machine
+
+    def _gone():
+        raise RuntimeError('no profile')
+    monkeypatch.setattr(pp, 'get_identity_data_dir', _gone)
+    assert ni._resolve_key_dir() == data
+    assert 'can be neither read nor written' in caplog.text
+
+
+@pytest.mark.parametrize('content', [b'', b'\xff\xfe\x00bad'])
+def test_an_empty_or_damaged_record_never_stops_the_boot(machine, caplog, content):
+    root, data, _ = machine
+    record = os.path.join(str(root), ni._KEY_DIR_CHOICE_FILE)
+    with open(record, 'wb') as f:
+        f.write(content)
+    assert ni._resolve_key_dir() == data
+    assert record in caplog.text
+
+
+def test_a_fresh_machine_has_nothing_to_report(machine, caplog):
+    ni._resolve_key_dir()
+    assert caplog.text == ''
+
+
+def test_a_py_file_whose_time_cannot_be_read_is_named(monkeypatch, caplog):
+    class _Gone:
+        def stat(self):
+            raise OSError('no access')
+
+        def __str__(self):
+            return 'locked.py'
+    monkeypatch.setattr(ni, '_collect_py_files', lambda d, r: [('locked.py', _Gone())])
+    assert ni._no_py_file_newer_than('root', 0) is True
+    assert 'locked.py' in caplog.text and 'no access' in caplog.text
 
 
 def test_an_operators_key_dir_still_wins(machine, monkeypatch, tmp_path):

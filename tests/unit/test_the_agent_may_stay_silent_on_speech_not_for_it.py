@@ -371,6 +371,25 @@ class TestATypedMessageJoinsTheRunningTurn:
         agent_tools.stay_silent()
         assert hh.silence_chosen() is True
 
+    @pytest.mark.parametrize('sent, said', [(False, 'no'), (True, 'yes')])
+    def test_the_log_line_counts_the_finals_and_says_if_the_turn_had_sent(
+            self, sent, said):
+        """Counts only: how many of the joined messages the open mic heard,
+        and whether this turn had already sent the person something."""
+        _open_mic(True)
+        if sent:
+            hh.words_reached_the_person()
+        with mock.patch.object(hh, '_safe_log') as logged:
+            _join([{'words': 'see you at six', 'open_mic': True},
+                   {'words': 'bring the blue one', 'open_mic': True},
+                   {'words': 'and what about tomorrow?'}])
+        lines = [c.args[1] for c in logged.call_args_list]
+        assert lines == ['[TURN] u_1: 3 message(s) sent while busy joined the '
+                         'running turn (2 heard by the open mic; this turn had '
+                         f'sent: {said})',
+                         '[TURN] u_1: 3 joined message(s) will not be in the chat '
+                         'history: this turn has no request to save them with']
+
 
 # ── the seed ─────────────────────────────────────────────────────────────────
 

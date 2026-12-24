@@ -53,24 +53,35 @@ def _choice_path():
         from core.platform_paths import get_identity_data_dir
         return os.path.join(get_identity_data_dir(), _KEY_DIR_CHOICE_FILE)
     except Exception:
+        logger.warning('Identity data dir unavailable; the recorded key dir '
+                       'can be neither read nor written', exc_info=True)
         return None
 
 
 def _recorded_key_dir():
     """The key dir switch_key_dir recorded, or None: only one of this
-    machine's own key dirs that still holds a keypair is taken."""
+    machine's own key dirs that still holds a keypair is taken, and a record
+    that is not taken is logged (the node then starts under other keys, and a
+    phone that knows it meets a stranger).  No record is a normal first start."""
     path = _choice_path()
     if not path or not os.path.isfile(path):
         return None
     try:
         with open(path, encoding='utf-8') as f:
             recorded = os.path.abspath(f.read().strip())
-    except OSError:
+    except (OSError, ValueError) as e:   # ValueError: not text (a damaged file)
+        logger.warning('The recorded key dir in %s could not be read (%s); '
+                       'the default key dir is used', path, e)
         return None
     if recorded not in {os.path.abspath(d) for d in _key_dir_candidates()}:
+        logger.warning("The key dir recorded in %s (%s) is not one of this "
+                       "machine's key dirs; the default key dir is used",
+                       path, recorded)
         return None
     if not (os.path.isfile(os.path.join(recorded, _PRIVATE_KEY_FILE)) and
             os.path.isfile(os.path.join(recorded, _PUBLIC_KEY_FILE))):
+        logger.warning('The recorded key dir %s holds no complete keypair; '
+                       'the default key dir is used', recorded)
         return None
     return recorded
 
@@ -744,7 +755,9 @@ def _no_py_file_newer_than(root: Path, since: float) -> bool:
         try:
             if file_path.stat().st_mtime > since:
                 return False
-        except OSError:
+        except OSError as e:
+            logger.warning('Code hash: the modified time of %s could not be '
+                           'read (%s); it is taken as unchanged', file_path, e)
             continue
     return True
 

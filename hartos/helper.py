@@ -5196,13 +5196,13 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
             return select(last_speaker, groupchat)
         from hartos.create_recipe import _same_message
         from security.secret_redactor import redact_secrets
-        words, joined, sent, typed = [], [], 0, False
+        words, joined, sent, heard = [], [], 0, 0
         for _key, one in taken:
             said, _ = redact_secrets(str((one or {}).get('words') or ''))
             if not said.strip():
                 continue
             sent += 1
-            typed = typed or not (one or {}).get('open_mic')
+            heard += bool((one or {}).get('open_mic'))
             if not any(_same_message(said, w) for w in words):
                 words.append(said)
                 joined.append((one, said))
@@ -5219,14 +5219,16 @@ def joins_kept_words(select, user_prompt, manager_of, on_join=None):
             for agent in groupchat.agents:
                 if agent != seat:
                     manager.send(message, agent, request_reply=False, silent=True)
-            if typed:
+            if heard < sent:
                 # The turn now holds words the person typed and sent to the
                 # agent, so it is no longer only what the open mic heard: it
                 # is answered (core.agent_tools.stay_silent reads this).
                 from hartos.threadlocal import thread_local_data
                 thread_local_data.set_open_mic(False)
             _safe_log('info', f'[TURN] {user_prompt}: {sent} message(s) sent while '
-                              f'busy joined the running turn')
+                              f'busy joined the running turn ({heard} heard by the '
+                              f'open mic; this turn had sent: '
+                              f'{"yes" if getattr(_turn_pause, "sent", False) else "no"})')
             chosen = select(seat, groupchat)
         except BaseException:
             give_back_kept_words(taken)
