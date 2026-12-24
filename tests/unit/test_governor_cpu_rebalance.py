@@ -53,14 +53,11 @@ def test_ensure_job_windows_is_idempotent_no_recreate():
     (which on Windows accumulated to the most-restrictive cap)."""
     from core.resource_governor import ResourceEnforcer
     e = ResourceEnforcer()
-    e._job_handle = 4242  # already created
-    # create=True: ctypes has no `windll` attribute on Linux runners, and
-    # patch() refuses to patch a missing attribute without it. The test
-    # drives the Windows-only path directly, so the mock must exist on
-    # every platform.
-    with patch('ctypes.windll', create=True) as wd:
+    e._job.handle = 4242  # already created
+    with patch('core.child_lifecycle.job_kernel32') as k:
         e._ensure_job_windows()
-        wd.kernel32.CreateJobObjectW.assert_not_called()
+    k.return_value.CreateJobObjectW.assert_not_called()
+    assert e._job.handle == 4242
 
 
 def test_model_is_pinned_to_every_core():

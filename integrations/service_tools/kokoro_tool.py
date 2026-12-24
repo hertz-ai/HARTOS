@@ -166,10 +166,11 @@ def _synthesize(model, req: dict) -> dict:
 # AUDIOCPP_ESPEAK_LIBRARY / AUDIOCPP_ESPEAK_DATA, which the server reads itself
 # for English (its src/models/kokoro_tts/g2p_multilingual.cpp).  The server is
 # a child of this worker, started and stopped by core.process_supervisor's
-# ProcessSupervisor (#110) and bound to the worker's life by
-# hevolveai_supervisor.bind_to_parent_life (a request timeout kills the
-# worker, and no atexit runs then): the worker's start, idle stop and shutdown
-# are its own.
+# ProcessSupervisor (#110) and bound to the worker's life by its default
+# _on_started (core.child_lifecycle.bind_to_parent, the process's one job: in
+# this worker, a job that ends with the worker, however it ends -- a request
+# timeout kills the worker and no atexit runs then): the worker's start, idle
+# stop and shutdown are its own.
 #
 # It runs on the build Nunba installed (AUDIOCPP_BACKEND: cpu, cuda, vulkan or
 # metal; owner 2026-12-14 approved the GPU builds, "not bespoke, shd work in a
@@ -254,10 +255,6 @@ class _AudioCppServer(ProcessSupervisor):
                          stderr=subprocess.STDOUT, cwd=os.path.dirname(self.exe),
                          text=True, encoding='utf-8', errors='replace',
                          **no_window_kwargs())
-
-    def _on_started(self, proc) -> None:
-        from integrations.agent_engine.hevolveai_supervisor import bind_to_parent_life
-        bind_to_parent_life(proc)
 
     def _on_child_exit(self, rc, uptime) -> bool:
         return True

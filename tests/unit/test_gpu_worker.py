@@ -906,6 +906,10 @@ def test_ft22_toolworker_python_exe_forwarded_to_gpu_worker():
         def is_alive(self):
             return True
 
+        def is_starting(self):
+            # Its start is done at once: never a start left loading.
+            return False
+
         def stop(self, timeout=None):
             pass
 
@@ -1043,6 +1047,359 @@ def test_ft23_pythonpath_propagates_library_zip():
 
 
 # ═══════════════════════════════════════════════════════════════════
+# Regression: a cold start slower than startup_timeout is not killed
+# ═══════════════════════════════════════════════════════════════════
+# Nunba 2026-10-01: with llama-server holding the CPU, whisper's cold
+# import took longer than startup_timeout.  The worker was killed on the
+# timeout and the next request spawned a new one from zero -- every 60s,
+# for minutes -- so the mic returned empty text.
+
+def test_slow_cold_start_keeps_the_same_process_and_becomes_ready(monkeypatch):
+    # A 6 s load outlasts startup_timeout (4 s) and stays well inside the
+    # give-up budget (4 s x STARTUP_GIVE_UP_FACTOR = 20 s).  3 s no longer
+    # did once main stopped importing torch before READY (the VRAM report
+    # reads torch only when the load brought it in).
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '6')
+    w = _make_echo_worker(name='slow', startup_timeout=4.0)
+    try:
+        with pytest.raises(WorkerTimeout, match='still starting'):
+            w.start()
+        assert w.is_starting()
+        pid = w._proc.pid
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                w.start()
+                break
+            except WorkerTimeout:
+                assert time.monotonic() < deadline, 'never became ready'
+        assert w._proc.pid == pid  # waited on it; no second spawn
+        assert w.is_alive()
+        assert w.call({'op': 'echo', 'x': 1})['echo']['x'] == 1
+    finally:
+        w.stop(timeout=2.0)
+
+
+def test_a_start_that_never_finishes_is_still_reaped(monkeypatch):
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    w = _make_echo_worker(name='hung', startup_timeout=0.5)
+    try:
+        give_up = w.startup_timeout * w.STARTUP_GIVE_UP_FACTOR
+        t0 = time.monotonic()
+        with pytest.raises(WorkerTimeout):
+            while True:
+                try:
+                    w.start()
+                except WorkerTimeout as e:
+                    if 'still starting' not in str(e):
+                        raise
+                    assert time.monotonic() - t0 < give_up + 10
+        assert w._proc is None and not w.is_starting()
+    finally:
+        w.stop(timeout=2.0)
+
+
+def test_stopping_a_worker_still_loading_does_not_wait_out_the_shutdown(monkeypatch):
+    """A worker reads stdin only once its load is done, so a shutdown line
+    sent while it loads goes unread.  stop() kills it at once instead of
+    waiting its timeout for an exit that never comes (review of #141's main
+    merge, 14 Dec: a failed move to the GPU held requests 5 s longer)."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    w = _make_echo_worker(name='loading', startup_timeout=0.5)
+    try:
+        with pytest.raises(WorkerTimeout, match='still starting'):
+            w.start()
+        proc = w._proc
+        t0 = time.monotonic()
+        w.stop(timeout=5.0)
+        assert time.monotonic() - t0 < 3.0
+        assert proc.poll() is not None
+        assert w._proc is None and not w.is_starting()
+    finally:
+        w.stop(timeout=2.0)
+
+
+def test_toolworker_waits_on_a_slow_cold_start_instead_of_respawning(monkeypatch):
+    # 6 s against a 4 s startup_timeout: see the test above.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '6')
+    t = ToolWorker(
+        tool_name='slow_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='slow_tool',
+        engine='test',
+        startup_timeout=4.0,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    events = []
+    t.add_observer(lambda name, ev: events.append((name, ev)))
+    try:
+        r1 = t.call({'op': 'echo', 'n': 1})
+        assert 'still starting' in r1.get('error', '')
+        assert events == []  # nothing is running yet
+        first = t._worker
+        pid = first._proc.pid
+        deadline = time.monotonic() + 30
+        while True:
+            r = t.call({'op': 'echo', 'n': 2})
+            if 'error' not in r:
+                break
+            assert 'still starting' in r['error'] and time.monotonic() < deadline
+        assert r['echo']['n'] == 2
+        assert t._worker is first and t._worker._proc.pid == pid
+        # Observers hear of the new process once, when it is READY (review
+        # of #141, 8 Dec: they never heard of it, so speaker_turns kept
+        # counting the old process's runs as this one's).
+        assert events == [('slow_tool', 'spawned')]
+    finally:
+        t.stop()
+
+def test_a_start_still_loading_is_answered_transient_not_start_failed(monkeypatch):
+    """Review of #141 (12 Dec): a start that timed out while the worker is
+    still loading leaves a worker running, so its answer is transient with
+    no 'start_failed' (Whisper's _worker_cannot_start would read that as
+    "no worker can start here" and load a second model in the app) and
+    starts no back-off (the next call waits on the loading worker)."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = ToolWorker(
+        tool_name='still_loading_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='still_loading_tool',
+        engine='test',
+        startup_timeout=0.5,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    monkeypatch.setattr(t, '_release_vram', lambda: None)
+    try:
+        for _ in range(2):  # the start that timed out, then the one waiting on it
+            r = t.call({'op': 'echo', 'n': 1})
+            assert 'still starting' in r.get('error', '')
+            assert r.get('transient') is True
+            assert 'start_failed' not in r
+            assert t._worker is not None and t._worker.is_starting()
+            assert t._held_back_after is None
+            assert t._start_backoff.seconds_left(t.tool_name) == 0
+    finally:
+        t.stop()
+
+
+def test_a_timed_out_start_nobody_calls_again_is_stopped_at_its_give_up_time(
+        monkeypatch):
+    """Review of #141 (29 Nov): a start that timed out on a cold load that
+    is still running stays loading for the next call; with no next call,
+    nothing stopped it (_on_idle stops only live workers, the give-up check
+    runs only inside a later start), so a TTS engine tried once kept its
+    VRAM until Quit.  The ToolWorker now stops it at its give-up time
+    (0.5 s x STARTUP_GIVE_UP_FACTOR = 2.5 s here) and frees its VRAM."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = ToolWorker(
+        tool_name='never_ready_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='never_ready_tool',
+        engine='test',
+        startup_timeout=0.5,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    released = []
+    monkeypatch.setattr(t, '_release_vram', lambda: released.append(1))
+    try:
+        r = t.call({'op': 'echo', 'n': 1})
+        assert 'still starting' in r.get('error', '')
+        proc = t._worker._proc
+        assert proc.poll() is None
+        deadline = time.monotonic() + 20
+        while t._worker is not None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert t._worker is None, 'the loading worker was never stopped'
+        assert proc.wait(timeout=10) is not None
+        assert released == [1]
+    finally:
+        t.stop()
+
+
+def test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer(
+        monkeypatch):
+    """The timer stops only a worker that is still loading.  One that
+    finished loading with no call since has said READY into its stdout
+    queue; the timer reads it (GPUWorker.poll_ready) and keeps the worker."""
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '3')
+    t = ToolWorker(
+        tool_name='late_ready_tool',
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir='late_ready_tool',
+        engine='test',
+        # 2 s x 5 = a 10 s give-up: room for the 3 s load plus a slow
+        # interpreter start on a loaded runner (review of f50bedf8).
+        startup_timeout=2.0,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    released = []
+    monkeypatch.setattr(t, '_release_vram', lambda: released.append(1))
+    events = []
+    t.add_observer(lambda name, ev: events.append((name, ev)))
+    try:
+        assert 'still starting' in t.call({'op': 'echo', 'n': 1}).get('error', '')
+        worker = t._worker
+        pid = worker._proc.pid
+        # Past the give-up time (2 s x 5) with no call: the load (3 s plus
+        # interpreter start) has finished by then.
+        give_up = worker.startup_timeout * worker.STARTUP_GIVE_UP_FACTOR
+        deadline = time.monotonic() + give_up + 10
+        while not worker._ready and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert worker._ready, 'the timer did not read the READY it was sent'
+        assert t._worker is worker and worker._proc.pid == pid
+        assert released == []
+        # The timer told observers of the new process (it is told after
+        # _ready is set, so give it a moment).
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert t.call({'op': 'echo', 'n': 2})['echo']['n'] == 2
+        assert events == [('late_ready_tool', 'spawned')]
+    finally:
+        t.stop()
+
+
+
+# ═══════════════════════════════════════════════════════════════════
+# The start's VRAM hold lasts as long as the start (review of #141, 22 Dec)
+# ═══════════════════════════════════════════════════════════════════
+# vram_manager.start_began holds a starting model's room so a placement
+# asked meanwhile does not take it (#305).  It was ended in a `finally` round
+# the start, so a cold start that timed out while still loading -- kept
+# loading for the next call since #141 -- gave its room back while it was
+# still filling it, and another model could take it.  The hold now ends
+# when that start ends: READY, failed, given up, or stopped.
+
+class _StartMarks:
+    """vram_manager's start_began / start_ended for one ToolWorker: the
+    starts still under way, as vram_manager counts them per key."""
+
+    def __init__(self):
+        self.began = 0
+        self.ended = 0
+
+    @property
+    def under_way(self):
+        return self.began - self.ended
+
+    def start_began(self, key):
+        self.began += 1
+        return True
+
+    def start_ended(self, key):
+        self.ended += 1
+
+
+@pytest.fixture
+def start_marks(monkeypatch):
+    # The module: the package's own `vram_manager` name is the singleton.
+    import integrations.service_tools.vram_manager  # noqa: F401
+    vm = sys.modules['integrations.service_tools.vram_manager']
+    marks = _StartMarks()
+    monkeypatch.setattr(vm, 'get_vram_manager', lambda: marks)
+    return marks
+
+
+def _loading_tool(name, monkeypatch, startup_timeout):
+    t = ToolWorker(
+        tool_name=name,
+        tool_module=ECHO_MODULE,
+        vram_budget='tts_f5',
+        output_subdir=name,
+        engine='test',
+        startup_timeout=startup_timeout,
+        request_timeout=5.0,
+        idle_timeout=0,
+    )
+    monkeypatch.setattr(t, '_allocate_vram', lambda: True)
+    monkeypatch.setattr(t, '_ensure_vram_headroom', lambda: None)
+    monkeypatch.setattr(t, '_release_vram', lambda: None)
+    return t
+
+
+def test_a_start_still_loading_keeps_its_room_held(monkeypatch, start_marks):
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = _loading_tool('held_tool', monkeypatch, startup_timeout=0.5)
+    try:
+        r = t.call({'op': 'echo', 'n': 1})
+        assert 'still starting' in r.get('error', '')
+        assert t._worker.is_starting()
+        assert start_marks.under_way == 1, 'the room was given back while the model loads'
+    finally:
+        t.stop()
+    assert start_marks.under_way == 0, 'stopping the loading worker kept its room held'
+
+
+def test_the_hold_ends_once_the_slow_start_is_ready(monkeypatch, start_marks):
+    # 6 s against a 4 s startup_timeout, as the slow cold start test above.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '6')
+    t = _loading_tool('slow_hold_tool', monkeypatch, startup_timeout=4.0)
+    try:
+        assert 'still starting' in t.call({'op': 'echo', 'n': 1}).get('error', '')
+        assert start_marks.under_way == 1
+        deadline = time.monotonic() + 30
+        while 'error' in t.call({'op': 'echo', 'n': 2}):
+            assert time.monotonic() < deadline, 'never became ready'
+        assert start_marks.under_way == 0
+        assert start_marks.began == 1, 'waiting on the loading worker began a second hold'
+    finally:
+        t.stop()
+
+
+def test_the_give_up_ends_the_hold(monkeypatch, start_marks):
+    # 0.5 s x STARTUP_GIVE_UP_FACTOR: stopped at 2.5 s with no call since.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '60')
+    t = _loading_tool('given_up_tool', monkeypatch, startup_timeout=0.5)
+    try:
+        t.call({'op': 'echo', 'n': 1})
+        assert start_marks.under_way == 1
+        deadline = time.monotonic() + 20
+        while t._worker is not None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert t._worker is None, 'the loading worker was never stopped'
+        assert start_marks.under_way == 0
+    finally:
+        t.stop()
+
+
+def test_a_start_ready_by_the_give_up_time_ends_the_hold(monkeypatch, start_marks):
+    # As test_a_start_that_becomes_ready_is_not_stopped_by_the_give_up_timer.
+    monkeypatch.setenv('HEVOLVE_TEST_ECHO_LOAD_S', '3')
+    t = _loading_tool('late_ready_hold_tool', monkeypatch, startup_timeout=2.0)
+    try:
+        t.call({'op': 'echo', 'n': 1})
+        worker = t._worker
+        assert start_marks.under_way == 1
+        give_up = worker.startup_timeout * worker.STARTUP_GIVE_UP_FACTOR
+        deadline = time.monotonic() + give_up + 10
+        while start_marks.under_way and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert worker._ready and t._worker is worker
+        assert start_marks.under_way == 0
+    finally:
+        t.stop()
+
+
+def test_a_start_that_fails_ends_the_hold(monkeypatch, start_marks):
+    t = _loading_tool('failing_hold_tool', monkeypatch, startup_timeout=10.0)
+    t.tool_module = 'integrations.service_tools._no_such_module_for_this_test'
+    try:
+        r = t.call({'op': 'echo', 'n': 1})
+        assert 'error' in r and 'still starting' not in r['error']
+        assert start_marks.began == 1 and start_marks.under_way == 0
+    finally:
+        t.stop()
+
+
+# ═══════════════════════════════════════════════════════════════════
 # FT 24: a worker the orchestrator put off the GPU books no VRAM
 # ═══════════════════════════════════════════════════════════════════
 #
@@ -1066,6 +1423,10 @@ def test_ft24_a_worker_off_the_gpu_books_no_vram_and_evicts_nobody():
 
         def is_alive(self):
             return True
+
+        def is_starting(self):
+            # Its start is done at once: never a start left loading.
+            return False
 
         def stop(self, timeout=None):
             pass

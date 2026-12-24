@@ -508,6 +508,11 @@ class LabellerProcess:
     def is_alive(self):
         return self.alive
 
+    def is_starting(self):
+        # Its start loads in the call and returns ready or raises: never a
+        # start left loading after a timeout (GPUWorker.is_starting).
+        return False
+
     def stop(self):
         self.alive = False
 

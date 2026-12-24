@@ -383,6 +383,10 @@ class PlainProcess:
     def is_alive(self):
         return self.alive
 
+    def is_starting(self):
+        # Its start is done at once: never a start left loading.
+        return False
+
     def stop(self):
         self.alive = False
         self.stops += 1

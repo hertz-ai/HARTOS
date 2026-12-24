@@ -574,11 +574,6 @@ class _Supervisor(ProcessSupervisor):
             **hidden_popen_kwargs(),
         )
 
-    def _on_started(self, proc) -> None:
-        # Left running, it keeps the port and the next boot skips its own.
-        from integrations.agent_engine.hevolveai_supervisor import bind_to_parent_life
-        bind_to_parent_life(proc)
-
     def _format_stdout_line(self, line: str) -> None:
         logger.info('livekit-server: %s', line)
 
