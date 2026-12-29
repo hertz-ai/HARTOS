@@ -4941,6 +4941,16 @@ def _handle_connect_channel_tool(input_text: str) -> str:
     return result
 
 
+def _handle_change_language_tool(input_text: str) -> str:
+    """Change_Language: the switch the draft's language_change makes, for a
+    turn in the casual chat (core.user_lang.switch_in_chat, with this
+    turn's person and agent)."""
+    from core.user_lang import switch_in_chat
+    return switch_in_chat(input_text,
+                          user_id=thread_local_data.get_user_id(),
+                          prompt_id=thread_local_data.get_prompt_id() or None)
+
+
 def _handle_invite_friend_tool(input_text: str) -> str:
     """Generate a shareable Nunba invite link the user can send to a friend.
 
@@ -5978,6 +5988,19 @@ def get_tools(req_tool, is_first: bool = False, agent_tools=None):
                     "what's needed."
                 ),
                 ui_label='Connecting channel…',
+            ),
+            labeled_tool(
+                name="Change_Language",
+                func=_handle_change_language_tool,
+                description=(
+                    "Switch the language you talk to the user in. Use whenever "
+                    "the user asks to talk in another language: 'talk to me in "
+                    "Tamil', 'reply in Hindi from now on', 'switch to English', "
+                    "or the same in that language. Input: the one language, by "
+                    "name or code (e.g. 'Tamil' or 'ta'). Then reply as the "
+                    "tool's answer says."
+                ),
+                ui_label='Switching language…',
             ),
             labeled_tool(
                 name="Invite_Friend",
