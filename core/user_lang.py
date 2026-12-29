@@ -540,8 +540,41 @@ def set_preferred_lang(lang: Optional[str], *, user_id=None, prompt_id=None,
     return saved
 
 
+def switch_in_chat(said: str, *, user_id=None, prompt_id=None) -> str:
+    """A person asks in chat to talk in another language (the casual chat's
+    Change_Language tool): save the one language ``said`` names (a code, an
+    English or a native name: language_codes) the way the draft's
+    language_change is saved in /chat, set_preferred_lang with the turn's ids
+    and ``if_unset``.  So with both ids it stays with this person in this
+    agent, and the device's language changes only if it has none (#348).
+
+    Under 10 GB there is no draft call (review of HARTOS #165, 22 Dec), so a
+    turn reaches the casual chat without the draft's language_change; this is
+    how that chat does the same switch.
+
+    Returns what the model is told, saying whether the switch holds for
+    later replies or only for this one: after the write, whether
+    get_preferred_lang reads this language for the next turn of this person
+    in this agent (with no agent on the turn and a device set to another
+    language, nothing is saved)."""
+    codes = [code for code in language_codes(said or '') if code in SUPPORTED_LANG_DICT]
+    if len(codes) != 1:
+        return ("No language was changed: name the one language to switch to "
+                "(for example 'Tamil' or 'ta').")
+    code = codes[0]
+    name = SUPPORTED_LANG_DICT[code]
+    if not set_preferred_lang(code, user_id=user_id, prompt_id=prompt_id, if_unset=True):
+        return (f"The switch to {name} could not be saved; write this reply in "
+                f"{name} anyway.")
+    if get_preferred_lang(user_id=user_id, prompt_id=prompt_id) == code:
+        return f"Switched to {name}: write this reply, and the ones after it, in {name}."
+    return (f"Write this reply in {name}. It is not saved for later replies: this "
+            f"device keeps its language, which the app's language setting changes.")
+
+
 __all__ = [
     'get_preferred_lang',
     'set_preferred_lang',
+    'switch_in_chat',
     'on_lang_change',
 ]

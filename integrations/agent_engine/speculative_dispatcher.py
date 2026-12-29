@@ -1058,17 +1058,19 @@ class SpeculativeDispatcher:
 
     # ─── SRP helpers extracted from dispatch_draft_first ───
 
-    # Class-level toggle the health probe can flip off in tests. Prod
-    # leaves it enabled so dead-port POSTs short-circuit cleanly; unit
-    # tests that mock _dispatch_to_model set it to False so the mocked
-    # dispatch actually runs. Kept as a class attribute (not instance)
+    # Class-level toggle for the two gates that read this machine (the
+    # no-draft-under-10-GB check and the draft-server probe). Prod leaves
+    # it enabled so dead-port POSTs short-circuit cleanly and a box under
+    # 10 GB makes no draft call; unit tests that mock _dispatch_to_model
+    # set it to False so the mocked dispatch actually runs whatever GPU
+    # the test machine has. Kept as a class attribute (not instance)
     # so fixtures can patch once for the whole suite.
     _health_probe_enabled: bool = True
 
     def _check_draft_first_gates(self, prompt: str) -> Optional[str]:
         """Run the cheap gates (circuit breaker + constitutional filter +
-        draft-server health probe) that must pass before we spend any
-        model time.
+        no draft model under 10 GB + draft-server health probe) that must
+        pass before we spend any model time.
 
         Returns None on success, or an error string identifying which gate
         rejected the request. Keeps dispatch_draft_first's orchestration
@@ -1080,6 +1082,9 @@ class SpeculativeDispatcher:
         passed, reason = ConstitutionalFilter.check_prompt(prompt)
         if not passed:
             return reason or 'constitutional filter'
+        if (self._health_probe_enabled
+                and self._draft_would_be_the_main_model_under_10gb()):
+            return 'no_draft_model'
         # Fast TCP probe against the draft server. If the 0.8B caption
         # server (port 8081) isn't listening, fall through to the normal
         # 4B path instead of POSTing to a dead port and waiting for a
@@ -1088,6 +1093,43 @@ class SpeculativeDispatcher:
         if self._health_probe_enabled and not self._draft_server_alive():
             return 'draft_server_offline'
         return None
+
+    @staticmethod
+    def _draft_would_be_the_main_model_under_10gb() -> bool:
+        """True when this node has no draft model: a local backend, no
+        separate draft server (get_local_draft_url answers the main model's
+        URL), and a GPU tier under FULL (core.gpu_tier, 10 GB).
+
+        Owner decision (review of HARTOS #165, 22 Dec): a box under 10 GB has
+        no draft model, so it does not make the draft call at all.  There the
+        call went to the main llama-server and, on a box with no GPU, came
+        back empty after its whole wait (measured: 18 of 18 draft calls cut
+        at 30 s, reply_len 0) before the same turn ran on the main model
+        anyway.  The turn now goes straight to the casual chat.
+
+        A Mac's tier is read right only with HARTOS #178: until then
+        detect_gpu returns the all-zero reading on a Mac (the vendor-tools
+        latch comes before its Metal reading), so every Mac would read NONE
+        here and make no draft call.  This must not merge before #178.
+
+        An API node is not gated (its draft is the configured API, which the
+        local GPU says nothing about), nor is a separate draft server, nor a
+        GPU that cannot be read: those keep today's draft call."""
+        try:
+            from core.autogen_config import resolve_llm_backend
+            if resolve_llm_backend()[0] != 'local':
+                return False
+            from core.port_registry import get_local_draft_url, get_local_llm_url
+            if get_local_draft_url() != get_local_llm_url():
+                return False
+            from core.gpu_tier import TIER_THRESHOLDS, GpuTier
+            from integrations.service_tools.vram_manager import current_gpu_tier
+            tier = current_gpu_tier()
+        except Exception as e:
+            logger.debug(f"draft-first: no-draft check unreadable ({e}); "
+                         f"the draft call goes ahead")
+            return False
+        return TIER_THRESHOLDS[tier] < TIER_THRESHOLDS[GpuTier.FULL]
 
     _draft_probe_ts: float = 0.0
     _draft_probe_ok: bool = False
