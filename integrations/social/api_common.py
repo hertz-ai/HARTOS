@@ -10,11 +10,12 @@ that defined ``_ok(data, status=200)`` without ``meta`` must reconcile their
 call sites (any positional ``_ok(data, 200)`` would pass 200 as ``meta``) before
 switching to this import.
 """
-from flask import jsonify, request
+from flask import g, jsonify, request
 
 from .models import _uuid  # re-export the one canonical id generator
 
-__all__ = ['_ok', '_err', '_paginate', '_get_json', '_uuid']
+__all__ = ['_ok', '_err', '_paginate', '_get_json', '_uuid',
+           'conversations_on']
 
 
 def _ok(data=None, meta=None, status=200):
@@ -46,3 +47,10 @@ def _paginate(total, limit, offset):
 def _get_json():
     """Parse the request body as JSON, tolerant of bad/empty bodies → ``{}``."""
     return request.get_json(force=True, silent=True) or {}
+
+
+def conversations_on() -> bool:
+    """DMs exist only with the `conversations` feature flag on; every
+    blueprint that opens DMs (conversations, the icebreaker) asks here."""
+    flags = getattr(g, 'feature_flags', {}) or {}
+    return bool(flags.get('conversations', False))

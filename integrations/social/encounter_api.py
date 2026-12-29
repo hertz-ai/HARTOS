@@ -86,7 +86,19 @@ from core.constants import (
 )
 
 from .auth import require_auth
-from .icebreaker_service import vibe_tags_others_may_see
+from .icebreaker_service import (
+    ICEBREAKER_KINDS,
+    IcebreakerMatchNotFound,
+    IcebreakerNeedsDM,
+    IcebreakerRefused,
+    _icebreaker_dm,
+    _icebreaker_payload_init,
+    _now_dt,
+    approve_icebreaker,
+    decline_icebreaker,
+    draft_icebreaker,
+    vibe_tags_others_may_see,
+)
 from .models import (
     DiscoverablePref,
     Encounter,
@@ -102,7 +114,7 @@ encounter_bp = Blueprint('encounter', __name__, url_prefix='/api/social')
 # Tiny helpers — response shape mirrors the rest of /api/social/*.
 # ──────────────────────────────────────────────────────────────────────
 
-from .api_common import _ok, _err  # single-sourced envelope helpers (#97)
+from .api_common import _ok, _err, conversations_on  # single-sourced (#97)
 
 
 class _BodyNotAnObject(Exception):
@@ -137,10 +149,6 @@ def _text(body: dict, key: str, cap: int):
     if not isinstance(raw, str):
         return None, f'{key} must be a string'
     return raw[:cap], None
-
-
-def _now_dt() -> datetime:
-    return datetime.utcnow()
 
 
 def _user_id() -> Optional[str]:
@@ -244,30 +252,6 @@ def _ble_pair_context_id(sighting_a_id: str, sighting_b_id: str) -> str:
     """
     combined = ":".join(sorted([sighting_a_id, sighting_b_id]))
     return hashlib.sha1(combined.encode('utf-8')).hexdigest()[:32]
-
-
-def _icebreaker_payload_init() -> dict[str, Any]:
-    """Initial JSON payload for a fresh BLE encounters row."""
-    return {
-        'icebreaker_a': {
-            'status': 'pending', 'text': None,
-            'sent_at': None, 'decline_reason': None,
-        },
-        'icebreaker_b': {
-            'status': 'pending', 'text': None,
-            'sent_at': None, 'decline_reason': None,
-        },
-        'map_pin_visible': True,
-    }
-
-
-def _icebreaker_side_for(match, uid: str) -> Optional[str]:
-    """Return 'a' or 'b' for which side of the match `uid` represents."""
-    if match.user_a_id == uid:
-        return 'a'
-    if match.user_b_id == uid:
-        return 'b'
-    return None
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -821,137 +805,8 @@ def map_pins():
 def _icebreaker_kind(body: dict) -> Optional[str]:
     """'ble' (the default, so older clients keep working) or 'proximity'
     for a GPS match.  None for anything else."""
-    from .icebreaker_service import ICEBREAKER_KINDS
     kind = str(body.get('kind') or 'ble')
     return kind if kind in ICEBREAKER_KINDS else None
-
-
-ICEBREAKER_SOURCE = 'encounter_icebreaker'
-
-# One send per side of a match, across every worker and process: the
-# sender first claims the send on the match row itself with one
-# conditional UPDATE (_claim_icebreaker_send: status 'sending', only while
-# the row is still as it read it), committed before the DM is touched.
-# A second Send that read the row before the claim matches no row and is
-# refused; one that reads it after finds 'sending' and is refused.  The
-# DM cannot share a transaction with the match (ConversationService.create
-# and send_message commit on their own), so a row lock alone was released
-# before the opener was posted (review of #147); the claim is committed
-# state, so it holds on SQLite, MySQL and PostgreSQL alike.  A claim whose
-# sender died is taken over after ICEBREAKER_SENDING_FOR; the DM check
-# (_icebreaker_dm) then finds an opener it already posted.
-ICEBREAKER_SENDING_FOR = timedelta(minutes=2)
-
-
-def _claim_icebreaker_send(match, side: str):
-    """Mark this side's opener 'sending' on the match row, read fresh, with
-    one conditional UPDATE that matches only while the row is still as read
-    (its latest_at, which every write to the row moves, compared as the
-    database's own text of it so no driver's datetime rounding can make it
-    differ).  ``(None, side_state)`` when this request won the send
-    (committed; side_state is this side's state before the claim), else
-    ``(why not, None)``: the 409 the caller gives."""
-    payload, stamp = _read_icebreaker_payload(match)
-    side_state = dict(payload.get(f'icebreaker_{side}') or {})
-    if side_state.get('status') in {'sent', 'declined'}:
-        return f"icebreaker already {side_state.get('status')}", None
-    if _sending_now(side_state):
-        return 'icebreaker already being sent', None
-    now = _now_dt()
-    sending = dict(side_state, status='sending', sending_since=now.timestamp())
-    if not _write_icebreaker_side(match, side, sending, payload, stamp, now):
-        return 'icebreaker already being sent', None
-    return None, side_state
-
-
-def _read_icebreaker_payload(match):
-    """``(payload, stamp)`` read fresh from the match row; stamp is its
-    latest_at as the database's own text."""
-    from sqlalchemy import String, cast
-    payload, stamp = g.db.query(
-        Encounter.payload, cast(Encounter.latest_at, String)).filter(
-        Encounter.id == match.id).one()
-    return dict(payload or _icebreaker_payload_init()), stamp
-
-
-def _write_icebreaker_side(match, side: str, side_state: dict,
-                           payload: dict, stamp, now) -> bool:
-    """One conditional UPDATE of this side's state, only while the row is
-    still as _read_icebreaker_payload read it.  False when it is not."""
-    from sqlalchemy import String, cast
-    unchanged = (Encounter.latest_at.is_(None) if stamp is None
-                 else cast(Encounter.latest_at, String) == stamp)
-    won = g.db.query(Encounter).filter(
-        Encounter.id == match.id, unchanged,
-    ).update({Encounter.payload: {**payload, f'icebreaker_{side}': side_state},
-              Encounter.latest_at: now},
-             synchronize_session=False) == 1
-    g.db.commit()
-    # Read again where it is next used, never written back whole.
-    g.db.expire(match)
-    return won
-
-
-def _record_icebreaker_side(match, side: str, side_state: dict) -> None:
-    """Write this side's state and keep the other side's as it is now: the
-    other person may have sent or declined while this one was sending."""
-    for _ in range(10):
-        payload, stamp = _read_icebreaker_payload(match)
-        if _write_icebreaker_side(match, side, side_state, payload, stamp,
-                                  _now_dt()):
-            return
-    raise RuntimeError('the match row kept changing')
-
-
-def _release_icebreaker_claim(match, side: str, side_state: dict) -> None:
-    """Undo _claim_icebreaker_send when no opener went out, so the person
-    can send again without waiting ICEBREAKER_SENDING_FOR."""
-    _record_icebreaker_side(match, side, side_state)
-
-
-def _sending_now(side_state: dict) -> bool:
-    """True while another request's claim on this side's send is live."""
-    if side_state.get('status') != 'sending':
-        return False
-    since = side_state.get('sending_since') or 0
-    return (_now_dt().timestamp() - since
-            < ICEBREAKER_SENDING_FOR.total_seconds())
-
-
-def _icebreaker_dm(viewer_uid: str, peer_uid: str) -> Optional[str]:
-    """The DM between the two people when the viewer has already sent an
-    icebreaker in it, else None.  Breaking the ice twice would only
-    repeat an opener the other person already has; ordinary messages in
-    the DM do not count.  A failing lookup raises: answering "not sent"
-    on an error could send the opener twice."""
-    from .api_conversations import conversations_on
-    from .conversation_service import ConversationService
-    if not conversations_on():
-        return None
-    conv_id = ConversationService.find_dm(g.db, viewer_uid, peer_uid)
-    if conv_id and ConversationService.has_message_from(
-            g.db, conv_id, viewer_uid, ICEBREAKER_SOURCE):
-        return conv_id
-    return None
-
-
-def _send_icebreaker_as_dm(viewer_uid: str, peer_uid: str,
-                           text_val: str) -> str:
-    """Open (or reuse) the DM with the peer and post the approved
-    icebreaker as the viewer's message.  Returns the conversation id.
-    Raises ConversationError when the DM can't be had (e.g. a block)."""
-    from .conversation_service import ConversationService
-    tenant_id = getattr(g, 'tenant_id', None)
-    conv = ConversationService.create(
-        g.db, kind='dm', member_ids=[viewer_uid, peer_uid],
-        created_by=viewer_uid, tenant_id=tenant_id,
-    )
-    ConversationService.send_message(
-        g.db, conv['id'], viewer_uid, text_val,
-        metadata={'source': ICEBREAKER_SOURCE},
-        tenant_id=tenant_id,
-    )
-    return conv['id']
 
 
 def _has_cloud_drafting_consent(user_id: str) -> bool:
@@ -989,7 +844,6 @@ def icebreaker_draft():
     kind = _icebreaker_kind(body)
     if kind is None:
         return _err("kind must be 'ble' or 'proximity'")
-    from .icebreaker_service import draft_icebreaker
     try:
         out = draft_icebreaker(
             match_id, uid, g.db,
@@ -1011,7 +865,8 @@ def icebreaker_draft():
     # already found the other person; the app is not sent their id here.
     peer_uid = out.pop('peer_user_id', None)
     out['conversation_id'] = (
-        _icebreaker_dm(uid, peer_uid) if peer_uid else None)
+        _icebreaker_dm(g.db, uid, peer_uid)
+        if peer_uid and conversations_on() else None)
     return _ok(out)
 
 
@@ -1037,72 +892,21 @@ def icebreaker_approve():
     if kind is None:
         return _err("kind must be 'ble' or 'proximity'")
 
-    return _approve_icebreaker(uid, match_id, kind, text_val)
-
-
-def _approve_icebreaker(uid: str, match_id: str, kind: str, text_val: str):
-    from .api_conversations import conversations_on
-    from .icebreaker_service import find_icebreaker_match
-    match = find_icebreaker_match(g.db, match_id, kind)
-    side = _icebreaker_side_for(match, uid) if match else None
-    if match is None or side is None:
-        return _err('match not found', 404)
-    peer_uid = match.user_b_id if side == 'a' else match.user_a_id
-
-    # A GPS match's opener goes only to the DM, as before this row held
-    # its state: without DMs there is nowhere for it to go.
-    if kind == 'proximity' and not conversations_on():
-        return _err('conversations feature flag is off', 503)
-
-    # Two quick taps, or two of central's workers: one wins the claim;
-    # a side already sent or declined is refused there too.
-    refused, before = _claim_icebreaker_send(match, side)
-    if refused is not None:
-        return _err(refused, 409)
-    try:
-        return _send_claimed_icebreaker(match, side, before, uid, peer_uid,
-                                        match_id, kind, text_val)
-    except Exception:
-        g.db.rollback()
-        state = (match.payload or {}).get(f'icebreaker_{side}') or {}
-        if state.get('status') == 'sending':
-            # Not recorded as sent: free the claim.  An opener already
-            # posted is found in the DM by the next Send (_icebreaker_dm).
-            _release_icebreaker_claim(match, side, before)
-        raise
-
-
-def _send_claimed_icebreaker(match, side, side_state, uid, peer_uid,
-                             match_id, kind, text_val):
-    from .api_conversations import conversations_on
     from .conversation_service import ConversationError
-    side_state = dict(side_state)
-    # send_message commits the DM on its own, so the DM and the 'sent'
-    # state cannot share a transaction.  The DM goes first (a 'sent'
-    # with no DM would leave nothing to retry), and an opener already in
-    # the DM counts as sent: if the state write failed after it, the
-    # retry records 'sent' instead of posting the opener again.
-    conv_id = None
-    sent_before = False
-    if conversations_on():
-        conv_id = _icebreaker_dm(uid, peer_uid)
-        sent_before = conv_id is not None
-        if not sent_before:
-            try:
-                conv_id = _send_icebreaker_as_dm(uid, peer_uid, text_val)
-            except ConversationError as ce:
-                g.db.rollback()
-                _release_icebreaker_claim(match, side, side_state)
-                return _err(str(ce), 400)
-    side_state['status'] = 'sent'
-    side_state.pop('sending_since', None)
-    if not sent_before:
-        # The opener in the DM is the earlier one; keep this text out.
-        side_state['text'] = text_val
-        side_state['sent_at'] = _now_dt().timestamp()
-    _record_icebreaker_side(match, side, side_state)
-    if sent_before:
-        return _err('icebreaker already sent', 409)
+    try:
+        match, side, conv_id = approve_icebreaker(
+            g.db, match_id, uid, text_val, kind=kind,
+            dms_on=conversations_on(),
+            tenant_id=getattr(g, 'tenant_id', None),
+        )
+    except IcebreakerMatchNotFound as exc:
+        return _err(str(exc), 404)
+    except IcebreakerNeedsDM as exc:
+        return _err(str(exc), 503)
+    except IcebreakerRefused as exc:
+        return _err(str(exc), 409)
+    except ConversationError as exc:
+        return _err(str(exc), 400)
     _publish_icebreaker(match, side, 'sent', match_id=match_id, kind=kind)
 
     logger.info(
@@ -1128,21 +932,13 @@ def icebreaker_decline():
     if kind is None:
         return _err("kind must be 'ble' or 'proximity'")
 
-    from .icebreaker_service import find_icebreaker_match
-    match = find_icebreaker_match(g.db, match_id, kind)
-    side = _icebreaker_side_for(match, uid) if match else None
-    if match is None or side is None:
-        return _err('match not found', 404)
-
-    payload, _ = _read_icebreaker_payload(match)
-    side_state = dict(payload.get(f'icebreaker_{side}') or {})
-    if _sending_now(side_state):
-        # The opener is on its way: "declined" now would be written over by
-        # its "sent".
-        return _err('icebreaker already being sent', 409)
-    side_state['status'] = 'declined'
-    side_state['decline_reason'] = reason
-    _record_icebreaker_side(match, side, side_state)
+    try:
+        match, side = decline_icebreaker(g.db, match_id, uid, reason,
+                                         kind=kind)
+    except IcebreakerMatchNotFound as exc:
+        return _err(str(exc), 404)
+    except IcebreakerRefused as exc:
+        return _err(str(exc), 409)
     _publish_icebreaker(match, side, 'declined', match_id=match_id, kind=kind)
 
     return _ok({'match_id': match_id, 'status': 'declined'})

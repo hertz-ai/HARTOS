@@ -39,14 +39,9 @@ conversations_bp = Blueprint(
     'conversations', __name__, url_prefix='/api/social/conversations')
 
 
-from .api_common import _ok, _err, _get_json  # single-sourced (#97)
-
-
-def conversations_on() -> bool:
-    """DMs exist only with the `conversations` feature flag on; other
-    blueprints that open DMs (encounter_api's icebreaker) ask here."""
-    flags = getattr(g, 'feature_flags', {}) or {}
-    return bool(flags.get('conversations', False))
+from .api_common import (  # single-sourced (#97)
+    _ok, _err, _get_json, conversations_on,
+)
 
 
 # ── List + create ────────────────────────────────────────────────

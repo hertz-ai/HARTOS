@@ -338,9 +338,9 @@ def test_two_quick_taps_send_one_opener(env, monkeypatch):
     # the process is shared between the two (as between two of central's
     # workers): the first's claim on the match row refuses the second.
     import threading
-    from integrations.social import encounter_api
+    from integrations.social import icebreaker_service
     mid = _gps_match(env)
-    real_send = encounter_api._send_icebreaker_as_dm
+    real_send = icebreaker_service._send_icebreaker_as_dm
     second = {}
 
     def tap_again():
@@ -354,7 +354,7 @@ def test_two_quick_taps_send_one_opener(env, monkeypatch):
             second['thread'].start()
             second['thread'].join(10)
         return real_send(*a, **k)
-    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', slow_send)
+    monkeypatch.setattr(icebreaker_service, '_send_icebreaker_as_dm', slow_send)
 
     first = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
                                    'text': 'Hi (tap 1)'})
@@ -372,12 +372,12 @@ def test_a_send_that_read_the_match_before_another_workers_claim_posts_nothing(
     # sends the whole opener before worker 2 claims.  Worker 2's claim is
     # conditional on the row it read, so it matches no row: no 2nd opener.
     import threading
-    from integrations.social import encounter_api
+    from integrations.social import icebreaker_service
     mid = _gps_match(env)
-    real_claim = encounter_api._claim_icebreaker_send
+    real_claim = icebreaker_service._claim_icebreaker_send
     first = {}
 
-    def other_worker_first(match, side):
+    def other_worker_first(db, match, side):
         if 'r' not in first:
             t = threading.Thread(target=lambda: first.update(r=_post(
                 env, 'approve', {'match_id': mid, 'kind': 'proximity',
@@ -392,23 +392,23 @@ def test_a_send_that_read_the_match_before_another_workers_claim_posts_nothing(
                 Encounter.id == match.id).one()
             t.start()
             t.join(10)
-            monkeypatch.setattr(encounter_api, '_claim_read', seen,
+            monkeypatch.setattr(icebreaker_service, '_claim_read', seen,
                                 raising=False)
-        return real_claim(match, side)
+        return real_claim(db, match, side)
 
     def g_db():
         from flask import g
         return g.db
-    monkeypatch.setattr(encounter_api, '_claim_icebreaker_send',
+    monkeypatch.setattr(icebreaker_service, '_claim_icebreaker_send',
                         other_worker_first)
     # The fresh read inside the claim answers what worker 2 read before.
     from sqlalchemy.orm import Query
     real_one = Query.one
 
     def stale_one(self):
-        held = getattr(encounter_api, '_claim_read', None)
+        held = getattr(icebreaker_service, '_claim_read', None)
         if held is not None:
-            monkeypatch.setattr(encounter_api, '_claim_read', None)
+            monkeypatch.setattr(icebreaker_service, '_claim_read', None)
             return held
         return real_one(self)
     monkeypatch.setattr(Query, 'one', stale_one)
@@ -423,19 +423,19 @@ def test_a_send_that_read_the_match_before_another_workers_claim_posts_nothing(
 
 
 def test_a_send_that_fails_frees_its_claim(env, monkeypatch):
-    from integrations.social import encounter_api
+    from integrations.social import icebreaker_service
     from integrations.social.conversation_service import ConversationError
     mid = _gps_match(env)
-    real_send = encounter_api._send_icebreaker_as_dm
+    real_send = icebreaker_service._send_icebreaker_as_dm
 
     def blocked(*a, **k):
         raise ConversationError('cannot start DM with blocked user')
-    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', blocked)
+    monkeypatch.setattr(icebreaker_service, '_send_icebreaker_as_dm', blocked)
     r = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
                                'text': 'Hi'})
     assert r.status_code == 400
     assert _gps_encounter_payload(env, mid)['icebreaker_a']['status'] == 'pending'
-    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', real_send)
+    monkeypatch.setattr(icebreaker_service, '_send_icebreaker_as_dm', real_send)
     r = _post(env, 'approve', {'match_id': mid, 'kind': 'proximity',
                                'text': 'Hi again'})
     assert r.status_code == 200, r.get_json()
@@ -444,14 +444,14 @@ def test_a_send_that_fails_frees_its_claim(env, monkeypatch):
 def test_a_claim_whose_sender_died_is_taken_over(env, monkeypatch):
     # A worker that claimed the send and died leaves 'sending'; after
     # ICEBREAKER_SENDING_FOR the next Send takes it over.
-    from integrations.social import encounter_api
+    from integrations.social import icebreaker_service
     from integrations.social.models import Encounter
     from sqlalchemy.orm.attributes import flag_modified
     mid = _gps_match(env)
     db = env.db()
     row = db.query(Encounter).filter_by(context_type='proximity',
                                         context_id=mid).one()
-    payload = dict(row.payload or encounter_api._icebreaker_payload_init())
+    payload = dict(row.payload or icebreaker_service._icebreaker_payload_init())
     since = datetime.utcnow().timestamp()
     payload['icebreaker_a'] = {'status': 'sending', 'sending_since': since}
     row.payload = payload
@@ -460,9 +460,9 @@ def test_a_claim_whose_sender_died_is_taken_over(env, monkeypatch):
     db.close()
     body = {'match_id': mid, 'kind': 'proximity', 'text': 'Hi'}
     assert _post(env, 'approve', body).status_code == 409
-    later = datetime.utcnow() + encounter_api.ICEBREAKER_SENDING_FOR \
+    later = datetime.utcnow() + icebreaker_service.ICEBREAKER_SENDING_FOR \
         + timedelta(seconds=5)
-    monkeypatch.setattr(encounter_api, '_now_dt', lambda: later)
+    monkeypatch.setattr(icebreaker_service, '_now_dt', lambda: later)
     r = _post(env, 'approve', body)
     assert r.status_code == 200, r.get_json()
     _, msgs = _dm_messages(env)
@@ -539,15 +539,15 @@ def _while_sending(monkeypatch, action):
     """Run ``action`` from another request while the first opener is being
     posted (after its claim, before it is recorded as sent)."""
     import threading
-    from integrations.social import encounter_api
-    real_send, out = encounter_api._send_icebreaker_as_dm, {}
+    from integrations.social import icebreaker_service
+    real_send, out = icebreaker_service._send_icebreaker_as_dm, {}
 
     def slow_send(*a, **k):
         t = threading.Thread(target=lambda: out.update(r=action()))
         t.start()
         t.join(10)
         return real_send(*a, **k)
-    monkeypatch.setattr(encounter_api, '_send_icebreaker_as_dm', slow_send)
+    monkeypatch.setattr(icebreaker_service, '_send_icebreaker_as_dm', slow_send)
     return out
 
 
@@ -576,3 +576,34 @@ def test_a_decline_of_an_opener_on_its_way_is_refused(env, monkeypatch):
     assert r.status_code == 200, r.get_json()
     assert during['r'].status_code == 409, during['r'].get_json()
     assert _gps_encounter_payload(env, mid)['icebreaker_a']['status'] == 'sent'
+
+
+def test_the_service_sends_and_refuses_outside_a_web_request(env):
+    # Review of #147, 23 Dec: the sending rules read flask's g, so only a
+    # route could use them.  Here there is no request at all.
+    from flask import has_request_context
+    from integrations.social.icebreaker_service import (
+        IcebreakerMatchNotFound, IcebreakerNeedsDM, IcebreakerRefused,
+        approve_icebreaker, decline_icebreaker,
+    )
+    assert not has_request_context()
+    mid = _gps_match(env)
+    db = env.db()
+    try:
+        with pytest.raises(IcebreakerMatchNotFound):
+            approve_icebreaker(db, mid, STRANGER, 'Hi', kind='proximity',
+                               dms_on=True)
+        with pytest.raises(IcebreakerNeedsDM):
+            approve_icebreaker(db, mid, A, 'Hi', kind='proximity',
+                               dms_on=False)
+        _, side, conv_id = approve_icebreaker(
+            db, mid, A, 'Hi', kind='proximity', dms_on=True)
+        assert side == 'a'
+        with pytest.raises(IcebreakerRefused):
+            approve_icebreaker(db, mid, A, 'Hi again', kind='proximity',
+                               dms_on=True)
+        _, side = decline_icebreaker(db, mid, B, 'busy', kind='proximity')
+        assert side == 'b'
+    finally:
+        db.close()
+    assert _dm_messages(env) == (conv_id, [(A, 'Hi')])
