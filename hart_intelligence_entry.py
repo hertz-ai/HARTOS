@@ -1,5 +1,11 @@
 # Fix Windows encoding for non-ASCII characters (Telugu, emojis, etc.)
 import sys
+# Started as a script (`python hart_intelligence_entry.py`, the cloud
+# container's CMD) this module is only `__main__`, so every lookup by its own
+# name missed and `from hart_intelligence_entry import ...` loaded the whole
+# file a second time.  First, before any import below can ask for it.
+if __name__ == '__main__':
+    sys.modules.setdefault('hart_intelligence_entry', sys.modules[__name__])
 # Every loop in this process is a selector loop on Windows; it must be chosen
 # before any loop exists (the reason is in the function's docstring).
 from core.event_loop import use_selector_loop_policy

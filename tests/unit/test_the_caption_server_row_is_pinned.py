@@ -81,6 +81,7 @@ def _start_with(backend):
     from integrations.vision import vision_service as vs
     svc = vs.VisionService.__new__(vs.VisionService)
     svc._running = False
+    svc._ws_thread = None
     svc._configured_interval = 1.0
     svc._start_screen_capture = lambda *a, **k: None
     orch = MagicMock()
