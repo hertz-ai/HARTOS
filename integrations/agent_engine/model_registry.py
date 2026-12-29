@@ -196,6 +196,10 @@ class ModelRegistry:
         both roles, so draft-first still has a real first responder instead
         of bailing out with ``no_draft_model`` and silently disabling the
         selective-escalation path on every machine without a second model.
+        On a local node under 10 GB of GPU memory the dispatcher makes no
+        draft call even so (SpeculativeDispatcher.
+        _draft_would_be_the_main_model_under_10gb; owner decision on HARTOS
+        #165): there the main model is the draft only in this registry.
 
         Returns None only when this node has no dispatchable local model at
         all, which is the genuine "nothing can draft" case."""
@@ -662,7 +666,8 @@ def _register_defaults():
         #    HEVOLVE_DRAFT_LLM_URL names a separate draft.  It is never the 0.8B
         #    on :8081 — that is the vision caption model only.  Owner design
         #    (2026-11-29): a separate draft is 2B to half the main model and
-        #    only at >= 10 GB VRAM; under that the main model is the draft.
+        #    only at >= 10 GB VRAM; under that the main model is the draft,
+        #    and the dispatcher makes no draft call (HARTOS #165).
         #    (The model_id below keeps its old name: it is a stored key.)
         from core.port_registry import get_local_llm_url, get_local_draft_url
         _local_url = get_local_llm_url()

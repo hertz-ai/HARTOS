@@ -2085,14 +2085,17 @@ def detect_gpu() -> Dict:
 
 
 def current_gpu_tier():
-    """The GPU tier of this box for the draft call's budget: the VRAMManager's
-    reading through the one classifier (core.gpu_tier.classify).
+    """The GPU tier of this box: the VRAMManager's reading through the one
+    classifier (core.gpu_tier.classify).  The draft-first gate reads it: under
+    10 GB with the main model as the draft, no draft call is made.
 
     A GPU here is CUDA or Apple Metal (``cuda_available or
     metal_available``), as can_fit, get_free_vram and suggest_offload_mode
     test it.  On a Mac detect_gpu reports Metal with the unified memory as
-    total_gb and cuda_available False; passing CUDA alone put every Mac in
-    NONE and gave it the no-GPU draft budget (review of HARTOS #165).
+    total_gb and cuda_available False (with HARTOS #178; before it the
+    vendor-tools latch returned the all-zero reading first); passing CUDA
+    alone put every Mac in NONE, so no Mac would make the draft call
+    (review of HARTOS #165).
     Nunba's /backend/health still classifies on CUDA alone; that is not
     changed here."""
     from core.gpu_tier import classify

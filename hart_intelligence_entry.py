@@ -12027,8 +12027,9 @@ def _chat_view():
         intelligence_preference = 'auto'
     # Draft-first dispatch: Qwen3.5-0.8B standby reply + delegate signal.
     # Default ON — the dispatcher gracefully returns 'no_draft_model' when
-    # the 0.8B isn't loaded and we transparently fall through to the normal
-    # path, so enabling by default is safe on fresh installs. Request body
+    # there is no draft model (none registered, or a local node under 10 GB
+    # of GPU memory: HARTOS #165) and we transparently fall through to the
+    # normal path, so enabling by default is safe on fresh installs. Request body
     # or env var can still override:
     #   HEVOLVE_DRAFT_FIRST=0  → hard off (overrides request body)
     #   HEVOLVE_DRAFT_FIRST=1  → hard on  (overrides request body)
