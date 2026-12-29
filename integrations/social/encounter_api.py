@@ -68,7 +68,6 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from flask import Blueprint, g, jsonify, request
-from sqlalchemy.orm.attributes import flag_modified
 
 from core.constants import (
     ENCOUNTER_DISCOVERABLE_MAX_TOGGLES_24H,
@@ -87,7 +86,19 @@ from core.constants import (
 )
 
 from .auth import require_auth
-from .icebreaker_service import vibe_tags_others_may_see
+from .icebreaker_service import (
+    ICEBREAKER_KINDS,
+    IcebreakerMatchNotFound,
+    IcebreakerNeedsDM,
+    IcebreakerRefused,
+    _icebreaker_dm,
+    _icebreaker_payload_init,
+    _now_dt,
+    approve_icebreaker,
+    decline_icebreaker,
+    draft_icebreaker,
+    vibe_tags_others_may_see,
+)
 from .models import (
     DiscoverablePref,
     Encounter,
@@ -103,7 +114,7 @@ encounter_bp = Blueprint('encounter', __name__, url_prefix='/api/social')
 # Tiny helpers — response shape mirrors the rest of /api/social/*.
 # ──────────────────────────────────────────────────────────────────────
 
-from .api_common import _ok, _err  # single-sourced envelope helpers (#97)
+from .api_common import _ok, _err, conversations_on  # single-sourced (#97)
 
 
 class _BodyNotAnObject(Exception):
@@ -138,10 +149,6 @@ def _text(body: dict, key: str, cap: int):
     if not isinstance(raw, str):
         return None, f'{key} must be a string'
     return raw[:cap], None
-
-
-def _now_dt() -> datetime:
-    return datetime.utcnow()
 
 
 def _user_id() -> Optional[str]:
@@ -247,30 +254,6 @@ def _ble_pair_context_id(sighting_a_id: str, sighting_b_id: str) -> str:
     return hashlib.sha1(combined.encode('utf-8')).hexdigest()[:32]
 
 
-def _icebreaker_payload_init() -> dict[str, Any]:
-    """Initial JSON payload for a fresh BLE encounters row."""
-    return {
-        'icebreaker_a': {
-            'status': 'pending', 'text': None,
-            'sent_at': None, 'decline_reason': None,
-        },
-        'icebreaker_b': {
-            'status': 'pending', 'text': None,
-            'sent_at': None, 'decline_reason': None,
-        },
-        'map_pin_visible': True,
-    }
-
-
-def _icebreaker_side_for(match: Encounter, uid: str) -> Optional[str]:
-    """Return 'a' or 'b' for which side of the match `uid` represents."""
-    if match.user_a_id == uid:
-        return 'a'
-    if match.user_b_id == uid:
-        return 'b'
-    return None
-
-
 # ──────────────────────────────────────────────────────────────────────
 # WAMP publishers — routed via core.peer_link.message_bus, same path
 # chat_messages.publish_new uses (chat_messages.py:282).  Lazy import
@@ -308,14 +291,19 @@ def _publish_match(match: Encounter) -> None:
             _publish_to_topic(f"{ENCOUNTER_TOPIC_MATCH}.{uid}", payload)
 
 
-def _publish_icebreaker(match: Encounter, side: str, status: str) -> None:
+def _publish_icebreaker(match: Encounter, side: str, status: str,
+                        match_id: Optional[str] = None,
+                        kind: str = 'ble') -> None:
     """Fire encounter.icebreaker WAMP for both participants when a side
     flips to sent / declined.  The likee learns about a sent draft;
     the agent on either device learns about a decline (so it can
-    update its memory_graph learn-from-decline signal)."""
+    update its memory_graph learn-from-decline signal).  ``match_id`` is
+    the id the apps know the match by (a GPS match's ProximityMatch id);
+    the Encounter id by default."""
     p = match.payload or {}
     payload = {
-        'match_id': match.id,
+        'match_id': match_id or match.id,
+        'kind': kind,
         'side': side,
         'status': status,
         'icebreaker_a': p.get('icebreaker_a') or {},
@@ -814,6 +802,13 @@ def map_pins():
 # "regenerate" before approving).  Returns the same shape the agent
 # publishes on com.hevolve.encounter.icebreaker.
 
+def _icebreaker_kind(body: dict) -> Optional[str]:
+    """'ble' (the default, so older clients keep working) or 'proximity'
+    for a GPS match.  None for anything else."""
+    kind = str(body.get('kind') or 'ble')
+    return kind if kind in ICEBREAKER_KINDS else None
+
+
 def _has_cloud_drafting_consent(user_id: str) -> bool:
     """Lookup helper for icebreaker_service.draft_icebreaker.
 
@@ -846,11 +841,14 @@ def icebreaker_draft():
     match_id = str(body.get('match_id', ''))
     if not match_id:
         return _err('match_id required')
-    from .icebreaker_service import draft_icebreaker
+    kind = _icebreaker_kind(body)
+    if kind is None:
+        return _err("kind must be 'ble' or 'proximity'")
     try:
         out = draft_icebreaker(
             match_id, uid, g.db,
             cloud_consent_check=_has_cloud_drafting_consent,
+            kind=kind,
         )
     except PermissionError as pe:
         return _err(str(pe), 403)
@@ -862,6 +860,13 @@ def icebreaker_draft():
             match_id, uid, exc,
         )
         return _err('draft_failed', 500)
+    # Already broke the ice with this person: say where the chat is so
+    # the app opens it instead of drafting a second opener.  The draft
+    # already found the other person; the app is not sent their id here.
+    peer_uid = out.pop('peer_user_id', None)
+    out['conversation_id'] = (
+        _icebreaker_dm(g.db, uid, peer_uid)
+        if peer_uid and conversations_on() else None)
     return _ok(out)
 
 
@@ -883,36 +888,33 @@ def icebreaker_approve():
             f'text exceeds {ENCOUNTER_DRAFT_MAX_CHARS} chars', 413,
         )
 
-    match = g.db.query(Encounter).filter_by(
-        id=match_id, context_type='ble',
-    ).first()
-    side = _icebreaker_side_for(match, uid) if match else None
-    if match is None or side is None:
-        return _err('match not found', 404)
+    kind = _icebreaker_kind(body)
+    if kind is None:
+        return _err("kind must be 'ble' or 'proximity'")
 
-    payload = dict(match.payload or _icebreaker_payload_init())
-    side_state = dict(payload.get(f'icebreaker_{side}') or {})
-    if side_state.get('status') in {'sent', 'declined'}:
-        return _err(
-            f"icebreaker already {side_state.get('status')}", 409,
+    from .conversation_service import ConversationError
+    try:
+        match, side, conv_id = approve_icebreaker(
+            g.db, match_id, uid, text_val, kind=kind,
+            dms_on=conversations_on(),
+            tenant_id=getattr(g, 'tenant_id', None),
         )
-    side_state['status'] = 'sent'
-    side_state['text'] = text_val
-    side_state['sent_at'] = _now_dt().timestamp()
-    payload[f'icebreaker_{side}'] = side_state
-    match.payload = payload
-    match.latest_at = _now_dt()
-    # SQLAlchemy doesn't auto-detect mutation of mutable JSON dict
-    # values; flag the column dirty so the change persists.
-    flag_modified(match, 'payload')
-    g.db.commit()
-    _publish_icebreaker(match, side, 'sent')
+    except IcebreakerMatchNotFound as exc:
+        return _err(str(exc), 404)
+    except IcebreakerNeedsDM as exc:
+        return _err(str(exc), 503)
+    except IcebreakerRefused as exc:
+        return _err(str(exc), 409)
+    except ConversationError as exc:
+        return _err(str(exc), 400)
+    _publish_icebreaker(match, side, 'sent', match_id=match_id, kind=kind)
 
     logger.info(
-        'encounter.icebreaker sent side=%s match=%s len=%d',
-        side, match_id, len(text_val),
+        'encounter.icebreaker sent kind=%s side=%s match=%s len=%d',
+        kind, side, match_id, len(text_val),
     )
-    return _ok({'match_id': match_id, 'status': 'sent'})
+    return _ok({'match_id': match_id, 'status': 'sent',
+                'conversation_id': conv_id})
 
 
 @encounter_bp.route('/encounter/icebreaker/decline', methods=['POST'])
@@ -926,24 +928,18 @@ def icebreaker_decline():
     reason = str(body.get('reason', ''))[:400]
     if not match_id:
         return _err('match_id required')
+    kind = _icebreaker_kind(body)
+    if kind is None:
+        return _err("kind must be 'ble' or 'proximity'")
 
-    match = g.db.query(Encounter).filter_by(
-        id=match_id, context_type='ble',
-    ).first()
-    side = _icebreaker_side_for(match, uid) if match else None
-    if match is None or side is None:
-        return _err('match not found', 404)
-
-    payload = dict(match.payload or _icebreaker_payload_init())
-    side_state = dict(payload.get(f'icebreaker_{side}') or {})
-    side_state['status'] = 'declined'
-    side_state['decline_reason'] = reason
-    payload[f'icebreaker_{side}'] = side_state
-    match.payload = payload
-    match.latest_at = _now_dt()
-    flag_modified(match, 'payload')
-    g.db.commit()
-    _publish_icebreaker(match, side, 'declined')
+    try:
+        match, side = decline_icebreaker(g.db, match_id, uid, reason,
+                                         kind=kind)
+    except IcebreakerMatchNotFound as exc:
+        return _err(str(exc), 404)
+    except IcebreakerRefused as exc:
+        return _err(str(exc), 409)
+    _publish_icebreaker(match, side, 'declined', match_id=match_id, kind=kind)
 
     return _ok({'match_id': match_id, 'status': 'declined'})
 
