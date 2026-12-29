@@ -387,3 +387,28 @@ def test_the_owners_note_with_self_chat_off_reaches_no_agent_and_no_channel():
     assert posted == [], 'a /chat turn ran for the owner note with self-chat off'
     fi._self_chat.handle.assert_not_called()
     fi._response_router.route_response.assert_not_called()
+
+
+def test_the_owners_group_message_with_self_chat_off_still_reaches_the_agent():
+    """Review of #167 (22 Dec): is_owner_message looks only at the sender, so
+    the OFF branch also dropped the owner's own messages in groups, and the
+    owner mentioning the bot in a group got silence.  Only a note to
+    themself is kept away from the agent."""
+    from integrations.channels.base import Message
+    fi = _bare_integration()
+    fi._self_chat.is_self_message.return_value = False
+    fi._self_chat.is_owner_message.return_value = True
+    posted = []
+
+    def fake_post(*a, **k):
+        posted.append(k)
+        return Mock(status_code=200, json=lambda: {'response': 'on it'})
+
+    group_msg = Message(id='m2', channel='whatsapp', sender_id='owner',
+                        sender_name='Owner', chat_id='team@g.us',
+                        text='@nunba what is on today', is_group=True)
+    with patch('integrations.channels.flask_integration.pooled_post', fake_post):
+        reply = fi._handle_message(group_msg)
+
+    assert len(posted) == 1, 'the owner in a group got no /chat turn'
+    assert reply == 'on it'

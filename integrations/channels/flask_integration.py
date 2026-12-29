@@ -190,12 +190,15 @@ class FlaskChannelIntegration:
                 # group message already relies on.
                 self._self_chat.handle(message, session)
                 return None
-            if self._self_chat.is_owner_message(message):
+            if self._self_chat.is_owner_message(message) and not message.is_group:
                 # The owner's own note with self-chat switched OFF: Nunba
                 # stays out of it.  It used to fall through to the path
                 # below, which ran a /chat turn and fanned the reply out to
                 # the owner's other channels (review of HARTOS #167); the
-                # switch's help text promises a private self-chat.
+                # switch's help text promises a private self-chat.  A group
+                # is not a note to themself: is_owner_message looks only at
+                # the sender, so the owner's group messages (a mention of
+                # the bot) go on to the group path below.
                 logger.info("self-chat is off on %s; the owner's own message "
                             "is not sent to the agent", message.channel)
                 return None
