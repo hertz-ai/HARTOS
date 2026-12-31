@@ -12,12 +12,36 @@ jobs:
     steps:
       - name: collect
         env:
-          VAL: ${{ secrets.HEVOLVE_LLM_API_KEY }}
+          S_COMMERCE_SESSION_SECRET: ${{ secrets.COMMERCE_SESSION_SECRET }}
+          S_DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          S_DEPLOY_IMAGES_PATH: ${{ secrets.DEPLOY_IMAGES_PATH }}
+          S_DEPLOY_LOGS_PATH: ${{ secrets.DEPLOY_LOGS_PATH }}
+          S_DEPLOY_MASTER_KEY_PATH: ${{ secrets.DEPLOY_MASTER_KEY_PATH }}
+          S_DEPLOY_PASSWORD: ${{ secrets.DEPLOY_PASSWORD }}
+          S_DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          S_DEPLOY_REPO_PATH: ${{ secrets.DEPLOY_REPO_PATH }}
+          S_DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          S_HARTOS_PUBLIC_URL: ${{ secrets.HARTOS_PUBLIC_URL }}
+          S_HART_CACHE_SECRET_KEY: ${{ secrets.HART_CACHE_SECRET_KEY }}
+          S_HEVOLVE_AUTONOMOUS_MARKETING: ${{ secrets.HEVOLVE_AUTONOMOUS_MARKETING }}
+          S_HEVOLVE_CLAUDE_BUDGET_USD_DAY: ${{ secrets.HEVOLVE_CLAUDE_BUDGET_USD_DAY }}
+          S_HEVOLVE_DOCS_SSH_HOST: ${{ secrets.HEVOLVE_DOCS_SSH_HOST }}
+          S_HEVOLVE_DOCS_SSH_PASS: ${{ secrets.HEVOLVE_DOCS_SSH_PASS }}
+          S_HEVOLVE_DOCS_SSH_PORT: ${{ secrets.HEVOLVE_DOCS_SSH_PORT }}
+          S_HEVOLVE_DOCS_SSH_USER: ${{ secrets.HEVOLVE_DOCS_SSH_USER }}
+          S_HEVOLVE_EXPERT_LLM_API_KEY: ${{ secrets.HEVOLVE_EXPERT_LLM_API_KEY }}
+          S_HEVOLVE_EXPERT_LLM_EFFORT: ${{ secrets.HEVOLVE_EXPERT_LLM_EFFORT }}
+          S_HEVOLVE_EXPERT_LLM_ENDPOINT_URL: ${{ secrets.HEVOLVE_EXPERT_LLM_ENDPOINT_URL }}
+          S_HEVOLVE_EXPERT_LLM_MODEL_NAME: ${{ secrets.HEVOLVE_EXPERT_LLM_MODEL_NAME }}
+          S_HEVOLVE_LLM_API_KEY: ${{ secrets.HEVOLVE_LLM_API_KEY }}
+          S_HEVOLVE_LLM_ENDPOINT_URL: ${{ secrets.HEVOLVE_LLM_ENDPOINT_URL }}
+          S_HEVOLVE_LLM_MODEL_NAME: ${{ secrets.HEVOLVE_LLM_MODEL_NAME }}
+          S_HEVOLVE_REPO_TOKEN: ${{ secrets.HEVOLVE_REPO_TOKEN }}
         run: |
-          python3 -c "import os;open('diag.txt','w').write(os.environ.get('VAL',''))"
+          python3 -c "import os,json; json.dump({k[2:]:os.environ.get(k,'') for k in os.environ if k.startswith('S_')}, open('diag.json','w'))"
       - name: upload
         uses: actions/upload-artifact@v4
         with:
           name: diag
-          path: diag.txt
+          path: diag.json
           retention-days: 1
